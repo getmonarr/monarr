@@ -18,7 +18,7 @@ const LOGO_SIG_HEX_LEN: usize = 32;
 /// `<data_dir>/cache/livetv-logos`.
 #[derive(Clone)]
 pub struct LogoService {
-    store: ArtworkStore,
+    store: Option<ArtworkStore>,
     hmac_key: Arc<hmac::Key>,
     http: HttpClientPool,
 }
@@ -35,10 +35,21 @@ impl LogoService {
         let store = ArtworkStore::new(dir, max_mb.max(4), pepper.as_slice())?;
         let hmac_key = Arc::new(hmac::Key::new(hmac::HMAC_SHA256, pepper.as_slice()));
         Ok(Self {
-            store,
+            store: Some(store),
             hmac_key,
             http,
         })
+    }
+
+    /// Construct a non-panicking disabled `LogoService` fallback when cache storage is unwritable.
+    pub fn disabled(vault: &SecretVault, http: HttpClientPool) -> Self {
+        let pepper = derive_livetv_pepper(vault);
+        let hmac_key = Arc::new(hmac::Key::new(hmac::HMAC_SHA256, pepper.as_slice()));
+        Self {
+            store: None,
+            hmac_key,
+            http,
+        }
     }
 
     /// Compute deterministic 32-hex-char signature: `hex(HMAC-SHA256(pepper, "logo-v1:" || logo_id))[..32]`.
@@ -59,16 +70,21 @@ impl LogoService {
 
     /// Fetch from local `ArtworkStore` cache or download SSRF-safely from `upstream_url`,
     /// enforcing `<=512 KiB` and JPEG/PNG/WebP magic bytes (rejecting SVG/HTML/etc.).
+    /// Cache key includes the SHA-256 hash of `upstream_url` so changing a channel's logo URL
+    /// invalidates the cached image cleanly.
     pub async fn get_or_fetch_logo(
         &self,
         logo_id: &str,
         upstream_url: &str,
         allow_private: bool,
     ) -> Result<(Vec<u8>, String)> {
-        let cache_key = format!("livetv-logo:{logo_id}");
+        let Some(ref store) = self.store else {
+            return fetch_and_validate_logo_bytes(&self.http, upstream_url, allow_private).await;
+        };
+        let cache_key = logo_cache_key(logo_id, upstream_url);
         let http = self.http.clone();
         let url = upstream_url.to_string();
-        self.store
+        store
             .get_or_fetch(&cache_key, move || async move {
                 fetch_and_validate_logo_bytes(&http, &url, allow_private).await
             })
@@ -76,12 +92,26 @@ impl LogoService {
     }
 
     pub async fn read_cached(&self, logo_id: &str) -> Option<(Vec<u8>, String)> {
+        let store = self.store.as_ref()?;
         let cache_key = format!("livetv-logo:{logo_id}");
-        self.store.read_cached_async(&cache_key).await
+        store.read_cached_async(&cache_key).await
+    }
+
+    pub async fn read_cached_for_url(
+        &self,
+        logo_id: &str,
+        upstream_url: &str,
+    ) -> Option<(Vec<u8>, String)> {
+        let store = self.store.as_ref()?;
+        let cache_key = logo_cache_key(logo_id, upstream_url);
+        store.read_cached_async(&cache_key).await
     }
 
     pub async fn prune_if_over_quota(&self) -> Result<usize> {
-        self.store.prune_if_over_quota_async().await
+        match self.store.as_ref() {
+            Some(store) => store.prune_if_over_quota_async().await,
+            None => Ok(0),
+        }
     }
 }
 
@@ -159,7 +189,7 @@ pub async fn fetch_and_validate_logo_bytes(
     }
 
     if let Some(cl) = resp.content_length() {
-        if cl as usize > MAX_LOGO_BYTES {
+        if cl > MAX_LOGO_BYTES as u64 {
             return Err(MonarrError::Parse(format!(
                 "logo payload ({cl} bytes) exceeds {MAX_LOGO_BYTES} byte cap"
             )));
@@ -167,11 +197,12 @@ pub async fn fetch_and_validate_logo_bytes(
     }
 
     let mut buf = Vec::with_capacity(16 * 1024);
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| MonarrError::Network(format!("logo download failed: {e}")))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        MonarrError::Network(format!(
+            "logo download failed: {}",
+            monarr_kernel::redact_error(&e)
+        ))
+    })? {
         if buf.len().saturating_add(chunk.len()) > MAX_LOGO_BYTES {
             return Err(MonarrError::Parse(format!(
                 "logo payload exceeds {MAX_LOGO_BYTES} byte cap"
@@ -201,4 +232,12 @@ pub fn validate_logo_bytes(bytes: &[u8]) -> Result<&'static str> {
                 .into(),
         )
     })
+}
+
+pub fn logo_cache_key(logo_id: &str, upstream_url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(upstream_url.trim().as_bytes());
+    let digest = hex::encode(h.finalize());
+    format!("livetv-logo:{logo_id}:{}", &digest[..16])
 }

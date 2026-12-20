@@ -299,6 +299,7 @@ impl Library for FakeLibrary {
             total,
             items,
             observed: Vec::new(),
+            record_count: None,
         })
     }
 
@@ -881,7 +882,7 @@ async fn duplicate_pages_and_ambiguous_media_sources_rejected() {
     );
     assert!(scan(&db, &scope, &client).await.is_err());
 
-    // 3. Ambiguous media source: 2 sources
+    // 3. Multi-source item emits per-source editions keyed by (item, source) instead of aborting scan.
     srv.state.set_page(
         0,
         PageResponse::Items {
@@ -891,10 +892,27 @@ async fn duplicate_pages_and_ambiguous_media_sources_rejected() {
                 "Id": "two-src",
                 "ServerId": "srv-bad",
                 "MediaSources": [{ "Id": "s1" }, { "Id": "s2" }],
+                "UserData": { "IsFavorite": false },
             })],
         },
     );
-    assert!(scan(&db, &scope, &client).await.is_err());
+    let multi_snap = scan(&db, &scope, &client.clone().with_watch_state(true))
+        .await
+        .expect("multi-source item and empty UserData should succeed");
+    assert!(multi_snap.complete);
+    assert_eq!(multi_snap.items.len(), 2);
+    assert_eq!(multi_snap.items[0].source, "s1");
+    assert_eq!(multi_snap.items[1].source, "s2");
+    assert!(multi_snap.observed.is_empty());
+
+    // Concurrent identify() + page() on cloned LibraryClient must not spuriously fail.
+    let c1 = client.clone();
+    let c2 = client.clone();
+    let s1 = scope.clone();
+    let s2 = scope.clone();
+    let (id_res, pg_res) = tokio::join!(c1.identify(&s1), c2.page(&s2, 0, 100));
+    assert!(id_res.is_ok(), "identify failed: {id_res:?}");
+    assert!(pg_res.is_ok(), "page raced with identify: {pg_res:?}");
 
     // 4. Empty media source Id
     srv.state.set_page(

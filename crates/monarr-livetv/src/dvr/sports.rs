@@ -204,9 +204,10 @@ fn parse_sports_marker(
 }
 
 pub(super) fn is_sports_marker_recording(row: &LiveTvDvrRecordingRow) -> bool {
-    row.subtitle
-        .as_deref()
-        .is_some_and(|s| s.trim_start().starts_with("sports:"))
+    row.subtitle.as_deref().is_some_and(|s| {
+        let trimmed = s.trim_start();
+        trimmed.starts_with("sports:") && trimmed.contains("@rev")
+    })
 }
 
 fn check_event_eligibility(
@@ -532,24 +533,57 @@ impl LiveTvEngine {
             return Ok(SportsCaptureDecision::Held { reason });
         }
 
+        let now_ts = chrono::Utc::now().timestamp();
+        let imminent = eff_win_start <= now_ts.saturating_add(60);
+
         if let Some(active_id) = super::ACTIVE_DVR_STATE
             .lock()
             .ok()
             .and_then(|g| g.capturing_channels.get(channel_id).cloned())
         {
-            return Ok(SportsCaptureDecision::Held {
-                reason: SportsCaptureHoldReason::BusyTuner {
-                    channel_id: channel_id.to_string(),
-                    conflicting_recording_id: Some(active_id),
-                },
-            });
+            let blocks_window = match existing.iter().find(|r| r.id == active_id) {
+                Some(row) => {
+                    let (r_win_start, r_win_stop) = super::recording_window(
+                        row.start_utc,
+                        row.stop_utc,
+                        row.pre_pad_mins,
+                        row.post_pad_mins,
+                    );
+                    imminent
+                        || super::windows_overlap(
+                            r_win_start,
+                            r_win_stop,
+                            eff_win_start,
+                            eff_win_stop,
+                        )
+                }
+                // Unknown end time for an untracked in-memory active capture: hold within the next hour,
+                // without blocking events scheduled further into the future.
+                None => eff_win_start <= now_ts.saturating_add(3600),
+            };
+            if blocks_window {
+                return Ok(SportsCaptureDecision::Held {
+                    reason: SportsCaptureHoldReason::BusyTuner {
+                        channel_id: channel_id.to_string(),
+                        conflicting_recording_id: Some(active_id),
+                    },
+                });
+            }
         }
 
         for row in &existing {
             if row.channel_id != channel_id {
                 continue;
             }
-            if super::is_tuner_or_remux_active_status(&row.status) {
+            let (r_win_start, r_win_stop) = super::recording_window(
+                row.start_utc,
+                row.stop_utc,
+                row.pre_pad_mins,
+                row.post_pad_mins,
+            );
+            let overlaps =
+                super::windows_overlap(r_win_start, r_win_stop, eff_win_start, eff_win_stop);
+            if super::is_tuner_or_remux_active_status(&row.status) && (overlaps || imminent) {
                 return Ok(SportsCaptureDecision::Held {
                     reason: SportsCaptureHoldReason::BusyTuner {
                         channel_id: channel_id.to_string(),
@@ -557,47 +591,41 @@ impl LiveTvEngine {
                     },
                 });
             }
-            if row.status == "scheduled" {
-                let (r_win_start, r_win_stop) = super::recording_window(
-                    row.start_utc,
-                    row.stop_utc,
-                    row.pre_pad_mins,
-                    row.post_pad_mins,
-                );
-                if super::windows_overlap(r_win_start, r_win_stop, eff_win_start, eff_win_stop) {
-                    return Ok(SportsCaptureDecision::Held {
-                        reason: SportsCaptureHoldReason::BusyTuner {
-                            channel_id: channel_id.to_string(),
-                            conflicting_recording_id: Some(row.id.clone()),
-                        },
-                    });
-                }
-            }
-        }
-
-        let bound = self
-            .db
-            .list_livetv_channel_bound_streams(channel_id)
-            .await?;
-        let enabled_bound: Vec<_> = bound.into_iter().filter(|b| b.binding.enabled).collect();
-        if !enabled_bound.is_empty() {
-            let mut any_slot_available = false;
-            for b in &enabled_bound {
-                if let Some(src) = self.db.get_livetv_source(&b.stream.source_id).await? {
-                    let max_conns = usize::try_from(src.max_connections.max(1)).unwrap_or(1);
-                    if self.hub().has_available_provider_slot(&src.id, max_conns) {
-                        any_slot_available = true;
-                        break;
-                    }
-                }
-            }
-            if !any_slot_available {
+            if row.status == "scheduled" && overlaps {
                 return Ok(SportsCaptureDecision::Held {
                     reason: SportsCaptureHoldReason::BusyTuner {
                         channel_id: channel_id.to_string(),
-                        conflicting_recording_id: None,
+                        conflicting_recording_id: Some(row.id.clone()),
                     },
                 });
+            }
+        }
+
+        if imminent {
+            let bound = self
+                .db
+                .list_livetv_channel_bound_streams(channel_id)
+                .await?;
+            let enabled_bound: Vec<_> = bound.into_iter().filter(|b| b.binding.enabled).collect();
+            if !enabled_bound.is_empty() {
+                let mut any_slot_available = false;
+                for b in &enabled_bound {
+                    if let Some(src) = self.db.get_livetv_source(&b.stream.source_id).await? {
+                        let max_conns = usize::try_from(src.max_connections.max(1)).unwrap_or(1);
+                        if self.hub().has_available_provider_slot(&src.id, max_conns) {
+                            any_slot_available = true;
+                            break;
+                        }
+                    }
+                }
+                if !any_slot_available {
+                    return Ok(SportsCaptureDecision::Held {
+                        reason: SportsCaptureHoldReason::BusyTuner {
+                            channel_id: channel_id.to_string(),
+                            conflicting_recording_id: None,
+                        },
+                    });
+                }
             }
         }
 
@@ -2447,5 +2475,37 @@ mod tests {
             .unwrap();
         assert!(reauth.is_authorized());
         reopened.shutdown_dvr_tasks().await;
+    }
+
+    #[test]
+    fn is_sports_marker_recording_requires_prefix_and_rev() {
+        let mut row = LiveTvDvrRecordingRow {
+            id: "r1".into(),
+            channel_id: "ch1".into(),
+            channel_name: "Sports".into(),
+            epg_programme_id: None,
+            rule_id: None,
+            title: "Match".into(),
+            subtitle: Some("Team A vs Team B sports: casual note".into()),
+            category: None,
+            kind: "manual".into(),
+            target_kind: "tv".into(),
+            start_utc: 0,
+            stop_utc: 3600,
+            pre_pad_mins: 0,
+            post_pad_mins: 0,
+            status: "scheduled".into(),
+            output_path: None,
+            temp_ts_path: None,
+            bytes_written: 0,
+            error_msg: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert!(!is_sports_marker_recording(&row));
+        row.subtitle = Some("sports:ev1@rev2:full_event".into());
+        assert!(is_sports_marker_recording(&row));
+        row.subtitle = Some("sports:missing-rev".into());
+        assert!(!is_sports_marker_recording(&row));
     }
 }

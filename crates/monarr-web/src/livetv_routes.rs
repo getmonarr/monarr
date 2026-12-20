@@ -95,6 +95,10 @@ pub fn router() -> Router<WebAppState> {
             post(api_livetv_channel_reconnect),
         )
         .route(
+            "/api/v1/livetv/channels/{channel_id}/kick",
+            post(kick_channel),
+        )
+        .route(
             "/api/v1/livetv/channels/{id}/playout",
             get(api_livetv_channel_playout_get)
                 .put(api_livetv_channel_playout_publish)
@@ -352,6 +356,8 @@ struct StreamsPageQuery {
     search: Option<String>,
     #[serde(default)]
     include_stale: bool,
+    #[serde(default)]
+    include_adult: bool,
     #[serde(default = "default_page_limit")]
     limit: usize,
     #[serde(default)]
@@ -656,6 +662,75 @@ async fn api_livetv_channel_reconnect(
     json_control_result(st.control.livetv_session_reconnect(&id).await)
 }
 
+/// Public handler for `POST /api/v1/livetv/channels/{channel_id}/kick` (UI-06).
+/// Disconnects every active client session currently watching `channel_id`.
+pub async fn kick_channel(
+    State(st): State<WebAppState>,
+    AxumPath(channel_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let sessions_val = match st.control.livetv_list_sessions().await {
+        Ok(v) => v,
+        Err(e) => return monarr_err_response(&e),
+    };
+    let mut kicked_count = 0usize;
+    if let Some(clients) = sessions_val.get("clients").and_then(Value::as_array) {
+        for client in clients {
+            if client.get("channel_id").and_then(Value::as_str) == Some(channel_id.as_str()) {
+                if let Some(cid) = client.get("client_session_id").and_then(Value::as_str) {
+                    if let Ok(res) = st.control.livetv_session_kick(cid).await {
+                        if res.get("kicked").and_then(Value::as_bool).unwrap_or(false) {
+                            kicked_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Json(json!({
+        "kicked": kicked_count > 0,
+        "kicked_count": kicked_count,
+        "channel_id": channel_id,
+    }))
+    .into_response()
+}
+
+fn is_adult_label(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("adult")
+        || lower.contains("xxx")
+        || lower.contains("18+")
+        || lower.contains("nsfw")
+        || lower.contains("porn")
+}
+
+fn filter_adult_items(val: &mut Value, fields: &[&str]) {
+    if let Some(arr) = val.get_mut("items").and_then(Value::as_array_mut) {
+        arr.retain(|item| {
+            if item
+                .get("is_adult")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return false;
+            }
+            for f in fields {
+                if item
+                    .get(*f)
+                    .and_then(Value::as_str)
+                    .is_some_and(is_adult_label)
+                {
+                    return false;
+                }
+            }
+            true
+        });
+    }
+}
+
 async fn api_livetv_streams_page(
     State(st): State<WebAppState>,
     Query(mut q): Query<StreamsPageQuery>,
@@ -665,8 +740,17 @@ async fn api_livetv_streams_page(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     q.limit = q.limit.clamp(1, 500);
+    let include_adult = q.include_adult;
     let query_val = serde_json::to_value(&q).unwrap_or_else(|_| json!({}));
-    json_control_result(st.control.livetv_list_streams_page(query_val).await)
+    match st.control.livetv_list_streams_page(query_val).await {
+        Ok(mut val) => {
+            if !include_adult {
+                filter_adult_items(&mut val, &["group_title"]);
+            }
+            Json(val).into_response()
+        }
+        Err(e) => monarr_err_response(&e),
+    }
 }
 
 async fn api_livetv_profiles_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
@@ -1101,15 +1185,23 @@ async fn api_livetv_telemetry_stream(
             let ev = Event::default().event("telemetry").data(init.to_string());
             return Some((Ok::<Event, Infallible>(ev), state));
         }
-        loop {
-            match state.rx.recv().await {
-                Ok(val) => {
-                    let ev = Event::default().event("telemetry").data(val.to_string());
-                    return Some((Ok::<Event, Infallible>(ev), state));
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return None,
+        match state.rx.recv().await {
+            Ok(val) => {
+                let ev = Event::default().event("telemetry").data(val.to_string());
+                Some((Ok::<Event, Infallible>(ev), state))
             }
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                let ev = Event::default().event("resync").data(
+                    json!({
+                        "missed": skipped,
+                        "resync_required": true,
+                        "observed_at": chrono::Utc::now().to_rfc3339(),
+                    })
+                    .to_string(),
+                );
+                Some((Ok::<Event, Infallible>(ev), state))
+            }
+            Err(broadcast::error::RecvError::Closed) => None,
         }
     });
 
@@ -1137,8 +1229,24 @@ async fn api_livetv_vod_mappings(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let query_val = query_map_to_typed_json(params);
-    json_control_result(st.control.livetv_vod_mappings(query_val).await)
+    let mut query_val = query_map_to_typed_json(params);
+    let include_adult = query_val
+        .get("include_adult")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if let Some(obj) = query_val.as_object_mut() {
+        obj.entry("include_adult".to_string())
+            .or_insert(Value::Bool(false));
+    }
+    match st.control.livetv_vod_mappings(query_val).await {
+        Ok(mut val) => {
+            if !include_adult {
+                filter_adult_items(&mut val, &["category_name"]);
+            }
+            Json(val).into_response()
+        }
+        Err(e) => monarr_err_response(&e),
+    }
 }
 
 async fn api_livetv_vod_sync(
@@ -1154,8 +1262,11 @@ async fn api_livetv_vod_sync(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    cache.invalidate_status().await;
-    json_control_result(st.control.livetv_vod_sync(payload).await)
+    let res = st.control.livetv_vod_sync(payload).await;
+    if res.is_ok() {
+        cache.invalidate_status().await;
+    }
+    json_control_result(res)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1222,11 +1333,24 @@ async fn api_livetv_dvr_recordings_list(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(
-        st.control
-            .livetv_dvr_list_recordings(query_map_to_typed_json(params))
-            .await,
-    )
+    let mut query_val = query_map_to_typed_json(params);
+    let include_adult = query_val
+        .get("include_adult")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if let Some(obj) = query_val.as_object_mut() {
+        obj.entry("include_adult".to_string())
+            .or_insert(Value::Bool(false));
+    }
+    match st.control.livetv_dvr_list_recordings(query_val).await {
+        Ok(mut val) => {
+            if !include_adult {
+                filter_adult_items(&mut val, &["category"]);
+            }
+            Json(val).into_response()
+        }
+        Err(e) => monarr_err_response(&e),
+    }
 }
 
 async fn api_livetv_dvr_recordings_schedule(
@@ -1477,6 +1601,8 @@ mod tests {
         publishes: Mutex<Vec<(String, Value)>>,
         guides: Mutex<Vec<(String, Value)>>,
         handoffs: Mutex<Vec<(String, Value)>>,
+        kicked: Mutex<Vec<String>>,
+        telemetry_tx: Mutex<Option<tokio::sync::broadcast::Sender<Value>>>,
     }
 
     #[async_trait]
@@ -1495,6 +1621,56 @@ mod tests {
         }
         async fn patch_config(&self, _patch: Value) -> Result<Value> {
             Ok(json!({}))
+        }
+        async fn livetv_list_sessions(&self) -> Result<Value> {
+            Ok(json!({
+                "clients": [
+                    { "client_session_id": "c-1", "channel_id": "ch-v1" },
+                    { "client_session_id": "c-2", "channel_id": "ch-other" },
+                    { "client_session_id": "c-3", "channel_id": "ch-v1" }
+                ]
+            }))
+        }
+        async fn livetv_session_kick(&self, client_session_id: &str) -> Result<Value> {
+            self.kicked
+                .lock()
+                .unwrap()
+                .push(client_session_id.to_string());
+            Ok(json!({ "kicked": true }))
+        }
+        async fn livetv_list_streams_page(&self, _query: Value) -> Result<Value> {
+            Ok(json!({
+                "items": [
+                    { "id": "s-1", "group_title": "News", "is_adult": false },
+                    { "id": "s-2", "group_title": "Adult XXX", "is_adult": true },
+                    { "id": "s-3", "group_title": "Late 18+ Movies" }
+                ]
+            }))
+        }
+        async fn livetv_vod_mappings(&self, _query: Value) -> Result<Value> {
+            Ok(json!({
+                "items": [
+                    { "id": "m-1", "category_name": "Drama" },
+                    { "id": "m-2", "category_name": "NSFW Clips" }
+                ]
+            }))
+        }
+        async fn livetv_dvr_list_recordings(&self, _query: Value) -> Result<Value> {
+            Ok(json!({
+                "items": [
+                    { "id": "r-1", "category": "Sports" },
+                    { "id": "r-2", "category": "Adult", "is_adult": true }
+                ]
+            }))
+        }
+        async fn livetv_telemetry_subscribe(
+            &self,
+        ) -> Result<tokio::sync::broadcast::Receiver<Value>> {
+            let mut guard = self.telemetry_tx.lock().unwrap();
+            let tx = guard
+                .get_or_insert_with(|| tokio::sync::broadcast::channel(1).0)
+                .clone();
+            Ok(tx.subscribe())
         }
         async fn livetv_playout_get(&self, channel_id: &str) -> Result<Value> {
             Ok(
@@ -1613,5 +1789,117 @@ mod tests {
             .unwrap();
         assert_eq!(resolve_res.status(), StatusCode::OK);
         assert_eq!(ctrl.handoffs.lock().unwrap()[0].1["at_utc"], 1500);
+    }
+
+    #[tokio::test]
+    async fn kick_channel_adult_filter_and_sse_lag_resync_work() {
+        let ctrl = Arc::new(MockPlayoutControl::default());
+        let app = router().with_state(WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("adm-secret")),
+                ..Default::default()
+            },
+            control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+            mcp: None,
+            events: EventBus::default(),
+        });
+
+        // UI-06: kick_channel disconnects only sessions watching the requested channel.
+        let kick_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/livetv/channels/ch-v1/kick")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(kick_res.status(), StatusCode::OK);
+        let kick_json: Value =
+            serde_json::from_slice(&to_bytes(kick_res.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(kick_json["kicked"], true);
+        assert_eq!(kick_json["kicked_count"], 2);
+        assert_eq!(*ctrl.kicked.lock().unwrap(), vec!["c-1", "c-3"]);
+
+        // UI-13: include_adult defaults to false on streams, VOD mappings, and DVR recordings.
+        for (uri, keep_id) in [
+            ("/api/v1/livetv/streams", "s-1"),
+            ("/api/v1/livetv/vod/mappings", "m-1"),
+            ("/api/v1/livetv/dvr/recordings", "r-1"),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, "Bearer adm-secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "uri={uri}");
+            let body: Value =
+                serde_json::from_slice(&to_bytes(res.into_body(), 16 * 1024).await.unwrap())
+                    .unwrap();
+            let items = body["items"].as_array().unwrap();
+            assert_eq!(items.len(), 1, "uri={uri} body={body}");
+            assert_eq!(items[0]["id"], keep_id, "uri={uri}");
+        }
+
+        // include_adult=true passes through all rows.
+        let all_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/livetv/streams?include_adult=true")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let all_body: Value =
+            serde_json::from_slice(&to_bytes(all_res.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(all_body["items"].as_array().unwrap().len(), 3);
+
+        // WEB-P1-06: SSE emits an explicit resync event when the broadcast receiver lags.
+        let sse_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/livetv/telemetry/stream")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sse_res.status(), StatusCode::OK);
+        {
+            let tx = ctrl.telemetry_tx.lock().unwrap().as_ref().unwrap().clone();
+            let _ = tx.send(json!({"seq": 1}));
+            let _ = tx.send(json!({"seq": 2}));
+            let _ = tx.send(json!({"seq": 3}));
+        }
+        use futures::StreamExt;
+        let mut body_stream = sse_res.into_body().into_data_stream();
+        let mut seen = String::new();
+        while let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), body_stream.next()).await
+        {
+            seen.push_str(&String::from_utf8_lossy(&chunk));
+            if seen.contains("event: resync") {
+                break;
+            }
+        }
+        assert!(
+            seen.contains("event: resync") && seen.contains("\"resync_required\":true"),
+            "expected resync SSE event, got: {seen}"
+        );
     }
 }

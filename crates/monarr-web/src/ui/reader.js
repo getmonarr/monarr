@@ -54,7 +54,7 @@ function btn(text, label, className = 'btn sm') {
   return b;
 }
 
-const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 
 let current;
 

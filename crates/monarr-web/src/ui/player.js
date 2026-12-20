@@ -230,8 +230,14 @@ export async function openPlayer({play, file}) {
   const state = window.__monarrPlayback;
   if (!state) throw new Error('Playback is unavailable. Reload the dashboard.');
   if (current) current();
+  const prevFocus = document.activeElement;
   const dialog = element('dialog');
-  dialog.style.cssText = 'border:0;padding:0;background:transparent;color:var(--ink-1);width:min(920px,95vw);margin:auto';
+  dialog.style.border = '0';
+  dialog.style.padding = '0';
+  dialog.style.background = 'transparent';
+  dialog.style.color = 'var(--ink-1)';
+  dialog.style.width = 'min(920px, 95vw)';
+  dialog.style.margin = 'auto';
   dialog.setAttribute('aria-label', 'Media player');
   const card = element('div', 'modal-card wide');
   const head = element('div', 'modal-head');
@@ -240,6 +246,7 @@ export async function openPlayer({play, file}) {
   const modeBadge = element('span', 'badge', 'Probing');
   titleWrap.append(title, modeBadge);
   const close = element('button', 'btn sm', 'Close');
+  close.type = 'button';
   close.onclick = closePlayer;
   head.append(titleWrap, close);
   const body = element('div', 'modal-body');
@@ -264,9 +271,19 @@ export async function openPlayer({play, file}) {
     dispose();
     if (dialog.open) dialog.close();
     dialog.remove();
+    if (prevFocus && typeof prevFocus.focus === 'function' && prevFocus.isConnected) {
+      prevFocus.focus();
+    }
   }
   current = closePlayer;
   dialog.onclose = closePlayer;
+  dialog.onclick = e => {
+    if (e.target !== dialog) return;
+    const r = card.getBoundingClientRect();
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) {
+      closePlayer();
+    }
+  };
   function error(e) {
     if (dialog.open) status.textContent = e?.message || 'Could not play this file.';
   }
@@ -335,13 +352,30 @@ export async function openPlayer({play, file}) {
       modeBadge.textContent = deliveryLabel(negotiation);
 
       const video = element(audioOnly ? 'audio' : 'video');
-      video.style.cssText = 'width:100%;max-height:65dvh;display:block;background:#000';
+      video.style.width = '100%';
+      video.style.maxHeight = '65dvh';
+      video.style.display = 'block';
+      video.style.background = '#000';
       video.controls = true;
       video.playsInline = true;
       const directRevUrl = appendQueryParams(media.direct_play_url, {rev});
       const progressiveRevUrl = appendQueryParams(
         media.progressive_play_url || (base + '/stream?mode=transcode'),
-        {rev, audio: negotiation?.audio_ordinal},
+        {
+          rev,
+          audio: negotiation?.audio_stream_index,
+          audio_stream_index: negotiation?.audio_stream_index,
+          containers: measuredCaps.containers.join(','),
+          video_codecs: measuredCaps.video_codecs.join(','),
+          audio_codecs: measuredCaps.audio_codecs.join(','),
+          max_width: measuredCaps.max_width,
+          max_height: measuredCaps.max_height,
+          max_audio_channels: measuredCaps.max_audio_channels,
+          native_hls: measuredCaps.supports_native_hls,
+          hls_fmp4: measuredCaps.supports_hls_fmp4,
+          mse_hls: measuredCaps.supports_mse_hls,
+          progressive_mp4: measuredCaps.supports_progressive_mp4,
+        },
       );
       const fallback = element('a', 'btn sm', 'Download original');
       fallback.href = directRevUrl;
@@ -598,10 +632,70 @@ export async function openPlayer({play, file}) {
         }
       };
 
+      let activeHlsSessionId = null;
+      let activeHlsIsMse = false;
+      let seekingServer = false;
+      const stopActiveHls = async () => {
+        const sid = activeHlsSessionId;
+        activeHlsSessionId = null;
+        if (sid) await stop(sid);
+      };
+      const isTimeBuffered = t => {
+        const buf = video.buffered;
+        if (!buf || !buf.length) return true;
+        for (let i = 0; i < buf.length; i++) {
+          if (t >= buf.start(i) - 1 && t <= buf.end(i) + 1) return true;
+        }
+        return false;
+      };
+      const handleServerHlsSeek = async () => {
+        if (!activeHlsSessionId || seekingServer || revoked || !active()) return;
+        const targetPos = state.playback_time(video.currentTime);
+        if (!Number.isFinite(targetPos) || targetPos < 0 || isTimeBuffered(video.currentTime)) return;
+        const sid = activeHlsSessionId;
+        seekingServer = true;
+        mseCleanup();
+        status.dataset.failureKind = '';
+        status.textContent = 'Seeking…';
+        try {
+          const updated = await api('/media/hls/sessions/' + encodeURIComponent(sid) + '/seek', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              position_secs: targetPos,
+              revision: rev || undefined,
+            }),
+          });
+          if (!active() || revoked) return;
+          if (updated && typeof updated.session_id === 'string') {
+            activeHlsSessionId = updated.session_id;
+            const nextOffset = typeof updated.position_secs === 'number' && Number.isFinite(updated.position_secs) && updated.position_secs >= 0
+              ? updated.position_secs
+              : targetPos;
+            state.hls_offset(turn, nextOffset);
+            replacingCaptions = tracks.length > 0;
+            syncCaptionsOffset();
+            const masterRevUrl = appendQueryParams(base + '/hls/master.m3u8', {rev});
+            if (activeHlsIsMse) {
+              startMseFmp4(masterRevUrl, nextOffset);
+            } else {
+              video.src = masterRevUrl;
+            }
+          }
+        } catch (e) {
+          if (!checkFatalApiError(e) && active()) error(e);
+        } finally {
+          seekingServer = false;
+        }
+      };
+
       video.ontimeupdate = () => save(false);
       video.onpause = video.onended = () => save();
       video.onseeking = () => {
         renewGrant(false).catch(() => {});
+        if (activeHlsSessionId && !isTimeBuffered(video.currentTime)) {
+          handleServerHlsSeek().catch(() => {});
+        }
       };
       const hide = event => event.persisted ? save() : closePlayer();
       window.addEventListener('pagehide', hide);
@@ -639,6 +733,8 @@ export async function openPlayer({play, file}) {
       let retryingPlayback = false;
       release = () => {
         clearInterval(refresh);
+        activeHlsSessionId = null;
+        seekingServer = false;
         pendingHlsFallback = null;
         retryingPlayback = false;
         mseCleanup();
@@ -749,6 +845,25 @@ export async function openPlayer({play, file}) {
           const appended = new Set();
           let initLoaded = false;
           let playlistUrl = new URL(masterUrl, location.origin).href;
+          const evictBehind = async targetSb => {
+            const cutoff = Math.max(0, (video.currentTime || 0) - 30);
+            if (cutoff <= 0 || !targetSb.buffered || !targetSb.buffered.length || targetSb.updating) return;
+            const rangeStart = targetSb.buffered.start(0);
+            if (rangeStart >= cutoff) return;
+            await new Promise(resolve => {
+              const onEnd = () => {
+                targetSb.removeEventListener('updateend', onEnd);
+                resolve();
+              };
+              targetSb.addEventListener('updateend', onEnd, {once: true});
+              try {
+                targetSb.remove(rangeStart, cutoff);
+              } catch (_) {
+                targetSb.removeEventListener('updateend', onEnd);
+                resolve();
+              }
+            });
+          };
           const appendBytes = (targetSb, buf) => new Promise((resolve, reject) => {
             if (disposed) return resolve();
             const onEnd = () => { cleanupListeners(); resolve(); };
@@ -795,6 +910,8 @@ export async function openPlayer({play, file}) {
                 firstSegment = null;
                 if (disposed || !active()) return;
                 const targetSb = ensureSourceBuffer(null);
+                await evictBehind(targetSb);
+                if (disposed || !active() || revoked) return;
                 await appendBytes(targetSb, segBuf);
                 appended.add(segUrl);
               }
@@ -809,11 +926,14 @@ export async function openPlayer({play, file}) {
               if (checkFatalApiError(e)) return;
               if (active()) {
                 if (!(e instanceof PlaybackApiError) && retryHls()) return;
-                // Fall back to progressive fragmented MP4 stream if MSE segment delivery fails mid-start.
+                // Stop the active HLS session before starting progressive fallback so
+                // a single-slot FFmpeg admission controller does not self-deadlock with 503.
                 pendingHlsFallback = null;
                 retryingPlayback = video.currentTime === 0;
                 modeBadge.textContent = 'Progressive MP4';
                 status.textContent = 'Switching to progressive stream fallback…';
+                await stopActiveHls();
+                if (!active() || revoked) return;
                 video.src = appendQueryParams(progressiveRevUrl, {start: startOffsetSecs || undefined});
               }
             }
@@ -845,7 +965,7 @@ export async function openPlayer({play, file}) {
       const offerDirectEscape = () => {
         if ((!autoHls && !autoProgressive) || triedDirect || !active() || directBtn || revoked) return;
         directBtn = element('button', 'btn sm', 'Try direct play');
-        directBtn.onclick = () => {
+        directBtn.onclick = async () => {
           if (!active() || revoked) return;
           triedDirect = true;
           pendingHlsFallback = null;
@@ -853,6 +973,8 @@ export async function openPlayer({play, file}) {
           directBtn.remove();
           directBtn = null;
           mseCleanup();
+          await stopActiveHls();
+          if (!active() || revoked) return;
           state.direct_source(turn);
           syncCaptionsOffset();
           replacingCaptions = tracks.length > 0;
@@ -939,6 +1061,7 @@ export async function openPlayer({play, file}) {
             if (!state.hls_offset(turn, offset)) {
               throw new Error('Invalid playback session offset.');
             }
+            activeHlsSessionId = stream.session_id;
             // HLS is paced by the server. Resume at the actual media time.
             speed.hidden = speed.disabled = true;
             video.playbackRate = 1;
@@ -946,10 +1069,12 @@ export async function openPlayer({play, file}) {
             syncCaptionsOffset();
             const masterRevUrl = appendQueryParams(stream.master_url, {rev});
             const playMse = () => {
+              activeHlsIsMse = true;
               modeBadge.textContent = 'HLS fMP4 (MSE)';
               startMseFmp4(masterRevUrl, offset);
             };
             const playNative = () => {
+              activeHlsIsMse = false;
               mseCleanup();
               modeBadge.textContent = stream.container === 'fmp4' ? 'HLS fMP4' : 'HLS TS';
               video.src = masterRevUrl;

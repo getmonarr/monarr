@@ -4,9 +4,11 @@
 //! internal session nonce header (injected only for authenticated admin principals) or a short-lived
 //! Vault-HMAC `wt_` watch grant scoped to `(scope, resource_id)`.
 
-use crate::ingest::load_source_secret;
 use crate::ingest::xtream::{build_xc_stream_url, fetch_xc_series_info_json, parse_json_string_id};
-use crate::protocols::auth::{ct_eq_bytes, resolve_effective_stream_profile};
+use crate::ingest::{load_source_secret, sanitize_container_ext};
+use crate::protocols::auth::{
+    ct_eq_bytes, resolve_effective_stream_profile, unauthorized_response,
+};
 use crate::proxy::{ClientConnectMeta, ClientStreamHandle, PassthroughGuard, SubscribeOutcome};
 use crate::LiveTvEngine;
 use axum::body::Body;
@@ -30,12 +32,20 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::LazyLock;
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::io::ReaderStream;
 use tracing::{debug, warn};
 use zeroize::Zeroizing;
+
+/// Bounded concurrency cap for lightweight fMP4 remux ffmpeg subprocesses so concurrent browser
+/// viewers cannot fork-bomb while avoiding deadlock with StreamHub's heavy transcode semaphore.
+static WEB_REMUX_SEM: LazyLock<std::sync::Arc<Semaphore>> =
+    LazyLock::new(|| std::sync::Arc::new(Semaphore::new(4)));
 
 #[derive(Clone)]
 struct WebPlayerState {
@@ -113,10 +123,7 @@ fn authorize_web_watch(
             return Ok(());
         }
     }
-    let mut resp = (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Err(resp)
+    Err(unauthorized_response("unauthorized"))
 }
 
 fn parse_watch_mode(raw: Option<&str>) -> std::result::Result<&'static str, Response> {
@@ -148,7 +155,7 @@ fn map_error_response(err: MonarrError) -> Response {
         MonarrError::NotFound(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
         MonarrError::Parse(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
         MonarrError::Policy(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg).into_response(),
-        other => (StatusCode::BAD_GATEWAY, other.to_string()).into_response(),
+        other => (StatusCode::BAD_GATEWAY, monarr_kernel::redact_error(&other)).into_response(),
     }
 }
 
@@ -169,7 +176,13 @@ async fn watch_channel_handler(
     let channel = match st.engine.db().get_livetv_channel(&id).await {
         Ok(Some(ch)) if ch.enabled => ch,
         Ok(_) => return (StatusCode::NOT_FOUND, "Live TV channel not found").into_response(),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                monarr_kernel::redact_error(&e),
+            )
+                .into_response()
+        }
     };
     let hw_accel = parse_hwaccel_override(None, st.engine.config().hw_accel);
     if let Some(resp) = crate::playout::try_open_playout_stream_response(
@@ -312,7 +325,7 @@ async fn open_live_fmp4_stream(
     mode: &str,
 ) -> Response {
     let hw_accel = parse_hwaccel_override(None, engine.config().hw_accel);
-    let transcode_permit = if mode == "transcode" {
+    let (transcode_permit, remux_permit) = if mode == "transcode" {
         if engine.memory().pressure_level() != MemoryPressureLevel::Normal {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -321,11 +334,27 @@ async fn open_live_fmp4_stream(
                 .into_response();
         }
         match engine.admission().acquire_ffmpeg().await {
-            Ok(p) => Some(p),
+            Ok(p) => (Some(p), None),
             Err(e) => return map_error_response(e),
         }
     } else {
-        None
+        if engine.memory().pressure_level() == MemoryPressureLevel::Hard {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "blocking remux playback under Hard memory pressure",
+            )
+                .into_response();
+        }
+        match std::sync::Arc::clone(&WEB_REMUX_SEM).try_acquire_owned() {
+            Ok(p) => (None, Some(p)),
+            Err(_) => {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "web remux slots saturated; retry shortly",
+                )
+                    .into_response()
+            }
+        }
     };
 
     let profile = match resolve_buffered_ts_profile(engine, channel).await {
@@ -345,9 +374,10 @@ async fn open_live_fmp4_stream(
         priority: 0,
     };
 
+    let ready_timeout = Duration::from_secs(profile.startup_timeout_secs.clamp(2, 60) as u64);
     let handle = match engine
         .hub()
-        .subscribe_channel(channel, &profile, client)
+        .subscribe_channel_ready(channel, &profile, client, ready_timeout)
         .await
     {
         Ok(SubscribeOutcome::Stream(h)) => *h,
@@ -366,6 +396,7 @@ async fn open_live_fmp4_stream(
         &engine.config().ffmpeg_bin,
         &args,
         transcode_permit,
+        remux_permit,
         Fmp4PipeSource::LiveChannel(handle),
     )
 }
@@ -388,12 +419,14 @@ struct Fmp4StreamState {
     _child: Child,
     _feeder: AbortOnDrop,
     _permit: Option<AdmissionPermit>,
+    _remux_permit: Option<OwnedSemaphorePermit>,
 }
 
 fn spawn_ffmpeg_fmp4_response(
     ffmpeg_bin: &str,
     args: &[String],
     permit: Option<AdmissionPermit>,
+    remux_permit: Option<OwnedSemaphorePermit>,
     source: Fmp4PipeSource,
 ) -> Response {
     debug!(
@@ -449,15 +482,15 @@ fn spawn_ffmpeg_fmp4_response(
                     tokio::select! {
                         biased;
                         _ = kick.cancelled() => break,
-                        res = resp.chunk() => {
+                        res = tokio::time::timeout(Duration::from_secs(30), resp.chunk()) => {
                             match res {
-                                Ok(Some(bytes)) => {
+                                Ok(Ok(Some(bytes))) => {
                                     guard.record_bytes(bytes.len() as u64);
                                     if stdin.write_all(&bytes).await.is_err() {
                                         break;
                                     }
                                 }
-                                Ok(None) | Err(_) => break,
+                                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
                             }
                         }
                     }
@@ -472,6 +505,7 @@ fn spawn_ffmpeg_fmp4_response(
         _child: child,
         _feeder: AbortOnDrop(feeder_handle),
         _permit: permit,
+        _remux_permit: remux_permit,
     };
 
     let stream: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, std::io::Error>> + Send>> =
@@ -507,13 +541,10 @@ pub fn find_episode_metadata(
         for ep in arr {
             let matches = parse_json_string_id(ep.get("id")).is_some_and(|id| id == target);
             if matches {
-                let ext = ep
-                    .get("container_extension")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("mkv")
-                    .to_ascii_lowercase();
+                let ext = sanitize_container_ext(
+                    ep.get("container_extension").and_then(Value::as_str),
+                    "mkv",
+                );
                 let title = ep
                     .get("title")
                     .and_then(Value::as_str)
@@ -585,13 +616,7 @@ pub async fn resolve_vod_media(
             if let (Some(ct), Some(nonce)) = (&stream.url_ciphertext, &stream.url_nonce) {
                 let secret = decrypt_livetv_stream_url(engine.vault(), &stream.id, ct, nonce)?;
                 let url_str = monarr_core::SecretString::expose_secret(&secret).to_string();
-                let ext = mapping
-                    .container_ext
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("mp4")
-                    .to_ascii_lowercase();
+                let ext = sanitize_container_ext(mapping.container_ext.as_deref(), "mp4");
                 return Ok(ResolvedVodMedia {
                     title: mapping.title.clone(),
                     source_id: source.id,
@@ -652,13 +677,7 @@ pub async fn resolve_vod_media(
         });
     }
 
-    let ext = mapping
-        .container_ext
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("mp4")
-        .to_ascii_lowercase();
+    let ext = sanitize_container_ext(mapping.container_ext.as_deref(), "mp4");
     let kind = if mapping.vod_kind.eq_ignore_ascii_case("episode") {
         "series"
     } else {
@@ -686,7 +705,7 @@ async fn open_vod_watch_stream(
     let direct_mp4 =
         mode == "remux" && matches!(resolved.container_ext.as_str(), "mp4" | "m4v" | "mov");
 
-    let transcode_permit = if mode == "transcode" {
+    let (transcode_permit, remux_permit) = if mode == "transcode" {
         if engine.memory().pressure_level() != MemoryPressureLevel::Normal {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -695,11 +714,29 @@ async fn open_vod_watch_stream(
                 .into_response();
         }
         match engine.admission().acquire_ffmpeg().await {
-            Ok(p) => Some(p),
+            Ok(p) => (Some(p), None),
             Err(e) => return map_error_response(e),
         }
+    } else if !direct_mp4 {
+        if engine.memory().pressure_level() == MemoryPressureLevel::Hard {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "blocking remux playback under Hard memory pressure",
+            )
+                .into_response();
+        }
+        match std::sync::Arc::clone(&WEB_REMUX_SEM).try_acquire_owned() {
+            Ok(p) => (None, Some(p)),
+            Err(_) => {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "web remux slots saturated; retry shortly",
+                )
+                    .into_response()
+            }
+        }
     } else {
-        None
+        (None, None)
     };
 
     let guard = match engine
@@ -811,6 +848,7 @@ async fn open_vod_watch_stream(
         &engine.config().ffmpeg_bin,
         &args,
         transcode_permit,
+        remux_permit,
         Fmp4PipeSource::VodResponse(resp, guard),
     )
 }
@@ -900,8 +938,8 @@ fn passthrough_byte_stream(
         tokio::select! {
             biased;
             _ = kick.cancelled() => None,
-            chunk = r.chunk() => match chunk {
-                Ok(Some(bytes)) => {
+            chunk = tokio::time::timeout(Duration::from_secs(30), r.chunk()) => match chunk {
+                Ok(Ok(Some(bytes))) => {
                     g.record_bytes(bytes.len() as u64);
                     Some((Ok::<_, std::io::Error>(bytes), (r, g)))
                 }

@@ -14,11 +14,11 @@ use monarr_db::livetv::{
 };
 use monarr_db::Database;
 use monarr_kernel::{
-    build_live_remux_args, build_live_transcode_hls_args, build_live_transcode_ts_args,
     is_ip_blocked, is_restricted_hostname, parse_hwaccel_override, redact_ffmpeg_argv,
-    send_with_ssrf_redirects_with_policy, validate_http_url_with_policy, HttpClientPool,
-    IpScopePolicy, MemoryPressureLevel, MemoryPressureMonitor, SharedAdmissionController,
-    DNS_LOOKUP_TIMEOUT, MAX_SSRF_REDIRECT_HOPS,
+    send_with_ssrf_redirects_with_policy, try_build_live_remux_args,
+    try_build_live_transcode_hls_args, try_build_live_transcode_ts_args,
+    validate_http_url_with_policy, HttpClientPool, IpScopePolicy, MemoryPressureLevel,
+    MemoryPressureMonitor, SharedAdmissionController, DNS_LOOKUP_TIMEOUT, MAX_SSRF_REDIRECT_HOPS,
 };
 use reqwest::{Method, Response};
 use ring::hmac;
@@ -36,10 +36,11 @@ use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const MAX_PROXY_HEAD_BYTES: usize = 16 * 1024;
 const MAX_PROXY_CONNECTIONS: usize = 64;
+const MAX_FFMPEG_STDERR_TAIL: usize = 4096;
 
 /// Events emitted by [`pump_upstream_stream`] into `StreamHub`.
 pub enum PumpEvent {
@@ -348,15 +349,15 @@ async fn handle_proxy_client(
     loop {
         let next = tokio::select! {
             _ = cancel.cancelled() => break,
-            c = resp.chunk() => c,
+            c = tokio::time::timeout(Duration::from_secs(30), resp.chunk()) => c,
         };
         match next {
-            Ok(Some(chunk)) => {
+            Ok(Ok(Some(chunk))) => {
                 if client.write_all(&chunk).await.is_err() {
                     break;
                 }
             }
-            Ok(None) | Err(_) => break,
+            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
         }
     }
     Ok(())
@@ -464,6 +465,15 @@ pub struct ResolvedUpstream {
     pub dial_url: Zeroizing<String>,
     pub allow_private: bool,
     pub user_agent: Option<String>,
+    pub headers: HashMap<String, String>,
+}
+
+impl Drop for ResolvedUpstream {
+    fn drop(&mut self) {
+        for v in self.headers.values_mut() {
+            v.zeroize();
+        }
+    }
 }
 
 /// Resolve the dial URL for a stream without ever persisting plaintext secrets in SQLite:
@@ -476,6 +486,7 @@ pub async fn resolve_stream_upstream(
     stream: &LiveTvStreamRow,
     profile: &LiveTvStreamProfileRow,
 ) -> Result<ResolvedUpstream> {
+    let mut headers = HashMap::new();
     let dial_url = if source.kind.eq_ignore_ascii_case("xtream") || stream.url_ciphertext.is_none()
     {
         let vk = source.vault_secret_key.as_deref().ok_or_else(|| {
@@ -490,6 +501,7 @@ pub async fn resolve_stream_upstream(
                 source.id
             ))
         })?;
+        headers = creds.headers.clone();
         build_xc_stream_url(
             &creds,
             &stream.stream_kind,
@@ -497,6 +509,11 @@ pub async fn resolve_stream_upstream(
             stream.container_ext.as_deref(),
         )?
     } else {
+        if let Some(vk) = source.vault_secret_key.as_deref() {
+            if let Ok(Some(creds)) = load_source_secret(db, vault, vk).await {
+                headers = creds.headers.clone();
+            }
+        }
         let ct = stream.url_ciphertext.as_deref().ok_or_else(|| {
             MonarrError::Config(format!("stream '{}' missing encrypted url", stream.id))
         })?;
@@ -520,6 +537,7 @@ pub async fn resolve_stream_upstream(
         dial_url,
         allow_private: source.allow_private_ip,
         user_agent,
+        headers,
     })
 }
 
@@ -619,7 +637,10 @@ where
                     "blocking ffmpeg_transcode under Soft/Hard memory pressure".into(),
                 ));
             }
-            let _permit = admission.acquire_ffmpeg().await?;
+            let _permit = tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                res = admission.acquire_ffmpeg() => res?,
+            };
             let hw_accel =
                 parse_hwaccel_override(profile.hw_accel_override.as_deref(), cfg.hw_accel);
             if profile.output_format.eq_ignore_ascii_case("hls") {
@@ -628,6 +649,7 @@ where
                     http,
                     data_dir,
                     channel_id,
+                    &profile.id,
                     upstream,
                     hw_accel,
                     &profile.audio_codec,
@@ -668,9 +690,11 @@ async fn open_validated_upstream_response(
     http: &HttpClientPool,
     upstream: &ResolvedUpstream,
     startup_timeout: Duration,
-) -> Result<Response> {
+    cancel: &CancellationToken,
+) -> Result<Option<Response>> {
     let ua = upstream.user_agent.clone();
-    let resp = tokio::time::timeout(
+    let headers = upstream.headers.clone();
+    let connect_fut = tokio::time::timeout(
         startup_timeout,
         send_with_ssrf_redirects_with_policy(
             http,
@@ -679,16 +703,24 @@ async fn open_validated_upstream_response(
             scope_policy(upstream.allow_private),
             true,
             MAX_SSRF_REDIRECT_HOPS,
-            move |mut rb, _| {
+            move |mut rb, is_same_origin| {
                 if let Some(ref u) = ua {
                     rb = rb.header(reqwest::header::USER_AGENT, u.as_str());
+                }
+                if is_same_origin {
+                    for (k, v) in &headers {
+                        rb = rb.header(k.as_str(), v.as_str());
+                    }
                 }
                 rb
             },
         ),
-    )
-    .await
-    .map_err(|_| MonarrError::Network("upstream connect timed out".into()))??;
+    );
+    let resp = tokio::select! {
+        _ = cancel.cancelled() => return Ok(None),
+        res = connect_fut => res
+            .map_err(|_| MonarrError::Network("upstream connect timed out".into()))??,
+    };
 
     if !resp.status().is_success() {
         return Err(MonarrError::Network(format!(
@@ -696,7 +728,7 @@ async fn open_validated_upstream_response(
             resp.status().as_u16()
         )));
     }
-    Ok(resp)
+    Ok(Some(resp))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -715,7 +747,11 @@ async fn pump_direct_ts<F>(
 where
     F: FnMut(PumpEvent) -> bool,
 {
-    let mut resp = open_validated_upstream_response(http, upstream, startup_timeout).await?;
+    let Some(mut resp) =
+        open_validated_upstream_response(http, upstream, startup_timeout, &cancel).await?
+    else {
+        return Ok(());
+    };
 
     // If upstream responded with an HLS playlist despite a non-.m3u8 URL, transparently switch to hls_to_ts.
     let ct = resp
@@ -791,7 +827,8 @@ where
                         return Err(MonarrError::Network("upstream stream closed (EOF)".into()));
                     }
                     Ok(Err(e)) => {
-                        return Err(MonarrError::Network(format!("upstream stream read error: {e}")));
+                        let msg = monarr_kernel::redact_error(&MonarrError::Network(e.to_string()));
+                        return Err(MonarrError::Network(format!("upstream stream read error: {msg}")));
                     }
                     Err(_) => {
                         return Err(MonarrError::Network("upstream stream read timed out (stalled)".into()));
@@ -868,6 +905,7 @@ where
 enum PipeOrHls {
     Pipe(Response, Bytes),
     Hls,
+    Cancelled,
 }
 
 async fn probe_pipe_or_hls(
@@ -876,7 +914,11 @@ async fn probe_pipe_or_hls(
     startup_timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<PipeOrHls> {
-    let mut resp = open_validated_upstream_response(http, upstream, startup_timeout).await?;
+    let Some(mut resp) =
+        open_validated_upstream_response(http, upstream, startup_timeout, cancel).await?
+    else {
+        return Ok(PipeOrHls::Cancelled);
+    };
     let ct = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -887,12 +929,15 @@ async fn probe_pipe_or_hls(
         return Ok(PipeOrHls::Hls);
     }
     let first = tokio::select! {
-        _ = cancel.cancelled() => return Ok(PipeOrHls::Pipe(resp, Bytes::new())),
+        _ = cancel.cancelled() => return Ok(PipeOrHls::Cancelled),
         res = tokio::time::timeout(startup_timeout, resp.chunk()) => {
             match res {
                 Ok(Ok(Some(c))) => c,
                 Ok(Ok(None)) => return Err(MonarrError::Network("upstream stream closed (EOF)".into())),
-                Ok(Err(e)) => return Err(MonarrError::Network(format!("upstream stream read error: {e}"))),
+                Ok(Err(e)) => {
+                    let msg = monarr_kernel::redact_error(&MonarrError::Network(e.to_string()));
+                    return Err(MonarrError::Network(format!("upstream stream read error: {msg}")));
+                }
                 Err(_) => return Err(MonarrError::Network("upstream stream startup timed out".into())),
             }
         }
@@ -925,15 +970,19 @@ where
             "blocking ffmpeg_remux under Hard memory pressure".into(),
         ));
     }
-    let _permit = admission.acquire_ffmpeg().await?;
+    let _permit = tokio::select! {
+        _ = cancel.cancelled() => return Ok(()),
+        res = admission.acquire_ffmpeg() => res?,
+    };
 
     if !force_hls {
         match probe_pipe_or_hls(http, upstream, startup_timeout, &cancel).await? {
+            PipeOrHls::Cancelled => return Ok(()),
             PipeOrHls::Pipe(resp, first) => {
                 if cancel.is_cancelled() {
                     return Ok(());
                 }
-                let args = build_live_remux_args("pipe:0", None, extra_args);
+                let args = try_build_live_remux_args("pipe:0", None, extra_args)?;
                 return pump_ffmpeg_stdout_with_pipe(
                     &cfg.ffmpeg_bin,
                     &args,
@@ -951,11 +1000,11 @@ where
 
     let _proxy = SsrfForwardProxy::start(http.clone(), upstream.allow_private).await?;
     let args = inject_http_proxy_arg(
-        build_live_remux_args(
+        try_build_live_remux_args(
             upstream.dial_url.as_str(),
             upstream.user_agent.as_deref(),
             extra_args,
-        ),
+        )?,
         &_proxy.proxy_url(),
     );
     pump_ffmpeg_stdout_with_pipe(
@@ -989,12 +1038,18 @@ where
 {
     if !force_hls {
         match probe_pipe_or_hls(http, upstream, startup_timeout, &cancel).await? {
+            PipeOrHls::Cancelled => return Ok(()),
             PipeOrHls::Pipe(resp, first) => {
                 if cancel.is_cancelled() {
                     return Ok(());
                 }
-                let args =
-                    build_live_transcode_ts_args("pipe:0", hw_accel, audio_codec, None, extra_args);
+                let args = try_build_live_transcode_ts_args(
+                    "pipe:0",
+                    hw_accel,
+                    audio_codec,
+                    None,
+                    extra_args,
+                )?;
                 return pump_ffmpeg_stdout_with_pipe(
                     &cfg.ffmpeg_bin,
                     &args,
@@ -1012,13 +1067,13 @@ where
 
     let _proxy = SsrfForwardProxy::start(http.clone(), upstream.allow_private).await?;
     let args = inject_http_proxy_arg(
-        build_live_transcode_ts_args(
+        try_build_live_transcode_ts_args(
             upstream.dial_url.as_str(),
             hw_accel,
             audio_codec,
             upstream.user_agent.as_deref(),
             extra_args,
-        ),
+        )?,
         &_proxy.proxy_url(),
     );
     pump_ffmpeg_stdout_with_pipe(
@@ -1033,12 +1088,64 @@ where
     .await
 }
 
+fn spawn_stderr_tail_collector(
+    stderr: Option<tokio::process::ChildStderr>,
+) -> (
+    Arc<std::sync::Mutex<Vec<u8>>>,
+    Option<tokio::task::JoinHandle<()>>,
+) {
+    let tail = Arc::new(std::sync::Mutex::new(Vec::with_capacity(
+        MAX_FFMPEG_STDERR_TAIL,
+    )));
+    let Some(mut err_stream) = stderr else {
+        return (tail, None);
+    };
+    let tail_clone = Arc::clone(&tail);
+    let handle = tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = err_stream.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            if let Ok(mut guard) = tail_clone.lock() {
+                if guard.len() + n > MAX_FFMPEG_STDERR_TAIL {
+                    let drop_n = (guard.len() + n).saturating_sub(MAX_FFMPEG_STDERR_TAIL);
+                    let drain_n = drop_n.min(guard.len());
+                    guard.drain(0..drain_n);
+                }
+                guard.extend_from_slice(&buf[..n]);
+            }
+        }
+    });
+    (tail, Some(handle))
+}
+
+fn format_stderr_tail(tail: &Arc<std::sync::Mutex<Vec<u8>>>) -> String {
+    let bytes = tail.lock().map(|g| g.clone()).unwrap_or_default();
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let clean = monarr_core::redact_url_secrets(text.trim());
+    if clean.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", clean.chars().take(400).collect::<String>())
+    }
+}
+
+async fn kill_and_wait_bounded(child: &mut tokio::process::Child) {
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn pump_ffmpeg_transcode_hls<F>(
     cfg: &LiveTvModuleConfig,
     http: &HttpClientPool,
     data_dir: &Path,
     channel_id: &str,
+    profile_id: &str,
     upstream: &ResolvedUpstream,
     hw_accel: monarr_core::HwAccelMode,
     audio_codec: &str,
@@ -1051,7 +1158,7 @@ async fn pump_ffmpeg_transcode_hls<F>(
 where
     F: FnMut(PumpEvent) -> bool,
 {
-    let hls_dir = LiveHlsDir::create(data_dir, channel_id)?;
+    let hls_dir = LiveHlsDir::create_for_profile(data_dir, channel_id, profile_id)?;
     let out_m3u8 = hls_dir.playlist_path();
 
     let is_hls_url = upstream.dial_url.to_ascii_lowercase().contains(".m3u8");
@@ -1060,6 +1167,7 @@ where
 
     if !is_hls_url {
         match probe_pipe_or_hls(http, upstream, startup_timeout, &cancel).await? {
+            PipeOrHls::Cancelled => return Ok(()),
             PipeOrHls::Pipe(resp, first) => {
                 if cancel.is_cancelled() {
                     return Ok(());
@@ -1071,18 +1179,25 @@ where
     }
 
     let args = if pipe_source.is_some() {
-        build_live_transcode_hls_args("pipe:0", &out_m3u8, hw_accel, audio_codec, None, extra_args)
+        try_build_live_transcode_hls_args(
+            "pipe:0",
+            &out_m3u8,
+            hw_accel,
+            audio_codec,
+            None,
+            extra_args,
+        )?
     } else {
         let proxy = SsrfForwardProxy::start(http.clone(), upstream.allow_private).await?;
         let built = inject_http_proxy_arg(
-            build_live_transcode_hls_args(
+            try_build_live_transcode_hls_args(
                 upstream.dial_url.as_str(),
                 &out_m3u8,
                 hw_accel,
                 audio_codec,
                 upstream.user_agent.as_deref(),
                 extra_args,
-            ),
+            )?,
             &proxy.proxy_url(),
         );
         _proxy = Some(proxy);
@@ -1103,12 +1218,13 @@ where
             Stdio::null()
         })
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     let mut child = cmd
         .spawn()
         .map_err(|e| MonarrError::Internal(format!("spawn ffmpeg failed: {e}")))?;
 
+    let (stderr_tail, stderr_handle) = spawn_stderr_tail_collector(child.stderr.take());
     let feed_cancel = cancel.child_token();
     let feeder_handle = if let Some((resp, first)) = pipe_source {
         let stdin = child
@@ -1126,6 +1242,7 @@ where
     // Poll HLS segment growth at 4 Hz after an initial 200 ms startup delay so `Streaming`
     // transitions promptly without emitting an immediate t=0 zero-byte tick.
     let start_at = tokio::time::Instant::now();
+    let mut saw_output = false;
     let mut sample_tick = tokio::time::interval_at(
         start_at + Duration::from_millis(200),
         Duration::from_millis(250),
@@ -1142,9 +1259,11 @@ where
             biased;
             _ = cancel.cancelled() => {
                 feed_cancel.cancel();
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                kill_and_wait_bounded(&mut child).await;
                 if let Some(h) = feeder_handle {
+                    h.abort();
+                }
+                if let Some(h) = stderr_handle {
                     h.abort();
                 }
                 return Ok(());
@@ -1154,10 +1273,14 @@ where
                 if let Some(h) = feeder_handle {
                     h.abort();
                 }
+                if let Some(h) = stderr_handle {
+                    let _ = tokio::time::timeout(Duration::from_millis(200), h).await;
+                }
+                let diag = format_stderr_tail(&stderr_tail);
                 return match status {
-                    Ok(st) if st.success() => Err(MonarrError::Network("ffmpeg HLS exited (EOF)".into())),
-                    Ok(st) => Err(MonarrError::Network(format!("ffmpeg HLS exited with {st}"))),
-                    Err(e) => Err(MonarrError::Network(format!("ffmpeg HLS wait error: {e}"))),
+                    Ok(st) if st.success() => Err(MonarrError::Network(format!("ffmpeg HLS exited (EOF){diag}"))),
+                    Ok(st) => Err(MonarrError::Network(format!("ffmpeg HLS exited with {st}{diag}"))),
+                    Err(e) => Err(MonarrError::Network(format!("ffmpeg HLS wait error: {e}{diag}"))),
                 };
             }
             _ = sample_tick.tick() => {
@@ -1170,12 +1293,31 @@ where
                     let prev = last_sizes.get(name).copied().unwrap_or(0);
                     delta = delta.saturating_add(sz.saturating_sub(prev));
                 }
+                if delta > 0 {
+                    saw_output = true;
+                }
                 last_sizes = curr;
+                if !saw_output && start_at.elapsed() >= startup_timeout {
+                    feed_cancel.cancel();
+                    kill_and_wait_bounded(&mut child).await;
+                    if let Some(h) = feeder_handle {
+                        h.abort();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = tokio::time::timeout(Duration::from_millis(200), h).await;
+                    }
+                    let diag = format_stderr_tail(&stderr_tail);
+                    return Err(MonarrError::Network(format!(
+                        "ffmpeg HLS startup timed out before producing segments{diag}"
+                    )));
+                }
                 if !on_event(PumpEvent::HlsDiskBytes(delta)) {
                     feed_cancel.cancel();
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    kill_and_wait_bounded(&mut child).await;
                     if let Some(h) = feeder_handle {
+                        h.abort();
+                    }
+                    if let Some(h) = stderr_handle {
                         h.abort();
                     }
                     return Ok(());
@@ -1249,11 +1391,12 @@ where
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| MonarrError::Internal(format!("spawn ffmpeg failed: {e}")))?;
 
+    let (stderr_tail, stderr_handle) = spawn_stderr_tail_collector(child.stderr.take());
     let mut stdout = child
         .stdout
         .take()
@@ -1282,9 +1425,11 @@ where
         tokio::select! {
             _ = cancel.cancelled() => {
                 feed_cancel.cancel();
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                kill_and_wait_bounded(&mut child).await;
                 if let Some(h) = feeder_handle {
+                    h.abort();
+                }
+                if let Some(h) = stderr_handle {
                     h.abort();
                 }
                 return Ok(());
@@ -1300,11 +1445,15 @@ where
                             });
                         }
                         feed_cancel.cancel();
-                        let _ = child.wait().await;
+                        let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
                         if let Some(h) = feeder_handle {
                             h.abort();
                         }
-                        return Err(MonarrError::Network("ffmpeg pipe reached EOF".into()));
+                        if let Some(h) = stderr_handle {
+                            let _ = tokio::time::timeout(Duration::from_millis(200), h).await;
+                        }
+                        let diag = format_stderr_tail(&stderr_tail);
+                        return Err(MonarrError::Network(format!("ffmpeg pipe reached EOF{diag}")));
                     }
                     Ok(Ok(n)) => {
                         first = false;
@@ -1315,9 +1464,11 @@ where
                                 pmt: framer.latest_pmt().cloned(),
                             }) {
                                 feed_cancel.cancel();
-                                let _ = child.kill().await;
-                                let _ = child.wait().await;
+                                kill_and_wait_bounded(&mut child).await;
                                 if let Some(h) = feeder_handle {
+                                    h.abort();
+                                }
+                                if let Some(h) = stderr_handle {
                                     h.abort();
                                 }
                                 return Ok(());
@@ -1326,21 +1477,27 @@ where
                     }
                     Ok(Err(e)) => {
                         feed_cancel.cancel();
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
+                        kill_and_wait_bounded(&mut child).await;
                         if let Some(h) = feeder_handle {
                             h.abort();
                         }
-                        return Err(MonarrError::Network(format!("ffmpeg stdout read error: {e}")));
+                        if let Some(h) = stderr_handle {
+                            let _ = tokio::time::timeout(Duration::from_millis(200), h).await;
+                        }
+                        let diag = format_stderr_tail(&stderr_tail);
+                        return Err(MonarrError::Network(format!("ffmpeg stdout read error: {e}{diag}")));
                     }
                     Err(_) => {
                         feed_cancel.cancel();
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
+                        kill_and_wait_bounded(&mut child).await;
                         if let Some(h) = feeder_handle {
                             h.abort();
                         }
-                        return Err(MonarrError::Network("ffmpeg stdout read timed out".into()));
+                        if let Some(h) = stderr_handle {
+                            let _ = tokio::time::timeout(Duration::from_millis(200), h).await;
+                        }
+                        let diag = format_stderr_tail(&stderr_tail);
+                        return Err(MonarrError::Network(format!("ffmpeg stdout read timed out{diag}")));
                     }
                 }
             }
@@ -1504,7 +1661,7 @@ mod tests {
 
     #[tokio::test]
     async fn inject_http_proxy_arg_sets_proxy_and_safe_protocol_whitelist() {
-        let base = build_live_remux_args("https://example.com/live.m3u8", None, &[]);
+        let base = try_build_live_remux_args("https://example.com/live.m3u8", None, &[]).unwrap();
         let injected = inject_http_proxy_arg(base, "http://127.0.0.1:45678");
         let idx_proxy = injected
             .iter()
@@ -1550,6 +1707,7 @@ mod tests {
             dial_url: Zeroizing::new(format!("http://{addr}/live.ts")),
             allow_private: true,
             user_agent: None,
+            headers: HashMap::new(),
         };
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
@@ -1613,6 +1771,7 @@ mod tests {
             dial_url: Zeroizing::new("http://127.0.0.1:9999/live.m3u8".into()),
             allow_private: true,
             user_agent: None,
+            headers: HashMap::new(),
         };
         let cancel = CancellationToken::new();
         let mut events: Vec<u64> = Vec::new();
@@ -1623,6 +1782,7 @@ mod tests {
                 &http,
                 dir.path(),
                 "ch-unit-hls",
+                "prof-unit",
                 &upstream,
                 monarr_core::HwAccelMode::None,
                 "aac",
@@ -1650,7 +1810,12 @@ mod tests {
             "expected >= 4096 HlsDiskBytes, got {events:?}"
         );
         assert!(
-            !crate::proxy::live_hls::hls_dir_for_channel(dir.path(), "ch-unit-hls").exists(),
+            !crate::proxy::live_hls::hls_dir_for_channel_profile(
+                dir.path(),
+                "ch-unit-hls",
+                "prof-unit"
+            )
+            .exists(),
             "LiveHlsDir drop must unlink channel HLS directory on stop"
         );
     }

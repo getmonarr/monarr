@@ -20,6 +20,17 @@ pub const DEFAULT_MAX_HLS_SESSION_BYTES: u64 = 128 * 1024 * 1024;
 /// Conservative per-session HLS disk cap (`64 MiB`) for constrained NAS targets.
 pub const DEFAULT_NAS_MAX_HLS_SESSION_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Maximum time an in-flight seek session may stay in `seeking = true` before defense-in-depth expiry.
+const SEEK_MAX_DURATION: Duration = Duration::from_secs(30);
+
+/// Return the recommended per-session HLS disk budget given an optional container memory limit.
+pub const fn recommended_hls_session_bytes(memory_budget_bytes: Option<u64>) -> u64 {
+    match memory_budget_bytes {
+        Some(limit) if limit <= 512 * 1024 * 1024 => DEFAULT_NAS_MAX_HLS_SESSION_BYTES,
+        _ => DEFAULT_MAX_HLS_SESSION_BYTES,
+    }
+}
+
 static ACTIVE_HLS_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
 fn active_hls_dirs() -> &'static Mutex<HashSet<PathBuf>> {
@@ -332,6 +343,52 @@ impl Drop for PendingSpawnGuard {
     }
 }
 
+struct SeekSessionGuard {
+    inner: Arc<HlsManagerInner>,
+    key: (String, String),
+    session_id: String,
+    armed: bool,
+}
+
+impl SeekSessionGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SeekSessionGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let removed = {
+            let Ok(mut guard) = self.inner.state.lock() else {
+                return;
+            };
+            let Some(cur) = guard.sessions.get_mut(&self.key) else {
+                return;
+            };
+            if cur.session_id != self.session_id {
+                return;
+            }
+            if cur.child.is_none() {
+                guard.sessions.remove(&self.key)
+            } else {
+                cur.seeking = false;
+                None
+            }
+        };
+        if let Some(session) = removed {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(cleanup_sessions_async(vec![session]));
+            } else {
+                cleanup_sessions_sync(vec![session]);
+            }
+        }
+    }
+}
+
 impl Drop for HlsManagerInner {
     fn drop(&mut self) {
         let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
@@ -605,9 +662,11 @@ impl HlsSessionManager {
                     }
                 }
             }
-            if crashed
-                || (!s.seeking && now.saturating_duration_since(s.last_accessed) >= idle_timeout)
-            {
+            let idle_expired =
+                !s.seeking && now.saturating_duration_since(s.last_accessed) >= idle_timeout;
+            let seek_expired =
+                s.seeking && now.saturating_duration_since(s.last_accessed) >= SEEK_MAX_DURATION;
+            if crashed || idle_expired || seek_expired {
                 expired_keys.push(k.clone());
             }
         }
@@ -655,24 +714,26 @@ impl HlsSessionManager {
         // admission permit and cache the result for this configured executable.
         if input.is_some() && self.inner.ffmpeg_prefix_args.is_empty() {
             if let Some(re) = args.iter().position(|arg| arg == "-re") {
-                let native = self
-                    .inner
-                    .native_burst
-                    .get_or_init(|| async {
-                        let mut probe = Command::new(&self.inner.ffmpeg_bin);
-                        probe
-                            .args(["-nostdin", "-readrate_initial_burst", "1", "-version"])
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .kill_on_drop(true);
-                        matches!(
-                            tokio::time::timeout(Duration::from_secs(1), probe.status()).await,
-                            Ok(Ok(status)) if status.success()
-                        )
-                    })
-                    .await;
-                pace_hls_start(&mut args, re, *native);
+                let native = if let Some(&cached) = self.inner.native_burst.get() {
+                    cached
+                } else {
+                    let mut probe = Command::new(&self.inner.ffmpeg_bin);
+                    probe
+                        .args(["-nostdin", "-readrate_initial_burst", "1", "-version"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .kill_on_drop(true);
+                    match tokio::time::timeout(Duration::from_secs(1), probe.status()).await {
+                        Ok(Ok(status)) => {
+                            let ok = status.success();
+                            let _ = self.inner.native_burst.set(ok);
+                            ok
+                        }
+                        _ => false,
+                    }
+                };
+                pace_hls_start(&mut args, re, native);
             }
         }
         let mut cmd = Command::new(&self.inner.ffmpeg_bin);
@@ -984,7 +1045,9 @@ impl HlsSessionManager {
             );
 
             if let Some(existing) = guard.sessions.get_mut(&key) {
-                if existing.seeking && existing.revision.as_deref() == revision {
+                let same_variant =
+                    variant_key.is_none_or(|vk| existing.variant_key.as_deref() == Some(vk));
+                if existing.seeking && existing.revision.as_deref() == revision && same_variant {
                     discarded.push(candidate);
                     (
                         Err(HlsError::CapacityExceeded {
@@ -993,6 +1056,7 @@ impl HlsSessionManager {
                         discarded,
                     )
                 } else if existing.revision.as_deref() == revision
+                    && same_variant
                     && Self::is_child_alive(&mut existing.child)
                 {
                     existing.last_accessed = now_commit;
@@ -1413,7 +1477,7 @@ impl HlsSessionManager {
         }
         let now = Instant::now();
         let has_admission = self.inner.admission.is_some();
-        let (target_info, to_cleanup, retired_child, mut pending_guard) = {
+        let (target_info, to_cleanup, retired_child, mut seek_guard) = {
             let mut guard = self
                 .inner
                 .state
@@ -1458,27 +1522,32 @@ impl HlsSessionManager {
                     None,
                 ),
                 Some((key, true, media_file_id, current, false)) => {
-                    if has_admission {
-                        let retired = if let Some(s) = guard.sessions.get_mut(&key) {
-                            s.seeking = true;
-                            s.last_accessed = now;
+                    // Mark `seeking` uniformly regardless of `has_admission` so concurrent
+                    // seeks never race past `max_sessions`. Do not increment `pending_spawns`
+                    // because this session already occupies its slot in `guard.sessions`.
+                    let retired = if let Some(s) = guard.sessions.get_mut(&key) {
+                        s.seeking = true;
+                        s.last_accessed = now;
+                        if has_admission {
                             s.child.take()
                         } else {
                             None
-                        };
-                        guard.pending_spawns += 1;
-                        (
-                            Ok((key, media_file_id, current)),
-                            expired,
-                            retired,
-                            Some(PendingSpawnGuard {
-                                inner: Arc::clone(&self.inner),
-                                active: true,
-                            }),
-                        )
+                        }
                     } else {
-                        (Ok((key, media_file_id, current)), expired, None, None)
-                    }
+                        None
+                    };
+                    let sg = SeekSessionGuard {
+                        inner: Arc::clone(&self.inner),
+                        key: key.clone(),
+                        session_id: session_id.to_string(),
+                        armed: true,
+                    };
+                    (
+                        Ok((key, media_file_id, current)),
+                        expired,
+                        retired,
+                        Some(sg),
+                    )
                 }
             }
         };
@@ -1495,10 +1564,10 @@ impl HlsSessionManager {
         let permit = match self.acquire_ffmpeg_permit().await {
             Ok(permit) => permit,
             Err(err) => {
-                if has_admission {
-                    self.abort_seek_locked(&key, session_id, &mut pending_guard)
-                        .await;
+                if let Some(sg) = seek_guard.as_mut() {
+                    sg.disarm();
                 }
+                self.abort_seek_locked(&key, session_id).await;
                 return Err(err);
             }
         };
@@ -1510,10 +1579,10 @@ impl HlsSessionManager {
         {
             Ok(spawned) => spawned,
             Err(err) => {
-                if has_admission {
-                    self.abort_seek_locked(&key, session_id, &mut pending_guard)
-                        .await;
+                if let Some(sg) = seek_guard.as_mut() {
+                    sg.disarm();
                 }
+                self.abort_seek_locked(&key, session_id).await;
                 return Err(err);
             }
         };
@@ -1540,8 +1609,8 @@ impl HlsSessionManager {
                 .state
                 .lock()
                 .map_err(|_| HlsError::Io("HLS session lock poisoned".into()))?;
-            if let Some(pg) = pending_guard.as_mut() {
-                pg.disarm_locked(&mut guard);
+            if let Some(sg) = seek_guard.as_mut() {
+                sg.disarm();
             }
             let mut discarded = Self::drain_expired_locked(
                 &mut guard.sessions,
@@ -1579,26 +1648,21 @@ impl HlsSessionManager {
         res
     }
 
-    async fn abort_seek_locked(
-        &self,
-        key: &(String, String),
-        session_id: &str,
-        pending_guard: &mut Option<PendingSpawnGuard>,
-    ) {
+    async fn abort_seek_locked(&self, key: &(String, String), session_id: &str) {
         let removed = {
             let Ok(mut guard) = self.inner.state.lock() else {
                 return;
             };
-            if let Some(pg) = pending_guard.as_mut() {
-                pg.disarm_locked(&mut guard);
+            let Some(cur) = guard.sessions.get_mut(key) else {
+                return;
+            };
+            if cur.session_id != session_id {
+                return;
             }
-            if guard
-                .sessions
-                .get(key)
-                .is_some_and(|s| s.session_id == session_id)
-            {
+            if cur.child.is_none() {
                 guard.sessions.remove(key)
             } else {
+                cur.seeking = false;
                 None
             }
         };
@@ -1774,6 +1838,7 @@ impl HlsSessionManager {
     /// Clean up stale `monarr-hls-*` orphan directories in `base_dir` left behind by crashed
     /// processes or dead PIDs while preserving live active session directories.
     pub async fn cleanup_orphan_dirs(&self) -> usize {
+        let inner = Arc::clone(&self.inner);
         let base_dir = self.inner.base_dir.clone();
         let local_active: HashSet<PathBuf> = {
             let Ok(guard) = self.inner.state.lock() else {
@@ -1785,10 +1850,6 @@ impl HlsSessionManager {
             let Ok(entries) = std::fs::read_dir(&base_dir) else {
                 return 0;
             };
-            let global_active: HashSet<PathBuf> = active_hls_dirs()
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
             let my_pid = std::process::id();
             let mut removed = 0usize;
             for ent in entries.flatten() {
@@ -1800,15 +1861,35 @@ impl HlsSessionManager {
                 if !name.starts_with("monarr-hls-") {
                     continue;
                 }
-                if local_active.contains(&path) || global_active.contains(&path) {
+                if local_active.contains(&path) {
                     continue;
                 }
-                let stale = match parse_hls_dir_pid(&name) {
-                    Some(pid) if pid == my_pid => true,
-                    Some(pid) => !is_pid_alive(pid),
+                let stale = match parse_hls_dir_pid_and_seq(&name) {
+                    Some((pid, _)) if pid == my_pid => true,
+                    Some((pid, _)) => !is_pid_alive(pid),
                     None => true,
                 };
-                if stale && std::fs::remove_dir_all(&path).is_ok() {
+                if !stale {
+                    continue;
+                }
+                // Re-check both local session state and global active dirs immediately before removal
+                // (every live spawn registers in `active_hls_dirs()` before `create_dir_all`).
+                let still_local = inner
+                    .state
+                    .lock()
+                    .map(|g| g.sessions.values().any(|s| s.dir == path))
+                    .unwrap_or(true);
+                if still_local {
+                    continue;
+                }
+                let still_global = active_hls_dirs()
+                    .lock()
+                    .map(|g| g.contains(&path))
+                    .unwrap_or(true);
+                if still_global {
+                    continue;
+                }
+                if std::fs::remove_dir_all(&path).is_ok() {
                     removed += 1;
                 }
             }
@@ -1849,10 +1930,12 @@ impl HlsSessionManager {
     }
 }
 
-fn parse_hls_dir_pid(name: &str) -> Option<u32> {
+fn parse_hls_dir_pid_and_seq(name: &str) -> Option<(u32, u64)> {
     let rest = name.strip_prefix("monarr-hls-")?;
-    let (pid_part, _) = rest.split_once('-')?;
-    pid_part.parse::<u32>().ok()
+    let (pid_part, seq_part) = rest.split_once('-')?;
+    let pid = pid_part.parse::<u32>().ok()?;
+    let seq = seq_part.parse::<u64>().ok()?;
+    Some((pid, seq))
 }
 
 fn is_pid_alive(pid: u32) -> bool {
@@ -3216,6 +3299,203 @@ mod tests {
         assert!(!old_seg.exists());
         assert!(active_seg.exists());
 
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn seek_session_cancellation_cleans_up_seeking_state_and_releases_hold() {
+        let base = tempdir().unwrap();
+        let adm = SharedAdmissionController::new(
+            &monarr_kernel::memory::ContainerMemoryBudget::from_cgroup_limit(Some(
+                1024 * monarr_kernel::memory::MIB,
+            )),
+        );
+        // Slow `-readrate_initial_burst` probe makes `seek_verified_session_for_user`
+        // reliably yield mid-await inside `spawn_session_dir_and_child` after setting `s.seeking = true`.
+        let bin = base.path().join("slow-probe-ffmpeg.sh");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\nif [ \"$2\" = \"-readrate_initial_burst\" ]; then sleep 0.5; exit 0; fi\nexec sleep 30\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bin, perms).unwrap();
+        }
+        let mgr = HlsSessionManager::with_base_dir(
+            bin.to_string_lossy().to_string(),
+            1,
+            Duration::from_secs(60),
+            base.path(),
+        )
+        .with_admission(adm);
+
+        let rev_file1 = base.path().join("in1.mkv");
+        std::fs::write(&rev_file1, b"abc").unwrap();
+        let fd1 = std::fs::File::open(&rev_file1).unwrap();
+        // Initial start has no `-re`, so it skips the slow probe and launches fast.
+        let s1 = mgr
+            .start_or_reuse_verified_for_user("alice", "mf1", "rev1", fd1, |_| vec![])
+            .await
+            .unwrap();
+        assert_eq!(mgr.active_count().await, 1);
+        assert!(mgr.retention_stream_hold());
+
+        // Seek includes `-re`, so it yields mid-await on the 0.5s probe while `s.seeking = true`.
+        let fd2 = std::fs::File::open(&rev_file1).unwrap();
+        let seek_fut = mgr.seek_verified_session_for_user(
+            "alice",
+            &s1.session_id,
+            42.0,
+            "rev1",
+            fd2,
+            |_, _, _| vec!["-re".into(), "out.m3u8".into()],
+        );
+        let cancelled = tokio::select! {
+            _ = seek_fut => false,
+            _ = tokio::time::sleep(Duration::from_millis(50)) => true,
+        };
+        assert!(cancelled, "expected seek future to be dropped mid-await");
+        // SeekSessionGuard drops synchronously; allow background reap to drop the admission permit.
+        assert_eq!(mgr.active_count().await, 0);
+        assert!(!mgr.retention_stream_hold());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let fd3 = std::fs::File::open(&rev_file1).unwrap();
+        let s2 = mgr
+            .start_or_reuse_verified_for_user("alice", "mf1", "rev1", fd3, |_| vec![])
+            .await
+            .expect("fresh start after cancelled seek must succeed");
+        assert!(!s2.reused);
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_variant_start_never_returns_mismatched_variant() {
+        let base = tempdir().unwrap();
+        let in_file = base.path().join("v.mkv");
+        std::fs::write(&in_file, b"abc").unwrap();
+        let mgr = HlsSessionManager::with_command_and_base_dir(
+            "sh",
+            vec!["-c".into(), "sleep 0.05; exec sleep 30".into()],
+            2,
+            Duration::from_secs(60),
+            base.path(),
+        );
+        let fd_a = std::fs::File::open(&in_file).unwrap();
+        let fd_b = std::fs::File::open(&in_file).unwrap();
+        let (res_a, res_b) = tokio::join!(
+            mgr.start_or_reuse_verified_variant_at_for_user(
+                "alice",
+                "mf-var",
+                0.0,
+                "rev1",
+                Some("hls_ts:a0"),
+                fd_a,
+                |_| vec![],
+            ),
+            mgr.start_or_reuse_verified_variant_at_for_user(
+                "alice",
+                "mf-var",
+                0.0,
+                "rev1",
+                Some("hls_fmp4:a1"),
+                fd_b,
+                |_| vec![],
+            )
+        );
+        let a = res_a.unwrap();
+        let b = res_b.unwrap();
+        assert!(
+            !(a.reused && b.reused),
+            "both concurrent different-variant starts must not claim reuse"
+        );
+        assert_ne!(
+            a.session_id, b.session_id,
+            "concurrent starts with different variants must never return the same session_id"
+        );
+        let sessions = mgr.list_sessions_for_user("alice").await;
+        assert_eq!(sessions.len(), 1);
+        let active_variant = mgr
+            .session_variant_for_user("alice", &sessions[0].session_id)
+            .await;
+        assert!(
+            matches!(
+                active_variant.as_deref(),
+                Some("hls_ts:a0") | Some("hls_fmp4:a1")
+            ),
+            "unexpected variant: {active_variant:?}"
+        );
+        mgr.shutdown_all().await;
+    }
+
+    #[test]
+    fn recommended_hls_session_bytes_uses_nas_cap_when_constrained() {
+        assert_eq!(
+            recommended_hls_session_bytes(Some(256 * 1024 * 1024)),
+            DEFAULT_NAS_MAX_HLS_SESSION_BYTES
+        );
+        assert_eq!(
+            recommended_hls_session_bytes(Some(512 * 1024 * 1024)),
+            DEFAULT_NAS_MAX_HLS_SESSION_BYTES
+        );
+        assert_eq!(
+            recommended_hls_session_bytes(Some(2 * 1024 * 1024 * 1024)),
+            DEFAULT_MAX_HLS_SESSION_BYTES
+        );
+        assert_eq!(
+            recommended_hls_session_bytes(None),
+            DEFAULT_MAX_HLS_SESSION_BYTES
+        );
+    }
+
+    #[tokio::test]
+    async fn native_burst_probe_timeout_does_not_latch_false() {
+        let base = tempdir().unwrap();
+        let marker = base.path().join("probe_once");
+        let bin = base.path().join("mock-ffmpeg.sh");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-nostdin\" ] && [ \"$2\" = \"-readrate_initial_burst\" ]; then\n  if [ ! -f \"{}\" ]; then\n    : > \"{}\"\n    sleep 2\n  fi\n  exit 0\nfi\nexec sleep 30\n",
+            marker.display(),
+            marker.display()
+        );
+        std::fs::write(&bin, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bin, perms).unwrap();
+        }
+        let in_file = base.path().join("src.mkv");
+        std::fs::write(&in_file, b"abc").unwrap();
+
+        let mgr = HlsSessionManager::with_base_dir(
+            bin.to_string_lossy().to_string(),
+            2,
+            Duration::from_secs(60),
+            base.path(),
+        );
+        // First launch times out on the 1s probe -> must NOT latch `OnceCell` to false.
+        let fd1 = std::fs::File::open(&in_file).unwrap();
+        mgr.start_or_reuse_verified_for_user("alice", "mf-p1", "rev1", fd1, |_| {
+            vec!["-re".into(), "out.m3u8".into()]
+        })
+        .await
+        .unwrap();
+        assert!(mgr.inner.native_burst.get().is_none());
+
+        // Second launch completes the probe cleanly -> latches true!
+        let fd2 = std::fs::File::open(&in_file).unwrap();
+        mgr.start_or_reuse_verified_for_user("bob", "mf-p2", "rev2", fd2, |_| {
+            vec!["-re".into(), "out.m3u8".into()]
+        })
+        .await
+        .unwrap();
+        assert_eq!(mgr.inner.native_burst.get(), Some(&true));
         mgr.shutdown_all().await;
     }
 }

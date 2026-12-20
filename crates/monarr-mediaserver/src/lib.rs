@@ -30,8 +30,8 @@ use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
@@ -83,19 +83,30 @@ fn default_vaapi_device_from_env() -> String {
 
 type FeedAccessPolicy = Arc<dyn Fn() -> Option<Vec<PathBuf>> + Send + Sync>;
 
+const KV_JELLYFIN_SERVER_ID: &str = "mediaserver.jellyfin.server_id.v1";
+const DEFAULT_JELLYFIN_ITEMS_LIMIT: usize = 100;
+const MAX_JELLYFIN_ITEMS_LIMIT: usize = 500;
+
+struct LiveMediaState {
+    cfg: MediaServerConfig,
+    allowed_media_roots: Arc<Vec<PathBuf>>,
+}
+
 #[derive(Clone)]
 pub struct MediaServerEngine {
-    cfg: MediaServerConfig,
+    live: Arc<RwLock<LiveMediaState>>,
+    policy_epoch: Arc<AtomicU64>,
+    jellyfin_server_id: Arc<tokio::sync::OnceCell<String>>,
     db: Database,
     http: reqwest::Client,
     hls: Arc<HlsSessionManager>,
     playback_readers: Arc<AtomicUsize>,
     auth_tokens: Arc<HashMap<String, Option<String>>>,
     allow_anonymous: bool,
-    allowed_media_roots: Arc<Vec<PathBuf>>,
     feed_access_policy: Option<FeedAccessPolicy>,
     trusted_internal_headers: Arc<Vec<(String, String)>>,
     vaapi_device: String,
+    hw_sw_fallback: bool,
     admission: Option<SharedAdmissionController>,
     reader_fallback_sem: Arc<tokio::sync::Semaphore>,
     reader_pages: Option<reader::ReaderPagesConfig>,
@@ -152,6 +163,10 @@ struct StreamQuery {
     #[serde(default)]
     audio: Option<usize>,
     #[serde(default)]
+    audio_stream_index: Option<usize>,
+    #[serde(default)]
+    audio_ordinal: Option<usize>,
+    #[serde(default)]
     containers: Option<String>,
     #[serde(default)]
     video_codecs: Option<String>,
@@ -207,6 +222,10 @@ pub struct MediaInfoQuery {
     pub allow_video_transcode: Option<bool>,
     #[serde(default)]
     pub audio: Option<usize>,
+    #[serde(default)]
+    pub audio_stream_index: Option<usize>,
+    #[serde(default)]
+    pub audio_ordinal: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -262,6 +281,10 @@ pub struct JellyfinPlayingProgress {
 #[derive(Debug, Deserialize)]
 pub struct ItemsQuery {
     pub kind: Option<String>,
+    #[serde(default, alias = "ParentId", alias = "parentId")]
+    pub parent_id: Option<String>,
+    #[serde(default, alias = "IncludeItemTypes", alias = "includeItemTypes")]
+    pub include_item_types: Option<String>,
     #[serde(default, alias = "StartIndex", alias = "startIndex")]
     pub start_index: Option<usize>,
     #[serde(default, alias = "Limit")]
@@ -316,21 +339,122 @@ impl MediaServerEngine {
         let hls = Arc::new(hls_mgr);
         let http = HttpClientPool::shared().no_redirect_lan_safe().clone();
         Self {
-            cfg,
+            live: Arc::new(RwLock::new(LiveMediaState {
+                cfg,
+                allowed_media_roots: Arc::new(Vec::new()),
+            })),
+            policy_epoch: Arc::new(AtomicU64::new(0)),
+            jellyfin_server_id: Arc::new(tokio::sync::OnceCell::new()),
             db,
             http,
             hls,
             playback_readers: Arc::new(AtomicUsize::new(0)),
             auth_tokens: Arc::new(HashMap::new()),
             allow_anonymous: false,
-            allowed_media_roots: Arc::new(Vec::new()),
             feed_access_policy: None,
             trusted_internal_headers: Arc::new(Vec::new()),
             vaapi_device: default_vaapi_device_from_env(),
+            hw_sw_fallback: false,
             admission,
             reader_fallback_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             reader_pages: None,
         }
+    }
+
+    /// Snapshot the live [`MediaServerConfig`] without blocking async locks.
+    pub fn current_config(&self) -> MediaServerConfig {
+        self.live
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .cfg
+            .clone()
+    }
+
+    /// Snapshot the live allowed media roots without blocking async locks.
+    pub fn current_allowed_media_roots(&self) -> Arc<Vec<PathBuf>> {
+        Arc::clone(
+            &self
+                .live
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .allowed_media_roots,
+        )
+    }
+
+    /// Return the monotonic policy epoch bumped on live config/root updates.
+    pub fn policy_epoch(&self) -> u64 {
+        self.policy_epoch.load(Ordering::Acquire)
+    }
+
+    /// Bump the in-memory policy epoch so active `PlaybackReader` instances re-verify immediately.
+    pub fn bump_policy_epoch(&self) {
+        self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Atomically update runtime [`MediaServerConfig`] across all engine clones.
+    pub fn update_config(&self, cfg: MediaServerConfig) {
+        {
+            let mut guard = self.live.write().unwrap_or_else(|e| e.into_inner());
+            guard.cfg = cfg;
+        }
+        self.bump_policy_epoch();
+    }
+
+    /// Atomically update runtime allowed media roots across all engine clones.
+    pub fn update_allowed_media_roots(&self, roots: Vec<PathBuf>) {
+        let filtered: Vec<PathBuf> = roots
+            .into_iter()
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+        {
+            let mut guard = self.live.write().unwrap_or_else(|e| e.into_inner());
+            guard.allowed_media_roots = Arc::new(filtered);
+        }
+        self.bump_policy_epoch();
+    }
+
+    /// Atomically update both runtime config and allowed media roots across all engine clones.
+    pub fn update_live_state(&self, cfg: MediaServerConfig, roots: Vec<PathBuf>) {
+        let filtered: Vec<PathBuf> = roots
+            .into_iter()
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+        {
+            let mut guard = self.live.write().unwrap_or_else(|e| e.into_inner());
+            guard.cfg = cfg;
+            guard.allowed_media_roots = Arc::new(filtered);
+        }
+        self.bump_policy_epoch();
+    }
+
+    /// Enable automatic single retry from hardware acceleration to software `libx264`
+    /// when FFmpeg fails with a device/init error before emitting any output.
+    pub fn with_hw_sw_fallback(mut self, enabled: bool) -> Self {
+        self.hw_sw_fallback = enabled;
+        self
+    }
+
+    /// Configure an explicit HLS session directory and per-session disk quota
+    /// (for example using `data_dir` and [`hls::recommended_hls_session_bytes`]).
+    pub fn with_hls_dir_and_quota(
+        mut self,
+        base_dir: impl Into<PathBuf>,
+        max_session_bytes: u64,
+    ) -> Self {
+        let cfg = self.current_config();
+        let mut hls_mgr = HlsSessionManager::with_command_base_dir_and_quota(
+            cfg.ffmpeg_bin,
+            Vec::new(),
+            DEFAULT_MAX_HLS_SESSIONS,
+            DEFAULT_HLS_IDLE_TIMEOUT,
+            base_dir,
+            max_session_bytes,
+        );
+        if let Some(ref adm) = self.admission {
+            hls_mgr = hls_mgr.with_admission(adm.clone());
+        }
+        self.hls = Arc::new(hls_mgr);
+        self
     }
 
     /// Configure a validated `/dev/dri/<node>` VAAPI render device (defaults to `MONARR_VAAPI_DEVICE`
@@ -360,13 +484,8 @@ impl MediaServerEngine {
 
     /// Restrict direct-play, subtitle, and HLS transcode file opens to files whose canonical path
     /// resides within one of these roots (when non-empty).
-    pub fn with_allowed_media_roots(mut self, roots: Vec<PathBuf>) -> Self {
-        self.allowed_media_roots = Arc::new(
-            roots
-                .into_iter()
-                .filter(|p| !p.as_os_str().is_empty())
-                .collect(),
-        );
+    pub fn with_allowed_media_roots(self, roots: Vec<PathBuf>) -> Self {
+        self.update_allowed_media_roots(roots);
         self
     }
 
@@ -521,16 +640,34 @@ impl MediaServerEngine {
     }
 
     pub async fn status(&self) -> Result<MediaServerStatus> {
+        let cfg = self.current_config();
         let files = self.db.list_media_files(None).await?;
         Ok(MediaServerStatus {
-            server_name: self.cfg.server_name.clone(),
-            web_player_enabled: self.cfg.enable_web_player,
-            jellyfin_compat_enabled: self.cfg.enable_jellyfin_compat,
-            dlna_enabled: self.cfg.enable_dlna,
+            server_name: cfg.server_name,
+            web_player_enabled: cfg.enable_web_player,
+            jellyfin_compat_enabled: cfg.enable_jellyfin_compat,
+            dlna_enabled: cfg.enable_dlna,
             dlna_supported: false,
-            hw_accel: self.cfg.hw_accel,
+            hw_accel: cfg.hw_accel,
             indexed_media_files: files.len(),
         })
+    }
+
+    async fn jellyfin_server_id(&self) -> String {
+        if let Some(id) = self.jellyfin_server_id.get() {
+            return id.clone();
+        }
+        match self
+            .db
+            .get_or_init_kv_string(KV_JELLYFIN_SERVER_ID, || uuid::Uuid::new_v4().to_string())
+            .await
+        {
+            Ok(id) => {
+                let _ = self.jellyfin_server_id.set(id.clone());
+                id
+            }
+            Err(_) => uuid::Uuid::new_v4().to_string(),
+        }
     }
 
     /// Build an `ffmpeg` HLS transcode command respecting configured HW acceleration.
@@ -558,6 +695,28 @@ impl MediaServerEngine {
         delivery: playback_plan::Delivery,
         fmp4: bool,
         audio_ordinal: usize,
+    ) -> Vec<String> {
+        self.build_hls_delivery_args_with_codec(
+            input,
+            start_secs,
+            output_m3u8,
+            delivery,
+            fmp4,
+            audio_ordinal,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_hls_delivery_args_with_codec(
+        &self,
+        input: &Path,
+        start_secs: f64,
+        output_m3u8: &Path,
+        delivery: playback_plan::Delivery,
+        fmp4: bool,
+        audio_ordinal: usize,
+        copy_video_codec: Option<&str>,
     ) -> Vec<String> {
         let positive_seek = start_secs.is_finite() && start_secs > 0.0;
         if positive_seek || matches!(delivery, playback_plan::Delivery::VideoTranscode) {
@@ -603,6 +762,9 @@ impl MediaServerEngine {
             }
             playback_plan::Delivery::VideoTranscode => unreachable!(),
         }
+        if fmp4 && copy_video_codec == Some("hevc") {
+            args.extend(["-tag:v".into(), "hvc1".into()]);
+        }
         push_hls_mux_args_ext(&mut args, output_m3u8, fmp4);
         args
     }
@@ -630,6 +792,17 @@ impl MediaServerEngine {
         start_secs: f64,
         pace_realtime: bool,
     ) -> Vec<String> {
+        let hw_accel = self.current_config().hw_accel;
+        self.build_video_transcode_preamble_for_mode(hw_accel, input, start_secs, pace_realtime)
+    }
+
+    fn build_video_transcode_preamble_for_mode(
+        &self,
+        hw_accel: HwAccelMode,
+        input: &Path,
+        start_secs: f64,
+        pace_realtime: bool,
+    ) -> Vec<String> {
         let positive_seek = start_secs.is_finite() && start_secs > 0.0;
         // Pace input so a fast encoder cannot evict the beginning before playback starts.
         // Combining `-re` with nonzero `-ss` before `-i` stalls FFmpeg 4.4+, so
@@ -639,25 +812,21 @@ impl MediaServerEngine {
             args.push("-re".into());
         }
         args.extend(["-protocol_whitelist".into(), "file".into()]);
-        match self.cfg.hw_accel {
+        match hw_accel {
             HwAccelMode::Vaapi => {
                 args.extend([
+                    "-init_hw_device".into(),
+                    format!("vaapi=va:{}", self.vaapi_device),
+                    "-filter_hw_device".into(),
+                    "va".into(),
                     "-hwaccel".into(),
-                    "vaapi".into(),
-                    "-vaapi_device".into(),
-                    self.vaapi_device.clone(),
+                    "auto".into(),
                 ]);
             }
-            HwAccelMode::Qsv => {
-                args.extend(["-hwaccel".into(), "qsv".into()]);
-            }
-            HwAccelMode::Nvenc => {
-                args.extend(["-hwaccel".into(), "cuda".into()]);
-            }
-            HwAccelMode::VideoToolbox => {
+            HwAccelMode::Qsv | HwAccelMode::Nvenc | HwAccelMode::VideoToolbox => {
                 // Allow automatic hardware decode with CPU fallback for inputs
-                // VideoToolbox cannot decode (e.g., mpeg4); hardware H.264
-                // encode is strictly enforced below via `-allow_sw 0`.
+                // the GPU cannot decode (e.g., mpeg4/older AV1); hardware encode
+                // is configured explicitly below.
                 args.extend(["-hwaccel".into(), "auto".into()]);
             }
             HwAccelMode::None => {}
@@ -671,17 +840,48 @@ impl MediaServerEngine {
             .saturating_sub(256)
             .clamp(256, 8_000);
         args.extend(["-i".into(), input.to_string_lossy().to_string()]);
-        if pace_realtime && positive_seek {
-            args.extend([
-                "-vf".into(),
-                "realtime".into(),
-                "-af".into(),
-                "arealtime".into(),
-            ]);
+        match hw_accel {
+            HwAccelMode::Vaapi => {
+                if pace_realtime && positive_seek {
+                    args.extend([
+                        "-vf".into(),
+                        "realtime,format=nv12,hwupload".into(),
+                        "-af".into(),
+                        "arealtime".into(),
+                    ]);
+                } else {
+                    args.extend(["-vf".into(), "format=nv12,hwupload".into()]);
+                }
+            }
+            HwAccelMode::Qsv => {
+                if pace_realtime && positive_seek {
+                    args.extend([
+                        "-vf".into(),
+                        "realtime,format=nv12,hwupload=extra_hw_frames=64".into(),
+                        "-af".into(),
+                        "arealtime".into(),
+                    ]);
+                } else {
+                    args.extend([
+                        "-vf".into(),
+                        "format=nv12,hwupload=extra_hw_frames=64".into(),
+                    ]);
+                }
+            }
+            HwAccelMode::Nvenc | HwAccelMode::VideoToolbox | HwAccelMode::None => {
+                if pace_realtime && positive_seek {
+                    args.extend([
+                        "-vf".into(),
+                        "realtime".into(),
+                        "-af".into(),
+                        "arealtime".into(),
+                    ]);
+                }
+            }
         }
         args.extend([
             "-c:v".into(),
-            match self.cfg.hw_accel {
+            match hw_accel {
                 HwAccelMode::VideoToolbox => "h264_videotoolbox".into(),
                 HwAccelMode::Nvenc => "h264_nvenc".into(),
                 HwAccelMode::Qsv => "h264_qsv".into(),
@@ -695,31 +895,58 @@ impl MediaServerEngine {
             "-force_key_frames".into(),
             "expr:gte(t,n_forced*2)".into(),
         ]);
-        if matches!(self.cfg.hw_accel, HwAccelMode::None) {
-            // Avoid libx264 lookahead buffering stalling first playlist emission on low-fps inputs.
-            args.extend([
-                "-preset".into(),
-                "veryfast".into(),
-                "-tune".into(),
-                "zerolatency".into(),
-                "-pix_fmt".into(),
-                "yuv420p".into(),
-            ]);
-        } else if matches!(self.cfg.hw_accel, HwAccelMode::VideoToolbox) {
-            args.extend([
-                "-allow_sw".into(),
-                "0".into(),
-                "-b:v".into(),
-                format!("{video_kbps}k"),
-                "-bf".into(),
-                "0".into(),
-            ]);
+        match hw_accel {
+            HwAccelMode::None => {
+                // Avoid libx264 lookahead buffering stalling first playlist emission on low-fps inputs.
+                args.extend([
+                    "-preset".into(),
+                    "veryfast".into(),
+                    "-tune".into(),
+                    "zerolatency".into(),
+                    "-pix_fmt".into(),
+                    "yuv420p".into(),
+                ]);
+            }
+            HwAccelMode::Nvenc => {
+                // Enforce 8-bit 4:2:0 so 10-bit HEVC inputs stay browser-playable.
+                args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+            }
+            HwAccelMode::VideoToolbox => {
+                args.extend([
+                    "-allow_sw".into(),
+                    "0".into(),
+                    "-b:v".into(),
+                    format!("{video_kbps}k"),
+                    "-bf".into(),
+                    "0".into(),
+                ]);
+            }
+            HwAccelMode::Vaapi | HwAccelMode::Qsv => {}
         }
         args
     }
 
+    #[cfg(test)]
     fn build_progressive_mp4_args_at(
         &self,
+        input: &Path,
+        start_secs: f64,
+        delivery: playback_plan::Delivery,
+        audio_ordinal: usize,
+    ) -> Vec<String> {
+        let hw_accel = self.current_config().hw_accel;
+        self.build_progressive_mp4_args_for_mode(
+            hw_accel,
+            input,
+            start_secs,
+            delivery,
+            audio_ordinal,
+        )
+    }
+
+    fn build_progressive_mp4_args_for_mode(
+        &self,
+        hw_accel: HwAccelMode,
         input: &Path,
         start_secs: f64,
         delivery: playback_plan::Delivery,
@@ -728,7 +955,7 @@ impl MediaServerEngine {
         let positive_seek = start_secs.is_finite() && start_secs > 0.0;
         let mut args =
             if positive_seek || matches!(delivery, playback_plan::Delivery::VideoTranscode) {
-                self.build_video_transcode_preamble(input, start_secs, false)
+                self.build_video_transcode_preamble_for_mode(hw_accel, input, start_secs, false)
             } else {
                 let mut copy_args = vec![
                     "-hide_banner".into(),
@@ -772,8 +999,9 @@ impl MediaServerEngine {
 
     /// Notify configured external Plex/Jellyfin servers to refresh their libraries during migration.
     pub async fn notify_external_refresh(&self) -> Vec<(String, std::result::Result<u16, String>)> {
+        let cfg = self.current_config();
         let mut results = Vec::new();
-        for wh in &self.cfg.external_webhooks {
+        for wh in &cfg.external_webhooks {
             let parsed_url = match validate_http_url_with_policy(
                 &wh.url,
                 IpScopePolicy::AllowPrivateButBlockMetadata,
@@ -786,9 +1014,16 @@ impl MediaServerEngine {
                     continue;
                 }
             };
-            let mut req = self.http.get(parsed_url).timeout(Duration::from_secs(15));
+            let is_plex = wh.kind.eq_ignore_ascii_case("plex");
+            let mut req = if is_plex {
+                self.http.get(parsed_url)
+            } else {
+                // Jellyfin and Emby library refresh endpoints require HTTP POST.
+                self.http.post(parsed_url)
+            }
+            .timeout(Duration::from_secs(15));
             if let Some(tok) = &wh.token {
-                if wh.kind.eq_ignore_ascii_case("plex") {
+                if is_plex {
                     req = req.header("X-Plex-Token", tok.expose_secret());
                 } else {
                     req = req.header("X-Emby-Token", tok.expose_secret());
@@ -796,7 +1031,7 @@ impl MediaServerEngine {
             }
             let outcome = match req.send().await {
                 Ok(r) => Ok(r.status().as_u16()),
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err(monarr_kernel::redact_error(&e)),
             };
             results.push((wh.name.clone(), outcome));
         }
@@ -843,7 +1078,9 @@ impl MediaServerEngine {
                 post(reader::progress_handler),
             );
 
-        if self.cfg.enable_jellyfin_compat {
+        // Mount Jellyfin routes unconditionally so runtime config updates take effect immediately;
+        // each handler gates on `srv.current_config().enable_jellyfin_compat` (MSV-10).
+        {
             router = router
                 .route("/System/Info/Public", get(jellyfin_public_info))
                 .route("/Items", get(jellyfin_list_items))
@@ -876,10 +1113,24 @@ impl MediaServerEngine {
 fn push_audio_select_map(args: &mut Vec<String>, audio_ordinal: usize) {
     args.extend([
         "-map".into(),
-        "0:v:0".into(),
+        "0:v:0?".into(),
         "-map".into(),
-        format!("0:a:{audio_ordinal}"),
+        format!("0:a:{audio_ordinal}?"),
     ]);
+}
+
+fn is_hw_device_or_init_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("vaapi")
+        || lower.contains("nvenc")
+        || lower.contains("qsv")
+        || lower.contains("videotoolbox")
+        || lower.contains("dri/render")
+        || lower.contains("hwaccel")
+        || lower.contains("device creation failed")
+        || lower.contains("cannot load lib")
+        || lower.contains("no device available")
+        || lower.contains("impossible to convert between the formats")
 }
 
 fn push_hls_mux_args_ext(args: &mut Vec<String>, output_m3u8: &Path, fmp4: bool) {
@@ -1038,7 +1289,16 @@ fn extract_asserted_uid_headers(
 ) -> std::result::Result<Option<String>, Response> {
     let mut found: Option<String> = None;
     for hname in ["x-monarr-user", "x-user-id", "x-emby-user-id"] {
-        if let Some(val) = headers.get(hname) {
+        let mut count = 0usize;
+        for val in headers.get_all(hname) {
+            count += 1;
+            if count > 1 {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "duplicate user identity headers" })),
+                )
+                    .into_response());
+            }
             let s = val.to_str().map_err(|_| {
                 (
                     StatusCode::BAD_REQUEST,
@@ -1062,8 +1322,21 @@ fn extract_asserted_uid_headers(
     }
 
     for hname in ["x-emby-authorization", "authorization"] {
-        if let Some(val) = headers.get(hname).and_then(|v| v.to_str().ok()) {
-            if let Some(raw_uid) = parse_mediabrowser_field(val, "userid") {
+        let mut count = 0usize;
+        for val in headers.get_all(hname) {
+            count += 1;
+            if count > 1 {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "duplicate authorization headers" })),
+                )
+                    .into_response());
+            }
+            if let Some(raw_uid) = val
+                .to_str()
+                .ok()
+                .and_then(|s| parse_mediabrowser_field(s, "userid"))
+            {
                 let uid = validate_uid(&raw_uid)?;
                 if let Some(ref prev) = found {
                     if prev != &uid {
@@ -1416,7 +1689,7 @@ async fn resolve_allowed_media_path_for_kind(
     }
     resolve_path_with_roots(
         raw_path,
-        RootAccessMode::AllowedMediaRoots(Arc::clone(&srv.allowed_media_roots)),
+        RootAccessMode::AllowedMediaRoots(srv.current_allowed_media_roots()),
     )
     .await
 }
@@ -1673,6 +1946,10 @@ fn filter_client_tokens(list: Vec<String>) -> Vec<String> {
 }
 
 impl MediaInfoQuery {
+    fn has_strict_audio_selector(&self) -> bool {
+        self.audio_stream_index.is_some() || self.audio_ordinal.is_some()
+    }
+
     fn to_capabilities(&self, allow_stream_copy: bool) -> ClientCapabilities {
         let mut caps = ClientCapabilities::default_browser(allow_stream_copy);
         if self.containers.is_some() {
@@ -1711,7 +1988,8 @@ impl MediaInfoQuery {
         if let Some(v) = self.allow_video_transcode {
             caps.allow_video_transcode = v;
         }
-        caps.preferred_audio_index = self.audio;
+        caps.preferred_audio_index = self.audio_stream_index.or(self.audio);
+        caps.preferred_audio_ordinal = self.audio_ordinal;
         caps
     }
 }
@@ -1765,6 +2043,10 @@ impl ClientCapabilitiesInput {
 }
 
 impl StreamQuery {
+    fn has_strict_audio_selector(&self) -> bool {
+        self.audio_stream_index.is_some() || self.audio_ordinal.is_some()
+    }
+
     fn to_capabilities(&self, allow_stream_copy: bool) -> ClientCapabilities {
         MediaInfoQuery {
             profile: None,
@@ -1781,6 +2063,8 @@ impl StreamQuery {
             progressive_mp4: self.progressive_mp4,
             allow_video_transcode: self.allow_video_transcode,
             audio: self.audio,
+            audio_stream_index: self.audio_stream_index,
+            audio_ordinal: self.audio_ordinal,
         }
         .to_capabilities(allow_stream_copy)
     }
@@ -1902,15 +2186,32 @@ fn hls_err_response(err: HlsError) -> Response {
     resp
 }
 
+fn require_playback_enabled(srv: &MediaServerEngine) -> std::result::Result<(), Response> {
+    let cfg = srv.current_config();
+    if cfg.enable_web_player || cfg.enable_jellyfin_compat {
+        return Ok(());
+    }
+    Err((
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({
+            "error": "playback is disabled in media server settings",
+            "code": "playback_disabled",
+        })),
+    )
+        .into_response())
+}
+
 async fn jellyfin_public_info(State(srv): State<MediaServerEngine>) -> Response {
-    if !srv.cfg.enable_jellyfin_compat {
+    let cfg = srv.current_config();
+    if !cfg.enable_jellyfin_compat {
         return jellyfin_disabled_response();
     }
+    let server_id = srv.jellyfin_server_id().await;
     Json(serde_json::json!({
-        "ServerName": srv.cfg.server_name,
+        "ServerName": cfg.server_name,
         "Version": "10.9.0-monarr",
         "ProductName": "Monarr MediaServer",
-        "Id": "monarr-mediaserver-01",
+        "Id": server_id,
         "StartupWizardCompleted": true
     }))
     .into_response()
@@ -1951,13 +2252,14 @@ async fn jellyfin_list_items(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<ItemsQuery>,
 ) -> Response {
-    if !srv.cfg.enable_jellyfin_compat {
+    if !srv.current_config().enable_jellyfin_compat {
         return jellyfin_disabled_response();
     }
     if let Err(resp) = require_authenticated_request(&srv, &headers, extract_peer_ip(peer)) {
         return resp;
     }
-    if srv.allowed_media_roots.is_empty() && srv.feed_access_policy.is_none() {
+    let roots = srv.current_allowed_media_roots();
+    if roots.is_empty() && srv.feed_access_policy.is_none() {
         return Json(serde_json::json!({
             "TotalRecordCount": 0,
             "Items": []
@@ -1987,6 +2289,12 @@ async fn jellyfin_list_items(
     };
     let catalog_by_id: HashMap<&str, &CatalogItem> =
         catalog.iter().map(|c| (c.id.as_str(), c)).collect();
+    let item_types_filter: Option<Vec<String>> = q.include_item_types.as_deref().map(|raw| {
+        raw.split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
     let mut candidates: Vec<(MediaFileEntry, bool)> = files
         .into_iter()
         .filter_map(|f| {
@@ -1999,11 +2307,23 @@ async fn jellyfin_list_items(
                     return None;
                 }
             }
+            if let Some(ref pid) = q.parent_id {
+                if f.catalog_item_id != *pid {
+                    return None;
+                }
+            }
+            if let Some(ref types) = item_types_filter {
+                if !types.is_empty() {
+                    let jf_type = jellyfin_type_for_parent(Some(parent)).to_ascii_lowercase();
+                    if !types.iter().any(|t| t == &jf_type) {
+                        return None;
+                    }
+                }
+            }
             Some((f, parent.kind == monarr_core::MediaKind::ChannelFeed))
         })
         .collect();
     candidates.sort_by(|a, b| a.0.id.cmp(&b.0.id));
-    let roots = Arc::clone(&srv.allowed_media_roots);
     let visible = match tokio::task::spawn_blocking(move || {
         let canon_roots: Vec<PathBuf> = roots
             .iter()
@@ -2042,10 +2362,11 @@ async fn jellyfin_list_items(
     };
     let total_record_count = visible.len();
     let start = q.start_index.unwrap_or(0);
-    let page = visible
-        .iter()
-        .skip(start)
-        .take(q.limit.unwrap_or(usize::MAX));
+    let limit = q
+        .limit
+        .unwrap_or(DEFAULT_JELLYFIN_ITEMS_LIMIT)
+        .min(MAX_JELLYFIN_ITEMS_LIMIT);
+    let page = visible.iter().skip(start).take(limit);
     let ids: Vec<_> = page.clone().map(|f| f.id.clone()).collect();
     let badges = display_file_badges(&srv.db, &ids).await;
     let to_json = |f: &MediaFileEntry| {
@@ -2167,6 +2488,9 @@ async fn home_resume_handler(
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
+    if let Err(resp) = require_playback_enabled(&srv) {
+        return resp;
+    }
     let profile = match resolve_profile_for_uid(&srv, &headers, extract_peer_ip(peer), None) {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -2185,7 +2509,7 @@ async fn resume_items_handler(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<ResumeQuery>,
 ) -> Response {
-    if !srv.cfg.enable_jellyfin_compat {
+    if !srv.current_config().enable_jellyfin_compat {
         return jellyfin_disabled_response();
     }
     let profile = match resolve_profile_for_uid(&srv, &headers, extract_peer_ip(peer), q.profile) {
@@ -2202,7 +2526,7 @@ async fn user_resume_items_handler(
     AxumPath(uid): AxumPath<String>,
     Query(q): Query<ResumeQuery>,
 ) -> Response {
-    if !srv.cfg.enable_jellyfin_compat {
+    if !srv.current_config().enable_jellyfin_compat {
         return jellyfin_disabled_response();
     }
     let auth_uid = match extract_authenticated_uid(&srv, &headers, extract_peer_ip(peer)) {
@@ -2242,6 +2566,9 @@ async fn get_progress_handler(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<ProgressReadQuery>,
 ) -> Response {
+    if let Err(resp) = require_playback_enabled(&srv) {
+        return resp;
+    }
     let profile = match resolve_profile_for_uid(&srv, &headers, extract_peer_ip(peer), q.profile) {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -2288,6 +2615,9 @@ async fn update_progress_handler(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<ProgressUpdate>,
 ) -> Response {
+    if let Err(resp) = require_playback_enabled(&srv) {
+        return resp;
+    }
     let profile_name =
         match resolve_profile_for_uid(&srv, &headers, extract_peer_ip(peer), body.profile_name) {
             Ok(p) => p,
@@ -2320,7 +2650,7 @@ async fn update_progress_handler(
     };
     match srv.db.upsert_watch_progress(&row).await {
         Ok(()) => {
-            if srv.cfg.record_playback_history {
+            if srv.current_config().record_playback_history {
                 srv.hls.note_progress(&row.profile_name, &row);
             }
             (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
@@ -2339,7 +2669,7 @@ async fn jellyfin_playing_progress_handler(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<JellyfinPlayingProgress>,
 ) -> Response {
-    if !srv.cfg.enable_jellyfin_compat {
+    if !srv.current_config().enable_jellyfin_compat {
         return jellyfin_disabled_response();
     }
     let profile_name =
@@ -2379,7 +2709,7 @@ async fn jellyfin_playing_progress_handler(
     };
     match srv.db.upsert_watch_progress(&row).await {
         Ok(()) => {
-            if srv.cfg.record_playback_history {
+            if srv.current_config().record_playback_history {
                 srv.hls.note_progress(&row.profile_name, &row);
             }
             (
@@ -2429,6 +2759,9 @@ async fn list_subtitles_handler(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    if let Err(resp) = require_playback_enabled(&srv) {
+        return resp;
+    }
     if let Err(resp) = require_authenticated_request(&srv, &headers, extract_peer_ip(peer)) {
         return resp;
     }
@@ -2467,6 +2800,9 @@ async fn serve_subtitle_handler(
     AxumPath((id, index)): AxumPath<(String, usize)>,
     Query(q): Query<RevisionQuery>,
 ) -> Response {
+    if let Err(resp) = require_playback_enabled(&srv) {
+        return resp;
+    }
     if let Err(resp) = require_authenticated_request(&srv, &headers, extract_peer_ip(peer)) {
         return resp;
     }
@@ -2506,24 +2842,67 @@ async fn serve_subtitle_handler(
         Ok(Err(MonarrError::NotFound(_))) => {
             (StatusCode::NOT_FOUND, "subtitle file not found").into_response()
         }
-        Ok(Err(MonarrError::Policy(m))) => (StatusCode::PAYLOAD_TOO_LARGE, m).into_response(),
-        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Ok(Err(MonarrError::Policy(m))) => {
+            let lower = m.to_ascii_lowercase();
+            if lower.contains("exceed") || lower.contains("limit") {
+                (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "subtitle file exceeds maximum size limit",
+                )
+                    .into_response()
+            } else {
+                (
+                    StatusCode::FORBIDDEN,
+                    "subtitle file rejected by security policy",
+                )
+                    .into_response()
+            }
+        }
+        Ok(Err(_)) | Err(_) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, "failed to load subtitle").into_response()
+        }
     }
 }
 
-async fn plan_and_negotiate_from_verified_handle_ext(
+fn extract_primary_video_codec(header: Option<&serde_json::Value>) -> Option<String> {
+    let streams = header?.get("streams")?.as_array()?;
+    for stream in streams {
+        if stream.get("codec_type").and_then(serde_json::Value::as_str) != Some("video") {
+            continue;
+        }
+        let Some(codec) = stream.get("codec_name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if matches!(codec, "mjpeg" | "png" | "bmp" | "webp" | "gif") {
+            continue;
+        }
+        if stream
+            .get("disposition")
+            .and_then(|d| d.get("attached_pic"))
+            .and_then(serde_json::Value::as_u64)
+            == Some(1)
+        {
+            continue;
+        }
+        return Some(codec.to_ascii_lowercase());
+    }
+    None
+}
+
+async fn plan_and_negotiate_from_verified_handle_with_mode(
     mut handle: std::fs::File,
     file_size: u64,
     session_bytes: u64,
     allow_stream_copy: bool,
     caps: ClientCapabilities,
+    strict_audio_index: bool,
 ) -> std::result::Result<
     (
         std::fs::File,
         playback_plan::Plan,
         NegotiatedPlayback,
         Vec<AudioTrackInfo>,
+        Option<String>,
     ),
     Response,
 > {
@@ -2541,10 +2920,21 @@ async fn plan_and_negotiate_from_verified_handle_ext(
         let partial = header.as_ref().and_then(|h| h.partial.as_ref());
         let plan =
             playback_plan::Plan::from_header(partial, file_size, session_bytes, allow_stream_copy);
-        let negotiated =
-            playback_plan::Plan::negotiate(partial, file_size, session_bytes, &caps);
+        let negotiated = if strict_audio_index {
+            playback_plan::Plan::negotiate_with_audio_strict(
+                partial,
+                file_size,
+                session_bytes,
+                &caps,
+                caps.preferred_audio_index,
+                caps.preferred_audio_ordinal,
+            )
+        } else {
+            playback_plan::Plan::negotiate(partial, file_size, session_bytes, &caps)
+        };
         let audio_tracks = playback_plan::extract_audio_tracks(partial);
-        Ok((handle, plan, negotiated, audio_tracks))
+        let video_codec = extract_primary_video_codec(partial);
+        Ok((handle, plan, negotiated, audio_tracks, video_codec))
     })
     .await
     .unwrap_or_else(|e| {
@@ -2563,6 +2953,9 @@ async fn media_info_handler(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<MediaInfoQuery>,
 ) -> Response {
+    if let Err(resp) = require_playback_enabled(&srv) {
+        return resp;
+    }
     let profile =
         match resolve_profile_for_uid(&srv, &headers, extract_peer_ip(peer), q.profile.clone()) {
             Ok(p) => p,
@@ -2573,21 +2966,24 @@ async fn media_info_handler(
         Err(resp) => return resp,
     };
     let rev_token = playback_revision_token(&file_entry, &handle);
-    let allow_stream_copy = matches!(srv.cfg.hw_accel, HwAccelMode::None);
+    let allow_stream_copy = true;
     let session_bytes = srv.hls.max_session_bytes();
+    let strict_audio = q.has_strict_audio_selector();
     let client_caps = q.to_capabilities(allow_stream_copy);
-    let (_, plan, negotiated, audio_tracks) = match plan_and_negotiate_from_verified_handle_ext(
-        handle,
-        file_entry.size_bytes,
-        session_bytes,
-        allow_stream_copy,
-        client_caps,
-    )
-    .await
-    {
-        Ok(res) => res,
-        Err(resp) => return resp,
-    };
+    let (_, plan, negotiated, audio_tracks, _) =
+        match plan_and_negotiate_from_verified_handle_with_mode(
+            handle,
+            file_entry.size_bytes,
+            session_bytes,
+            allow_stream_copy,
+            client_caps,
+            strict_audio,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(resp) => return resp,
+        };
     let progress = srv
         .db
         .get_watch_progress(&id, &profile)
@@ -2619,7 +3015,7 @@ async fn media_info_handler(
                 "catalog_item_id": file_entry.catalog_item_id,
                 "monarr_verified": file_entry.is_monarr_verified(&badges),
                 "revision": rev_token,
-                "web_player_enabled": srv.cfg.enable_web_player,
+                "web_player_enabled": srv.current_config().enable_web_player,
                 "name": file_entry.path.file_name().map(|n| n.to_string_lossy()),
                 "container": container,
                 "mime_type": mime,
@@ -2666,6 +3062,9 @@ async fn hls_start_handler(
     AxumPath(id): AxumPath<String>,
     body: axum::body::Bytes,
 ) -> Response {
+    if let Err(resp) = require_playback_enabled(&srv) {
+        return resp;
+    }
     let uid = match resolve_effective_uid(&srv, &headers, extract_peer_ip(peer)) {
         Ok(u) => u,
         Err(resp) => return resp,
@@ -2678,18 +3077,22 @@ async fn hls_start_handler(
     let (entry, handle) = match open_playback_source(&srv, &id).await {
         Ok((entry, _, handle)) => (entry, handle),
         Err(resp) => {
-            srv.hls.release_session_for_user(&uid, &id).await;
+            if resp.status() != StatusCode::SERVICE_UNAVAILABLE {
+                srv.hls.release_session_for_user(&uid, &id).await;
+            }
             return resp;
         }
     };
     let (_, rev_token) = match verify_requested_revision(req.revision.as_deref(), &entry, &handle) {
         Ok(pair) => pair,
         Err(resp) => {
-            srv.hls.release_session_for_user(&uid, &id).await;
+            if resp.status() != StatusCode::SERVICE_UNAVAILABLE {
+                srv.hls.release_session_for_user(&uid, &id).await;
+            }
             return resp;
         }
     };
-    let allow_stream_copy = matches!(srv.cfg.hw_accel, HwAccelMode::None);
+    let allow_stream_copy = true;
     let session_bytes = srv.hls.max_session_bytes();
     let audio_pref = req.audio_stream_index;
     let caps = req
@@ -2700,21 +3103,25 @@ async fn hls_start_handler(
             d.preferred_audio_index = audio_pref;
             d
         });
-    let (handle, plan, negotiated, _) = match plan_and_negotiate_from_verified_handle_ext(
-        handle,
-        entry.size_bytes,
-        session_bytes,
-        allow_stream_copy,
-        caps.clone(),
-    )
-    .await
-    {
-        Ok(res) => res,
-        Err(resp) => {
-            srv.hls.release_session_for_user(&uid, &id).await;
-            return resp;
-        }
-    };
+    let (handle, plan, negotiated, _, video_codec) =
+        match plan_and_negotiate_from_verified_handle_with_mode(
+            handle,
+            entry.size_bytes,
+            session_bytes,
+            allow_stream_copy,
+            caps.clone(),
+            audio_pref.is_some(),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(resp) => {
+                if resp.status() != StatusCode::SERVICE_UNAVAILABLE {
+                    srv.hls.release_session_for_user(&uid, &id).await;
+                }
+                return resp;
+            }
+        };
     if !negotiated.supported {
         srv.hls.release_session_for_user(&uid, &id).await;
         return build_response(
@@ -2734,24 +3141,59 @@ async fn hls_start_handler(
             ),
         );
     }
+    if negotiated.mode == PlaybackMode::ProgressiveMp4Transcode {
+        return build_response(
+            Response::builder()
+                .status(StatusCode::UNPROCESSABLE_ENTITY)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store"),
+            Body::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "error": "HLS playback unavailable for this client capability profile; use progressive_play_url",
+                    "code": "progressive_only",
+                    "failure_kind": "unsupported",
+                    "reason": negotiated.reason,
+                    "progressive_play_url": format!("/media/Videos/{id}/stream?mode=transcode"),
+                    "negotiation": negotiated.summary(),
+                }))
+                .unwrap_or_else(|_| b"{}".to_vec()),
+            ),
+        );
+    }
     let fmp4 = matches!(negotiated.mode, PlaybackMode::HlsFmp4)
         || (matches!(negotiated.mode, PlaybackMode::DirectStream)
             && negotiated.container == "fmp4")
         || (matches!(negotiated.mode, PlaybackMode::DirectPlay) && caps.supports_hls_fmp4);
     let audio_ordinal = negotiated.audio_ordinal;
     let effective_delivery = negotiated.hls_delivery(plan);
-    let variant_key = format!(
-        "{}:a{}",
-        if fmp4 { "hls_fmp4" } else { "hls_ts" },
-        audio_ordinal
-    );
+    let copy_hevc =
+        fmp4 && matches!(
+            effective_delivery,
+            playback_plan::Delivery::Remux | playback_plan::Delivery::AudioTranscode
+        ) && video_codec.as_deref() == Some("hevc");
+    let variant_key = if copy_hevc {
+        format!(
+            "{}:a{}:hevc",
+            if fmp4 { "hls_fmp4" } else { "hls_ts" },
+            audio_ordinal
+        )
+    } else {
+        format!(
+            "{}:a{}",
+            if fmp4 { "hls_fmp4" } else { "hls_ts" },
+            audio_ordinal
+        )
+    };
     let (revision, input, input_path) = match verified_encoder_source(&entry, handle) {
         Ok(bound) => bound,
         Err(resp) => {
-            srv.hls.release_session_for_user(&uid, &id).await;
+            if resp.status() != StatusCode::SERVICE_UNAVAILABLE {
+                srv.hls.release_session_for_user(&uid, &id).await;
+            }
             return resp;
         }
     };
+    let copy_codec_for_args = copy_hevc.then_some("hevc");
 
     match srv
         .hls
@@ -2763,13 +3205,14 @@ async fn hls_start_handler(
             Some(&variant_key),
             input,
             |out_m3u8| {
-                srv.build_hls_delivery_args_ext(
+                srv.build_hls_delivery_args_with_codec(
                     input_path,
                     position_secs,
                     out_m3u8,
                     effective_delivery,
                     fmp4,
                     audio_ordinal,
+                    copy_codec_for_args,
                 )
             },
         )
@@ -2852,7 +3295,9 @@ async fn verify_hls_session_grant(
             }
         },
         Err(resp) => {
-            srv.hls.release_session_for_user(uid, media_file_id).await;
+            if resp.status() != StatusCode::SERVICE_UNAVAILABLE {
+                srv.hls.release_session_for_user(uid, media_file_id).await;
+            }
             Err(resp)
         }
     }
@@ -2912,6 +3357,9 @@ async fn serve_hls_segment(
     segment: &str,
     requested_rev: Option<&str>,
 ) -> Response {
+    if let Err(resp) = require_playback_enabled(srv) {
+        return resp;
+    }
     let uid = match resolve_effective_uid(srv, headers, peer_ip) {
         Ok(u) => u,
         Err(resp) => return resp,
@@ -2919,25 +3367,11 @@ async fn serve_hls_segment(
     if let Err(e) = hls::validate_segment_name(segment) {
         return hls_err_response(e);
     }
-    let hls_seg_err = |err: HlsError| match (segment == "master.m3u8", err) {
-        (true, HlsError::EncoderFailed(msg)) => {
-            let mut resp = (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": msg })),
-            )
-                .into_response();
-            resp.headers_mut().insert(
-                header::CACHE_CONTROL,
-                axum::http::HeaderValue::from_static("no-store"),
-            );
-            resp
-        }
-        (_, other) => hls_err_response(other),
-    };
     // Only the master can require a wait. Check its grant throughout startup,
     // then do the same full authorization as a segment immediately before serving.
     if segment == "master.m3u8" {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        let mut poll_delay = Duration::from_millis(50);
         loop {
             let revision = match verify_hls_master_wait_grant(srv, &uid, id, requested_rev).await {
                 Ok(rev) => rev,
@@ -2949,7 +3383,7 @@ async fn serve_hls_segment(
                 .await
             {
                 Ok(res) => res,
-                Err(e) => return hls_seg_err(e),
+                Err(e) => return hls_err_response(e),
             };
             if !running
                 || tokio::fs::metadata(path)
@@ -2966,7 +3400,8 @@ async fn serve_hls_segment(
                 )
                     .into_response();
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(poll_delay).await;
+            poll_delay = (poll_delay * 2).min(Duration::from_millis(200));
         }
     }
 
@@ -2982,7 +3417,7 @@ async fn serve_hls_segment(
         .await
     {
         Ok((path, _)) => path,
-        Err(e) => return hls_seg_err(e),
+        Err(e) => return hls_err_response(e),
     };
     let Some(session_id) = srv
         .hls
@@ -3031,6 +3466,7 @@ async fn serve_hls_segment(
                 segment: segment.to_string(),
                 expected_seg_path: seg_path.clone(),
             }),
+            cache: None,
         }),
     )
     .await
@@ -3048,6 +3484,9 @@ async fn list_hls_sessions_handler(
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
+    if let Err(resp) = require_playback_enabled(&srv) {
+        return resp;
+    }
     let uid = match resolve_effective_uid(&srv, &headers, extract_peer_ip(peer)) {
         Ok(u) => u,
         Err(resp) => return resp,
@@ -3084,6 +3523,9 @@ async fn inspect_hls_session_handler(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     AxumPath(session_id): AxumPath<String>,
 ) -> Response {
+    if let Err(resp) = require_playback_enabled(&srv) {
+        return resp;
+    }
     let uid = match resolve_effective_uid(&srv, &headers, extract_peer_ip(peer)) {
         Ok(u) => u,
         Err(resp) => return resp,
@@ -3115,9 +3557,9 @@ async fn inspect_hls_session_handler(
     resp
 }
 
-fn parse_variant_key(raw: Option<&str>) -> (bool, usize) {
+fn parse_variant_key(raw: Option<&str>) -> (bool, usize, Option<&'static str>) {
     let Some(raw) = raw else {
-        return (false, 0);
+        return (false, 0, None);
     };
     let mut parts = raw.split(':');
     let fmp4 = matches!(parts.next(), Some("hls_fmp4"));
@@ -3126,7 +3568,8 @@ fn parse_variant_key(raw: Option<&str>) -> (bool, usize) {
         .and_then(|s| s.strip_prefix('a'))
         .and_then(|n| n.parse::<usize>().ok())
         .unwrap_or(0);
-    (fmp4, audio_ord)
+    let copy_codec = parts.next().and_then(|c| (c == "hevc").then_some("hevc"));
+    (fmp4, audio_ord, copy_codec)
 }
 
 async fn seek_hls_session_handler(
@@ -3136,6 +3579,9 @@ async fn seek_hls_session_handler(
     AxumPath(session_id): AxumPath<String>,
     Json(body): Json<SeekRequest>,
 ) -> Response {
+    if let Err(resp) = require_playback_enabled(&srv) {
+        return resp;
+    }
     let uid = match resolve_effective_uid(&srv, &headers, extract_peer_ip(peer)) {
         Ok(u) => u,
         Err(resp) => return resp,
@@ -3145,7 +3591,7 @@ async fn seek_hls_session_handler(
         Err(e) => return hls_err_response(e),
     };
     let variant = srv.hls.session_variant_for_user(&uid, &session_id).await;
-    let (fmp4, audio_ordinal) = parse_variant_key(variant.as_deref());
+    let (fmp4, audio_ordinal, copy_codec) = parse_variant_key(variant.as_deref());
     let _lease = srv.begin_playback();
     let source = match open_playback_source(&srv, &info.media_file_id).await {
         Ok((entry, _, handle)) => {
@@ -3161,9 +3607,11 @@ async fn seek_hls_session_handler(
     let (revision, input, input_path) = match source {
         Ok(bound) => bound,
         Err(resp) => {
-            srv.hls
-                .release_session_for_user(&uid, &info.media_file_id)
-                .await;
+            if resp.status() != StatusCode::SERVICE_UNAVAILABLE {
+                srv.hls
+                    .release_session_for_user(&uid, &info.media_file_id)
+                    .await;
+            }
             return resp;
         }
     };
@@ -3176,13 +3624,14 @@ async fn seek_hls_session_handler(
             &revision,
             input,
             |_mf, pos, out| {
-                srv.build_hls_delivery_args_ext(
+                srv.build_hls_delivery_args_with_codec(
                     input_path,
                     pos,
                     out,
                     playback_plan::Delivery::VideoTranscode,
                     fmp4,
                     audio_ordinal,
+                    copy_codec,
                 )
             },
         )
@@ -3198,7 +3647,7 @@ async fn record_stopped_playback_history(
     uid: &str,
     stopped: hls::StoppedPlayback,
 ) -> std::result::Result<(), Response> {
-    if !srv.cfg.record_playback_history {
+    if !srv.current_config().record_playback_history {
         return Ok(());
     }
     let Some(expected_revision) = stopped.revision.as_deref() else {
@@ -3260,6 +3709,9 @@ async fn terminate_hls_session_handler(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     AxumPath(session_id): AxumPath<String>,
 ) -> Response {
+    if let Err(resp) = require_playback_enabled(&srv) {
+        return resp;
+    }
     let uid = match resolve_effective_uid(&srv, &headers, extract_peer_ip(peer)) {
         Ok(u) => u,
         Err(resp) => return resp,
@@ -3283,7 +3735,7 @@ async fn jellyfin_list_sessions_handler(
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
-    if !srv.cfg.enable_jellyfin_compat {
+    if !srv.current_config().enable_jellyfin_compat {
         return jellyfin_disabled_response();
     }
     list_hls_sessions_handler(State(srv), headers, peer).await
@@ -3295,7 +3747,7 @@ async fn jellyfin_inspect_session_handler(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     path: AxumPath<String>,
 ) -> Response {
-    if !srv.cfg.enable_jellyfin_compat {
+    if !srv.current_config().enable_jellyfin_compat {
         return jellyfin_disabled_response();
     }
     inspect_hls_session_handler(State(srv), headers, peer, path).await
@@ -3308,7 +3760,7 @@ async fn jellyfin_seek_session_handler(
     path: AxumPath<String>,
     body: Json<SeekRequest>,
 ) -> Response {
-    if !srv.cfg.enable_jellyfin_compat {
+    if !srv.current_config().enable_jellyfin_compat {
         return jellyfin_disabled_response();
     }
     seek_hls_session_handler(State(srv), headers, peer, path, body).await
@@ -3320,7 +3772,7 @@ async fn jellyfin_terminate_session_handler(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     path: AxumPath<String>,
 ) -> Response {
-    if !srv.cfg.enable_jellyfin_compat {
+    if !srv.current_config().enable_jellyfin_compat {
         return jellyfin_disabled_response();
     }
     terminate_hls_session_handler(State(srv), headers, peer, path).await
@@ -3355,15 +3807,17 @@ async fn serve_progressive_transcode(
             "start must be finite and >= 0 (got {start_secs})"
         )));
     }
-    let allow_stream_copy = matches!(srv.cfg.hw_accel, HwAccelMode::None);
+    let allow_stream_copy = true;
     let session_bytes = srv.hls.max_session_bytes();
+    let strict_audio = q.has_strict_audio_selector();
     let caps = q.to_capabilities(allow_stream_copy);
-    let (handle, _, negotiated, _) = match plan_and_negotiate_from_verified_handle_ext(
+    let (handle, _, negotiated, _, _) = match plan_and_negotiate_from_verified_handle_with_mode(
         handle,
         entry.size_bytes,
         session_bytes,
         allow_stream_copy,
         caps,
+        strict_audio,
     )
     .await
     {
@@ -3393,76 +3847,109 @@ async fn serve_progressive_transcode(
         Ok(bound) => bound,
         Err(resp) => return resp,
     };
-    let permit = match srv.hls.acquire_ffmpeg_permit_for_stream().await {
-        Ok(p) => p,
-        Err(e) => return hls_err_response(e),
-    };
-    let lease = srv.begin_playback();
-    let (bin, prefix) = srv.hls.ffmpeg_bin_and_prefix();
-    let args = srv.build_progressive_mp4_args_at(
-        input_path,
-        start_secs,
-        negotiated.delivery,
-        negotiated.audio_ordinal,
-    );
-    let mut cmd = tokio::process::Command::new(bin);
-    if !prefix.is_empty() {
-        cmd.args(prefix);
+    let configured_hw = srv.current_config().hw_accel;
+    let mut attempt_modes = vec![configured_hw];
+    if srv.hw_sw_fallback && !matches!(configured_hw, HwAccelMode::None) {
+        attempt_modes.push(HwAccelMode::None);
     }
-    let mut child = match cmd
-        .args(&args)
-        .stdin(std::process::Stdio::from(input))
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => return hls_err_response(HlsError::SpawnFailed(e.to_string())),
-    };
-    let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.start_kill();
-        return hls_err_response(HlsError::SpawnFailed(
-            "progressive encoder stdout unavailable".into(),
-        ));
-    };
-    let (stderr_tail, stderr_task) = hls::spawn_stderr_tail_collector(child.stderr.take());
-    let mut guard = ProgressiveChildGuard {
-        child,
-        stderr_task,
-        _permit: permit,
-        _lease: lease,
-    };
 
-    // Probe initial encoded bytes before committing HTTP 200 so immediate device or
-    // codec failure returns structured 502 with stderr tail instead of empty 200 OK.
-    let mut head_buf = vec![0u8; 64 * 1024];
-    let first_n = match tokio::time::timeout(Duration::from_secs(12), stdout.read(&mut head_buf))
-        .await
-    {
-        Ok(Ok(n)) if n > 0 => {
-            head_buf.truncate(n);
-            n
+    let mut last_err = None;
+    let mut started = None;
+    for (attempt_idx, mode) in attempt_modes.iter().copied().enumerate() {
+        let attempt_input = match input.try_clone() {
+            Ok(mut f) => {
+                let _ = std::io::Seek::rewind(&mut f);
+                f
+            }
+            Err(e) => return hls_err_response(HlsError::Io(e.to_string())),
+        };
+        let permit = match srv.hls.acquire_ffmpeg_permit_for_stream().await {
+            Ok(p) => p,
+            Err(e) => return hls_err_response(e),
+        };
+        let lease = srv.begin_playback();
+        let (bin, prefix) = srv.hls.ffmpeg_bin_and_prefix();
+        let args = srv.build_progressive_mp4_args_for_mode(
+            mode,
+            input_path,
+            start_secs,
+            negotiated.delivery,
+            negotiated.audio_ordinal,
+        );
+        let mut cmd = tokio::process::Command::new(bin);
+        if !prefix.is_empty() {
+            cmd.args(prefix);
         }
-        Ok(Ok(_)) => {
-            let status =
-                match tokio::time::timeout(Duration::from_millis(250), guard.child.wait()).await {
+        let mut child = match cmd
+            .args(&args)
+            .stdin(std::process::Stdio::from(attempt_input))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => return hls_err_response(HlsError::SpawnFailed(e.to_string())),
+        };
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.start_kill();
+            return hls_err_response(HlsError::SpawnFailed(
+                "progressive encoder stdout unavailable".into(),
+            ));
+        };
+        let (stderr_tail, stderr_task) = hls::spawn_stderr_tail_collector(child.stderr.take());
+        let mut guard = ProgressiveChildGuard {
+            child,
+            stderr_task,
+            _permit: permit,
+            _lease: lease,
+        };
+
+        // Probe initial encoded bytes before committing HTTP 200 so immediate device or
+        // codec failure returns structured 502 with stderr tail instead of empty 200 OK.
+        let mut head_buf = vec![0u8; 64 * 1024];
+        match tokio::time::timeout(Duration::from_secs(12), stdout.read(&mut head_buf)).await {
+            Ok(Ok(n)) if n > 0 => {
+                head_buf.truncate(n);
+                started = Some((head_buf, stdout, guard));
+                break;
+            }
+            Ok(Ok(_)) => {
+                let status = match tokio::time::timeout(
+                    Duration::from_millis(250),
+                    guard.child.wait(),
+                )
+                .await
+                {
                     Ok(Ok(s)) => s.to_string(),
                     _ => "exited with empty output".into(),
                 };
-            let tail =
-                hls::drain_and_format_encoder_stderr_tail(&stderr_tail, guard.stderr_task.take())
-                    .await;
-            return hls_err_response(HlsError::EncoderFailed(format!(
-                "progressive encoder failed ({status}){tail}"
-            )));
+                let tail = hls::drain_and_format_encoder_stderr_tail(
+                    &stderr_tail,
+                    guard.stderr_task.take(),
+                )
+                .await;
+                let msg = format!("progressive encoder failed ({status}){tail}");
+                drop(guard);
+                if attempt_idx + 1 < attempt_modes.len() && is_hw_device_or_init_error(&tail) {
+                    warn!(error = %msg, "hardware transcode failed before first output; retrying with libx264");
+                    last_err = Some(msg);
+                    continue;
+                }
+                return hls_err_response(HlsError::EncoderFailed(msg));
+            }
+            Ok(Err(e)) => return hls_err_response(HlsError::Io(e.to_string())),
+            Err(_) => {
+                return hls_err_response(HlsError::EncoderFailed(
+                    "progressive encoder timed out before initial output".into(),
+                ));
+            }
         }
-        Ok(Err(e)) => return hls_err_response(HlsError::Io(e.to_string())),
-        Err(_) => {
-            return hls_err_response(HlsError::EncoderFailed(
-                "progressive encoder timed out before initial output".into(),
-            ));
-        }
+    }
+    let Some((head_buf, stdout, guard)) = started else {
+        return hls_err_response(HlsError::EncoderFailed(
+            last_err.unwrap_or_else(|| "progressive encoder failed".into()),
+        ));
     };
 
     let reader = PlaybackReader {
@@ -3474,10 +3961,10 @@ async fn serve_progressive_transcode(
             media_file_id: id.to_string(),
             expected_revision,
             hls: None,
+            cache: None,
         }),
         state: PlaybackReadState::NeedsVerify,
     };
-    let _ = first_n;
 
     build_response(
         Response::builder()
@@ -3491,11 +3978,15 @@ async fn serve_progressive_transcode(
 
 async fn stream_media_handler(
     State(srv): State<MediaServerEngine>,
+    method: axum::http::Method,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<StreamQuery>,
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
+    if let Err(resp) = require_playback_enabled(&srv) {
+        return resp;
+    }
     if let Err(resp) = require_authenticated_request(&srv, &headers, extract_peer_ip(peer)) {
         return resp;
     }
@@ -3509,6 +4000,16 @@ async fn stream_media_handler(
         Err(resp) => return resp,
     };
     if q.mode.as_deref() == Some("transcode") {
+        if method == axum::http::Method::HEAD {
+            return build_response(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "video/mp4")
+                    .header(header::CACHE_CONTROL, "private, no-store")
+                    .header(header::VARY, "Authorization, Cookie"),
+                Body::empty(),
+            );
+        }
         return serve_progressive_transcode(&srv, &id, &q, entry, handle).await;
     }
     let lease = srv.begin_playback();
@@ -3522,6 +4023,7 @@ async fn stream_media_handler(
             media_file_id: id,
             expected_revision,
             hls: None,
+            cache: None,
         }),
     )
     .await
@@ -3640,15 +4142,29 @@ struct HlsPlaybackBinding {
     expected_seg_path: PathBuf,
 }
 
+#[derive(Clone)]
+struct VerifiedPlaybackCache {
+    policy_epoch: u64,
+    db_changes: u64,
+    entry_path: PathBuf,
+    entry_dev: u64,
+    entry_ino: u64,
+    entry_size: u64,
+    kind: monarr_core::MediaKind,
+    feed_roots: Option<Option<Vec<PathBuf>>>,
+}
+
 struct PlaybackAuthority {
     srv: MediaServerEngine,
     media_file_id: String,
     expected_revision: String,
     hls: Option<HlsPlaybackBinding>,
+    cache: Option<VerifiedPlaybackCache>,
 }
 
-type VerifyFuture =
-    std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>;
+type VerifyFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = std::io::Result<VerifiedPlaybackCache>> + Send>,
+>;
 
 enum PlaybackReadState {
     NeedsVerify,
@@ -3657,18 +4173,101 @@ enum PlaybackReadState {
     Failed,
 }
 
+async fn verify_hls_binding_only(
+    srv: &MediaServerEngine,
+    media_file_id: &str,
+    expected_revision: &str,
+    binding: &HlsPlaybackBinding,
+) -> std::io::Result<()> {
+    let denied = || std::io::Error::other("media playback unavailable");
+    let info = srv
+        .hls
+        .inspect_session_for_user(&binding.owner_uid, &binding.session_id)
+        .await
+        .map_err(|_| denied())?;
+    if info.media_file_id != media_file_id {
+        return Err(denied());
+    }
+    let (resolved_path, _) = srv
+        .hls
+        .resolve_verified_segment_for_user(
+            &binding.owner_uid,
+            media_file_id,
+            &binding.segment,
+            expected_revision,
+        )
+        .await
+        .map_err(|_| denied())?;
+    if resolved_path != binding.expected_seg_path {
+        return Err(denied());
+    }
+    Ok(())
+}
+
 async fn verify_playback_revision(
     srv: MediaServerEngine,
     media_file_id: String,
     expected_revision: String,
     hls: Option<HlsPlaybackBinding>,
-) -> std::io::Result<()> {
+    prev_cache: Option<VerifiedPlaybackCache>,
+) -> std::io::Result<VerifiedPlaybackCache> {
     let denied = || std::io::Error::other("media playback unavailable");
+    // Fast path: skip SQLite table queries and root/file canonicalize when neither policy epoch,
+    // DB write count, dynamic ChannelFeed roots, nor file metadata changed since the last frame.
+    if let Some(cached) = prev_cache {
+        let epoch_ok = srv.policy_epoch() == cached.policy_epoch;
+        let feed_ok = if cached.kind == monarr_core::MediaKind::ChannelFeed {
+            srv.feed_access_policy.as_ref().map(|p| p()) == cached.feed_roots
+        } else {
+            true
+        };
+        let db_ok = epoch_ok
+            && feed_ok
+            && srv
+                .db
+                .with_conn(|conn| Ok(conn.total_changes()))
+                .await
+                .is_ok_and(|ch| ch == cached.db_changes);
+        if db_ok {
+            let meta_ok = tokio::fs::symlink_metadata(&cached.entry_path)
+                .await
+                .is_ok_and(|disk_meta| {
+                    if !disk_meta.is_file() || disk_meta.len() != cached.entry_size {
+                        return false;
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        (disk_meta.dev(), disk_meta.ino()) == (cached.entry_dev, cached.entry_ino)
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        true
+                    }
+                });
+            if meta_ok {
+                if let Some(ref binding) = hls {
+                    verify_hls_binding_only(&srv, &media_file_id, &expected_revision, binding)
+                        .await?;
+                }
+                return Ok(cached);
+            }
+        }
+    }
+
     let release_hls = || async {
         if let Some(binding) = &hls {
             srv.hls
                 .release_session_for_user(&binding.owner_uid, &media_file_id)
                 .await;
+        }
+    };
+    let policy_epoch = srv.policy_epoch();
+    let db_changes = match srv.db.with_conn(|conn| Ok(conn.total_changes())).await {
+        Ok(ch) => ch,
+        Err(_) => {
+            release_hls().await;
+            return Err(denied());
         }
     };
     let Ok(Some(entry)) = srv.db.get_media_file(&media_file_id).await else {
@@ -3679,6 +4278,12 @@ async fn verify_playback_revision(
         release_hls().await;
         return Err(denied());
     };
+    let feed_roots: Option<Option<Vec<PathBuf>>> =
+        if parent.kind == monarr_core::MediaKind::ChannelFeed {
+            srv.feed_access_policy.as_ref().map(|p| p())
+        } else {
+            None
+        };
     if parent.kind.is_restricted()
         || resolve_allowed_media_path_for_kind(&srv, &entry.path, parent.kind)
             .await
@@ -3716,30 +4321,19 @@ async fn verify_playback_revision(
         release_hls().await;
         return Err(denied());
     }
-    if let Some(binding) = hls {
-        let info = srv
-            .hls
-            .inspect_session_for_user(&binding.owner_uid, &binding.session_id)
-            .await
-            .map_err(|_| denied())?;
-        if info.media_file_id != media_file_id {
-            return Err(denied());
-        }
-        let (resolved_path, _) = srv
-            .hls
-            .resolve_verified_segment_for_user(
-                &binding.owner_uid,
-                &media_file_id,
-                &binding.segment,
-                &expected_revision,
-            )
-            .await
-            .map_err(|_| denied())?;
-        if resolved_path != binding.expected_seg_path {
-            return Err(denied());
-        }
+    if let Some(binding) = &hls {
+        verify_hls_binding_only(&srv, &media_file_id, &expected_revision, binding).await?;
     }
-    Ok(())
+    Ok(VerifiedPlaybackCache {
+        policy_epoch,
+        db_changes,
+        entry_path: entry.path,
+        entry_dev: entry.dev,
+        entry_ino: entry.ino,
+        entry_size: entry.size_bytes,
+        kind: parent.kind,
+        feed_roots,
+    })
 }
 
 // Keep the lease with the open reader through EOF, cancellation or a dropped
@@ -3780,12 +4374,16 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for PlaybackReader<R>
                         auth.media_file_id.clone(),
                         auth.expected_revision.clone(),
                         auth.hls.clone(),
+                        auth.cache.clone(),
                     ));
                     this.state = PlaybackReadState::Verifying(fut);
                 }
                 PlaybackReadState::Verifying(fut) => match fut.as_mut().poll(cx) {
                     std::task::Poll::Pending => return std::task::Poll::Pending,
-                    std::task::Poll::Ready(Ok(())) => {
+                    std::task::Poll::Ready(Ok(next_cache)) => {
+                        if let Some(auth) = this.authority.as_mut() {
+                            auth.cache = Some(next_cache);
+                        }
                         this.state = PlaybackReadState::AuthorizedForChunk;
                     }
                     std::task::Poll::Ready(Err(err)) => {
@@ -3927,14 +4525,15 @@ impl Module for MediaServerEngine {
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
-        debug!(server = %self.cfg.server_name, "media server module active");
+        let cfg = self.current_config();
+        debug!(server = %cfg.server_name, "media server module active");
         let orphans = self.hls.cleanup_orphan_dirs().await;
         if orphans > 0 {
             debug!(orphans, "cleaned up orphan HLS transcode directories");
         }
-        if self.cfg.enable_dlna {
+        if cfg.enable_dlna {
             warn!(
-                server = %self.cfg.server_name,
+                server = %cfg.server_name,
                 dlna_enabled = true,
                 dlna_supported = false,
                 "enable_dlna=true is configured, but DLNA SSDP/SOAP discovery is not yet supported"
@@ -5369,9 +5968,14 @@ mod tests {
                 !hw.iter().any(|a| a == "-noaccurate_seek"),
                 "hardware mode {hw_accel:?} must not emit -noaccurate_seek: {hw:?}"
             );
+            let expected_seek_vf = match hw_accel {
+                HwAccelMode::Vaapi => "realtime,format=nv12,hwupload",
+                HwAccelMode::Qsv => "realtime,format=nv12,hwupload=extra_hw_frames=64",
+                _ => "realtime",
+            };
             assert!(
-                hw.windows(2).any(|p| p == ["-vf", "realtime"]),
-                "hardware mode {hw_accel:?} must emit -vf realtime on positive seek: {hw:?}"
+                hw.windows(2).any(|p| p == ["-vf", expected_seek_vf]),
+                "hardware mode {hw_accel:?} must emit -vf {expected_seek_vf} on positive seek: {hw:?}"
             );
             assert!(
                 hw.windows(2).any(|p| p == ["-af", "arealtime"]),
@@ -5416,9 +6020,20 @@ mod tests {
                 assert!(
                     !args
                         .iter()
-                        .any(|a| a == "-ss" || a == "-vf" || a == "-af" || a == "realtime" || a == "arealtime"),
+                        .any(|a| a == "-ss" || a == "-af" || a.contains("realtime") || a == "arealtime"),
                     "zero/invalid seek {zero_or_invalid:?} must not emit -ss or realtime filters for {hw_accel:?}: {args:?}"
                 );
+                if matches!(hw_accel, HwAccelMode::Vaapi | HwAccelMode::Qsv) {
+                    assert!(
+                        args.iter().any(|a| a == "-vf"),
+                        "hwupload filter required for {hw_accel:?}: {args:?}"
+                    );
+                } else {
+                    assert!(
+                        !args.iter().any(|a| a == "-vf"),
+                        "zero/invalid seek {zero_or_invalid:?} must not emit -vf for {hw_accel:?}: {args:?}"
+                    );
+                }
             }
 
             let seek_args = srv.build_hls_transcode_args_at(
@@ -5431,9 +6046,14 @@ mod tests {
                 .windows(2)
                 .position(|p| p == ["-ss", "4.500"])
                 .expect("positive seek must emit -ss 4.500");
+            let expected_seek_vf = match hw_accel {
+                HwAccelMode::Vaapi => "realtime,format=nv12,hwupload",
+                HwAccelMode::Qsv => "realtime,format=nv12,hwupload=extra_hw_frames=64",
+                _ => "realtime",
+            };
             let vf_pos = seek_args
                 .windows(2)
-                .position(|p| p == ["-vf", "realtime"])
+                .position(|p| p == ["-vf", expected_seek_vf])
                 .expect("positive seek must emit -vf realtime");
             let af_pos = seek_args
                 .windows(2)
@@ -5702,10 +6322,18 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(master_crash.status(), StatusCode::NOT_FOUND);
+        assert_eq!(master_crash.status(), StatusCode::BAD_GATEWAY);
+        let crash_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(master_crash.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(crash_json["code"], "encoder_failed");
+        assert_eq!(crash_json["failure_kind"], "device");
         assert!(
             t0.elapsed() < Duration::from_secs(2),
-            "expected fast 404 on exited ffmpeg child, took {:?}",
+            "expected fast 502 on exited ffmpeg child, took {:?}",
             t0.elapsed()
         );
         crash_mgr.shutdown_all().await;
@@ -7273,8 +7901,11 @@ mod tests {
         assert_eq!(srv.vaapi_device(), "/dev/dri/renderD129");
         let args =
             srv.build_hls_transcode_args(&PathBuf::from("in.mkv"), &PathBuf::from("out.m3u8"));
-        assert!(args.contains(&"/dev/dri/renderD129".to_string()));
-        assert!(!args.contains(&"/etc/passwd".to_string()));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-init_hw_device", "vaapi=va:/dev/dri/renderD129"]));
+        assert!(args.windows(2).any(|w| w == ["-filter_hw_device", "va"]));
+        assert!(!args.iter().any(|a| a.contains("/etc/passwd")));
     }
 
     #[cfg(unix)]
@@ -10269,7 +10900,7 @@ mod tests {
         assert!(remux.contains(&"-re".to_string()));
         assert!(remux
             .windows(4)
-            .any(|w| w == ["-map", "0:v:0", "-map", "0:a:0"]));
+            .any(|w| w == ["-map", "0:v:0?", "-map", "0:a:0?"]));
         assert!(remux
             .windows(4)
             .any(|w| w == ["-c:v", "copy", "-c:a", "copy"]));
@@ -10285,7 +10916,7 @@ mod tests {
         assert!(audio.contains(&"-re".to_string()));
         assert!(audio
             .windows(4)
-            .any(|w| w == ["-map", "0:v:0", "-map", "0:a:0"]));
+            .any(|w| w == ["-map", "0:v:0?", "-map", "0:a:0?"]));
         assert!(audio.windows(2).any(|w| w == ["-c:v", "copy"]));
         assert!(audio
             .windows(6)
@@ -10913,7 +11544,7 @@ mod tests {
         assert!(fmp4_args
             .windows(2)
             .any(|w| w == ["-hls_fmp4_init_filename", "init.m4s"]));
-        assert!(fmp4_args.windows(2).any(|w| w == ["-map", "0:a:1"]));
+        assert!(fmp4_args.windows(2).any(|w| w == ["-map", "0:a:1?"]));
 
         let prog_args = engine.build_progressive_mp4_args_at(
             Path::new("/dev/fd/0"),
@@ -10922,7 +11553,7 @@ mod tests {
             1,
         );
         assert!(prog_args.windows(2).any(|w| w == ["-ss", "15.500"]));
-        assert!(prog_args.windows(2).any(|w| w == ["-map", "0:a:1"]));
+        assert!(prog_args.windows(2).any(|w| w == ["-map", "0:a:1?"]));
         assert!(prog_args
             .windows(2)
             .any(|w| w == ["-movflags", "frag_keyframe+empty_moov+default_base_moof"]));
@@ -11098,6 +11729,514 @@ mod tests {
         assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
         let missing_body = to_bytes(missing_resp.into_body(), 16 * 1024).await.unwrap();
         assert_eq!(missing_body.as_ref(), b"media file not found");
+    }
+
+    #[tokio::test]
+    async fn vaapi_qsv_nvenc_pipeline_args_and_hw_fallback() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let input = Path::new("/dev/fd/0");
+        let output = Path::new("/tmp/out/master.m3u8");
+
+        // VAAPI args valid at start_secs = 0.0 and > 0.0.
+        let vaapi = MediaServerEngine::new(
+            MediaServerConfig {
+                hw_accel: HwAccelMode::Vaapi,
+                ..Default::default()
+            },
+            db.clone(),
+        )
+        .with_vaapi_device("/dev/dri/renderD129");
+        let v0 = vaapi.build_hls_delivery_args_ext(
+            input,
+            0.0,
+            output,
+            playback_plan::Delivery::VideoTranscode,
+            true,
+            0,
+        );
+        assert!(v0
+            .windows(2)
+            .any(|w| w == ["-init_hw_device", "vaapi=va:/dev/dri/renderD129"]));
+        assert!(v0.windows(2).any(|w| w == ["-filter_hw_device", "va"]));
+        assert!(v0.windows(2).any(|w| w == ["-vf", "format=nv12,hwupload"]));
+        let v10 = vaapi.build_hls_delivery_args_ext(
+            input,
+            10.0,
+            output,
+            playback_plan::Delivery::VideoTranscode,
+            true,
+            0,
+        );
+        assert!(v10
+            .windows(2)
+            .any(|w| w == ["-vf", "realtime,format=nv12,hwupload"]));
+        assert!(v10.windows(2).any(|w| w == ["-af", "arealtime"]));
+
+        // QSV and NVENC use -hwaccel auto and enforce 8-bit formats.
+        let qsv = MediaServerEngine::new(
+            MediaServerConfig {
+                hw_accel: HwAccelMode::Qsv,
+                ..Default::default()
+            },
+            db.clone(),
+        );
+        let q0 = qsv.build_hls_delivery_args_ext(
+            input,
+            0.0,
+            output,
+            playback_plan::Delivery::VideoTranscode,
+            false,
+            0,
+        );
+        assert!(q0.windows(2).any(|w| w == ["-hwaccel", "auto"]));
+        assert!(q0
+            .windows(2)
+            .any(|w| w == ["-vf", "format=nv12,hwupload=extra_hw_frames=64"]));
+
+        let nvenc = MediaServerEngine::new(
+            MediaServerConfig {
+                hw_accel: HwAccelMode::Nvenc,
+                ..Default::default()
+            },
+            db.clone(),
+        );
+        let n0 = nvenc.build_hls_delivery_args_ext(
+            input,
+            0.0,
+            output,
+            playback_plan::Delivery::VideoTranscode,
+            false,
+            0,
+        );
+        assert!(n0.windows(2).any(|w| w == ["-hwaccel", "auto"]));
+        assert!(n0.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
+
+        // HEVC copy into fMP4 emits -tag:v hvc1.
+        let hevc_fmp4 = vaapi.build_hls_delivery_args_with_codec(
+            input,
+            0.0,
+            output,
+            playback_plan::Delivery::Remux,
+            true,
+            0,
+            Some("hevc"),
+        );
+        assert!(hevc_fmp4.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
+
+        // HW->SW fallback retries libx264 on progressive device error when opted in.
+        let video = dir.path().join("hwfb.mp4");
+        std::fs::write(&video, b"dummy-video-bytes").unwrap();
+        seed_media_item(&db, "c_hwfb", "HW Fallback Film", "mf_hwfb", video, 17, 701).await;
+        let script = "case \"$*\" in *h264_vaapi*) echo 'vaapi device /dev/dri/renderD128 unavailable' >&2; exit 2;; *libx264*) printf 'FAKE-MP4-BYTES';; *) exit 3;; esac";
+        let mgr = mock_hls_manager(script, 2, dir.path());
+        let app = vaapi
+            .with_allowed_media_roots(vec![dir.path().to_path_buf()])
+            .with_hls_manager(mgr)
+            .with_user_token("alice", "tok-a")
+            .with_hw_sw_fallback(true)
+            .router();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/Videos/mf_hwfb/stream?mode=transcode")
+                    .header("x-emby-token", "tok-a")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        assert_eq!(&bytes[..], b"FAKE-MP4-BYTES");
+    }
+
+    #[tokio::test]
+    async fn msv06_master_m3u8_vaapi_device_loss_returns_502_device_lost() {
+        let dir = tempdir().unwrap();
+        let hls_base = tempdir().unwrap();
+        let video = dir.path().join("devloss.mkv");
+        std::fs::write(&video, b"bytes").unwrap();
+        let db = Database::open_in_memory().unwrap();
+        seed_media_item(&db, "c_dl", "Dev Loss", "mf_dl", video, 5, 702).await;
+        let mgr = mock_hls_manager(
+            "echo 'vaapi device /dev/dri/renderD128 unavailable' >&2; exit 2",
+            2,
+            hls_base.path(),
+        );
+        let app = MediaServerEngine::new(MediaServerConfig::default(), db)
+            .with_hls_manager(mgr.clone())
+            .with_allowed_media_roots(vec![dir.path().to_path_buf()])
+            .with_user_token("alice", "tok-a")
+            .router();
+        let start = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/Videos/mf_dl/hls/start")
+                    .header("x-emby-token", "tok-a")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start.status(), StatusCode::OK);
+
+        let master = app
+            .oneshot(
+                Request::builder()
+                    .uri("/Videos/mf_dl/hls/master.m3u8")
+                    .header("x-emby-token", "tok-a")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(master.status(), StatusCode::BAD_GATEWAY);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(master.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["code"], "device_lost");
+        assert_eq!(body["failure_kind"], "device");
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn msv08_hls_start_rejects_progressive_only_client_with_422() {
+        let dir = tempdir().unwrap();
+        let hls_base = tempdir().unwrap();
+        let video = dir.path().join("progonly.mkv");
+        std::fs::write(&video, b"bytes").unwrap();
+        let db = Database::open_in_memory().unwrap();
+        seed_media_item(&db, "c_po", "Prog Only", "mf_po", video, 5, 703).await;
+        let mgr = mock_hls_manager("exec sleep 30", 2, hls_base.path());
+        let app = MediaServerEngine::new(MediaServerConfig::default(), db)
+            .with_hls_manager(mgr.clone())
+            .with_allowed_media_roots(vec![dir.path().to_path_buf()])
+            .with_user_token("alice", "tok-a")
+            .router();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/Videos/mf_po/hls/start")
+                    .header("x-emby-token", "tok-a")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "capabilities": {
+                                "supports_native_hls": false,
+                                "supports_mse_hls": false,
+                                "supports_hls_fmp4": false,
+                                "supports_progressive_mp4": true
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(json["code"], "progressive_only");
+        assert_eq!(
+            json["progressive_play_url"],
+            "/media/Videos/mf_po/stream?mode=transcode"
+        );
+        assert_eq!(mgr.active_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn msv07_transient_503_does_not_destroy_active_hls_session() {
+        use monarr_core::{ByteVerificationAdmission, ByteVerifyPermit};
+        use std::sync::Mutex;
+
+        let allowed = tempdir().unwrap();
+        let hls_base = tempdir().unwrap();
+        let media = allowed.path().join("live503.mkv");
+        std::fs::write(&media, b"segment-bytes").unwrap();
+        let db = Database::open_in_memory().unwrap();
+        seed_media_item(&db, "c_t503", "Live 503", "mf_t503", media, 13, 704).await;
+
+        struct ToggleGate(Mutex<bool>);
+        #[async_trait]
+        impl ByteVerificationAdmission for ToggleGate {
+            async fn acquire_byte_verify(&self, _interactive: bool) -> Result<ByteVerifyPermit> {
+                if *self.0.lock().unwrap() {
+                    Err(MonarrError::RateLimited {
+                        retry_after_ms: 1000,
+                    })
+                } else {
+                    Ok(Box::new(()))
+                }
+            }
+        }
+        let gate = Arc::new(ToggleGate(Mutex::new(false)));
+        db.set_byte_verification_admission(Arc::clone(&gate) as Arc<dyn ByteVerificationAdmission>);
+        let script = "out=''; for a in \"$@\"; do out=\"$a\"; done; dir=$(dirname \"$out\"); printf 'tsdata' > \"$dir/seg_000.ts\"; printf '#EXTM3U\\n' > \"$out\"; exec sleep 30";
+        let mgr = mock_hls_manager(script, 2, hls_base.path());
+        let app = MediaServerEngine::new(MediaServerConfig::default(), db)
+            .with_hls_manager(mgr.clone())
+            .with_allowed_media_roots(vec![allowed.path().to_path_buf()])
+            .with_user_token("alice", "tok-a")
+            .router();
+
+        let start = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/Videos/mf_t503/hls/start")
+                    .header("x-emby-token", "tok-a")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start.status(), StatusCode::OK);
+        let master = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/Videos/mf_t503/hls/master.m3u8")
+                    .header("x-emby-token", "tok-a")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(master.status(), StatusCode::OK);
+
+        *gate.0.lock().unwrap() = true;
+        let busy = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/Videos/mf_t503/hls/seg_000.ts")
+                    .header("x-emby-token", "tok-a")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(mgr.active_count().await, 1);
+
+        *gate.0.lock().unwrap() = false;
+        let recovered = app
+            .oneshot(
+                Request::builder()
+                    .uri("/Videos/mf_t503/hls/seg_000.ts")
+                    .header("x-emby-token", "tok-a")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recovered.status(), StatusCode::OK);
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn msv10_notify_webhook_posts_redacts_and_live_config_gates_playback() {
+        use axum::http::Method;
+        use tokio::net::TcpListener;
+
+        let seen_method = Arc::new(std::sync::Mutex::new(None::<Method>));
+        let sm = Arc::clone(&seen_method);
+        let wh_app = Router::new().route(
+            "/Library/Refresh",
+            axum::routing::any(move |method: Method| {
+                let sm = Arc::clone(&sm);
+                async move {
+                    *sm.lock().unwrap() = Some(method);
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, wh_app).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let video = dir.path().join("livecfg.mp4");
+        std::fs::write(&video, b"0123456789").unwrap();
+        let db = Database::open_in_memory().unwrap();
+        seed_media_item(&db, "c_lc", "Live Cfg", "mf_lc", video, 10, 705).await;
+
+        let cfg = MediaServerConfig {
+            external_webhooks: vec![
+                monarr_core::config::ExternalMediaWebhook {
+                    name: "jf".into(),
+                    kind: "jellyfin".into(),
+                    url: format!("http://{addr}/Library/Refresh"),
+                    token: Some(monarr_core::SecretString::new("tok-jf")),
+                },
+                monarr_core::config::ExternalMediaWebhook {
+                    name: "dead".into(),
+                    kind: "jellyfin".into(),
+                    url: "http://127.0.0.1:1/Library/Refresh?api_key=supersecret".into(),
+                    token: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let eng = MediaServerEngine::new(cfg.clone(), db)
+            .with_allowed_media_roots(vec![dir.path().to_path_buf()])
+            .with_user_token("alice", "tok-a");
+        let results = eng.notify_external_refresh().await;
+        assert_eq!(results[0].1, Ok(204));
+        assert_eq!(*seen_method.lock().unwrap(), Some(Method::POST));
+        let err_msg = results[1].1.as_ref().unwrap_err();
+        assert!(!err_msg.contains("supersecret"), "secret leaked: {err_msg}");
+        server_task.abort();
+
+        // Live config disable blocks playback endpoints immediately without restart.
+        let app = eng.clone().router();
+        eng.update_config(MediaServerConfig {
+            enable_web_player: false,
+            enable_jellyfin_compat: false,
+            ..cfg
+        });
+        let blocked = app
+            .oneshot(
+                Request::builder()
+                    .uri("/Videos/mf_lc/stream")
+                    .header("x-emby-token", "tok-a")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn msv12_msv13_persisted_jf_id_items_cap_head_transcode_sanitized_sub_and_dup_headers() {
+        let dir = tempdir().unwrap();
+        let video = dir.path().join("demo.mp4");
+        std::fs::write(&video, b"0123456789").unwrap();
+        let big_srt = dir.path().join("demo.eng.srt");
+        // Oversized subtitle (> 4 MiB)
+        std::fs::write(&big_srt, vec![b'a'; 4 * 1024 * 1024 + 10]).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        seed_media_item(&db, "c_m12", "Demo", "mf_m12", video, 10, 706).await;
+
+        let bad_bin = dir.path().join("must-not-run.sh");
+        let marker = dir.path().join("ran");
+        std::fs::write(
+            &bad_bin,
+            format!("#!/bin/sh\n: > \"{}\"\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&bad_bin).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&bad_bin, p).unwrap();
+        }
+        let mgr = Arc::new(HlsSessionManager::with_base_dir(
+            bad_bin.to_string_lossy().to_string(),
+            2,
+            Duration::from_secs(60),
+            dir.path(),
+        ));
+        let eng = MediaServerEngine::new(MediaServerConfig::default(), db.clone())
+            .with_hls_manager(mgr)
+            .with_allowed_media_roots(vec![dir.path().to_path_buf()])
+            .with_user_token("admin", "tok-admin");
+        let app = eng.router();
+
+        // 1. Jellyfin public info persists a non-hardcoded UUID across calls.
+        let r1: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/System/Info/Public")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                4096,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let id1 = r1["Id"].as_str().unwrap();
+        assert_ne!(id1, "monarr-mediaserver-01");
+        let persisted = db.get_kv(KV_JELLYFIN_SERVER_ID).await.unwrap().unwrap();
+        assert_eq!(persisted.as_str(), Some(id1));
+
+        // 2. HEAD transcode returns 200 without invoking FFmpeg.
+        let head = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("HEAD")
+                    .uri("/Videos/mf_m12/stream?mode=transcode")
+                    .header("x-emby-token", "tok-admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert!(!marker.exists(), "HEAD transcode must not spawn ffmpeg");
+
+        // 3. Oversized subtitle returns 413 without leaking host path.
+        let sub_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/Videos/mf_m12/subtitles/0")
+                    .header("x-emby-token", "tok-admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sub_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let sub_body = String::from_utf8(
+            axum::body::to_bytes(sub_resp.into_body(), 4096)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!sub_body.contains(&dir.path().to_string_lossy().to_string()));
+
+        // 4. Duplicate X-Monarr-User headers are rejected.
+        let dup_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/Items")
+                    .header("x-emby-token", "tok-admin")
+                    .header("x-monarr-user", "alice")
+                    .header("x-monarr-user", "bob")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_resp.status(), StatusCode::FORBIDDEN);
     }
 }
 

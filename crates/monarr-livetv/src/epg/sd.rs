@@ -1,6 +1,6 @@
 use crate::epg::matcher::normalize_callsign;
 use crate::epg::xmltv::{deterministic_epg_channel_id, XmltvIngestOutcome};
-use crate::ingest::load_json_vault_secret;
+use crate::ingest::{encode_url_path_segment, load_json_vault_secret};
 use chrono::{DateTime, Utc};
 use monarr_core::{MonarrError, Result, SecretVault};
 use monarr_db::livetv::{LiveTvEpgChannelRow, LiveTvEpgProgrammeRow, LiveTvEpgSourceRow};
@@ -12,7 +12,7 @@ use monarr_kernel::{
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use zeroize::Zeroize;
 
 pub const MAX_SD_JSON_BYTES: usize = 16 * 1024 * 1024;
@@ -146,14 +146,31 @@ pub async fn sync_schedules_direct(
             .unwrap_or_default()
     };
 
+    let matched_epg_ids: Option<HashSet<String>> = if source.ingest_matched_only {
+        let channels = db.list_livetv_channels_all().await?;
+        let mut ids = HashSet::new();
+        for ch in channels {
+            if let Some(eid) = ch.epg_channel_id {
+                let trimmed = eid.trim();
+                if !trimmed.is_empty() {
+                    ids.insert(trimmed.to_string());
+                }
+            }
+        }
+        Some(ids)
+    } else {
+        None
+    };
+
     // 3. Fetch stations from lineups
     let mut epg_channels: Vec<LiveTvEpgChannelRow> = Vec::new();
     let mut station_ids: Vec<String> = Vec::new();
     for lineup in &lineup_ids {
+        let encoded_lineup = encode_url_path_segment(lineup);
         let map_resp = sd_request(
             http,
             Method::GET,
-            &format!("{api_base}/lineups/{lineup}"),
+            &format!("{api_base}/lineups/{encoded_lineup}"),
             Some(&token),
             None,
             source.allow_private_ip,
@@ -178,6 +195,11 @@ pub async fn sync_schedules_direct(
                     .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
                     .map(str::to_string);
                 let ec_id = deterministic_epg_channel_id(&source.id, sid);
+                if let Some(ref matched) = matched_epg_ids {
+                    if !matched.contains(&ec_id) && !matched.contains(sid) {
+                        continue;
+                    }
+                }
                 station_ids.push(sid.to_string());
                 epg_channels.push(LiveTvEpgChannelRow {
                     id: ec_id,
@@ -254,7 +276,7 @@ pub async fn sync_schedules_direct(
     let mut meta_map: HashMap<String, ProgramMeta> = HashMap::new();
     for chunk in program_ids.chunks(200) {
         let body = Value::Array(chunk.iter().map(|id| Value::String(id.clone())).collect());
-        if let Ok(resp) = sd_request(
+        let resp = sd_request(
             http,
             Method::POST,
             &format!("{api_base}/programs"),
@@ -262,41 +284,39 @@ pub async fn sync_schedules_direct(
             Some(body),
             source.allow_private_ip,
         )
-        .await
-        {
-            if let Some(arr) = resp.as_array() {
-                for item in arr {
-                    let Some(pid) = item.get("programID").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let title = item
-                        .get("titles")
-                        .and_then(Value::as_array)
-                        .and_then(|a| a.first())
-                        .and_then(|t| t.get("title120"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("Untitled")
-                        .to_string();
-                    let subtitle = item
-                        .get("episodeTitle150")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    let desc = item
-                        .get("descriptions")
-                        .and_then(|d| d.get("description1000").or_else(|| d.get("description100")))
-                        .and_then(Value::as_array)
-                        .and_then(|a| a.first())
-                        .and_then(|o| o.get("description"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    let cat = item
-                        .get("genres")
-                        .and_then(Value::as_array)
-                        .and_then(|a| a.first())
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    meta_map.insert(pid.to_string(), (title, subtitle, desc, cat));
-                }
+        .await?;
+        if let Some(arr) = resp.as_array() {
+            for item in arr {
+                let Some(pid) = item.get("programID").and_then(Value::as_str) else {
+                    continue;
+                };
+                let title = item
+                    .get("titles")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(|t| t.get("title120"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Untitled")
+                    .to_string();
+                let subtitle = item
+                    .get("episodeTitle150")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let desc = item
+                    .get("descriptions")
+                    .and_then(|d| d.get("description1000").or_else(|| d.get("description100")))
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(|o| o.get("description"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let cat = item
+                    .get("genres")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                meta_map.insert(pid.to_string(), (title, subtitle, desc, cat));
             }
         }
     }

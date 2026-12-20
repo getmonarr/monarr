@@ -9,11 +9,25 @@ pub const SSDP_PORT: u16 = 1900;
 
 /// Build a standards-compliant SSDP `M-SEARCH` response for Monarr's virtual HDHomeRun tuner.
 pub fn build_ssdp_response(base_url: &str, device_id: &str, search_target: &str) -> String {
-    let location = format!("{}/hdhr/device.xml", base_url.trim_end_matches('/'));
-    let st = if search_target.trim().is_empty() || search_target.eq_ignore_ascii_case("ssdp:all") {
+    let clean_base = base_url
+        .trim_end_matches('/')
+        .replace(['\r', '\n', '\0'], "");
+    let clean_dev = device_id.replace(['\r', '\n', '\0'], "");
+    let location = format!("{clean_base}/hdhr/device.xml");
+    let raw_st = search_target.trim().replace(['\r', '\n', '\0'], "");
+    let lower = raw_st.to_ascii_lowercase();
+    let st = if raw_st.is_empty()
+        || lower == "ssdp:all"
+        || !matches!(
+            lower.as_str(),
+            "upnp:rootdevice"
+                | "urn:schemas-upnp-org:device:mediaserver:1"
+                | "urn:schemas-atsc-org:device:tv:1"
+                | "urn:schemas-hdhomerun-org:device:tuner:1"
+        ) {
         "upnp:rootdevice"
     } else {
-        search_target.trim()
+        raw_st.as_str()
     };
     format!(
         "HTTP/1.1 200 OK\r\n\
@@ -22,12 +36,12 @@ pub fn build_ssdp_response(base_url: &str, device_id: &str, search_target: &str)
          LOCATION: {location}\r\n\
          SERVER: Monarr/1.0 UPnP/1.0 HDHomeRun/1.0\r\n\
          ST: {st}\r\n\
-         USN: uuid:monarr-hdhr-{device_id}::{st}\r\n\r\n"
+         USN: uuid:monarr-hdhr-{clean_dev}::{st}\r\n\r\n"
     )
 }
 
 /// Inspect an incoming UDP SSDP packet and return the matched `ST` if it is a valid `M-SEARCH`
-/// targeting UPnP root devices or HDHomeRun/MediaServer devices.
+/// targeting UPnP root devices or HDHomeRun/MediaServer devices (strict allowlist).
 pub fn match_ssdp_msearch(packet: &str) -> Option<String> {
     let first = packet.lines().next()?.trim();
     if !first.starts_with("M-SEARCH ") {
@@ -43,23 +57,24 @@ pub fn match_ssdp_msearch(packet: &str) -> Option<String> {
         }
     }
     let target = st?;
+    if target.contains(['\r', '\n', '\0']) {
+        return None;
+    }
     let lower = target.to_ascii_lowercase();
-    if lower == "ssdp:all"
-        || lower == "upnp:rootdevice"
-        || lower.contains("mediaserver")
-        || lower.contains("atsc")
-        || lower.contains("hdhomerun")
-    {
-        Some(target)
-    } else {
-        None
+    match lower.as_str() {
+        "ssdp:all"
+        | "upnp:rootdevice"
+        | "urn:schemas-upnp-org:device:mediaserver:1"
+        | "urn:schemas-atsc-org:device:tv:1"
+        | "urn:schemas-hdhomerun-org:device:tuner:1" => Some(target),
+        _ => None,
     }
 }
 
 /// Opt-in pure-Rust UDP SSDP responder (`239.255.255.250:1900`), rate-limited to `<=10 resp/s`.
 pub async fn run_ssdp_responder(base_url: String, device_id: String, cancel: CancellationToken) {
     let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, SSDP_PORT));
-    let sock = match UdpSocket::bind(bind_addr).await {
+    let sock = match bind_reusable_ssdp_socket(bind_addr) {
         Ok(s) => s,
         Err(e) => {
             warn!(error = %e, "failed binding SSDP UDP socket 0.0.0.0:1900 (non-fatal)");
@@ -100,4 +115,10 @@ pub async fn run_ssdp_responder(base_url: String, device_id: String, cancel: Can
             }
         }
     }
+}
+
+fn bind_reusable_ssdp_socket(bind_addr: SocketAddr) -> std::io::Result<UdpSocket> {
+    let std_sock = std::net::UdpSocket::bind(bind_addr)?;
+    std_sock.set_nonblocking(true)?;
+    UdpSocket::from_std(std_sock)
 }

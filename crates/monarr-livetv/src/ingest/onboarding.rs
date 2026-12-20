@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 use tokio::io::AsyncWriteExt;
@@ -356,11 +356,17 @@ async fn probe_m3u(
         }
         let mut f = tokio::fs::File::create(&tmp_path).await?;
         let mut written = 0u64;
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| MonarrError::Network(format!("M3U probe read error: {e}")))?
-        {
+        loop {
+            let chunk_opt = tokio::time::timeout(std::time::Duration::from_secs(30), resp.chunk())
+                .await
+                .map_err(|_| MonarrError::Network("M3U probe stalled (idle timeout)".into()))?
+                .map_err(|e| {
+                    let msg = monarr_kernel::redact_error(&MonarrError::Network(e.to_string()));
+                    MonarrError::Network(format!("M3U probe read error: {msg}"))
+                })?;
+            let Some(chunk) = chunk_opt else {
+                break;
+            };
             written = written.saturating_add(chunk.len() as u64);
             if written > MAX_M3U_DOWNLOAD_BYTES {
                 return Err(MonarrError::Policy(format!(
@@ -380,10 +386,16 @@ async fn probe_m3u(
     let (epg_url_hint, total_live_streams, cat_counts) = tokio::task::spawn_blocking(
         move || -> Result<(Option<String>, usize, BTreeMap<String, usize>)> {
             let mut f = File::open(&path)?;
-            let mut first_line = String::new();
+            let mut first_buf = Vec::new();
             let mut peek_reader = BufReader::new(&mut f);
-            let _ = peek_reader.read_line(&mut first_line);
-            let epg_hint = extract_url_tvg_attr(&first_line);
+            let _ = crate::ingest::m3u::read_line_bounded(
+                &mut peek_reader,
+                &mut first_buf,
+                crate::ingest::m3u::MAX_M3U_LINE_BYTES,
+            );
+            let first_line = String::from_utf8_lossy(&first_buf);
+            let epg_hint =
+                extract_url_tvg_attr(&first_line).map(|u| monarr_core::redact_url_secrets(&u));
 
             let f2 = File::open(&path)?;
             let reader = BufReader::with_capacity(64 * 1024, f2);
@@ -640,8 +652,29 @@ pub async fn onboard_source(engine: &LiveTvEngine, req: Value) -> Result<Value> 
                 {
                     epg_sync_val = serde_json::to_value(sum).unwrap_or(Value::Null);
                 }
+                let mut matched_count = 0usize;
                 if let Ok(am) = apply_automatch(engine.db(), None, None, 0.86).await {
+                    matched_count = am.applied;
                     automatch_val = serde_json::to_value(am).unwrap_or(Value::Null);
+                }
+                if matched_count > 0 && epg_row.ingest_matched_only {
+                    // Re-sync with force=true so newly matched channels bypass ETag 304 and ingest programmes.
+                    if let Ok(sum2) = sync_epg_source_with_allowed_roots(
+                        engine.db(),
+                        engine.vault(),
+                        engine.http(),
+                        engine.admission(),
+                        engine.memory(),
+                        engine.events(),
+                        engine.data_dir(),
+                        &engine.config().allowed_local_roots,
+                        &epg_row,
+                        true,
+                    )
+                    .await
+                    {
+                        epg_sync_val = serde_json::to_value(sum2).unwrap_or(Value::Null);
+                    }
                 }
             }
         }
@@ -801,9 +834,17 @@ pub fn spawn_background_vod_sync(engine: &LiveTvEngine, source: LiveTvSourceRow)
     let http = engine.http().clone();
     let events = engine.events().clone();
     let data_dir = engine.data_dir().clone();
+    let shutdown = engine.dvr_tasks().child_token();
     tokio::spawn(async move {
         let _guard = VodSyncGuard(source.id.clone());
-        match sync_xtream_vod_and_series(&db, &vault, &http, &data_dir, &source).await {
+        let outcome = tokio::select! {
+            _ = shutdown.cancelled() => {
+                tracing::info!(source = %source.id, "background IPTV VOD & Series sync cancelled on shutdown");
+                return;
+            }
+            res = sync_xtream_vod_and_series(&db, &vault, &http, &data_dir, &source) => res,
+        };
+        match outcome {
             Ok((vod, series, warn_opt)) => {
                 tracing::info!(
                     source = %source.id,

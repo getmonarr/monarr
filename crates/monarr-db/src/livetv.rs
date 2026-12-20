@@ -2384,26 +2384,41 @@ impl Database {
             rusqlite::types::Value::Integer(window_start_utc),
             rusqlite::types::Value::Integer(window_end_utc),
         ];
-        let mut sql = format!(
-            "SELECT {EPG_PROGRAMME_COLS} FROM livetv_epg_programmes
-             WHERE stop_utc > ?1 AND start_utc < ?2"
-        );
-        if !epg_channel_ids.is_empty() {
+        let sql = if !epg_channel_ids.is_empty() {
             let mut placeholders = Vec::with_capacity(epg_channel_ids.len());
             for id in epg_channel_ids {
                 dyn_params.push(rusqlite::types::Value::Text(id.clone()));
                 placeholders.push(format!("?{}", dyn_params.len()));
             }
-            sql.push_str(&format!(
-                " AND epg_channel_id IN ({})",
+            let per_chan = (cap / epg_channel_ids.len()).max(2);
+            dyn_params.push(rusqlite::types::Value::Integer(per_chan as i64));
+            let per_chan_idx = dyn_params.len();
+            dyn_params.push(rusqlite::types::Value::Integer(cap as i64));
+            let cap_idx = dyn_params.len();
+            // Partition per channel so early-alphabet channels cannot starve later channels (LTV-17).
+            format!(
+                "SELECT {EPG_PROGRAMME_COLS} FROM (
+                     SELECT {EPG_PROGRAMME_COLS},
+                            ROW_NUMBER() OVER (PARTITION BY epg_channel_id ORDER BY start_utc ASC) AS _rn
+                     FROM livetv_epg_programmes
+                     WHERE stop_utc > ?1 AND start_utc < ?2
+                       AND epg_channel_id IN ({})
+                 )
+                 WHERE _rn <= ?{per_chan_idx}
+                 ORDER BY epg_channel_id ASC, start_utc ASC
+                 LIMIT ?{cap_idx}",
                 placeholders.join(",")
-            ));
-        }
-        dyn_params.push(rusqlite::types::Value::Integer(cap as i64));
-        sql.push_str(&format!(
-            " ORDER BY epg_channel_id ASC, start_utc ASC LIMIT ?{}",
-            dyn_params.len()
-        ));
+            )
+        } else {
+            dyn_params.push(rusqlite::types::Value::Integer(cap as i64));
+            format!(
+                "SELECT {EPG_PROGRAMME_COLS} FROM livetv_epg_programmes
+                 WHERE stop_utc > ?1 AND start_utc < ?2
+                 ORDER BY epg_channel_id ASC, start_utc ASC
+                 LIMIT ?{}",
+                dyn_params.len()
+            )
+        };
         self.with_conn(move |conn| {
             let mut stmt = conn
                 .prepare_cached(&sql)
@@ -4112,5 +4127,106 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn query_livetv_epg_guide_partitions_per_channel_without_starvation() {
+        let db = Database::open_in_memory().unwrap();
+        let now_str = Utc::now().to_rfc3339();
+        db.upsert_livetv_epg_source(&LiveTvEpgSourceRow {
+            id: "epg-fair".into(),
+            name: "Fair EPG".into(),
+            kind: "xmltv_url".into(),
+            source_id: None,
+            vault_secret_key: None,
+            url_hint: None,
+            priority: 1,
+            refresh_interval_secs: 3600,
+            retention_past_hours: 4,
+            retention_future_hours: 24,
+            ingest_matched_only: false,
+            allow_private_ip: false,
+            enabled: true,
+            etag: None,
+            last_modified: None,
+            last_sync_at: None,
+            last_channel_count: 0,
+            last_programme_count: 0,
+            last_error: None,
+            created_at: now_str.clone(),
+            updated_at: now_str,
+        })
+        .await
+        .unwrap();
+        db.upsert_livetv_epg_channels_batch(&[
+            LiveTvEpgChannelRow {
+                id: "ec-aaa".into(),
+                epg_source_id: "epg-fair".into(),
+                xmltv_id: "AAA".into(),
+                display_name: "AAA".into(),
+                normalized_name: "aaa".into(),
+                icon_url_hint: None,
+            },
+            LiveTvEpgChannelRow {
+                id: "ec-zzz".into(),
+                epg_source_id: "epg-fair".into(),
+                xmltv_id: "ZZZ".into(),
+                display_name: "ZZZ".into(),
+                normalized_name: "zzz".into(),
+                icon_url_hint: None,
+            },
+        ])
+        .await
+        .unwrap();
+        let base_ts: i64 = 1_700_000_000;
+        let mut progs: Vec<LiveTvEpgProgrammeRow> = (0..20)
+            .map(|i| LiveTvEpgProgrammeRow {
+                id: 0,
+                epg_channel_id: "ec-aaa".into(),
+                start_utc: base_ts + i * 1800,
+                stop_utc: base_ts + (i + 1) * 1800,
+                title: format!("AAA {i}"),
+                subtitle: None,
+                description: None,
+                category: None,
+                icon_url_hint: None,
+                season_num: None,
+                episode_num: None,
+                catchup_id: None,
+                flags: 0,
+            })
+            .collect();
+        progs.push(LiveTvEpgProgrammeRow {
+            id: 0,
+            epg_channel_id: "ec-zzz".into(),
+            start_utc: base_ts,
+            stop_utc: base_ts + 1800,
+            title: "ZZZ Live".into(),
+            subtitle: None,
+            description: None,
+            category: None,
+            icon_url_hint: None,
+            season_num: None,
+            episode_num: None,
+            catchup_id: None,
+            flags: 0,
+        });
+        db.upsert_livetv_epg_programmes_chunked(&progs)
+            .await
+            .unwrap();
+        let guide = db
+            .query_livetv_epg_guide(
+                &["ec-aaa".into(), "ec-zzz".into()],
+                base_ts,
+                base_ts + 20 * 1800,
+                6,
+            )
+            .await
+            .unwrap();
+        assert!(guide.iter().any(|p| p.epg_channel_id == "ec-aaa"));
+        assert!(
+            guide.iter().any(|p| p.epg_channel_id == "ec-zzz"),
+            "later channel ZZZ must not be starved by AAA"
+        );
     }
 }

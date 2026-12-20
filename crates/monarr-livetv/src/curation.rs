@@ -560,7 +560,9 @@ fn compile_optional_regex(raw: Option<&str>) -> Result<Option<Regex>> {
     let Some(pat) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    Regex::new(pat)
+    regex::RegexBuilder::new(pat)
+        .size_limit(256 * 1024)
+        .build()
         .map(Some)
         .map_err(|e| MonarrError::Parse(format!("invalid curation regex '{pat}': {e}")))
 }
@@ -636,7 +638,10 @@ pub fn slugify(raw: &str) -> String {
     }
     let trimmed = out.trim_matches('-').to_string();
     if trimmed.is_empty() {
-        format!("ch-{}", &Uuid::new_v4().simple().to_string()[..8])
+        let mut hasher = Sha256::new();
+        hasher.update(b"monarr-livetv-slug-v1:");
+        hasher.update(raw.as_bytes());
+        format!("ch-{}", &hex::encode(hasher.finalize())[..8])
     } else {
         trimmed
     }
@@ -649,4 +654,20 @@ pub fn is_adult_group_name(name: &str) -> bool {
         || lower.contains("18+")
         || lower.contains("nsfw")
         || lower.contains("porn")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugify_non_ascii_is_deterministic_across_calls() {
+        let a = slugify("ニュースチャンネル");
+        let b = slugify("ニュースチャンネル");
+        let c = slugify("アニメチャンネル");
+        assert_eq!(a, b);
+        assert!(a.starts_with("ch-") && a.len() == 11);
+        assert_ne!(a, c);
+        assert_eq!(slugify("ESPN HD!"), "espn-hd");
+    }
 }

@@ -40,6 +40,9 @@ pub struct StreamChunk {
     pub data: Bytes,
 }
 
+/// Monotonic per-connection nonce so late `Drop` tasks never evict a newer session reusing an ID.
+static NEXT_CONN_NONCE: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientSessionInfo {
     pub client_session_id: String,
@@ -57,6 +60,8 @@ pub struct ClientSessionInfo {
     pub priority: u8,
     #[serde(default)]
     pub source_id: Option<String>,
+    #[serde(default)]
+    pub is_adult: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +78,8 @@ pub struct ChannelSessionSnapshot {
     pub failovers_total: u64,
     pub buffer_fill_pct: u8,
     pub started_at: DateTime<Utc>,
+    #[serde(default)]
+    pub is_adult: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +159,7 @@ enum SessionControlCmd {
 }
 
 struct ActiveClientEntry {
+    conn_nonce: u64,
     info: ClientSessionInfo,
     owner_key: Option<String>,
     bytes_sent: Arc<AtomicU64>,
@@ -163,9 +171,11 @@ struct ChannelSession {
     channel_id: String,
     channel_name: String,
     profile_id: String,
+    is_adult: bool,
     tx: broadcast::Sender<StreamChunk>,
     prebuffer: Mutex<TsPrebuffer>,
     state: Mutex<FailoverState>,
+    state_notify: Notify,
     active_stream_id: Mutex<Option<String>>,
     active_source_id: Mutex<Option<String>>,
     client_count: AtomicUsize,
@@ -179,6 +189,11 @@ struct ChannelSession {
 }
 
 impl ChannelSession {
+    fn set_state(&self, next: FailoverState) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        self.state_notify.notify_waiters();
+    }
+
     fn snapshot(&self) -> ChannelSessionSnapshot {
         ChannelSessionSnapshot {
             channel_id: self.channel_id.clone(),
@@ -205,12 +220,19 @@ impl ChannelSession {
                 .unwrap_or_else(|e| e.into_inner())
                 .fill_pct(),
             started_at: self.started_at,
+            is_adult: self.is_adult,
         }
     }
 }
 
+struct ProviderSemEntry {
+    permits_added: usize,
+    target_cap: usize,
+    sem: Arc<Semaphore>,
+}
+
 type SessionMap = HashMap<(String, String), Arc<ChannelSession>>;
-type ProviderSemMap = HashMap<String, (usize, Arc<Semaphore>)>;
+type ProviderSemMap = HashMap<String, ProviderSemEntry>;
 
 /// Pure-Rust 1-to-N MPEG-TS / HLS StreamHub with bounded fan-out, provider `Semaphore` slot
 /// enforcement, per-client `AtomicU32` caps, slow-client lag eviction, and multi-stream failover.
@@ -344,9 +366,13 @@ impl StreamHub {
     }
 
     pub fn has_available_provider_slot(&self, source_id: &str, max_connections: usize) -> bool {
-        self.get_or_create_provider_sem(source_id, max_connections.max(1))
-            .available_permits()
-            > 0
+        let cap = max_connections.max(1);
+        let mut guard = self.provider_sems.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = Self::ensure_provider_entry(&mut guard, source_id, cap);
+        let in_use = entry
+            .permits_added
+            .saturating_sub(entry.sem.available_permits());
+        in_use < entry.target_cap && entry.sem.available_permits() > 0
     }
 
     /// Preempt the oldest non-DVR (`priority < 10`) active viewer/passthrough session on `source_id`
@@ -357,6 +383,7 @@ impl StreamHub {
             guard
                 .values()
                 .map(|e| ActiveClientEntry {
+                    conn_nonce: e.conn_nonce,
                     info: e.info.clone(),
                     owner_key: e.owner_key.clone(),
                     bytes_sent: Arc::clone(&e.bytes_sent),
@@ -456,6 +483,21 @@ impl StreamHub {
                 expires_at: now + Duration::from_secs(3600),
             },
         );
+    }
+
+    /// Check whether a Jellyfin live stream reservation is still active, unrevoked, and matches
+    /// `(owner_key, channel_id)`.
+    pub async fn is_jf_live_stream_active(
+        &self,
+        live_stream_id: &str,
+        owner_key: &str,
+        channel_id: &str,
+    ) -> bool {
+        let guard = self.jf_streams.read().await;
+        let now = Instant::now();
+        guard.get(live_stream_id).is_some_and(|res| {
+            res.expires_at > now && res.owner_key == owner_key && res.channel_id == channel_id
+        })
     }
 
     pub fn mint_jf_stream_token(
@@ -561,8 +603,8 @@ impl StreamHub {
             None
         };
 
-        let provider_sem = self.get_or_create_provider_sem(source_id, max_connections.max(1));
-        let Ok(provider_permit) = provider_sem.try_acquire_owned() else {
+        let Some(provider_permit) = self.try_acquire_provider_permit(source_id, max_connections)
+        else {
             return Err(MonarrError::RateLimited {
                 retry_after_ms: 5_000,
             });
@@ -571,6 +613,7 @@ impl StreamHub {
         let bytes_sent = Arc::new(AtomicU64::new(0));
         let lag_events = Arc::new(AtomicU64::new(0));
         let kick = CancellationToken::new();
+        let conn_nonce = NEXT_CONN_NONCE.fetch_add(1, Ordering::Relaxed);
 
         {
             let mut clients_guard = self.active_clients.write().await;
@@ -587,6 +630,7 @@ impl StreamHub {
             clients_guard.insert(
                 client_session_id.clone(),
                 ActiveClientEntry {
+                    conn_nonce,
                     info: ClientSessionInfo {
                         client_session_id: client_session_id.clone(),
                         channel_id: channel_id.to_string(),
@@ -601,6 +645,7 @@ impl StreamHub {
                         lag_events: 0,
                         priority: client.priority,
                         source_id: Some(source_id.to_string()),
+                        is_adult: false,
                     },
                     owner_key: client.owner_key.clone(),
                     bytes_sent: Arc::clone(&bytes_sent),
@@ -613,11 +658,99 @@ impl StreamHub {
         Ok(PassthroughGuard {
             hub: self.clone(),
             client_session_id,
+            conn_nonce,
             bytes_sent,
             kick,
             _provider_permit: provider_permit,
             _client_slot_guard: client_slot_guard,
         })
+    }
+
+    /// Subscribe a downstream client to `(channel, profile)` and wait up to `wait_timeout` for
+    /// the supervisor to reach `FailoverState::Streaming` before returning (so HTTP handlers avoid
+    /// committing `200 OK` on an exhausted or dead channel).
+    pub async fn subscribe_channel_ready(
+        &self,
+        channel: &LiveTvChannelRow,
+        profile: &LiveTvStreamProfileRow,
+        client: ClientConnectMeta,
+        wait_timeout: Duration,
+    ) -> Result<SubscribeOutcome> {
+        let outcome = self.subscribe_channel(channel, profile, client).await?;
+        let handle = match outcome {
+            SubscribeOutcome::Redirect(u) => return Ok(SubscribeOutcome::Redirect(u)),
+            SubscribeOutcome::Stream(h) => h,
+        };
+
+        let session = Arc::clone(&handle.session);
+        let kick = handle.kick.clone();
+        let deadline = tokio::time::Instant::now() + wait_timeout;
+        loop {
+            let notified = session.state_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if kick.is_cancelled() {
+                drop(handle);
+                return Err(MonarrError::Policy("live stream was disconnected".into()));
+            }
+            if session.shutdown.is_cancelled() {
+                drop(handle);
+                return Err(MonarrError::Network(
+                    "live channel unavailable (all upstream streams exhausted)".into(),
+                ));
+            }
+            let st = *session.state.lock().unwrap_or_else(|e| e.into_inner());
+            match st {
+                FailoverState::Streaming => return Ok(SubscribeOutcome::Stream(handle)),
+                FailoverState::Exhausted => {
+                    drop(handle);
+                    return Err(MonarrError::Network(
+                        "live channel unavailable (all upstream streams exhausted)".into(),
+                    ));
+                }
+                FailoverState::Connecting
+                | FailoverState::FailingOver
+                | FailoverState::Draining => {
+                    if session.bytes_total.load(Ordering::Relaxed) > 0 {
+                        return Ok(SubscribeOutcome::Stream(handle));
+                    }
+                }
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                drop(handle);
+                return Err(MonarrError::Network(
+                    "timed out waiting for live channel upstream stream".into(),
+                ));
+            }
+            let rem = deadline - now;
+            tokio::select! {
+                _ = kick.cancelled() => {
+                    drop(handle);
+                    return Err(MonarrError::Policy("live stream was disconnected".into()));
+                }
+                _ = session.shutdown.cancelled() => {
+                    drop(handle);
+                    return Err(MonarrError::Network(
+                        "live channel unavailable (all upstream streams exhausted)".into(),
+                    ));
+                }
+                _ = tokio::time::timeout(rem, notified) => {}
+            }
+        }
+    }
+
+    async fn resolve_channel_is_adult(&self, channel: &LiveTvChannelRow) -> bool {
+        if let Some(ref gid) = channel.group_id {
+            if let Ok(groups) = self.db.list_livetv_channel_groups(true, true).await {
+                if let Some(g) = groups.iter().find(|g| &g.id == gid) {
+                    return g.is_adult;
+                }
+            }
+        }
+        crate::curation::is_adult_group_name(&channel.name)
     }
 
     /// Subscribe a downstream client to `(channel, profile)`.
@@ -685,6 +818,8 @@ impl StreamHub {
         let bytes_sent = Arc::new(AtomicU64::new(0));
         let lag_events = Arc::new(AtomicU64::new(0));
         let kick = CancellationToken::new();
+        let conn_nonce = NEXT_CONN_NONCE.fetch_add(1, Ordering::Relaxed);
+        let is_adult = self.resolve_channel_is_adult(channel).await;
 
         // Reserve the global client slot + requested_session_id under the `active_clients` write
         // lock BEFORE spawning or joining a `ChannelSession` so competing `subscribe_channel` and
@@ -704,6 +839,7 @@ impl StreamHub {
             clients_guard.insert(
                 client_session_id.clone(),
                 ActiveClientEntry {
+                    conn_nonce,
                     info: ClientSessionInfo {
                         client_session_id: client_session_id.clone(),
                         channel_id: channel.id.clone(),
@@ -718,6 +854,7 @@ impl StreamHub {
                         lag_events: 0,
                         priority: client.priority,
                         source_id: None,
+                        is_adult,
                     },
                     owner_key: client.owner_key.clone(),
                     bytes_sent: Arc::clone(&bytes_sent),
@@ -730,6 +867,7 @@ impl StreamHub {
         let mut client_reservation = ActiveClientReservationGuard {
             hub: self,
             client_session_id: &client_session_id,
+            conn_nonce,
             armed: true,
         };
 
@@ -742,17 +880,25 @@ impl StreamHub {
                     Ok(Arc::clone(existing))
                 } else {
                     map.remove(&key);
-                    self.spawn_channel_session_locked(&mut map, channel, profile, pressure)
+                    self.spawn_channel_session_locked(
+                        &mut map, channel, profile, pressure, is_adult,
+                    )
                 }
             } else {
-                self.spawn_channel_session_locked(&mut map, channel, profile, pressure)
+                self.spawn_channel_session_locked(&mut map, channel, profile, pressure, is_adult)
             }
         };
         let session = match session_res {
             Ok(s) => s,
             Err(err) => {
                 client_reservation.armed = false;
-                self.active_clients.write().await.remove(&client_session_id);
+                let mut guard = self.active_clients.write().await;
+                if guard
+                    .get(&client_session_id)
+                    .is_some_and(|e| e.conn_nonce == conn_nonce)
+                {
+                    guard.remove(&client_session_id);
+                }
                 return Err(err);
             }
         };
@@ -781,6 +927,7 @@ impl StreamHub {
             hub: self.clone(),
             session,
             client_session_id,
+            conn_nonce,
             prebuffer_chunks,
             rx,
             bytes_sent,
@@ -798,6 +945,7 @@ impl StreamHub {
         channel: &LiveTvChannelRow,
         profile: &LiveTvStreamProfileRow,
         pressure: MemoryPressureLevel,
+        is_adult: bool,
     ) -> Result<Arc<ChannelSession>> {
         if map.len() >= self.cfg.max_active_channels.max(1) {
             return Err(MonarrError::RateLimited {
@@ -819,9 +967,11 @@ impl StreamHub {
             channel_id: channel.id.clone(),
             channel_name: channel.name.clone(),
             profile_id: profile.id.clone(),
+            is_adult,
             tx,
             prebuffer: Mutex::new(TsPrebuffer::new(TS_PREBUFFER_MAX_CHUNKS)),
             state: Mutex::new(FailoverState::Connecting),
+            state_notify: Notify::new(),
             active_stream_id: Mutex::new(None),
             active_source_id: Mutex::new(None),
             client_count: AtomicUsize::new(0),
@@ -874,7 +1024,7 @@ impl StreamHub {
                     let up =
                         resolve_stream_upstream(&self.db, &self.vault, src, &cand.stream, profile)
                             .await?;
-                    return Ok(up.dial_url);
+                    return Ok(up.dial_url.clone());
                 }
             }
         }
@@ -898,8 +1048,11 @@ impl StreamHub {
         'supervisor: loop {
             // Check if no clients remain before starting a new upstream attempt.
             if session.client_count.load(Ordering::SeqCst) == 0 {
-                *session.state.lock().unwrap_or_else(|e| e.into_inner()) = FailoverState::Draining;
-                if self.wait_drain_grace(&session, drain_grace).await {
+                session.set_state(FailoverState::Draining);
+                if self
+                    .wait_drain_grace(&session, &mut ctrl_rx, drain_grace)
+                    .await
+                {
                     break 'supervisor;
                 }
             }
@@ -908,17 +1061,21 @@ impl StreamHub {
                 Ok(c) => c,
                 Err(e) => {
                     warn!(channel = %channel.id, error = %e, "failed loading bound streams");
+                    session.set_state(FailoverState::Exhausted);
                     break 'supervisor;
                 }
             };
             let sources: HashMap<String, LiveTvSourceRow> =
                 match self.db.list_livetv_sources().await {
                     Ok(list) => list.into_iter().map(|s| (s.id.clone(), s)).collect(),
-                    Err(_) => break 'supervisor,
+                    Err(_) => {
+                        session.set_state(FailoverState::Exhausted);
+                        break 'supervisor;
+                    }
                 };
 
             let Some(candidate) = tracker.pick_next_candidate(&candidates, false) else {
-                *session.state.lock().unwrap_or_else(|e| e.into_inner()) = FailoverState::Exhausted;
+                session.set_state(FailoverState::Exhausted);
                 self.events.publish(MonarrEvent::LiveTvChannelUnavailable {
                     channel_id: channel.id.clone(),
                     channel_name: channel.name.clone(),
@@ -931,8 +1088,7 @@ impl StreamHub {
 
             let Some(source) = sources.get(&candidate.stream.source_id) else {
                 if !tracker.register_failure(&candidate.stream.id) {
-                    *session.state.lock().unwrap_or_else(|e| e.into_inner()) =
-                        FailoverState::Exhausted;
+                    session.set_state(FailoverState::Exhausted);
                     break 'supervisor;
                 }
                 continue;
@@ -940,20 +1096,18 @@ impl StreamHub {
 
             if !source.enabled {
                 if !tracker.register_failure(&candidate.stream.id) {
-                    *session.state.lock().unwrap_or_else(|e| e.into_inner()) =
-                        FailoverState::Exhausted;
+                    session.set_state(FailoverState::Exhausted);
                     break 'supervisor;
                 }
                 continue;
             }
 
-            // Acquire per-provider Semaphore slot non-blockingly (`try_acquire_owned`) so an
-            // exhausted provider immediately fails over to an alternate provider.
-            let provider_sem = self.get_or_create_provider_sem(
+            // Acquire per-provider Semaphore slot non-blockingly so an exhausted provider
+            // immediately fails over to an alternate provider without oversubscription on resize.
+            let Some(provider_permit) = self.try_acquire_provider_permit(
                 &source.id,
                 usize::try_from(source.max_connections.max(1)).unwrap_or(1),
-            );
-            let Ok(provider_permit) = provider_sem.try_acquire_owned() else {
+            ) else {
                 warn!(
                     channel = %channel.id,
                     source = %source.id,
@@ -962,8 +1116,7 @@ impl StreamHub {
                 );
                 let prev_id = candidate.stream.id.clone();
                 if !tracker.register_failure(&prev_id) {
-                    *session.state.lock().unwrap_or_else(|e| e.into_inner()) =
-                        FailoverState::Exhausted;
+                    session.set_state(FailoverState::Exhausted);
                     self.events.publish(MonarrEvent::LiveTvChannelUnavailable {
                         channel_id: channel.id.clone(),
                         channel_name: channel.name.clone(),
@@ -1018,8 +1171,7 @@ impl StreamHub {
                     )
                     .await;
                     if !tracker.register_failure(&candidate.stream.id) {
-                        *session.state.lock().unwrap_or_else(|e| e.into_inner()) =
-                            FailoverState::Exhausted;
+                        session.set_state(FailoverState::Exhausted);
                         self.events.publish(MonarrEvent::LiveTvChannelUnavailable {
                             channel_id: channel.id.clone(),
                             channel_name: channel.name.clone(),
@@ -1033,7 +1185,17 @@ impl StreamHub {
                 }
             };
 
-            *session.state.lock().unwrap_or_else(|e| e.into_inner()) = FailoverState::Connecting;
+            // Avoid dialing upstream if shutdown was requested or all clients left during setup.
+            if let Ok(SessionControlCmd::Shutdown) = ctrl_rx.try_recv() {
+                drop(provider_permit);
+                break 'supervisor;
+            }
+            if session.client_count.load(Ordering::SeqCst) == 0 {
+                drop(provider_permit);
+                continue 'supervisor;
+            }
+
+            session.set_state(FailoverState::Connecting);
             *session
                 .active_stream_id
                 .lock()
@@ -1080,10 +1242,7 @@ impl StreamHub {
                             if !started_streaming {
                                 started_streaming = true;
                                 tracker.begin_streaming();
-                                *sess_for_pump
-                                    .state
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner()) = FailoverState::Streaming;
+                                sess_for_pump.set_state(FailoverState::Streaming);
                             }
                             let n = chunk.len() as u64;
                             sess_for_pump.bytes_total.fetch_add(n, Ordering::Relaxed);
@@ -1125,11 +1284,7 @@ impl StreamHub {
                                 if !started_streaming {
                                     started_streaming = true;
                                     tracker.begin_streaming();
-                                    *sess_for_pump
-                                        .state
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner()) =
-                                        FailoverState::Streaming;
+                                    sess_for_pump.set_state(FailoverState::Streaming);
                                 }
                                 sess_for_pump
                                     .bytes_total
@@ -1166,6 +1321,34 @@ impl StreamHub {
                 tokio::pin!(drain_sleep);
 
                 loop {
+                    // Register and enable the waiter BEFORE checking `client_count` so a fast
+                    // disconnect during async DB/vault/upstream setup can never be lost (LTV-04).
+                    let drain_notified = session.drain_notify.notified();
+                    tokio::pin!(drain_notified);
+                    drain_notified.as_mut().enable();
+
+                    if session.client_count.load(Ordering::SeqCst) == 0 {
+                        if !drain_timer_active {
+                            drain_timer_active = true;
+                            drain_sleep
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + drain_grace);
+                            let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
+                            pre_drain_state = *st;
+                            *st = FailoverState::Draining;
+                            drop(st);
+                            session.state_notify.notify_waiters();
+                        }
+                    } else if drain_timer_active {
+                        drain_timer_active = false;
+                        let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if *st == FailoverState::Draining {
+                            *st = pre_drain_state;
+                            drop(st);
+                            session.state_notify.notify_waiters();
+                        }
+                    }
+
                     tokio::select! {
                         res = &mut pump_fut => break res,
                         cmd = ctrl_rx.recv() => {
@@ -1176,23 +1359,7 @@ impl StreamHub {
                                 break Ok(());
                             }
                         }
-                        _ = session.drain_notify.notified() => {
-                            if session.client_count.load(Ordering::SeqCst) == 0 {
-                                if !drain_timer_active {
-                                    drain_timer_active = true;
-                                    drain_sleep.as_mut().reset(tokio::time::Instant::now() + drain_grace);
-                                    let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
-                                    pre_drain_state = *st;
-                                    *st = FailoverState::Draining;
-                                }
-                            } else if drain_timer_active {
-                                drain_timer_active = false;
-                                let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
-                                if *st == FailoverState::Draining {
-                                    *st = pre_drain_state;
-                                }
-                            }
-                        }
+                        _ = drain_notified => {}
                         _ = &mut drain_sleep, if drain_timer_active => {
                             if session.client_count.load(Ordering::SeqCst) == 0 {
                                 attempt_cancel.cancel();
@@ -1204,6 +1371,8 @@ impl StreamHub {
                                 let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
                                 if *st == FailoverState::Draining {
                                     *st = pre_drain_state;
+                                    drop(st);
+                                    session.state_notify.notify_waiters();
                                 }
                             }
                         }
@@ -1268,7 +1437,7 @@ impl StreamHub {
 
             let can_continue = tracker.register_failure(&candidate.stream.id);
             if !can_continue {
-                *session.state.lock().unwrap_or_else(|e| e.into_inner()) = FailoverState::Exhausted;
+                session.set_state(FailoverState::Exhausted);
                 self.events.publish(MonarrEvent::LiveTvChannelUnavailable {
                     channel_id: channel.id.clone(),
                     channel_name: channel.name.clone(),
@@ -1309,10 +1478,16 @@ impl StreamHub {
             }
         }
         session.shutdown.cancel();
+        session.state_notify.notify_waiters();
         debug!(channel = %session.channel_id, profile = %session.profile_id, "channel session torn down");
     }
 
-    async fn wait_drain_grace(&self, session: &Arc<ChannelSession>, grace: Duration) -> bool {
+    async fn wait_drain_grace(
+        &self,
+        session: &Arc<ChannelSession>,
+        ctrl_rx: &mut tokio::sync::mpsc::UnboundedReceiver<SessionControlCmd>,
+        grace: Duration,
+    ) -> bool {
         let deadline = tokio::time::Instant::now() + grace;
         loop {
             // Register and enable the waiter BEFORE checking `client_count` so a concurrent
@@ -1328,7 +1503,14 @@ impl StreamHub {
                 return true;
             }
             let remaining = deadline - now;
-            let _ = tokio::time::timeout(remaining, notified).await;
+            tokio::select! {
+                cmd = ctrl_rx.recv() => {
+                    if matches!(cmd, Some(SessionControlCmd::Shutdown)) {
+                        return true;
+                    }
+                }
+                _ = tokio::time::timeout(remaining, notified) => {}
+            }
         }
     }
 
@@ -1347,17 +1529,52 @@ impl StreamHub {
             .await;
     }
 
-    fn get_or_create_provider_sem(&self, source_id: &str, max_conns: usize) -> Arc<Semaphore> {
+    fn ensure_provider_entry<'a>(
+        map: &'a mut ProviderSemMap,
+        source_id: &str,
+        max_conns: usize,
+    ) -> &'a mut ProviderSemEntry {
         let cap = max_conns.max(1);
-        let mut guard = self.provider_sems.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((prev_cap, sem)) = guard.get(source_id) {
-            if *prev_cap == cap {
-                return Arc::clone(sem);
+        let entry = map
+            .entry(source_id.to_string())
+            .or_insert_with(|| ProviderSemEntry {
+                permits_added: cap,
+                target_cap: cap,
+                sem: Arc::new(Semaphore::new(cap)),
+            });
+        entry.target_cap = cap;
+        if cap > entry.permits_added {
+            entry.sem.add_permits(cap - entry.permits_added);
+            entry.permits_added = cap;
+        } else {
+            // Reclaim idle surplus permits in place without replacing the semaphore (prevents oversubscription).
+            while entry.permits_added > cap {
+                if let Ok(permit) = entry.sem.try_acquire() {
+                    permit.forget();
+                    entry.permits_added -= 1;
+                } else {
+                    break;
+                }
             }
         }
-        let sem = Arc::new(Semaphore::new(cap));
-        guard.insert(source_id.to_string(), (cap, Arc::clone(&sem)));
-        sem
+        entry
+    }
+
+    fn try_acquire_provider_permit(
+        &self,
+        source_id: &str,
+        max_conns: usize,
+    ) -> Option<OwnedSemaphorePermit> {
+        let cap = max_conns.max(1);
+        let mut guard = self.provider_sems.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = Self::ensure_provider_entry(&mut guard, source_id, cap);
+        let in_use = entry
+            .permits_added
+            .saturating_sub(entry.sem.available_permits());
+        if in_use >= entry.target_cap {
+            return None;
+        }
+        Arc::clone(&entry.sem).try_acquire_owned().ok()
     }
 
     fn get_or_create_client_counter(&self, token_id: &str) -> Arc<AtomicU32> {
@@ -1405,12 +1622,15 @@ impl StreamHub {
             let guard = self.provider_sems.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .iter()
-                .map(|(source_id, (max_c, sem))| {
-                    let avail = sem.available_permits().min(*max_c);
+                .map(|(source_id, entry)| {
+                    let in_use = entry
+                        .permits_added
+                        .saturating_sub(entry.sem.available_permits());
+                    let avail = entry.target_cap.saturating_sub(in_use);
                     ProviderSlotStatus {
                         source_id: source_id.clone(),
-                        max_connections: *max_c,
-                        in_use: max_c.saturating_sub(avail),
+                        max_connections: entry.target_cap,
+                        in_use,
                         available: avail,
                     }
                 })
@@ -1512,6 +1732,33 @@ impl StreamHub {
         Ok(false)
     }
 
+    /// Admin hook: disconnect all active clients and shut down sessions for `channel_id`.
+    pub async fn kick_channel(&self, channel_id: &str) -> Result<usize> {
+        let mut kicked = 0usize;
+        {
+            let map = self.active_clients.read().await;
+            for entry in map.values() {
+                if entry.info.channel_id == channel_id {
+                    entry.kick.cancel();
+                    kicked += 1;
+                }
+            }
+        }
+        {
+            let map = self.sessions.read().await;
+            for ((cid, _), sess) in map.iter() {
+                if cid == channel_id {
+                    let _ = sess.ctrl_tx.send(SessionControlCmd::Shutdown);
+                }
+            }
+        }
+        {
+            let mut res_guard = self.jf_streams.write().await;
+            res_guard.retain(|_, v| v.channel_id != channel_id);
+        }
+        Ok(kicked)
+    }
+
     /// Admin hook: trigger immediate failover on all active sessions for `channel_id`.
     pub async fn force_failover(&self, channel_id: &str) -> Result<usize> {
         let map = self.sessions.read().await;
@@ -1575,6 +1822,7 @@ impl StreamHub {
                     "failovers_total": ch.failovers_total,
                     "buffer_fill_pct": ch.buffer_fill_pct,
                     "started_at": ch.started_at,
+                    "is_adult": ch.is_adult,
                     "clients": matching_clients,
                 })
             })
@@ -1608,6 +1856,7 @@ impl Drop for ClientSlotGuard {
 struct ActiveClientReservationGuard<'a> {
     hub: &'a StreamHub,
     client_session_id: &'a str,
+    conn_nonce: u64,
     armed: bool,
 }
 
@@ -1617,12 +1866,21 @@ impl Drop for ActiveClientReservationGuard<'_> {
             return;
         }
         if let Ok(mut guard) = self.hub.active_clients.try_write() {
-            guard.remove(self.client_session_id);
+            if guard
+                .get(self.client_session_id)
+                .is_some_and(|e| e.conn_nonce == self.conn_nonce)
+            {
+                guard.remove(self.client_session_id);
+            }
         } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let hub = self.hub.clone();
             let cid = self.client_session_id.to_string();
+            let nonce = self.conn_nonce;
             rt.spawn(async move {
-                hub.active_clients.write().await.remove(&cid);
+                let mut guard = hub.active_clients.write().await;
+                if guard.get(&cid).is_some_and(|e| e.conn_nonce == nonce) {
+                    guard.remove(&cid);
+                }
             });
         }
     }
@@ -1633,6 +1891,7 @@ impl Drop for ActiveClientReservationGuard<'_> {
 pub struct PassthroughGuard {
     hub: StreamHub,
     client_session_id: String,
+    conn_nonce: u64,
     bytes_sent: Arc<AtomicU64>,
     kick: CancellationToken,
     _provider_permit: OwnedSemaphorePermit,
@@ -1656,12 +1915,21 @@ impl PassthroughGuard {
 impl Drop for PassthroughGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.hub.active_clients.try_write() {
-            guard.remove(&self.client_session_id);
+            if guard
+                .get(&self.client_session_id)
+                .is_some_and(|e| e.conn_nonce == self.conn_nonce)
+            {
+                guard.remove(&self.client_session_id);
+            }
         } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let hub = self.hub.clone();
             let cid = self.client_session_id.clone();
+            let nonce = self.conn_nonce;
             rt.spawn(async move {
-                hub.active_clients.write().await.remove(&cid);
+                let mut guard = hub.active_clients.write().await;
+                if guard.get(&cid).is_some_and(|e| e.conn_nonce == nonce) {
+                    guard.remove(&cid);
+                }
             });
         }
     }
@@ -1673,6 +1941,7 @@ pub struct ClientStreamHandle {
     hub: StreamHub,
     session: Arc<ChannelSession>,
     client_session_id: String,
+    conn_nonce: u64,
     prebuffer_chunks: VecDeque<Bytes>,
     rx: broadcast::Receiver<StreamChunk>,
     bytes_sent: Arc<AtomicU64>,
@@ -1785,9 +2054,20 @@ impl Drop for ClientStreamHandle {
             client_count: remaining,
             at: Utc::now(),
         });
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        if let Ok(mut guard) = self.hub.active_clients.try_write() {
+            if guard
+                .get(&cid)
+                .is_some_and(|e| e.conn_nonce == self.conn_nonce)
+            {
+                guard.remove(&cid);
+            }
+        } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let nonce = self.conn_nonce;
             rt.spawn(async move {
-                hub.active_clients.write().await.remove(&cid);
+                let mut guard = hub.active_clients.write().await;
+                if guard.get(&cid).is_some_and(|e| e.conn_nonce == nonce) {
+                    guard.remove(&cid);
+                }
             });
         }
     }

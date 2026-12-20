@@ -1,7 +1,7 @@
 use crate::protocols::auth::{
     authenticate_client_token, extract_peer_ip, format_channel_number, is_direct_lan_peer,
     load_scoped_channels, normalize_base_url, resolve_effective_stream_profile,
-    ClientProtocolScope,
+    unauthorized_response, ClientProtocolScope,
 };
 use crate::proxy::{ClientConnectMeta, SubscribeOutcome};
 use crate::LiveTvEngine;
@@ -114,7 +114,7 @@ async fn authorize_token_hdhr(
             .await
         {
             Ok(Some(t)) => t,
-            Ok(None) => return Err((StatusCode::UNAUTHORIZED, "unauthorized").into_response()),
+            Ok(None) => return Err(unauthorized_response("unauthorized")),
             Err(_) => return Err((StatusCode::INTERNAL_SERVER_ERROR, "auth error").into_response()),
         };
     let profile = if let Some(pid) = tok.profile_id.as_deref() {
@@ -152,11 +152,9 @@ async fn authorize_lan_hdhr(
     }
     let peer_ip = extract_peer_ip(ext);
     if !engine.config().hdhr_allow_lan_unauthenticated || !is_direct_lan_peer(peer_ip, headers) {
-        return Err((
-            StatusCode::UNAUTHORIZED,
+        return Err(unauthorized_response(
             "unauthenticated HDHomeRun requires hdhr_allow_lan_unauthenticated and direct LAN peer",
-        )
-            .into_response());
+        ));
     }
     let profile = engine
         .db()
@@ -497,9 +495,11 @@ async fn handle_auto_stream(
         priority: 0,
     };
 
+    let ready_timeout =
+        std::time::Duration::from_secs(profile.startup_timeout_secs.clamp(2, 60) as u64);
     match engine
         .hub()
-        .subscribe_channel(&scoped.channel, &profile, meta)
+        .subscribe_channel_ready(&scoped.channel, &profile, meta, ready_timeout)
         .await
     {
         Ok(SubscribeOutcome::Stream(handle)) => {
@@ -516,15 +516,39 @@ async fn handle_auto_stream(
             }
             resp
         }
-        Err(monarr_core::MonarrError::RateLimited { retry_after_ms }) => (
-            StatusCode::TOO_MANY_REQUESTS,
-            format!("rate limited; retry after {retry_after_ms}ms"),
-        )
-            .into_response(),
-        Err(monarr_core::MonarrError::Policy(msg)) => {
-            (StatusCode::SERVICE_UNAVAILABLE, msg).into_response()
+        Err(monarr_core::MonarrError::RateLimited { retry_after_ms }) => {
+            let secs = (retry_after_ms / 1000).max(1);
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("rate limited; retry after {retry_after_ms}ms"),
+            )
+                .into_response();
+            if let Ok(hv) = HeaderValue::from_str(&secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, hv);
+            }
+            resp.headers_mut().insert(
+                "x-hdhomerun-error",
+                HeaderValue::from_static("805 All Tuners In Use"),
+            );
+            resp
         }
-        Err(e) => (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+        Err(monarr_core::MonarrError::Policy(msg)) => {
+            let mut resp = (StatusCode::SERVICE_UNAVAILABLE, msg).into_response();
+            resp.headers_mut().insert(
+                "x-hdhomerun-error",
+                HeaderValue::from_static("806 Tuner Unavailable"),
+            );
+            resp
+        }
+        Err(e) => {
+            let msg = monarr_kernel::redact_error(&e);
+            let mut resp = (StatusCode::BAD_GATEWAY, msg).into_response();
+            resp.headers_mut().insert(
+                "x-hdhomerun-error",
+                HeaderValue::from_static("804 Stream Unavailable"),
+            );
+            resp
+        }
     }
 }
 

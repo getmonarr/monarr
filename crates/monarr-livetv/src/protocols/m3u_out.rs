@@ -4,10 +4,10 @@ use crate::playout::{
 use crate::protocols::auth::{
     authenticate_client_token, extract_peer_ip, format_channel_number, is_token_active_and_scoped,
     load_authorized_channel_for_token, load_scoped_channels, normalize_base_url,
-    resolve_effective_stream_profile, ClientProtocolScope, ScopedChannel,
+    resolve_effective_stream_profile, unauthorized_response, ClientProtocolScope, ScopedChannel,
 };
 use crate::protocols::hdhr::set_live_stream_headers;
-use crate::proxy::{read_live_hls_segment, ClientConnectMeta, SubscribeOutcome};
+use crate::proxy::{read_live_hls_segment_for_profile, ClientConnectMeta, SubscribeOutcome};
 use crate::LiveTvEngine;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -56,8 +56,14 @@ async fn serve_m3u_playlist(
             .await
         {
             Ok(Some(t)) => t,
-            Ok(None) => return (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            Ok(None) => return unauthorized_response("unauthorized"),
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    monarr_kernel::redact_error(&e),
+                )
+                    .into_response()
+            }
         };
 
     let channels = match load_scoped_channels(
@@ -103,7 +109,7 @@ pub fn render_tokenized_m3u(
             .as_ref()
             .map(|g| g.name.as_str())
             .unwrap_or("Live TV");
-        let tvg_id = ch.epg_channel_id.as_deref().unwrap_or(&ch.id);
+        let tvg_id = &ch.id;
         let logo_attr = if ch.logo_url_hint.is_some() {
             let logo_path = engine.logos().signed_logo_path(&ch.id);
             format!(
@@ -161,8 +167,14 @@ async fn serve_xmltv_epg(
             .await
         {
             Ok(Some(t)) => t,
-            Ok(None) => return (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            Ok(None) => return unauthorized_response("unauthorized"),
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    monarr_kernel::redact_error(&e),
+                )
+                    .into_response()
+            }
         };
 
     let channels = match load_scoped_channels(
@@ -244,7 +256,7 @@ pub async fn render_xmltv_for_channels(
 
     for sc in channels {
         let ch = &sc.channel;
-        let xml_chan_id = ch.epg_channel_id.as_deref().unwrap_or(&ch.id);
+        let xml_chan_id = &ch.id;
         out.push_str(&format!(
             "  <channel id=\"{}\">\n    <display-name>{}</display-name>\n",
             escape_xml(xml_chan_id),
@@ -262,7 +274,7 @@ pub async fn render_xmltv_for_channels(
 
     for sc in channels {
         let ch = &sc.channel;
-        let xml_chan_id = ch.epg_channel_id.as_deref().unwrap_or(&ch.id);
+        let xml_chan_id = &ch.id;
         if let Some(progs) = prog_map.get(&ch.id) {
             for p in progs {
                 let start_fmt = format_xmltv_utc(p.start_utc);
@@ -303,25 +315,32 @@ async fn serve_live_stream(
     let (tok_opt, channel, client_name, protocol, requested_session_id, owner_key, max_streams) =
         if token.starts_with("jfs_") {
             let Some(req_cid) = query.client_id.as_deref() else {
-                return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+                return unauthorized_response("unauthorized");
             };
             let Some(grant) =
                 engine
                     .hub()
                     .verify_jf_stream_token(&token, clean_channel_id, Some(req_cid))
             else {
-                return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+                return unauthorized_response("unauthorized");
             };
+            if !engine
+                .hub()
+                .is_jf_live_stream_active(&grant.sid, &grant.owner, clean_channel_id)
+                .await
+            {
+                return unauthorized_response("unauthorized");
+            }
             let (tok_opt, profile_id, allow_adult): (
                 Option<LiveTvClientTokenRow>,
                 Option<String>,
                 bool,
             ) = if let Some(tok_id) = grant.owner.strip_prefix("tok:") {
                 let Ok(Some(t)) = engine.db().get_livetv_client_token(tok_id).await else {
-                    return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+                    return unauthorized_response("unauthorized");
                 };
                 if !is_token_active_and_scoped(&t, ClientProtocolScope::M3u, peer_ip) {
-                    return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+                    return unauthorized_response("unauthorized");
                 }
                 let pid = t.profile_id.clone();
                 let adult = t.allow_adult_groups;
@@ -329,7 +348,7 @@ async fn serve_live_stream(
             } else if engine.jellyfin_auth_token().is_some() && grant.owner == "jf-server" {
                 (None, None, true)
             } else {
-                return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+                return unauthorized_response("unauthorized");
             };
 
             let ch = match load_authorized_channel_for_token(
@@ -373,9 +392,13 @@ async fn serve_live_stream(
             .await
             {
                 Ok(Some(t)) => t,
-                Ok(None) => return (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
+                Ok(None) => return unauthorized_response("unauthorized"),
                 Err(e) => {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        monarr_kernel::redact_error(&e),
+                    )
+                        .into_response()
                 }
             };
 
@@ -465,9 +488,11 @@ async fn serve_live_stream(
         priority: 0,
     };
 
+    let ready_timeout =
+        std::time::Duration::from_secs(stream_profile.startup_timeout_secs.clamp(2, 60) as u64);
     match engine
         .hub()
-        .subscribe_channel(&channel, &stream_profile, meta)
+        .subscribe_channel_ready(&channel, &stream_profile, meta, ready_timeout)
         .await
     {
         Ok(SubscribeOutcome::Stream(handle)) => {
@@ -484,16 +509,23 @@ async fn serve_live_stream(
             }
             resp
         }
-        Err(monarr_core::MonarrError::RateLimited { retry_after_ms }) => (
-            StatusCode::TOO_MANY_REQUESTS,
-            format!("rate limited; retry after {retry_after_ms}ms"),
-        )
-            .into_response(),
+        Err(monarr_core::MonarrError::RateLimited { retry_after_ms }) => {
+            let secs = (retry_after_ms / 1000).max(1);
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("rate limited; retry after {retry_after_ms}ms"),
+            )
+                .into_response();
+            if let Ok(hv) = HeaderValue::from_str(&secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, hv);
+            }
+            resp
+        }
         Err(monarr_core::MonarrError::Parse(msg)) => (StatusCode::BAD_REQUEST, msg).into_response(),
         Err(monarr_core::MonarrError::Policy(msg)) => {
             (StatusCode::SERVICE_UNAVAILABLE, msg).into_response()
         }
-        Err(e) => (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, monarr_kernel::redact_error(&e)).into_response(),
     }
 }
 
@@ -506,7 +538,7 @@ async fn serve_live_hls_segment(
     let Ok(Some(tok)) =
         authenticate_client_token(engine.db(), &token, ClientProtocolScope::M3u, peer_ip).await
     else {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+        return unauthorized_response("unauthorized");
     };
 
     let ch = match load_authorized_channel_for_token(
@@ -519,10 +551,106 @@ async fn serve_live_hls_segment(
     {
         Ok(Some(c)) => c,
         Ok(None) => return (StatusCode::NOT_FOUND, "segment not found").into_response(),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                monarr_kernel::redact_error(&e),
+            )
+                .into_response()
+        }
     };
 
-    match read_live_hls_segment(engine.data_dir(), &ch.id, &segment).await {
+    let channel_profile = if let Some(pid) = tok.profile_id.as_deref() {
+        engine
+            .db()
+            .get_livetv_channel_profile(pid)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let stream_profile = match resolve_effective_stream_profile(
+        engine.db(),
+        &ch,
+        Some(&tok),
+        channel_profile.as_ref(),
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                monarr_kernel::redact_error(&e),
+            )
+                .into_response()
+        }
+    };
+
+    // Cold-start HLS session on playlist request so FFmpeg produces segments instead of 404.
+    if segment.ends_with(".m3u8")
+        && stream_profile.output_format.eq_ignore_ascii_case("hls")
+        && !engine
+            .hub()
+            .has_active_session(&ch.id, &stream_profile.id)
+            .await
+    {
+        let meta = ClientConnectMeta {
+            token_id: Some(tok.id.clone()),
+            client_name: tok.name.clone(),
+            client_ip: peer_ip
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "unknown".into()),
+            protocol: "hls".into(),
+            max_concurrent_streams: u32::try_from(tok.max_concurrent_streams.max(1)).unwrap_or(2),
+            is_admin: false,
+            requested_session_id: None,
+            owner_key: Some(format!("tok:{}", tok.id)),
+            priority: 0,
+        };
+        let wait_timeout =
+            std::time::Duration::from_secs(stream_profile.startup_timeout_secs.clamp(2, 60) as u64);
+        match engine
+            .hub()
+            .subscribe_channel_ready(&ch, &stream_profile, meta, wait_timeout)
+            .await
+        {
+            Ok(SubscribeOutcome::Stream(handle)) => {
+                // Keep a short-lived idle lease so subsequent segment fetches find the running producer.
+                let hold_secs = stream_profile.read_timeout_secs.clamp(10, 60) as u64;
+                tokio::spawn(async move {
+                    let _keepalive = handle;
+                    tokio::time::sleep(std::time::Duration::from_secs(hold_secs)).await;
+                });
+            }
+            Ok(SubscribeOutcome::Redirect(_)) => {}
+            Err(monarr_core::MonarrError::RateLimited { retry_after_ms }) => {
+                let secs = (retry_after_ms / 1000).max(1);
+                let mut resp = (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    format!("rate limited; retry after {retry_after_ms}ms"),
+                )
+                    .into_response();
+                if let Ok(hv) = HeaderValue::from_str(&secs.to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, hv);
+                }
+                return resp;
+            }
+            Err(e) => {
+                return (StatusCode::BAD_GATEWAY, monarr_kernel::redact_error(&e)).into_response()
+            }
+        }
+    }
+
+    match read_live_hls_segment_for_profile(
+        engine.data_dir(),
+        &ch.id,
+        Some(&stream_profile.id),
+        &segment,
+    )
+    .await
+    {
         Ok((bytes, ct)) => (
             StatusCode::OK,
             [

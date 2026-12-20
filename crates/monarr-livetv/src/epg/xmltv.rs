@@ -316,11 +316,17 @@ pub async fn sync_xmltv_url(
         .open(&tmp_path)
         .await?;
     let mut written: u64 = 0;
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| MonarrError::Network(format!("XMLTV download error: {e}")))?
-    {
+    loop {
+        let chunk_opt = tokio::time::timeout(std::time::Duration::from_secs(30), resp.chunk())
+            .await
+            .map_err(|_| MonarrError::Network("XMLTV download stalled (idle timeout)".into()))?
+            .map_err(|e| {
+                let msg = monarr_kernel::redact_error(&MonarrError::Network(e.to_string()));
+                MonarrError::Network(format!("XMLTV download error: {msg}"))
+            })?;
+        let Some(chunk) = chunk_opt else {
+            break;
+        };
         written = written.saturating_add(chunk.len() as u64);
         if written > MAX_EPG_DOWNLOAD_BYTES {
             return Err(MonarrError::Policy(format!(
@@ -430,6 +436,12 @@ pub async fn ingest_xmltv_file(
                 &tx,
             )
         } else {
+            let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            if file_len > MAX_XMLTV_DECOMPRESSED_BYTES {
+                return Err(MonarrError::Policy(format!(
+                    "XMLTV file exceeds {MAX_XMLTV_DECOMPRESSED_BYTES} byte safety cap"
+                )));
+            }
             let reader = BufReader::with_capacity(XML_BUF_CAPACITY, file);
             stream_parse_xmltv(
                 reader,
@@ -673,25 +685,32 @@ fn stream_parse_xmltv<R: BufRead>(
                 }
             }
             Ok(XmlEvent::Text(ref e)) if active_text_tag.is_some() => {
-                let txt = e
-                    .decode()
-                    .map(|s| s.into_owned())
-                    .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).to_string());
-                text_buf.push_str(&txt);
+                if text_buf.len() < XML_BUF_CAPACITY {
+                    let txt = e
+                        .decode()
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).to_string());
+                    push_capped_utf8(&mut text_buf, &txt, XML_BUF_CAPACITY);
+                }
             }
             Ok(XmlEvent::GeneralRef(ref e)) if active_text_tag.is_some() => {
-                let resolved = if let Ok(Some(ch)) = e.resolve_char_ref() {
-                    ch.to_string()
-                } else {
-                    let raw = e.decode().unwrap_or_default();
-                    quick_xml::escape::resolve_xml_entity(&raw)
-                        .unwrap_or_default()
-                        .to_string()
-                };
-                text_buf.push_str(&resolved);
+                if text_buf.len() < XML_BUF_CAPACITY {
+                    let resolved = if let Ok(Some(ch)) = e.resolve_char_ref() {
+                        ch.to_string()
+                    } else {
+                        let raw = e.decode().unwrap_or_default();
+                        quick_xml::escape::resolve_xml_entity(&raw)
+                            .unwrap_or_default()
+                            .to_string()
+                    };
+                    push_capped_utf8(&mut text_buf, &resolved, XML_BUF_CAPACITY);
+                }
             }
             Ok(XmlEvent::CData(ref e)) if active_text_tag.is_some() => {
-                text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
+                if text_buf.len() < XML_BUF_CAPACITY {
+                    let txt = String::from_utf8_lossy(e.as_ref());
+                    push_capped_utf8(&mut text_buf, &txt, XML_BUF_CAPACITY);
+                }
             }
             Ok(XmlEvent::End(ref e)) => {
                 let tag = local_tag_name(e.name().as_ref());
@@ -811,6 +830,22 @@ fn stream_parse_xmltv<R: BufRead>(
     }
 
     Ok((channels_seen, progs_seen))
+}
+
+fn push_capped_utf8(dst: &mut String, src: &str, max_bytes: usize) {
+    let rem = max_bytes.saturating_sub(dst.len());
+    if rem == 0 {
+        return;
+    }
+    if src.len() <= rem {
+        dst.push_str(src);
+        return;
+    }
+    let mut end = rem;
+    while end > 0 && !src.is_char_boundary(end) {
+        end -= 1;
+    }
+    dst.push_str(&src[..end]);
 }
 
 fn local_tag_name(raw: &[u8]) -> String {

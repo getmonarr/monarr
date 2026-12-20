@@ -211,7 +211,7 @@ pub(crate) fn sanitize_media_component(raw: &str, fallback: &str) -> String {
 }
 
 /// Allowed root directories under which Monarr Live TV DVR and VOD files may be written or removed.
-fn allowed_livetv_media_roots(engine: &LiveTvEngine) -> Vec<PathBuf> {
+pub(crate) fn allowed_livetv_media_roots(engine: &LiveTvEngine) -> Vec<PathBuf> {
     let mut roots = vec![engine.movie_root().clone(), engine.tv_root().clone()];
     if let Some(ref d) = engine.config().dvr_output_dir {
         roots.push(d.clone());
@@ -297,7 +297,7 @@ pub(crate) async fn verify_dvr_completion_and_ownership(
         return Ok(false);
     };
     let final_str = final_path.to_string_lossy();
-    if rec.status != "completed"
+    if rec.status != "completed" && rec.status != "partial"
         || rec.temp_ts_path.is_some()
         || rec.output_path.as_deref() != Some(final_str.as_ref())
     {
@@ -330,13 +330,96 @@ pub(crate) async fn verify_dvr_completion_and_ownership(
     Ok(matches_registered_file_identity(&meta, file))
 }
 
-/// Atomically place a staged file into `dest`, falling back cleanly across mount boundaries.
-pub(crate) async fn move_file_into_place(src: &Path, dest: &Path) -> Result<()> {
-    if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|e| {
-            MonarrError::Internal(format!("create output dir '{}': {e}", parent.display()))
-        })?;
+/// Verify `dest` contains no traversal components and resolves inside one of `roots` (both before
+/// and after `create_dir_all`), then atomically place `src` into `dest`.
+pub(crate) async fn move_file_into_place_under_roots(
+    src: &Path,
+    dest: &Path,
+    roots: &[PathBuf],
+) -> Result<()> {
+    if dest.as_os_str().to_string_lossy().contains('\0')
+        || dest.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+    {
+        return Err(MonarrError::Policy(
+            "destination path contains invalid traversal components".into(),
+        ));
     }
+    let parent = dest
+        .parent()
+        .ok_or_else(|| MonarrError::Policy("destination path has no parent directory".into()))?
+        .to_path_buf();
+    let roots_pre = roots.to_vec();
+    let parent_pre = parent.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut canon_roots = Vec::new();
+        for r in &roots_pre {
+            if let Ok(cr) = std::fs::canonicalize(r) {
+                canon_roots.push(cr);
+            } else if r.is_absolute() {
+                canon_roots.push(r.clone());
+            }
+        }
+        if canon_roots.is_empty() {
+            return Err(MonarrError::Policy(
+                "no allowed media root configured for destination placement".into(),
+            ));
+        }
+        // Walk up to the nearest existing ancestor before creating directories.
+        let mut probe = parent_pre.as_path();
+        while !probe.exists() {
+            match probe.parent() {
+                Some(p) => probe = p,
+                None => {
+                    return Err(MonarrError::Policy(
+                        "destination ancestor does not exist under allowed media roots".into(),
+                    ))
+                }
+            }
+        }
+        let canon_ancestor = std::fs::canonicalize(probe).map_err(|e| {
+            MonarrError::Policy(format!("cannot canonicalize destination ancestor: {e}"))
+        })?;
+        if !canon_roots.iter().any(|r| canon_ancestor.starts_with(r)) {
+            // Allow creating the root directory itself only when dest starts lexically under a root.
+            if !roots_pre.iter().any(|r| parent_pre.starts_with(r)) {
+                return Err(MonarrError::Policy(
+                    "destination path escapes allowed media roots".into(),
+                ));
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| MonarrError::Internal(format!("validate destination path: {e}")))??;
+
+    tokio::fs::create_dir_all(&parent).await.map_err(|e| {
+        MonarrError::Internal(format!("create output dir '{}': {e}", parent.display()))
+    })?;
+
+    let roots_post = roots.to_vec();
+    let parent_post = parent.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let canon_parent = std::fs::canonicalize(&parent_post)
+            .map_err(|e| MonarrError::Policy(format!("cannot canonicalize output dir: {e}")))?;
+        let canon_roots: Vec<PathBuf> = roots_post
+            .iter()
+            .filter_map(|r| std::fs::canonicalize(r).ok())
+            .collect();
+        if !canon_roots.iter().any(|r| canon_parent.starts_with(r)) {
+            return Err(MonarrError::Policy(
+                "destination directory resolved outside allowed media roots".into(),
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| MonarrError::Internal(format!("verify output dir containment: {e}")))??;
+
     let (src, dest) = (src.to_owned(), dest.to_owned());
     tokio::task::spawn_blocking(move || {
         monarr_storage::StorageEngine::move_staged_exclusive(&src, &dest)
@@ -558,12 +641,15 @@ impl LiveTvEngine {
             if programme_id.is_some() && r.epg_programme_id == programme_id {
                 return true;
             }
+            // Deduplicate against unpadded core interval so padded back-to-back shows both record.
+            let core_overlap = windows_overlap(r.start_utc, r.stop_utc, eff_start, eff_stop);
+            if core_overlap && r.title == rec_title {
+                return true;
+            }
             let (r_win_start, r_win_stop) =
                 recording_window(r.start_utc, r.stop_utc, r.pre_pad_mins, r.post_pad_mins);
-            if !windows_overlap(r_win_start, r_win_stop, eff_win_start, eff_win_stop) {
-                return false;
-            }
-            r.title == rec_title || is_tuner_or_remux_active_status(&r.status)
+            windows_overlap(r_win_start, r_win_stop, eff_win_start, eff_win_stop)
+                && is_tuner_or_remux_active_status(&r.status)
         }) {
             if matched.status == "scheduled" && !is_dvr_job_active(&matched.id) {
                 let is_same_job = (programme_id.is_some()
@@ -679,6 +765,16 @@ impl LiveTvEngine {
     }
 
     pub async fn livetv_dvr_delete_recording(&self, id: &str, delete_file: bool) -> Result<Value> {
+        self.livetv_dvr_delete_recording_with_options(id, delete_file, false)
+            .await
+    }
+
+    pub async fn livetv_dvr_delete_recording_with_options(
+        &self,
+        id: &str,
+        delete_file: bool,
+        discard_partial: bool,
+    ) -> Result<Value> {
         let rec = self
             .db
             .get_livetv_dvr_recording(id)
@@ -692,11 +788,30 @@ impl LiveTvEngine {
         }
 
         // A raw capture has no verified catalog identity. Preserve it on
-        // failed remux or registration, including when a path already existed.
-        let deleted_file = if delete_file && rec.temp_ts_path.is_some() {
-            return Err(MonarrError::Policy(
-                "DVR capture retained for recovery".into(),
-            ));
+        // failed remux or registration unless the caller explicitly sets `discard_partial`.
+        let deleted_file = if let Some(ref ts_str) = rec.temp_ts_path {
+            if discard_partial && rec.status != "completed" {
+                let stage_dir = staging_dvr_dir(self);
+                let ts_path = PathBuf::from(ts_str);
+                let allowed = match (
+                    std::fs::canonicalize(&stage_dir),
+                    std::fs::canonicalize(&ts_path),
+                ) {
+                    (Ok(cs), Ok(ct)) => ct.starts_with(&cs) && ct.is_file(),
+                    _ => false,
+                };
+                if allowed {
+                    tokio::fs::remove_file(&ts_path).await.is_ok()
+                } else {
+                    false
+                }
+            } else if delete_file {
+                return Err(MonarrError::Policy(
+                    "DVR capture retained for recovery".into(),
+                ));
+            } else {
+                false
+            }
         } else if delete_file && (rec.output_path.is_some() || rec.status == "completed") {
             remove_registered_output(self, id, &rec.status, rec.output_path.as_deref()).await?
         } else {
@@ -714,9 +829,18 @@ impl LiveTvEngine {
     pub async fn livetv_dvr_upsert_rule(&self, req: Value) -> Result<Value> {
         let id = opt_nonempty_str(req.get("id"))
             .unwrap_or_else(|| format!("dvrr-{}", &Uuid::new_v4().simple().to_string()[..12]));
+        let existing = self
+            .db
+            .list_livetv_dvr_rules()
+            .await?
+            .into_iter()
+            .find(|r| r.id == id);
+
         let name = opt_nonempty_str(req.get("name"))
+            .or_else(|| existing.as_ref().map(|e| e.name.clone()))
             .ok_or_else(|| MonarrError::Parse("missing rule name".into()))?;
         let title_regex = opt_nonempty_str(req.get("title_regex"))
+            .or_else(|| existing.as_ref().map(|e| e.title_regex.clone()))
             .ok_or_else(|| MonarrError::Parse("missing title_regex".into()))?;
         RegexBuilder::new(&title_regex)
             .case_insensitive(true)
@@ -724,43 +848,70 @@ impl LiveTvEngine {
             .build()
             .map_err(|e| MonarrError::Parse(format!("invalid title_regex '{title_regex}': {e}")))?;
 
-        let channel_id = opt_nonempty_str(req.get("channel_id"));
+        let channel_id = if req.get("channel_id").is_some() {
+            opt_nonempty_str(req.get("channel_id"))
+        } else {
+            existing.as_ref().and_then(|e| e.channel_id.clone())
+        };
         if let Some(ref cid) = channel_id {
             if self.db.get_livetv_channel(cid).await?.is_none() {
                 return Err(MonarrError::NotFound(format!("channel '{cid}' not found")));
             }
         }
 
-        let target_kind = opt_nonempty_str(req.get("target_kind"))
-            .map(|s| s.to_ascii_lowercase())
-            .filter(|s| matches!(s.as_str(), "tv" | "movie" | "other"))
-            .unwrap_or_else(|| "tv".into());
+        let target_kind = if req.get("target_kind").is_some() {
+            opt_nonempty_str(req.get("target_kind"))
+                .map(|s| s.to_ascii_lowercase())
+                .filter(|s| matches!(s.as_str(), "tv" | "movie" | "other"))
+                .unwrap_or_else(|| "tv".into())
+        } else {
+            existing
+                .as_ref()
+                .map(|e| e.target_kind.clone())
+                .unwrap_or_else(|| "tv".into())
+        };
+
+        let category_filter = if req.get("category_filter").is_some() {
+            opt_nonempty_str(req.get("category_filter"))
+        } else {
+            existing.as_ref().and_then(|e| e.category_filter.clone())
+        };
 
         let now = Utc::now().to_rfc3339();
         let row = LiveTvDvrRuleRow {
             id,
             name,
-            enabled: req.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+            enabled: req
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .or_else(|| existing.as_ref().map(|e| e.enabled))
+                .unwrap_or(true),
             channel_id,
             title_regex,
-            category_filter: opt_nonempty_str(req.get("category_filter")),
+            category_filter,
             pre_pad_mins: req
                 .get("pre_pad_mins")
                 .and_then(Value::as_i64)
+                .or_else(|| existing.as_ref().map(|e| e.pre_pad_mins))
                 .unwrap_or(self.cfg.dvr_default_pre_pad_mins)
                 .clamp(0, 60),
             post_pad_mins: req
                 .get("post_pad_mins")
                 .and_then(Value::as_i64)
+                .or_else(|| existing.as_ref().map(|e| e.post_pad_mins))
                 .unwrap_or(self.cfg.dvr_default_post_pad_mins)
                 .clamp(0, 60),
             target_kind,
             keep_latest_n: req
                 .get("keep_latest_n")
                 .and_then(Value::as_i64)
+                .or_else(|| existing.as_ref().map(|e| e.keep_latest_n))
                 .unwrap_or(0)
                 .clamp(0, 500),
-            created_at: now.clone(),
+            created_at: existing
+                .as_ref()
+                .map(|e| e.created_at.clone())
+                .unwrap_or_else(|| now.clone()),
             updated_at: now,
         };
         self.db.upsert_livetv_dvr_rule(&row).await?;
@@ -1007,11 +1158,20 @@ impl LiveTvEngine {
                         if r.channel_id != *cid {
                             return false;
                         }
-                        if r.epg_programme_id == Some(p.id) || r.start_utc == p.start_utc {
+                        if r.epg_programme_id == Some(p.id) {
                             return true;
                         }
                         if !is_active_or_scheduled_status(&r.status) {
                             return false;
+                        }
+                        // Deduplicate on unpadded core programme interval so padded back-to-back episodes both schedule.
+                        let core_overlap =
+                            windows_overlap(r.start_utc, r.stop_utc, p.start_utc, p.stop_utc);
+                        if core_overlap
+                            && (r.rule_id.as_deref() == Some(rule.id.as_str())
+                                || r.title == p.title)
+                        {
+                            return true;
                         }
                         let (r_win_start, r_win_stop) = recording_window(
                             r.start_utc,
@@ -1019,12 +1179,8 @@ impl LiveTvEngine {
                             r.pre_pad_mins,
                             r.post_pad_mins,
                         );
-                        if !windows_overlap(r_win_start, r_win_stop, p_win_start, p_win_stop) {
-                            return false;
-                        }
-                        is_tuner_or_remux_active_status(&r.status)
-                            || r.rule_id.as_deref() == Some(rule.id.as_str())
-                            || r.title == p.title
+                        windows_overlap(r_win_start, r_win_stop, p_win_start, p_win_stop)
+                            && is_tuner_or_remux_active_status(&r.status)
                     }) {
                         let r = &mut existing[idx];
                         let can_reschedule = r.status == "scheduled"
@@ -1360,7 +1516,7 @@ async fn execute_dvr_recording(
     rec.temp_ts_path = Some(temp_ts.to_string_lossy().into_owned());
     rec.updated_at = Utc::now().to_rfc3339();
     let result = match res {
-        Ok((path, bytes)) => {
+        Ok((path, bytes, final_status)) => {
             rec.output_path = Some(path.to_string_lossy().into_owned());
             let kind = if rec.target_kind == "movie" {
                 MediaKind::Movie
@@ -1369,22 +1525,29 @@ async fn execute_dvr_recording(
             };
             register_livetv_output(&engine, &rec.id, &rec.title, kind, &path)
                 .await
-                .map(|()| (path, bytes))
+                .map(|()| (path, bytes, final_status))
         }
         Err(e) => Err(e),
     };
     match result {
-        Ok((final_path, final_bytes)) => {
+        Ok((final_path, final_bytes, final_status)) => {
             let final_str = final_path.to_string_lossy().into_owned();
-            rec.status = "completed".into();
+            rec.status = final_status.into();
             rec.temp_ts_path = None;
             rec.bytes_written = final_bytes;
-            rec.error_msg = None;
+            rec.error_msg = if final_status == "partial" {
+                Some("upstream stream ended before scheduled stop time".into())
+            } else {
+                None
+            };
             if let Err(e) = engine.db().upsert_livetv_dvr_recording(&rec).await {
                 warn!(recording_id = %rec.id, error = %e, "could not save DVR result, keeping capture");
                 return;
             }
             finalize_verified_dvr_completion(&engine, &rec, &final_path, &temp_ts).await;
+            if final_status == "completed" {
+                enforce_rule_keep_latest_n(&engine, &rec).await;
+            }
             engine.events().publish(MonarrEvent::LiveTvDvrCompleted {
                 recording_id: rec.id.clone(),
                 title: rec.title.clone(),
@@ -1395,6 +1558,7 @@ async fn execute_dvr_recording(
             info!(
                 recording_id = %rec.id,
                 title = %rec.title,
+                status = final_status,
                 bytes = final_bytes,
                 "DVR recording completed and remuxed"
             );
@@ -1426,6 +1590,46 @@ async fn execute_dvr_recording(
     }
 }
 
+async fn enforce_rule_keep_latest_n(engine: &LiveTvEngine, rec: &LiveTvDvrRecordingRow) {
+    let Some(ref rule_id) = rec.rule_id else {
+        return;
+    };
+    let Ok(rules) = engine.db().list_livetv_dvr_rules().await else {
+        return;
+    };
+    let Some(rule) = rules.into_iter().find(|r| &r.id == rule_id) else {
+        return;
+    };
+    if rule.keep_latest_n <= 0 {
+        return;
+    }
+    let keep = usize::try_from(rule.keep_latest_n).unwrap_or(usize::MAX);
+    let Ok(all) = engine
+        .db()
+        .list_livetv_dvr_recordings(Some("completed"))
+        .await
+    else {
+        return;
+    };
+    let mut matching: Vec<LiveTvDvrRecordingRow> = all
+        .into_iter()
+        .filter(|r| r.rule_id.as_deref() == Some(rule_id.as_str()))
+        .collect();
+    if matching.len() <= keep {
+        return;
+    }
+    matching.sort_by(|a, b| {
+        b.start_utc
+            .cmp(&a.start_utc)
+            .then_with(|| b.created_at.cmp(&a.created_at))
+    });
+    for old in matching.into_iter().skip(keep) {
+        if let Err(e) = engine.livetv_dvr_delete_recording(&old.id, true).await {
+            warn!(recording_id = %old.id, rule_id = %rule_id, error = %e, "keep_latest_n prune skipped");
+        }
+    }
+}
+
 async fn run_dvr_capture_and_remux(
     engine: &LiveTvEngine,
     rec: &LiveTvDvrRecordingRow,
@@ -1433,7 +1637,7 @@ async fn run_dvr_capture_and_remux(
     user_stop: &CancellationToken,
     app_cancel: &DvrCancelTokens,
     capture_guard: ActiveChannelCaptureGuard,
-) -> Result<(PathBuf, i64)> {
+) -> Result<(PathBuf, i64, &'static str)> {
     let channel = engine
         .db()
         .get_livetv_channel(&rec.channel_id)
@@ -1453,41 +1657,52 @@ async fn run_dvr_capture_and_remux(
             .db()
             .list_livetv_channel_bound_streams(&channel.id)
             .await?;
-        if let Some(first_enabled) = bound.into_iter().find(|b| b.binding.enabled) {
-            if let Some(src) = engine
-                .db()
-                .get_livetv_source(&first_enabled.stream.source_id)
-                .await?
-            {
+        let enabled_bound: Vec<_> = bound.into_iter().filter(|b| b.binding.enabled).collect();
+        let mut any_slot_free = enabled_bound.is_empty();
+        let mut preempt_candidate = None;
+        for b in &enabled_bound {
+            if let Some(src) = engine.db().get_livetv_source(&b.stream.source_id).await? {
+                if !src.enabled {
+                    continue;
+                }
                 let max_conns = usize::try_from(src.max_connections.max(1)).unwrap_or(1);
-                if !engine.hub().has_available_provider_slot(&src.id, max_conns)
+                if engine.hub().has_available_provider_slot(&src.id, max_conns) {
+                    any_slot_free = true;
+                    break;
+                }
+                if preempt_candidate.is_none()
                     && engine.config().dvr_preempt_live_viewers
                     && src.dvr_preempt_live
                 {
-                    if let Some(kicked) = engine
-                        .hub()
-                        .preempt_lowest_priority_for_source(&src.id)
-                        .await
-                    {
-                        info!(
-                            recording_id = %rec.id,
-                            source_id = %src.id,
-                            preempted_client = %kicked,
-                            "preempted non-DVR viewer for scheduled DVR recording"
-                        );
-                        for _ in 0..15 {
-                            if engine.hub().has_available_provider_slot(&src.id, max_conns) {
-                                break;
+                    preempt_candidate = Some((src.id, max_conns));
+                }
+            }
+        }
+        if !any_slot_free {
+            if let Some((src_id, max_conns)) = preempt_candidate {
+                if let Some(kicked) = engine
+                    .hub()
+                    .preempt_lowest_priority_for_source(&src_id)
+                    .await
+                {
+                    info!(
+                        recording_id = %rec.id,
+                        source_id = %src_id,
+                        preempted_client = %kicked,
+                        "preempted non-DVR viewer for scheduled DVR recording"
+                    );
+                    for _ in 0..15 {
+                        if engine.hub().has_available_provider_slot(&src_id, max_conns) {
+                            break;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = app_cancel.cancelled() => {
+                                return Err(MonarrError::Internal(
+                                    "recording interrupted by shutdown".into(),
+                                ));
                             }
-                            tokio::select! {
-                                biased;
-                                _ = app_cancel.cancelled() => {
-                                    return Err(MonarrError::Internal(
-                                        "recording interrupted by shutdown".into(),
-                                    ));
-                                }
-                                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-                            }
+                            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
                         }
                     }
                 }
@@ -1533,7 +1748,9 @@ async fn run_dvr_capture_and_remux(
         .await
         .map_err(|e| MonarrError::Internal(format!("create temp DVR TS file: {e}")))?;
 
-    let stop_at = rec.stop_utc + rec.post_pad_mins * 60;
+    let mut stop_at = rec.stop_utc + rec.post_pad_mins * 60;
+    let mut user_stopped = false;
+    let mut ended_early_eof = false;
     let mut bytes_written: i64 = 0;
     let mut last_db_sync = Instant::now();
     let mut wall_tick = tokio::time::interval(Duration::from_secs(2));
@@ -1543,12 +1760,14 @@ async fn run_dvr_capture_and_remux(
         tokio::select! {
             biased;
             _ = app_cancel.cancelled() => {
-                file.flush().await.map_err(|e| MonarrError::Storage(format!("flush DVR TS: {e}")))?;
+                let _ = file.flush().await;
+                let _ = file.sync_all().await;
                 drop(file);
                 drop(handle);
                 return Err(MonarrError::Internal("recording interrupted by shutdown".into()));
             }
             _ = user_stop.cancelled() => {
+                user_stopped = true;
                 debug!(recording_id = %rec.id, bytes_written, "DVR stopped early by user; proceeding to remux");
                 break;
             }
@@ -1566,6 +1785,13 @@ async fn run_dvr_capture_and_remux(
                         bytes_written = bytes_written.saturating_add(i64::try_from(bytes.len()).unwrap_or(0));
                         if last_db_sync.elapsed() >= Duration::from_secs(5) {
                             last_db_sync = Instant::now();
+                            // Periodically reload stop_utc/post_pad_mins for live sports overtime extensions.
+                            if let Ok(Some(fresh_rec)) = engine.db().get_livetv_dvr_recording(&rec.id).await {
+                                let fresh_stop = fresh_rec.stop_utc + fresh_rec.post_pad_mins * 60;
+                                if fresh_stop > stop_at {
+                                    stop_at = fresh_stop;
+                                }
+                            }
                             let _ = engine
                                 .db()
                                 .update_livetv_dvr_recording_progress(
@@ -1579,7 +1805,12 @@ async fn run_dvr_capture_and_remux(
                                 .await;
                         }
                     }
-                    None => break,
+                    None => {
+                        if Utc::now().timestamp() + 10 < stop_at {
+                            ended_early_eof = true;
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -1591,6 +1822,9 @@ async fn run_dvr_capture_and_remux(
     file.flush()
         .await
         .map_err(|e| MonarrError::Internal(format!("flush DVR TS: {e}")))?;
+    file.sync_all()
+        .await
+        .map_err(|e| MonarrError::Internal(format!("sync DVR TS: {e}")))?;
     drop(file);
     drop(handle);
     drop(capture_guard);
@@ -1601,7 +1835,7 @@ async fn run_dvr_capture_and_remux(
         ));
     }
 
-    remux_and_publish_dvr(
+    let (path, bytes) = remux_and_publish_dvr(
         engine,
         rec,
         &channel.name,
@@ -1609,7 +1843,13 @@ async fn run_dvr_capture_and_remux(
         bytes_written,
         app_cancel,
     )
-    .await
+    .await?;
+    let final_status = if ended_early_eof && !user_stopped {
+        "partial"
+    } else {
+        "completed"
+    };
+    Ok((path, bytes, final_status))
 }
 
 async fn remux_and_publish_dvr(
@@ -1645,6 +1885,13 @@ async fn remux_and_publish_dvr(
         argv = ?redact_ffmpeg_argv(&args),
         "remuxing DVR TS recording"
     );
+    let _permit = tokio::select! {
+        biased;
+        _ = app_cancel.cancelled() => {
+            return Err(MonarrError::Internal("remux interrupted by shutdown".into()));
+        }
+        res = engine.admission().acquire_ffmpeg() => res?,
+    };
     let mut cmd = Command::new(&engine.config().ffmpeg_bin);
     cmd.args(&args)
         .stdin(Stdio::null())
@@ -1652,31 +1899,79 @@ async fn remux_and_publish_dvr(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let out = tokio::select! {
+    let mut child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            MonarrError::Config(format!(
+                "ffmpeg binary '{}' not found for DVR remux",
+                engine.config().ffmpeg_bin
+            ))
+        } else {
+            MonarrError::Internal(format!("DVR remux spawn error: {e}"))
+        }
+    })?;
+    let mut stderr_pipe = child.stderr.take();
+    let stderr_tail = std::sync::Arc::new(Mutex::new(Vec::<u8>::with_capacity(4096)));
+    let tail_clone = std::sync::Arc::clone(&stderr_tail);
+    let err_task = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        if let Some(ref mut err) = stderr_pipe {
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = err.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut g) = tail_clone.lock() {
+                    if g.len() + n > 4096 {
+                        let drop_n = (g.len() + n - 4096).min(g.len());
+                        g.drain(0..drop_n);
+                    }
+                    g.extend_from_slice(&buf[..n]);
+                }
+            }
+        }
+    });
+
+    let status = tokio::select! {
         biased;
         _ = app_cancel.cancelled() => {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+            err_task.abort();
             let _ = tokio::fs::remove_file(&staged_out).await;
             return Err(MonarrError::Internal("remux interrupted by shutdown".into()));
         }
-        res = cmd.output() => res.map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                MonarrError::Config(format!(
-                    "ffmpeg binary '{}' not found for DVR remux",
-                    engine.config().ffmpeg_bin
-                ))
-            } else {
-                MonarrError::Internal(format!("DVR remux spawn error: {e}"))
+        res = tokio::time::timeout(Duration::from_secs(1800), child.wait()) => {
+            match res {
+                Ok(Ok(st)) => st,
+                Ok(Err(e)) => {
+                    err_task.abort();
+                    let _ = tokio::fs::remove_file(&staged_out).await;
+                    return Err(MonarrError::Internal(format!("DVR remux wait error: {e}")));
+                }
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+                    err_task.abort();
+                    let _ = tokio::fs::remove_file(&staged_out).await;
+                    return Err(MonarrError::Internal("ffmpeg DVR remux timed out".into()));
+                }
             }
-        })?,
+        }
     };
+    let _ = tokio::time::timeout(Duration::from_millis(200), err_task).await;
 
-    if !out.status.success() {
+    if !status.success() {
         let _ = tokio::fs::remove_file(&staged_out).await;
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let snippet: String = stderr.chars().take(240).collect();
+        let raw_err = stderr_tail
+            .lock()
+            .map(|g| String::from_utf8_lossy(&g).into_owned())
+            .unwrap_or_default();
+        let snippet: String = monarr_core::redact_url_secrets(&raw_err)
+            .chars()
+            .take(240)
+            .collect();
         return Err(MonarrError::Internal(format!(
-            "ffmpeg DVR remux failed ({}): {snippet}",
-            out.status
+            "ffmpeg DVR remux failed ({status}): {snippet}"
         )));
     }
 
@@ -1706,7 +2001,8 @@ async fn remux_and_publish_dvr(
     );
     let final_path = ensure_unique_dest_path(&dest_dir, &stem, remux_ext, &rec.id);
 
-    move_file_into_place(&staged_out, &final_path)
+    let roots = allowed_livetv_media_roots(engine);
+    move_file_into_place_under_roots(&staged_out, &final_path, &roots)
         .await
         .map_err(|e| {
             MonarrError::Storage(format!(
@@ -2816,6 +3112,28 @@ mod tests {
         let out_path = PathBuf::from(recovered["output_path"].as_str().unwrap());
         assert_eq!(std::fs::read(&out_path).unwrap(), payload);
         assert_eq!(engine.db().list_media_files(None).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn move_file_into_place_and_entity_id_reject_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let allowed = dir.path().join("allowed");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let src = allowed.join("capture.tmp");
+        std::fs::write(&src, b"payload").unwrap();
+
+        assert!(move_file_into_place_under_roots(
+            &src,
+            &allowed.join("../outside/escape.mkv"),
+            std::slice::from_ref(&allowed),
+        )
+        .await
+        .is_err());
+        assert!(crate::validate_livetv_entity_id("../escape").is_err());
+        assert!(crate::validate_livetv_entity_id("a/b").is_err());
+        assert!(crate::validate_livetv_entity_id("src-ok_1.2").is_ok());
     }
 }
 

@@ -1,15 +1,17 @@
-use crate::ingest::load_source_secret;
-use crate::ingest::xtream::build_xc_stream_url;
+use crate::ingest::xtream::{build_xc_stream_url, fetch_xc_series_info_json};
+use crate::ingest::{encode_url_path_segment, load_source_secret, sanitize_container_ext};
 use crate::playout::{
     resolve_epg_programmes_with_playout, try_open_playout_stream_response, PlayoutStreamOutput,
 };
 use crate::protocols::auth::{
     authenticate_xc_credentials, extract_peer_ip, format_channel_number, load_scoped_channels,
-    normalize_base_url, resolve_effective_stream_profile, ClientProtocolScope,
-    X_MONARR_AUTH_FAILED_HEADER,
+    normalize_base_url, resolve_effective_stream_profile, unauthorized_response,
+    ClientProtocolScope, X_MONARR_AUTH_FAILED_HEADER,
 };
 use crate::protocols::hdhr::set_live_stream_headers;
-use crate::protocols::m3u_out::{escape_m3u_attr, render_xmltv_for_channels};
+use crate::protocols::m3u_out::{
+    escape_m3u_attr, render_xmltv_for_channels, sanitize_m3u_text, sanitize_m3u_url,
+};
 use crate::proxy::{ClientConnectMeta, SubscribeOutcome};
 use crate::LiveTvEngine;
 use axum::body::Body;
@@ -29,9 +31,23 @@ use monarr_db::livetv::{decrypt_livetv_stream_url, LiveTvClientTokenRow};
 use monarr_kernel::{send_with_ssrf_redirects_with_policy, IpScopePolicy, MAX_SSRF_REDIRECT_HOPS};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Write;
+use std::time::Duration;
 use url::Url;
+
+fn effective_xc_stream_id(ch: &monarr_db::livetv::LiveTvChannelRow) -> i64 {
+    if let Some(id) = ch.xc_stream_id {
+        return id;
+    }
+    let mut h = Sha256::new();
+    h.update(b"monarr-xc-stream-id-v1:");
+    h.update(ch.id.as_bytes());
+    let digest = h.finalize();
+    let val = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) & 0x7fff_ffff;
+    (val.max(1)) as i64
+}
 
 pub fn xtream_server_router(engine: LiveTvEngine) -> Router {
     Router::new()
@@ -47,11 +63,11 @@ pub fn xtream_server_router(engine: LiveTvEngine) -> Router {
         )
         .route(
             "/xc/movie/{username}/{password}/{stream_id}",
-            get(xc_vod_movie_stream),
+            get(xc_vod_movie_stream).head(xc_vod_movie_stream),
         )
         .route(
             "/xc/series/{username}/{password}/{stream_id}",
-            get(xc_vod_series_stream),
+            get(xc_vod_series_stream).head(xc_vod_series_stream),
         )
         .route(
             "/xc/timeshift/{username}/{password}/{duration}/{start}/{stream_id}",
@@ -267,7 +283,7 @@ fn build_xc_login_info(
             "active_cons": active_cons,
             "created_at": created_ts,
             "max_connections": max_conns,
-            "allowed_output_formats": ["ts", "m3u8"],
+            "allowed_output_formats": ["ts"],
         },
         "server_info": {
             "url": host,
@@ -284,23 +300,40 @@ fn build_xc_login_info(
 }
 
 async fn build_xc_live_categories(engine: &LiveTvEngine, tok: &LiveTvClientTokenRow) -> Response {
-    let groups = match engine
-        .db()
-        .list_livetv_channel_groups(tok.allow_adult_groups, false)
-        .await
+    let channels = match load_scoped_channels(
+        engine.db(),
+        tok.profile_id.as_deref(),
+        tok.allow_adult_groups,
+    )
+    .await
     {
-        Ok(g) => g,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                monarr_kernel::redact_error(&e),
+            )
+                .into_response()
+        }
     };
 
-    let items: Vec<Value> = groups
+    let mut seen = std::collections::BTreeMap::<i64, String>::new();
+    for sc in channels {
+        if let Some(g) = sc.group {
+            if !tok.allow_adult_groups && g.is_adult {
+                continue;
+            }
+            let cid = g.xc_category_id.unwrap_or(0);
+            seen.entry(cid).or_insert(g.name);
+        }
+    }
+
+    let items: Vec<Value> = seen
         .into_iter()
-        .filter(|g| tok.allow_adult_groups || !g.is_adult)
-        .map(|g| {
-            let cid = g.xc_category_id.unwrap_or(1).to_string();
+        .map(|(cid, name)| {
             json!({
-                "category_id": cid,
-                "category_name": g.name,
+                "category_id": cid.to_string(),
+                "category_name": name,
                 "parent_id": 0,
             })
         })
@@ -326,7 +359,7 @@ async fn build_xc_live_streams(
     };
 
     let mut items = Vec::with_capacity(channels.len());
-    for (idx, sc) in channels.into_iter().enumerate() {
+    for sc in channels {
         let ch = sc.channel;
         let cat_id = sc
             .group
@@ -339,7 +372,7 @@ async fn build_xc_live_streams(
                 continue;
             }
         }
-        let stream_id = ch.xc_stream_id.unwrap_or((idx + 1) as i64);
+        let stream_id = effective_xc_stream_id(&ch);
         let num = sc.effective_number.round() as i64;
         let icon = if ch.logo_url_hint.is_some() {
             format!("{base_url}{}", engine.logos().signed_logo_path(&ch.id))
@@ -393,7 +426,7 @@ async fn build_xc_epg_listings(
 
     let Some(scoped) = channels
         .into_iter()
-        .find(|sc| sc.channel.xc_stream_id == Some(sid))
+        .find(|sc| effective_xc_stream_id(&sc.channel) == sid)
     else {
         return Json(json!({ "epg_listings": [] })).into_response();
     };
@@ -562,7 +595,15 @@ async fn build_xc_vod_info(
         Ok(p) => p,
         Err(_) => return Json(json!({})).into_response(),
     };
-    let Some(m) = page.items.into_iter().find(|m| m.external_id == vid) else {
+    let Some(m) = page.items.into_iter().find(|m| {
+        m.enabled
+            && m.external_id == vid
+            && (tok.allow_adult_groups
+                || !m
+                    .category_name
+                    .as_deref()
+                    .is_some_and(crate::curation::is_adult_group_name))
+    }) else {
         return Json(json!({})).into_response();
     };
     Json(json!({
@@ -640,9 +681,31 @@ async fn build_xc_series_info(
         Ok(p) => p,
         Err(_) => return Json(json!({})).into_response(),
     };
-    let Some(m) = page.items.into_iter().find(|m| m.external_id == sid) else {
+    let Some(m) = page.items.into_iter().find(|m| {
+        m.enabled
+            && m.external_id == sid
+            && (tok.allow_adult_groups
+                || !m
+                    .category_name
+                    .as_deref()
+                    .is_some_and(crate::curation::is_adult_group_name))
+    }) else {
         return Json(json!({})).into_response();
     };
+    if let Ok(Some(source)) = engine.db().get_livetv_source(&m.source_id).await {
+        if source.enabled && source.kind.eq_ignore_ascii_case("xtream") {
+            if let Some(vk) = source.vault_secret_key.as_deref() {
+                if let Ok(Some(creds)) = load_source_secret(engine.db(), engine.vault(), vk).await {
+                    if let Ok(val) =
+                        fetch_xc_series_info_json(engine.http(), &source, &creds, &m.external_id)
+                            .await
+                    {
+                        return Json(val).into_response();
+                    }
+                }
+            }
+        }
+    }
     Json(json!({
         "info": {
             "name": m.title,
@@ -678,7 +741,7 @@ async fn xc_get_m3u(
     .await
     {
         Ok(Some(t)) => t,
-        _ => return (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
+        _ => return unauthorized_response("unauthorized"),
     };
 
     let channels = match load_scoped_channels(
@@ -689,41 +752,49 @@ async fn xc_get_m3u(
     .await
     {
         Ok(c) => c,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                monarr_kernel::redact_error(&e),
+            )
+                .into_response()
+        }
     };
 
-    let base_url = normalize_base_url(engine.config().hdhr_base_url.as_deref(), &headers);
-    let out_ext = params
-        .output
-        .as_deref()
-        .filter(|o| matches!(*o, "ts" | "m3u8"))
-        .unwrap_or("ts");
+    let base_url = sanitize_m3u_url(&normalize_base_url(
+        engine.config().hdhr_base_url.as_deref(),
+        &headers,
+    ));
+    let out_ext = "ts";
+    let enc_user = encode_url_path_segment(user);
+    let enc_pass = encode_url_path_segment(pass);
     let mut out = String::from("#EXTM3U\n");
-    for (idx, sc) in channels.iter().enumerate() {
+    for sc in &channels {
         let ch = &sc.channel;
-        let sid = ch.xc_stream_id.unwrap_or((idx + 1) as i64);
+        let sid = effective_xc_stream_id(ch);
         let group = sc
             .group
             .as_ref()
             .map(|g| g.name.as_str())
             .unwrap_or("Live TV");
-        let tvg_id = ch.epg_channel_id.as_deref().unwrap_or(&ch.id);
+        let tvg_id = &ch.id;
         let logo_attr = if ch.logo_url_hint.is_some() {
             format!(
-                " tvg-logo=\"{base_url}{}\"",
-                engine.logos().signed_logo_path(&ch.id)
+                " tvg-logo=\"{}{}\"",
+                escape_m3u_attr(&base_url),
+                escape_m3u_attr(&sanitize_m3u_url(&engine.logos().signed_logo_path(&ch.id)))
             )
         } else {
             String::new()
         };
         out.push_str(&format!(
             "#EXTINF:-1 tvg-id=\"{}\" tvg-name=\"{}\" tvg-chno=\"{}\"{logo_attr} group-title=\"{}\",{}\n\
-             {base_url}/xc/live/{user}/{pass}/{sid}.{out_ext}\n",
+             {base_url}/xc/live/{enc_user}/{enc_pass}/{sid}.{out_ext}\n",
             escape_m3u_attr(tvg_id),
             escape_m3u_attr(&ch.name),
             format_channel_number(sc.effective_number),
             escape_m3u_attr(group),
-            ch.name,
+            sanitize_m3u_text(&ch.name),
         ));
     }
 
@@ -762,7 +833,7 @@ async fn xc_xmltv(
     .await
     {
         Ok(Some(t)) => t,
-        _ => return (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
+        _ => return unauthorized_response("unauthorized"),
     };
 
     let channels = match load_scoped_channels(
@@ -773,13 +844,25 @@ async fn xc_xmltv(
     .await
     {
         Ok(c) => c,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                monarr_kernel::redact_error(&e),
+            )
+                .into_response()
+        }
     };
 
     let base_url = normalize_base_url(engine.config().hdhr_base_url.as_deref(), &headers);
     let xml = match render_xmltv_for_channels(&engine, &base_url, &channels).await {
         Ok(x) => x,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                monarr_kernel::redact_error(&e),
+            )
+                .into_response()
+        }
     };
 
     let wants_gzip = headers
@@ -788,9 +871,15 @@ async fn xc_xmltv(
         .is_some_and(|s| s.to_ascii_lowercase().contains("gzip"));
 
     if wants_gzip {
-        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
-        if enc.write_all(xml.as_bytes()).is_ok() {
-            if let Ok(bytes) = enc.finish() {
+        let xml_bytes = xml.into_bytes();
+        let compressed = tokio::task::spawn_blocking(move || {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(&xml_bytes)?;
+            enc.finish()
+        })
+        .await;
+        match compressed {
+            Ok(Ok(bytes)) => {
                 return (
                     StatusCode::OK,
                     [
@@ -801,6 +890,9 @@ async fn xc_xmltv(
                     bytes,
                 )
                     .into_response();
+            }
+            _ => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "gzip encode failed").into_response();
             }
         }
     }
@@ -837,7 +929,7 @@ async fn xc_live_stream(
     .await
     {
         Ok(Some(t)) => t,
-        _ => return (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
+        _ => return unauthorized_response("unauthorized"),
     };
 
     let clean_id = stream_id_raw
@@ -857,12 +949,18 @@ async fn xc_live_stream(
     .await
     {
         Ok(c) => c,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                monarr_kernel::redact_error(&e),
+            )
+                .into_response()
+        }
     };
 
     let Some(scoped) = channels
         .into_iter()
-        .find(|sc| sc.channel.xc_stream_id == Some(xc_id))
+        .find(|sc| effective_xc_stream_id(&sc.channel) == xc_id)
     else {
         return (StatusCode::NOT_FOUND, "channel not found").into_response();
     };
@@ -922,9 +1020,11 @@ async fn xc_live_stream(
         priority: 0,
     };
 
+    let ready_timeout =
+        Duration::from_secs(stream_profile.startup_timeout_secs.clamp(2, 60) as u64);
     match engine
         .hub()
-        .subscribe_channel(&scoped.channel, &stream_profile, meta)
+        .subscribe_channel_ready(&scoped.channel, &stream_profile, meta, ready_timeout)
         .await
     {
         Ok(SubscribeOutcome::Stream(handle)) => {
@@ -941,40 +1041,74 @@ async fn xc_live_stream(
             }
             resp
         }
-        Err(monarr_core::MonarrError::RateLimited { retry_after_ms }) => (
-            StatusCode::TOO_MANY_REQUESTS,
-            format!("rate limited; retry after {retry_after_ms}ms"),
-        )
-            .into_response(),
+        Err(monarr_core::MonarrError::RateLimited { retry_after_ms }) => {
+            let secs = (retry_after_ms / 1000).max(1);
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("rate limited; retry after {retry_after_ms}ms"),
+            )
+                .into_response();
+            if let Ok(hv) = HeaderValue::from_str(&secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, hv);
+            }
+            resp
+        }
         Err(monarr_core::MonarrError::Policy(msg)) => {
             (StatusCode::SERVICE_UNAVAILABLE, msg).into_response()
         }
-        Err(e) => (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, monarr_kernel::redact_error(&e)).into_response(),
     }
 }
 
 async fn xc_vod_movie_stream(
     State(engine): State<LiveTvEngine>,
     AxumPath((username, password, stream_id_raw)): AxumPath<(String, String, String)>,
+    method: Method,
+    headers: HeaderMap,
     ext: Extensions,
 ) -> Response {
-    proxy_xc_vod(engine, &username, &password, &stream_id_raw, "movie", ext).await
+    proxy_xc_vod(
+        engine,
+        &username,
+        &password,
+        &stream_id_raw,
+        "movie",
+        method,
+        headers,
+        ext,
+    )
+    .await
 }
 
 async fn xc_vod_series_stream(
     State(engine): State<LiveTvEngine>,
     AxumPath((username, password, stream_id_raw)): AxumPath<(String, String, String)>,
+    method: Method,
+    headers: HeaderMap,
     ext: Extensions,
 ) -> Response {
-    proxy_xc_vod(engine, &username, &password, &stream_id_raw, "series", ext).await
+    proxy_xc_vod(
+        engine,
+        &username,
+        &password,
+        &stream_id_raw,
+        "series",
+        method,
+        headers,
+        ext,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn proxy_xc_vod(
     engine: LiveTvEngine,
     username: &str,
     password: &str,
     stream_id_raw: &str,
     vod_kind: &str,
+    method: Method,
+    headers: HeaderMap,
     ext: Extensions,
 ) -> Response {
     if !engine.config().xc_enabled {
@@ -986,12 +1120,12 @@ async fn proxy_xc_vod(
         engine.vault(),
         username,
         password,
-        ClientProtocolScope::Vod,
+        ClientProtocolScope::Xc,
         peer_ip,
     )
     .await
     else {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+        return unauthorized_response("unauthorized");
     };
     if !tok.allow_vod {
         return (
@@ -1013,7 +1147,13 @@ async fn proxy_xc_vod(
     {
         Ok(Some(m)) if m.enabled => m,
         Ok(_) => return (StatusCode::NOT_FOUND, "VOD item not found").into_response(),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                monarr_kernel::redact_error(&e),
+            )
+                .into_response()
+        }
     };
     if !tok.allow_adult_groups
         && mapping
@@ -1033,20 +1173,38 @@ async fn proxy_xc_vod(
     else {
         return (StatusCode::BAD_GATEWAY, "source missing").into_response();
     };
+    if !source.enabled {
+        return (StatusCode::SERVICE_UNAVAILABLE, "source is disabled").into_response();
+    }
     let Some(vk) = source.vault_secret_key.as_deref() else {
         return (StatusCode::BAD_GATEWAY, "source credentials missing").into_response();
     };
     let Ok(Some(creds)) = load_source_secret(engine.db(), engine.vault(), vk).await else {
         return (StatusCode::BAD_GATEWAY, "source credentials unreadable").into_response();
     };
-    let Ok(upstream_url) = build_xc_stream_url(
-        &creds,
-        vod_kind,
-        &mapping.external_id,
-        req_ext.or(mapping.container_ext.as_deref()),
-    ) else {
+    let safe_ext = sanitize_container_ext(req_ext.or(mapping.container_ext.as_deref()), "mp4");
+    let Ok(upstream_url) =
+        build_xc_stream_url(&creds, vod_kind, &mapping.external_id, Some(&safe_ext))
+    else {
         return (StatusCode::BAD_GATEWAY, "invalid VOD upstream url").into_response();
     };
+
+    if method == Method::HEAD {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut()
+            .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return resp;
+    }
+
+    let range_hdr = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| s.starts_with("bytes=") && s.len() <= 64)
+        .map(str::to_string);
 
     let client = ClientConnectMeta {
         token_id: Some(tok.id.clone()),
@@ -1070,6 +1228,7 @@ async fn proxy_xc_vod(
         &mapping.title,
         upstream_url.as_str(),
         source.allow_private_ip,
+        range_hdr,
         client,
     )
     .await
@@ -1182,7 +1341,7 @@ async fn xc_timeshift_stream(
     )
     .await
     else {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+        return unauthorized_response("unauthorized");
     };
 
     if let Err(e) = validate_timeshift_duration(&duration) {
@@ -1213,7 +1372,7 @@ async fn xc_timeshift_stream(
     };
     let Some(scoped) = channels
         .into_iter()
-        .find(|sc| sc.channel.xc_stream_id == Some(xc_id))
+        .find(|sc| effective_xc_stream_id(&sc.channel) == xc_id)
     else {
         return (StatusCode::NOT_FOUND, "channel not found").into_response();
     };
@@ -1239,6 +1398,9 @@ async fn xc_timeshift_stream(
     else {
         return (StatusCode::BAD_GATEWAY, "source not found").into_response();
     };
+    if !source.enabled {
+        return (StatusCode::SERVICE_UNAVAILABLE, "source is disabled").into_response();
+    }
 
     // Expand catchup_source_template or construct upstream XC timeshift URL.
     let target_url = if let Some(tpl) = ch
@@ -1316,6 +1478,7 @@ async fn xc_timeshift_stream(
         &ch.name,
         &target_url,
         source.allow_private_ip,
+        None,
         client,
     )
     .await
@@ -1372,6 +1535,7 @@ async fn proxy_passthrough_http(
     channel_name: &str,
     url: &str,
     allow_private: bool,
+    range_hdr: Option<String>,
     client: ClientConnectMeta,
 ) -> Response {
     let guard = match engine
@@ -1381,17 +1545,24 @@ async fn proxy_passthrough_http(
     {
         Ok(g) => g,
         Err(MonarrError::RateLimited { retry_after_ms }) => {
-            return (
+            let secs = (retry_after_ms / 1000).max(1);
+            let mut resp = (
                 StatusCode::TOO_MANY_REQUESTS,
                 format!("rate limited; retry after {retry_after_ms}ms"),
             )
                 .into_response();
+            if let Ok(hv) = HeaderValue::from_str(&secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, hv);
+            }
+            return resp;
         }
         Err(MonarrError::Policy(msg)) => {
             return (StatusCode::SERVICE_UNAVAILABLE, msg).into_response();
         }
         Err(MonarrError::Parse(msg)) => return (StatusCode::BAD_REQUEST, msg).into_response(),
-        Err(e) => return (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+        Err(e) => {
+            return (StatusCode::BAD_GATEWAY, monarr_kernel::redact_error(&e)).into_response()
+        }
     };
 
     let policy = if allow_private {
@@ -1399,6 +1570,7 @@ async fn proxy_passthrough_http(
     } else {
         IpScopePolicy::PublicOnly
     };
+    let req_range = range_hdr.clone();
     let resp = match send_with_ssrf_redirects_with_policy(
         engine.http(),
         reqwest::Method::GET,
@@ -1406,7 +1578,12 @@ async fn proxy_passthrough_http(
         policy,
         true,
         MAX_SSRF_REDIRECT_HOPS,
-        |rb, _| rb,
+        move |mut rb, _| {
+            if let Some(ref r) = req_range {
+                rb = rb.header(reqwest::header::RANGE, r.as_str());
+            }
+            rb
+        },
     )
     .await
     {
@@ -1414,10 +1591,12 @@ async fn proxy_passthrough_http(
         Err(MonarrError::Policy(msg)) => {
             return (StatusCode::FORBIDDEN, msg).into_response();
         }
-        Err(e) => return (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+        Err(e) => {
+            return (StatusCode::BAD_GATEWAY, monarr_kernel::redact_error(&e)).into_response()
+        }
     };
 
-    if !resp.status().is_success() {
+    if !resp.status().is_success() && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         return (
             StatusCode::BAD_GATEWAY,
             format!("upstream returned HTTP {}", resp.status().as_u16()),
@@ -1425,6 +1604,22 @@ async fn proxy_passthrough_http(
             .into_response();
     }
 
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+    let content_range = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let content_len = resp
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let accept_ranges = resp
+        .headers()
+        .get(reqwest::header::ACCEPT_RANGES)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let ct = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -1437,8 +1632,8 @@ async fn proxy_passthrough_http(
         tokio::select! {
             biased;
             _ = kick.cancelled() => None,
-            chunk = r.chunk() => match chunk {
-                Ok(Some(bytes)) => {
+            chunk = tokio::time::timeout(Duration::from_secs(30), r.chunk()) => match chunk {
+                Ok(Ok(Some(bytes))) => {
                     g.record_bytes(bytes.len() as u64);
                     Some((Ok::<_, std::io::Error>(bytes), (r, g)))
                 }
@@ -1447,9 +1642,24 @@ async fn proxy_passthrough_http(
         }
     });
     let mut out = Response::new(Body::from_stream(stream));
-    *out.status_mut() = StatusCode::OK;
+    *out.status_mut() = status;
     if let Ok(v) = HeaderValue::from_str(&ct) {
         out.headers_mut().insert(header::CONTENT_TYPE, v);
+    }
+    if let Some(cr) = content_range {
+        if let Ok(hv) = HeaderValue::from_str(&cr) {
+            out.headers_mut().insert(header::CONTENT_RANGE, hv);
+        }
+    }
+    if let Some(cl) = content_len {
+        if let Ok(hv) = HeaderValue::from_str(&cl) {
+            out.headers_mut().insert(header::CONTENT_LENGTH, hv);
+        }
+    }
+    if let Some(ar) = accept_ranges {
+        if let Ok(hv) = HeaderValue::from_str(&ar) {
+            out.headers_mut().insert(header::ACCEPT_RANGES, hv);
+        }
     }
     out.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

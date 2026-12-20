@@ -66,6 +66,9 @@ pub struct Page {
     pub items: Vec<Edition>,
     #[serde(default)]
     pub observed: Vec<ObservedPlayback>,
+    /// Raw API record count on this page when multi-source items emit >1 `Edition` per item.
+    #[serde(default)]
+    pub record_count: Option<usize>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -296,7 +299,9 @@ pub(crate) async fn scan(db: &Database, scope: &Scope, library: &dyn Library) ->
     let mut expected_total: Option<usize> = None;
     let mut collected: Vec<Edition> = Vec::new();
     let mut collected_observed: Vec<ObservedPlayback> = Vec::new();
-    let mut seen_items: HashSet<String> = HashSet::new();
+    let mut collected_records: usize = 0;
+    let mut seen_editions: HashSet<(String, String)> = HashSet::new();
+    let mut seen_items_prev_pages: HashSet<String> = HashSet::new();
     let mut seen_observed: HashSet<(String, String)> = HashSet::new();
 
     loop {
@@ -327,12 +332,18 @@ pub(crate) async fn scan(db: &Database, scope: &Scope, library: &dyn Library) ->
         } else {
             expected_total = Some(page.total);
         }
-        if page.items.len() > PAGE_SIZE {
+        let page_records = page.record_count.unwrap_or(page.items.len());
+        if page_records > PAGE_SIZE {
             return Err(MonarrError::Policy(
                 "external library page exceeded page size".into(),
             ));
         }
-        let Some(next_start) = start.checked_add(page.items.len()) else {
+        if page.record_count.is_none() && page.items.len() > PAGE_SIZE {
+            return Err(MonarrError::Policy(
+                "external library page exceeded page size".into(),
+            ));
+        }
+        let Some(next_start) = start.checked_add(page_records) else {
             return Err(MonarrError::Policy("page offset overflow".into()));
         };
         if next_start > page.total {
@@ -353,24 +364,42 @@ pub(crate) async fn scan(db: &Database, scope: &Scope, library: &dyn Library) ->
                 "external library page truncated with empty items".into(),
             ));
         }
-        if page.items.len() < PAGE_SIZE && next_start < page.total {
+        if page_records < PAGE_SIZE && next_start < page.total {
             return Err(MonarrError::Policy(
                 "external library page truncated before total".into(),
             ));
         }
 
         let mut page_editions: HashSet<(String, String)> = HashSet::with_capacity(page.items.len());
+        let mut page_items: HashSet<String> = HashSet::with_capacity(page.items.len());
         for ed in page.items {
             validate_ident("edition.item", &ed.item)?;
             validate_ident("edition.source", &ed.source)?;
-            if !seen_items.insert(ed.item.clone()) {
+            let key = (ed.item.clone(), ed.source.clone());
+            if !seen_editions.insert(key.clone()) {
                 return Err(MonarrError::Policy(
                     "duplicate item across external library pages".into(),
                 ));
             }
-            page_editions.insert((ed.item.clone(), ed.source.clone()));
+            if seen_items_prev_pages.contains(&ed.item) {
+                return Err(MonarrError::Policy(
+                    "duplicate item across external library pages".into(),
+                ));
+            }
+            if page.record_count.is_none() && !page_items.insert(ed.item.clone()) {
+                return Err(MonarrError::Policy(
+                    "duplicate item across external library pages".into(),
+                ));
+            } else if page.record_count.is_some() {
+                page_items.insert(ed.item.clone());
+            }
+            page_editions.insert(key);
             collected.push(ed);
         }
+        seen_items_prev_pages.extend(page_items);
+        collected_records = collected_records
+            .checked_add(page_records)
+            .ok_or_else(|| MonarrError::Policy("external library record count overflow".into()))?;
 
         for obs in page.observed {
             validate_ident("observed.edition.item", &obs.edition.item)?;
@@ -400,7 +429,7 @@ pub(crate) async fn scan(db: &Database, scope: &Scope, library: &dyn Library) ->
         }
     }
 
-    if collected.len() != expected_total.unwrap_or(0) {
+    if collected_records != expected_total.unwrap_or(0) {
         return Err(MonarrError::Policy(
             "external library collected item count mismatch".into(),
         ));
@@ -979,6 +1008,7 @@ mod observed_tests {
                 total: 2,
                 items: vec![ed1.clone(), ed2.clone()],
                 observed: vec![obs1.clone()],
+                record_count: None,
             })],
         );
         let snap = scan(&db, &scope, &lib_ok).await.unwrap();
@@ -1042,6 +1072,7 @@ mod observed_tests {
                     position_ticks: None,
                     last_played_at: None,
                 }],
+                record_count: None,
             })],
         );
         assert!(scan(&db, &scope, &lib_empty).await.is_err());
@@ -1063,6 +1094,7 @@ mod observed_tests {
                     position_ticks: None,
                     last_played_at: None,
                 }],
+                record_count: None,
             })],
         );
         assert!(scan(&db, &scope, &lib_mismatch).await.is_err());
@@ -1090,6 +1122,7 @@ mod observed_tests {
                         last_played_at: None,
                     },
                 ],
+                record_count: None,
             })],
         );
         assert!(scan(&db, &scope, &lib_dup).await.is_err());

@@ -1,6 +1,6 @@
 use crate::ingest::{
-    deterministic_stream_id, load_source_secret, parse_filter_groups, SourceSecretPayload,
-    SourceSyncSummary,
+    deterministic_stream_id, encode_url_path_segment, load_source_secret, parse_filter_groups,
+    sanitize_container_ext, SourceSecretPayload, SourceSyncSummary,
 };
 use chrono::{TimeZone, Utc};
 use flate2::read::GzDecoder;
@@ -30,6 +30,8 @@ use zeroize::Zeroizing;
 pub const MAX_XTREAM_JSON_BYTES: usize = 32 * 1024 * 1024;
 /// Hard download cap (`512 MiB`) for disk-spilled streaming Xtream JSON payloads.
 pub const MAX_XC_STREAM_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+/// Hard decompressed cap (`512 MiB`) for gzip-encoded Xtream JSON payloads (zip-bomb protection).
+pub const MAX_XC_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 const XC_BATCH_SIZE: usize = 500;
 const MAX_VOD_CATALOG_CAP: usize = 500_000;
 const EXPIRY_ALERT_WINDOW_SECS: i64 = 7 * 86_400;
@@ -91,13 +93,13 @@ pub fn build_xc_stream_url(
         "series" => "series",
         _ => "live",
     };
-    let ext = container_ext
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(if prefix == "live" { "ts" } else { "mp4" });
+    let ext = sanitize_container_ext(container_ext, if prefix == "live" { "ts" } else { "mp4" });
+    let enc_user = encode_url_path_segment(user);
+    let enc_pass = encode_url_path_segment(pass);
+    let enc_id = encode_url_path_segment(external_id);
 
     Ok(Zeroizing::new(format!(
-        "{base}/{prefix}/{user}/{pass}/{external_id}.{ext}"
+        "{base}/{prefix}/{enc_user}/{enc_pass}/{enc_id}.{ext}"
     )))
 }
 
@@ -271,6 +273,7 @@ async fn stream_xc_batched<T, F>(
     creds: &SourceSecretPayload,
     action: &str,
     tmp_tag: &str,
+    max_items: usize,
     tx: tokio::sync::mpsc::Sender<Vec<T>>,
     mut build_row: F,
 ) -> Result<usize>
@@ -281,6 +284,7 @@ where
     let buf: Arc<Mutex<Vec<T>>> = Arc::new(Mutex::new(Vec::with_capacity(XC_BATCH_SIZE)));
     let buf_cb = Arc::clone(&buf);
     let tx_cb = tx.clone();
+    let mut emitted_rows = 0usize;
     let count = stream_xc_json_array(
         http,
         data_dir,
@@ -290,9 +294,14 @@ where
         action,
         tmp_tag,
         move |item| {
+            if max_items > 0 && emitted_rows >= max_items {
+                return Ok(false);
+            }
             let Some(row) = build_row(item) else {
                 return Ok(true);
             };
+            emitted_rows += 1;
+            let hit_cap = max_items > 0 && emitted_rows >= max_items;
             let mut to_send: Option<Vec<T>> = None;
             {
                 let mut guard = buf_cb
@@ -311,7 +320,7 @@ where
                     MonarrError::Internal("XC stream batch consumer dropped".into())
                 })?;
             }
-            Ok(true)
+            Ok(!hit_cap)
         },
     )
     .await?;
@@ -374,9 +383,17 @@ async fn sync_xtream_internal(
     let source_id = source.id.clone();
     let host_c = host_hint.clone();
     let sync_ts = sync_started.clone();
+    let default_fmt = match source
+        .default_stream_format
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "hls" | "m3u8" => "m3u8".to_string(),
+        other => sanitize_container_ext(Some(other), "ts"),
+    };
 
     let stream_task = tokio::spawn(async move {
-        let mut emitted = 0usize;
         stream_xc_batched(
             &http_c,
             &data_dir_c,
@@ -385,11 +402,9 @@ async fn sync_xtream_internal(
             &creds_c,
             "get_live_streams",
             &source_id.clone(),
+            max_cap,
             tx,
             move |item| {
-                if emitted >= max_cap {
-                    return None;
-                }
                 let ext_id = parse_json_string_id(item.get("stream_id"))?;
                 let cat_id = parse_json_string_id(item.get("category_id"));
                 let group_title = cat_id
@@ -406,13 +421,13 @@ async fn sync_xtream_internal(
                         return None;
                     }
                 }
-                emitted += 1;
                 Some(build_xc_live_stream_row(
                     &source_id,
                     &host_c,
                     &sync_ts,
                     ext_id,
                     group_title,
+                    &default_fmt,
                     &item,
                 ))
             },
@@ -614,7 +629,6 @@ async fn sync_vod_kind_streaming(
     let ts_c = now_rfc3339.to_string();
 
     let task = tokio::spawn(async move {
-        let mut emitted = 0usize;
         stream_xc_batched(
             &http_c,
             &data_dir_c,
@@ -623,11 +637,9 @@ async fn sync_vod_kind_streaming(
             &creds_c,
             list_action,
             &source_id.clone(),
+            MAX_VOD_CATALOG_CAP,
             tx,
             move |item| {
-                if emitted >= MAX_VOD_CATALOG_CAP {
-                    return None;
-                }
                 let ext_id = parse_json_string_id(item.get(if is_series {
                     "series_id"
                 } else {
@@ -659,12 +671,10 @@ async fn sync_vod_kind_streaming(
                 let ext = if is_series {
                     "mp4".to_string()
                 } else {
-                    item.get("container_extension")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("mp4")
-                        .to_string()
+                    sanitize_container_ext(
+                        item.get("container_extension").and_then(Value::as_str),
+                        "mp4",
+                    )
                 };
                 let tmdb_id = parse_json_i64(item.get("tmdb")).filter(|v| *v > 0);
                 let year = extract_year_from_title(&title);
@@ -739,7 +749,6 @@ async fn sync_vod_kind_streaming(
                     created_at: ts_c.clone(),
                     updated_at: ts_c.clone(),
                 };
-                emitted += 1;
                 Some((s_row, m_row))
             },
         )
@@ -847,11 +856,19 @@ where
         .open(&tmp_path)
         .await?;
     let mut written: u64 = 0;
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| MonarrError::Network(format!("xtream '{action}' stream read error: {e}")))?
-    {
+    loop {
+        let chunk_opt = tokio::time::timeout(std::time::Duration::from_secs(30), resp.chunk())
+            .await
+            .map_err(|_| {
+                MonarrError::Network(format!("xtream '{action}' download stalled (idle timeout)"))
+            })?
+            .map_err(|e| {
+                let msg = monarr_kernel::redact_error(&MonarrError::Network(e.to_string()));
+                MonarrError::Network(format!("xtream '{action}' stream read error: {msg}"))
+            })?;
+        let Some(chunk) = chunk_opt else {
+            break;
+        };
         written = written.saturating_add(chunk.len() as u64);
         if written > MAX_XC_STREAM_DOWNLOAD_BYTES {
             return Err(MonarrError::Policy(format!(
@@ -869,6 +886,31 @@ where
         .map_err(|e| MonarrError::Internal(format!("xtream streaming JSON parser panicked: {e}")))?
 }
 
+struct CappedReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> Read for CappedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            let mut probe = [0u8; 1];
+            let extra = self.inner.read(&mut probe)?;
+            if extra > 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "decompressed payload exceeds safety cap",
+                ));
+            }
+            return Ok(0);
+        }
+        let max_len = (buf.len() as u64).min(self.remaining) as usize;
+        let n = self.inner.read(&mut buf[..max_len])?;
+        self.remaining = self.remaining.saturating_sub(n as u64);
+        Ok(n)
+    }
+}
+
 fn stream_parse_json_array_file<F>(path: &Path, on_item: F) -> Result<usize>
 where
     F: FnMut(Value) -> Result<bool>,
@@ -884,7 +926,11 @@ where
     file.seek(SeekFrom::Start(0))?;
 
     if n == 2 && magic == [0x1f, 0x8b] {
-        let reader = BufReader::with_capacity(64 * 1024, GzDecoder::new(BufReader::new(file)));
+        let capped = CappedReader {
+            inner: GzDecoder::new(BufReader::new(file)),
+            remaining: MAX_XC_DECOMPRESSED_BYTES,
+        };
+        let reader = BufReader::with_capacity(64 * 1024, capped);
         stream_parse_json_array_reader(reader, on_item)
     } else {
         let reader = BufReader::with_capacity(64 * 1024, file);
@@ -988,6 +1034,7 @@ fn build_xc_live_stream_row(
     sync_started: &str,
     ext_id: String,
     group_title: Option<String>,
+    default_format: &str,
     item: &Value,
 ) -> LiveTvStreamRow {
     let name = item
@@ -1035,10 +1082,12 @@ fn build_xc_live_stream_row(
         tvg_logo_hint: logo,
         group_title,
         tvg_chno,
-        container_ext: Some("ts".into()),
+        container_ext: Some(default_format.to_string()),
         url_ciphertext: None,
         url_nonce: None,
-        url_display_hint: Some(format!("xtream://{host_hint}/live/{ext_id}.ts")),
+        url_display_hint: Some(format!(
+            "xtream://{host_hint}/live/{ext_id}.{default_format}"
+        )),
         codec_hint_json: None,
         catchup_meta_json: catchup_meta,
         last_seen_at: sync_started.to_string(),

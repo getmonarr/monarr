@@ -4,12 +4,12 @@ use monarr_kernel::{
     send_with_ssrf_redirects_with_policy, HttpClientPool, IpScopePolicy, MAX_SSRF_REDIRECT_HOPS,
 };
 use reqwest::Method;
-use std::collections::VecDeque;
+use std::collections::HashSet;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-const MAX_SEEN_SEQUENCES: usize = 64;
+const MAX_MASTER_HOPS: usize = 4;
 const MAX_PLAYLIST_BYTES: usize = 2 * 1024 * 1024;
 
 /// Failure classification from pure-Rust HLS following.
@@ -26,12 +26,15 @@ pub enum HlsFollowError {
 pub struct ParsedMediaPlaylist {
     pub target_duration_secs: f64,
     pub media_sequence: u64,
+    pub endlist: bool,
     pub segments: Vec<(u64, String)>,
 }
 
-/// Pure-Rust HLS `.m3u8` follower with bounded 64-entry `VecDeque<u64>` seen-sequence tracker.
-/// Resolves master playlists to the highest-bandwidth variant, detects encrypted or `.m4s`
-/// playlists (escalating to `ffmpeg_remux`), and streams MPEG-TS segment bytes into `on_bytes`.
+/// Pure-Rust HLS `.m3u8` follower with strictly monotonic sequence tracking.
+/// Resolves master playlists (bounded to 4 hops with cycle detection) to the highest-bandwidth
+/// variant, detects encrypted, `.m4s`, `#EXT-X-BYTERANGE`, or demuxed `#EXT-X-MEDIA` playlists
+/// (escalating to `ffmpeg_remux`), resolves relative URLs against post-redirect final URLs, and
+/// streams MPEG-TS segment bytes into `on_bytes`.
 #[allow(clippy::too_many_arguments)]
 pub async fn follow_hls_playlist<F>(
     http: &HttpClientPool,
@@ -50,9 +53,12 @@ where
         HlsFollowError::StreamError(MonarrError::Parse(format!("invalid HLS URL: {e}")))
     })?;
 
-    let mut seen: VecDeque<u64> = VecDeque::with_capacity(MAX_SEEN_SEQUENCES);
+    let mut last_emitted_seq: Option<u64> = None;
+    let mut initialized = false;
     let mut first_fetch = true;
     let mut stale_polls = 0u32;
+    let mut master_hops = 0usize;
+    let mut visited_masters: HashSet<String> = HashSet::new();
 
     loop {
         if cancel.is_cancelled() {
@@ -64,7 +70,7 @@ where
         } else {
             read_timeout
         };
-        let playlist_text = tokio::time::timeout(
+        let (final_url, playlist_text) = tokio::time::timeout(
             timeout,
             fetch_text(http, media_url.as_str(), allow_private, user_agent),
         )
@@ -73,9 +79,29 @@ where
             HlsFollowError::StreamError(MonarrError::Network("HLS playlist fetch timed out".into()))
         })?
         .map_err(HlsFollowError::StreamError)?;
+        media_url = final_url;
 
-        // Master playlist? Select highest-bandwidth variant and re-fetch immediately.
+        // Master playlist? Select highest-bandwidth variant with bounded hop & cycle detection.
         if playlist_text.contains("#EXT-X-STREAM-INF") {
+            if playlist_text.lines().any(|l| {
+                let t = l.trim();
+                t.starts_with("#EXT-X-MEDIA:") && t.to_ascii_uppercase().contains("URI=")
+            }) {
+                return Err(HlsFollowError::EscalationRequired(
+                    "demuxed HLS media rendition (#EXT-X-MEDIA with URI)".into(),
+                ));
+            }
+            if !visited_masters.insert(media_url.to_string()) {
+                return Err(HlsFollowError::StreamError(MonarrError::Parse(
+                    "HLS master playlist redirect cycle detected".into(),
+                )));
+            }
+            master_hops += 1;
+            if master_hops > MAX_MASTER_HOPS {
+                return Err(HlsFollowError::StreamError(MonarrError::Parse(format!(
+                    "HLS master playlist exceeded {MAX_MASTER_HOPS} hops"
+                ))));
+            }
             let variant = select_best_variant(&media_url, &playlist_text).ok_or_else(|| {
                 HlsFollowError::StreamError(MonarrError::Parse(
                     "HLS master playlist contained no usable variants".into(),
@@ -88,25 +114,33 @@ where
         let parsed = parse_media_playlist(&media_url, &playlist_text)?;
         first_fetch = false;
 
-        // On initial join, start near the live edge (last 3 segments) so playback is live.
-        let start_idx = if seen.is_empty() && parsed.segments.len() > 3 {
-            parsed.segments.len() - 3
+        // On initial join, start near the live edge (last 3 segments) and record the exact
+        // sequence floor so poll #2 never replays older segments out of order.
+        let segments_to_fetch: Vec<(u64, String)> = if !initialized {
+            initialized = true;
+            let start_idx = if parsed.segments.len() > 3 {
+                parsed.segments.len() - 3
+            } else {
+                0
+            };
+            if let Some(&(first_seq, _)) = parsed.segments.get(start_idx) {
+                last_emitted_seq = first_seq.checked_sub(1);
+            }
+            parsed.segments[start_idx..].to_vec()
         } else {
-            0
+            parsed
+                .segments
+                .into_iter()
+                .filter(|(seq, _)| last_emitted_seq.is_none_or(|last| *seq > last))
+                .collect()
         };
 
         let mut fetched_any = false;
-        for (seq, seg_url) in parsed.segments.iter().skip(start_idx) {
+        for (seq, seg_url) in segments_to_fetch {
             if cancel.is_cancelled() {
                 return Ok(());
             }
-            if seen.contains(seq) {
-                continue;
-            }
-            if seen.len() >= MAX_SEEN_SEQUENCES {
-                seen.pop_front();
-            }
-            seen.push_back(*seq);
+            last_emitted_seq = Some(last_emitted_seq.map_or(seq, |prev| prev.max(seq)));
             fetched_any = true;
 
             let policy = if allow_private {
@@ -119,7 +153,7 @@ where
                 send_with_ssrf_redirects_with_policy(
                     http,
                     Method::GET,
-                    seg_url,
+                    &seg_url,
                     policy,
                     true,
                     MAX_SSRF_REDIRECT_HOPS,
@@ -159,7 +193,8 @@ where
                             Ok(Ok(None)) => break,
                             Ok(Err(e)) => {
                                 return Err(HlsFollowError::StreamError(MonarrError::Network(format!(
-                                    "HLS segment read error: {e}"
+                                    "HLS segment read error: {}",
+                                    monarr_kernel::redact_error(&e)
                                 ))));
                             }
                             Err(_) => {
@@ -171,6 +206,10 @@ where
                     }
                 }
             }
+        }
+
+        if parsed.endlist {
+            return Ok(());
         }
 
         if fetched_any {
@@ -229,13 +268,15 @@ pub fn select_best_variant(base: &Url, playlist: &str) -> Option<Url> {
     best.map(|(_, u)| u)
 }
 
-/// Parse an HLS media playlist, returning `EscalationRequired` on encrypted keys or fMP4/m4s segments.
+/// Parse an HLS media playlist, returning `EscalationRequired` on encrypted keys, byterange,
+/// demuxed media renditions, or fMP4/m4s segments.
 pub fn parse_media_playlist(
     base: &Url,
     playlist: &str,
 ) -> std::result::Result<ParsedMediaPlaylist, HlsFollowError> {
     let mut target_duration = 4.0f64;
     let mut media_sequence = 0u64;
+    let mut endlist = false;
     let mut segments: Vec<(u64, String)> = Vec::new();
     let mut cur_seq: Option<u64> = None;
 
@@ -257,6 +298,20 @@ pub fn parse_media_playlist(
             return Err(HlsFollowError::EscalationRequired(
                 "fMP4/CMAF HLS playlist (#EXT-X-MAP)".into(),
             ));
+        }
+        if line.starts_with("#EXT-X-BYTERANGE:") {
+            return Err(HlsFollowError::EscalationRequired(
+                "byterange HLS playlist (#EXT-X-BYTERANGE)".into(),
+            ));
+        }
+        if line.starts_with("#EXT-X-MEDIA:") && line.to_ascii_uppercase().contains("URI=") {
+            return Err(HlsFollowError::EscalationRequired(
+                "demuxed HLS media rendition (#EXT-X-MEDIA)".into(),
+            ));
+        }
+        if line == "#EXT-X-ENDLIST" {
+            endlist = true;
+            continue;
         }
         if let Some(rest) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
             if let Ok(d) = rest.trim().parse::<f64>() {
@@ -297,6 +352,7 @@ pub fn parse_media_playlist(
     Ok(ParsedMediaPlaylist {
         target_duration_secs: target_duration,
         media_sequence,
+        endlist,
         segments,
     })
 }
@@ -306,7 +362,7 @@ async fn fetch_text(
     url: &str,
     allow_private: bool,
     user_agent: Option<&str>,
-) -> Result<String> {
+) -> Result<(Url, String)> {
     let policy = if allow_private {
         IpScopePolicy::AllowPrivateButBlockMetadata
     } else {
@@ -335,12 +391,14 @@ async fn fetch_text(
         )));
     }
 
+    let final_url = resp.url().clone();
     let mut buf = Vec::with_capacity(8192);
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| MonarrError::Network(format!("HLS playlist read failed: {e}")))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        MonarrError::Network(format!(
+            "HLS playlist read failed: {}",
+            monarr_kernel::redact_error(&e)
+        ))
+    })? {
         if buf.len().saturating_add(chunk.len()) > MAX_PLAYLIST_BYTES {
             return Err(MonarrError::Parse(
                 "HLS playlist exceeds 2 MiB limit".into(),
@@ -349,6 +407,39 @@ async fn fetch_text(
         buf.extend_from_slice(&chunk);
     }
 
-    String::from_utf8(buf)
-        .map_err(|e| MonarrError::Parse(format!("HLS playlist not valid UTF-8: {e}")))
+    let text = String::from_utf8(buf)
+        .map_err(|e| MonarrError::Parse(format!("HLS playlist not valid UTF-8: {e}")))?;
+    Ok((final_url, text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_media_playlist_escalates_byterange_media_uri_and_resolves_base() {
+        let base = Url::parse("https://cdn.example/live/edge/index.m3u8").unwrap();
+        let ok = parse_media_playlist(
+            &base,
+            "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\nseg100.ts\n#EXTINF:4,\nseg101.ts\n#EXT-X-ENDLIST\n",
+        )
+        .unwrap();
+        assert!(ok.endlist);
+        assert_eq!(ok.segments.len(), 2);
+        assert_eq!(ok.segments[0].0, 100);
+        assert_eq!(ok.segments[0].1, "https://cdn.example/live/edge/seg100.ts");
+        assert_eq!(ok.segments[1].0, 101);
+
+        assert!(matches!(
+            parse_media_playlist(&base, "#EXTM3U\n#EXT-X-BYTERANGE:1000@0\nseg.ts\n",),
+            Err(HlsFollowError::EscalationRequired(_))
+        ));
+        assert!(matches!(
+            parse_media_playlist(
+                &base,
+                "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio.m3u8\"\n",
+            ),
+            Err(HlsFollowError::EscalationRequired(_))
+        ));
+    }
 }

@@ -41,11 +41,14 @@ impl TsSyncFramer {
         self.latest_pmt.as_ref()
     }
 
-    /// Reset framing lock (e.g., on upstream failover) while preserving cached PAT/PMT until replaced.
+    /// Reset framing lock and clear stale PAT/PMT (e.g., on upstream failover).
     pub fn reset_sync(&mut self) {
         self.buf.clear();
         self.out_accum.clear();
         self.synced = false;
+        self.pmt_pid = None;
+        self.latest_pat = None;
+        self.latest_pmt = None;
     }
 
     /// Push arbitrary upstream bytes and emit zero or more strictly `188`-byte-aligned TS chunks
@@ -110,8 +113,18 @@ impl TsSyncFramer {
             if self.buf[pos] != TS_SYNC_BYTE {
                 continue;
             }
-            // If we have enough bytes to verify stride at `pos + 188`, require it!
-            if pos + TS_PACKET_SIZE < len {
+            // Verify 3-byte sync (0x47 at pos, pos+188, and pos+376 when available) to avoid false locks.
+            if pos + 2 * TS_PACKET_SIZE < len {
+                if self.buf[pos + TS_PACKET_SIZE] == TS_SYNC_BYTE
+                    && self.buf[pos + 2 * TS_PACKET_SIZE] == TS_SYNC_BYTE
+                {
+                    if pos > 0 {
+                        let _ = self.buf.split_to(pos);
+                    }
+                    self.synced = true;
+                    return true;
+                }
+            } else if pos + TS_PACKET_SIZE < len {
                 if self.buf[pos + TS_PACKET_SIZE] == TS_SYNC_BYTE {
                     if pos > 0 {
                         let _ = self.buf.split_to(pos);
@@ -141,12 +154,16 @@ impl TsSyncFramer {
             return;
         }
         let pid = (((pkt[1] & 0x1F) as u16) << 8) | (pkt[2] as u16);
-        if pid == 0x0000 {
-            self.latest_pat = Some(Bytes::copy_from_slice(pkt));
+        let pusi = (pkt[1] & 0x40) != 0;
+        if pid == 0x0000 && pusi {
             if let Some(found_pmt) = parse_pat_pmt_pid(pkt) {
+                self.latest_pat = Some(Bytes::copy_from_slice(pkt));
+                if self.pmt_pid != Some(found_pmt) {
+                    self.latest_pmt = None;
+                }
                 self.pmt_pid = Some(found_pmt);
             }
-        } else if Some(pid) == self.pmt_pid {
+        } else if Some(pid) == self.pmt_pid && pusi {
             self.latest_pmt = Some(Bytes::copy_from_slice(pkt));
         }
     }
@@ -243,6 +260,8 @@ impl TsPrebuffer {
 
     pub fn clear(&mut self) {
         self.chunks.clear();
+        self.pat = None;
+        self.pmt = None;
     }
 
     pub fn len(&self) -> usize {

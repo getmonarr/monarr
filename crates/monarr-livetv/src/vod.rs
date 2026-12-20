@@ -1,11 +1,11 @@
 //! IPTV VOD & Series explorer, lazy Xtream episode lookup, and sequential background download queue.
 
 use crate::dvr::{
-    move_file_into_place, register_livetv_output, remove_registered_output,
-    sanitize_media_component,
+    allowed_livetv_media_roots, move_file_into_place_under_roots, register_livetv_output,
+    remove_registered_output, sanitize_media_component,
 };
-use crate::ingest::load_source_secret;
 use crate::ingest::xtream::{fetch_xc_series_info_json, parse_json_i64, parse_json_string_id};
+use crate::ingest::{load_source_secret, sanitize_container_ext};
 use crate::proxy::web_player::resolve_vod_media;
 use crate::proxy::ClientConnectMeta;
 use crate::{opt_nonempty_str, LiveTvEngine};
@@ -44,12 +44,13 @@ fn staging_vod_dir(engine: &LiveTvEngine) -> PathBuf {
 }
 
 fn unique_dest_file(dir: &Path, stem: &str, ext: &str, dl_id: &str) -> PathBuf {
-    let candidate = dir.join(format!("{stem}.{ext}"));
+    let safe_ext = sanitize_container_ext(Some(ext), "mp4");
+    let candidate = dir.join(format!("{stem}.{safe_ext}"));
     if !candidate.exists() {
         return candidate;
     }
     let short_id = &dl_id[..dl_id.len().min(6)];
-    dir.join(format!("{stem} [{short_id}].{ext}"))
+    dir.join(format!("{stem} [{short_id}].{safe_ext}"))
 }
 
 fn matches_vod_file_identity(meta: &std::fs::Metadata, file: &MediaFileEntry) -> bool {
@@ -331,6 +332,16 @@ impl LiveTvEngine {
     }
 
     pub async fn livetv_vod_delete_download(&self, id: &str, delete_file: bool) -> Result<Value> {
+        self.livetv_vod_delete_download_with_options(id, delete_file, false)
+            .await
+    }
+
+    pub async fn livetv_vod_delete_download_with_options(
+        &self,
+        id: &str,
+        delete_file: bool,
+        discard_partial: bool,
+    ) -> Result<Value> {
         let dl = self
             .db
             .get_livetv_vod_download(id)
@@ -346,14 +357,26 @@ impl LiveTvEngine {
             ));
         }
 
-        // Never unlink a .part derived from an ID. Its ownership may have
-        // changed since the attempt, or it may be the only completed copy.
+        // Never unlink a .part derived from an ID unless caller explicitly passes `discard_partial`
+        // for a non-completed row and canonical path containment inside staging holds.
+        let part_path = staging_vod_dir(self).join(format!("{id}.part"));
         let deleted_file = if delete_file && (dl.output_path.is_some() || dl.status == "completed")
         {
             remove_registered_output(self, id, &dl.status, dl.output_path.as_deref()).await?
-        } else if delete_file
-            && tokio::fs::try_exists(staging_vod_dir(self).join(format!("{id}.part"))).await?
-        {
+        } else if discard_partial && dl.status != "completed" {
+            let allowed = match (
+                std::fs::canonicalize(staging_vod_dir(self)),
+                std::fs::canonicalize(&part_path),
+            ) {
+                (Ok(cs), Ok(cp)) => cp.starts_with(&cs) && cp.is_file(),
+                _ => false,
+            };
+            if allowed {
+                tokio::fs::remove_file(&part_path).await.is_ok()
+            } else {
+                false
+            }
+        } else if delete_file && tokio::fs::try_exists(&part_path).await? {
             return Err(MonarrError::Policy(
                 "VOD staging retained for recovery".into(),
             ));
@@ -494,7 +517,8 @@ impl LiveTvEngine {
                 resolved.mapping.year,
                 &resolved.container_ext,
             );
-            move_file_into_place(&part_path, &dest).await?;
+            let roots = allowed_livetv_media_roots(self);
+            move_file_into_place_under_roots(&part_path, &dest, &roots).await?;
             let dest_str = dest.to_string_lossy().into_owned();
             if let Err(e) = register_livetv_output(self, &dl.id, &dl.title, kind, &dest).await {
                 let _ = self
@@ -697,7 +721,7 @@ async fn run_vod_download_transfer(
 
     let resolved = resolve_vod_media(engine, &row.mapping_id, ep_opt)
         .await
-        .map_err(|e| VodDownloadOutcome::Failed(e.to_string(), 0, None))?;
+        .map_err(|e| VodDownloadOutcome::Failed(monarr_kernel::redact_error(&e), 0, None))?;
 
     let guard = engine
         .hub()
@@ -719,7 +743,7 @@ async fn run_vod_download_transfer(
             },
         )
         .await
-        .map_err(|e| VodDownloadOutcome::Failed(e.to_string(), 0, None))?;
+        .map_err(|e| VodDownloadOutcome::Failed(monarr_kernel::redact_error(&e), 0, None))?;
 
     let policy = if resolved.allow_private_ip {
         IpScopePolicy::AllowPrivateButBlockMetadata
@@ -742,7 +766,7 @@ async fn run_vod_download_transfer(
         },
     )
     .await
-    .map_err(|e| VodDownloadOutcome::Failed(e.to_string(), 0, None))?;
+    .map_err(|e| VodDownloadOutcome::Failed(monarr_kernel::redact_error(&e), 0, None))?;
 
     if !resp.status().is_success() {
         return Err(VodDownloadOutcome::Failed(
@@ -784,9 +808,9 @@ async fn run_vod_download_transfer(
             _ = kick.cancelled() => {
                 return Err(VodDownloadOutcome::Failed("preempted or kicked by StreamHub".into(), bytes_downloaded, total_bytes));
             }
-            chunk = resp.chunk() => {
+            chunk = tokio::time::timeout(Duration::from_secs(30), resp.chunk()) => {
                 match chunk {
-                    Ok(Some(bytes)) => {
+                    Ok(Ok(Some(bytes))) => {
                         file.write_all(&bytes).await.map_err(|e| {
                             VodDownloadOutcome::Failed(format!("write part file: {e}"), bytes_downloaded, total_bytes)
                         })?;
@@ -808,9 +832,13 @@ async fn run_vod_download_transfer(
                                 .await;
                         }
                     }
-                    Ok(None) => break,
-                    Err(e) => {
-                        return Err(VodDownloadOutcome::Failed(format!("stream read error: {e}"), bytes_downloaded, total_bytes));
+                    Ok(Ok(None)) => break,
+                    Ok(Err(e)) => {
+                        let msg = monarr_kernel::redact_error(&MonarrError::Network(e.to_string()));
+                        return Err(VodDownloadOutcome::Failed(format!("stream read error: {msg}"), bytes_downloaded, total_bytes));
+                    }
+                    Err(_) => {
+                        return Err(VodDownloadOutcome::Failed("stream read timed out (stalled)".into(), bytes_downloaded, total_bytes));
                     }
                 }
             }
@@ -820,6 +848,13 @@ async fn run_vod_download_transfer(
     file.flush().await.map_err(|e| {
         VodDownloadOutcome::Failed(
             format!("flush part file: {e}"),
+            bytes_downloaded,
+            total_bytes,
+        )
+    })?;
+    file.sync_all().await.map_err(|e| {
+        VodDownloadOutcome::Failed(
+            format!("sync part file: {e}"),
             bytes_downloaded,
             total_bytes,
         )
@@ -841,7 +876,8 @@ async fn run_vod_download_transfer(
         resolved.mapping.year,
         &resolved.container_ext,
     );
-    move_file_into_place(part_path, &final_path)
+    let roots = allowed_livetv_media_roots(engine);
+    move_file_into_place_under_roots(part_path, &final_path, &roots)
         .await
         .map_err(|e| {
             VodDownloadOutcome::Failed(

@@ -28,9 +28,9 @@ pub const MAX_M3U_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_M3U_LINE_BYTES: usize = 64 * 1024;
 const M3U_BATCH_SIZE: usize = 500;
 
-/// Read a single UTF-8 line from `reader` into `out` up to `max_bytes` (inclusive of `\n`).
+/// Read a single byte line from `reader` into `raw_buf` up to `max_bytes` (inclusive of `\n`).
 /// Returns `Ok(0)` on EOF and fails closed with `MonarrError::Parse` if a line exceeds `max_bytes`.
-fn read_line_bounded<R: BufRead>(
+pub(crate) fn read_line_bounded<R: BufRead>(
     reader: &mut R,
     raw_buf: &mut Vec<u8>,
     max_bytes: usize,
@@ -154,9 +154,8 @@ where
         if n == 0 {
             break;
         }
-        let line_str = std::str::from_utf8(&raw_line)
-            .map_err(|e| MonarrError::Parse(format!("invalid UTF-8 in M3U stream: {e}")))?;
-        let line = line_str.trim().trim_start_matches('\u{feff}');
+        let line_cow = String::from_utf8_lossy(&raw_line);
+        let line = line_cow.trim().trim_start_matches('\u{feff}');
         if line.is_empty() {
             continue;
         }
@@ -318,7 +317,7 @@ pub async fn sync_m3u_source_with_allowed_roots(
     {
         let tmp_dir = data_dir.join("cache").join("m3u-tmp");
         tokio::fs::create_dir_all(&tmp_dir).await?;
-        let tmp_path = tmp_dir.join(format!("{}.m3u.tmp", source.id));
+        let tmp_path = tmp_dir.join(format!("m3u-{}.tmp", uuid::Uuid::new_v4().simple()));
         let guard = TempFileGuard(tmp_path.clone());
 
         let ua = source.user_agent.clone();
@@ -361,11 +360,17 @@ pub async fn sync_m3u_source_with_allowed_roots(
 
         let mut file = tokio::fs::File::create(&tmp_path).await?;
         let mut written: u64 = 0;
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| MonarrError::Network(format!("M3U download error: {e}")))?
-        {
+        loop {
+            let chunk_opt = tokio::time::timeout(std::time::Duration::from_secs(30), resp.chunk())
+                .await
+                .map_err(|_| MonarrError::Network("M3U download stalled (idle timeout)".into()))?
+                .map_err(|e| {
+                    let msg = monarr_kernel::redact_error(&MonarrError::Network(e.to_string()));
+                    MonarrError::Network(format!("M3U download error: {msg}"))
+                })?;
+            let Some(chunk) = chunk_opt else {
+                break;
+            };
             written = written.saturating_add(chunk.len() as u64);
             if written > MAX_M3U_DOWNLOAD_BYTES {
                 return Err(MonarrError::Policy(format!(

@@ -28,7 +28,8 @@ pub fn safe_hls_channel_dir_name(channel_id: &str) -> String {
 }
 
 /// Directory handle for a live sliding-window HLS channel under
-/// `<data_dir>/cache/livetv-hls/<channel_id>/`. Automatically unlinks on drop.
+/// `<data_dir>/cache/livetv-hls/<channel_id>/<profile_id>/` (keyed per channel+profile so
+/// concurrent profiles never clobber or delete each other's segments). Automatically unlinks on drop.
 #[derive(Debug)]
 pub struct LiveHlsDir {
     dir: PathBuf,
@@ -37,6 +38,17 @@ pub struct LiveHlsDir {
 impl LiveHlsDir {
     pub fn create(data_dir: &Path, channel_id: &str) -> Result<Self> {
         let dir = hls_dir_for_channel(data_dir, channel_id);
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            MonarrError::Storage(format!(
+                "failed creating live HLS dir '{}': {e}",
+                dir.display()
+            ))
+        })?;
+        Ok(Self { dir })
+    }
+
+    pub fn create_for_profile(data_dir: &Path, channel_id: &str, profile_id: &str) -> Result<Self> {
+        let dir = hls_dir_for_channel_profile(data_dir, channel_id, profile_id);
         std::fs::create_dir_all(&dir).map_err(|e| {
             MonarrError::Storage(format!(
                 "failed creating live HLS dir '{}': {e}",
@@ -97,6 +109,10 @@ pub fn hls_dir_for_channel(data_dir: &Path, channel_id: &str) -> PathBuf {
         .join(safe_hls_channel_dir_name(channel_id))
 }
 
+pub fn hls_dir_for_channel_profile(data_dir: &Path, channel_id: &str, profile_id: &str) -> PathBuf {
+    hls_dir_for_channel(data_dir, channel_id).join(safe_hls_channel_dir_name(profile_id))
+}
+
 /// Read an HLS playlist or segment file after strictly validating the segment filename
 /// via `monarr_kernel::validate_hls_segment_name`.
 pub async fn read_live_hls_segment(
@@ -104,8 +120,21 @@ pub async fn read_live_hls_segment(
     channel_id: &str,
     segment_name: &str,
 ) -> Result<(Vec<u8>, &'static str)> {
+    read_live_hls_segment_for_profile(data_dir, channel_id, None, segment_name).await
+}
+
+pub async fn read_live_hls_segment_for_profile(
+    data_dir: &Path,
+    channel_id: &str,
+    profile_id: Option<&str>,
+    segment_name: &str,
+) -> Result<(Vec<u8>, &'static str)> {
     let valid_name = validate_hls_segment_name(segment_name)?;
-    let path = hls_dir_for_channel(data_dir, channel_id).join(valid_name);
+    let path = if let Some(pid) = profile_id {
+        hls_dir_for_channel_profile(data_dir, channel_id, pid).join(valid_name)
+    } else {
+        hls_dir_for_channel(data_dir, channel_id).join(valid_name)
+    };
     let bytes = tokio::fs::read(&path).await.map_err(|_| {
         MonarrError::NotFound(format!(
             "live HLS segment '{valid_name}' not found for channel '{channel_id}'"

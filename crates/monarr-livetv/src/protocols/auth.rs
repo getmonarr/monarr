@@ -15,9 +15,21 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-/// Response header emitted by XC auth failure handlers (`HTTP 200 {"user_info":{"auth":0}}`)
-/// so `monarr-web` `AuthRateLimiter` records a failed attempt and strips the header before egress.
+/// Response header emitted by auth failure handlers so `monarr-web` `AuthRateLimiter` records a
+/// failed attempt and strips the header before egress.
 pub const X_MONARR_AUTH_FAILED_HEADER: &str = "x-monarr-auth-failed";
+
+/// Build a fail-closed `401 Unauthorized` response marked for `AuthRateLimiter` accounting.
+pub fn unauthorized_response(body: &'static str) -> axum::response::Response {
+    use axum::http::{header, HeaderValue, StatusCode};
+    use axum::response::IntoResponse;
+    let mut resp = (StatusCode::UNAUTHORIZED, body).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut()
+        .insert(X_MONARR_AUTH_FAILED_HEADER, HeaderValue::from_static("1"));
+    resp
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientProtocolScope {
@@ -654,5 +666,23 @@ mod tests {
             HeaderValue::from_static("[::ffff:192.168.1.5]:8787"),
         );
         assert_eq!(normalize_base_url(None, &ok_h), "http://192.168.1.5:8787");
+    }
+
+    #[test]
+    fn unauthorized_response_marks_no_store_and_auth_failed_header() {
+        let resp = unauthorized_response("denied");
+        assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-monarr-auth-failed")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
     }
 }

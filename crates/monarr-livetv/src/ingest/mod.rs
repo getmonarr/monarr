@@ -76,6 +76,42 @@ pub struct SourceSyncSummary {
     pub warning: Option<String>,
 }
 
+/// Strictly sanitize a provider-supplied container extension to lowercase ASCII `[a-z0-9]{1,8}`.
+/// Rejects path separators, dots, traversal sequences, whitespace, and non-ASCII bytes.
+pub fn sanitize_container_ext(raw: Option<&str>, fallback: &str) -> String {
+    let clean_fallback = {
+        let f = fallback.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !f.is_empty() && f.len() <= 8 && f.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            f
+        } else {
+            "ts".to_string()
+        }
+    };
+    let Some(s) = raw.map(|v| v.trim().trim_start_matches('.')) else {
+        return clean_fallback;
+    };
+    if s.is_empty() || s.len() > 8 || !s.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return clean_fallback;
+    }
+    s.to_ascii_lowercase()
+}
+
+/// Percent-encode an arbitrary UTF-8 string as a single RFC 3986 URL path segment.
+pub fn encode_url_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
 /// Compute a stable deterministic stream row ID for `(source_id, stream_kind, external_id)` so
 /// re-sync upserts preserve the exact `id` bound to AES-GCM AAD `"monarr-livetv-url-v1:<id>"`.
 pub fn deterministic_stream_id(source_id: &str, stream_kind: &str, external_id: &str) -> String {
@@ -342,4 +378,24 @@ pub async fn sync_source_with_allowed_roots(
     }
 
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_container_ext_and_encode_url_path_segment_reject_injection() {
+        assert_eq!(sanitize_container_ext(Some("MP4"), "ts"), "mp4");
+        assert_eq!(sanitize_container_ext(Some(".mkv"), "ts"), "mkv");
+        assert_eq!(sanitize_container_ext(Some("../evil"), "ts"), "ts");
+        assert_eq!(sanitize_container_ext(Some("mp4/../../x"), "ts"), "ts");
+        assert_eq!(sanitize_container_ext(Some("toolongext1"), "ts"), "ts");
+        assert_eq!(sanitize_container_ext(Some("m p4"), "mkv"), "mkv");
+        assert_eq!(sanitize_container_ext(None, "../bad"), "ts");
+        assert_eq!(
+            encode_url_path_segment("u/s?e#r %+1~._-"),
+            "u%2Fs%3Fe%23r%20%25%2B1~._-"
+        );
+    }
 }

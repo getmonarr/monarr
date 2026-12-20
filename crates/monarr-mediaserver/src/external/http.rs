@@ -208,7 +208,6 @@ impl LibraryClient {
 #[async_trait]
 impl Library for LibraryClient {
     async fn identify(&self, scope: &Scope) -> Result<String> {
-        self.verified_server.store(false, Ordering::SeqCst);
         self.ensure_matching_scope(scope)?;
         let url = self.endpoint_url("/System/Info/Public")?;
         // Never send credentials to the unauthenticated public info endpoint.
@@ -234,6 +233,7 @@ impl Library for LibraryClient {
 
         let server_id = validate_ident(&info.id, "public server id")?;
         if server_id != self.scope.server {
+            self.verified_server.store(false, Ordering::SeqCst);
             return Err(MonarrError::Policy(
                 "external server public Id does not match pinned scope".into(),
             ));
@@ -297,12 +297,14 @@ impl Library for LibraryClient {
             }
         }
 
-        let mut items = Vec::with_capacity(payload.items.len());
+        let record_count = payload.items.len();
+        let mut items = Vec::with_capacity(record_count);
         let mut observed = if self.include_watch_state {
-            Vec::with_capacity(payload.items.len())
+            Vec::with_capacity(record_count)
         } else {
             Vec::new()
         };
+        const MAX_SOURCES_PER_ITEM: usize = 32;
         for raw_item in payload.items {
             let item_id = validate_ident(&raw_item.id, "item id")?;
             if let Some(ref sid) = raw_item.server_id {
@@ -314,25 +316,37 @@ impl Library for LibraryClient {
                     ));
                 }
             }
-            if raw_item.media_sources.len() != 1 {
+            if raw_item.media_sources.is_empty() {
                 return Err(MonarrError::Policy(format!(
-                    "external item {item_id} has {} media sources; expected exactly 1",
+                    "external item {item_id} has 0 media sources; expected at least 1"
+                )));
+            }
+            if raw_item.media_sources.len() > MAX_SOURCES_PER_ITEM {
+                return Err(MonarrError::Policy(format!(
+                    "external item {item_id} has {} media sources; exceeds cap {MAX_SOURCES_PER_ITEM}",
                     raw_item.media_sources.len()
                 )));
             }
-            let source_id = validate_ident(&raw_item.media_sources[0].id, "media source id")?;
-            let edition = Edition {
-                item: item_id.to_string(),
-                source: source_id.to_string(),
-            };
-            if self.include_watch_state {
-                if let Some(obs) =
-                    parse_user_data(&edition, raw_item.user_data.as_ref(), &self.scope.viewer)?
-                {
-                    observed.push(obs);
+            let mut seen_src =
+                std::collections::HashSet::with_capacity(raw_item.media_sources.len());
+            for raw_src in &raw_item.media_sources {
+                let source_id = validate_ident(&raw_src.id, "media source id")?;
+                if !seen_src.insert(source_id) {
+                    continue;
                 }
+                let edition = Edition {
+                    item: item_id.to_string(),
+                    source: source_id.to_string(),
+                };
+                if self.include_watch_state {
+                    if let Some(obs) =
+                        parse_user_data(&edition, raw_item.user_data.as_ref(), &self.scope.viewer)?
+                    {
+                        observed.push(obs);
+                    }
+                }
+                items.push(edition);
             }
-            items.push(edition);
         }
 
         Ok(Page {
@@ -340,6 +354,7 @@ impl Library for LibraryClient {
             total: payload.total_record_count,
             items,
             observed,
+            record_count: Some(record_count),
         })
     }
 
@@ -638,6 +653,14 @@ fn parse_user_data(
         }
     };
 
+    if played.is_none()
+        && play_count.is_none()
+        && position_ticks.is_none()
+        && last_played_at.is_none()
+    {
+        return Ok(None);
+    }
+
     Ok(Some(ObservedPlayback {
         edition: edition.clone(),
         played,
@@ -760,6 +783,7 @@ mod tests {
                 total: 1,
                 items: vec![self.edition.clone()],
                 observed: Vec::new(),
+                record_count: None,
             })
         }
 

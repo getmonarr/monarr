@@ -63,6 +63,7 @@ pub struct ClientCapabilities {
     pub allow_stream_copy: bool,
     pub allow_video_transcode: bool,
     pub preferred_audio_index: Option<usize>,
+    pub preferred_audio_ordinal: Option<usize>,
 }
 
 impl ClientCapabilities {
@@ -82,6 +83,7 @@ impl ClientCapabilities {
             allow_stream_copy,
             allow_video_transcode: true,
             preferred_audio_index: None,
+            preferred_audio_ordinal: None,
         }
     }
 
@@ -270,22 +272,81 @@ impl Plan {
         session_bytes: u64,
         caps: &ClientCapabilities,
     ) -> NegotiatedPlayback {
-        Self::negotiate_with_audio(
+        Self::negotiate_with_audio_selection(
             header,
             file_size,
             session_bytes,
             caps,
             caps.preferred_audio_index,
+            caps.preferred_audio_ordinal,
         )
     }
 
-    /// Negotiate playback delivery for an optional preferred audio stream (`index` or `audio_ordinal`).
+    /// Negotiate playback delivery for an optional legacy preferred audio selector (`index` or `audio_ordinal`).
     pub fn negotiate_with_audio(
         header: Option<&Value>,
         file_size: u64,
         session_bytes: u64,
         caps: &ClientCapabilities,
         preferred_audio_index: Option<usize>,
+    ) -> NegotiatedPlayback {
+        Self::negotiate_with_audio_selection(
+            header,
+            file_size,
+            session_bytes,
+            caps,
+            preferred_audio_index,
+            None,
+        )
+    }
+
+    /// Negotiate playback delivery with unambiguous stream index vs ordinal selection.
+    pub fn negotiate_with_audio_strict(
+        header: Option<&Value>,
+        file_size: u64,
+        session_bytes: u64,
+        caps: &ClientCapabilities,
+        audio_stream_index: Option<usize>,
+        audio_ordinal: Option<usize>,
+    ) -> NegotiatedPlayback {
+        Self::negotiate_with_audio_selection_inner(
+            header,
+            file_size,
+            session_bytes,
+            caps,
+            audio_stream_index,
+            audio_ordinal,
+            true,
+        )
+    }
+
+    fn negotiate_with_audio_selection(
+        header: Option<&Value>,
+        file_size: u64,
+        session_bytes: u64,
+        caps: &ClientCapabilities,
+        preferred_audio_index: Option<usize>,
+        preferred_audio_ordinal: Option<usize>,
+    ) -> NegotiatedPlayback {
+        Self::negotiate_with_audio_selection_inner(
+            header,
+            file_size,
+            session_bytes,
+            caps,
+            preferred_audio_index,
+            preferred_audio_ordinal,
+            false,
+        )
+    }
+
+    fn negotiate_with_audio_selection_inner(
+        header: Option<&Value>,
+        file_size: u64,
+        session_bytes: u64,
+        caps: &ClientCapabilities,
+        preferred_audio_index: Option<usize>,
+        preferred_audio_ordinal: Option<usize>,
+        strict_stream_index: bool,
     ) -> NegotiatedPlayback {
         let transcode_mode = |prefer_fmp4: bool| -> (PlaybackMode, &'static str) {
             if !caps.supports_hls() {
@@ -345,9 +406,14 @@ impl Plan {
             return fallback("missing_or_unprobed_header", 0, 0);
         };
         let Some((video, audio, audio_stream_index, audio_ordinal, multi_audio)) =
-            select_video_and_audio(streams, preferred_audio_index)
+            select_video_and_audio_with_mode(
+                streams,
+                preferred_audio_index,
+                preferred_audio_ordinal,
+                strict_stream_index,
+            )
         else {
-            if preferred_audio_index.is_some() {
+            if preferred_audio_index.is_some() || preferred_audio_ordinal.is_some() {
                 return NegotiatedPlayback {
                     mode: PlaybackMode::ProgressiveMp4Transcode,
                     delivery: Delivery::VideoTranscode,
@@ -377,8 +443,16 @@ impl Plan {
         };
         let width = video.get("width").and_then(Value::as_u64).unwrap_or(0);
         let height = video.get("height").and_then(Value::as_u64).unwrap_or(0);
-        let channels = audio.get("channels").and_then(Value::as_u64).unwrap_or(0);
-        if width == 0 || height == 0 || channels == 0 || channels > 8 {
+        let raw_channels = audio.get("channels").and_then(Value::as_u64);
+        // `monarr-probe` omits `channels` on non-AAC MP4 audio tracks (AC3/EAC3/Opus/FLAC/ALAC).
+        // Avoid forcing full VideoTranscode when video is valid; gate DirectPlay safely via channels_ok.
+        let channels_unknown_non_aac_mp4 =
+            src_container == "mp4" && a_codec != "aac" && matches!(raw_channels, None | Some(0));
+        let channels = raw_channels.unwrap_or(0);
+        if width == 0
+            || height == 0
+            || (!channels_unknown_non_aac_mp4 && (channels == 0 || channels > 8))
+        {
             return fallback(
                 "invalid_stream_dimensions_or_channels",
                 audio_stream_index,
@@ -393,7 +467,11 @@ impl Plan {
         let video_ok = caps.supports_video_codec(v_codec);
         let res_ok = caps.max_width.is_none_or(|mw| width <= mw)
             && caps.max_height.is_none_or(|mh| height <= mh);
-        let channels_ok = caps.max_audio_channels.is_none_or(|mc| channels <= mc);
+        let channels_ok = if channels_unknown_non_aac_mp4 {
+            caps.max_audio_channels.is_none()
+        } else {
+            caps.max_audio_channels.is_none_or(|mc| channels <= mc)
+        };
         let audio_ok = caps.supports_audio_codec(a_codec) && channels_ok;
         let bitrate_ok = match (caps.max_bitrate_bps, bitrate_bps) {
             (Some(max_bps), Some(actual_bps)) => actual_bps <= max_bps,
@@ -559,9 +637,20 @@ fn estimate_bitrate_bps(format: &Value, file_size: u64, duration_secs: Option<f6
     (bps.is_finite() && bps > 0.0).then_some(bps as u64)
 }
 
-fn select_video_and_audio(
+fn is_attached_pic_or_cover(stream: &Value, codec: &str) -> bool {
+    let attached = stream
+        .get("disposition")
+        .and_then(|d| d.get("attached_pic"))
+        .and_then(Value::as_u64)
+        == Some(1);
+    attached || matches!(codec, "mjpeg" | "png" | "bmp" | "webp" | "gif")
+}
+
+fn select_video_and_audio_with_mode(
     streams: &[Value],
     preferred_audio_index: Option<usize>,
+    preferred_audio_ordinal: Option<usize>,
+    strict_stream_index: bool,
 ) -> Option<(&Value, &Value, usize, usize, bool)> {
     let mut video = None;
     let mut audio_streams: Vec<(usize, usize, &Value)> = Vec::new();
@@ -572,7 +661,18 @@ fn select_video_and_audio(
             return None;
         }
         match kind {
-            "video" if video.is_none() => video = Some(stream),
+            "video" => {
+                if video.is_some() {
+                    if is_attached_pic_or_cover(stream, codec) {
+                        continue;
+                    }
+                    return None;
+                }
+                if is_attached_pic_or_cover(stream, codec) {
+                    continue;
+                }
+                video = Some(stream);
+            }
             "audio" => {
                 let idx = stream
                     .get("index")
@@ -587,12 +687,28 @@ fn select_video_and_audio(
         }
     }
     let multi_audio = audio_streams.len() > 1;
-    let chosen = if let Some(pref) = preferred_audio_index {
-        audio_streams
-            .iter()
-            .find(|(idx, _, _)| *idx == pref)
-            .or_else(|| audio_streams.get(pref))
-            .copied()
+    let chosen = if let Some(ord) = preferred_audio_ordinal {
+        if let Some(pref_idx) = preferred_audio_index {
+            audio_streams
+                .iter()
+                .find(|(idx, o, _)| *idx == pref_idx && *o == ord)
+                .copied()
+        } else {
+            audio_streams.get(ord).copied()
+        }
+    } else if let Some(pref) = preferred_audio_index {
+        if strict_stream_index {
+            audio_streams
+                .iter()
+                .find(|(idx, _, _)| *idx == pref)
+                .copied()
+        } else {
+            audio_streams
+                .iter()
+                .find(|(idx, _, _)| *idx == pref)
+                .or_else(|| audio_streams.get(pref))
+                .copied()
+        }
     } else {
         audio_streams.first().copied()
     }?;
@@ -855,6 +971,7 @@ mod tests {
             allow_stream_copy: true,
             allow_video_transcode: true,
             preferred_audio_index: None,
+            preferred_audio_ordinal: None,
         };
         let fmp4 = Plan::negotiate(Some(&mkv_hevc_ac3), 200_000_000, 50_000_000, &fmp4_client);
         assert!(fmp4.supported);
@@ -964,5 +1081,84 @@ mod tests {
         );
         assert!(!missing.supported);
         assert_eq!(missing.reason, "requested_audio_stream_not_found");
+    }
+
+    #[test]
+    fn mp4_non_aac_missing_channels_negotiates_audio_transcode_not_video_transcode() {
+        let mp4_h264_ac3 = json!({
+            "format": { "format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": "1000.0", "bit_rate": "4000000" },
+            "streams": [
+                { "index": 0, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080 },
+                { "index": 1, "codec_type": "audio", "codec_name": "ac3" }
+            ]
+        });
+        let browser = ClientCapabilities::default_browser(true);
+        let plan = Plan::negotiate(Some(&mp4_h264_ac3), 200_000_000, 50_000_000, &browser);
+        assert!(plan.supported);
+        assert_eq!(plan.delivery, Delivery::AudioTranscode);
+        assert_ne!(plan.delivery, Delivery::VideoTranscode);
+    }
+
+    #[test]
+    fn attached_pic_cover_art_stream_is_ignored() {
+        let mkv_with_cover = json!({
+            "format": { "format_name": "matroska,webm", "duration": "1000.0", "bit_rate": "4000000" },
+            "streams": [
+                { "index": 0, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080 },
+                { "index": 1, "codec_type": "audio", "codec_name": "aac", "channels": 2 },
+                { "index": 2, "codec_type": "video", "codec_name": "mjpeg", "width": 600, "height": 900, "disposition": { "attached_pic": 1 } }
+            ]
+        });
+        let browser = ClientCapabilities::default_browser(true);
+        let plan = Plan::negotiate(Some(&mkv_with_cover), 200_000_000, 50_000_000, &browser);
+        assert!(plan.supported);
+        assert_eq!(plan.mode, PlaybackMode::DirectStream);
+        assert_eq!(plan.delivery, Delivery::Remux);
+    }
+
+    #[test]
+    fn strict_audio_stream_index_and_ordinal_never_collide() {
+        let multi_audio = json!({
+            "format": { "format_name": "matroska,webm", "duration": "1000.0", "bit_rate": "4000000" },
+            "streams": [
+                { "index": 0, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080 },
+                { "index": 1, "codec_type": "audio", "codec_name": "aac", "channels": 2 },
+                { "index": 2, "codec_type": "audio", "codec_name": "ac3", "channels": 6 }
+            ]
+        });
+        let browser = ClientCapabilities::default_browser(true);
+        let by_idx = Plan::negotiate_with_audio_strict(
+            Some(&multi_audio),
+            200_000_000,
+            50_000_000,
+            &browser,
+            Some(2),
+            None,
+        );
+        assert_eq!(by_idx.audio_stream_index, 2);
+        assert_eq!(by_idx.audio_ordinal, 1);
+
+        let by_ord = Plan::negotiate_with_audio_strict(
+            Some(&multi_audio),
+            200_000_000,
+            50_000_000,
+            &browser,
+            None,
+            Some(1),
+        );
+        assert_eq!(by_ord.audio_stream_index, 2);
+        assert_eq!(by_ord.audio_ordinal, 1);
+
+        // Stream index 0 is video, not audio — strict mode must reject it instead of falling back to ordinal 0.
+        let bad_idx = Plan::negotiate_with_audio_strict(
+            Some(&multi_audio),
+            200_000_000,
+            50_000_000,
+            &browser,
+            Some(0),
+            None,
+        );
+        assert!(!bad_idx.supported);
+        assert_eq!(bad_idx.reason, "requested_audio_stream_not_found");
     }
 }

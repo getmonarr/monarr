@@ -1438,6 +1438,9 @@ fn build_playout_ffmpeg_args(
             let mode = if mode_transcode { "transcode" } else { "remux" };
             let mut args = build_live_fmp4_args(input, mode, hw_accel);
             args.retain(|a| a != "-nostdin");
+            if let Some(pos) = args.iter().position(|a| a == "-i") {
+                args.insert(pos, "-re".to_string());
+            }
             if offset_secs > 0 {
                 if let Some(pos) = args.iter().position(|a| a == "-i") {
                     args.splice(pos..pos, ["-ss".to_string(), offset_secs.to_string()]);
@@ -1592,7 +1595,7 @@ pub(crate) async fn try_open_playout_stream_response(
         cmd.args(&args)
             .stdin(Stdio::from(fd))
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
 
         let mut child = match cmd.spawn() {
@@ -1610,23 +1613,84 @@ pub(crate) async fn try_open_playout_stream_response(
                 return Some((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response());
             }
         };
+        let mut stderr_pipe = child.stderr.take();
+        let stderr_tail =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::with_capacity(4096)));
+        let tail_clone = std::sync::Arc::clone(&stderr_tail);
+        let stderr_task = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            if let Some(ref mut err) = stderr_pipe {
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = err.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut g) = tail_clone.lock() {
+                        if g.len() + n > 4096 {
+                            let drop_n = (g.len() + n - 4096).min(g.len());
+                            g.drain(0..drop_n);
+                        }
+                        g.extend_from_slice(&buf[..n]);
+                    }
+                }
+            }
+        });
         let Some(stdout) = child.stdout.take() else {
+            stderr_task.abort();
             return Some(
                 (StatusCode::INTERNAL_SERVER_ERROR, "ffmpeg stdout missing").into_response(),
             );
         };
+        let mut reader = ReaderStream::with_capacity(stdout, 64 * 1024);
+        // Probe first output chunk before sending 200 OK so immediate ffmpeg failures return 502
+        // with redacted stderr diagnostics instead of a silent 0-byte 200 OK (LTV-05).
+        let first_chunk =
+            match tokio::time::timeout(std::time::Duration::from_secs(5), reader.next()).await {
+                Ok(Some(Ok(bytes))) if !bytes.is_empty() => bytes,
+                _ => {
+                    let _ = child.kill().await;
+                    let _ =
+                        tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+                    let _ =
+                        tokio::time::timeout(std::time::Duration::from_millis(200), stderr_task)
+                            .await;
+                    let raw = stderr_tail
+                        .lock()
+                        .map(|g| String::from_utf8_lossy(&g).into_owned())
+                        .unwrap_or_default();
+                    let snippet = monarr_core::redact_url_secrets(raw.trim());
+                    let msg = if snippet.is_empty() {
+                        "virtual playout ffmpeg produced no output".to_string()
+                    } else {
+                        format!(
+                            "virtual playout ffmpeg failed: {}",
+                            snippet.chars().take(320).collect::<String>()
+                        )
+                    };
+                    return Some((StatusCode::BAD_GATEWAY, msg).into_response());
+                }
+            };
         let state = PlayoutStreamState {
-            reader: ReaderStream::with_capacity(stdout, 64 * 1024),
+            reader,
             _child: child,
             _permit: permit,
         };
         let stream: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, std::io::Error>> + Send>> =
-            Box::pin(futures::stream::unfold(state, |mut st| async move {
-                match st.reader.next().await {
-                    Some(Ok(bytes)) => Some((Ok(bytes), st)),
-                    Some(Err(_)) | None => None,
-                }
-            }));
+            Box::pin(futures::stream::unfold(
+                (Some(first_chunk), state, stderr_task),
+                |(first, mut st, err_h)| async move {
+                    if let Some(chunk) = first {
+                        return Some((Ok(chunk), (None, st, err_h)));
+                    }
+                    match st.reader.next().await {
+                        Some(Ok(bytes)) => Some((Ok(bytes), (None, st, err_h))),
+                        Some(Err(_)) | None => {
+                            err_h.abort();
+                            None
+                        }
+                    }
+                },
+            ));
         let mut resp = Response::new(Body::from_stream(stream));
         *resp.status_mut() = StatusCode::OK;
         match output {
