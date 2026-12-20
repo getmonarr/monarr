@@ -12,6 +12,8 @@ impl MonarrRuntime {
 
     #[cfg(feature = "media-subtitles")]
     pub(super) async fn verify_subtitle_credential(&self, key: &str) -> Result<Value> {
+        use super::vault_checks::{OS_KEY, OS_PASS, OS_USER};
+
         let login = match key {
             "media.subdl_api_key" => {
                 let Some(api_key) = self.open_vault_secret_opt(key).await? else {
@@ -21,8 +23,8 @@ impl MonarrRuntime {
                     .with_api_key(Some(api_key.expose_secret().to_owned()));
                 return Ok(probe(Check::Subdl(&provider)).await);
             }
-            "media.opensubtitles_api_key" => false,
-            "media.opensubtitles_username" | "media.opensubtitles_password" => true,
+            OS_KEY => false,
+            OS_USER | OS_PASS => true,
             _ => {
                 return Ok(
                     json!({"ok": false, "supported": false, "error": "Unknown subtitle credential."}),
@@ -30,33 +32,25 @@ impl MonarrRuntime {
             }
         };
 
-        let slot = "media.opensubtitles_api_key";
-        let api_key = match self.open_vault_secret_opt(slot).await? {
+        let api_key = match self.open_vault_secret_opt(OS_KEY).await? {
             Some(key) => Some(key.expose_secret().to_owned()),
-            None => super::runtime_secret_fallback(&*self.config.read().await, slot),
+            None => super::runtime_secret_fallback(&*self.config.read().await, OS_KEY),
         };
         if api_key.is_none() {
-            return Ok(json!({"ok": false, "error": "Save an OpenSubtitles API key first."}));
+            return Ok(json!({"ok": false, "missing_credential": OS_KEY,
+                "error": "Save an OpenSubtitles API key first."}));
         }
 
         // A fresh provider bypasses cached logins. An incomplete or invalid
         // optional account must never prevent the independent key test.
         let (username, password) = if login {
-            let Some(user) = self
-                .open_vault_secret_opt("media.opensubtitles_username")
-                .await?
-            else {
-                return Ok(
-                    json!({"ok": false, "error": "Add the OpenSubtitles username to test account login."}),
-                );
+            let Some(user) = self.open_vault_secret_opt(OS_USER).await? else {
+                return Ok(json!({"ok": false, "missing_credential": OS_USER,
+                    "error": "Add your username under Account username to test sign-in."}));
             };
-            let Some(pass) = self
-                .open_vault_secret_opt("media.opensubtitles_password")
-                .await?
-            else {
-                return Ok(
-                    json!({"ok": false, "error": "Add the OpenSubtitles password to test account login."}),
-                );
+            let Some(pass) = self.open_vault_secret_opt(OS_PASS).await? else {
+                return Ok(json!({"ok": false, "missing_credential": OS_PASS,
+                    "error": "Add your password under Account password to test sign-in."}));
             };
             (
                 Some(user.expose_secret().to_owned()),

@@ -554,6 +554,20 @@ impl MonarrRuntime {
     }
 }
 
+#[cfg(feature = "indexers")]
+impl MonarrRuntime {
+    async fn preflight_indexer_test(&self, id: &str) -> Result<()> {
+        self.gate(ModuleId::Indexers)?;
+        self.ensure_mutations_allowed("test_indexer").await?;
+        if let Some(row) = self.db.get_native_indexer(id).await? {
+            self.validate_indexer_target_url(&row.url, id).await?;
+        } else if let Some(snap) = self.indexers.runtime_indexer_snapshot(id).await {
+            self.validate_indexer_target_url(&snap.cfg.url, id).await?;
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl ControlPlane for MonarrRuntime {
     async fn status_json(&self) -> Result<Value> {
@@ -638,14 +652,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "indexers")]
     async fn test_indexer(&self, id: &str) -> Result<String> {
-        self.gate(ModuleId::Indexers)?;
-        self.ensure_mutations_allowed("test_indexer").await?;
-        if let Some(row) = self.db.get_native_indexer(id).await? {
-            self.validate_indexer_target_url(&row.url, id).await?;
-        } else if let Some(snap) = self.indexers.runtime_indexer_snapshot(id).await {
-            self.validate_indexer_target_url(&snap.cfg.url, id).await?;
-        }
+        self.preflight_indexer_test(id).await?;
         self.indexers.test_indexer(id).await
+    }
+
+    #[cfg(feature = "indexers")]
+    async fn test_indexer_for_settings(&self, id: &str) -> Result<String> {
+        self.preflight_indexer_test(id).await?;
+        self.indexers.test_indexer_for_settings(id).await
     }
 
     #[cfg(feature = "indexers")]
@@ -656,13 +670,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "indexers")]
     async fn test_indexer_if_current(&self, id: &str, revision: &str) -> Result<()> {
-        self.gate(ModuleId::Indexers)?;
-        self.ensure_mutations_allowed("test_indexer").await?;
-        if let Some(row) = self.db.get_native_indexer(id).await? {
-            self.validate_indexer_target_url(&row.url, id).await?;
-        } else if let Some(snap) = self.indexers.runtime_indexer_snapshot(id).await {
-            self.validate_indexer_target_url(&snap.cfg.url, id).await?;
-        }
+        self.preflight_indexer_test(id).await?;
         self.indexers.test_indexer_if_current(id, revision).await
     }
 

@@ -286,7 +286,7 @@ pub const KNOWN_SECRETS: &[KnownSecretSpec] = &[
         key: "media.opensubtitles_username",
         label: "OpenSubtitles.com Username",
         description: "Optional OpenSubtitles account username paired with `media.opensubtitles_password` for higher daily quota.",
-        setup_hint: "Use your OpenSubtitles.com username and password for personal VIP benefits. Test either field to check membership and the daily limit.",
+        setup_hint: "Enter only your OpenSubtitles.com username here. Save your password separately under Account password.",
         verifies_live: true,
     },
     KnownSecretSpec {

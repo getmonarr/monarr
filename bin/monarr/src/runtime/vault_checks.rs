@@ -5,9 +5,9 @@ use ring::hmac;
 use std::collections::{HashMap, HashSet};
 
 const CHECKS_KEY: &str = "vault:checks:v1";
-const OS_KEY: &str = "media.opensubtitles_api_key";
-const OS_USER: &str = "media.opensubtitles_username";
-const OS_PASS: &str = "media.opensubtitles_password";
+pub(super) const OS_KEY: &str = "media.opensubtitles_api_key";
+pub(super) const OS_USER: &str = "media.opensubtitles_username";
+pub(super) const OS_PASS: &str = "media.opensubtitles_password";
 const SUBDL: &str = "media.subdl_api_key";
 
 fn companion(key: &str) -> Option<&'static str> {
@@ -234,6 +234,13 @@ impl MonarrRuntime {
                 json!({"ok":false,"error":"Test timed out. Check connectivity and try again."})
             }
         };
+        // Missing login inputs prevent a probe. Never record a failed check
+        // against the other, saved credential when no sign-in was attempted.
+        if answer["missing_credential"].is_string() {
+            answer["status"] = "untested".into();
+            answer["status_detail"] = answer["error"].clone();
+            return Ok(answer);
+        }
         let ok = answer["ok"] == true;
         let status = if answer["not_needed"] == true {
             "not_needed"
@@ -494,6 +501,12 @@ impl MonarrRuntime {
             let saved = e.configured;
             let login = matches!(key, OS_USER | OS_PASS);
             let paired = companion(key).is_some_and(|other| configured.contains(other));
+            // Exclude the field being edited. Saving the last missing field
+            // can test the complete login immediately.
+            let test_blocked = login && (!paired || !configured.contains(OS_KEY));
+            if login {
+                row["test_blocked"] = test_blocked.into();
+            }
             let provider = match key {
                 OS_KEY | OS_USER | OS_PASS => Some("opensubtitles"),
                 SUBDL => Some("subdl"),
@@ -504,7 +517,9 @@ impl MonarrRuntime {
             });
             let enabled = provider.is_some_and(|id| providers[id] == true);
             let record = &checks[key];
+            // Ignore older failure receipts for incomplete logins.
             let current = saved
+                && !test_blocked
                 && record.is_object()
                 && record["version"] == version(&self.vault, cfg, &revisions, key);
             if key == OS_KEY {
@@ -526,29 +541,24 @@ impl MonarrRuntime {
                 ("attention", "Add the ZIP password to resume this transfer.")
             } else if disabled {
                 ("not_needed", "This subtitle provider is disabled.")
-            } else if login && paired != saved {
+            } else if saved && test_blocked {
+                ("untested", "Saved. Complete account setup to test sign-in.")
+            } else if login && !saved && paired {
                 (
                     "attention",
-                    if !saved {
-                        "Complete sign-in to check personal VIP membership."
-                    } else if configured.contains(OS_USER) {
-                        "Add a password to test this account."
+                    if key == OS_PASS {
+                        "Add your password here to test account sign-in."
                     } else {
-                        "Add a username to test this account."
+                        "Add your username here to test account sign-in."
                     },
                 )
-            } else if !saved && (required.contains(key) || paired || (enabled && !login)) {
-                ("attention", "Add this credential to finish setup.")
             } else if !saved
                 && key == OS_KEY
                 && (configured.contains(OS_USER) || configured.contains(OS_PASS))
             {
                 ("attention", "Add an API key to use OpenSubtitles.")
-            } else if saved && login && !configured.contains(OS_KEY) {
-                (
-                    "attention",
-                    "Add the OpenSubtitles API key before testing the account.",
-                )
+            } else if !saved && (required.contains(key) || paired || (enabled && !login)) {
+                ("attention", "Add this credential to finish setup.")
             } else if !saved && login {
                 (
                     "optional",
@@ -588,13 +598,9 @@ impl MonarrRuntime {
                     "untested",
                     match (key, kind) {
                         (OS_KEY, _) => "Test API access. Paid API plans apply to this key.",
-                        (OS_USER | OS_PASS, _) => {
-                            "Test signs in and checks personal VIP membership."
-                        }
+                        (OS_USER | OS_PASS, _) => "Test your account login and VIP membership.",
                         (_, "runtime") => "Compare with the active Monarr configuration.",
-                        (_, "local") => {
-                            "Test checks storage only. Provider access needs a separate check."
-                        }
+                        (_, "local") => "Check encrypted storage without contacting the provider.",
                         _ if e.updated_at.is_none() => {
                             "Loaded from configuration. Test to confirm access."
                         }

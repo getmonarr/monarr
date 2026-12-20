@@ -230,6 +230,7 @@ impl ClockRateBucket {
 #[derive(Clone)]
 pub(crate) struct ClockCircuitBreaker {
     inner: Arc<Mutex<CircuitBreakerState>>,
+    manual_probe: Arc<tokio::sync::Mutex<()>>,
     failure_threshold: u32,
     base_backoff_secs: i64,
     max_backoff_secs: i64,
@@ -239,6 +240,8 @@ pub(crate) struct ClockCircuitBreaker {
 struct CircuitBreakerState {
     consecutive_failures: u32,
     open_until: Option<DateTime<Utc>>,
+    // A provider's Retry-After can expire before the background pause does.
+    rate_limited_until: Option<DateTime<Utc>>,
     last_error: Option<String>,
 }
 
@@ -253,8 +256,10 @@ impl ClockCircuitBreaker {
             inner: Arc::new(Mutex::new(CircuitBreakerState {
                 consecutive_failures: 0,
                 open_until: None,
+                rate_limited_until: None,
                 last_error: None,
             })),
+            manual_probe: Arc::default(),
             failure_threshold: failure_threshold.max(1),
             base_backoff_secs: base_backoff_secs.max(1),
             max_backoff_secs: max_backoff_secs.max(1),
@@ -269,11 +274,13 @@ impl ClockCircuitBreaker {
             CircuitBreakerState {
                 consecutive_failures: st.consecutive_failures,
                 open_until: st.open_until,
+                rate_limited_until: st.rate_limited_until,
                 last_error: st.last_error.clone(),
             }
         };
         Self {
             inner: Arc::new(Mutex::new(snap)),
+            manual_probe: self.manual_probe.clone(),
             failure_threshold: self.failure_threshold,
             base_backoff_secs: self.base_backoff_secs,
             max_backoff_secs: self.max_backoff_secs,
@@ -292,6 +299,35 @@ impl ClockCircuitBreaker {
         Ok(())
     }
 
+    fn check_send(&self) -> std::result::Result<(), GateRejection> {
+        let now = self.clock.now_utc();
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(until) = st.open_until.filter(|u| *u > now) else {
+            return Ok(());
+        };
+        // One test may need both login and search. Every send must belong
+        // to this test and the same unmodified breaker, including BTN's own gate.
+        let manual = ACTIVE_SEND_GATE
+            .try_with(|gate| {
+                gate.manual_probe.as_ref().is_some_and(|probe| {
+                    Arc::ptr_eq(&self.inner, &gate.core.breaker.inner)
+                        && probe.open_until == Some(until)
+                        && probe.failures == st.consecutive_failures
+                })
+            })
+            .unwrap_or(false);
+        if !manual {
+            return Err(GateRejection::CircuitOpen(until));
+        }
+        if let Some(retry) = st.rate_limited_until.filter(|u| *u > now) {
+            return Err(GateRejection::RateLimited(format!(
+                "provider rate limit in effect until {}",
+                retry.format("%H:%M:%S UTC")
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn record_success(&self) {
         let _ = self.record_success_changed();
     }
@@ -301,6 +337,7 @@ impl ClockCircuitBreaker {
         let was_unhealthy = st.consecutive_failures > 0 || st.open_until.is_some();
         st.consecutive_failures = 0;
         st.open_until = None;
+        st.rate_limited_until = None;
         st.last_error = None;
         was_unhealthy
     }
@@ -325,11 +362,11 @@ impl ClockCircuitBreaker {
                 .saturating_mul(1i64 << shift)
                 .min(self.max_backoff_secs);
             let until = now + ChronoDuration::seconds(secs);
-            st.open_until = Some(until);
-            (Some(until), became_unhealthy)
-        } else {
-            (None, became_unhealthy)
+            st.open_until = st.open_until.max(Some(until));
         }
+        // A failed recovery test must not shorten an existing pause, even
+        // below the normal failure threshold. Persist that same deadline.
+        (st.open_until.filter(|u| *u > now), became_unhealthy)
     }
 
     pub(crate) fn record_permanent_failure_transition(
@@ -341,8 +378,12 @@ impl ClockCircuitBreaker {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let became_unhealthy = st.consecutive_failures == 0;
         st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+        let deadline = now + ChronoDuration::seconds(backoff_secs.max(1));
+        if crate::is_rate_limit_error(&err) && !crate::is_permanent_auth_error(&err) {
+            st.rate_limited_until = st.rate_limited_until.max(Some(deadline));
+        }
         st.last_error = Some(err);
-        let until = now + ChronoDuration::seconds(backoff_secs.max(1));
+        let until = st.open_until.unwrap_or(now).max(deadline);
         st.open_until = Some(until);
         (until, became_unhealthy)
     }
@@ -360,6 +401,9 @@ impl ClockCircuitBreaker {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.consecutive_failures = consecutive_failures.max(self.failure_threshold);
         st.open_until = Some(until);
+        st.rate_limited_until = (crate::is_rate_limit_error(&err)
+            && !crate::is_permanent_auth_error(&err))
+        .then_some(until);
         st.last_error = Some(err);
     }
 
@@ -611,9 +655,7 @@ impl ProviderGateCore {
 
         let permit = self.arbiter.acquire(intent, cancel).await?;
 
-        if let Err(until) = self.breaker.check_ready() {
-            return Err(GateRejection::CircuitOpen(until));
-        }
+        self.breaker.check_send()?;
 
         if enforce_quota {
             if let Err(msg) = self.quota.can_acquire(intent).await {
@@ -645,6 +687,13 @@ impl ProviderGateCore {
     }
 }
 
+/// Keep overlapping settings requests from racing to record different probe outcomes.
+struct ManualProbe {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    open_until: Option<DateTime<Utc>>,
+    failures: u32,
+}
+
 /// Task-local send-boundary execution context installed by `IndexerHub` during searches,
 /// adapter page walks, and IRC announce resolution.
 #[derive(Clone)]
@@ -654,6 +703,7 @@ pub(crate) struct ActiveSendGate {
     pub(crate) cancel: CancellationToken,
     pub(crate) send_count: Arc<AtomicU32>,
     pub(crate) last_rejection: Arc<Mutex<Option<GateRejection>>>,
+    manual_probe: Option<Arc<ManualProbe>>,
 }
 
 impl ActiveSendGate {
@@ -668,7 +718,28 @@ impl ActiveSendGate {
             cancel,
             send_count: Arc::new(AtomicU32::new(0)),
             last_rejection: Arc::new(Mutex::new(None)),
+            manual_probe: None,
         }
+    }
+
+    pub(crate) fn begin_manual_probe(&mut self) -> Result<()> {
+        let breaker = &self.core.breaker;
+        let guard =
+            breaker
+                .manual_probe
+                .clone()
+                .try_lock_owned()
+                .map_err(|_| MonarrError::Indexer {
+                    indexer: self.core.indexer_id.clone(),
+                    message: "a connection test is already in progress".into(),
+                })?;
+        let (failures, open_until, _) = breaker.snapshot();
+        self.manual_probe = Some(Arc::new(ManualProbe {
+            _guard: guard,
+            open_until,
+            failures,
+        }));
+        Ok(())
     }
 
     pub(crate) fn record_rejection(&self, rej: &GateRejection) {

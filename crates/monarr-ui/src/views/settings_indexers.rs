@@ -1207,12 +1207,7 @@ fn render_indexer_card(
             deg_kids.push(btn_approval_link(approval));
             deg_kids.push(d::div_t(
                 "",
-                if circuit_open_until.is_empty() {
-                    "After approval, select Test connection."
-                } else {
-                    "After approval, select Reset Circuit, then Test connection."
-                }
-                .into(),
+                "After approval, select Test connection.".into(),
             ));
             deg_kids.push(d::details_box(
                 "",
@@ -1323,14 +1318,7 @@ fn render_indexer_card(
                             }
                             Ok(v) => {
                                 let err = s_field(&v, &["error", "message"]);
-                                let text = if is_btn
-                                    && err.starts_with(&crate::api::fmt_wrap(
-                                        "indexer error (",
-                                        &i,
-                                        "): circuit open until ",
-                                    )) {
-                                    "Monarr paused this test while the circuit is open. No request reached BTN.".to_string()
-                                } else if err.is_empty() {
+                                let text = if err.is_empty() {
                                     "Indexer probe failed".to_string()
                                 } else {
                                     err.to_string()
@@ -1349,8 +1337,11 @@ fn render_indexer_card(
                 );
             }),
         ),
-        d::btn_aria_boxed(
-            if degraded { "btn xs warning" } else { "btn xs" },
+    ];
+
+    if degraded {
+        let reset = d::btn_aria_boxed(
+            "btn xs warning",
             "Reset Circuit".to_string(),
             format!("Reset circuit breaker for {name_aria}"),
             String::new(),
@@ -1381,8 +1372,20 @@ fn render_indexer_card(
                     }),
                 );
             }),
-        ),
-    ];
+        );
+        card_kids.push(d::details_box(
+            "fs-xs",
+            "",
+            d::text("Manual override"),
+            vec![
+                d::p_t(
+                    "field-hint",
+                    "Clear the pause without testing the connection.".into(),
+                ),
+                reset,
+            ],
+        ));
+    }
 
     if !tz_copy.is_empty() {
         foot_btns.push(d::btn_aria_boxed(

@@ -5,6 +5,7 @@
   ["internal", "", "annotate_transfer_rows request_tracking", "Internal web-portal row annotation and tracking projections. Use monarr_transfers_list, monarr_requests_list or monarr_library_list."],
   ["internal", "", "prowlarr_command_record", "Command history is recorded by the service. Query prowlarr_commands_list."],
   ["tool", "monarr_indexer_list", "list_indexers_for_settings", "Read indexer status without account-specific profile identifiers. Account recovery details belong only in the settings UI."],
+  ["internal", "", "test_indexer_for_settings", "Single-indexer recovery is reserved for the settings UI. Use monarr_indexer_test for a reviewed probe."],
   ["operation", "sonarr_compat_episodes", "sonarr_compat_episodes_stream", "Read the corresponding JSON page."],
   ["operation", "sonarr_compat_episode_files", "sonarr_compat_episode_files_stream", "Read the corresponding JSON page."],
   ["operation", "arr_compat_command_execute", "sonarr_compat_command", "Use the TV command adapter."],

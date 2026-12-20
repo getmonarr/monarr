@@ -71,6 +71,17 @@ fn archive_password_slot(key: &str) -> bool {
 
 const OS_KEY: &str = "media.opensubtitles_api_key";
 const OS_USER: &str = "media.opensubtitles_username";
+const OS_PASS: &str = "media.opensubtitles_password";
+
+fn test_labels(entry: &Value) -> (&'static str, &'static str) {
+    if !b_field(entry, &["verifies_live"]) {
+        ("Check locally", "Save and check locally")
+    } else if matches!(s_field(entry, &["key"]), OS_USER | OS_PASS) {
+        ("Test login", "Save and test login")
+    } else {
+        ("Test", "Save and test")
+    }
+}
 
 // An account may have VIP benefits with a standard key, or the reverse.
 fn membership(entry: &Value) -> &'static str {
@@ -254,7 +265,7 @@ impl Vault {
             ],
         );
         let mut status_items = vec![if testing {
-            sk::status_badge("info", "Testing…".into())
+            sk::status_badge("info", "Checking…".into())
         } else {
             sk::status_badge(tone, label.to_string())
         }];
@@ -301,9 +312,13 @@ impl Vault {
             sk::div_t("vault-detail sensitive-text", message)
         };
         let test_key = k.clone();
+        let (check, _) = test_labels(&entry);
+        let blocked = b_field(&entry, &["test_blocked"]);
         let edit = if set { "Replace" } else { "Add" };
-        let hint = if !set {
-            "Save a value before testing"
+        let hint = if blocked {
+            "Sign-in requires the API key, username and password"
+        } else if !set {
+            "Save a value first"
         } else {
             match s_field(&entry, &["test_kind"]) {
                 "local" => "Check encrypted storage only",
@@ -314,10 +329,10 @@ impl Vault {
         let mut btns = vec![
             sk::btn_aria(
                 "btn",
-                "Test".into(),
-                crate::api::fmt_pre("Test ", &title),
+                check.into(),
+                crate::api::sbuf!(check, " · ", title),
                 hint.to_string(),
-                !set || !busy.is_empty(),
+                !set || blocked || !busy.is_empty(),
                 move || self.test(test_key.clone()),
             ),
             sk::btn_aria(
@@ -507,9 +522,19 @@ fn save_button(
     test: bool,
 ) -> AnyView {
     let archive = archive_password_slot(&key);
+    let (blocked, save_test) = v
+        .editing
+        .with_untracked(|entry| (b_field(entry, &["test_blocked"]), test_labels(entry).1));
+    if test && blocked {
+        return sk::empty();
+    }
     sk::btn_dis_fn(
-        if test { "btn primary" } else { "btn" },
-        if test { "Save and test" } else { "Save" },
+        if test || blocked {
+            "btn primary"
+        } else {
+            "btn"
+        },
+        if test { save_test } else { "Save" },
         Box::new(move || {
             saving.get()
                 || !v.busy.get().is_empty()
@@ -553,8 +578,7 @@ fn save_button(
                     if test {
                         v.test(k);
                     } else {
-                        v.app
-                            .toast("ok", "Saved. Test the new credential when ready.");
+                        v.app.toast("ok", "Credential saved.");
                     }
                 } else {
                     v.app.toast(

@@ -356,7 +356,7 @@ pub(crate) async fn api_indexer_test(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match st.control.test_indexer(&id).await {
+    match st.control.test_indexer_for_settings(&id).await {
         Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
         Err(e)
             if matches!(e, MonarrError::NotFound(_) | MonarrError::Policy(_))

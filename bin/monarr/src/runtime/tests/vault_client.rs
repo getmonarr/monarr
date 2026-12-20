@@ -202,20 +202,38 @@ async fn vault_subtitles_keep_key_independent_and_clear_stale_pair_failures() {
         .await
         .unwrap();
     assert_eq!(entry(&rt, api).await["status"], "attention");
-    rt.secrets_set(api, json!({"value":"fixture-key"}))
-        .await
-        .unwrap();
     rt.secrets_set(user, json!({"value":"fixture-username"}))
         .await
         .unwrap();
-    let failed = rt.secrets_test(user).await.unwrap();
-    assert_eq!(failed["status"], "attention");
-    assert!(failed["status_detail"]
+    assert_eq!(entry(&rt, pass).await["test_blocked"], true);
+    assert_eq!(
+        rt.secrets_test(user).await.unwrap()["verify_result"]["missing_credential"],
+        api
+    );
+    rt.secrets_set(api, json!({"value":"fixture-key"}))
+        .await
+        .unwrap();
+    let incomplete = rt.secrets_test(user).await.unwrap();
+    assert_eq!(incomplete["ok"], false);
+    assert_eq!(incomplete["status"], "untested");
+    assert_eq!(incomplete["verify_result"]["missing_credential"], pass);
+    assert!(incomplete["tested_at"].is_null());
+    let saved = entry(&rt, user).await;
+    assert_eq!(saved["status"], "untested");
+    assert_eq!(saved["test_blocked"], true);
+    assert!(saved.get("tested_at").is_none());
+    assert!(!saved["status_detail"]
         .as_str()
         .unwrap()
         .contains("password"));
     assert_eq!(entry(&rt, api).await["status"], "untested");
-    assert_eq!(entry(&rt, pass).await["status"], "attention");
+    let missing = entry(&rt, pass).await;
+    assert_eq!(missing["status"], "attention");
+    assert!(missing["status_detail"]
+        .as_str()
+        .unwrap()
+        .contains("password"));
+    assert_eq!(missing["test_blocked"], false);
     rt.secrets_set(pass, json!({"value":"fixture-password"}))
         .await
         .unwrap();
@@ -224,8 +242,17 @@ async fn vault_subtitles_keep_key_independent_and_clear_stale_pair_failures() {
         assert_eq!(row["service"], "OpenSubtitles");
         assert_eq!(row["test_kind"], "service");
         assert_eq!(row["status"], "untested");
+        assert_ne!(row["test_blocked"], true);
         assert!(row.get("tested_at").is_none());
     }
+    rt.secrets_delete(user).await.unwrap();
+    assert_eq!(entry(&rt, pass).await["status"], "untested");
+    assert_eq!(entry(&rt, pass).await["test_blocked"], true);
+    assert_eq!(entry(&rt, user).await["status"], "attention");
+    assert_eq!(
+        rt.secrets_test(pass).await.unwrap()["verify_result"]["missing_credential"],
+        user
+    );
     rt.subtitles_handle_upsert_provider(&json!({"provider":"opensubtitles","enabled":false}))
         .await
         .unwrap();

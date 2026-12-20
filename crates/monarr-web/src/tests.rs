@@ -8312,7 +8312,7 @@ async fn api_indexer_test_returns_structured_ok_false_for_credential_and_indexer
         async fn list_library(&self, _kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
             Ok(vec![])
         }
-        async fn test_indexer(&self, id: &str) -> Result<String> {
+        async fn test_indexer_for_settings(&self, id: &str) -> Result<String> {
             match id {
                 "btn-rpc" => Ok("BTN JSON-RPC v1 OK".to_string()),
                 "ptp-native" => Err(MonarrError::Config(

@@ -120,6 +120,10 @@ pub trait ControlPlane: Send + Sync {
     async fn test_indexer(&self, _id: &str) -> Result<String> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
     }
+    /// Single, user-initiated connection test. Bulk checks must use `test_indexer`.
+    async fn test_indexer_for_settings(&self, id: &str) -> Result<String> {
+        self.test_indexer(id).await
+    }
     /// Opaque, local identity for a reviewed active probe.
     async fn indexer_probe_revision(&self, _id: &str) -> Result<String> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))

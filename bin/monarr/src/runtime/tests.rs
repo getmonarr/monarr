@@ -11130,6 +11130,10 @@ async fn f015_indexer_upsert_and_test_block_monarr_own_web_listener_port() {
         matches!(test_err, MonarrError::Policy(_)),
         "expected Policy error on test_indexer self port, got {test_err:?}"
     );
+    assert!(matches!(
+        rt.test_indexer_for_settings("local-mock").await,
+        Err(MonarrError::Policy(_))
+    ));
 
     let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
 }
