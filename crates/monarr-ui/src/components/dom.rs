@@ -1369,11 +1369,6 @@ fn fire_json(
 }
 
 #[inline(never)]
-pub fn fire_post(app: AppState, ep: String, body: Value, ok_msg: &'static str, refresh: bool) {
-    fire_json(app, false, ep, body, ok_msg, refresh);
-}
-
-#[inline(never)]
 pub fn fire_post_silent(
     app: AppState,
     ep: String,

@@ -135,34 +135,6 @@ pub fn btn_icon(
     dom::btn_icon(cls, ico, size, label, on_click)
 }
 
-pub fn input_sig(
-    kind: &'static str,
-    cls: &'static str,
-    style: &'static str,
-    placeholder: &'static str,
-    sig: RwSignal<String>,
-) -> AnyView {
-    if style.is_empty() {
-        return dom::input_sig(kind, cls, placeholder, sig);
-    }
-    let node_ref = NodeRef::<leptos::html::Input>::new();
-    node_ref.on_load(move |el| {
-        let html: &web_sys::HtmlElement = el.as_ref();
-        apply_cssom_style(html, style);
-    });
-    view! {
-        <input
-            type=kind
-            class=cls
-            node_ref=node_ref
-            placeholder=placeholder
-            prop:value=move || sig.get()
-            on:input=move |ev| sig.set(event_target_value(&ev))
-        />
-    }
-    .into_any()
-}
-
 pub fn card_head(title: &'static str, sub: &'static str, right: Vec<AnyView>) -> AnyView {
     dom::card_head(title, sub, right)
 }
