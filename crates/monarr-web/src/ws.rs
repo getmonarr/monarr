@@ -166,7 +166,8 @@ pub(crate) async fn ws_events(
             "too many active websocket connections",
         );
     };
-    ws.on_upgrade(move |socket| handle_ws(socket, st, tel, permit))
+    ws.max_message_size(64 * 1024)
+        .on_upgrade(move |socket| handle_ws(socket, st, tel, permit))
 }
 
 async fn handle_ws(

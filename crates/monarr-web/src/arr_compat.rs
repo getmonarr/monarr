@@ -8,8 +8,9 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use monarr_core::config::WebConfig;
 use monarr_core::{
-    redact_url_secrets, secret::redact_json_secrets, DeletePolicy, MediaKind, TransferAction,
-    TransferState,
+    redact_url_secrets,
+    secret::{redact_audit_detail, redact_embedded_urls, redact_json_secrets},
+    DeletePolicy, MediaKind, TransferAction, TransferState,
 };
 use monarr_scoring::{
     ArrQualityProfile, ColonReplacementFormat, CustomFormat, MultiEpisodeStyle, RadarrNamingConfig,
@@ -17,8 +18,325 @@ use monarr_scoring::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Maximum entries retained in the process-wide candidate handle cache (`MP-P0-05`).
+const MAX_CANDIDATE_HANDLES: usize = 2048;
+/// TTL for opaque interactive-search candidate handles (`MP-P0-05`).
+const CANDIDATE_HANDLE_TTL: Duration = Duration::from_secs(3600);
+/// Prefix identifying opaque server-side candidate handles.
+pub(crate) const CANDIDATE_HANDLE_PREFIX: &str = "monarr_cand_";
+
+struct StoredCandidate {
+    domain: ArrCompatDomain,
+    item_id: String,
+    candidate: Value,
+    expires_at: Instant,
+    last_used_seq: u64,
+}
+
+#[derive(Default)]
+struct CandidateHandleCache {
+    next_seq: u64,
+    entries: HashMap<String, StoredCandidate>,
+}
+
+fn candidate_handle_cache() -> &'static Mutex<CandidateHandleCache> {
+    static CACHE: OnceLock<Mutex<CandidateHandleCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(CandidateHandleCache::default()))
+}
+
+fn lock_candidate_cache() -> std::sync::MutexGuard<'static, CandidateHandleCache> {
+    match candidate_handle_cache().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Store an unredacted release candidate server-side and return an opaque handle.
+pub(crate) fn store_candidate_handle(
+    domain: ArrCompatDomain,
+    item_id: &str,
+    candidate: Value,
+) -> String {
+    let now = Instant::now();
+    let handle = format!("{CANDIDATE_HANDLE_PREFIX}{}", uuid::Uuid::new_v4().simple());
+    let mut cache = lock_candidate_cache();
+    if cache.entries.len() >= MAX_CANDIDATE_HANDLES {
+        cache.entries.retain(|_, v| v.expires_at > now);
+    }
+    while cache.entries.len() >= MAX_CANDIDATE_HANDLES {
+        let Some(oldest_key) = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, v)| v.last_used_seq)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        cache.entries.remove(&oldest_key);
+    }
+    cache.next_seq = cache.next_seq.wrapping_add(1);
+    let seq = cache.next_seq;
+    cache.entries.insert(
+        handle.clone(),
+        StoredCandidate {
+            domain,
+            item_id: item_id.to_string(),
+            candidate,
+            expires_at: now + CANDIDATE_HANDLE_TTL,
+            last_used_seq: seq,
+        },
+    );
+    handle
+}
+
+/// Resolve an opaque candidate handle, verifying domain and item ownership and TTL.
+pub(crate) fn resolve_candidate_handle(
+    handle: &str,
+    expected_domain: ArrCompatDomain,
+    expected_item_id: &str,
+) -> Option<Value> {
+    let key = handle.trim();
+    if !key.starts_with(CANDIDATE_HANDLE_PREFIX) {
+        return None;
+    }
+    let now = Instant::now();
+    let mut cache = lock_candidate_cache();
+    let is_expired = cache
+        .entries
+        .get(key)
+        .is_some_and(|entry| entry.expires_at <= now);
+    if is_expired {
+        cache.entries.remove(key);
+        return None;
+    }
+    cache.next_seq = cache.next_seq.wrapping_add(1);
+    let seq = cache.next_seq;
+    let entry = cache.entries.get_mut(key)?;
+    if entry.domain != expected_domain || entry.item_id != expected_item_id {
+        return None;
+    }
+    entry.last_used_seq = seq;
+    Some(entry.candidate.clone())
+}
+
+/// Redact secret-bearing URLs and fields from a candidate JSON object before sending to clients.
+pub(crate) fn redact_candidate_for_response(cand: &Value, handle: &str) -> Value {
+    let mut out = cand.clone();
+    if let Some(obj) = out.as_object_mut() {
+        for key in [
+            "download_url",
+            "downloadUrl",
+            "magnet_url",
+            "magnetUrl",
+            "torrent_url",
+            "nzb_url",
+            "link",
+            "info_url",
+            "guid_url",
+        ] {
+            if let Some(v) = obj.get_mut(key) {
+                if !v.is_null() {
+                    *v = Value::String("[REDACTED]".to_string());
+                }
+            }
+        }
+        obj.insert(
+            "candidate_handle".to_string(),
+            Value::String(handle.to_string()),
+        );
+    }
+    redact_json_secrets(&mut out);
+    out
+}
+
+/// Extract an opaque candidate handle from a `POST /release` grab body if present.
+pub(crate) fn extract_candidate_handle(body: &Value) -> Option<String> {
+    let direct = body
+        .get("candidateHandle")
+        .or_else(|| body.get("candidate_handle"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with(CANDIDATE_HANDLE_PREFIX));
+    if let Some(h) = direct {
+        return Some(h.to_string());
+    }
+    if let Some(h) = body
+        .get("candidate")
+        .and_then(|c| {
+            c.get("candidate_handle")
+                .or_else(|| c.get("candidateHandle"))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with(CANDIDATE_HANDLE_PREFIX))
+    {
+        return Some(h.to_string());
+    }
+    body.get("downloadUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with(CANDIDATE_HANDLE_PREFIX))
+        .map(ToOwned::to_owned)
+}
+
+/// Read at most `max_bytes` from the tail of a regular log file off the async runtime.
+pub(crate) async fn read_log_tail_bounded(
+    path: PathBuf,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(&path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "log path is not a regular file",
+            ));
+        }
+        if max_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let len = meta.len();
+        let to_read = (max_bytes as u64).min(len);
+        if len > max_bytes as u64 {
+            file.seek(SeekFrom::Start(len - max_bytes as u64))?;
+        }
+        let mut buf = Vec::with_capacity(to_read as usize);
+        file.take(max_bytes as u64).read_to_end(&mut buf)?;
+        Ok(buf)
+    })
+    .await
+    .map_err(|e| std::io::Error::other(format!("log read worker failed: {e}")))?
+}
+
+/// Redact secrets in multiline log/diagnostic text while preserving non-secret prose.
+pub(crate) fn redact_multiline_log_text(raw: &str) -> String {
+    redact_audit_detail(&redact_embedded_urls(raw))
+}
+
+/// Validate download client `host` and `urlBase` segments against URL authority/query injection.
+pub(crate) fn validate_download_client_host_and_base(
+    host: &str,
+    url_base: &str,
+) -> std::result::Result<String, Response> {
+    let trimmed_host = host.trim();
+    if trimmed_host.is_empty() || trimmed_host.len() > 255 {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "downloadclient 'host' must be non-empty and <= 255 bytes",
+        ));
+    }
+    if trimmed_host.starts_with('[') && trimmed_host.ends_with(']') {
+        let inner = &trimmed_host[1..trimmed_host.len() - 1];
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                "downloadclient 'host' contains invalid IPv6 literal",
+            ));
+        }
+    } else if trimmed_host.bytes().any(|b| {
+        b <= 0x20
+            || b == 0x7f
+            || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#' | b':' | b'[' | b']')
+    }) {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "downloadclient 'host' contains invalid characters",
+        ));
+    }
+
+    let trimmed_base = url_base.trim();
+    if trimmed_base
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'\\' | b'?' | b'#' | b'@'))
+        || trimmed_base.split('/').any(|seg| seg == "..")
+    {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "downloadclient 'urlBase' contains invalid characters",
+        ));
+    }
+    let clean_base = trimmed_base.trim_matches('/');
+    if clean_base.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(format!("/{clean_base}"))
+    }
+}
+
+/// Require admin `web.auth_token` on global infrastructure write endpoints when a dedicated
+/// domain-scoped compat key differs from `web.auth_token` (`COMPAT-P1-17`).
+pub(crate) fn check_arr_infra_write_auth(
+    cfg: &WebConfig,
+    domain: ArrCompatDomain,
+    headers: &HeaderMap,
+    query_apikey: Option<&str>,
+) -> std::result::Result<(), Response> {
+    let compat_key = match domain {
+        ArrCompatDomain::Sonarr => has_non_empty_secret(&cfg.sonarr_compat_api_key),
+        ArrCompatDomain::Radarr => has_non_empty_secret(&cfg.radarr_compat_api_key),
+    };
+    let main_token = has_non_empty_secret(&cfg.auth_token);
+    if let (Some(ck), Some(mt)) = (compat_key, main_token) {
+        if ck != mt {
+            if header_or_query_key_matches(headers, query_apikey, mt, true) {
+                return Ok(());
+            }
+            if header_or_query_key_matches(headers, query_apikey, ck, true) {
+                return Err(json_err(
+                    StatusCode::FORBIDDEN,
+                    "dedicated compat API key cannot mutate global infrastructure; admin auth_token required",
+                ));
+            }
+            return Err(unauth_response());
+        }
+    }
+    if !check_arr_auth(cfg, domain, headers, query_apikey) {
+        return Err(unauth_response());
+    }
+    Ok(())
+}
+
+/// Validate filesystem paths in `POST /manualimport` across top-level arrays, `body["items"]`,
+/// `body["files"]`, and single-object bodies (`COMPAT-P1-03`).
+pub(crate) fn validate_manual_import_paths(body: &Value) -> std::result::Result<(), Response> {
+    let mut targets: Vec<&Value> = Vec::new();
+    if let Some(arr) = body.as_array() {
+        targets.extend(arr.iter());
+    } else {
+        let mut saw_container = false;
+        if let Some(arr) = body.get("items").and_then(Value::as_array) {
+            saw_container = true;
+            targets.extend(arr.iter());
+        }
+        if let Some(arr) = body.get("files").and_then(Value::as_array) {
+            saw_container = true;
+            targets.extend(arr.iter());
+        }
+        if !saw_container {
+            targets.push(body);
+        }
+    }
+    for item in targets {
+        for key in ["path", "folder", "folderName", "source_path", "sourcePath"] {
+            if let Some(raw) = item
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                validate_canonical_abs_path(raw, key)?;
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Validate the whole list before dispatch. Ignoring malformed entries or
 /// truncating a request would give callers a misleading success response.
@@ -218,11 +536,23 @@ pub(crate) fn validate_canonical_abs_path(
             }
         }
     }
-    if std::fs::symlink_metadata(&normalized).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(json_err(
-            StatusCode::BAD_REQUEST,
-            format!("'{field}' must not be a symlink"),
-        ));
+    let mut prefix = PathBuf::new();
+    let comps: Vec<Component<'_>> = normalized.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        prefix.push(comp);
+        if matches!(comp, Component::RootDir) {
+            continue;
+        }
+        let is_leaf = idx + 1 == comps.len();
+        if !is_leaf && is_allowed_os_symlink_ancestor(&prefix) {
+            continue;
+        }
+        if std::fs::symlink_metadata(&prefix).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                format!("'{field}' must not traverse symlinks"),
+            ));
+        }
     }
     let out = normalized.to_string_lossy().into_owned();
     if out.is_empty() {
@@ -232,6 +562,23 @@ pub(crate) fn validate_canonical_abs_path(
         ));
     }
     Ok(out)
+}
+
+#[cfg(target_os = "macos")]
+fn is_allowed_os_symlink_ancestor(path: &Path) -> bool {
+    let target = match std::fs::read_link(path) {
+        Ok(t) => t,
+        Err(_) => return false,
+    };
+    (path == Path::new("/var")
+        && (target == Path::new("private/var") || target == Path::new("/private/var")))
+        || (path == Path::new("/tmp")
+            && (target == Path::new("private/tmp") || target == Path::new("/private/tmp")))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_allowed_os_symlink_ancestor(_path: &Path) -> bool {
+    false
 }
 
 pub fn parse_csv_u64(raw: Option<&str>) -> std::result::Result<Option<Vec<u64>>, Response> {
@@ -609,6 +956,50 @@ pub async fn manual_import_post(
     if !check_arr_auth(&st.cfg, domain, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
+    if let Err(resp) = validate_manual_import_paths(&body) {
+        return resp;
+    }
+    let exec_items = if let Some(arr) = body.as_array() {
+        Some(arr.as_slice())
+    } else {
+        body.get("items")
+            .or_else(|| body.get("files"))
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+    };
+    if let Some(items) = exec_items {
+        let mut requested_ids: HashSet<&str> = HashSet::new();
+        for item in items {
+            if let Some(cid) = item
+                .get("catalog_item_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                requested_ids.insert(cid);
+            }
+        }
+        if !requested_ids.is_empty() {
+            match st.control.list_library(None).await {
+                Ok(library) => {
+                    let expected_kind = domain.media_kind();
+                    for cat in library {
+                        if requested_ids.contains(cat.id.as_str()) && cat.kind != expected_kind {
+                            return json_err(
+                                StatusCode::FORBIDDEN,
+                                format!(
+                                    "catalog item '{}' belongs to {:?}, not {:?}",
+                                    cat.id, cat.kind, expected_kind
+                                ),
+                            );
+                        }
+                    }
+                }
+                Err(e) if e.is_module_unavailable() => {}
+                Err(e) => return monarr_err_response(&e),
+            }
+        }
+    }
     match st.control.manual_import_execute(body).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => monarr_err_response(&e),
@@ -700,12 +1091,14 @@ pub(crate) async fn health_list(
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
                     if circuit_open || last_err.is_some() || failures > 0 {
-                        let name = idx
-                            .get("name")
-                            .or_else(|| idx.get("id"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown");
-                        let detail = last_err.unwrap_or("circuit breaker open");
+                        let name = redact_multiline_log_text(
+                            idx.get("name")
+                                .or_else(|| idx.get("id"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown"),
+                        );
+                        let detail =
+                            redact_multiline_log_text(last_err.unwrap_or("circuit breaker open"));
                         warnings.push(json!({
                             "source": "IndexerStatusCheck",
                             "type": if circuit_open { "error" } else { "warning" },
@@ -721,7 +1114,7 @@ pub(crate) async fn health_list(
             warnings.push(json!({
                 "source": "IndexerStatusCheck",
                 "type": "error",
-                "message": format!("Failed to query indexers: {e}"),
+                "message": redact_multiline_log_text(&format!("Failed to query indexers: {e}")),
                 "wikiUrl": "",
             }));
         }
@@ -763,7 +1156,7 @@ pub(crate) async fn health_list(
             warnings.push(json!({
                 "source": "SystemHealthCheck",
                 "type": "error",
-                "message": format!("System status check failed: {e}"),
+                "message": redact_multiline_log_text(&format!("System status check failed: {e}")),
                 "wikiUrl": "",
             }));
         }
@@ -947,6 +1340,49 @@ pub async fn config_naming_get(
     Json(out).into_response()
 }
 
+fn validate_naming_object_fields(
+    obj: &serde_json::Map<String, Value>,
+    bool_keys: &[&str],
+    str_keys: &[&str],
+    enum_keys: &[&str],
+) -> std::result::Result<(), Response> {
+    let mut matched = 0usize;
+    for (k, v) in obj {
+        if bool_keys.contains(&k.as_str()) {
+            matched += 1;
+            if !v.is_boolean() {
+                return Err(json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("naming config field '{k}' must be a boolean"),
+                ));
+            }
+        } else if str_keys.contains(&k.as_str()) {
+            matched += 1;
+            if !v.is_string() {
+                return Err(json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("naming config field '{k}' must be a string"),
+                ));
+            }
+        } else if enum_keys.contains(&k.as_str()) {
+            matched += 1;
+            if !(v.is_string() || v.is_u64()) {
+                return Err(json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("naming config field '{k}' must be a string or integer"),
+                ));
+            }
+        }
+    }
+    if matched == 0 {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "naming config payload contains no recognized naming fields",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn config_naming_put(
     st: WebAppState,
     domain: ArrCompatDomain,
@@ -957,28 +1393,107 @@ pub async fn config_naming_put(
     if !check_arr_auth(&st.cfg, domain, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    if !body.is_object() {
+    let Some(obj) = body.as_object() else {
         return json_err(
             StatusCode::BAD_REQUEST,
             "naming config body must be a JSON object",
         );
-    }
+    };
     let (normalized_store, arr_resp) = match domain {
         ArrCompatDomain::Sonarr => {
-            let cfg = serde_json::from_value::<SonarrNamingConfig>(body.clone())
+            if let Err(resp) = validate_naming_object_fields(
+                obj,
+                &[
+                    "renameEpisodes",
+                    "rename_episodes",
+                    "replaceIllegalCharacters",
+                    "replace_illegal_characters",
+                ],
+                &[
+                    "customColonReplacementFormat",
+                    "custom_colon_replacement_format",
+                    "standardEpisodeFormat",
+                    "standard_episode_format",
+                    "dailyEpisodeFormat",
+                    "daily_episode_format",
+                    "animeEpisodeFormat",
+                    "anime_episode_format",
+                    "seriesFolderFormat",
+                    "series_folder_format",
+                    "seasonFolderFormat",
+                    "season_folder_format",
+                    "specialsFolderFormat",
+                    "specials_folder_format",
+                ],
+                &[
+                    "colonReplacementFormat",
+                    "colon_replacement_format",
+                    "multiEpisodeStyle",
+                    "multi_episode_style",
+                ],
+            ) {
+                return resp;
+            }
+            let Some(cfg) = serde_json::from_value::<SonarrNamingConfig>(body.clone())
                 .ok()
                 .or_else(|| SonarrNamingConfig::from_arr_v3_json(&body))
-                .unwrap_or_default();
-            let store = serde_json::to_value(&cfg).unwrap_or_else(|_| body.clone());
+            else {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid Sonarr naming config payload",
+                );
+            };
+            let store = match serde_json::to_value(&cfg) {
+                Ok(v) => v,
+                Err(_) => {
+                    return json_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "failed to serialize naming config",
+                    );
+                }
+            };
             let resp = sonarr_naming_to_arr_v3(&cfg);
             (store, resp)
         }
         ArrCompatDomain::Radarr => {
-            let cfg = serde_json::from_value::<RadarrNamingConfig>(body.clone())
+            if let Err(resp) = validate_naming_object_fields(
+                obj,
+                &[
+                    "renameMovies",
+                    "rename_movies",
+                    "replaceIllegalCharacters",
+                    "replace_illegal_characters",
+                ],
+                &[
+                    "customColonReplacementFormat",
+                    "custom_colon_replacement_format",
+                    "standardMovieFormat",
+                    "standard_movie_format",
+                    "movieFolderFormat",
+                    "movie_folder_format",
+                ],
+                &["colonReplacementFormat", "colon_replacement_format"],
+            ) {
+                return resp;
+            }
+            let Some(cfg) = serde_json::from_value::<RadarrNamingConfig>(body.clone())
                 .ok()
                 .or_else(|| RadarrNamingConfig::from_arr_v3_json(&body))
-                .unwrap_or_default();
-            let store = serde_json::to_value(&cfg).unwrap_or_else(|_| body.clone());
+            else {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid Radarr naming config payload",
+                );
+            };
+            let store = match serde_json::to_value(&cfg) {
+                Ok(v) => v,
+                Err(_) => {
+                    return json_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "failed to serialize naming config",
+                    );
+                }
+            };
             let resp = radarr_naming_to_arr_v3(&cfg);
             (store, resp)
         }
@@ -999,7 +1514,17 @@ pub async fn config_host_get(
     headers: HeaderMap,
     q: ApiKeyQuery,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, domain, &headers, q.apikey.as_deref()) {
+    config_host_get_with_cfg(&st, &st.cfg, domain, headers, q).await
+}
+
+pub(crate) async fn config_host_get_with_cfg(
+    st: &WebAppState,
+    cfg: &WebConfig,
+    domain: ArrCompatDomain,
+    headers: HeaderMap,
+    q: ApiKeyQuery,
+) -> Response {
+    if !check_arr_auth(cfg, domain, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
     let cfg_val = st
@@ -1019,8 +1544,7 @@ pub async fn config_host_get(
             ArrCompatDomain::Sonarr => "Monarr (Sonarr Compat)".to_string(),
             ArrCompatDomain::Radarr => "Monarr (Radarr Compat)".to_string(),
         });
-    let (bind_addr, port) = st
-        .cfg
+    let (bind_addr, port) = cfg
         .bind_addr
         .rsplit_once(':')
         .map(|(h, p)| {
@@ -1030,8 +1554,8 @@ pub async fn config_host_get(
             )
         })
         .unwrap_or(("*", 8787));
-    let auth_method = derive_authentication_mode(&st.cfg, domain);
-    let auth_required = if auth_method == "none" || st.cfg.auth_bypass_local_lan {
+    let auth_method = derive_authentication_mode(cfg, domain);
+    let auth_required = if auth_method == "none" || cfg.auth_bypass_local_lan {
         "disabledForLocalAddresses"
     } else {
         "enabled"
@@ -1523,7 +2047,7 @@ pub(crate) async fn queue_grab_by_id(
     if id == 0 {
         return json_err(StatusCode::BAD_REQUEST, "invalid queue item id");
     }
-    if let Ok(status_val) = cache.get_status_value(&st).await {
+    if let Ok(status_val) = st.control.status_json().await {
         if status_val
             .get("runtime_mutations_locked")
             .and_then(Value::as_bool)
@@ -1640,5 +2164,121 @@ mod tests {
         assert_eq!(format_items[0]["format"], 17);
         assert_eq!(format_items[0]["name"], "DV HDR10");
         assert_eq!(format_items[0]["score"], 1500);
+    }
+
+    #[tokio::test]
+    async fn read_log_tail_bounded_reads_only_trailing_bytes() {
+        let path = std::env::temp_dir().join(format!("monarr-tail-{}.log", uuid::Uuid::new_v4()));
+        let payload = format!("{}TAIL_MARKER", "A".repeat(4096));
+        std::fs::write(&path, payload.as_bytes()).unwrap();
+        let tail = read_log_tail_bounded(path.clone(), 64).await.unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(tail.len(), 64);
+        assert!(String::from_utf8_lossy(&tail).ends_with("TAIL_MARKER"));
+        assert!(String::from_utf8_lossy(&tail).starts_with('A'));
+    }
+
+    #[test]
+    fn candidate_handle_cache_redacts_secrets_and_enforces_scope() {
+        let raw = json!({
+            "id": "rel-1",
+            "title": "Movie.2026.1080p",
+            "download_url": "https://tracker.example/dl?passkey=SECRET123&apikey=KEY456"
+        });
+        let handle = store_candidate_handle(ArrCompatDomain::Radarr, "item-a", raw.clone());
+        let redacted = redact_candidate_for_response(&raw, &handle);
+        let serialized = serde_json::to_string(&redacted).unwrap();
+        assert!(!serialized.contains("SECRET123"));
+        assert!(!serialized.contains("KEY456"));
+        assert_eq!(redacted["candidate_handle"], handle);
+        assert_eq!(redacted["download_url"], "[REDACTED]");
+        assert_eq!(
+            resolve_candidate_handle(&handle, ArrCompatDomain::Radarr, "item-a"),
+            Some(raw)
+        );
+        assert!(resolve_candidate_handle(&handle, ArrCompatDomain::Sonarr, "item-a").is_none());
+        assert!(resolve_candidate_handle(&handle, ArrCompatDomain::Radarr, "item-b").is_none());
+    }
+
+    #[test]
+    fn infra_write_auth_blocks_scoped_compat_key_when_main_token_differs() {
+        let cfg = WebConfig {
+            auth_token: Some(monarr_core::SecretString::new("admin-secret")),
+            sonarr_compat_api_key: Some(monarr_core::SecretString::new("sonarr-scoped")),
+            ..Default::default()
+        };
+        let mut scoped_headers = HeaderMap::new();
+        scoped_headers.insert("x-api-key", "sonarr-scoped".parse().unwrap());
+        let err = check_arr_infra_write_auth(&cfg, ArrCompatDomain::Sonarr, &scoped_headers, None)
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+
+        let mut admin_headers = HeaderMap::new();
+        admin_headers.insert("x-api-key", "admin-secret".parse().unwrap());
+        assert!(
+            check_arr_infra_write_auth(&cfg, ArrCompatDomain::Sonarr, &admin_headers, None).is_ok()
+        );
+    }
+
+    #[test]
+    fn download_client_host_and_url_base_reject_injection() {
+        assert!(validate_download_client_host_and_base("user@evil.example", "").is_err());
+        assert!(validate_download_client_host_and_base("host?x=1", "").is_err());
+        assert!(validate_download_client_host_and_base("host#frag", "").is_err());
+        assert!(validate_download_client_host_and_base("127.0.0.1", "/ok/../bad").is_err());
+        assert!(validate_download_client_host_and_base("127.0.0.1", "/ok?a=1").is_err());
+        assert_eq!(
+            validate_download_client_host_and_base("[::1]", "qbit/").unwrap(),
+            "/qbit"
+        );
+    }
+
+    #[test]
+    fn manual_import_path_validator_checks_items_container() {
+        let bad = json!({ "items": [{ "path": "/media/../etc/passwd" }] });
+        assert_eq!(
+            validate_manual_import_paths(&bad).unwrap_err().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn naming_field_validation_rejects_empty_and_wrong_types() {
+        let empty = serde_json::Map::new();
+        assert_eq!(
+            validate_naming_object_fields(&empty, &["renameEpisodes"], &[], &[])
+                .unwrap_err()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let bad_type = json!({ "renameEpisodes": "yes" })
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            validate_naming_object_fields(&bad_type, &["renameEpisodes"], &[], &[])
+                .unwrap_err()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let good = json!({ "renameEpisodes": true })
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(validate_naming_object_fields(&good, &["renameEpisodes"], &[], &[]).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_canonical_abs_path_rejects_ancestor_symlink() {
+        let base = std::env::temp_dir().join(format!("monarr-symanc-{}", uuid::Uuid::new_v4()));
+        let real_dir = base.join("real");
+        let link_dir = base.join("link");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        let nested = link_dir.join("child.mkv");
+        let res = validate_canonical_abs_path(&nested.to_string_lossy(), "path");
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(res.unwrap_err().status(), StatusCode::BAD_REQUEST);
     }
 }

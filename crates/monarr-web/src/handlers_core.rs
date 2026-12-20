@@ -106,8 +106,55 @@ pub(crate) async fn favicon_svg() -> Response {
         .into_response()
 }
 
+const REQUESTS_ICON_192_PNG: &[u8] = include_bytes!("../../../site/assets/brand/icon-192.png");
+const REQUESTS_ICON_512_PNG: &[u8] = include_bytes!("../../../site/assets/brand/icon-512.png");
+const REQUESTS_APPLE_TOUCH_PNG: &[u8] =
+    include_bytes!("../../../site/assets/brand/apple-touch-icon.png");
+
+const REQUESTS_SW_JS: &str = r#"const CACHE_NAME = 'monarr-requests-v1';
+const OFFLINE_SHELL = [
+  '/requests',
+  '/requests/manifest.webmanifest',
+  '/requests/icon-192.png',
+  '/requests/icon-512.png',
+  '/requests/apple-touch-icon.png'
+];
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(OFFLINE_SHELL)).catch(() => {})
+  );
+  self.skipWaiting();
+});
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+    )
+  );
+  self.clients.claim();
+});
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith('/api/')) return;
+  if (req.mode === 'navigate' && url.pathname.startsWith('/requests')) {
+    event.respondWith(
+      fetch(req).catch(() => caches.match('/requests'))
+    );
+    return;
+  }
+  if (url.pathname.startsWith('/requests/')) {
+    event.respondWith(
+      caches.match(req).then((cached) => cached || fetch(req))
+    );
+  }
+});
+"#;
+
 pub(crate) async fn manifest_webmanifest() -> Response {
-    const MANIFEST_JSON: &str = r##"{"name":"Monarr","short_name":"Monarr","start_url":"/requests","scope":"/","display":"standalone","theme_color":"#0f141e","background_color":"#0f141e","icons":[{"src":"/favicon.ico","sizes":"any","type":"image/svg+xml"}]}"##;
+    const MANIFEST_JSON: &str = r##"{"name":"Monarr","short_name":"Monarr","start_url":"/requests","scope":"/requests","display":"standalone","theme_color":"#0f141e","background_color":"#0f141e","icons":[{"src":"/requests/icon-192.png","sizes":"192x192","type":"image/png"},{"src":"/requests/icon-512.png","sizes":"512x512","type":"image/png"},{"src":"/favicon.ico","sizes":"any","type":"image/svg+xml"}]}"##;
     (
         StatusCode::OK,
         [
@@ -118,6 +165,77 @@ pub(crate) async fn manifest_webmanifest() -> Response {
             (header::CACHE_CONTROL, "public, max-age=86400"),
         ],
         MANIFEST_JSON,
+    )
+        .into_response()
+}
+
+pub(crate) async fn requests_manifest_webmanifest() -> Response {
+    const REQUESTS_MANIFEST_JSON: &str = r##"{"id":"/requests","name":"Monarr Requests","short_name":"Requests","start_url":"/requests","scope":"/requests","display":"standalone","theme_color":"#0f141e","background_color":"#0f141e","icons":[{"src":"/requests/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any maskable"},{"src":"/requests/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any maskable"},{"src":"/requests/apple-touch-icon.png","sizes":"180x180","type":"image/png"}]}"##;
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/manifest+json; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        REQUESTS_MANIFEST_JSON,
+    )
+        .into_response()
+}
+
+pub(crate) async fn requests_sw_js() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-cache"),
+            (
+                header::HeaderName::from_static("service-worker-allowed"),
+                "/requests",
+            ),
+        ],
+        REQUESTS_SW_JS,
+    )
+        .into_response()
+}
+
+pub(crate) async fn requests_icon_192_png() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        Bytes::from_static(REQUESTS_ICON_192_PNG),
+    )
+        .into_response()
+}
+
+pub(crate) async fn requests_icon_512_png() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        Bytes::from_static(REQUESTS_ICON_512_PNG),
+    )
+        .into_response()
+}
+
+pub(crate) async fn requests_apple_touch_icon_png() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        Bytes::from_static(REQUESTS_APPLE_TOUCH_PNG),
     )
         .into_response()
 }
@@ -143,53 +261,68 @@ pub(crate) async fn index_html(
     )
 }
 
-pub(crate) async fn asset_monarr_ui_css(headers: HeaderMap) -> Response {
-    assets::serve_precompressed_asset(
+pub(crate) async fn asset_monarr_ui_css(
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<assets::AssetVersionQuery>,
+) -> Response {
+    assets::serve_versioned_asset(
         &headers,
+        &q,
         assets::MONARR_UI_CSS_GZ,
         "text/css; charset=utf-8",
         assets::MONARR_UI_CSS_ETAG,
-        "public, max-age=31536000, immutable",
     )
 }
 
-pub(crate) async fn asset_monarr_ui_js(headers: HeaderMap) -> Response {
-    assets::serve_precompressed_asset(
+pub(crate) async fn asset_monarr_ui_js(
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<assets::AssetVersionQuery>,
+) -> Response {
+    assets::serve_versioned_asset(
         &headers,
+        &q,
         assets::MONARR_UI_JS_GZ,
         "application/javascript; charset=utf-8",
         assets::MONARR_UI_JS_ETAG,
-        "public, max-age=31536000, immutable",
     )
 }
 
-pub(crate) async fn asset_monarr_ui_wasm(headers: HeaderMap) -> Response {
-    assets::serve_precompressed_asset(
+pub(crate) async fn asset_monarr_ui_wasm(
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<assets::AssetVersionQuery>,
+) -> Response {
+    assets::serve_versioned_asset(
         &headers,
+        &q,
         assets::MONARR_UI_WASM_GZ,
         "application/wasm",
         assets::MONARR_UI_WASM_ETAG,
-        "public, max-age=31536000, immutable",
     )
 }
 
-pub(crate) async fn asset_monarr_admin_wasm(headers: HeaderMap) -> Response {
-    assets::serve_precompressed_asset(
+pub(crate) async fn asset_monarr_admin_wasm(
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<assets::AssetVersionQuery>,
+) -> Response {
+    assets::serve_versioned_asset(
         &headers,
+        &q,
         assets::MONARR_ADMIN_WASM_GZ,
         "application/wasm",
         assets::MONARR_ADMIN_WASM_ETAG,
-        "public, max-age=31536000, immutable",
     )
 }
 
-pub(crate) async fn asset_monarr_boot_js(headers: HeaderMap) -> Response {
-    assets::serve_precompressed_asset(
+pub(crate) async fn asset_monarr_boot_js(
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<assets::AssetVersionQuery>,
+) -> Response {
+    assets::serve_versioned_asset(
         &headers,
+        &q,
         assets::MONARR_BOOT_JS_GZ,
         "application/javascript; charset=utf-8",
         assets::MONARR_BOOT_JS_ETAG,
-        "public, max-age=31536000, immutable",
     )
 }
 
@@ -926,6 +1059,10 @@ mod metrics_tests {
     impl ControlPlane for MockMetricsControl {
         async fn status_json(&self) -> Result<Value> {
             Ok(json!({ "ok": true }))
+        }
+
+        async fn seerr_auth_check(&self) -> Result<Value> {
+            Ok(json!({ "users_total": 0, "admins_total": 0, "setup_required": true }))
         }
 
         async fn list_modules(&self) -> Vec<ModuleDescriptor> {

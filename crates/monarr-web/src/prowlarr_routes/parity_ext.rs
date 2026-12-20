@@ -7,7 +7,6 @@ use super::compat_bulk::{
 };
 use super::*;
 use axum::body::Bytes;
-use monarr_core::redact_audit_detail;
 use monarr_core::secret::redact_json_secrets;
 use std::path::{Component, Path, PathBuf};
 
@@ -1566,24 +1565,20 @@ async fn allowed_prowlarr_fs_roots(st: &WebAppState) -> Vec<PathBuf> {
                 }
             }
         }
-        if let Some(data_dir) = cfg_val
-            .pointer("/general/data_dir")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            raw_roots.push(PathBuf::from(data_dir));
-        }
     }
-    let mut canonical = Vec::new();
-    for r in raw_roots {
-        if let Ok(c) = std::fs::canonicalize(&r) {
-            if !canonical.contains(&c) {
-                canonical.push(c);
+    tokio::task::spawn_blocking(move || {
+        let mut canonical = Vec::new();
+        for r in raw_roots {
+            if let Ok(c) = std::fs::canonicalize(&r) {
+                if !canonical.contains(&c) {
+                    canonical.push(c);
+                }
             }
         }
-    }
-    canonical
+        canonical
+    })
+    .await
+    .unwrap_or_default()
 }
 
 fn resolve_confined_prowlarr_path(
@@ -1666,7 +1661,67 @@ pub(super) async fn prowlarr_filesystem_browse(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    if !canonical.is_dir() {
+    let canonical_for_walk = canonical.clone();
+    let roots_for_walk = roots.clone();
+    let include_files = q.include_files;
+    let (is_dir, directories, files) = match tokio::task::spawn_blocking(move || {
+        if !canonical_for_walk.is_dir() {
+            return (false, Vec::new(), Vec::new());
+        }
+        let mut directories = Vec::new();
+        let mut files = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&canonical_for_walk) {
+            for entry in rd.flatten().take(MAX_FS_ENTRIES) {
+                let entry_path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                // Reject symlinks escaping allowed roots.
+                let Ok(canon_entry) = std::fs::canonicalize(&entry_path) else {
+                    continue;
+                };
+                if !roots_for_walk.iter().any(|r| canon_entry.starts_with(r)) {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339());
+                if meta.is_dir() {
+                    directories.push(json!({
+                        "type": "folder",
+                        "name": name,
+                        "path": canon_entry.to_string_lossy(),
+                        "lastModified": modified
+                    }));
+                } else if include_files && meta.is_file() {
+                    files.push(json!({
+                        "type": "file",
+                        "name": name,
+                        "path": canon_entry.to_string_lossy(),
+                        "size": meta.len(),
+                        "lastModified": modified
+                    }));
+                }
+            }
+        }
+        (true, directories, files)
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => {
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "filesystem browse failed",
+            )
+        }
+    };
+    if !is_dir {
         return json_err(StatusCode::BAD_REQUEST, "path is not a directory");
     }
     let parent = canonical
@@ -1674,44 +1729,6 @@ pub(super) async fn prowlarr_filesystem_browse(
         .filter(|p| roots.iter().any(|r| p.starts_with(r)))
         .map(|p| json!(p.to_string_lossy()))
         .unwrap_or(Value::Null);
-    let mut directories = Vec::new();
-    let mut files = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&canonical) {
-        for entry in rd.flatten().take(MAX_FS_ENTRIES) {
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            let entry_path = entry.path();
-            // Reject symlinks escaping allowed roots.
-            let Ok(canon_entry) = std::fs::canonicalize(&entry_path) else {
-                continue;
-            };
-            if !roots.iter().any(|r| canon_entry.starts_with(r)) {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            let modified = meta
-                .modified()
-                .ok()
-                .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339());
-            if meta.is_dir() {
-                directories.push(json!({
-                    "type": "folder",
-                    "name": name,
-                    "path": canon_entry.to_string_lossy(),
-                    "lastModified": modified
-                }));
-            } else if q.include_files && meta.is_file() {
-                files.push(json!({
-                    "type": "file",
-                    "name": name,
-                    "path": canon_entry.to_string_lossy(),
-                    "size": meta.len(),
-                    "lastModified": modified
-                }));
-            }
-        }
-    }
     Json(json!({
         "parent": parent,
         "directories": directories,
@@ -1795,7 +1812,7 @@ pub(super) async fn prowlarr_log_list(
                 "time": cmd.get("ended").and_then(Value::as_str).unwrap_or_default(),
                 "level": "info",
                 "logger": cmd.get("name").and_then(Value::as_str).unwrap_or("ProwlarrCompat"),
-                "message": redact_audit_detail(&redact_url_secrets(msg))
+                "message": crate::arr_compat::redact_multiline_log_text(msg)
             })
         })
         .collect();
@@ -1814,26 +1831,32 @@ async fn list_confined_log_files(st: &WebAppState, update_only: bool) -> Respons
     let Some(log_dir) = resolve_prowlarr_log_dir(st).await else {
         return Json(json!([])).into_response();
     };
-    let mut entries: Vec<(std::time::SystemTime, String)> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&log_dir) {
-        for entry in rd.flatten().take(200) {
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if !meta.file_type().is_file() {
-                continue;
+    let mut entries: Vec<(std::time::SystemTime, String)> =
+        tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&log_dir) {
+                for entry in rd.flatten().take(200) {
+                    let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                        continue;
+                    };
+                    if !meta.file_type().is_file() {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if !name.ends_with(".log") {
+                        continue;
+                    }
+                    if update_only && !name.to_ascii_lowercase().contains("update") {
+                        continue;
+                    }
+                    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    out.push((mtime, name));
+                }
             }
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !name.ends_with(".log") {
-                continue;
-            }
-            if update_only && !name.to_ascii_lowercase().contains("update") {
-                continue;
-            }
-            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-            entries.push((mtime, name));
-        }
-    }
+            out
+        })
+        .await
+        .unwrap_or_default();
     entries.sort_by(|a, b| b.0.cmp(&a.0));
     let prefix = if update_only {
         "/prowlarr/api/v1/log/file/update"
@@ -1895,15 +1918,11 @@ async fn read_confined_log_file(st: &WebAppState, filename: &str, update_only: b
     if !canonical.starts_with(&log_dir) {
         return json_err(StatusCode::FORBIDDEN, "log file path escapes log directory");
     }
-    let Ok(raw_bytes) = std::fs::read(&canonical) else {
+    let Ok(raw_bytes) = crate::arr_compat::read_log_tail_bounded(canonical, MAX_LOG_BYTES).await
+    else {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, "failed to read log file");
     };
-    let slice = if raw_bytes.len() > MAX_LOG_BYTES {
-        &raw_bytes[raw_bytes.len() - MAX_LOG_BYTES..]
-    } else {
-        &raw_bytes[..]
-    };
-    let text = redact_audit_detail(&redact_url_secrets(&String::from_utf8_lossy(slice)));
+    let text = crate::arr_compat::redact_multiline_log_text(&String::from_utf8_lossy(&raw_bytes));
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -2562,6 +2581,7 @@ mod tests {
     fn prowlarr_app(ctrl: Arc<ExtMockControl>) -> Router {
         let cfg = WebConfig {
             auth_token: Some(SecretString::new("ext-key")),
+            enable_torznab_proxy: true,
             ..Default::default()
         };
         let state = WebAppState {
@@ -2571,6 +2591,7 @@ mod tests {
             events: EventBus::new(16),
         };
         prowlarr_router()
+            .merge(torznab_router())
             .with_state(state)
             .layer(Extension(crate::EffectiveWebConfig(cfg.into())))
     }
@@ -2900,7 +2921,7 @@ mod tests {
         std::fs::create_dir_all(&logs).unwrap();
         std::fs::write(
             logs.join("monarr.log"),
-            "INFO fetched https://tracker.example/dl?passkey=topsecret123&apikey=abc999\n",
+            "INFO started\nAuthorization: Bearer tok123\nurl=\"https://user:pass@tracker.example/dl?passkey=topsecret123&apikey=abc999\"\n",
         )
         .unwrap();
 
@@ -2928,6 +2949,19 @@ mod tests {
         )
         .await;
         assert_eq!(st_etc_t, StatusCode::FORBIDDEN);
+
+        // COMPAT-P1-12: general.data_dir must never be exposed via filesystem browse.
+        let encoded_data_dir =
+            url::form_urlencoded::byte_serialize(base.to_string_lossy().as_bytes())
+                .collect::<String>();
+        let (st_data, _) = call_json(
+            Arc::clone(&ctrl),
+            "GET",
+            &format!("/prowlarr/api/v1/filesystem?path={encoded_data_dir}&includeFiles=true"),
+            None,
+        )
+        .await;
+        assert_eq!(st_data, StatusCode::FORBIDDEN);
 
         // Allowed root succeeds.
         let encoded_media =
@@ -2961,8 +2995,12 @@ mod tests {
                 .to_vec(),
         )
         .unwrap();
+        assert!(text.contains("INFO started"));
+        assert!(!text.contains("[REDACTED_URL]"));
+        assert!(!text.contains("tok123"));
         assert!(!text.contains("topsecret123"));
         assert!(!text.contains("abc999"));
+        assert!(!text.contains("user:pass@"));
 
         let (st_bad_log, _) = call_json(
             Arc::clone(&ctrl),

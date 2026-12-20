@@ -1,10 +1,10 @@
 use crate::McpServer;
 use base64::Engine as _;
 use monarr_core::{
-    is_valid_qbit_api_key, is_valid_share_limit_action, is_valid_share_limits_mode,
-    AddTransferRequest, CatalogItem, DeletePolicy, MediaKind, ModuleId, MonarrError,
-    QbitBatchTransferAction, QbitCategoryOptions, QbitQueuePriorityAction, Result, SearchQuery,
-    TransferAction, TransferContentLayout, TransferSource, TransferState,
+    is_valid_share_limit_action, is_valid_share_limits_mode, AddTransferRequest, CatalogItem,
+    DeletePolicy, MediaKind, ModuleId, MonarrError, QbitBatchTransferAction, QbitCategoryOptions,
+    QbitQueuePriorityAction, Result, SearchQuery, TransferAction, TransferContentLayout,
+    TransferSource, TransferState,
 };
 use monarr_scoring::{
     builtin_trash_custom_formats, evaluate_candidate_canonical, evaluate_download_decision,
@@ -18,7 +18,11 @@ use serde_json::{json, Value};
 impl McpServer {
     pub(crate) async fn dispatch_tool(&self, name: &str, args: Value) -> Result<Value> {
         match name {
-            "monarr_status" => self.control.status_json().await,
+            "monarr_status" => {
+                let mut res = self.control.status_json().await?;
+                crate::ensure_observed_at(&mut res);
+                Ok(self.fence_payload_live(res).await)
+            }
             "monarr_operations" => self.list_operations(args).await,
             "monarr_query" => self.run_operation(name, args, false).await,
             "monarr_action" => self.run_operation(name, args, true).await,
@@ -44,9 +48,19 @@ impl McpServer {
                     .and_then(|v| v.as_bool())
                     .ok_or_else(|| MonarrError::Parse("missing 'enabled' boolean".into()))?;
                 let action_desc = format!("toggle:{mod_str}={enabled}");
-                self.check_read_only(name, &action_desc).await?;
                 let id = ModuleId::parse(mod_str)
                     .ok_or_else(|| MonarrError::Parse(format!("unknown module '{mod_str}'")))?;
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to toggle this module.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
                 match self.control.toggle_module(id, enabled).await {
                     Ok(desc) => {
                         self.audit(name, &action_desc, false, true, "ok", "module toggled")
@@ -110,7 +124,10 @@ impl McpServer {
                     }
                 }
             }
-            "monarr_indexer_list" => self.control.list_indexers().await,
+            "monarr_indexer_list" => {
+                let res = self.control.list_indexers().await?;
+                Ok(self.fence_payload_live(res).await)
+            }
             "monarr_indexer_test" => {
                 self.check_read_only(name, "indexer_test").await?;
                 let id = crate::diagnostics::indexer_id(&args)?;
@@ -459,32 +476,37 @@ impl McpServer {
                         )
                         .await?
                     {
-                        let reviewed_plan = self
-                            .control
-                            .control_transfer_reviewed(
-                                hash,
-                                policy,
-                                Some(true),
-                                &principal,
-                                None,
-                                None,
-                                None,
-                            )
-                            .await;
-                        let target_ctx = self.build_remove_preview_context(hash).await;
                         if let Some(obj) = preview.as_object_mut() {
                             obj.insert("delete_policy".into(), json!(policy));
                             obj.insert("principal".into(), json!(principal));
-                            if let Ok(plan) = reviewed_plan {
+                        }
+                        if preview.get("confirm_token").is_some() {
+                            let plan = self
+                                .control
+                                .control_transfer_reviewed(
+                                    hash,
+                                    policy,
+                                    Some(true),
+                                    &principal,
+                                    None,
+                                    None,
+                                    None,
+                                )
+                                .await
+                                .inspect_err(|_| {
+                                    self.revoke_preview_confirm_token(&preview);
+                                })?;
+                            let target_ctx = self.build_remove_preview_context(hash).await;
+                            if let Some(obj) = preview.as_object_mut() {
                                 self.bind_preview_review_digest(obj, &plan);
                                 obj.insert(
                                     "reviewed_plan".into(),
                                     self.fence_payload_live(plan).await,
                                 );
-                            }
-                            if let Some(ctx) = target_ctx {
-                                self.bind_preview_review_digest(obj, &ctx);
-                                obj.insert("target".into(), ctx);
+                                if let Some(ctx) = target_ctx {
+                                    self.bind_preview_review_digest(obj, &ctx);
+                                    obj.insert("target".into(), ctx);
+                                }
                             }
                         }
                         return Ok(preview);
@@ -625,14 +647,21 @@ impl McpServer {
                         )
                         .await?
                     {
-                        let dry_req = json!({
-                            "hashes": hashes,
-                            "instance_id": instance_id,
-                            "action": action_json,
-                            "dry_run": true,
-                            "principal": principal,
-                        });
-                        if let Ok(plan) = self.control.transfer_batch_control(dry_req).await {
+                        if preview.get("confirm_token").is_some() {
+                            let dry_req = json!({
+                                "hashes": hashes,
+                                "instance_id": instance_id,
+                                "action": action_json,
+                                "dry_run": true,
+                                "principal": principal,
+                            });
+                            let plan = self
+                                .control
+                                .transfer_batch_control(dry_req)
+                                .await
+                                .inspect_err(|_| {
+                                    self.revoke_preview_confirm_token(&preview);
+                                })?;
                             if let Some(obj) = preview.as_object_mut() {
                                 self.bind_preview_review_digest(obj, &plan);
                                 obj.insert("principal".into(), json!(principal));
@@ -676,19 +705,32 @@ impl McpServer {
                 Ok(self.fence_payload_live(detail).await)
             }
             "monarr_transfer_bind" => {
-                self.check_read_only(name, "transfer_bind").await?;
                 let hash = args
                     .get("info_hash")
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| MonarrError::Parse("missing 'info_hash'".into()))?;
-                self.verify_transfer_hashes_in_roots(&[hash]).await?;
-                let res = self.control.bind_transfer_files(hash, args.clone()).await?;
-                self.audit(name, hash, false, true, "ok", "bound transfer file slots")
+                    .ok_or_else(|| MonarrError::Parse("missing 'info_hash'".into()))?
+                    .to_string();
+                self.verify_transfer_hashes_in_roots(&[&hash]).await?;
+                let req = strip_confirm_token(&args);
+                let digest = monarr_core::compute_policy_digest(&req.to_string(), None);
+                let action_desc = format!("transfer_bind:{hash}:{digest}");
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to bind transfer file slots.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
+                let res = self.control.bind_transfer_files(&hash, req).await?;
+                self.audit(name, &hash, false, true, "ok", "bound transfer file slots")
                     .await;
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_node_priority" => {
-                self.check_read_only(name, "node_priority").await?;
                 let item_id = args
                     .get("item_id")
                     .and_then(|v| v.as_str())
@@ -705,6 +747,18 @@ impl McpServer {
                             "missing or invalid 'priority' (expected 0/1/6/7 or skip/normal/high/maximal)".into(),
                         )
                     })?;
+                let action_desc = format!("node_priority:{item_id}:{node_id}:{}", prio.as_u8());
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to update node file priority.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
                 let res = self
                     .control
                     .set_library_node_priority(item_id, node_id, prio.as_u8())
@@ -728,10 +782,16 @@ impl McpServer {
                     .ok_or_else(|| MonarrError::Parse("missing 'info_hash'".into()))?
                     .to_string();
                 self.verify_transfer_hashes_in_roots(&[&hash]).await?;
-                let location = args.get("location").and_then(|v| v.as_str());
-                if let Some(loc) = location {
-                    validate_mcp_safe_path(loc, "location")?;
-                }
+                let location = match args.get("location") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(raw)) => {
+                        validate_mcp_safe_path(raw, "location")?;
+                        Some(raw.as_str())
+                    }
+                    Some(_) => {
+                        return Err(MonarrError::Parse("'location' must be a string".into()));
+                    }
+                };
                 let trackers = args.get("trackers").filter(|v| !v.is_null());
                 let parsed_file_prio = if let (Some(ids_v), Some(prio)) = (
                     args.get("file_ids"),
@@ -797,16 +857,13 @@ impl McpServer {
                     }
                 };
                 out.insert("steps".into(), Value::Object(steps));
-                Ok(Value::Object(out))
+                Ok(self.fence_payload_live(Value::Object(out)).await)
             }
             "monarr_transfer_limits" => self.transfer_settings(name, args).await,
             "monarr_transfer_route" => self.transfer_settings(name, args).await,
             "monarr_transfer_migrate" => {
                 crate::recovery::require_unrestricted_roots()?;
-                let dry_run = args
-                    .get("dry_run")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                let dry_run = parse_opt_bool(&args, "dry_run", true)?;
                 let mut req = args.clone();
                 if let Some(obj) = req.as_object_mut() {
                     obj.remove("confirm_token");
@@ -846,7 +903,9 @@ impl McpServer {
                     .await
             }
             "monarr_qbit_instances" => {
-                let res = self.control.qbit_instances_list().await?;
+                let mut res = self.control.qbit_instances_list().await?;
+                scrub_mcp_qbit_secrets(&mut res);
+                crate::ensure_observed_at(&mut res);
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_qbit_instance" => self.qbit_instance(args).await,
@@ -855,7 +914,7 @@ impl McpServer {
             "monarr_qbit_preferences_get" => self.qbit_preferences_get(args).await,
             "monarr_qbit_preferences_patch" => {
                 let id = req_str(&args, "instance_id")?;
-                let dry_run = parse_opt_bool(&args, "dry_run", false)?;
+                let dry_run = parse_opt_bool(&args, "dry_run", true)?;
                 let review = self.qbit_preferences_review(&args).await?;
                 if dry_run {
                     return Ok(self.fence_payload_live(review).await);
@@ -1100,10 +1159,8 @@ impl McpServer {
             "monarr_qbit_rename" => {
                 let info_hash = req_str(&args, "info_hash")?;
                 self.verify_transfer_hashes_in_roots(&[info_hash]).await?;
-                let kind = req_str(&args, "kind")?;
-                let action_desc = format!("qbit_rename:{kind}:{info_hash}");
-                self.check_read_only(name, &action_desc).await?;
-                let res = match kind.trim().to_ascii_lowercase().as_str() {
+                let kind = req_str(&args, "kind")?.trim().to_ascii_lowercase();
+                let (action_desc, new_name_opt, old_path_opt, new_path_opt) = match kind.as_str() {
                     "torrent" => {
                         let new_name = req_str_any(&args, &["new_name", "name"])?;
                         if new_name.chars().any(|c| c.is_control()) {
@@ -1111,25 +1168,29 @@ impl McpServer {
                                 "'new_name' contains forbidden control characters".into(),
                             ));
                         }
-                        self.control.transfer_rename(info_hash, new_name).await
+                        let digest = monarr_core::compute_policy_digest(new_name, None);
+                        (
+                            format!("qbit_rename:torrent:{info_hash}:{digest}"),
+                            Some(new_name),
+                            None,
+                            None,
+                        )
                     }
-                    "file" => {
+                    "file" | "folder" => {
                         let old_path = req_str(&args, "old_path")?;
                         let new_path = req_str(&args, "new_path")?;
                         validate_mcp_safe_path(old_path, "old_path")?;
                         validate_mcp_safe_path(new_path, "new_path")?;
-                        self.control
-                            .bt_rename_file(info_hash, old_path, new_path)
-                            .await
-                    }
-                    "folder" => {
-                        let old_path = req_str(&args, "old_path")?;
-                        let new_path = req_str(&args, "new_path")?;
-                        validate_mcp_safe_path(old_path, "old_path")?;
-                        validate_mcp_safe_path(new_path, "new_path")?;
-                        self.control
-                            .bt_rename_folder(info_hash, old_path, new_path)
-                            .await
+                        let digest = monarr_core::compute_policy_digest(
+                            &format!("{old_path}\0{new_path}"),
+                            None,
+                        );
+                        (
+                            format!("qbit_rename:{kind}:{info_hash}:{digest}"),
+                            None,
+                            Some(old_path),
+                            Some(new_path),
+                        )
                     }
                     other => {
                         return Err(MonarrError::Parse(format!(
@@ -1137,14 +1198,55 @@ impl McpServer {
                         )));
                     }
                 };
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to rename this torrent, file, or folder.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
+                let res = match kind.as_str() {
+                    "torrent" => {
+                        self.control
+                            .transfer_rename(info_hash, new_name_opt.unwrap_or_default())
+                            .await
+                    }
+                    "file" => {
+                        self.control
+                            .bt_rename_file(
+                                info_hash,
+                                old_path_opt.unwrap_or_default(),
+                                new_path_opt.unwrap_or_default(),
+                            )
+                            .await
+                    }
+                    "folder" => {
+                        self.control
+                            .bt_rename_folder(
+                                info_hash,
+                                old_path_opt.unwrap_or_default(),
+                                new_path_opt.unwrap_or_default(),
+                            )
+                            .await
+                    }
+                    _ => unreachable!(),
+                };
                 self.audit_and_fence(name, &action_desc, false, true, "renamed", res)
                     .await
             }
             "monarr_qbit_logs" => {
                 let instance_id = req_str(&args, "instance_id")?;
-                let kind = opt_str(&args, "kind")
-                    .unwrap_or("main")
-                    .to_ascii_lowercase();
+                let kind = match args.get("kind") {
+                    None | Some(Value::Null) => "main".to_string(),
+                    Some(Value::String(s)) => s.trim().to_ascii_lowercase(),
+                    Some(_) => {
+                        return Err(MonarrError::Parse("'kind' must be a string".into()));
+                    }
+                };
                 if !matches!(kind.as_str(), "main" | "peers") {
                     return Err(MonarrError::Parse(format!(
                         "invalid log kind '{kind}'; expected 'main' or 'peers'"
@@ -1152,10 +1254,11 @@ impl McpServer {
                 }
                 let last_known_id = args.get("last_known_id").and_then(Value::as_i64);
                 let limit = opt_usize(&args, "limit", 100).clamp(1, 250);
-                let res = self
+                let mut res = self
                     .control
                     .qbit_instance_logs(instance_id, &kind, last_known_id, limit)
                     .await?;
+                scrub_mcp_qbit_secrets(&mut res);
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_qbit_verify_paths" => {
@@ -1165,11 +1268,15 @@ impl McpServer {
             }
             "monarr_qbit_diagnose" => {
                 let instance_id = req_str(&args, "instance_id")?;
-                let res = self.control.qbit_instance_diagnose(instance_id).await?;
+                let mut res = self.control.qbit_instance_diagnose(instance_id).await?;
+                scrub_mcp_qbit_secrets(&mut res);
+                crate::ensure_observed_at(&mut res);
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_qbit_fleet_ip_audit" => {
-                let res = self.control.qbit_fleet_ip_audit().await?;
+                let mut res = self.control.qbit_fleet_ip_audit().await?;
+                scrub_mcp_qbit_secrets(&mut res);
+                crate::ensure_observed_at(&mut res);
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_qbit_session_control" => {
@@ -1181,7 +1288,17 @@ impl McpServer {
                     )));
                 }
                 let action_desc = format!("qbit_session_control:{instance_id}:{action}");
-                self.check_read_only(name, &action_desc).await?;
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to pause or resume the entire qBittorrent session.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
                 let res = self
                     .control
                     .qbit_session_control(instance_id, &action)
@@ -1191,32 +1308,56 @@ impl McpServer {
             }
             "monarr_qbit_db_health" => {
                 let instance_id = req_str(&args, "instance_id")?;
-                let res = self.control.qbit_db_health(instance_id).await?;
+                let mut res = self.control.qbit_db_health(instance_id).await?;
+                crate::ensure_observed_at(&mut res);
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_qbit_db_backup" => {
                 self.require_operator()?;
                 let instance_id = req_str(&args, "instance_id")?;
+                if args.get("backup_dir").is_some_and(|v| !v.is_null()) {
+                    return Err(MonarrError::Parse(
+                        "'backup_dir' is not supported by the runtime; pass 'output_path' with the full backup file path".into(),
+                    ));
+                }
                 let mut req_obj = serde_json::Map::new();
-                for field in ["output_path", "backup_dir", "dest_path"] {
-                    if let Some(p) = opt_str(&args, field) {
-                        validate_mcp_safe_path(p, field)?;
-                        req_obj.insert(field.to_string(), json!(p));
+                for field in ["output_path", "dest_path"] {
+                    match args.get(field) {
+                        None | Some(Value::Null) => {}
+                        Some(Value::String(p)) => {
+                            let trimmed = p.trim();
+                            if !trimmed.is_empty() {
+                                validate_mcp_safe_path(p, field)?;
+                                req_obj.insert(field.to_string(), json!(p));
+                            }
+                        }
+                        Some(_) => {
+                            return Err(MonarrError::Parse(format!("'{field}' must be a string")));
+                        }
                     }
                 }
-                let action_desc = format!("qbit_db_backup:{instance_id}");
-                self.check_read_only(name, &action_desc).await?;
-                let res = self
-                    .control
-                    .qbit_db_backup(instance_id, Value::Object(req_obj))
-                    .await;
+                let req_val = Value::Object(req_obj);
+                let digest = monarr_core::compute_policy_digest(&req_val.to_string(), None);
+                let action_desc = format!("qbit_db_backup:{instance_id}:{digest}");
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to create a hot torrents.db backup.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
+                let res = self.control.qbit_db_backup(instance_id, req_val).await;
                 self.audit_and_fence(name, &action_desc, false, true, "backed_up", res)
                     .await
             }
             "monarr_qbit_db_compact" => {
                 self.require_operator()?;
                 let instance_id = req_str(&args, "instance_id")?;
-                let dry_run = opt_bool(&args, "dry_run", true);
+                let dry_run = parse_opt_bool(&args, "dry_run", true)?;
                 let action_desc = format!("qbit_db_compact:{instance_id}");
                 if !dry_run {
                     self.check_read_only(name, &action_desc).await?;
@@ -1248,6 +1389,7 @@ impl McpServer {
                 let instance_id = req_str(&args, "instance_id")?;
                 let mut res = self.control.qbit_managed_status(instance_id).await?;
                 scrub_mcp_qbit_secrets(&mut res);
+                crate::ensure_observed_at(&mut res);
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_qbit_managed_action" => {
@@ -1284,7 +1426,7 @@ impl McpServer {
                         validate_mcp_safe_path(p, field)?;
                     }
                 }
-                let dry_run = opt_bool(&args, "dry_run", false);
+                let dry_run = parse_opt_bool(&args, "dry_run", true)?;
                 let is_mutating = action != "check_upgrade" && !dry_run;
                 let action_desc = format!(
                     "qbit_managed_action:{instance_id}:{action}:{}:{}",
@@ -1339,7 +1481,13 @@ impl McpServer {
                         Ok(self.fence_payload_live(res).await)
                     }
                     "enable" | "disable" | "set_dry_run" | "step" | "apply" | "rollback" | "abandon" => {
-                        let dry_run_opt = args.get("dry_run").and_then(Value::as_bool);
+                        let dry_run_opt = match args.get("dry_run") {
+                            None | Some(Value::Null) => None,
+                            Some(Value::Bool(b)) => Some(*b),
+                            Some(_) => {
+                                return Err(MonarrError::Parse("'dry_run' must be a boolean".into()));
+                            }
+                        };
                         let needs_confirmation = matches!(action.as_str(), "apply" | "step" | "rollback" | "abandon");
                         let preview_only = needs_confirmation && dry_run_opt == Some(true);
                         let action_desc = format!(
@@ -1389,17 +1537,29 @@ impl McpServer {
             "monarr_qbit_create_torrent" => {
                 let source_path = req_str(&args, "source_path")?;
                 validate_mcp_safe_path(source_path, "source_path")?;
-                let mode = opt_str(&args, "mode")
-                    .unwrap_or("remote")
-                    .to_ascii_lowercase();
+                let mode = match args.get("mode") {
+                    None | Some(Value::Null) => "remote".to_string(),
+                    Some(Value::String(s)) => s.trim().to_ascii_lowercase(),
+                    Some(_) => {
+                        return Err(MonarrError::Parse("'mode' must be a string".into()));
+                    }
+                };
                 if !matches!(mode.as_str(), "local" | "remote") {
                     return Err(MonarrError::Parse(format!(
                         "invalid monarr_qbit_create_torrent mode '{mode}'; expected local or remote"
                     )));
                 }
                 for field in ["output_path", "torrent_file_path"] {
-                    if let Some(p) = opt_str(&args, field) {
-                        validate_mcp_safe_path(p, field)?;
+                    match args.get(field) {
+                        None | Some(Value::Null) => {}
+                        Some(Value::String(p)) => {
+                            if !p.trim().is_empty() {
+                                validate_mcp_safe_path(p, field)?;
+                            }
+                        }
+                        Some(_) => {
+                            return Err(MonarrError::Parse(format!("'{field}' must be a string")));
+                        }
                     }
                 }
                 if let Some(fmt) = opt_str(&args, "format") {
@@ -1410,12 +1570,23 @@ impl McpServer {
                         )));
                     }
                 }
-                let action_desc = format!("qbit_create_torrent:{mode}:{source_path}");
-                self.check_read_only(name, &action_desc).await?;
-                let mut req = args.clone();
+                let mut req = strip_confirm_token(&args);
                 if let Some(obj) = req.as_object_mut() {
                     obj.insert("mode".into(), json!(mode));
                     obj.insert("source_path".into(), json!(source_path));
+                }
+                let digest = monarr_core::compute_policy_digest(&req.to_string(), None);
+                let action_desc = format!("qbit_create_torrent:{mode}:{digest}");
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to create this .torrent file.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
                 }
                 let res = self.control.torrent_create(req).await;
                 self.audit_and_fence(name, &action_desc, false, true, "created", res)
@@ -1515,12 +1686,22 @@ impl McpServer {
                 let parsed = QbitQueuePriorityAction::parse(action)?;
                 let normalized = parsed.as_str();
                 let action_desc = format!("queue_priority:{hash}:{normalized}");
-                self.check_read_only(name, &action_desc).await?;
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to change transfer queue priority.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
                 match self.control.bt_set_queue_priority(hash, normalized).await {
                     Ok(res) => {
                         self.audit(name, &action_desc, false, true, "ok", normalized)
                             .await;
-                        Ok(res)
+                        Ok(self.fence_payload_live(res).await)
                     }
                     Err(e) => {
                         self.audit(name, &action_desc, false, true, "error", &e.to_string())
@@ -1538,8 +1719,21 @@ impl McpServer {
             }
             "monarr_library_add" => {
                 crate::recovery::require_unrestricted_roots()?;
-                self.check_read_only(name, "library_add").await?;
-                match self.control.add_library_item(args).await {
+                let req = strip_confirm_token(&args);
+                let digest = monarr_core::compute_policy_digest(&req.to_string(), None);
+                let action_desc = format!("library_add:{digest}");
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to add this item to the catalog.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
+                match self.control.add_library_item(req).await {
                     Ok(item) => {
                         self.audit(name, "library_add", false, true, "ok", &item.id)
                             .await;
@@ -1767,7 +1961,11 @@ impl McpServer {
                     }))
                     .await)
             }
-            "monarr_mediaserver_status" => self.control.mediaserver_status().await,
+            "monarr_mediaserver_status" => {
+                let mut res = self.control.mediaserver_status().await?;
+                crate::ensure_observed_at(&mut res);
+                Ok(self.fence_payload_live(res).await)
+            }
             "monarr_plex_settings" => self.plex_settings(name, args).await,
             "monarr_plex_sync" => self.plex_connection(name, args, true).await,
             "monarr_plex_test" => self.plex_connection(name, args, false).await,
@@ -1789,9 +1987,18 @@ impl McpServer {
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_plex_scan" => self.plex_scan(name, args).await,
-            "monarr_metadata_status" => self.control.metadata_status().await,
+            "monarr_metadata_status" => {
+                let mut res = self.control.metadata_status().await?;
+                crate::ensure_observed_at(&mut res);
+                Ok(self.fence_payload_live(res).await)
+            }
             "monarr_metadata_lookup" => {
-                let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("tv");
+                let kind = req_str(&args, "kind")?.trim().to_ascii_lowercase();
+                if !matches!(kind.as_str(), "movie" | "tv") {
+                    return Err(MonarrError::Parse(format!(
+                        "invalid metadata lookup kind '{kind}'; expected 'movie' or 'tv'"
+                    )));
+                }
                 let query = args
                     .get("query")
                     .and_then(|v| v.as_str())
@@ -1799,7 +2006,7 @@ impl McpServer {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| MonarrError::Parse("missing 'query'".into()))?;
                 let year = args.get("year").and_then(|v| v.as_i64()).map(|n| n as i32);
-                let res = self.control.metadata_lookup(kind, query, year).await?;
+                let res = self.control.metadata_lookup(&kind, query, year).await?;
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_metadata_refresh" => {
@@ -1807,7 +2014,7 @@ impl McpServer {
                 let res = self.control.metadata_refresh(args).await?;
                 self.audit(name, "metadata_refresh", false, true, "ok", "refreshed")
                     .await;
-                Ok(res)
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_artwork_candidates" => {
                 let item_id = args
@@ -1816,11 +2023,19 @@ impl McpServer {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| MonarrError::Parse("missing 'item_id'".into()))?;
-                let kind = args
-                    .get("kind")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("poster");
-                let res = self.control.artwork_candidates(item_id, kind).await?;
+                let kind = match args.get("kind") {
+                    None | Some(Value::Null) => "poster".to_string(),
+                    Some(Value::String(s)) => s.trim().to_ascii_lowercase(),
+                    Some(_) => {
+                        return Err(MonarrError::Parse("'kind' must be a string".into()));
+                    }
+                };
+                if !matches!(kind.as_str(), "poster" | "fanart") {
+                    return Err(MonarrError::Parse(format!(
+                        "invalid artwork kind '{kind}'; expected 'poster' or 'fanart'"
+                    )));
+                }
+                let res = self.control.artwork_candidates(item_id, &kind).await?;
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_artwork_pin" => {
@@ -1835,7 +2050,7 @@ impl McpServer {
                 let res = self.control.artwork_pin(&item_id, args).await?;
                 self.audit(name, "artwork_pin", false, true, "ok", &item_id)
                     .await;
-                Ok(res)
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_secrets_status" => self.control.secrets_list().await,
             "monarr_btn_intel" => {
@@ -1906,15 +2121,27 @@ impl McpServer {
             }
             "monarr_secret_extract_passkey" => {
                 self.require_operator()?;
-                self.check_read_only(name, "secrets_extract_passkey")
-                    .await?;
+                let overwrite = parse_opt_bool(&args, "overwrite", false)?;
                 let payload = json!({
                     "from_transfers": true,
                     "tracker": args.get("tracker").cloned().unwrap_or(Value::Null),
                     "info_hash": args.get("info_hash").cloned().unwrap_or(Value::Null),
                     "key": args.get("key").cloned().unwrap_or(Value::Null),
-                    "overwrite": args.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(false),
+                    "overwrite": overwrite,
                 });
+                let digest = monarr_core::compute_policy_digest(&payload.to_string(), None);
+                let action_desc = format!("secrets_extract_passkey:{digest}");
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to extract passkeys into the vault.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
                 match self.control.secrets_extract_passkey(payload).await {
                     Ok(mut res) => {
                         if let Some(items) = res.get_mut("results").and_then(|v| v.as_array_mut()) {
@@ -1943,7 +2170,7 @@ impl McpServer {
                         Ok(self.fence_payload_live(res).await)
                     }
                     Err(e) => {
-                        let safe_err = monarr_core::redact_url_secrets(&e.to_string());
+                        let safe_err = crate::redact_text_with_qbit_tokens(&e.to_string());
                         self.audit(
                             name,
                             "secrets_extract_passkey",
@@ -1962,11 +2189,24 @@ impl McpServer {
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_arr_port" => {
-                let dry_run = opt_bool(&args, "dry_run", false);
+                let dry_run = parse_opt_bool(&args, "dry_run", false)?;
+                let req = strip_confirm_token(&args);
                 if !dry_run {
-                    self.check_read_only(name, "arr_port").await?;
+                    let digest = monarr_core::compute_policy_digest(&req.to_string(), None);
+                    let action_desc = format!("arr_port:{digest}");
+                    if let Some(preview) = self
+                        .guard_live_mutation(
+                            name,
+                            &action_desc,
+                            &args,
+                            "Re-invoke with confirm_token to run live local *arr porting.",
+                        )
+                        .await?
+                    {
+                        return Ok(preview);
+                    }
                 }
-                let res = self.control.port_local_arr(args).await?;
+                let res = self.control.port_local_arr(req).await?;
                 if !dry_run {
                     self.audit(name, "arr_port", false, true, "ok", "arr ported")
                         .await;
@@ -1974,7 +2214,8 @@ impl McpServer {
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_transition_status" => {
-                let res = self.control.transition_status().await?;
+                let mut res = self.control.transition_status().await?;
+                crate::ensure_observed_at(&mut res);
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_transition_discover" => {
@@ -2200,11 +2441,24 @@ impl McpServer {
                 {
                     crate::recovery::require_unrestricted_roots()?;
                 }
-                let dry_run = opt_bool(&args, "dry_run", false);
+                let dry_run = parse_opt_bool(&args, "dry_run", false)?;
+                let req = strip_confirm_token(&args);
                 if !dry_run {
-                    self.check_read_only(name, "library_discover").await?;
+                    let digest = monarr_core::compute_policy_digest(&req.to_string(), None);
+                    let action_desc = format!("library_discover:{digest}");
+                    if let Some(preview) = self
+                        .guard_live_mutation(
+                            name,
+                            &action_desc,
+                            &args,
+                            "Re-invoke with confirm_token to run live library discovery.",
+                        )
+                        .await?
+                    {
+                        return Ok(preview);
+                    }
                 }
-                let res = self.control.discover_library(args).await?;
+                let res = self.control.discover_library(req).await?;
                 if !dry_run {
                     self.audit(name, "library_discover", false, true, "ok", "discovered")
                         .await;
@@ -2228,10 +2482,7 @@ impl McpServer {
             }
             "monarr_queue_hygiene" => {
                 crate::recovery::require_unrestricted_roots()?;
-                let dry = args
-                    .get("dry_run")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                let dry = parse_opt_bool(&args, "dry_run", true)?;
                 let action_desc = format!("queue_hygiene:dry_run={dry}");
                 if !dry {
                     if let Some(preview) = self
@@ -2251,10 +2502,7 @@ impl McpServer {
                     .await
             }
             "monarr_subtitles_scan" => {
-                let dry = args
-                    .get("dry_run")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                let dry = parse_opt_bool(&args, "dry_run", true)?;
                 if !dry {
                     self.check_read_only(name, "subtitles_scan").await?;
                 }
@@ -2266,7 +2514,13 @@ impl McpServer {
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_transcode_plan" => {
-                let dry = args.get("dry_run").and_then(|v| v.as_bool());
+                let dry = match args.get("dry_run") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Bool(b)) => Some(*b),
+                    Some(_) => {
+                        return Err(MonarrError::Parse("'dry_run' must be a boolean".into()));
+                    }
+                };
                 let live_cfg = self.effective_cfg().await;
                 if dry == Some(false) {
                     self.check_read_only(name, "transcode_plan").await?;
@@ -2332,6 +2586,12 @@ impl McpServer {
                 let preview_rev =
                     parse_mcp_token("expected_preview_revision", "local_preview_revision")?;
                 let content_digest = parse_mcp_token("expected_content_digest", "content_digest")?;
+                let action_desc = format!(
+                    "policy_sync:{bundle_id}:{}:{}:{}",
+                    review_id.as_deref().unwrap_or(""),
+                    preview_rev.as_deref().unwrap_or(""),
+                    content_digest.as_deref().unwrap_or("")
+                );
                 if !dry {
                     self.check_read_only(name, "policy_sync_apply").await?;
                     if review_id.is_none() && preview_rev.is_none() {
@@ -2339,8 +2599,20 @@ impl McpServer {
                             "policy preview token required; re-preview required".into(),
                         ));
                     }
+                    if let Some(preview) = self
+                        .guard_live_mutation(
+                            name,
+                            &action_desc,
+                            &args,
+                            "Re-invoke with confirm_token to apply this policy bundle.",
+                        )
+                        .await?
+                    {
+                        return Ok(preview);
+                    }
                 }
-                self.control
+                let res = self
+                    .control
                     .sync_policy_bundle_reviewed(
                         bundle_id,
                         Some(dry),
@@ -2348,6 +2620,8 @@ impl McpServer {
                         preview_rev.as_deref(),
                         content_digest.as_deref(),
                     )
+                    .await;
+                self.audit_and_fence(name, &action_desc, dry, !dry, bundle_id, res)
                     .await
             }
             "monarr_requests_list" => {
@@ -2404,15 +2678,25 @@ impl McpServer {
                     .await
             }
             "monarr_request_approve" => {
-                self.check_read_only(name, "request_approve").await?;
                 let req_id = args
                     .get("request_id")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| MonarrError::Parse("missing 'request_id'".into()))?;
-                let res = self.control.approve_request(req_id).await?;
-                self.audit(name, "request_approve", false, true, "ok", req_id)
-                    .await;
-                Ok(self.fence_payload_live(res).await)
+                let action_desc = format!("request_approve:{req_id}");
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to approve this media request.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
+                let res = self.control.approve_request(req_id).await;
+                self.audit_and_fence(name, &action_desc, false, true, req_id, res)
+                    .await
             }
             "monarr_retention_queue" => self.retention_queue(name, args).await,
             "monarr_retention_evaluate" => {
@@ -2420,10 +2704,7 @@ impl McpServer {
                     .get("min_unwatched_days")
                     .and_then(|v| v.as_u64())
                     .and_then(|v| u32::try_from(v).ok());
-                let dry = args
-                    .get("dry_run")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                let dry = parse_opt_bool(&args, "dry_run", true)?;
                 let action_desc = format!("retention_evaluate:min_days={min_days:?}:dry_run={dry}");
                 if !dry {
                     if let Some(mut preview) = self
@@ -2435,11 +2716,27 @@ impl McpServer {
                         )
                         .await?
                     {
-                        if let Ok(plan) =
-                            self.control.evaluate_retention(min_days, Some(true)).await
-                        {
+                        if preview.get("confirm_token").is_some() {
+                            let plan = self
+                                .control
+                                .evaluate_retention(min_days, Some(true))
+                                .await
+                                .inspect_err(|_| {
+                                    self.revoke_preview_confirm_token(&preview);
+                                })?;
+                            let (rev, pol) = retention_preview_digests(&plan);
                             if let Some(obj) = preview.as_object_mut() {
-                                self.bind_preview_review_digest(obj, &plan);
+                                if let Some(tok) = obj
+                                    .get("confirm_token")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned)
+                                {
+                                    self.bind_confirm_digests(&tok, Some(&rev), pol.as_deref());
+                                }
+                                obj.insert("review_digest".into(), Value::String(rev));
+                                if let Some(p) = pol {
+                                    obj.insert("policy_digest".into(), Value::String(p));
+                                }
                                 obj.insert(
                                     "retention_preview".into(),
                                     self.fence_payload_live(plan).await,
@@ -2447,6 +2744,32 @@ impl McpServer {
                             }
                         }
                         return Ok(preview);
+                    }
+                    let provided_rev = opt_str(&args, "review_digest").map(str::trim);
+                    let provided_pol = opt_str(&args, "policy_digest").map(str::trim);
+                    if provided_rev.is_some()
+                        || provided_pol.is_some()
+                        || args.get("confirm_token").is_some()
+                    {
+                        let live_plan = self
+                            .control
+                            .evaluate_retention(min_days, Some(true))
+                            .await?;
+                        let (live_rev, live_pol) = retention_preview_digests(&live_plan);
+                        if provided_rev != Some(live_rev.as_str()) {
+                            return Err(MonarrError::Policy(
+                                "review_digest does not match live retention preview target state; re-preview required"
+                                    .into(),
+                            ));
+                        }
+                        if (live_pol.is_some() || provided_pol.is_some())
+                            && provided_pol != live_pol.as_deref()
+                        {
+                            return Err(MonarrError::Policy(
+                                "policy_digest does not match live retention preview policy state; re-preview required"
+                                    .into(),
+                            ));
+                        }
                     }
                 }
                 let res = self.control.evaluate_retention(min_days, Some(dry)).await;
@@ -2498,7 +2821,8 @@ impl McpServer {
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_livetv_status" => {
-                let res = self.control.livetv_status().await?;
+                let mut res = self.control.livetv_status().await?;
+                crate::ensure_observed_at(&mut res);
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_livetv_sources" => {
@@ -2550,8 +2874,16 @@ impl McpServer {
                     )
                     .await?
                 {
-                    if let Ok(plan) = self.control.livetv_rules_preview(req).await {
+                    if preview.get("confirm_token").is_some() {
+                        let plan =
+                            self.control
+                                .livetv_rules_preview(req)
+                                .await
+                                .inspect_err(|_| {
+                                    self.revoke_preview_confirm_token(&preview);
+                                })?;
                         if let Some(obj) = preview.as_object_mut() {
+                            self.bind_preview_review_digest(obj, &plan);
                             obj.insert("rules_preview".into(), self.fence_payload_live(plan).await);
                         }
                     }
@@ -2576,8 +2908,16 @@ impl McpServer {
                     )
                     .await?
                 {
-                    if let Ok(plan) = self.control.livetv_epg_automatch_preview(req).await {
+                    if preview.get("confirm_token").is_some() {
+                        let plan = self
+                            .control
+                            .livetv_epg_automatch_preview(req)
+                            .await
+                            .inspect_err(|_| {
+                                self.revoke_preview_confirm_token(&preview);
+                            })?;
                         if let Some(obj) = preview.as_object_mut() {
+                            self.bind_preview_review_digest(obj, &plan);
                             obj.insert(
                                 "automatch_preview".into(),
                                 self.fence_payload_live(plan).await,
@@ -2724,7 +3064,7 @@ impl McpServer {
                     &format!("{item_id}:{monitor_type}"),
                 )
                 .await;
-                Ok(res)
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_movie_detail" => {
                 let item_id = args
@@ -2755,21 +3095,25 @@ impl McpServer {
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_wanted_list" => {
-                let kind = match args.get("kind").and_then(|v| v.as_str()) {
-                    Some(k) if !k.trim().is_empty() => Some(
-                        monarr_core::MediaKind::parse(k)
-                            .ok_or_else(|| MonarrError::Parse(format!("invalid kind '{k}'")))?,
-                    ),
-                    _ => None,
+                let kind = parse_strict_opt_media_kind(&args, "kind")?;
+                if let Some(k) = kind {
+                    k.ensure_public_catalog()?;
+                }
+                let mode = match args.get("mode") {
+                    None | Some(Value::Null) => "missing".to_string(),
+                    Some(Value::String(s)) => s.trim().to_ascii_lowercase(),
+                    Some(_) => {
+                        return Err(MonarrError::Parse("'mode' must be a string".into()));
+                    }
                 };
-                let mode = args
-                    .get("mode")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("missing");
-                let res = if mode.eq_ignore_ascii_case("cutoff") {
-                    self.control.wanted_cutoff(kind).await?
-                } else {
-                    self.control.wanted_missing(kind).await?
+                let res = match mode.as_str() {
+                    "cutoff" => self.control.wanted_cutoff(kind).await?,
+                    "missing" => self.control.wanted_missing(kind).await?,
+                    other => {
+                        return Err(MonarrError::Parse(format!(
+                            "invalid wanted list mode '{other}'; expected 'missing' or 'cutoff'"
+                        )));
+                    }
                 };
                 Ok(self.fence_payload_live(res).await)
             }
@@ -2824,7 +3168,11 @@ impl McpServer {
                     }))
                     .await)
             }
-            "monarr_horizon_status" => self.control.horizon_status().await,
+            "monarr_horizon_status" => {
+                let mut res = self.control.horizon_status().await?;
+                crate::ensure_observed_at(&mut res);
+                Ok(self.fence_payload_live(res).await)
+            }
             "monarr_horizon_recent" => {
                 let res = self.control.horizon_recent(args).await?;
                 Ok(self.fence_payload_live(res).await)
@@ -2857,13 +3205,10 @@ impl McpServer {
                 let res = self.control.horizon_sync(sources).await?;
                 self.audit(name, "horizon_sync", false, true, "ok", "sync complete")
                     .await;
-                Ok(res)
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_horizon_curate" => {
-                let dry_run = args
-                    .get("dry_run")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                let dry_run = parse_opt_bool(&args, "dry_run", true)?;
                 if !dry_run {
                     self.check_read_only(name, "horizon_curate_apply").await?;
                 }
@@ -2903,9 +3248,13 @@ impl McpServer {
                 let res = self.control.horizon_resolve_conflict(&cid, req).await?;
                 self.audit(name, &action_desc, false, true, "ok", &cid)
                     .await;
-                Ok(res)
+                Ok(self.fence_payload_live(res).await)
             }
-            "monarr_email_status" => self.control.email_status().await,
+            "monarr_email_status" => {
+                let mut res = self.control.email_status().await?;
+                crate::ensure_observed_at(&mut res);
+                Ok(self.fence_payload_live(res).await)
+            }
             "monarr_racer_status" => {
                 let include_defs = args
                     .get("include_definitions")
@@ -2942,9 +3291,13 @@ impl McpServer {
                         obj.insert("recent_announces".into(), a);
                     }
                 }
+                crate::ensure_observed_at(&mut status);
                 Ok(self.fence_payload_live(status).await)
             }
-            "monarr_tv_release_metrics" => self.control.tv_release_metrics().await,
+            "monarr_tv_release_metrics" => {
+                let res = self.control.tv_release_metrics().await?;
+                Ok(self.fence_payload_live(res).await)
+            }
             "monarr_email_configure" => {
                 let req = strip_confirm_token(&args);
                 self.check_read_only(name, name).await?;
@@ -2968,7 +3321,7 @@ impl McpServer {
                 let res = self.control.email_configure(req).await?;
                 self.audit(name, &action_desc, false, true, "ok", "configured")
                     .await;
-                Ok(res)
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_email_provision_muddlemail" => {
                 let req = strip_confirm_token(&args);
@@ -2993,7 +3346,7 @@ impl McpServer {
                 let res = self.control.email_provision_muddlemail(req).await?;
                 self.audit(name, &action_desc, false, true, "ok", "provisioned")
                     .await;
-                Ok(res)
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_email_test" => {
                 self.require_operator()?;
@@ -3031,9 +3384,13 @@ impl McpServer {
                 let res = self.control.email_send(req).await?;
                 self.audit(name, &action_desc, false, true, "ok", "sent")
                     .await;
-                Ok(res)
+                Ok(self.fence_payload_live(res).await)
             }
-            "monarr_youtube_status" => self.control.youtube_status().await,
+            "monarr_youtube_status" => {
+                let mut res = self.control.youtube_status().await?;
+                crate::ensure_observed_at(&mut res);
+                Ok(self.fence_payload_live(res).await)
+            }
             "monarr_youtube_channels" => {
                 let res = self.control.youtube_channels_list(args).await?;
                 Ok(self.fence_payload_live(res).await)
@@ -3055,7 +3412,7 @@ impl McpServer {
                     "synced",
                 )
                 .await;
-                Ok(res)
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_youtube_channel_select" => {
                 self.check_read_only(name, "youtube_channel_select").await?;
@@ -3077,7 +3434,7 @@ impl McpServer {
                     "selected",
                 )
                 .await;
-                Ok(res)
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_youtube_channel_add" => {
                 self.check_read_only(name, "youtube_channel_add").await?;
@@ -3120,7 +3477,8 @@ impl McpServer {
             }
             // ---- Stage 3E Parity Read-Only Query Tools ----
             "monarr_library_wall" => {
-                let kind = parse_opt_media_kind(&args, "kind")?.unwrap_or(MediaKind::Tv);
+                let kind = parse_strict_opt_media_kind(&args, "kind")?.unwrap_or(MediaKind::Tv);
+                kind.ensure_public_catalog()?;
                 let res = self.control.list_catalog_wall_items(kind).await?;
                 Ok(self.fence_payload_live(res).await)
             }
@@ -3151,13 +3509,13 @@ impl McpServer {
                 });
                 let matches = self.control.crossseed_matches(filter).await.ok();
                 let link_safety = self.control.crossseed_diagnose_links().await.ok();
-                Ok(self
-                    .fence_payload_live(json!({
-                        "status": status,
-                        "matches": matches,
-                        "link_safety": link_safety,
-                    }))
-                    .await)
+                let mut out = json!({
+                    "status": status,
+                    "matches": matches,
+                    "link_safety": link_safety,
+                });
+                crate::ensure_observed_at(&mut out);
+                Ok(self.fence_payload_live(out).await)
             }
             "monarr_guardian_rules" => {
                 crate::recovery::require_unrestricted_roots()?;
@@ -3277,19 +3635,17 @@ impl McpServer {
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_collections_overlay_status" => {
-                let res = self.control.kometa_overlay_status().await?;
+                let mut res = self.control.kometa_overlay_status().await?;
+                crate::ensure_observed_at(&mut res);
                 Ok(self.fence_payload_live(res).await)
             }
             // ---- Stage 3E Parity Mutating / Action Tools ----
             "monarr_delete_catalog_item" => {
                 crate::recovery::require_unrestricted_roots()?;
                 let item_id = req_str_any(&args, &["item_id", "id"])?.to_string();
-                let dry_run = match args.get("dry_run") {
-                    Some(Value::Bool(v)) => *v,
-                    None => false,
-                    _ => return Err(MonarrError::Parse("dry_run must be boolean".into())),
-                };
-                let prev = self.control.catalog_delete_preview(&item_id).await?;
+                let dry_run = parse_opt_bool(&args, "dry_run", true)?;
+                let mut prev = self.control.catalog_delete_preview(&item_id).await?;
+                crate::sanitize_restricted_catalog_output(&mut prev)?;
                 if dry_run {
                     self.audit(
                         name,
@@ -3355,8 +3711,8 @@ impl McpServer {
             }
             "monarr_import_recyclarr_yaml" => {
                 let yaml = req_str(&args, "yaml")?;
-                let dry_run = opt_bool(&args, "dry_run", true);
-                let digest = fnv1a64_hex(yaml.as_bytes());
+                let dry_run = parse_opt_bool(&args, "dry_run", true)?;
+                let digest = monarr_core::compute_policy_digest(yaml, None);
                 let action_desc = format!(
                     "import_recyclarr_yaml:dry_run={dry_run}:len={}:hash={digest}",
                     yaml.len()
@@ -3379,26 +3735,70 @@ impl McpServer {
                     .await
             }
             "monarr_crossseed_search" => {
-                let dry_run = opt_bool(&args, "dry_run", true);
-                let force_ignore_recent = opt_bool(&args, "force_ignore_recent", false);
+                let dry_run = parse_opt_bool(&args, "dry_run", true)?;
+                let force_ignore_recent = parse_opt_bool(&args, "force_ignore_recent", false)?;
                 let limit = args.get("limit").and_then(|v| v.as_u64());
-                let (mode_val, mode_label) = match args.get("mode") {
-                    Some(Value::Object(obj)) => {
-                        let m = obj.get("mode").and_then(|v| v.as_str()).unwrap_or("custom");
-                        let has_path = obj.get("path").and_then(Value::as_str);
-                        let has_hash = obj.get("info_hash").and_then(Value::as_str);
-                        if let Some(p) = has_path {
+                match args.get("path") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(p)) => {
+                        if !p.trim().is_empty() {
                             validate_mcp_safe_path(p, "path")?;
                         }
-                        if let Some(ih) = has_hash {
-                            self.verify_transfer_hashes_in_roots(&[ih]).await?;
+                    }
+                    Some(_) => {
+                        return Err(MonarrError::Parse("'path' must be a string".into()));
+                    }
+                }
+                let (mode_val, mode_label) = match args.get("mode") {
+                    Some(Value::Object(obj)) => {
+                        if obj
+                            .keys()
+                            .any(|k| !matches!(k.as_str(), "mode" | "info_hash" | "path"))
+                        {
+                            return Err(MonarrError::Parse(
+                                "crossseed search mode object only accepts 'mode', 'info_hash', and 'path'".into(),
+                            ));
                         }
+                        let m = obj
+                            .get("mode")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .ok_or_else(|| {
+                                MonarrError::Parse("mode object requires string 'mode'".into())
+                            })?;
+                        if !matches!(m, "all_due" | "transfer" | "data_dir") {
+                            return Err(MonarrError::Parse(format!(
+                                "invalid crossseed search mode '{m}' (expected all_due|transfer|data_dir)"
+                            )));
+                        }
+                        let has_path = match obj.get("path") {
+                            None | Some(Value::Null) => None,
+                            Some(Value::String(p)) => {
+                                validate_mcp_safe_path(p, "path")?;
+                                Some(p.as_str())
+                            }
+                            Some(_) => {
+                                return Err(MonarrError::Parse("'path' must be a string".into()));
+                            }
+                        };
+                        let has_hash = match obj.get("info_hash") {
+                            None | Some(Value::Null) => None,
+                            Some(Value::String(ih)) => {
+                                self.verify_transfer_hashes_in_roots(&[ih]).await?;
+                                Some(ih.as_str())
+                            }
+                            Some(_) => {
+                                return Err(MonarrError::Parse(
+                                    "'info_hash' must be a string".into(),
+                                ));
+                            }
+                        };
                         if has_path.is_none() && has_hash.is_none() {
                             crate::recovery::require_unrestricted_roots()?;
                         }
                         (Value::Object(obj.clone()), m.to_string())
                     }
-                    _ => {
+                    None | Some(Value::Null) | Some(Value::String(_)) => {
                         let mode_str = opt_str(&args, "mode").unwrap_or("all_due");
                         match mode_str {
                             "all_due" => {
@@ -3427,6 +3827,11 @@ impl McpServer {
                                 )));
                             }
                         }
+                    }
+                    Some(_) => {
+                        return Err(MonarrError::Parse(
+                            "'mode' must be a string or mode object".into(),
+                        ));
                     }
                 };
                 let action_desc = format!(
@@ -3463,12 +3868,12 @@ impl McpServer {
                         "provide 'info_hash' or 'torrent_base64'".into(),
                     ));
                 }
-                let dry_run = opt_bool(&args, "dry_run", true);
+                let dry_run = parse_opt_bool(&args, "dry_run", true)?;
                 let target_desc = if let Some(ih) = info_hash {
                     format!("ih:{ih}")
                 } else {
                     let b64 = torrent_b64.unwrap_or_default();
-                    format!("b64:{}", fnv1a64_hex(b64.as_bytes()))
+                    format!("b64:{}", monarr_core::compute_policy_digest(b64, None))
                 };
                 let action_desc =
                     format!("crossseed_plan_season_pack:{target_desc}:dry_run={dry_run}");
@@ -3496,7 +3901,7 @@ impl McpServer {
             }
             "monarr_guardian_run_automation" => {
                 crate::recovery::require_unrestricted_roots()?;
-                let dry_run = opt_bool(&args, "dry_run", true);
+                let dry_run = parse_opt_bool(&args, "dry_run", true)?;
                 let action_desc = format!("guardian_run_automation:dry_run={dry_run}");
                 if !dry_run {
                     if let Some(preview) = self
@@ -3524,7 +3929,7 @@ impl McpServer {
             }
             "monarr_cleanuperr_execute" => {
                 crate::recovery::require_unrestricted_roots()?;
-                let dry_run = opt_bool(&args, "dry_run", true);
+                let dry_run = parse_opt_bool(&args, "dry_run", true)?;
                 let action_desc = format!("cleanuperr_execute:dry_run={dry_run}");
                 if !dry_run {
                     if let Some(preview) = self
@@ -3575,8 +3980,8 @@ impl McpServer {
                 validate_mcp_safe_path(&sidecar_path, "sidecar_path")?;
                 let action_desc = format!(
                     "subtitles_sync:{}:{}",
-                    fnv1a64_hex(video_path.as_bytes()),
-                    fnv1a64_hex(sidecar_path.as_bytes())
+                    monarr_core::compute_policy_digest(&video_path, None),
+                    monarr_core::compute_policy_digest(&sidecar_path, None)
                 );
                 if let Some(preview) = self
                     .guard_live_mutation(
@@ -3621,10 +4026,22 @@ impl McpServer {
                 let req_id = req_str_any(&args, &["request_id", "id"])?.to_string();
                 let expected_revision = parse_opt_rfc3339(&args, "expected_revision")?;
                 let quality_profile = opt_str(&args, "quality_profile");
-                let root_path = opt_str(&args, "root_path");
-                if let Some(rp) = root_path {
-                    validate_mcp_safe_path(rp, "root_path")?;
-                } else {
+                let root_path = match args.get("root_path") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(rp)) => {
+                        let trimmed = rp.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            validate_mcp_safe_path(rp, "root_path")?;
+                            Some(rp.as_str())
+                        }
+                    }
+                    Some(_) => {
+                        return Err(MonarrError::Parse("'root_path' must be a string".into()));
+                    }
+                };
+                if root_path.is_none() {
                     crate::recovery::require_unrestricted_roots()?;
                 }
                 let override_exclusion = opt_bool(&args, "override_exclusion", false);
@@ -3727,7 +4144,7 @@ impl McpServer {
                     .await
             }
             "monarr_collections_sync" => {
-                let dry_run = opt_bool(&args, "dry_run", true);
+                let dry_run = parse_opt_bool(&args, "dry_run", true)?;
                 let rule_ids: Option<Vec<String>> =
                     args.get("rule_ids").and_then(|v| v.as_array()).map(|arr| {
                         arr.iter()
@@ -3785,7 +4202,7 @@ impl McpServer {
                     .await
             }
             "monarr_collections_overlay_apply" => {
-                let dry_run = opt_bool(&args, "dry_run", true);
+                let dry_run = parse_opt_bool(&args, "dry_run", true)?;
                 let item_id = opt_str(&args, "item_id").map(ToOwned::to_owned);
                 let rating_key = opt_str(&args, "rating_key").map(ToOwned::to_owned);
                 let target = item_id
@@ -3843,7 +4260,14 @@ impl McpServer {
             }
             "monarr_requests_manage" => {
                 let action = req_str(&args, "action")?.to_ascii_lowercase();
-                let payload = args.get("payload").cloned().unwrap_or_else(|| json!({}));
+                let payload = match args.get("payload") {
+                    None | Some(Value::Null) => json!({}),
+                    Some(v) if v.is_object() => v.clone(),
+                    Some(_) => {
+                        return Err(MonarrError::Parse("'payload' must be an object".into()));
+                    }
+                };
+                crate::operations::validate_input(&payload)?;
                 match action.as_str() {
                     "watchlist_list" => {
                         let user_id = req_str(&args, "user_id")?;
@@ -3863,7 +4287,7 @@ impl McpServer {
                         let cleaned = strip_confirm_token(&args);
                         let action_desc = format!(
                             "requests_manage:{action}:{}",
-                            fnv1a64_hex(cleaned.to_string().as_bytes())
+                            monarr_core::compute_policy_digest(&cleaned.to_string(), None)
                         );
                         if let Some(preview) = self
                             .guard_live_mutation(
@@ -3997,7 +4421,7 @@ impl McpServer {
                         let cleaned = strip_confirm_token(&args);
                         let action_desc = format!(
                             "usenet_policy:{action}:{}",
-                            fnv1a64_hex(cleaned.to_string().as_bytes())
+                            monarr_core::compute_policy_digest(&cleaned.to_string(), None)
                         );
                         if let Some(preview) = self
                             .guard_live_mutation(
@@ -4132,7 +4556,7 @@ impl McpServer {
                         let cleaned = strip_confirm_token(&args);
                         let action_desc = format!(
                             "library_files_edit:{}",
-                            fnv1a64_hex(cleaned.to_string().as_bytes())
+                            monarr_core::compute_policy_digest(&cleaned.to_string(), None)
                         );
                         if let Some(preview) = self
                             .guard_live_mutation(
@@ -4201,7 +4625,7 @@ impl McpServer {
                             let cleaned = strip_confirm_token(&args);
                             let action_desc = format!(
                                 "transition_offline_import:{action}:{}",
-                                fnv1a64_hex(cleaned.to_string().as_bytes())
+                                monarr_core::compute_policy_digest(&cleaned.to_string(), None)
                             );
                             if let Some(preview) = self
                                 .guard_live_mutation(
@@ -4517,6 +4941,18 @@ impl McpServer {
     ) -> Result<Option<Value>> {
         self.check_read_only(tool, action_desc).await?;
         self.enforce_confirm_or_preview(tool, action_desc, args, confirm_msg)
+            .await
+    }
+
+    pub(super) async fn guard_live_mutation_outcome(
+        &self,
+        tool: &str,
+        action_desc: &str,
+        args: &Value,
+        confirm_msg: &str,
+    ) -> Result<crate::ConfirmOutcome> {
+        self.check_read_only(tool, action_desc).await?;
+        self.enforce_confirm_or_preview_outcome(tool, action_desc, args, confirm_msg)
             .await
     }
 
@@ -5092,13 +5528,44 @@ fn parse_opt_rfc3339(args: &Value, key: &str) -> Result<Option<String>> {
     }
 }
 
-fn fnv1a64_hex(bytes: &[u8]) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
+fn canonical_json_for_digest(v: &Value) -> String {
+    fn canonicalize(val: &Value) -> Value {
+        match val {
+            Value::Object(map) => {
+                let mut sorted = std::collections::BTreeMap::new();
+                for (k, inner) in map {
+                    sorted.insert(k.clone(), canonicalize(inner));
+                }
+                let mut out = serde_json::Map::new();
+                for (k, inner) in sorted {
+                    out.insert(k, inner);
+                }
+                Value::Object(out)
+            }
+            Value::Array(arr) => Value::Array(arr.iter().map(canonicalize).collect()),
+            other => other.clone(),
+        }
     }
-    format!("{hash:016x}")
+    serde_json::to_string(&canonicalize(v)).unwrap_or_default()
+}
+
+fn retention_preview_digests(plan: &Value) -> (String, Option<String>) {
+    let rev = plan
+        .get("review_digest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            monarr_core::compute_policy_digest(&canonical_json_for_digest(plan), None)
+        });
+    let pol = plan
+        .get("policy_digest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    (rev, pol)
 }
 
 fn validate_safe_share_limit_action(raw: &str) -> Result<()> {
@@ -5139,28 +5606,7 @@ pub(super) fn validate_mcp_safe_path(raw: &str, field: &str) -> Result<()> {
 }
 
 fn scrub_mcp_qbit_api_key_tokens(raw: &str) -> String {
-    if raw.len() < 32 {
-        return raw.to_string();
-    }
-    let mut out = String::with_capacity(raw.len());
-    let mut i = 0;
-    while i < raw.len() {
-        if raw[i..].starts_with("qbt_") && i + 32 <= raw.len() {
-            if let Some(candidate) = raw.get(i..i + 32) {
-                if is_valid_qbit_api_key(candidate) {
-                    out.push_str("[REDACTED]");
-                    i += 32;
-                    continue;
-                }
-            }
-        }
-        let Some(ch) = raw[i..].chars().next() else {
-            break;
-        };
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
+    crate::scrub_inline_qbit_tokens(raw)
 }
 
 pub(super) fn scrub_mcp_qbit_secrets(value: &mut Value) {
@@ -5997,7 +6443,7 @@ mod parity_tests {
         let mutating_cases: Vec<(&str, Value)> = vec![
             (
                 "monarr_delete_catalog_item",
-                json!({ "item_id": "tv-1", "delete_files": true }),
+                json!({ "item_id": "tv-1", "delete_files": true, "dry_run": false }),
             ),
             (
                 "monarr_import_recyclarr_yaml",
@@ -6173,7 +6619,7 @@ mod parity_tests {
                 "jsonrpc": "2.0",
                 "id": 7000,
                 "method": "tools/call",
-                "params": { "name": "monarr_delete_catalog_item", "arguments": { "item_id": "tv-1", "delete_files": false } }
+                "params": { "name": "monarr_delete_catalog_item", "arguments": { "item_id": "tv-1", "delete_files": false, "dry_run": false } }
             }))
             .await
             .unwrap();
@@ -6185,7 +6631,7 @@ mod parity_tests {
                 "jsonrpc": "2.0",
                 "id": 7001,
                 "method": "tools/call",
-                "params": { "name": "monarr_delete_catalog_item", "arguments": { "item_id": "tv-1", "delete_files": true, "confirm_token": del_tok } }
+                "params": { "name": "monarr_delete_catalog_item", "arguments": { "item_id": "tv-1", "delete_files": true, "dry_run": false, "confirm_token": del_tok } }
             }))
             .await
             .unwrap();
@@ -6430,7 +6876,7 @@ mod parity_tests {
             .unwrap();
         assert!(ro_live_tok["error"].is_object() || ro_live_tok["result"]["isError"] == true);
 
-        let ps_reviewed = mcp
+        let ps_prev = mcp
             .handle_jsonrpc(json!({
                 "jsonrpc": "2.0",
                 "id": 8013,
@@ -6443,6 +6889,34 @@ mod parity_tests {
                         "review_id": tok_a,
                         "local_preview_revision": tok_b,
                         "content_digest": tok_c
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(ps_prev["result"]["isError"], false, "{ps_prev}");
+        assert_eq!(
+            ps_prev["result"]["structuredContent"]["confirmation_required"],
+            true
+        );
+        let ps_tok = ps_prev["result"]["structuredContent"]["confirm_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let ps_reviewed = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 8014,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_policy_sync",
+                    "arguments": {
+                        "bundle_id": "trash-uhd-bluray-web",
+                        "dry_run": false,
+                        "review_id": tok_a,
+                        "local_preview_revision": tok_b,
+                        "content_digest": tok_c,
+                        "confirm_token": ps_tok
                     }
                 }
             }))
@@ -6681,6 +7155,23 @@ mod parity_tests {
         impl ControlPlane for LiveTvMcpMockControl {
             async fn status_json(&self) -> Result<Value> {
                 Ok(json!({ "ok": true }))
+            }
+            async fn control_transfer_reviewed(
+                &self,
+                info_hash: &str,
+                policy: DeletePolicy,
+                dry_run: Option<bool>,
+                _principal: &str,
+                _review_digest: Option<&str>,
+                _policy_digest: Option<&str>,
+                _attempt: Option<&monarr_core::TransferAttemptRef>,
+            ) -> Result<Value> {
+                Ok(json!({
+                    "info_hash": info_hash,
+                    "policy": format!("{policy:?}"),
+                    "dry_run": dry_run.unwrap_or(true),
+                    "review_digest": "rev-hardening-1",
+                }))
             }
             async fn list_modules(&self) -> Vec<monarr_core::ModuleDescriptor> {
                 vec![]
@@ -7023,6 +7514,23 @@ mod parity_tests {
             async fn status_json(&self) -> Result<Value> {
                 Ok(json!({ "ok": true }))
             }
+            async fn control_transfer_reviewed(
+                &self,
+                info_hash: &str,
+                policy: DeletePolicy,
+                dry_run: Option<bool>,
+                _principal: &str,
+                _review_digest: Option<&str>,
+                _policy_digest: Option<&str>,
+                _attempt: Option<&monarr_core::TransferAttemptRef>,
+            ) -> Result<Value> {
+                Ok(json!({
+                    "info_hash": info_hash,
+                    "policy": format!("{policy:?}"),
+                    "dry_run": dry_run.unwrap_or(true),
+                    "review_digest": "rev-hardening-1",
+                }))
+            }
             async fn list_modules(&self) -> Vec<ModuleDescriptor> {
                 vec![]
             }
@@ -7327,6 +7835,15 @@ mod parity_tests {
             .unwrap();
         let token = &probe["result"]["structuredContent"]["confirm_token"];
         assert!(token.is_string());
+        let lib_prev = rw
+            .handle_jsonrpc(json!({
+                "jsonrpc":"2.0","id":190,"method":"tools/call",
+                "params":{"name":"monarr_library_add","arguments":{"title":"Show"}}
+            }))
+            .await
+            .unwrap();
+        let lib_token = &lib_prev["result"]["structuredContent"]["confirm_token"];
+        assert!(lib_token.is_string());
         for (id, tool, args) in [
             (
                 20,
@@ -7339,7 +7856,11 @@ mod parity_tests {
                 json!({ "indexer_id": "btn", "confirm_token":token }),
             ),
             (22, "monarr_library_list", json!({})),
-            (23, "monarr_library_add", json!({ "title": "Show" })),
+            (
+                23,
+                "monarr_library_add",
+                json!({ "title": "Show", "confirm_token": lib_token }),
+            ),
             (24, "monarr_guardian_prune", json!({ "dry_run": true })),
             (25, "monarr_email_test", json!({})),
             (26, "monarr_youtube_channels", json!({})),
@@ -7785,6 +8306,23 @@ mod parity_tests {
         impl ControlPlane for LibraryFilterControl {
             async fn status_json(&self) -> Result<Value> {
                 Ok(json!({ "ok": true }))
+            }
+            async fn control_transfer_reviewed(
+                &self,
+                info_hash: &str,
+                policy: DeletePolicy,
+                dry_run: Option<bool>,
+                _principal: &str,
+                _review_digest: Option<&str>,
+                _policy_digest: Option<&str>,
+                _attempt: Option<&monarr_core::TransferAttemptRef>,
+            ) -> Result<Value> {
+                Ok(json!({
+                    "info_hash": info_hash,
+                    "policy": format!("{policy:?}"),
+                    "dry_run": dry_run.unwrap_or(true),
+                    "review_digest": "rev-hardening-1",
+                }))
             }
             async fn list_modules(&self) -> Vec<ModuleDescriptor> {
                 vec![]

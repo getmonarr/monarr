@@ -97,8 +97,13 @@ pub(crate) async fn mcp_http_handler(
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim)
+        .and_then(|v| {
+            let trimmed = v.trim();
+            trimmed
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+                .then(|| trimmed[7..].trim())
+        })
         .filter(|s| !s.is_empty());
     let api_key = headers
         .get("x-api-key")

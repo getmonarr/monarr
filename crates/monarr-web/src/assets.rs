@@ -1,8 +1,31 @@
 use axum::body::Bytes;
+use axum::extract::Query;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use flate2::read::GzDecoder;
+use serde::Deserialize;
 use std::io::Read as _;
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct AssetVersionQuery {
+    pub(crate) v: Option<String>,
+}
+
+pub(crate) fn serve_versioned_asset(
+    headers: &HeaderMap,
+    q: &AssetVersionQuery,
+    gz_bytes: &'static [u8],
+    content_type: &'static str,
+    etag: &'static str,
+) -> Response {
+    let expected_v = etag.trim_matches('"');
+    let cache_control = if q.v.as_deref().map(str::trim) == Some(expected_v) {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=300, must-revalidate"
+    };
+    serve_precompressed_asset(headers, gz_bytes, content_type, etag, cache_control)
+}
 
 include!(concat!(env!("OUT_DIR"), "/ui_assets_meta.rs"));
 
@@ -35,43 +58,46 @@ pub(crate) const WORLD_BORDERS_BIN_GZ: &[u8] =
 pub(crate) const WORLD_FIBER_BIN_GZ: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/world_fiber.bin.gz"));
 
-pub(crate) async fn player_js(headers: HeaderMap) -> Response {
-    serve_precompressed_asset(
+pub(crate) async fn player_js(headers: HeaderMap, Query(q): Query<AssetVersionQuery>) -> Response {
+    serve_versioned_asset(
         &headers,
+        &q,
         PLAYER_JS_GZ,
         "application/javascript; charset=utf-8",
         PLAYER_JS_ETAG,
-        "public, max-age=31536000, immutable",
     )
 }
 
-pub(crate) async fn reader_js(headers: HeaderMap) -> Response {
-    serve_precompressed_asset(
+pub(crate) async fn reader_js(headers: HeaderMap, Query(q): Query<AssetVersionQuery>) -> Response {
+    serve_versioned_asset(
         &headers,
+        &q,
         READER_JS_GZ,
         "application/javascript; charset=utf-8",
         READER_JS_ETAG,
-        "public, max-age=31536000, immutable",
     )
 }
 
-pub(crate) async fn backlog_js(headers: HeaderMap) -> Response {
-    serve_precompressed_asset(
+pub(crate) async fn backlog_js(headers: HeaderMap, Query(q): Query<AssetVersionQuery>) -> Response {
+    serve_versioned_asset(
         &headers,
+        &q,
         BACKLOG_JS_GZ,
         "application/javascript; charset=utf-8",
         BACKLOG_JS_ETAG,
-        "public, max-age=31536000, immutable",
     )
 }
 
-pub(crate) async fn workflows_js(headers: HeaderMap) -> Response {
-    serve_precompressed_asset(
+pub(crate) async fn workflows_js(
+    headers: HeaderMap,
+    Query(q): Query<AssetVersionQuery>,
+) -> Response {
+    serve_versioned_asset(
         &headers,
+        &q,
         WORKFLOWS_JS_GZ,
         "application/javascript; charset=utf-8",
         WORKFLOWS_JS_ETAG,
-        "public, max-age=31536000, immutable",
     )
 }
 
@@ -174,11 +200,20 @@ mod tests {
             let mut gzip_headers = HeaderMap::new();
             gzip_headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
             let gz_resp = match handler_kind {
-                "reader" => reader_js(gzip_headers).await,
-                "workflows" => workflows_js(gzip_headers).await,
-                _ => backlog_js(gzip_headers).await,
+                "reader" => reader_js(gzip_headers, Query(AssetVersionQuery::default())).await,
+                "workflows" => {
+                    workflows_js(gzip_headers, Query(AssetVersionQuery::default())).await
+                }
+                _ => backlog_js(gzip_headers, Query(AssetVersionQuery::default())).await,
             };
             assert_eq!(gz_resp.status(), StatusCode::OK);
+            assert_eq!(
+                gz_resp
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("public, max-age=300, must-revalidate")
+            );
             assert_eq!(
                 gz_resp
                     .headers()
@@ -199,9 +234,11 @@ mod tests {
             assert_eq!(gz_body.as_ref(), expected_gz);
 
             let plain_resp = match handler_kind {
-                "reader" => reader_js(HeaderMap::new()).await,
-                "workflows" => workflows_js(HeaderMap::new()).await,
-                _ => backlog_js(HeaderMap::new()).await,
+                "reader" => reader_js(HeaderMap::new(), Query(AssetVersionQuery::default())).await,
+                "workflows" => {
+                    workflows_js(HeaderMap::new(), Query(AssetVersionQuery::default())).await
+                }
+                _ => backlog_js(HeaderMap::new(), Query(AssetVersionQuery::default())).await,
             };
             assert_eq!(plain_resp.status(), StatusCode::OK);
             assert!(plain_resp.headers().get(header::CONTENT_ENCODING).is_none());
@@ -211,15 +248,33 @@ mod tests {
             let plain_str = std::str::from_utf8(&plain_body).unwrap();
             assert!(plain_str.contains(expected_symbol));
 
+            let versioned_q = Query(AssetVersionQuery {
+                v: Some(expected_etag.trim_matches('"').to_string()),
+            });
+            let ver_resp = match handler_kind {
+                "reader" => reader_js(HeaderMap::new(), versioned_q).await,
+                "workflows" => workflows_js(HeaderMap::new(), versioned_q).await,
+                _ => backlog_js(HeaderMap::new(), versioned_q).await,
+            };
+            assert_eq!(
+                ver_resp
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("public, max-age=31536000, immutable")
+            );
+
             let mut etag_headers = HeaderMap::new();
             etag_headers.insert(
                 header::IF_NONE_MATCH,
                 HeaderValue::from_str(expected_etag).unwrap(),
             );
             let not_mod = match handler_kind {
-                "reader" => reader_js(etag_headers).await,
-                "workflows" => workflows_js(etag_headers).await,
-                _ => backlog_js(etag_headers).await,
+                "reader" => reader_js(etag_headers, Query(AssetVersionQuery::default())).await,
+                "workflows" => {
+                    workflows_js(etag_headers, Query(AssetVersionQuery::default())).await
+                }
+                _ => backlog_js(etag_headers, Query(AssetVersionQuery::default())).await,
             };
             assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
         }

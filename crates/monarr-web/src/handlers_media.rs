@@ -180,6 +180,10 @@ pub(crate) struct ExplainParams {
     kind: Option<String>,
     size_bytes: Option<u64>,
     tags: Option<String>,
+    protocol: Option<String>,
+    is_anime: Option<bool>,
+    original_language: Option<String>,
+    format: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -838,10 +842,21 @@ pub(crate) async fn api_scoring_explain(
     if p.kind.as_deref().is_some_and(|kind| {
         !matches!(
             MediaKind::parse(kind),
-            Some(MediaKind::Tv | MediaKind::Movie)
+            Some(
+                MediaKind::Tv
+                    | MediaKind::Movie
+                    | MediaKind::Music
+                    | MediaKind::Book
+                    | MediaKind::Audiobook
+                    | MediaKind::Comic
+                    | MediaKind::Manga
+            )
         )
     }) {
-        return json_err(StatusCode::BAD_REQUEST, "choose TV or movie");
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "unsupported media kind; expected movie, tv, music, book, audiobook, comic, or manga",
+        );
     }
     let ep_parsed = parse_episode_title(title);
     let mv_parsed = parse_movie_title(title);
@@ -905,6 +920,18 @@ pub(crate) async fn api_scoring_explain(
         ) =>
         {
             monarr_scoring::ArrQualityProfile::preset(profile_ident, kind)
+        }
+        None if !matches!(kind, MediaKind::Movie | MediaKind::Tv)
+            && matches!(
+                profile_ident.trim().to_ascii_lowercase().as_str(),
+                "default" | "lossless-flac" | "flac" | "mp3" | "epub" | "cbz" | "m4b" | "any"
+            ) =>
+        {
+            let mut preset = monarr_scoring::ArrQualityProfile::preset("default", kind);
+            preset.name = profile_ident.to_string();
+            preset.items.clear();
+            preset.language = None;
+            preset
         }
         None => {
             return json_err(
@@ -972,32 +999,96 @@ pub(crate) async fn api_scoring_explain(
     let delay_profile: monarr_scoring::DelayProfile =
         monarr_scoring::DelayProfile::best_for_tags(&delay_profiles, &explain_tags).clone();
 
-    let domain = if kind == MediaKind::Movie {
-        monarr_scoring::DomainDecisionContext::Movie {
+    let original_language = p
+        .original_language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(monarr_scoring::Language::from_name)
+        .filter(|l| *l != monarr_scoring::Language::Unknown);
+    let detected_catalog_fmt =
+        if let Some(explicit) = p.format.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            explicit.to_ascii_lowercase()
+        } else {
+            let low = title.to_ascii_lowercase();
+            let candidates: &[&str] = match kind {
+                MediaKind::Music => &["flac", "alac", "wav", "mp3", "aac", "ogg", "opus", "dsd"],
+                MediaKind::Book => &["epub", "azw3", "mobi", "pdf", "txt"],
+                MediaKind::Audiobook => &["m4b", "mp3", "m4a", "flac", "opus"],
+                MediaKind::Comic | MediaKind::Manga => &["cbz", "cbr", "cb7", "pdf"],
+                _ => &[],
+            };
+            candidates
+                .iter()
+                .find(|tok| {
+                    low.split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|word| word == **tok)
+                })
+                .map(|s| (*s).to_string())
+                .unwrap_or_default()
+        };
+    let catalog_format_allowed = match kind {
+        MediaKind::Movie | MediaKind::Tv => true,
+        _ => {
+            !detected_catalog_fmt.is_empty()
+                && (profile.items.is_empty()
+                    || profile_ident.eq_ignore_ascii_case("default")
+                    || profile
+                        .name
+                        .to_ascii_lowercase()
+                        .contains(&detected_catalog_fmt)
+                    || profile.items.iter().any(|it| {
+                        it.allowed
+                            && (it.name.as_deref().is_some_and(|n| {
+                                n.to_ascii_lowercase().contains(&detected_catalog_fmt)
+                            }) || it.quality.is_some_and(|q| {
+                                q.title()
+                                    .to_ascii_lowercase()
+                                    .contains(&detected_catalog_fmt)
+                            }))
+                    }))
+        }
+    };
+    let explain_protocol = p
+        .protocol
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "torrent".to_string());
+    let domain = match kind {
+        MediaKind::Movie => monarr_scoring::DomainDecisionContext::Movie {
             parsed: &mv_parsed,
             runtime_mins: 120,
             movie_is_available: true,
             availability_label: "released",
             allow_hardcoded_subs: false,
             whitelisted_hardcoded_subs: Vec::new(),
-            original_language: None,
-        }
-    } else {
-        monarr_scoring::DomainDecisionContext::Tv {
+            original_language,
+        },
+        MediaKind::Tv => monarr_scoring::DomainDecisionContext::Tv {
             parsed: &ep_parsed,
-            is_anime: false,
+            is_anime: p.is_anime.unwrap_or(false),
             episode_runtimes_mins: vec![45],
             episode_air_dates: Vec::new(),
             allow_multi_season: true,
             allow_split_episode: true,
             season_pack_only: false,
-            original_language: None,
-        }
+            original_language,
+        },
+        other => monarr_scoring::DomainDecisionContext::Catalog {
+            kind: other,
+            target_revision: "explain",
+            format: &detected_catalog_fmt,
+            format_allowed: catalog_format_allowed,
+            title_matched: true,
+            original_language,
+        },
     };
 
     let eval_input = monarr_scoring::DecisionEvaluationInput {
         release_title: title.to_string(),
-        protocol: "torrent".to_string(),
+        protocol: explain_protocol.clone(),
         size_bytes: p.size_bytes.unwrap_or(0),
         seeders: Some(10),
         peers: Some(10),
@@ -1040,9 +1131,20 @@ pub(crate) async fn api_scoring_explain(
         obj.insert(
             "simulation".into(),
             json!({
-                "kind": kind.as_str(), "profile": profile.name, "source": profile_source,
-                "runtime_minutes": if kind == MediaKind::Movie {120} else {45},
-                "size_bytes": p.size_bytes, "seeders": 10, "peers": 10
+                "kind": kind.as_str(),
+                "profile": profile.name,
+                "source": profile_source,
+                "protocol": explain_protocol,
+                "format": if detected_catalog_fmt.is_empty() { Value::Null } else { json!(detected_catalog_fmt) },
+                "is_anime": p.is_anime.unwrap_or(false),
+                "runtime_minutes": match kind {
+                    MediaKind::Movie => json!(120),
+                    MediaKind::Tv => json!(45),
+                    _ => Value::Null,
+                },
+                "size_bytes": p.size_bytes,
+                "seeders": 10,
+                "peers": 10
             }),
         );
         obj.insert("canonical".into(), json!(true));

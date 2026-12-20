@@ -49,6 +49,7 @@ enum CompatOp {
     SabGlobalPause { seconds: Option<u64> },
     SabGlobalResume { clear_manual: bool },
     SabSetSpeedLimit { bytes_per_second: Option<u64> },
+    SabSetSpeedLimitPercent { percent: u8 },
     NzbStatusEnriched,
     NzbListGroupsEnriched(Command),
     NzbServerVolumes,
@@ -69,6 +70,7 @@ impl CompatOp {
             Self::SabGlobalPause { .. }
             | Self::SabGlobalResume { .. }
             | Self::SabSetSpeedLimit { .. }
+            | Self::SabSetSpeedLimitPercent { .. }
             | Self::NzbGlobalPause
             | Self::NzbGlobalResume
             | Self::NzbScheduleResume { .. }
@@ -442,7 +444,8 @@ async fn api_usenet_sorting_preview(
         Ok(v) => v,
         Err(_) => return with_security_headers(json_err(BAD, "invalid sorting preview payload")),
     };
-    native_json_response(evaluate_sorting_preview_report(&req))
+    let allowed_roots = load_allowed_sorting_roots(&st).await;
+    native_json_response(evaluate_sorting_preview_report_confined(req, allowed_roots).await)
 }
 
 fn with_security_headers(mut resp: Response) -> Response {
@@ -465,6 +468,15 @@ async fn endpoint(
     with_security_headers(endpoint_inner(st, web, cache, slots, req).await)
 }
 
+fn usenet_auth_failed_response(code: StatusCode) -> Response {
+    let mut resp = json_err(code, "invalid queue request or credentials");
+    if code == UNAUTHORIZED {
+        resp.headers_mut()
+            .insert("x-monarr-auth-failed", HeaderValue::from_static("1"));
+    }
+    resp
+}
+
 async fn endpoint_inner(
     st: WebAppState,
     web: Arc<monarr_core::config::WebConfig>,
@@ -484,43 +496,82 @@ async fn endpoint_inner(
     let Some(key) = web.usenet_queue_key() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Ok(permit) = slots.0.try_acquire_owned() else {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
-    };
     if req.uri().query().is_some() {
         return json_err(BAD, "use a POST body without query parameters");
     }
-    let parse = async {
-        let (mut op, id) = match driver {
-            UsenetQueueDriver::Sabnzbd => (sab_parse_op(req, key).await?, None),
-            UsenetQueueDriver::Nzbget => rpc_parse_op(req, key)
-                .await
-                .map(|(op, id)| (op, Some(id)))?,
-        };
-        let mut held = permit;
-        if let CompatOp::Queue(
-            Command::Append { bytes, .. }
-            | Command::AppendSab { bytes, .. }
-            | Command::AppendNzbget { bytes, .. },
-        ) = &mut op
-        {
-            if cfg.writable && bytes.starts_with(GZIP) {
-                // Authenticate first. Keep the slot inside the blocking task
-                // if its HTTP caller times out or disconnects mid-decode.
-                let packed = std::mem::take(bytes);
-                let (slot, decoded) = tokio::task::spawn_blocking(move || (held, gunzip(&packed)))
-                    .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                held = slot;
-                *bytes = decoded?;
+    // WEB-P0-06: Never let unauthenticated requests consume the 2-slot global semaphore.
+    let (op, id, permit) = match driver {
+        UsenetQueueDriver::Nzbget => {
+            if let Err(code) = rpc_authenticate_headers(req.headers(), key) {
+                return usenet_auth_failed_response(code);
+            }
+            let Ok(permit) = slots.0.try_acquire_owned() else {
+                return StatusCode::TOO_MANY_REQUESTS.into_response();
+            };
+            let parse = async {
+                let (mut op, id) = rpc_parse_op(req, key).await?;
+                let mut held = permit;
+                if let CompatOp::Queue(
+                    Command::Append { bytes, .. }
+                    | Command::AppendSab { bytes, .. }
+                    | Command::AppendNzbget { bytes, .. },
+                ) = &mut op
+                {
+                    if cfg.writable && bytes.starts_with(GZIP) {
+                        let packed = std::mem::take(bytes);
+                        let (slot, decoded) =
+                            tokio::task::spawn_blocking(move || (held, gunzip(&packed)))
+                                .await
+                                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                        held = slot;
+                        *bytes = decoded?;
+                    }
+                }
+                Ok::<_, StatusCode>((op, Some(id), held))
+            };
+            match tokio::time::timeout(Duration::from_secs(30), parse).await {
+                Ok(Ok(v)) => v,
+                Ok(Err(code)) => return usenet_auth_failed_response(code),
+                Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
             }
         }
-        Ok((op, id, held))
-    };
-    let (op, id, permit) = match tokio::time::timeout(Duration::from_secs(30), parse).await {
-        Ok(Ok(v)) => v,
-        Ok(Err(code)) => return json_err(code, "invalid queue request or credentials"),
-        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+        UsenetQueueDriver::Sabnzbd => {
+            // Authenticate & parse form body under a short timeout BEFORE acquiring a slot.
+            let mut op =
+                match tokio::time::timeout(Duration::from_secs(3), sab_parse_op(req, key)).await {
+                    Ok(Ok(op)) => op,
+                    Ok(Err(code)) => return usenet_auth_failed_response(code),
+                    Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+                };
+            let Ok(mut permit) = slots.0.try_acquire_owned() else {
+                return StatusCode::TOO_MANY_REQUESTS.into_response();
+            };
+            if let CompatOp::Queue(
+                Command::Append { bytes, .. }
+                | Command::AppendSab { bytes, .. }
+                | Command::AppendNzbget { bytes, .. },
+            ) = &mut op
+            {
+                if cfg.writable && bytes.starts_with(GZIP) {
+                    let packed = std::mem::take(bytes);
+                    let decoded = tokio::time::timeout(
+                        Duration::from_secs(30),
+                        tokio::task::spawn_blocking(move || (permit, gunzip(&packed))),
+                    )
+                    .await;
+                    match decoded {
+                        Ok(Ok((slot, Ok(plain)))) => {
+                            permit = slot;
+                            *bytes = plain;
+                        }
+                        Ok(Ok((_, Err(code)))) => return usenet_auth_failed_response(code),
+                        Ok(Err(_)) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+                    }
+                }
+            }
+            (op, None, permit)
+        }
     };
     let write = op.mutates();
     if write && !cfg.writable {
@@ -538,6 +589,7 @@ async fn endpoint_inner(
                     CompatOp::SabGlobalPause { .. }
                         | CompatOp::SabGlobalResume { .. }
                         | CompatOp::SabSetSpeedLimit { .. }
+                        | CompatOp::SabSetSpeedLimitPercent { .. }
                 ) =>
             {
                 json!({"status":false})
@@ -1003,6 +1055,48 @@ async fn execute_compat_op(
                 "speed_limit_bytes_per_second": bytes_per_second,
             }))
         }
+        CompatOp::SabSetSpeedLimitPercent { percent } => {
+            let bytes_per_second = if percent == 0 {
+                None
+            } else {
+                let cfg_val = st.control.get_redacted_config().await?;
+                let baseline = cfg_val
+                    .pointer("/usenet/max_speed_bytes_per_second")
+                    .or_else(|| cfg_val.pointer("/usenet/speed_limit_bytes_per_second"))
+                    .and_then(Value::as_u64)
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| {
+                        monarr_core::MonarrError::Parse(
+                            "percentage speedlimit requires a configured baseline speed limit"
+                                .into(),
+                        )
+                    })?;
+                let scaled = baseline
+                    .saturating_mul(u64::from(percent))
+                    .saturating_div(100)
+                    .clamp(1, MAX_SPEED_LIMIT_BPS);
+                Some(scaled)
+            };
+            match st.control.usenet_speed_limit_set(bytes_per_second).await {
+                Ok(_) => {
+                    return Ok(json!({
+                        "status": true,
+                        "speed_limit_bytes_per_second": bytes_per_second,
+                    }));
+                }
+                Err(monarr_core::MonarrError::ModuleNotCompiled(_)) => {}
+                Err(err) => return Err(err),
+            }
+            st.control
+                .patch_config(json!({
+                    "usenet": { "speed_limit_bytes_per_second": bytes_per_second }
+                }))
+                .await?;
+            Ok(json!({
+                "status": true,
+                "speed_limit_bytes_per_second": bytes_per_second,
+            }))
+        }
         CompatOp::NzbStatusEnriched => {
             let mut body = st
                 .control
@@ -1120,7 +1214,14 @@ async fn execute_compat_op(
             Ok(json!({ "result": true }))
         }
         CompatOp::RssPreview(req) => evaluate_rss_preview(&req, now, driver),
-        CompatOp::SortingPreview(req) => evaluate_sorting_preview(&req, driver),
+        CompatOp::SortingPreview(req) => {
+            let allowed_roots = load_allowed_sorting_roots(st).await;
+            let preview = evaluate_sorting_preview_report_confined(req, allowed_roots).await?;
+            Ok(match driver {
+                UsenetQueueDriver::Sabnzbd => json!({ "sorting_preview": preview }),
+                UsenetQueueDriver::Nzbget => json!({ "result": preview }),
+            })
+        }
     }
 }
 
@@ -1869,18 +1970,50 @@ fn validate_safe_sorting_value(field: &str, raw: &str) -> monarr_core::Result<St
     Ok(trimmed.to_owned())
 }
 
-fn evaluate_sorting_preview(
-    req: &SortingPreviewRequest,
-    driver: UsenetQueueDriver,
-) -> monarr_core::Result<Value> {
-    let preview = evaluate_sorting_preview_report(req)?;
-    Ok(match driver {
-        UsenetQueueDriver::Sabnzbd => json!({ "sorting_preview": preview }),
-        UsenetQueueDriver::Nzbget => json!({ "result": preview }),
+async fn load_allowed_sorting_roots(st: &WebAppState) -> Vec<std::path::PathBuf> {
+    let mut raw_roots = Vec::new();
+    if let Ok(cfg_val) = st.control.get_redacted_config().await {
+        for ptr in ["/storage/media_roots", "/storage/download_roots"] {
+            if let Some(arr) = cfg_val.pointer(ptr).and_then(Value::as_array) {
+                for p in arr.iter().filter_map(Value::as_str) {
+                    let trimmed = p.trim();
+                    if !trimmed.is_empty() {
+                        raw_roots.push(std::path::PathBuf::from(trimmed));
+                    }
+                }
+            }
+        }
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut canonical = Vec::new();
+        for r in raw_roots {
+            if let Ok(c) = std::fs::canonicalize(&r) {
+                if !canonical.contains(&c) {
+                    canonical.push(c);
+                }
+            }
+        }
+        canonical
     })
+    .await
+    .unwrap_or_default()
 }
 
-fn evaluate_sorting_preview_report(req: &SortingPreviewRequest) -> monarr_core::Result<Value> {
+async fn evaluate_sorting_preview_report_confined(
+    req: SortingPreviewRequest,
+    allowed_roots: Vec<std::path::PathBuf>,
+) -> monarr_core::Result<Value> {
+    tokio::task::spawn_blocking(move || evaluate_sorting_preview_report(&req, &allowed_roots))
+        .await
+        .map_err(|e| {
+            monarr_core::MonarrError::Internal(format!("sorting preview worker failed: {e}"))
+        })?
+}
+
+fn evaluate_sorting_preview_report(
+    req: &SortingPreviewRequest,
+    allowed_roots: &[std::path::PathBuf],
+) -> monarr_core::Result<Value> {
     use chrono::Datelike;
     use monarr_core::MonarrError;
     use std::path::{Component, Path, PathBuf};
@@ -1909,16 +2042,44 @@ fn evaluate_sorting_preview_report(req: &SortingPreviewRequest) -> monarr_core::
     {
         return Err(MonarrError::Parse("unsafe approved_root".into()));
     }
-    if let Ok(meta) = std::fs::symlink_metadata(&root) {
+    // COMPAT-P1-09: Confine approved_root inside configured storage roots BEFORE inspecting
+    // leaf existence/type so callers cannot probe host paths as an oracle.
+    if allowed_roots.is_empty() {
+        return Err(MonarrError::Policy(
+            "approved_root is outside configured storage roots".into(),
+        ));
+    }
+    let resolved_root = {
+        let mut cursor = root.as_path();
+        let mut matched_root = None;
+        loop {
+            if let Ok(canon) = std::fs::canonicalize(cursor) {
+                if allowed_roots.iter().any(|ar| canon.starts_with(ar)) {
+                    let tail = root.strip_prefix(cursor).unwrap_or_else(|_| Path::new(""));
+                    matched_root = Some(canon.join(tail));
+                }
+                break;
+            }
+            match cursor.parent() {
+                Some(p) if p != cursor => cursor = p,
+                _ => break,
+            }
+        }
+        matched_root.ok_or_else(|| {
+            MonarrError::Policy("approved_root is outside configured storage roots".into())
+        })?
+    };
+    if let Ok(meta) = std::fs::symlink_metadata(&resolved_root) {
         if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
             return Err(MonarrError::Parse(
                 "approved_root must be a real directory".into(),
             ));
         }
-        if root.canonicalize().ok().as_deref() != Some(root.as_path()) {
+        if resolved_root.canonicalize().ok().as_deref() != Some(resolved_root.as_path()) {
             return Err(MonarrError::Parse("approved_root symlink escape".into()));
         }
     }
+    let root = resolved_root;
 
     let title = validate_safe_sorting_value("title", &req.title)?;
     let ext = req.extension.trim().trim_start_matches('.');
@@ -2429,16 +2590,49 @@ async fn sab_parse_op(req: Request, key: &SecretString) -> Parsed<CompatOp> {
             }
             Some("speedlimit") => {
                 let raw = fields.remove("value").ok_or(BAD)?;
-                let bytes_per_second = if raw.is_empty() || raw == "0" {
-                    None
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed == "0" || trimmed == "0%" {
+                    CompatOp::SabSetSpeedLimit {
+                        bytes_per_second: None,
+                    }
+                } else if let Some(pct_str) = trimmed.strip_suffix('%') {
+                    let pct = pct_str.trim().parse::<u8>().map_err(|_| BAD)?;
+                    if pct > 100 {
+                        return Err(BAD);
+                    }
+                    CompatOp::SabSetSpeedLimitPercent { percent: pct }
                 } else {
-                    let bps = raw.parse::<u64>().map_err(|_| BAD)?;
+                    let lower = trimmed.to_ascii_lowercase();
+                    let (num_str, mult): (&str, u64) = if let Some(n) = lower
+                        .strip_suffix("gib")
+                        .or_else(|| lower.strip_suffix("gb"))
+                        .or_else(|| lower.strip_suffix('g'))
+                    {
+                        (n.trim(), 1024 * 1024 * 1024)
+                    } else if let Some(n) = lower
+                        .strip_suffix("mib")
+                        .or_else(|| lower.strip_suffix("mb"))
+                        .or_else(|| lower.strip_suffix('m'))
+                    {
+                        (n.trim(), 1024 * 1024)
+                    } else if let Some(n) = lower
+                        .strip_suffix("kib")
+                        .or_else(|| lower.strip_suffix("kb"))
+                        .or_else(|| lower.strip_suffix('k'))
+                    {
+                        (n.trim(), 1024)
+                    } else {
+                        (lower.as_str(), 1)
+                    };
+                    let val = num_str.parse::<u64>().map_err(|_| BAD)?;
+                    let bps = val.checked_mul(mult).ok_or(BAD)?;
                     if bps > MAX_SPEED_LIMIT_BPS {
                         return Err(BAD);
                     }
-                    Some(bps)
-                };
-                CompatOp::SabSetSpeedLimit { bytes_per_second }
+                    CompatOp::SabSetSpeedLimit {
+                        bytes_per_second: (bps > 0).then_some(bps),
+                    }
+                }
             }
             _ => return Err(BAD),
         },
@@ -2857,9 +3051,8 @@ fn rpc_append(params: &str, verified_handoff: bool) -> Parsed<Command> {
     })
 }
 
-async fn rpc_parse_op(req: Request, key: &SecretString) -> Parsed<(CompatOp, RpcId)> {
-    let verified_handoff = handoff_requested(&req)?;
-    let mut auth = req.headers().get_all(header::AUTHORIZATION).iter();
+fn rpc_authenticate_headers(headers: &HeaderMap, key: &SecretString) -> Parsed<()> {
+    let mut auth = headers.get_all(header::AUTHORIZATION).iter();
     let basic = auth
         .next()
         .and_then(|v| v.to_str().ok())
@@ -2873,7 +3066,12 @@ async fn rpc_parse_op(req: Request, key: &SecretString) -> Parsed<(CompatOp, Rpc
             .and_then(|s| s.strip_prefix("monarr:"))
             .map(str::to_owned),
         key,
-    )?;
+    )
+}
+
+async fn rpc_parse_op(req: Request, key: &SecretString) -> Parsed<(CompatOp, RpcId)> {
+    let verified_handoff = handoff_requested(&req)?;
+    rpc_authenticate_headers(req.headers(), key)?;
     if media_type(req.headers())? != "application/json" {
         return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
@@ -4420,6 +4618,10 @@ mod tests {
                             "password": "TOP_SECRET_NNTP_PW"
                         }
                     ]
+                },
+                "storage": {
+                    "media_roots": [std::env::temp_dir().canonicalize().unwrap_or_else(|_| std::env::temp_dir()).to_string_lossy().into_owned()],
+                    "download_roots": []
                 }
             }))
         }
@@ -5162,7 +5364,15 @@ mod tests {
     #[async_trait::async_trait]
     impl ControlPlane for NativeUsenetTestControl {
         async fn get_redacted_config(&self) -> Result<Value> {
-            unreachable!("native usenet handlers must delegate to usenet_* methods")
+            let tmp = std::env::temp_dir()
+                .canonicalize()
+                .unwrap_or_else(|_| std::env::temp_dir());
+            Ok(json!({
+                "storage": {
+                    "media_roots": [tmp.to_string_lossy().into_owned()],
+                    "download_roots": []
+                }
+            }))
         }
         async fn patch_config(&self, _: Value) -> Result<Value> {
             unreachable!("native usenet handlers must delegate to usenet_* methods")
@@ -5568,5 +5778,102 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_security_headers(&headers);
         assert_eq!(body["code"], "module_disabled");
+    }
+
+    #[tokio::test]
+    async fn web_p0_06_and_compat_p1_08_unauth_does_not_hold_slots_and_marks_auth_failed() {
+        let cfg = compat_cfg(true, true, vec!["tv"]);
+        let control = Arc::new(UninvokedControlPlane);
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/nzbget/jsonrpc")
+            .header(header::AUTHORIZATION, "Basic d3Jvbmc6d3Jvbmc=")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                r#"{"id":1,"method":"version","params":[]}"#,
+            ))
+            .unwrap();
+        let (status, headers, _) = run_parity_endpoint(req, cfg.clone(), control.clone()).await;
+        assert_eq!(status, UNAUTHORIZED);
+        assert_eq!(
+            headers
+                .get("x-monarr-auth-failed")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+
+        let bad_sab = Request::builder()
+            .method(Method::POST)
+            .uri("/sabnzbd/api")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from("mode=version&apikey=wrong"))
+            .unwrap();
+        let (status, headers, _) = run_parity_endpoint(bad_sab, cfg, control).await;
+        assert_eq!(status, UNAUTHORIZED);
+        assert_eq!(
+            headers
+                .get("x-monarr-auth-failed")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn compat_p1_09_sorting_preview_rejects_outside_roots_uniformly() {
+        let allowed = vec![std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| std::env::temp_dir())];
+        let mk_req = |root: &str| SortingPreviewRequest {
+            name: "test".into(),
+            kind: "movie".into(),
+            template: "{title}.{ext}".into(),
+            approved_root: root.into(),
+            title: "Film".into(),
+            extension: "mkv".into(),
+            year: Some(2026),
+            season: None,
+            episode: None,
+            episode_title: None,
+            air_date: None,
+            quality: None,
+        };
+        let e1 = evaluate_sorting_preview_report(&mk_req("/etc/passwd"), &allowed).unwrap_err();
+        let e2 =
+            evaluate_sorting_preview_report(&mk_req("/etc/nonexistent"), &allowed).unwrap_err();
+        assert_eq!(err_status(&e1), StatusCode::FORBIDDEN);
+        assert_eq!(err_status(&e2), StatusCode::FORBIDDEN);
+        assert_eq!(e1.to_string(), e2.to_string());
+    }
+
+    #[tokio::test]
+    async fn compat_p2_06_sab_speedlimit_parses_k_m_and_percent() {
+        let cfg = compat_cfg(true, true, vec!["tv"]);
+        let control = Arc::new(ParityUsenetControl::new(false));
+        let (st_k, _, b_k) = run_parity_endpoint(
+            sab_form("mode=config&name=speedlimit&value=512K"),
+            cfg.clone(),
+            control.clone(),
+        )
+        .await;
+        assert_eq!(st_k, StatusCode::OK);
+        assert_eq!(b_k["speed_limit_bytes_per_second"], 512 * 1024);
+
+        let (st_m, _, b_m) = run_parity_endpoint(
+            sab_form("mode=config&name=speedlimit&value=10M"),
+            cfg.clone(),
+            control.clone(),
+        )
+        .await;
+        assert_eq!(st_m, StatusCode::OK);
+        assert_eq!(b_m["speed_limit_bytes_per_second"], 10 * 1024 * 1024);
+
+        let (st_p, _, b_p) = run_parity_endpoint(
+            sab_form("mode=config&name=speedlimit&value=50%"),
+            cfg,
+            control,
+        )
+        .await;
+        assert_eq!(st_p, StatusCode::OK);
+        assert_eq!(b_p["speed_limit_bytes_per_second"], 5 * 1024 * 1024);
     }
 }

@@ -593,7 +593,7 @@ pub(super) async fn prowlarr_indexer_download(
     let mut final_resp = None;
     for hop in 0..=MAX_PROWLARR_REDIRECT_HOPS {
         let client = if allow_private_hop {
-            pool.no_redirect()
+            pool.no_redirect_lan_safe()
         } else {
             pool.no_redirect_ssrf()
         };
@@ -744,7 +744,10 @@ pub(super) async fn prowlarr_indexer_test_all(
                 "id": pid,
                 "monarrId": mid,
                 "isValid": false,
-                "validationFailures": [validation_failure("baseUrl", e.to_string())]
+                "validationFailures": [validation_failure(
+                    "baseUrl",
+                    crate::arr_compat::redact_multiline_log_text(&e.to_string()),
+                )]
             })),
         }
     }
@@ -1949,12 +1952,9 @@ fn scheduled_system_tasks(commands: &[Value]) -> Vec<Value> {
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| now.to_rfc3339())
     };
-    let defs: [(i64, &str, &str, i64); 5] = [
+    let defs: [(i64, &str, &str, i64); 2] = [
         (1, "Application Indexer Sync", "ApplicationIndexerSync", 60),
         (2, "Check Health", "HealthCheck", 360),
-        (3, "RSS Sync", "RssSync", 15),
-        (4, "Backup", "Backup", 10_080),
-        (5, "Housekeeping", "Housekeeping", 1_440),
     ];
     defs.into_iter()
         .map(|(id, name, task_name, interval_mins)| {

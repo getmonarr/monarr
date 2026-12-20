@@ -300,6 +300,23 @@ fn build_router_with_telemetry_live_config_and_livetv(
         .route("/healthz", get(healthz))
         .route("/favicon.ico", get(favicon_svg))
         .route("/manifest.webmanifest", get(manifest_webmanifest))
+        .route(
+            "/requests/manifest.webmanifest",
+            get(handlers_core::requests_manifest_webmanifest),
+        )
+        .route("/requests/sw.js", get(handlers_core::requests_sw_js))
+        .route(
+            "/requests/icon-192.png",
+            get(handlers_core::requests_icon_192_png),
+        )
+        .route(
+            "/requests/icon-512.png",
+            get(handlers_core::requests_icon_512_png),
+        )
+        .route(
+            "/requests/apple-touch-icon.png",
+            get(handlers_core::requests_apple_touch_icon_png),
+        )
         .route("/api/v1/health", get(healthz))
         .route("/api/v1/dashboard/health", get(dashboard::health))
         .route("/", get(index_html))
@@ -331,6 +348,10 @@ fn build_router_with_telemetry_live_config_and_livetv(
         .route("/assets/monarr-backlog.js", get(assets::backlog_js))
         .route("/assets/monarr-workflows.js", get(assets::workflows_js))
         .route("/assets/oauth-callback.js", get(asset_oauth_callback_js))
+        .route(
+            "/assets/oauth-callback.css",
+            get(handlers_ecosystem::asset_oauth_callback_css),
+        )
         .route("/api/v1/status", get(api_status))
         .route(
             "/api/v1/system/cutover-readiness",

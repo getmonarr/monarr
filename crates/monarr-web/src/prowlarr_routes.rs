@@ -74,6 +74,14 @@ pub fn torznab_router() -> Router<WebAppState> {
             "/nzbhydra/gettorrent/api/{id}",
             get(parity_ext::nzbhydra_download_handler),
         )
+        .route(
+            "/prowlarr/{indexer_id}/api",
+            get(prowlarr_torznab_indexer_api).post(prowlarr_torznab_indexer_api),
+        )
+        .route(
+            "/prowlarr/{indexer_id}/download",
+            get(prowlarr_torznab_indexer_download),
+        )
 }
 
 pub fn prowlarr_router() -> Router<WebAppState> {
@@ -289,14 +297,6 @@ pub fn prowlarr_router() -> Router<WebAppState> {
         .route(
             "/prowlarr/api/v1/notification/action/{name}",
             post(parity_ext::prowlarr_notification_action),
-        )
-        .route(
-            "/prowlarr/{indexer_id}/api",
-            get(prowlarr_torznab_indexer_api).post(prowlarr_torznab_indexer_api),
-        )
-        .route(
-            "/prowlarr/{indexer_id}/download",
-            get(prowlarr_torznab_indexer_download),
         )
         .route(
             "/prowlarr/api/v1/appprofile",
@@ -847,7 +847,7 @@ async fn api_indexers_download(
     let mut final_resp = None;
     for hop in 0..=3usize {
         let client = if allow_private_hop {
-            pool.no_redirect()
+            pool.no_redirect_lan_safe()
         } else {
             pool.no_redirect_ssrf()
         };
@@ -1164,6 +1164,9 @@ async fn authorize_prowlarr_proxy(
     query_apikey: Option<&str>,
     connect_info: Option<SocketAddr>,
 ) -> Option<crate::TorznabGateVerified> {
+    if !cfg.enable_torznab_proxy {
+        return None;
+    }
     if let Some(qk) = query_apikey {
         crate::validate_torznab_api_key(
             cfg,
@@ -1193,6 +1196,15 @@ async fn authorize_prowlarr_proxy(
         }
     }
     None
+}
+
+fn torznab_proxy_disabled_response() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<error code=\"200\" description=\"Torznab proxy is disabled\"/>",
+    )
+        .into_response()
 }
 
 async fn resolve_prowlarr_proxy_target(
@@ -1318,6 +1330,9 @@ async fn prowlarr_torznab_indexer_api(
         .as_ref()
         .map(|Extension(c)| c.0.as_ref())
         .unwrap_or(&st.cfg);
+    if !cfg.enable_torznab_proxy {
+        return torznab_proxy_disabled_response();
+    }
     let peer = connect_info.as_ref().map(|Extension(ConnectInfo(sa))| *sa);
     let verified = match gate_verified {
         Some(Extension(verified)) => verified,
@@ -1365,6 +1380,9 @@ async fn prowlarr_torznab_indexer_download(
         .as_ref()
         .map(|Extension(c)| c.0.as_ref())
         .unwrap_or(&st.cfg);
+    if !cfg.enable_torznab_proxy {
+        return torznab_proxy_disabled_response();
+    }
     let peer = connect_info.as_ref().map(|Extension(ConnectInfo(sa))| *sa);
     if gate_verified.is_none()
         && authorize_prowlarr_proxy(&st, cfg, &headers, q.apikey.as_deref(), peer)
@@ -1622,7 +1640,11 @@ async fn prowlarr_health(
                 Some(json!({
                     "source": format!("IndexerHealthCheck ({})", ix.get("name").and_then(Value::as_str).unwrap_or("indexer")),
                     "type": if open { "error" } else { "warning" },
-                    "message": ix.get("last_error").and_then(Value::as_str).unwrap_or("Indexer experiencing repeated failures"),
+                    "message": crate::arr_compat::redact_multiline_log_text(
+                        ix.get("last_error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Indexer experiencing repeated failures"),
+                    ),
                     "wikiUrl": Value::Null,
                 }))
             } else {
@@ -2351,7 +2373,11 @@ async fn prowlarr_indexer_test_body(
         .await
         .unwrap_or(raw_id);
     match st.control.test_indexer(&resolved).await {
-        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Ok(msg) => Json(json!({
+            "ok": true,
+            "message": crate::arr_compat::redact_multiline_log_text(&msg)
+        }))
+        .into_response(),
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -2368,7 +2394,11 @@ async fn prowlarr_indexer_test_id(
     }
     let resolved = resolve_prowlarr_indexer_id(&st, &id).await.unwrap_or(id);
     match st.control.test_indexer(&resolved).await {
-        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Ok(msg) => Json(json!({
+            "ok": true,
+            "message": crate::arr_compat::redact_multiline_log_text(&msg)
+        }))
+        .into_response(),
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -2406,7 +2436,10 @@ async fn prowlarr_indexer_status(
                     "monarrId": mid,
                     "escalationLevel": fails,
                     "disabledTill": open,
-                    "lastError": ix.get("last_error").cloned().unwrap_or(Value::Null),
+                    "lastError": match ix.get("last_error") {
+                        Some(Value::String(s)) => Value::String(crate::arr_compat::redact_multiline_log_text(s)),
+                        _ => Value::Null,
+                    },
                 }))
             } else {
                 None
@@ -4010,7 +4043,7 @@ async fn prowlarr_command_execute(
             }
             (
                 "ApplicationIndexerSync",
-                "Reconciled local application profiles with zero external calls",
+                "No external sync performed; reconciled local application profiles only",
                 indexers,
                 apps.len(),
             )
@@ -4069,7 +4102,15 @@ async fn prowlarr_system_backup_list(
     if !authorize_prowlarr_v1(&st, live.as_ref(), &headers, q.apikey.as_deref()) {
         return prowlarr_unauth();
     }
-    Json(json!([])).into_response()
+    (
+        StatusCode::OK,
+        [(
+            "x-monarr-notice",
+            "backup management is not exposed via Prowlarr compat; use native Monarr backup endpoints",
+        )],
+        Json(json!([])),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -4403,6 +4444,7 @@ mod tests {
     fn test_app(control: Arc<MockProwlarrControl>) -> Router {
         let cfg = WebConfig {
             auth_token: Some(SecretString::new("test-prowlarr-key")),
+            enable_torznab_proxy: true,
             ..Default::default()
         };
         let state = WebAppState {
@@ -4412,6 +4454,7 @@ mod tests {
             events: EventBus::new(16),
         };
         prowlarr_router()
+            .merge(torznab_router())
             .with_state(state)
             .layer(Extension(crate::EffectiveWebConfig(cfg.into())))
     }
@@ -5313,6 +5356,7 @@ mod tests {
             events: EventBus::new(16),
         };
         prowlarr_router()
+            .merge(torznab_router())
             .with_state(state)
             .layer(Extension(crate::EffectiveWebConfig(cfg.into())))
     }
@@ -5405,6 +5449,7 @@ mod tests {
         let tz_cfg = WebConfig {
             auth_token: Some(SecretString::new("test-prowlarr-key")),
             torznab_api_key: Some(SecretString::new("dedicated-tz-key")),
+            enable_torznab_proxy: true,
             ..Default::default()
         };
         let denied_bearer = test_app_with_cfg(tz_cfg, Arc::clone(&ctrl))
@@ -6095,5 +6140,126 @@ mod tests {
             "vault_secret_key leaked: {text}"
         );
         assert_eq!(scrubbed["config_json"]["channel"], "alerts");
+    }
+
+    #[tokio::test]
+    async fn web_p0_04_prowlarr_torznab_proxy_lives_under_torznab_router_and_honors_flag() {
+        let ctrl = Arc::new(MockProwlarrControl::default());
+        let prowlarr_only = prowlarr_router().with_state(WebAppState {
+            cfg: monarr_core::config::WebConfig {
+                enable_torznab_proxy: true,
+                auth_token: Some(SecretString::new("admin-tok")),
+                torznab_api_key: Some(SecretString::new("tz-tok")),
+                ..Default::default()
+            },
+            control: Arc::clone(&ctrl) as Arc<dyn monarr_kernel::ControlPlane>,
+            mcp: None,
+            events: crate::EventBus::default(),
+        });
+        let r_missing = prowlarr_only
+            .oneshot(
+                Request::builder()
+                    .uri("/prowlarr/all/api?t=caps&apikey=tz-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_missing.status(), StatusCode::NOT_FOUND);
+
+        let tz_disabled = torznab_router().with_state(WebAppState {
+            cfg: monarr_core::config::WebConfig {
+                enable_torznab_proxy: false,
+                auth_token: Some(SecretString::new("admin-tok")),
+                torznab_api_key: Some(SecretString::new("tz-tok")),
+                ..Default::default()
+            },
+            control: Arc::clone(&ctrl) as Arc<dyn monarr_kernel::ControlPlane>,
+            mcp: None,
+            events: crate::EventBus::default(),
+        });
+        let r_dis = tz_disabled
+            .oneshot(
+                Request::builder()
+                    .uri("/prowlarr/all/api?t=caps&apikey=admin-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_dis.status(), StatusCode::NOT_FOUND);
+
+        let tz_enabled = torznab_router().with_state(WebAppState {
+            cfg: monarr_core::config::WebConfig {
+                enable_torznab_proxy: true,
+                auth_token: Some(SecretString::new("admin-tok")),
+                torznab_api_key: Some(SecretString::new("tz-tok")),
+                ..Default::default()
+            },
+            control: ctrl as Arc<dyn monarr_kernel::ControlPlane>,
+            mcp: None,
+            events: crate::EventBus::default(),
+        });
+        let r_wrong = tz_enabled
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/prowlarr/all/api?t=caps&apikey=admin-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_wrong.status(), StatusCode::UNAUTHORIZED);
+
+        let r_ok = tz_enabled
+            .oneshot(
+                Request::builder()
+                    .uri("/prowlarr/all/api?t=caps&apikey=tz-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn compat_p2_01_health_and_indexer_status_redact_secrets() {
+        let ctrl = Arc::new(MockProwlarrControl::default());
+        *ctrl.indexers_override.lock().unwrap() = Some(json!({
+            "indexers": [{
+                "id": "idx-1",
+                "name": "SecretIdx",
+                "enabled": true,
+                "consecutive_failures": 3,
+                "circuit_open_until": "2099-01-01T00:00:00Z",
+                "last_error": "Authorization: Bearer tok987 https://idx.example/api?apikey=key654 failed"
+            }]
+        }));
+        let app = test_app(ctrl);
+        for uri in ["/prowlarr/api/v1/health", "/prowlarr/api/v1/indexerstatus"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("x-api-key", "test-prowlarr-key")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = String::from_utf8(
+                axum::body::to_bytes(resp.into_body(), 1024 * 64)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(!body.contains("tok987"), "{uri} leaked bearer: {body}");
+            assert!(!body.contains("key654"), "{uri} leaked apikey: {body}");
+        }
     }
 }

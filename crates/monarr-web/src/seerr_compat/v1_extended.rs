@@ -14,7 +14,8 @@ use super::{
     RequestTargetId, SeerrRequestReadScope,
 };
 use crate::auth::{
-    build_session_cookie_header, check_auth_ip_rate_limit, is_request_secure_for_cfg,
+    build_clear_session_cookie_header, build_session_cookie_header, check_auth_ip_rate_limit,
+    extract_bearer_token, extract_session_cookie, is_request_secure_for_cfg,
     resolve_request_client_ip, AuthIpLimiter, AuthPrincipal,
 };
 use crate::{json_err, parse_optional_json_body, EffectiveWebConfig, WebAppState};
@@ -24,17 +25,41 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use monarr_core::config::WebConfig;
-use monarr_core::{MediaKind, MonarrError};
+use monarr_core::{MediaKind, MonarrError, SecretString};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 const PERM_MANAGE_USERS_BIT: u64 = 1 << 6;
-const PERM_MANAGE_REQUESTS_BIT: u64 = 1 << 5;
-const PERM_MANAGE_ISSUES_BIT: u64 = 1 << 4;
+pub(super) const PERM_MANAGE_REQUESTS_BIT: u64 = 1 << 5;
+pub(super) const PERM_MANAGE_ISSUES_BIT: u64 = 1 << 4;
 const PERM_REQUEST_4K_BIT: u64 = 1 << 1;
 const PERM_ADMIN_BIT: u64 = 1 << 7;
+
+pub(super) fn is_safe_session_cookie_token(tok: &str) -> bool {
+    !tok.is_empty()
+        && tok.len() <= 512
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn sha256_hex_parts(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
 
 fn principal_permission_bits(p: &AuthPrincipal) -> u64 {
     p.raw_user
@@ -44,7 +69,7 @@ fn principal_permission_bits(p: &AuthPrincipal) -> u64 {
         .unwrap_or(0)
 }
 
-fn is_privileged_session(p: &AuthPrincipal, required_bit: u64) -> bool {
+pub(super) fn is_privileged_session(p: &AuthPrincipal, required_bit: u64) -> bool {
     if p.kind != "session" {
         return false;
     }
@@ -55,7 +80,7 @@ fn is_privileged_session(p: &AuthPrincipal, required_bit: u64) -> bool {
         || (bits & required_bit) != 0
 }
 
-fn is_privileged_actor(
+pub(super) fn is_privileged_actor(
     eff_cfg: &WebConfig,
     principal: Option<&AuthPrincipal>,
     headers: &HeaderMap,
@@ -65,6 +90,79 @@ fn is_privileged_actor(
         return true;
     }
     principal.is_some_and(|p| is_privileged_session(p, required_bit))
+}
+
+/// Resolve either a native string user UUID or a numeric Seerr `compat_id`
+/// (emitted by `GET /seerr/api/v1/auth/me`) into the canonical native user ID.
+///
+/// Non-privileged session callers can only resolve their own `compat_id`; any
+/// other numeric ID returns `403 Forbidden` without enumerating users.
+pub(super) async fn resolve_seerr_user_id(
+    st: &WebAppState,
+    eff_cfg: &WebConfig,
+    principal: Option<&AuthPrincipal>,
+    headers: &HeaderMap,
+    raw_user_id: &str,
+) -> std::result::Result<String, Response> {
+    let validated = validate_request_id(raw_user_id)?;
+    if !validated.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(validated.to_string());
+    }
+    let num_id = parse_canonical_numeric_request_id(validated)?;
+    let is_priv = is_privileged_actor(eff_cfg, principal, headers, PERM_MANAGE_USERS_BIT);
+    if let Some(p) = principal.filter(|p| p.kind == "session") {
+        if let Some(uid) = p
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match st.control.seerr_compat_user_id(uid).await {
+                Ok(mapped) if mapped == num_id => return Ok(uid.to_string()),
+                Ok(_) if !is_priv => {
+                    return Err(json_err(
+                        StatusCode::FORBIDDEN,
+                        "forbidden: cannot access another user's settings",
+                    ));
+                }
+                Err(e) if !is_priv => return Err(seerr_err_response(&e)),
+                _ => {}
+            }
+        } else if !is_priv {
+            return Err(json_err(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized: missing verified user identity",
+            ));
+        }
+    }
+    if !is_priv {
+        return Err(json_err(
+            StatusCode::FORBIDDEN,
+            "forbidden: authenticated session or admin required",
+        ));
+    }
+    let raw = st
+        .control
+        .seerr_list_users()
+        .await
+        .map_err(|e| seerr_err_response(&e))?;
+    for user in super::v1_routes::extract_users_vec(raw) {
+        let Some(uid) = user
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if user.get("compat_id").and_then(Value::as_u64) == Some(num_id) {
+            return Ok(uid.to_string());
+        }
+        if st.control.seerr_compat_user_id(uid).await.ok() == Some(num_id) {
+            return Ok(uid.to_string());
+        }
+    }
+    Err(json_err(StatusCode::NOT_FOUND, "user not found"))
 }
 
 fn map_policy_error_status(e: &MonarrError) -> Response {
@@ -793,7 +891,11 @@ pub(super) async fn seerr_auth_plex(
         .map(str::trim)
         .unwrap_or("")
         .to_owned();
-    if auth_token.is_empty() || auth_token.len() > 2048 || auth_token.chars().any(char::is_control)
+    if auth_token.is_empty()
+        || auth_token.len() > 2048
+        || auth_token
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == ';' || c == ',')
     {
         return json_err(StatusCode::BAD_REQUEST, "valid 'authToken' is required");
     }
@@ -806,12 +908,17 @@ pub(super) async fn seerr_auth_plex(
     match st.control.seerr_authenticate_plex(sanitized_body).await {
         Ok(v) => {
             let mut resp_headers = HeaderMap::new();
-            let issued_tok = v
+            let Some(issued_tok) = v
                 .get("token")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(auth_token.as_str());
+                .filter(|s| is_safe_session_cookie_token(s))
+            else {
+                return json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "authentication session token missing or invalid",
+                );
+            };
             let ttl_secs = u64::from(eff_cfg.session_ttl_days.max(1)) * 86_400;
             let cookie_val = build_session_cookie_header(
                 issued_tok,
@@ -978,15 +1085,15 @@ pub(super) async fn seerr_user_settings_main_get(
     if !eff_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let target = match validate_request_id(&user_id) {
+    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
+    let target = match resolve_seerr_user_id(&st, eff_cfg, principal, &headers, &user_id).await {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
-    if let Err(resp) = resolve_user_scope_actor(eff_cfg, principal, &headers, target, false) {
+    if let Err(resp) = resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false) {
         return resp;
     }
-    match st.control.seerr_user_settings_get(target, "main").await {
+    match st.control.seerr_user_settings_get(&target, "main").await {
         Ok(v) => Json(v).into_response(),
         Err(e) => map_policy_error_status(&e),
     }
@@ -1004,12 +1111,12 @@ pub(super) async fn seerr_user_settings_main_post(
     if !eff_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let target = match validate_request_id(&user_id) {
+    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
+    let target = match resolve_seerr_user_id(&st, eff_cfg, principal, &headers, &user_id).await {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
-    let actor = match resolve_user_scope_actor(eff_cfg, principal, &headers, target, false) {
+    let actor = match resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false) {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -1032,7 +1139,7 @@ pub(super) async fn seerr_user_settings_main_post(
     }
     match st
         .control
-        .seerr_user_settings_update(target, "main", body, is_privileged)
+        .seerr_user_settings_update(&target, "main", body, is_privileged)
         .await
     {
         Ok(v) => Json(v).into_response(),
@@ -1051,17 +1158,17 @@ pub(super) async fn seerr_user_settings_permissions_get(
     if !eff_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let target = match validate_request_id(&user_id) {
+    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
+    let target = match resolve_seerr_user_id(&st, eff_cfg, principal, &headers, &user_id).await {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
-    if let Err(resp) = resolve_user_scope_actor(eff_cfg, principal, &headers, target, false) {
+    if let Err(resp) = resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false) {
         return resp;
     }
     match st
         .control
-        .seerr_user_settings_get(target, "permissions")
+        .seerr_user_settings_get(&target, "permissions")
         .await
     {
         Ok(v) => Json(v).into_response(),
@@ -1081,12 +1188,12 @@ pub(super) async fn seerr_user_settings_permissions_post(
     if !eff_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let target = match validate_request_id(&user_id) {
+    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
+    let target = match resolve_seerr_user_id(&st, eff_cfg, principal, &headers, &user_id).await {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
-    if let Err(resp) = resolve_user_scope_actor(eff_cfg, principal, &headers, target, true) {
+    if let Err(resp) = resolve_user_scope_actor(eff_cfg, principal, &headers, &target, true) {
         return resp;
     }
     if body.get("permissions").and_then(Value::as_u64).is_none() {
@@ -1097,7 +1204,7 @@ pub(super) async fn seerr_user_settings_permissions_post(
     }
     match st
         .control
-        .seerr_user_settings_update(target, "permissions", body, true)
+        .seerr_user_settings_update(&target, "permissions", body, true)
         .await
     {
         Ok(v) => Json(v).into_response(),
@@ -1116,15 +1223,19 @@ pub(super) async fn seerr_user_settings_password_get(
     if !eff_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let target = match validate_request_id(&user_id) {
+    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
+    let target = match resolve_seerr_user_id(&st, eff_cfg, principal, &headers, &user_id).await {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
-    if let Err(resp) = resolve_user_scope_actor(eff_cfg, principal, &headers, target, false) {
+    if let Err(resp) = resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false) {
         return resp;
     }
-    match st.control.seerr_user_settings_get(target, "password").await {
+    match st
+        .control
+        .seerr_user_settings_get(&target, "password")
+        .await
+    {
         Ok(v) => Json(v).into_response(),
         Err(e) => map_policy_error_status(&e),
     }
@@ -1142,12 +1253,12 @@ pub(super) async fn seerr_user_settings_password_post(
     if !eff_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let target = match validate_request_id(&user_id) {
+    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
+    let target = match resolve_seerr_user_id(&st, eff_cfg, principal, &headers, &user_id).await {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
-    let actor = match resolve_user_scope_actor(eff_cfg, principal, &headers, target, false) {
+    let actor = match resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false) {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -1163,13 +1274,75 @@ pub(super) async fn seerr_user_settings_password_post(
         );
     }
     let is_privileged = matches!(actor, UserScopeActor::Privileged);
+    if !is_privileged {
+        let current_pw = body
+            .get("currentPassword")
+            .or_else(|| body.get("current_password"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if current_pw.is_empty()
+            || current_pw.len() > 1024
+            || current_pw.chars().any(char::is_control)
+        {
+            return json_err(StatusCode::BAD_REQUEST, "currentPassword is required");
+        }
+        let Some(p) = principal else {
+            return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+        };
+        let login_ident = p
+            .raw_user
+            .as_ref()
+            .and_then(|u| u.get("email"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(p.username.as_str());
+        if login_ident.starts_with("__") || login_ident.trim().is_empty() {
+            return json_err(StatusCode::FORBIDDEN, "currentPassword cannot be verified");
+        }
+        match st
+            .control
+            .seerr_authenticate_local(login_ident, current_pw)
+            .await
+        {
+            Ok(auth_res) => {
+                if let Some(ephemeral_tok) = auth_res.get("token").and_then(Value::as_str) {
+                    let _ = st.control.seerr_logout_session(ephemeral_tok).await;
+                }
+                let verified_uid = auth_res
+                    .pointer("/user/id")
+                    .or_else(|| auth_res.get("id"))
+                    .and_then(Value::as_str);
+                if verified_uid != Some(target.as_str()) {
+                    return json_err(StatusCode::FORBIDDEN, "currentPassword is incorrect");
+                }
+            }
+            Err(MonarrError::Policy(_)) => {
+                return json_err(StatusCode::FORBIDDEN, "currentPassword is incorrect");
+            }
+            Err(e) => return seerr_err_response(&e),
+        }
+    }
     match st
         .control
-        .seerr_user_settings_update(target, "password", body, is_privileged)
+        .seerr_user_settings_update(&target, "password", body, is_privileged)
         .await
     {
         Ok(_) => {
             let mut resp = StatusCode::NO_CONTENT.into_response();
+            if !is_privileged {
+                if let Some(tok) =
+                    extract_session_cookie(&headers).or_else(|| extract_bearer_token(&headers))
+                {
+                    let _ = st.control.seerr_logout_session(&tok).await;
+                }
+                let cleared = build_clear_session_cookie_header(is_request_secure_for_cfg(
+                    &headers, eff_cfg, None,
+                ));
+                if let Ok(hv) = HeaderValue::from_str(&cleared) {
+                    resp.headers_mut().insert(header::SET_COOKIE, hv);
+                }
+            }
             resp.headers_mut().insert(
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("private, no-store"),
@@ -1191,17 +1364,17 @@ pub(super) async fn seerr_user_settings_notifications_get(
     if !eff_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let target = match validate_request_id(&user_id) {
+    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
+    let target = match resolve_seerr_user_id(&st, eff_cfg, principal, &headers, &user_id).await {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
-    if let Err(resp) = resolve_user_scope_actor(eff_cfg, principal, &headers, target, false) {
+    if let Err(resp) = resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false) {
         return resp;
     }
     match st
         .control
-        .seerr_user_settings_get(target, "notifications")
+        .seerr_user_settings_get(&target, "notifications")
         .await
     {
         Ok(v) => Json(v).into_response(),
@@ -1221,12 +1394,12 @@ pub(super) async fn seerr_user_settings_notifications_post(
     if !eff_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let target = match validate_request_id(&user_id) {
+    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
+    let target = match resolve_seerr_user_id(&st, eff_cfg, principal, &headers, &user_id).await {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
-    let actor = match resolve_user_scope_actor(eff_cfg, principal, &headers, target, false) {
+    let actor = match resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false) {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -1247,7 +1420,7 @@ pub(super) async fn seerr_user_settings_notifications_post(
     let is_privileged = matches!(actor, UserScopeActor::Privileged);
     match st
         .control
-        .seerr_user_settings_update(target, "notifications", body, is_privileged)
+        .seerr_user_settings_update(&target, "notifications", body, is_privileged)
         .await
     {
         Ok(v) => Json(v).into_response(),
@@ -1267,16 +1440,16 @@ pub(super) async fn seerr_user_watchlist(
     if !eff_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let target = match validate_request_id(&user_id) {
+    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
+    let target = match resolve_seerr_user_id(&st, eff_cfg, principal, &headers, &user_id).await {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
-    if let Err(resp) = resolve_user_scope_actor(eff_cfg, principal, &headers, target, false) {
+    if let Err(resp) = resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false) {
         return resp;
     }
     let page = q.page.unwrap_or(1).clamp(1, 50) as usize;
-    match st.control.seerr_watchlist_list(target).await {
+    match st.control.seerr_watchlist_list(&target).await {
         Ok(v) => paginate_json_watchlist(v, page),
         Err(e) => seerr_err_response(&e),
     }
@@ -1786,17 +1959,19 @@ pub(super) async fn seerr_blocklist_add(
         .filter(|s| !s.is_empty())
         .unwrap_or("Blocked Movie")
         .to_string();
-    if media_type == "movie" {
-        let _ = st
-            .control
-            .movie_exclusion_add(json!({
-                "tmdb_id": tmdb_id,
-                "title": title,
-            }))
-            .await;
-    }
     match st.control.seerr_blocklist_add(body).await {
-        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Ok(v) => {
+            if media_type == "movie" {
+                let _ = st
+                    .control
+                    .movie_exclusion_add(json!({
+                        "tmdb_id": tmdb_id,
+                        "title": title,
+                    }))
+                    .await;
+            }
+            (StatusCode::CREATED, Json(v)).into_response()
+        }
         Err(e) => seerr_err_response(&e),
     }
 }
@@ -1903,9 +2078,10 @@ pub(super) async fn enrich_discover_media_info(st: &WebAppState, page_json: &mut
         if !is_bl && status_override.is_none() {
             continue;
         }
-        let info = item
-            .as_object_mut()
-            .expect("discover item is object")
+        let Some(item_obj) = item.as_object_mut() else {
+            continue;
+        };
+        let info = item_obj
             .entry("mediaInfo".to_string())
             .or_insert_with(|| json!({ "status": 1 }));
         if let Some(info_obj) = info.as_object_mut() {
@@ -2071,9 +2247,6 @@ fn require_native_operator_auth(
     principal: Option<&AuthPrincipal>,
     headers: &HeaderMap,
 ) -> std::result::Result<(), Response> {
-    if crate::check_auth(eff_cfg, headers) {
-        return Ok(());
-    }
     if let Some(p) = principal {
         if p.is_admin || p.role.eq_ignore_ascii_case("manager") {
             return Ok(());
@@ -2083,6 +2256,14 @@ fn require_native_operator_auth(
             "forbidden: admin or manager permission required",
         ));
     }
+    if eff_cfg
+        .auth_token
+        .as_ref()
+        .is_some_and(|t| !t.expose_secret().trim().is_empty())
+        && crate::check_auth(eff_cfg, headers)
+    {
+        return Ok(());
+    }
     Err(json_err(StatusCode::UNAUTHORIZED, "unauthorized"))
 }
 
@@ -2091,9 +2272,6 @@ fn require_native_admin_auth(
     principal: Option<&AuthPrincipal>,
     headers: &HeaderMap,
 ) -> std::result::Result<(), Response> {
-    if crate::check_auth(eff_cfg, headers) {
-        return Ok(());
-    }
     if let Some(p) = principal {
         if p.is_admin {
             return Ok(());
@@ -2103,41 +2281,93 @@ fn require_native_admin_auth(
             "forbidden: admin permission required",
         ));
     }
+    if eff_cfg
+        .auth_token
+        .as_ref()
+        .is_some_and(|t| !t.expose_secret().trim().is_empty())
+        && crate::check_auth(eff_cfg, headers)
+    {
+        return Ok(());
+    }
     Err(json_err(StatusCode::UNAUTHORIZED, "unauthorized"))
 }
 
-fn parse_detach_is_4k_query(
+struct DetachQueryParams {
+    is_4k: Option<bool>,
+    dry_run: bool,
+    review_digest: Option<String>,
+}
+
+fn parse_bool_query_param(k: &str, v: &str) -> std::result::Result<bool, Response> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!("invalid boolean query parameter '{k}'"),
+        )),
+    }
+}
+
+fn parse_detach_query(
     raw_pairs: &[(String, String)],
-) -> std::result::Result<Option<bool>, Response> {
-    let mut parsed: Option<bool> = None;
+) -> std::result::Result<DetachQueryParams, Response> {
+    let mut is_4k: Option<bool> = None;
+    let mut dry_run: Option<bool> = None;
+    let mut review_digest: Option<String> = None;
     for (k, v) in raw_pairs {
-        if k != "is4k" && k != "is_4k" {
-            return Err(json_err(
-                StatusCode::BAD_REQUEST,
-                format!("unsupported query parameter '{k}'"),
-            ));
-        }
-        let val = match v.trim().to_ascii_lowercase().as_str() {
-            "true" | "1" => true,
-            "false" | "0" => false,
+        match k.as_str() {
+            "is4k" | "is_4k" => {
+                let val = parse_bool_query_param(k, v)?;
+                if let Some(prev) = is_4k {
+                    if prev != val {
+                        return Err(json_err(
+                            StatusCode::BAD_REQUEST,
+                            "conflicting 'is4k' and 'is_4k' query parameters",
+                        ));
+                    }
+                }
+                is_4k = Some(val);
+            }
+            "dry_run" => {
+                let val = parse_bool_query_param(k, v)?;
+                if let Some(prev) = dry_run {
+                    if prev != val {
+                        return Err(json_err(
+                            StatusCode::BAD_REQUEST,
+                            "conflicting 'dry_run' query parameters",
+                        ));
+                    }
+                }
+                dry_run = Some(val);
+            }
+            "review_digest" | "confirm_token" => {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    if let Some(ref prev) = review_digest {
+                        if prev != trimmed {
+                            return Err(json_err(
+                                StatusCode::BAD_REQUEST,
+                                "conflicting confirmation token query parameters",
+                            ));
+                        }
+                    }
+                    review_digest = Some(trimmed.to_string());
+                }
+            }
             _ => {
                 return Err(json_err(
                     StatusCode::BAD_REQUEST,
-                    format!("invalid boolean query parameter '{k}'"),
-                ));
-            }
-        };
-        if let Some(prev) = parsed {
-            if prev != val {
-                return Err(json_err(
-                    StatusCode::BAD_REQUEST,
-                    "conflicting 'is4k' and 'is_4k' query parameters",
+                    format!("unsupported query parameter '{k}'"),
                 ));
             }
         }
-        parsed = Some(val);
     }
-    Ok(parsed)
+    Ok(DetachQueryParams {
+        is_4k,
+        dry_run: dry_run.unwrap_or(true),
+        review_digest,
+    })
 }
 
 fn require_native_any_auth(
@@ -2145,7 +2375,15 @@ fn require_native_any_auth(
     principal: Option<&AuthPrincipal>,
     headers: &HeaderMap,
 ) -> std::result::Result<(), Response> {
-    if crate::check_auth(eff_cfg, headers) || principal.is_some() {
+    if principal.is_some() {
+        return Ok(());
+    }
+    if eff_cfg
+        .auth_token
+        .as_ref()
+        .is_some_and(|t| !t.expose_secret().trim().is_empty())
+        && crate::check_auth(eff_cfg, headers)
+    {
         return Ok(());
     }
     Err(json_err(StatusCode::UNAUTHORIZED, "unauthorized"))
@@ -2656,7 +2894,7 @@ pub(super) async fn native_requests_media_files_detach(
     if let Err(resp) = require_native_admin_auth(eff_cfg, principal, &headers) {
         return resp;
     }
-    let is_4k = match parse_detach_is_4k_query(&raw_pairs) {
+    let query = match parse_detach_query(&raw_pairs) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -2664,7 +2902,105 @@ pub(super) async fn native_requests_media_files_detach(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    match st.control.detach_catalog_item_files(target, is_4k).await {
+    let principal_key = crate::handlers_transfers::derive_web_principal(eff_cfg, &headers);
+    let is_4k_key = match query.is_4k {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "all",
+    };
+    let listed_file_ids: Option<Vec<String>> = if !target.bytes().all(|b| b.is_ascii_digit()) {
+        match st
+            .control
+            .native_library_files_list(Some(target), None)
+            .await
+        {
+            Ok(v) => {
+                let mut ids: Vec<String> = v
+                    .get("files")
+                    .or_else(|| v.get("items"))
+                    .and_then(Value::as_array)
+                    .or_else(|| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|f| match f.get("id") {
+                                Some(Value::String(s)) => Some(s.trim().to_string()),
+                                Some(Value::Number(n)) => Some(n.to_string()),
+                                _ => None,
+                            })
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                ids.sort();
+                ids.dedup();
+                Some(ids)
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let files_key = listed_file_ids
+        .as_ref()
+        .map(|ids| ids.join(","))
+        .unwrap_or_default();
+    let expected_digest = sha256_hex_parts(&[
+        "detach_media_files:v1",
+        &principal_key,
+        target,
+        is_4k_key,
+        &files_key,
+    ]);
+    if query.dry_run {
+        let mut resp = (
+            StatusCode::OK,
+            Json(json!({
+                "dry_run": true,
+                "confirmation_required": true,
+                "action": "detach_catalog_item_files",
+                "media_id": target,
+                "is_4k": query.is_4k,
+                "file_ids": listed_file_ids,
+                "review_digest": expected_digest,
+                "confirm_token": expected_digest,
+            })),
+        )
+            .into_response();
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        return resp;
+    }
+    let Some(supplied_digest) = query.review_digest.as_deref() else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "preview required: call with dry_run=true first and pass review_digest",
+        );
+    };
+    if SecretString::new(supplied_digest.to_string()) != SecretString::new(expected_digest) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "review_digest mismatch; re-preview required",
+                "code": "stale_review",
+            })),
+        )
+            .into_response();
+    }
+    let result = match listed_file_ids {
+        Some(ref ids) if !ids.is_empty() => {
+            st.control
+                .detach_catalog_item_files_reviewed(target, query.is_4k, ids)
+                .await
+        }
+        _ => {
+            st.control
+                .detach_catalog_item_files(target, query.is_4k)
+                .await
+        }
+    };
+    match result {
         Ok(report) => (StatusCode::OK, Json(report)).into_response(),
         Err(e) => map_policy_error_status(&e),
     }
@@ -3022,7 +3358,7 @@ pub(super) async fn seerr_blocklist_collection_delete(
                 .or_else(|| e.get("tmdb_id"))
                 .and_then(Value::as_u64)?;
             let title = e.get("title").and_then(Value::as_str).unwrap_or("");
-            if title == tag_exact || title.starts_with(&tag_prefix) || tid == collection_id {
+            if title == tag_exact || title.starts_with(&tag_prefix) {
                 Some(tid)
             } else {
                 None
@@ -3111,12 +3447,12 @@ pub(super) async fn seerr_user_watch_data(
     if !eff_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let target = match validate_request_id(&user_id) {
+    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
+    let target = match resolve_seerr_user_id(&st, eff_cfg, principal, &headers, &user_id).await {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
-    if let Err(resp) = resolve_user_scope_actor(eff_cfg, principal, &headers, target, false) {
+    if let Err(resp) = resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false) {
         return resp;
     }
     let history = st
@@ -3137,8 +3473,7 @@ pub(super) async fn seerr_user_watch_data(
 
     let mut recently_watched: Vec<Value> = Vec::new();
     for ev in history {
-        let uid_match = ev.get("user_id").and_then(Value::as_str) == Some(target)
-            || ev.get("username").and_then(Value::as_str) == Some(target);
+        let uid_match = ev.get("user_id").and_then(Value::as_str) == Some(target.as_str());
         let kind = ev
             .get("event_type")
             .or_else(|| ev.get("kind"))
@@ -3392,8 +3727,8 @@ pub(super) async fn seerr_media_file_delete(
     if let Err(resp) = require_seerr_decision_admin(eff_cfg, principal, &headers) {
         return resp;
     }
-    let is_4k = match parse_detach_is_4k_query(&raw_pairs) {
-        Ok(v) => v,
+    let is_4k = match parse_detach_query(&raw_pairs) {
+        Ok(q) => q.is_4k,
         Err(resp) => return resp,
     };
     let target = match validate_request_id(&media_id) {
@@ -3462,21 +3797,25 @@ pub(super) async fn seerr_auth_jellyfin(
     match st.control.seerr_authenticate_plex(payload).await {
         Ok(v) => {
             let mut resp_headers = HeaderMap::new();
-            if let Some(issued_tok) = v
+            let Some(issued_tok) = v
                 .get("token")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let ttl_secs = u64::from(eff_cfg.session_ttl_days.max(1)) * 86_400;
-                let cookie_val = build_session_cookie_header(
-                    issued_tok,
-                    ttl_secs,
-                    is_request_secure_for_cfg(&headers, eff_cfg, raw_sa.map(|sa| sa.ip())),
+                .filter(|s| is_safe_session_cookie_token(s))
+            else {
+                return json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "authentication session token missing or invalid",
                 );
-                if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
-                    resp_headers.insert(header::SET_COOKIE, hv);
-                }
+            };
+            let ttl_secs = u64::from(eff_cfg.session_ttl_days.max(1)) * 86_400;
+            let cookie_val = build_session_cookie_header(
+                issued_tok,
+                ttl_secs,
+                is_request_secure_for_cfg(&headers, eff_cfg, raw_sa.map(|sa| sa.ip())),
+            );
+            if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
+                resp_headers.insert(header::SET_COOKIE, hv);
             }
             resp_headers.insert(
                 header::CACHE_CONTROL,
@@ -3589,11 +3928,11 @@ async fn handle_user_linked_account_post(
     if !eff_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let target = match validate_request_id(user_id) {
+    let target = match resolve_seerr_user_id(st, eff_cfg, principal, headers, user_id).await {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let actor = match resolve_user_scope_actor(eff_cfg, principal, headers, target, false) {
+    let actor = match resolve_user_scope_actor(eff_cfg, principal, headers, &target, false) {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -3606,7 +3945,7 @@ async fn handle_user_linked_account_post(
     let is_priv = matches!(actor, UserScopeActor::Privileged);
     match st
         .control
-        .seerr_user_settings_update(target, section, body, is_priv)
+        .seerr_user_settings_update(&target, section, body, is_priv)
         .await
     {
         Ok(v) => {
@@ -3635,11 +3974,11 @@ async fn handle_user_linked_account_delete(
     if !eff_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let target = match validate_request_id(user_id) {
+    let target = match resolve_seerr_user_id(st, eff_cfg, principal, headers, user_id).await {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let actor = match resolve_user_scope_actor(eff_cfg, principal, headers, target, false) {
+    let actor = match resolve_user_scope_actor(eff_cfg, principal, headers, &target, false) {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -3672,7 +4011,7 @@ async fn handle_user_linked_account_delete(
     let is_priv = matches!(actor, UserScopeActor::Privileged);
     match st
         .control
-        .seerr_user_settings_update(target, section, payload, is_priv)
+        .seerr_user_settings_update(&target, section, payload, is_priv)
         .await
     {
         Ok(_) => {

@@ -2,10 +2,11 @@
 
 use crate::middleware::{
     bytes_json_response, check_auth, json_control_result, json_err, monarr_err_response,
-    parse_optional_json_body,
+    parse_optional_json_body, EffectiveWebConfig,
 };
 use crate::WebAppState;
 use crate::WebReadCache;
+use axum::extract::ConnectInfo;
 use axum::extract::Extension;
 use axum::extract::Path as AxumPath;
 use axum::extract::Query;
@@ -20,6 +21,7 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
 use serde_json::Value;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 #[derive(Debug, Deserialize)]
@@ -793,18 +795,19 @@ fn parse_valid_host_header(
     Ok(Some(raw.to_string()))
 }
 
-fn derive_request_proto(headers: &HeaderMap) -> &'static str {
-    if let Some(proto) = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-    {
-        if proto.eq_ignore_ascii_case("https") {
-            return "https";
-        }
+fn derive_request_proto(
+    cfg: &monarr_core::config::WebConfig,
+    headers: &HeaderMap,
+    peer_ip: Option<std::net::IpAddr>,
+) -> &'static str {
+    if let Some(proto) = crate::middleware::trusted_forwarded_proto(cfg, headers, peer_ip) {
+        return proto;
     }
-    "http"
+    if cfg.cookie_secure {
+        "https"
+    } else {
+        "http"
+    }
 }
 
 fn is_loopback_url(parsed: &url::Url) -> bool {
@@ -859,17 +862,24 @@ fn validate_youtube_redirect_uri(
 
 pub(crate) async fn api_youtube_oauth_web_start(
     State(st): State<WebAppState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
+    let eff_cfg = eff_cfg_ext
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    if !check_auth(eff_cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let valid_host = match parse_valid_host_header(&headers) {
         Ok(h) => h,
         Err(msg) => return json_err(StatusCode::BAD_REQUEST, msg),
     };
-    let scheme = derive_request_proto(&headers);
+    let peer_ip = connect_info.map(|Extension(ConnectInfo(sa))| sa.ip());
+    let scheme = derive_request_proto(eff_cfg, &headers, peer_ip);
     let explicit_redirect = body
         .as_ref()
         .and_then(|b| b.0.get("redirect_uri"))
@@ -943,12 +953,43 @@ pub(crate) async fn asset_oauth_callback_js() -> Response {
         .into_response()
 }
 
+const OAUTH_CALLBACK_CSS: &str = r#"body{font-family:system-ui,sans-serif;background:#181b20;color:#e6edf3;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;}
+.card{background:#22262e;border:1px solid #30363d;border-radius:10px;padding:28px;max-width:460px;text-align:center;}
+h2{margin:0 0 10px;}
+.status-ok h2{color:#27ae60;}
+.status-err h2{color:#e74c3c;}
+p{color:#9ba3b0;line-height:1.5;}
+a.btn{display:inline-block;margin-top:16px;padding:9px 18px;background:#3a9efd;color:#fff;text-decoration:none;border-radius:6px;font-weight:600;}
+"#;
+
+pub(crate) async fn asset_oauth_callback_css() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        OAUTH_CALLBACK_CSS,
+    )
+        .into_response()
+}
+
 pub(crate) async fn api_youtube_oauth_web_callback(
     State(st): State<WebAppState>,
     Query(q): Query<YouTubeOAuthCallbackParams>,
 ) -> Response {
-    let html_page = |title: &str, msg: &str, ok: bool, label: Option<&str>| -> Response {
-        let color = if ok { "#27ae60" } else { "#e74c3c" };
+    let html_page = |status: StatusCode,
+                     title: &str,
+                     msg: &str,
+                     ok: bool,
+                     label: Option<&str>,
+                     emit_script: bool|
+     -> Response {
+        let card_cls = if ok {
+            "card status-ok"
+        } else {
+            "card status-err"
+        };
         let ts = chrono::Utc::now().timestamp_millis();
         let ok_attr = if ok { "true" } else { "false" };
         let label_attr = html_escape_text(label.unwrap_or(""));
@@ -957,25 +998,62 @@ pub(crate) async fn api_youtube_oauth_web_callback(
         } else {
             html_escape_text(msg)
         };
+        let script_tag = if emit_script {
+            r#"<script src="/assets/oauth-callback.js"></script>"#
+        } else {
+            ""
+        };
         let body = format!(
             "<!doctype html><html><head><meta charset='utf-8'><title>{}</title>\
-            <style>body{{font-family:system-ui,sans-serif;background:#181b20;color:#e6edf3;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;}}\
-            .card{{background:#22262e;border:1px solid #30363d;border-radius:10px;padding:28px;max-width:460px;text-align:center;}}\
-            h2{{margin:0 0 10px;color:{color};}}p{{color:#9ba3b0;line-height:1.5;}}\
-            a.btn{{display:inline-block;margin-top:16px;padding:9px 18px;background:#3a9efd;color:#fff;text-decoration:none;border-radius:6px;font-weight:600;}}</style></head>\
-            <body><div id='monarr-oauth-result' class='card' data-ok='{ok_attr}' data-label='{label_attr}' data-error='{err_attr}' data-ts='{ts}'>\
+            <link rel='stylesheet' href='/assets/oauth-callback.css'></head>\
+            <body><div id='monarr-oauth-result' class='{card_cls}' data-ok='{ok_attr}' data-label='{label_attr}' data-error='{err_attr}' data-ts='{ts}'>\
             <h2>{}</h2><p>{}</p><a class='btn' href='/library/youtube'>Return to Monarr</a></div>\
-            <script src=\"/assets/oauth-callback.js\"></script></body></html>",
+            {script_tag}</body></html>",
             html_escape_text(title),
             html_escape_text(title),
             html_escape_text(msg),
         );
-        (StatusCode::OK, Html(body)).into_response()
+        (status, Html(body)).into_response()
     };
 
     if let Some(err) = q.error {
+        // AS-76: Require and consume a valid OAuth state even on error callbacks so
+        // unauthenticated callers cannot spoof BroadcastChannel / localStorage errors.
+        let state = q.state.as_deref().map(str::trim).unwrap_or("");
+        if state.is_empty() {
+            return html_page(
+                StatusCode::BAD_REQUEST,
+                "YouTube OAuth Failed",
+                "Missing or invalid OAuth state parameter.",
+                false,
+                None,
+                false,
+            );
+        }
+        if let Err(e) = st.control.youtube_oauth_web_callback("", state).await {
+            let msg = e.to_string().to_ascii_lowercase();
+            let invalid_state =
+                msg.contains("state") || msg.contains("expired") || msg.contains("invalid");
+            if invalid_state {
+                return html_page(
+                    StatusCode::BAD_REQUEST,
+                    "YouTube OAuth Failed",
+                    "Missing or invalid OAuth state parameter.",
+                    false,
+                    None,
+                    false,
+                );
+            }
+        }
         let detail = q.error_description.unwrap_or(err);
-        return html_page("YouTube OAuth Cancelled", &detail, false, None);
+        return html_page(
+            StatusCode::OK,
+            "YouTube OAuth Cancelled",
+            &detail,
+            false,
+            None,
+            true,
+        );
     }
     let code = q.code.as_deref().unwrap_or("");
     let state = q.state.as_deref().unwrap_or("");
@@ -987,13 +1065,22 @@ pub(crate) async fn api_youtube_oauth_web_callback(
                 .and_then(Value::as_str)
                 .unwrap_or("YouTube Account");
             html_page(
+                StatusCode::OK,
                 "YouTube Connected",
                 &format!("Linked {label}. Returning to Monarr and syncing your subscriptions..."),
                 true,
                 Some(label),
+                true,
             )
         }
-        Err(e) => html_page("YouTube OAuth Failed", &e.to_string(), false, None),
+        Err(e) => html_page(
+            StatusCode::OK,
+            "YouTube OAuth Failed",
+            &e.to_string(),
+            false,
+            None,
+            true,
+        ),
     }
 }
 

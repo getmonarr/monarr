@@ -7,8 +7,8 @@ use super::extended::{
     validate_canonical_abs_path, MAX_BATCH_IDS,
 };
 use super::system_ops::{
-    enforce_runtime_mutations_unlocked, load_validated_config, redact_integration_secrets,
-    validate_authoritative_readback,
+    enforce_runtime_mutations_unlocked, ensure_music_root_confined, load_validated_config,
+    redact_integration_secrets, validate_authoritative_readback,
 };
 use super::{
     json_err, monarr_err_response, parse_bool_exact, parse_positive_i32_exact,
@@ -2339,7 +2339,11 @@ pub(super) async fn root_folder_create(State(st): State<WebAppState>, body: Byte
         Err(resp) => return resp,
     };
     // Preflight config read BEFORE any mutation (0 patch_config / 0 upsert_policy_config on error).
-    if let Err(resp) = load_validated_config(&st).await {
+    let cfg_val = match load_validated_config(&st).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = ensure_music_root_confined(&clean_path, &cfg_val) {
         return resp;
     }
 
@@ -2433,6 +2437,13 @@ pub(super) async fn root_folder_update(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    let cfg_val = match load_validated_config(&st).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = ensure_music_root_confined(&clean_path, &cfg_val) {
+        return resp;
+    }
     let folders = match build_music_root_folders(&st).await {
         Ok(f) => f,
         Err(resp) => return resp,

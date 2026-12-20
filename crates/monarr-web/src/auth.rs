@@ -572,14 +572,7 @@ pub(crate) fn is_request_secure_for_cfg(
     if cfg.cookie_secure {
         return true;
     }
-    let trusted_proxy = cfg.trusted_proxy_hops > 0
-        && peer_ip.is_some_and(|ip| monarr_core::net::canonicalize_ip(ip).is_loopback());
-    trusted_proxy
-        && headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+    crate::middleware::trusted_forwarded_proto(cfg, headers, peer_ip) == Some("https")
 }
 
 pub(crate) fn build_session_cookie_header(token: &str, max_age_secs: u64, secure: bool) -> String {
@@ -705,6 +698,11 @@ pub(crate) fn is_portal_allowed_route(method: &Method, path: &str) -> bool {
     if path == "/api/v1/requests/suggestions" {
         return *method == Method::GET || *method == Method::PUT;
     }
+    if let Some(tmdb_id) = path.strip_prefix("/api/v1/requests/blocklist/") {
+        if !tmdb_id.is_empty() && !tmdb_id.contains('/') && *method == Method::GET {
+            return true;
+        }
+    }
     if let Some(rest) = path
         .strip_prefix("/api/v1/requests/")
         .or_else(|| path.strip_prefix("/api/v1/request/"))
@@ -803,6 +801,17 @@ pub(crate) fn is_manager_allowed_route(method: &Method, path: &str) -> bool {
             }
         }
     }
+    if path == "/api/v1/requests/service-defaults" && *method == Method::GET {
+        return true;
+    }
+    if path == "/api/v1/requests/rules/evaluate" && *method == Method::POST {
+        return true;
+    }
+    if let Some(media_id) = path.strip_prefix("/api/v1/requests/watch-data/") {
+        if !media_id.is_empty() && !media_id.contains('/') && *method == Method::GET {
+            return true;
+        }
+    }
     if path == "/api/v1/requests/rules" {
         return matches!(*method, Method::GET | Method::POST);
     }
@@ -836,11 +845,20 @@ pub(crate) fn is_manager_allowed_route(method: &Method, path: &str) -> bool {
 }
 
 pub(crate) fn is_public_unauth_route(method: &Method, path: &str) -> bool {
+    if matches!(*method, Method::GET | Method::HEAD)
+        && matches!(path, "/healthz" | "/livez" | "/readyz")
+    {
+        return true;
+    }
     if *method == Method::GET
         && (is_spa_shell_route(path)
-            || matches!(path, "/healthz" | "/livez" | "/readyz")
             || path == "/favicon.ico"
             || path == "/manifest.webmanifest"
+            || path == "/requests/manifest.webmanifest"
+            || path == "/requests/sw.js"
+            || path == "/requests/icon-192.png"
+            || path == "/requests/icon-512.png"
+            || path == "/requests/apple-touch-icon.png"
             || path == "/api/v1/health"
             || path == "/api/v1/auth/me"
             || path.starts_with("/assets/")
@@ -876,6 +894,9 @@ fn is_compat_api_key_route(path: &str) -> bool {
         || path == "/seerr"
         || path.starts_with("/seerr/")
         || path.starts_with("/prowlarr/")
+        || path.starts_with("/bazarr/")
+        || path == "/tautulli/api/v2"
+        || path.starts_with("/tautulli/api/v2/")
 }
 
 pub(crate) fn has_seerr_api_key_credential(headers: &HeaderMap, query: Option<&str>) -> bool {
@@ -976,6 +997,133 @@ pub(crate) fn seerr_session_read_route(method: &Method, path: &str, nested: bool
     false
 }
 
+pub(crate) fn seerr_session_allowed_route(
+    method: &Method,
+    path: &str,
+    nested: bool,
+    is_manager: bool,
+) -> bool {
+    let sub = if nested {
+        path.strip_prefix("/seerr").unwrap_or(path)
+    } else {
+        let Some(sub) = path.strip_prefix("/seerr") else {
+            return false;
+        };
+        sub
+    };
+    if seerr_session_read_route(method, path, nested)
+        || (*method == Method::GET && is_public_seerr_compat_route(method, path, nested))
+    {
+        return true;
+    }
+    if *method == Method::POST && (sub == "/api/v1/auth/logout" || sub == "/api/v1/request") {
+        return true;
+    }
+    if *method == Method::PUT {
+        if let Some(id) = sub.strip_prefix("/api/v1/request/") {
+            if !id.is_empty() && !id.contains('/') {
+                return true;
+            }
+        }
+    }
+    if *method == Method::GET
+        && (sub.starts_with("/api/v1/discover/")
+            || sub == "/api/v1/search"
+            || sub.starts_with("/api/v1/genres/")
+            || sub == "/api/v1/regions"
+            || sub == "/api/v1/languages"
+            || sub.starts_with("/api/v1/movie/")
+            || sub.starts_with("/api/v1/tv/")
+            || sub.starts_with("/api/v1/collection/")
+            || sub.starts_with("/api/v1/person/"))
+    {
+        return true;
+    }
+    if sub == "/api/v1/watchlist" && matches!(*method, Method::GET | Method::POST) {
+        return true;
+    }
+    if *method == Method::DELETE {
+        if let Some(id) = sub.strip_prefix("/api/v1/watchlist/") {
+            if !id.is_empty() && !id.contains('/') {
+                return true;
+            }
+        }
+    }
+    if sub == "/api/v1/issue" && matches!(*method, Method::GET | Method::POST) {
+        return true;
+    }
+    if sub == "/api/v1/issue/count" && *method == Method::GET {
+        return true;
+    }
+    if let Some(rest) = sub.strip_prefix("/api/v1/issue/") {
+        if !rest.is_empty() && !rest.contains('/') && *method == Method::GET {
+            return true;
+        }
+        if let Some(id) = rest.strip_suffix("/comment") {
+            if !id.is_empty() && !id.contains('/') && *method == Method::POST {
+                return true;
+            }
+        }
+        if is_manager {
+            if let Some(id) = rest
+                .strip_suffix("/resolved")
+                .or_else(|| rest.strip_suffix("/open"))
+            {
+                if !id.is_empty() && !id.contains('/') && *method == Method::POST {
+                    return true;
+                }
+            }
+            if !rest.is_empty() && !rest.contains('/') && *method == Method::DELETE {
+                return true;
+            }
+        }
+    }
+    if let Some(cid) = sub.strip_prefix("/api/v1/issueComment/") {
+        if !cid.is_empty()
+            && !cid.contains('/')
+            && matches!(*method, Method::GET | Method::PUT | Method::DELETE)
+        {
+            return true;
+        }
+    }
+    if is_manager && *method == Method::POST {
+        if let Some(id) = sub
+            .strip_prefix("/api/v1/request/")
+            .and_then(|r| r.strip_suffix("/retry"))
+        {
+            if !id.is_empty() && !id.contains('/') {
+                return true;
+            }
+        }
+        if sub == "/api/v1/overrideRule/advancedRequest" {
+            return true;
+        }
+    }
+    if let Some(rest) = sub.strip_prefix("/api/v1/user/") {
+        let mut parts = rest.split('/');
+        if let Some(uid) = parts.next().filter(|s| !s.is_empty()) {
+            if uid == "import-from-plex" || uid == "import-from-jellyfin" {
+                return false;
+            }
+            return match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                (None, None, None, None) => *method == Method::GET,
+                (Some("requests" | "quota" | "watchlist" | "watch_data"), None, None, None) => {
+                    *method == Method::GET
+                }
+                (Some("settings"), Some("main" | "notifications" | "password"), None, None) => {
+                    matches!(*method, Method::GET | Method::POST)
+                }
+                (Some("settings"), Some("permissions"), None, None) => *method == Method::GET,
+                (Some("settings"), Some("linked-accounts"), Some("plex" | "jellyfin"), None) => {
+                    matches!(*method, Method::POST | Method::DELETE)
+                }
+                _ => false,
+            };
+        }
+    }
+    false
+}
+
 fn is_self_authed_external_route(cfg: &crate::WebConfig, method: &Method, path: &str) -> bool {
     if (*method == Method::GET
         && (path.starts_with("/api/v1/artwork/") || path == "/api/v1/youtube/oauth/callback"))
@@ -984,7 +1132,15 @@ fn is_self_authed_external_route(cfg: &crate::WebConfig, method: &Method, path: 
                 path,
                 "/sonarr/ping" | "/radarr/ping" | "/lidarr/ping" | "/prowlarr/ping"
             ))
+        || path == "/torznab"
         || path.starts_with("/torznab/")
+        || path.starts_with("/api/v2.0/indexers/")
+        || path.starts_with("/nzbhydra/")
+        || path.strip_prefix("/prowlarr/").is_some_and(|rest| {
+            rest.split_once('/').is_some_and(|(id, tail)| {
+                !id.is_empty() && id != "api" && matches!(tail, "api" | "download")
+            })
+        })
         || path.starts_with("/hdhr/")
         || path.starts_with("/xc/")
         || path.starts_with("/livetv/")
@@ -1472,12 +1628,17 @@ pub(crate) async fn session_rbac_middleware(
     let is_media_path = path == "/media" || path.starts_with("/media/");
     let is_livetv_watch_ticket = is_livetv_watch_ticket_request(&method, &path, req.uri().query());
 
-    // A revoked/invalid session cookie on /seerr must never fall through to LAN bypass or API-key auth.
-    if is_seerr_path && eff_cfg.enable_seerr_compat && cookie_tok.is_some() && principal.is_none() {
+    // A revoked/invalid session cookie on /seerr, /media, or non-public protected routes
+    // must never fall through to LAN bypass or API-key auth.
+    let revoked_session_cookie = cookie_tok.is_some() && principal.is_none();
+    if is_seerr_path && eff_cfg.enable_seerr_compat && revoked_session_cookie {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
 
-    if principal.is_none() && has_lan_bypass {
+    if principal.is_none()
+        && has_lan_bypass
+        && !(revoked_session_cookie && !is_public && !is_self_authed && !is_livetv_watch_ticket)
+    {
         principal = Some(AuthPrincipal::lan_bypass());
         if eff_cfg.auth_token != st.cfg.auth_token || !st.cfg.auth_bypass_local_lan {
             if let Ok(hv) = HeaderValue::from_str(&SESSION_AUTH_NONCE) {
@@ -1561,15 +1722,21 @@ pub(crate) async fn session_rbac_middleware(
                 if let Ok(hv) = HeaderValue::from_str(&SESSION_AUTH_NONCE) {
                     req.headers_mut().insert(INTERNAL_SESSION_AUTH_HEADER, hv);
                 }
+            } else {
+                return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
             }
-        } else if eff_cfg.auth_token != st.cfg.auth_token
-            && !is_public
+        } else if !is_public
             && !is_self_authed
             && !is_compat_key
             && !is_media_path
             && !is_livetv_watch_ticket
         {
-            return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+            let resp = json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+            return if path == "/api/v1/requests/mine" {
+                with_no_store_private(resp)
+            } else {
+                resp
+            };
         }
     }
 
@@ -1579,11 +1746,12 @@ pub(crate) async fn session_rbac_middleware(
         }
         let is_seerr_session = p.kind == "session" && is_seerr_path;
         let allowed = if is_seerr_session {
+            let is_manager = p.role.eq_ignore_ascii_case("manager");
             eff_cfg.enable_requests_portal
                 && eff_cfg.enable_seerr_compat
                 && p.user_id.as_deref().is_some_and(|id| !id.trim().is_empty())
                 && !has_seerr_api_key
-                && (p.is_admin || seerr_session_read_route(&method, &path, false))
+                && (p.is_admin || seerr_session_allowed_route(&method, &path, false, is_manager))
         } else {
             let is_manager = p.role.eq_ignore_ascii_case("manager");
             let requester_media_allowed = is_media_path
@@ -2678,11 +2846,11 @@ async fn enrich_discover_value(
             Err(_) => Vec::new(),
         };
         let plex_items: Vec<Value> = match plex_res {
-            Ok(v) => v
-                .get("items")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
+            Ok(v) => match v.get("items") {
+                Some(Value::Array(arr)) => arr.clone(),
+                Some(Value::Object(map)) => map.values().cloned().collect(),
+                _ => Vec::new(),
+            },
             Err(_) => Vec::new(),
         };
 
@@ -3677,10 +3845,16 @@ fn require_session_identity(
     headers: &HeaderMap,
     principal: Option<&AuthPrincipal>,
 ) -> std::result::Result<(String, String), Response> {
-    if headers.contains_key("x-api-key") || extract_bearer_token(headers).is_some() {
+    if headers.contains_key("x-api-key") {
         return Err(with_no_store_private(json_err(
             StatusCode::FORBIDDEN,
-            "forbidden: session cookie authentication required",
+            "forbidden: session authentication required",
+        )));
+    }
+    if extract_bearer_token(headers).is_some() && principal.is_none_or(|p| p.kind != "session") {
+        return Err(with_no_store_private(json_err(
+            StatusCode::FORBIDDEN,
+            "forbidden: session authentication required",
         )));
     }
     let Some(p) = principal else {
@@ -4671,6 +4845,19 @@ async fn api_user_settings_update(
                     format!("forbidden: '{forbidden}' requires admin permission"),
                 );
             }
+        }
+    }
+    if section == "password" && !is_privileged {
+        let has_current_pw = obj
+            .get("currentPassword")
+            .or_else(|| obj.get("current_password"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if !has_current_pw {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "currentPassword is required to change your password",
+            );
         }
     }
     if section == "notifications" {
@@ -6549,16 +6736,12 @@ mod p08_personal_requests_and_issues_tests {
             Some("private, no-store")
         );
 
-        // Bearer admin token, bearer session token, API key, and LAN bypass rejected.
+        // Bearer admin token, API key, and LAN bypass rejected (403);
+        // valid Bearer session token is accepted (WEB-P1-04).
         for req in [
             Request::builder()
                 .uri("/api/v1/requests/mine")
                 .header(header::AUTHORIZATION, "Bearer admin-secret")
-                .body(Body::empty())
-                .unwrap(),
-            Request::builder()
-                .uri("/api/v1/requests/mine")
-                .header(header::AUTHORIZATION, "Bearer valid-requester")
                 .body(Body::empty())
                 .unwrap(),
             Request::builder()
@@ -6573,7 +6756,14 @@ mod p08_personal_requests_and_issues_tests {
                 .unwrap(),
         ] {
             let resp = app.clone().oneshot(req).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            assert!(
+                matches!(
+                    resp.status(),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ),
+                "unexpected status {}",
+                resp.status()
+            );
             assert_eq!(
                 resp.headers()
                     .get(header::CACHE_CONTROL)
@@ -6582,6 +6772,28 @@ mod p08_personal_requests_and_issues_tests {
             );
         }
         assert!(ctrl.snapshot_calls.lock().unwrap().is_empty());
+
+        // WEB-P1-04: Valid Bearer session token returned by login succeeds on /api/v1/requests/mine.
+        let bearer_sess = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/requests/mine")
+                    .header(header::AUTHORIZATION, "Bearer valid-requester")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bearer_sess.status(), StatusCode::OK);
+        assert_eq!(
+            bearer_sess
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        ctrl.snapshot_calls.lock().unwrap().clear();
 
         // Any query parameter is rejected.
         for uri in ["/api/v1/requests/mine?take=5", "/api/v1/requests/mine?"] {

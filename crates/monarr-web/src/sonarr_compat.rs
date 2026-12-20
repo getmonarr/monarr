@@ -1264,26 +1264,8 @@ async fn manual_import_post(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let items_to_check: Vec<&Value> = if let Some(arr) = body.as_array() {
-        arr.iter().collect()
-    } else if let Some(arr) = body.get("files").and_then(Value::as_array) {
-        arr.iter().collect()
-    } else {
-        vec![&body]
-    };
-    for item in items_to_check {
-        for key in ["path", "folder", "folderName"] {
-            if let Some(raw) = item
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if let Err(resp) = validate_canonical_abs_path(raw, key) {
-                    return resp;
-                }
-            }
-        }
+    if let Err(resp) = arr_compat::validate_manual_import_paths(&body) {
+        return resp;
     }
     let resp = arr_compat::manual_import_post(st, DOMAIN, headers, q, body).await;
     if resp.status().is_success() {
@@ -1429,10 +1411,15 @@ async fn config_naming_put(
 
 async fn config_host_get(
     State(st): State<WebAppState>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
     headers: HeaderMap,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
-    arr_compat::config_host_get(st, DOMAIN, headers, q).await
+    let cfg = live
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    arr_compat::config_host_get_with_cfg(&st, cfg, DOMAIN, headers, q).await
 }
 
 async fn config_mediamanagement_get(
@@ -2825,6 +2812,8 @@ async fn release_search(
                 .get("title")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            let handle = arr_compat::store_candidate_handle(DOMAIN, &matched_item.id, cand.clone());
+            let redacted_cand = arr_compat::redact_candidate_for_response(cand, &handle);
             json!({
                 "guid": cand.get("id").cloned().unwrap_or_else(|| json!(title)),
                 "quality": {
@@ -2841,12 +2830,13 @@ async fn release_search(
                 "seeders": cand.get("seeders").cloned().unwrap_or(Value::Null),
                 "leechers": cand.get("leechers").cloned().unwrap_or(Value::Null),
                 "protocol": cand.get("protocol").and_then(Value::as_str).unwrap_or("torrent"),
-                "downloadUrl": cand.get("download_url").cloned().unwrap_or(Value::Null),
+                "downloadUrl": "[REDACTED]",
+                "candidateHandle": handle,
                 "infoHash": cand.get("info_hash").cloned().unwrap_or(Value::Null),
                 "publishDate": cand.get("published_at").cloned().unwrap_or(Value::Null),
                 "seriesId": sid,
                 "seasonNumber": season_number,
-                "candidate": cand,
+                "candidate": redacted_cand,
                 "nodeIds": r.get("target_node_ids").cloned().unwrap_or_else(|| json!([])),
             })
         })
@@ -2864,34 +2854,73 @@ async fn release_grab(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let resp = if let (Some(sid), Some(cand)) = (
-        body.get("seriesId").and_then(Value::as_u64),
-        body.get("candidate").cloned(),
-    ) {
-        if let Ok(series_dto) = st.control.sonarr_compat_series_get(sid).await {
-            if let Ok(tv_items) = st.control.list_library(Some(MediaKind::Tv)).await {
-                let dto_path = series_dto.get("path").and_then(Value::as_str);
-                let dto_title = series_dto.get("title").and_then(Value::as_str);
-                if let Some(it) = tv_items.into_iter().find(|it| {
-                    dto_path.is_some_and(|p| it.root_path.to_string_lossy() == p)
-                        || dto_title.is_some_and(|t| it.title.eq_ignore_ascii_case(t))
-                }) {
-                    let grab_req = json!({
-                        "candidate": cand,
-                        "profile": it.quality_profile,
-                        "node_ids": body.get("nodeIds").cloned().unwrap_or_else(|| json!([])),
-                    });
-                    return match st.control.library_item_grab(&it.id, grab_req).await {
-                        Ok(v) => {
-                            cache.invalidate_transfers().await;
-                            Json(v).into_response()
-                        }
-                        Err(e) => monarr_err_response(&e),
-                    };
+    let provided_handle = arr_compat::extract_candidate_handle(&body);
+    let resp = if let Some(sid) = body.get("seriesId").and_then(Value::as_u64) {
+        if provided_handle.is_some() || body.get("candidate").is_some() {
+            if let Ok(series_dto) = st.control.sonarr_compat_series_get(sid).await {
+                if let Ok(tv_items) = st.control.list_library(Some(MediaKind::Tv)).await {
+                    let dto_path = series_dto.get("path").and_then(Value::as_str);
+                    let dto_title = series_dto.get("title").and_then(Value::as_str);
+                    if let Some(it) = tv_items.into_iter().find(|it| {
+                        dto_path.is_some_and(|p| it.root_path.to_string_lossy() == p)
+                            || dto_title.is_some_and(|t| it.title.eq_ignore_ascii_case(t))
+                    }) {
+                        let cand = if let Some(ref handle) = provided_handle {
+                            let Some(resolved) =
+                                arr_compat::resolve_candidate_handle(handle, DOMAIN, &it.id)
+                            else {
+                                return json_err(
+                                    StatusCode::NOT_FOUND,
+                                    "release candidate handle is expired or does not match series",
+                                );
+                            };
+                            resolved
+                        } else if let Some(raw_cand) = body.get("candidate").cloned() {
+                            if raw_cand
+                                .get("download_url")
+                                .and_then(Value::as_str)
+                                .is_some_and(|u| u.trim() == "[REDACTED]")
+                            {
+                                return json_err(
+                                    StatusCode::BAD_REQUEST,
+                                    "redacted release candidate requires a valid candidateHandle",
+                                );
+                            }
+                            raw_cand
+                        } else {
+                            return json_err(
+                                StatusCode::BAD_REQUEST,
+                                "missing release candidate or candidateHandle",
+                            );
+                        };
+                        let grab_req = json!({
+                            "candidate": cand,
+                            "profile": it.quality_profile,
+                            "node_ids": body.get("nodeIds").cloned().unwrap_or_else(|| json!([])),
+                        });
+                        return match st.control.library_item_grab(&it.id, grab_req).await {
+                            Ok(v) => {
+                                cache.invalidate_transfers().await;
+                                Json(v).into_response()
+                            }
+                            Err(e) => monarr_err_response(&e),
+                        };
+                    }
                 }
             }
         }
+        if provided_handle.is_some() {
+            return json_err(
+                StatusCode::NOT_FOUND,
+                "release candidate handle could not be resolved for series",
+            );
+        }
         st.control.sonarr_compat_release_push(body).await
+    } else if provided_handle.is_some() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "candidateHandle grab requires 'seriesId'",
+        );
     } else {
         st.control.sonarr_compat_release_push(body).await
     };
@@ -3447,9 +3476,9 @@ async fn import_exclusions_bulk_delete(
 
 async fn check_runtime_mutations_locked(
     st: &WebAppState,
-    cache: &WebReadCache,
+    _cache: &WebReadCache,
 ) -> std::result::Result<(), Response> {
-    if let Ok(status_val) = cache.get_status_value(st).await {
+    if let Ok(status_val) = st.control.status_json().await {
         if status_val
             .get("runtime_mutations_locked")
             .and_then(Value::as_bool)
@@ -5653,8 +5682,10 @@ async fn root_folder_create(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
@@ -5738,8 +5769,10 @@ async fn root_folder_delete(
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
@@ -6197,8 +6230,10 @@ async fn notification_create(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     let req = match sonarr_notification_body_to_upsert(&body, None) {
         Ok(r) => r,
@@ -6221,8 +6256,10 @@ async fn notification_update(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     let items = match collect_sonarr_notifications_raw(&st).await {
         Ok(v) => v,
@@ -6260,8 +6297,10 @@ async fn notification_delete(
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     let items = match collect_sonarr_notifications_raw(&st).await {
         Ok(v) => v,
@@ -7324,17 +7363,22 @@ async fn config_naming_examples(
 
 async fn config_host_get_by_id(
     State(st): State<WebAppState>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+    let cfg = live
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    if !check_sonarr_auth(cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
     if id != 1 {
         return json_err(StatusCode::NOT_FOUND, format!("host config {id} not found"));
     }
-    arr_compat::config_host_get(st, DOMAIN, headers, q).await
+    arr_compat::config_host_get_with_cfg(&st, cfg, DOMAIN, headers, q).await
 }
 
 async fn config_mediamanagement_get_by_id(
@@ -7736,23 +7780,29 @@ async fn log_files_list(
     let Some(log_dir) = resolve_log_dir(&st).await else {
         return Json(json!([])).into_response();
     };
-    let mut entries: Vec<(std::time::SystemTime, String)> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&log_dir) {
-        for entry in rd.flatten().take(200) {
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if !meta.file_type().is_file() {
-                continue;
+    let mut entries: Vec<(std::time::SystemTime, String)> =
+        tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&log_dir) {
+                for entry in rd.flatten().take(200) {
+                    let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                        continue;
+                    };
+                    if !meta.file_type().is_file() {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if !name.ends_with(".log") {
+                        continue;
+                    }
+                    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    out.push((mtime, name));
+                }
             }
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !name.ends_with(".log") {
-                continue;
-            }
-            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-            entries.push((mtime, name));
-        }
-    }
+            out
+        })
+        .await
+        .unwrap_or_default();
     entries.sort_by(|a, b| b.0.cmp(&a.0));
     let out: Vec<Value> = entries
         .into_iter()
@@ -7816,15 +7866,10 @@ async fn log_file_read(
         return json_err(StatusCode::FORBIDDEN, "log file path escapes log directory");
     }
     const MAX_LOG_BYTES: usize = 256 * 1024;
-    let Ok(raw_bytes) = std::fs::read(&canonical) else {
+    let Ok(raw_bytes) = arr_compat::read_log_tail_bounded(canonical, MAX_LOG_BYTES).await else {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, "failed to read log file");
     };
-    let slice = if raw_bytes.len() > MAX_LOG_BYTES {
-        &raw_bytes[raw_bytes.len() - MAX_LOG_BYTES..]
-    } else {
-        &raw_bytes[..]
-    };
-    let text = redact_audit_detail(&String::from_utf8_lossy(slice));
+    let text = arr_compat::redact_multiline_log_text(&String::from_utf8_lossy(&raw_bytes));
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -9181,12 +9226,8 @@ fn parse_download_client_instance(body: &Value) -> std::result::Result<(String, 
         .filter(|s| !s.is_empty())
         .unwrap_or("QBittorrent");
     let host = sonarr_field_str(body, &["host"]).unwrap_or("127.0.0.1");
-    if host.chars().any(|c| c.is_control() || c.is_whitespace()) || host.contains('/') {
-        return Err(json_err(
-            StatusCode::BAD_REQUEST,
-            "downloadclient 'host' contains invalid characters",
-        ));
-    }
+    let url_base = sonarr_field_str(body, &["urlBase"]).unwrap_or("");
+    let clean_base = arr_compat::validate_download_client_host_and_base(host, url_base)?;
     let default_port = if implementation.eq_ignore_ascii_case("transmission") {
         9091
     } else {
@@ -9200,15 +9241,7 @@ fn parse_download_client_instance(body: &Value) -> std::result::Result<(String, 
         ));
     }
     let use_ssl = sonarr_field_bool(body, &["useSsl"]).unwrap_or(false);
-    let url_base = sonarr_field_str(body, &["urlBase"]).unwrap_or("");
     let scheme = if use_ssl { "https" } else { "http" };
-    let clean_base = if url_base.is_empty() {
-        String::new()
-    } else if url_base.starts_with('/') {
-        url_base.to_string()
-    } else {
-        format!("/{url_base}")
-    };
     let url = format!("{scheme}://{host}:{port}{clean_base}");
     let username = sonarr_field_str(body, &["username"]).unwrap_or("");
     let password = sonarr_field_str(body, &["password"]).filter(|p| *p != "[REDACTED]");
@@ -9245,8 +9278,10 @@ async fn download_client_create(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
@@ -9312,8 +9347,10 @@ async fn download_client_update(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if id == 0 {
         return json_err(StatusCode::BAD_REQUEST, "invalid downloadclient id");
@@ -9338,6 +9375,24 @@ async fn download_client_update(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let target_impl = target
+        .get("implementation")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let req_impl = body
+        .get("implementation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("QBittorrent");
+    if !target_impl.is_empty() && !target_impl.eq_ignore_ascii_case(req_impl) {
+        return json_err(
+            StatusCode::CONFLICT,
+            format!(
+                "downloadclient {id} implementation mismatch: target is '{target_impl}', got '{req_impl}'"
+            ),
+        );
+    }
     let old_name = target
         .get("name")
         .and_then(Value::as_str)
@@ -9350,6 +9405,11 @@ async fn download_client_update(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let primary_name = cfg_val
+        .pointer("/clients/qbittorrent/id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("qBittorrent");
     if let Some(slot) = list.iter_mut().find(|c| {
         c.get("id")
             .and_then(Value::as_str)
@@ -9363,7 +9423,11 @@ async fn download_client_update(
         {
             return monarr_err_response(&e);
         }
-    } else if bucket == "qbittorrent_instances" {
+    } else if bucket == "qbittorrent_instances"
+        && target_impl.eq_ignore_ascii_case("qbittorrent")
+        && (old_name.eq_ignore_ascii_case(primary_name)
+            || old_name.eq_ignore_ascii_case("qBittorrent"))
+    {
         if let Err(e) = st
             .control
             .patch_config(json!({ "clients": { "qbittorrent": inst } }))
@@ -9373,8 +9437,8 @@ async fn download_client_update(
         }
     } else {
         return json_err(
-            StatusCode::NOT_FOUND,
-            format!("downloadclient {id} not found in configurable instances"),
+            StatusCode::CONFLICT,
+            format!("downloadclient {id} ('{old_name}') is not a matching configurable instance"),
         );
     }
     cache.invalidate_arr_compat().await;
@@ -9401,8 +9465,10 @@ async fn download_client_delete(
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if id == 0 {
         return json_err(StatusCode::BAD_REQUEST, "invalid downloadclient id");
@@ -9472,8 +9538,10 @@ async fn download_client_bulk_update(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
@@ -9561,8 +9629,10 @@ async fn download_client_bulk_delete(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
@@ -9751,8 +9821,10 @@ async fn indexer_create(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     let req = match sonarr_indexer_body_to_native_req(&body, None) {
         Ok(r) => r,
@@ -9775,8 +9847,10 @@ async fn indexer_update(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if id == 0 {
         return json_err(StatusCode::BAD_REQUEST, "invalid indexer id");
@@ -9816,8 +9890,10 @@ async fn indexer_delete(
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if id == 0 {
         return json_err(StatusCode::BAD_REQUEST, "invalid indexer id");
@@ -9841,8 +9917,10 @@ async fn indexer_bulk_update(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     let ids = match extract_bounded_distinct_u64_ids(
         body.get("ids").and_then(Value::as_array),
@@ -9901,8 +9979,10 @@ async fn indexer_bulk_delete(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     let ids = match extract_bounded_distinct_u64_ids(
         body.get("ids").and_then(Value::as_array),
@@ -10131,8 +10211,10 @@ async fn remote_path_mapping_create(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
@@ -10184,8 +10266,10 @@ async fn remote_path_mapping_update(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if id == 0 {
         return json_err(StatusCode::BAD_REQUEST, "invalid remotepathmapping id");
@@ -10248,8 +10332,10 @@ async fn remote_path_mapping_delete(
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if id == 0 {
         return json_err(StatusCode::BAD_REQUEST, "invalid remotepathmapping id");
@@ -10288,13 +10374,20 @@ async fn remote_path_mapping_delete(
 async fn config_host_put_by_id(
     State(st): State<WebAppState>,
     Extension(cache): Extension<Arc<WebReadCache>>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    let cfg = live
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if id != 1 {
         return json_err(StatusCode::NOT_FOUND, format!("host config {id} not found"));
@@ -10334,7 +10427,7 @@ async fn config_host_put_by_id(
         }
         cache.invalidate_arr_compat().await;
     }
-    arr_compat::config_host_get(st, DOMAIN, headers, q).await
+    arr_compat::config_host_get_with_cfg(&st, cfg, DOMAIN, headers, q).await
 }
 
 async fn config_mediamanagement_put_by_id(
@@ -10345,8 +10438,10 @@ async fn config_mediamanagement_put_by_id(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if id != 1 {
         return json_err(
@@ -10715,28 +10810,33 @@ async fn log_update_files_list(
     let Some(dir) = resolve_update_log_dir(&st).await else {
         return Json(json!([])).into_response();
     };
-    let mut entries: Vec<(std::time::SystemTime, String)> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        for entry in rd.flatten().take(200) {
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if !meta.file_type().is_file() {
-                continue;
+    let mut entries: Vec<(std::time::SystemTime, String)> =
+        tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            let dir_is_update = dir.file_name().and_then(|s| s.to_str()) == Some("update");
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for entry in rd.flatten().take(200) {
+                    let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                        continue;
+                    };
+                    if !meta.file_type().is_file() {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if !name.ends_with(".log") {
+                        continue;
+                    }
+                    if !dir_is_update && !name.to_ascii_lowercase().contains("update") {
+                        continue;
+                    }
+                    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    out.push((mtime, name));
+                }
             }
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !name.ends_with(".log") {
-                continue;
-            }
-            if dir.file_name().and_then(|s| s.to_str()) != Some("update")
-                && !name.to_ascii_lowercase().contains("update")
-            {
-                continue;
-            }
-            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-            entries.push((mtime, name));
-        }
-    }
+            out
+        })
+        .await
+        .unwrap_or_default();
     entries.sort_by(|a, b| b.0.cmp(&a.0));
     let out: Vec<Value> = entries
         .into_iter()
@@ -10800,15 +10900,10 @@ async fn log_update_file_read(
         return json_err(StatusCode::FORBIDDEN, "log file path escapes log directory");
     }
     const MAX_LOG_BYTES: usize = 256 * 1024;
-    let Ok(raw_bytes) = std::fs::read(&canonical) else {
+    let Ok(raw_bytes) = arr_compat::read_log_tail_bounded(canonical, MAX_LOG_BYTES).await else {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, "failed to read log file");
     };
-    let slice = if raw_bytes.len() > MAX_LOG_BYTES {
-        &raw_bytes[raw_bytes.len() - MAX_LOG_BYTES..]
-    } else {
-        &raw_bytes[..]
-    };
-    let text = redact_audit_detail(&String::from_utf8_lossy(slice));
+    let text = arr_compat::redact_multiline_log_text(&String::from_utf8_lossy(&raw_bytes));
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -13251,7 +13346,7 @@ mod tests {
     #[tokio::test]
     async fn sonarr_config_tasks_command_delete_logs_and_filesystem_confinement() {
         let tmp = std::env::temp_dir().join(format!("monarr-sonarr-fs-{}", uuid::Uuid::new_v4()));
-        let logs_dir = tmp.join("logs");
+        let logs_dir = tmp.join("data").join("logs");
         let media_dir = tmp.join("tv");
         std::fs::create_dir_all(&logs_dir).unwrap();
         std::fs::create_dir_all(&media_dir).unwrap();
@@ -13263,7 +13358,7 @@ mod tests {
         std::fs::write(media_dir.join("Show.S01E01.mkv"), b"video").unwrap();
         std::fs::write(media_dir.join("notes.txt"), b"text").unwrap();
 
-        let ctrl = Arc::new(ExtendedSonarrControl::new(&tmp, &media_dir));
+        let ctrl = Arc::new(ExtendedSonarrControl::new(&tmp.join("data"), &media_dir));
         let app = build_extended_app(ctrl);
 
         // Config sub-sections & examples
@@ -14038,7 +14133,19 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "uri={uri}");
+            if uri == "/api/v3/rootfolder" {
+                // WEB-P0-02: malformed/unreadable storage.media_roots fails closed (403 or 502).
+                assert!(
+                    matches!(
+                        resp.status(),
+                        StatusCode::FORBIDDEN | StatusCode::BAD_GATEWAY
+                    ),
+                    "uri={uri} got {}",
+                    resp.status()
+                );
+            } else {
+                assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "uri={uri}");
+            }
             assert_eq!(*ctrl.patch_calls.lock().unwrap(), 0, "uri={uri}");
         }
 

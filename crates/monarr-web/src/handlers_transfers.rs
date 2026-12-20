@@ -114,14 +114,8 @@ pub(crate) fn derive_web_principal(
         .and_then(|v| v.to_str().ok())
         == Some(crate::auth::SESSION_AUTH_NONCE.as_str())
     {
-        if let Some(cookie) = headers
-            .get(axum::http::header::COOKIE)
-            .and_then(|v| v.to_str().ok())
-        {
-            let trimmed = cookie.trim();
-            if !trimmed.is_empty() {
-                return monarr_core::principal_from_secret("session", trimmed);
-            }
+        if let Some(sess_tok) = crate::auth::extract_session_cookie(headers) {
+            return monarr_core::principal_from_secret("session", &sess_tok);
         }
         return "session:verified".to_string();
     }
@@ -370,7 +364,14 @@ pub(crate) async fn api_indexer_test(
         {
             monarr_err_response(&e)
         }
-        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
+        Err(e) => {
+            let safe = monarr_core::secret::redact_audit_detail(&e.to_string());
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": safe })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1008,14 +1009,18 @@ pub(crate) async fn api_transfer_location(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let Some(path) = body
+    let Some(raw_path) = body
         .get("location")
         .or_else(|| body.get("path"))
         .and_then(|v| v.as_str())
     else {
         return json_err(StatusCode::BAD_REQUEST, "missing 'location'");
     };
-    match st.control.set_transfer_location(&hash, path).await {
+    let path = match crate::transfer_ops::validate_safe_rel_or_abs_path(raw_path, "location") {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    match st.control.set_transfer_location(&hash, &path).await {
         Ok(v) => {
             cache.invalidate_transfers().await;
             Json(v).into_response()

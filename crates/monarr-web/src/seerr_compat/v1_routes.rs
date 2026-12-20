@@ -182,10 +182,24 @@ pub(super) async fn seerr_settings_about(State(st): State<WebAppState>) -> Respo
                 .map(Vec::len),
         })
         .unwrap_or(0);
+    let total_media_items = st
+        .control
+        .seerr_media_list()
+        .await
+        .ok()
+        .and_then(|v| match v {
+            Value::Array(arr) => Some(arr.len()),
+            other => other
+                .get("items")
+                .or_else(|| other.get("results"))
+                .and_then(Value::as_array)
+                .map(Vec::len),
+        })
+        .unwrap_or(0);
     Json(json!({
         "version": "0.1.0-monarr",
         "totalRequests": total_requests,
-        "totalMediaItems": 0,
+        "totalMediaItems": total_media_items,
         "tz": "UTC",
         "appDataPath": "[redacted]",
     }))
@@ -328,20 +342,32 @@ pub(super) async fn seerr_auth_local(
             "email/username and password are required",
         );
     }
+    if ident.starts_with("__") {
+        return json_err(StatusCode::UNAUTHORIZED, "invalid credentials");
+    }
 
     match st.control.seerr_authenticate_local(ident, password).await {
         Ok(v) => {
             let mut resp_headers = HeaderMap::new();
-            if let Some(tok) = v.get("token").and_then(Value::as_str) {
-                let ttl_secs = u64::from(eff_cfg.session_ttl_days.max(1)) * 86_400;
-                let cookie_val = build_session_cookie_header(
-                    tok,
-                    ttl_secs,
-                    is_request_secure_for_cfg(&headers, eff_cfg, raw_sa.map(|sa| sa.ip())),
+            let Some(tok) = v
+                .get("token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| super::v1_extended::is_safe_session_cookie_token(s))
+            else {
+                return json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "authentication session token missing or invalid",
                 );
-                if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
-                    resp_headers.insert(header::SET_COOKIE, hv);
-                }
+            };
+            let ttl_secs = u64::from(eff_cfg.session_ttl_days.max(1)) * 86_400;
+            let cookie_val = build_session_cookie_header(
+                tok,
+                ttl_secs,
+                is_request_secure_for_cfg(&headers, eff_cfg, raw_sa.map(|sa| sa.ip())),
+            );
+            if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
+                resp_headers.insert(header::SET_COOKIE, hv);
             }
             resp_headers.insert(
                 header::CACHE_CONTROL,
@@ -540,13 +566,17 @@ pub(super) async fn seerr_user_detail(
     if !eff_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let target = match validate_request_id(&user_id) {
+    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
+    let target = match super::v1_extended::resolve_seerr_user_id(
+        &st, eff_cfg, principal, &headers, &user_id,
+    )
+    .await
+    {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
     if let Err(resp) =
-        super::v1_extended::resolve_user_scope_actor(eff_cfg, principal, &headers, target, false)
+        super::v1_extended::resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false)
     {
         return resp;
     }
@@ -556,7 +586,7 @@ pub(super) async fn seerr_user_detail(
     };
     match extract_users_vec(raw)
         .into_iter()
-        .find(|u| u.get("id").and_then(Value::as_str) == Some(target))
+        .find(|u| u.get("id").and_then(Value::as_str) == Some(target.as_str()))
     {
         Some(u) => Json(project_seerr_user(&u)).into_response(),
         None => json_err(StatusCode::NOT_FOUND, "user not found"),
@@ -575,17 +605,21 @@ pub(super) async fn seerr_user_update(
     if !eff_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let target = match validate_request_id(&user_id) {
+    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
+    let target = match super::v1_extended::resolve_seerr_user_id(
+        &st, eff_cfg, principal, &headers, &user_id,
+    )
+    .await
+    {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
     if let Err(resp) =
-        super::v1_extended::resolve_user_scope_actor(eff_cfg, principal, &headers, target, true)
+        super::v1_extended::resolve_user_scope_actor(eff_cfg, principal, &headers, &target, true)
     {
         return resp;
     }
-    match st.control.seerr_update_user(target, body).await {
+    match st.control.seerr_update_user(&target, body).await {
         Ok(v) => Json(project_seerr_user(&v)).into_response(),
         Err(e) => seerr_err_response(&e),
     }
@@ -602,17 +636,21 @@ pub(super) async fn seerr_user_delete(
     if !eff_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let target = match validate_request_id(&user_id) {
+    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
+    let target = match super::v1_extended::resolve_seerr_user_id(
+        &st, eff_cfg, principal, &headers, &user_id,
+    )
+    .await
+    {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
     if let Err(resp) =
-        super::v1_extended::resolve_user_scope_actor(eff_cfg, principal, &headers, target, true)
+        super::v1_extended::resolve_user_scope_actor(eff_cfg, principal, &headers, &target, true)
     {
         return resp;
     }
-    match st.control.seerr_delete_user(target).await {
+    match st.control.seerr_delete_user(&target).await {
         Ok(_) => StatusCode::OK.into_response(),
         Err(e) => seerr_err_response(&e),
     }
@@ -630,13 +668,17 @@ pub(super) async fn seerr_user_requests(
     if !eff_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let target = match validate_request_id(&user_id) {
+    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
+    let target = match super::v1_extended::resolve_seerr_user_id(
+        &st, eff_cfg, principal, &headers, &user_id,
+    )
+    .await
+    {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
     if let Err(resp) =
-        super::v1_extended::resolve_user_scope_actor(eff_cfg, principal, &headers, target, false)
+        super::v1_extended::resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false)
     {
         return resp;
     }
@@ -649,13 +691,15 @@ pub(super) async fn seerr_user_requests(
         .get("skip")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
-    let entries =
-        match load_validated_seerr_request_entries(&st, SeerrRequestReadScope::UserSession(target))
-            .await
-        {
-            Ok(reqs) => reqs,
-            Err(resp) => return resp,
-        };
+    let entries = match load_validated_seerr_request_entries(
+        &st,
+        SeerrRequestReadScope::UserSession(&target),
+    )
+    .await
+    {
+        Ok(reqs) => reqs,
+        Err(resp) => return resp,
+    };
     let total = entries.len();
     let pages = total.div_ceil(take).max(1);
     let page = (skip / take) + 1;
@@ -688,17 +732,21 @@ pub(super) async fn seerr_user_quota(
     if !eff_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let target = match validate_request_id(&user_id) {
+    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
+    let target = match super::v1_extended::resolve_seerr_user_id(
+        &st, eff_cfg, principal, &headers, &user_id,
+    )
+    .await
+    {
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
     if let Err(resp) =
-        super::v1_extended::resolve_user_scope_actor(eff_cfg, principal, &headers, target, false)
+        super::v1_extended::resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false)
     {
         return resp;
     }
-    match st.control.seerr_user_quota(target).await {
+    match st.control.seerr_user_quota(&target).await {
         Ok(q) => {
             let movie_used = q.get("movie_used").and_then(Value::as_u64).unwrap_or(0);
             let movie_limit = q.get("movie_limit").and_then(Value::as_u64);
@@ -796,15 +844,85 @@ pub(super) fn extract_issues_vec(v: Value) -> Vec<Value> {
     }
 }
 
+enum IssueCaller {
+    Privileged,
+    CompatApiKey,
+    Owner(String),
+}
+
+fn resolve_issue_caller(
+    eff_cfg: &monarr_core::config::WebConfig,
+    principal: Option<&AuthPrincipal>,
+    headers: &HeaderMap,
+    query_apikey: Option<&str>,
+) -> std::result::Result<IssueCaller, Response> {
+    if let Some(p) = principal {
+        if p.kind == "session" {
+            if super::v1_extended::is_privileged_session(
+                p,
+                super::v1_extended::PERM_MANAGE_ISSUES_BIT,
+            ) {
+                return Ok(IssueCaller::Privileged);
+            }
+            let Some(uid) = p
+                .user_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(json_err(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized: missing verified user identity",
+                ));
+            };
+            return Ok(IssueCaller::Owner(uid.to_string()));
+        }
+        if p.is_admin && matches!(p.kind.as_str(), "admin_token" | "lan_bypass") {
+            return Ok(IssueCaller::Privileged);
+        }
+        return Err(json_err(
+            StatusCode::FORBIDDEN,
+            "forbidden: principal cannot access issues",
+        ));
+    }
+    if extract_session_cookie(headers).is_some() {
+        return Err(super::unauth_response());
+    }
+    if super::check_seerr_auth(eff_cfg, headers, query_apikey) {
+        return Ok(IssueCaller::CompatApiKey);
+    }
+    Err(super::unauth_response())
+}
+
+fn issue_owned_by(issue: &Value, uid: &str) -> bool {
+    issue
+        .get("reported_by_user_id")
+        .or_else(|| issue.get("user_id"))
+        .and_then(Value::as_str)
+        .is_some_and(|owner| owner == uid)
+}
+
 pub(super) async fn seerr_issues_list(
     State(st): State<WebAppState>,
     eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
+    principal_ext: Option<Extension<Option<AuthPrincipal>>>,
+    headers: HeaderMap,
     Query(raw_params): Query<BTreeMap<String, String>>,
 ) -> Response {
     let eff_cfg = effective_web_config(&st, eff_cfg_ext.as_ref());
     if !eff_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
+    let caller = match resolve_issue_caller(
+        eff_cfg,
+        principal,
+        &headers,
+        raw_params.get("apikey").map(String::as_str),
+    ) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     let take = raw_params
         .get("take")
         .and_then(|s| s.parse::<usize>().ok())
@@ -823,15 +941,18 @@ pub(super) async fn seerr_issues_list(
         Some("resolved") => Some("resolved"),
         _ => None,
     };
-    let raw = match st
-        .control
-        .seerr_list_issues(json!({ "status": filter_status, "limit": 200 }))
-        .await
-    {
+    let mut filter_payload = json!({ "status": filter_status, "limit": 200 });
+    if let IssueCaller::Owner(ref uid) = caller {
+        filter_payload["reported_by_user_id"] = json!(uid);
+    }
+    let raw = match st.control.seerr_list_issues(filter_payload).await {
         Ok(v) => v,
         Err(e) => return seerr_err_response(&e),
     };
-    let all = extract_issues_vec(raw);
+    let mut all = extract_issues_vec(raw);
+    if let IssueCaller::Owner(ref uid) = caller {
+        all.retain(|i| issue_owned_by(i, uid));
+    }
     let total = all.len();
     let pages = total.div_ceil(take).max(1);
     let page = (skip / take) + 1;
@@ -856,16 +977,36 @@ pub(super) async fn seerr_issues_list(
 pub(super) async fn seerr_issues_count(
     State(st): State<WebAppState>,
     eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
+    principal_ext: Option<Extension<Option<AuthPrincipal>>>,
+    headers: HeaderMap,
+    Query(raw_params): Query<BTreeMap<String, String>>,
 ) -> Response {
     let eff_cfg = effective_web_config(&st, eff_cfg_ext.as_ref());
     if !eff_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let raw = match st.control.seerr_list_issues(json!({ "limit": 500 })).await {
+    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
+    let caller = match resolve_issue_caller(
+        eff_cfg,
+        principal,
+        &headers,
+        raw_params.get("apikey").map(String::as_str),
+    ) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let mut filter_payload = json!({ "limit": 500 });
+    if let IssueCaller::Owner(ref uid) = caller {
+        filter_payload["reported_by_user_id"] = json!(uid);
+    }
+    let raw = match st.control.seerr_list_issues(filter_payload).await {
         Ok(v) => v,
         Err(e) => return seerr_err_response(&e),
     };
-    let all = extract_issues_vec(raw);
+    let mut all = extract_issues_vec(raw);
+    if let IssueCaller::Owner(ref uid) = caller {
+        all.retain(|i| issue_owned_by(i, uid));
+    }
     let mut video = 0usize;
     let mut audio = 0usize;
     let mut subtitles = 0usize;
@@ -908,12 +1049,25 @@ pub(super) async fn seerr_issues_count(
 pub(super) async fn seerr_issue_create(
     State(st): State<WebAppState>,
     eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
+    principal_ext: Option<Extension<Option<AuthPrincipal>>>,
+    headers: HeaderMap,
+    Query(raw_params): Query<BTreeMap<String, String>>,
     Json(body): Json<Value>,
 ) -> Response {
     let eff_cfg = effective_web_config(&st, eff_cfg_ext.as_ref());
     if !eff_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
+    let caller = match resolve_issue_caller(
+        eff_cfg,
+        principal,
+        &headers,
+        raw_params.get("apikey").map(String::as_str),
+    ) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     let message = body
         .get("message")
         .and_then(Value::as_str)
@@ -945,6 +1099,15 @@ pub(super) async fn seerr_issue_create(
                 .map(|id| format!("tmdb:{id}"))
                 .unwrap_or_else(|| "Media Issue".to_string())
         });
+    let reported_by_user_id = match (&caller, principal) {
+        (IssueCaller::Owner(uid), _) => Some(uid.clone()),
+        (IssueCaller::Privileged, Some(p)) if p.kind == "session" => p.user_id.clone(),
+        _ => None,
+    };
+    let reported_by_name = principal
+        .map(|p| p.username.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "seerr_compat".to_string());
     let payload = json!({
         "kind": kind,
         "title": title,
@@ -953,7 +1116,8 @@ pub(super) async fn seerr_issue_create(
         "episode_number": body.get("problemEpisode").or_else(|| body.get("episode_number")),
         "issue_type": issue_type,
         "message": message,
-        "reported_by_name": "seerr_compat",
+        "reported_by_user_id": reported_by_user_id,
+        "reported_by_name": reported_by_name,
     });
     match st.control.seerr_report_issue(payload).await {
         Ok(v) => (StatusCode::CREATED, Json(project_seerr_issue(&v))).into_response(),
@@ -964,12 +1128,25 @@ pub(super) async fn seerr_issue_create(
 pub(super) async fn seerr_issue_detail(
     State(st): State<WebAppState>,
     eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
+    principal_ext: Option<Extension<Option<AuthPrincipal>>>,
+    headers: HeaderMap,
+    Query(raw_params): Query<BTreeMap<String, String>>,
     AxumPath(issue_id): AxumPath<String>,
 ) -> Response {
     let eff_cfg = effective_web_config(&st, eff_cfg_ext.as_ref());
     if !eff_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
+    let caller = match resolve_issue_caller(
+        eff_cfg,
+        principal,
+        &headers,
+        raw_params.get("apikey").map(String::as_str),
+    ) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     let target = match validate_request_id(&issue_id) {
         Ok(id) => id,
         Err(resp) => return resp,
@@ -982,7 +1159,17 @@ pub(super) async fn seerr_issue_detail(
         .into_iter()
         .find(|i| i.get("id").and_then(Value::as_str) == Some(target))
     {
-        Some(issue) => Json(project_seerr_issue(&issue)).into_response(),
+        Some(issue) => {
+            if let IssueCaller::Owner(ref uid) = caller {
+                if !issue_owned_by(&issue, uid) {
+                    return json_err(
+                        StatusCode::FORBIDDEN,
+                        "forbidden: cannot access another user's issue",
+                    );
+                }
+            }
+            Json(project_seerr_issue(&issue)).into_response()
+        }
         None => json_err(StatusCode::NOT_FOUND, "issue not found"),
     }
 }
@@ -991,6 +1178,8 @@ pub(super) async fn seerr_issue_comment(
     State(st): State<WebAppState>,
     eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
     principal_ext: Option<Extension<Option<AuthPrincipal>>>,
+    headers: HeaderMap,
+    Query(raw_params): Query<BTreeMap<String, String>>,
     AxumPath(issue_id): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
@@ -998,6 +1187,16 @@ pub(super) async fn seerr_issue_comment(
     if !eff_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
+    let caller = match resolve_issue_caller(
+        eff_cfg,
+        principal,
+        &headers,
+        raw_params.get("apikey").map(String::as_str),
+    ) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     let target = match validate_request_id(&issue_id) {
         Ok(id) => id,
         Err(resp) => return resp,
@@ -1011,7 +1210,24 @@ pub(super) async fn seerr_issue_comment(
     if msg.is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "comment message is required");
     }
-    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
+    if let IssueCaller::Owner(ref uid) = caller {
+        let raw = match st.control.seerr_list_issues(json!({ "limit": 500 })).await {
+            Ok(v) => v,
+            Err(e) => return seerr_err_response(&e),
+        };
+        let Some(issue) = extract_issues_vec(raw)
+            .into_iter()
+            .find(|i| i.get("id").and_then(Value::as_str) == Some(target))
+        else {
+            return json_err(StatusCode::NOT_FOUND, "issue not found");
+        };
+        if !issue_owned_by(&issue, uid) {
+            return json_err(
+                StatusCode::FORBIDDEN,
+                "forbidden: cannot comment on another user's issue",
+            );
+        }
+    }
     let author_uid = principal
         .filter(|p| p.kind == "session")
         .and_then(|p| p.user_id.clone());
@@ -1043,8 +1259,16 @@ pub(super) async fn seerr_issue_status(
         return StatusCode::NOT_FOUND.into_response();
     }
     let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
-    if let Err(resp) = require_seerr_decision_admin(eff_cfg, principal, &headers) {
-        return resp;
+    if !super::v1_extended::is_privileged_actor(
+        eff_cfg,
+        principal,
+        &headers,
+        super::v1_extended::PERM_MANAGE_ISSUES_BIT,
+    ) {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "forbidden: admin or issue manager role required",
+        );
     }
     let target = match validate_request_id(&issue_id) {
         Ok(id) => id,
@@ -1053,15 +1277,19 @@ pub(super) async fn seerr_issue_status(
     if let Err(resp) = parse_optional_json_body(&body) {
         return resp;
     }
+    let resolver = principal
+        .map(|p| p.username.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("admin");
     match status.trim().to_ascii_lowercase().as_str() {
-        "resolved" => match st.control.seerr_resolve_issue(target, "admin").await {
+        "resolved" => match st.control.seerr_resolve_issue(target, resolver).await {
             Ok(v) => Json(project_seerr_issue(&v)).into_response(),
             Err(e) => seerr_err_response(&e),
         },
-        "open" => json_err(
-            StatusCode::NOT_IMPLEMENTED,
-            "issue reopen is not supported via compatibility endpoint",
-        ),
+        "open" => match st.control.seerr_reopen_issue(target).await {
+            Ok(v) => Json(project_seerr_issue(&v)).into_response(),
+            Err(e) => seerr_err_response(&e),
+        },
         _ => json_err(
             StatusCode::BAD_REQUEST,
             "invalid issue status; expected 'resolved' or 'open'",

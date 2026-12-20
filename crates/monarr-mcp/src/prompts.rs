@@ -35,6 +35,47 @@ pub fn prompts_list() -> Value {
     })
 }
 
+fn parse_bounded_prompt_arg(args: &Value, key: &str, default: &str) -> Result<String> {
+    const MAX_PROMPT_ARG_CHARS: usize = 256;
+    if let Some(map) = args.as_object() {
+        if map.keys().any(|k| k != key) {
+            return Err(MonarrError::Parse(format!(
+                "unexpected prompt argument; only optional '{key}' is supported"
+            )));
+        }
+    } else {
+        return Err(MonarrError::Parse(
+            "prompt arguments must be an object".into(),
+        ));
+    }
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default.to_string()),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(default.to_string());
+            }
+            if trimmed.chars().count() > MAX_PROMPT_ARG_CHARS {
+                return Err(MonarrError::Parse(format!(
+                    "prompt argument '{key}' exceeds maximum length of {MAX_PROMPT_ARG_CHARS} characters"
+                )));
+            }
+            if trimmed
+                .chars()
+                .any(|c| c.is_control() || monarr_core::secret::is_dangerous_invisible_or_bidi(c))
+            {
+                return Err(MonarrError::Parse(format!(
+                    "prompt argument '{key}' contains forbidden control or invisible characters"
+                )));
+            }
+            Ok(trimmed.to_string())
+        }
+        Some(_) => Err(MonarrError::Parse(format!(
+            "prompt argument '{key}' must be a string"
+        ))),
+    }
+}
+
 pub fn get_prompt(name: &str, args: &Value) -> Result<Value> {
     match name {
         "maintenance_triage" => {
@@ -51,11 +92,7 @@ pub fn get_prompt(name: &str, args: &Value) -> Result<Value> {
             }))
         }
         "agent_security_and_ops" => {
-            let goal = args
-                .get("goal")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("safe headless operation");
+            let goal = parse_bounded_prompt_arg(args, "goal", "safe headless operation")?;
             Ok(json!({
                 "description": "Monarr agent security constitution and safe operational workflow",
                 "messages": [{
@@ -75,11 +112,7 @@ pub fn get_prompt(name: &str, args: &Value) -> Result<Value> {
             }))
         }
         "audit_hnr_safety" => {
-            let tracker = args
-                .get("tracker")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("all configured trackers");
+            let tracker = parse_bounded_prompt_arg(args, "tracker", "all configured trackers")?;
             Ok(json!({
                 "description": "Private-tracker HnR & hardlink safety audit workflow",
                 "messages": [{

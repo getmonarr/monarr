@@ -1393,15 +1393,20 @@ async fn parity_01_02_library_tv_movies_import_profiles_and_retention() {
             "/api/v1/retention/execute",
             Some(json!({"dry_run": true})),
         ),
-        (
-            "POST",
-            "/api/v1/retention/items/mv-1/exempt",
-            Some(json!({"exempt": true})),
-        ),
     ] {
         let (st_code, _) = send(&app, m, u, Some("adm-tok"), None, b).await;
         assert!(st_code.is_success(), "{m} {u} returned {st_code}");
     }
+    let (exempt_code, _) = send(
+        &app,
+        "POST",
+        "/api/v1/retention/items/mv-1/exempt",
+        Some("adm-tok"),
+        None,
+        Some(json!({"exempt": true})),
+    )
+    .await;
+    assert_eq!(exempt_code, StatusCode::NOT_IMPLEMENTED);
 }
 
 #[tokio::test]
@@ -3220,7 +3225,7 @@ impl ControlPlane for Fix01MockControl {
     }
 
     async fn seerr_authenticate_local(&self, username: &str, password: &str) -> Result<Value> {
-        if username == "__plex_pin__" {
+        if username == crate::auth::internal_plex_pin_sentinel() {
             return Ok(json!({
                 "session_id": "sess-plex-1",
                 "token": format!("plex-sess-{password}"),

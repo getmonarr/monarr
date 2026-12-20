@@ -1880,10 +1880,12 @@ async fn seerr_request_decision(
 async fn seerr_request_submit(
     State(st): State<WebAppState>,
     eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
+    principal_ext: Option<Extension<Option<AuthPrincipal>>>,
     headers: HeaderMap,
     Json(mut body): Json<Value>,
 ) -> Response {
     let eff_cfg = effective_web_config(&st, eff_cfg_ext.as_ref());
+    let principal = principal_ext.as_ref().and_then(|Extension(p)| p.as_ref());
     let idempotency_key = match crate::auth::normalize_idempotency_key(&headers, &mut body) {
         Ok(k) => k,
         Err(resp) => return resp,
@@ -1935,10 +1937,12 @@ async fn seerr_request_submit(
         }
     }
 
+    let mut validated_root_folder: Option<String> = None;
     if let Some(root_val) = body.get("rootFolder").or_else(|| body.get("root_path")) {
         if let Some(rp) = root_val.as_str() {
             let trimmed = rp.trim();
-            if trimmed.len() > 512
+            if trimmed.is_empty()
+                || trimmed.len() > 512
                 || trimmed.chars().any(char::is_control)
                 || trimmed.split(['/', '\\']).any(|seg| seg == "..")
             {
@@ -1947,12 +1951,83 @@ async fn seerr_request_submit(
                     "invalid 'rootFolder' path override",
                 );
             }
+            validated_root_folder = Some(trimmed.to_string());
         } else if !root_val.is_null() {
             return json_err(
                 StatusCode::BAD_REQUEST,
                 "invalid 'rootFolder' field; expected string",
             );
         }
+    }
+
+    let validated_profile_id: Option<i64> =
+        match body.get("profileId").or_else(|| body.get("profile_id")) {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_i64().filter(|&n| n > 0) {
+                Some(n) => Some(n),
+                None => {
+                    return json_err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid 'profileId'; expected positive integer",
+                    );
+                }
+            },
+        };
+    let validated_server_id: Option<i64> =
+        match body.get("serverId").or_else(|| body.get("server_id")) {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_i64().filter(|&n| n >= 0) {
+                Some(n) => Some(n),
+                None => {
+                    return json_err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid 'serverId'; expected non-negative integer",
+                    );
+                }
+            },
+        };
+    let validated_tags: Option<Vec<i64>> = match body.get("tags") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) => {
+            if arr.len() > 64 {
+                return json_err(StatusCode::BAD_REQUEST, "too many tags (max 64)");
+            }
+            let mut tags = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(id) = item.as_i64().filter(|&n| n > 0) else {
+                    return json_err(
+                        StatusCode::BAD_REQUEST,
+                        "tags must contain only positive integers",
+                    );
+                };
+                tags.push(id);
+            }
+            Some(tags)
+        }
+        Some(_) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "invalid 'tags' field; expected array of positive integers",
+            );
+        }
+    };
+
+    let has_override = validated_root_folder.is_some()
+        || validated_profile_id.is_some()
+        || validated_server_id.is_some()
+        || validated_tags.is_some();
+    if has_override
+        && !v1_extended::is_privileged_actor(
+            eff_cfg,
+            principal,
+            &headers,
+            v1_extended::PERM_MANAGE_REQUESTS_BIT,
+        )
+    {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "forbidden: request override fields require manager or admin permission",
+        );
     }
 
     let mut payload = json!({
@@ -1962,6 +2037,18 @@ async fn seerr_request_submit(
         "seasons": body.get("seasons").cloned().unwrap_or(Value::Null),
         "is4k": body.get("is4k").or_else(|| body.get("is_4k")).and_then(Value::as_bool).unwrap_or(false),
     });
+    if let Some(rf) = validated_root_folder {
+        payload["rootFolder"] = json!(rf);
+    }
+    if let Some(pid) = validated_profile_id {
+        payload["profileId"] = json!(pid);
+    }
+    if let Some(sid) = validated_server_id {
+        payload["serverId"] = json!(sid);
+    }
+    if let Some(tags) = validated_tags {
+        payload["tags"] = json!(tags);
+    }
     if let Some(key) = idempotency_key {
         payload["idempotency_key"] = json!(key);
     }
@@ -2981,7 +3068,9 @@ mod tests {
         }
 
         async fn seerr_authenticate_local(&self, username: &str, password: &str) -> Result<Value> {
-            if username == "alice@example.test" && password == "ValidPass123!" {
+            if (username == "alice@example.test" || username == "alice")
+                && password == "ValidPass123!"
+            {
                 Ok(json!({
                     "token": "issued-sess-tok-123",
                     "user": {
@@ -3088,6 +3177,7 @@ mod tests {
                     "episode_number": 0,
                     "issue_type": "video",
                     "status": "open",
+                    "reported_by_user_id": "uid-alice",
                     "message": "audio desync",
                     "created_at": "2026-12-10T00:00:00Z",
                     "updated_at": "2026-12-10T00:00:00Z"
@@ -3157,6 +3247,19 @@ mod tests {
                 "tmdb_id": 550,
                 "issue_type": "video",
                 "status": "resolved",
+                "message": "audio desync",
+                "created_at": "2026-12-10T00:00:00Z",
+                "updated_at": "2026-12-11T00:00:00Z"
+            }))
+        }
+
+        async fn seerr_reopen_issue(&self, issue_id: &str) -> Result<Value> {
+            Ok(json!({
+                "id": issue_id,
+                "kind": "movie",
+                "tmdb_id": 550,
+                "issue_type": "video",
+                "status": "open",
                 "message": "audio desync",
                 "created_at": "2026-12-10T00:00:00Z",
                 "updated_at": "2026-12-11T00:00:00Z"
@@ -3980,10 +4083,19 @@ mod tests {
         let ctrl = Arc::new(SeerrCompatTestControl::new());
         let app = compat_app_with_lan_bypass(ctrl.clone(), true);
 
-        // Fail-closed auth: missing or wrong X-Api-Key must return 401 even with LAN bypass.
+        // Public Seerr status returns 200 without auth; protected endpoints fail closed (401) even with LAN bypass.
         let (s, _) = call_seerr(&app, "GET", "/seerr/api/v1/status", None, None).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _) = call_seerr(&app, "GET", "/seerr/api/v1/request", None, None).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
-        let (s, _) = call_seerr(&app, "GET", "/seerr/api/v1/status", Some("admin-tok"), None).await;
+        let (s, _) = call_seerr(
+            &app,
+            "GET",
+            "/seerr/api/v1/request",
+            Some("admin-tok"),
+            None,
+        )
+        .await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
 
         // Valid dedicated key succeeds.
@@ -7293,7 +7405,7 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(resolved["status"], json!(2));
 
-        let (s, _) = send_seerr_raw(
+        let (s, reopened) = send_seerr_raw(
             &app,
             "POST",
             "/seerr/api/v1/issue/iss-1/open",
@@ -7301,7 +7413,8 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(s, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(s, StatusCode::OK, "{reopened}");
+        assert_eq!(reopened["status"], json!(1));
     }
 
     #[tokio::test]
@@ -7997,6 +8110,42 @@ mod tests {
             Some(&json!({ "newPassword": "AliceNewPass!2026" }).to_string()),
         )
         .await;
+        assert_eq!(
+            s,
+            StatusCode::BAD_REQUEST,
+            "missing currentPassword must fail"
+        );
+
+        let (s, _) = send_seerr_raw(
+            &alice_app,
+            "POST",
+            "/api/v1/user/uid-alice/settings/password",
+            &[],
+            Some(
+                &json!({
+                    "currentPassword": "WrongPass!2026",
+                    "newPassword": "AliceNewPass!2026"
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "wrong currentPassword must fail");
+
+        let (s, _) = send_seerr_raw(
+            &alice_app,
+            "POST",
+            "/api/v1/user/uid-alice/settings/password",
+            &[],
+            Some(
+                &json!({
+                    "currentPassword": "ValidPass123!",
+                    "newPassword": "AliceNewPass!2026"
+                })
+                .to_string(),
+            ),
+        )
+        .await;
         assert_eq!(s, StatusCode::NO_CONTENT);
 
         for own_uri in [
@@ -8497,11 +8646,69 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
-        *ctrl.runtime_mutations_locked.lock().unwrap() = true;
+        let (s, preview_res) = send_seerr_raw(
+            &admin_app,
+            "DELETE",
+            "/api/v1/requests/media/media-550/files?is_4k=false",
+            &admin_hdrs,
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{preview_res}");
+        assert_eq!(preview_res["dry_run"], json!(true));
+        assert_eq!(preview_res["confirmation_required"], json!(true));
+        let review_digest = preview_res["review_digest"].as_str().unwrap().to_string();
+        assert_eq!(
+            ctrl.library_files.lock().unwrap().len(),
+            1,
+            "default dry_run=true must not detach files"
+        );
+
         let (s, _) = send_seerr_raw(
             &admin_app,
             "DELETE",
+            "/api/v1/requests/media/media-550/files?is_4k=false&dry_run=false",
+            &admin_hdrs,
+            None,
+        )
+        .await;
+        assert_eq!(
+            s,
+            StatusCode::BAD_REQUEST,
+            "missing review_digest must fail"
+        );
+
+        let (s, _) = send_seerr_raw(
+            &admin_app,
+            "DELETE",
+            "/api/v1/requests/media/media-550/files?is_4k=false&dry_run=false&review_digest=bad",
+            &admin_hdrs,
+            None,
+        )
+        .await;
+        assert_eq!(
+            s,
+            StatusCode::CONFLICT,
+            "stale review_digest must return 409"
+        );
+
+        *ctrl.runtime_mutations_locked.lock().unwrap() = true;
+        let (s, all_preview) = send_seerr_raw(
+            &admin_app,
+            "DELETE",
             "/api/v1/requests/media/media-550/files",
+            &admin_hdrs,
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{all_preview}");
+        let all_digest = all_preview["review_digest"].as_str().unwrap().to_string();
+        let (s, _) = send_seerr_raw(
+            &admin_app,
+            "DELETE",
+            &format!(
+                "/api/v1/requests/media/media-550/files?dry_run=false&review_digest={all_digest}"
+            ),
             &admin_hdrs,
             None,
         )
@@ -8511,7 +8718,7 @@ mod tests {
         let (s, detach_res) = send_seerr_raw(
             &admin_app,
             "DELETE",
-            "/api/v1/requests/media/media-550/files?is_4k=false",
+            &format!("/api/v1/requests/media/media-550/files?is_4k=false&dry_run=false&review_digest={review_digest}"),
             &admin_hdrs,
             None,
         )

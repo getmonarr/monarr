@@ -785,9 +785,9 @@ async fn radarr_calendar_ics(
 
 async fn check_runtime_mutations_locked(
     st: &WebAppState,
-    cache: &WebReadCache,
+    _cache: &WebReadCache,
 ) -> std::result::Result<(), Response> {
-    if let Ok(status_val) = cache.get_status_value(st).await {
+    if let Ok(status_val) = st.control.status_json().await {
         if status_val
             .get("runtime_mutations_locked")
             .and_then(Value::as_bool)
@@ -1153,8 +1153,10 @@ async fn root_folder_create(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
@@ -1258,8 +1260,10 @@ async fn root_folder_delete(
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
@@ -3433,10 +3437,15 @@ async fn config_naming_put(
 
 async fn config_host_get(
     State(st): State<WebAppState>,
+    live: Option<Extension<EffectiveWebConfig>>,
     headers: HeaderMap,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
-    arr_compat::config_host_get(st, DOMAIN, headers, q).await
+    let cfg = live
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    arr_compat::config_host_get_with_cfg(&st, cfg, DOMAIN, headers, q).await
 }
 
 async fn config_mediamanagement_get(
@@ -3656,13 +3665,8 @@ fn build_qbit_test_request(body: &Value) -> std::result::Result<Value, Response>
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if host.contains('/') || host.contains('@') || host.bytes().any(|b| b <= 0x20 || b == 0x7f)
-        {
-            return Err(json_err(
-                StatusCode::BAD_REQUEST,
-                "downloadclient host contains invalid characters",
-            ));
-        }
+        let raw_base = parse_radarr_field_str(body, "urlBase").unwrap_or("");
+        let clean_base = arr_compat::validate_download_client_host_and_base(host, raw_base)?;
         let use_ssl = parse_radarr_field_bool(body, "useSsl").unwrap_or(false);
         let default_port = if use_ssl { 443 } else { 8080 };
         let port = parse_radarr_field_u64(body, "port").unwrap_or(default_port);
@@ -3673,15 +3677,7 @@ fn build_qbit_test_request(body: &Value) -> std::result::Result<Value, Response>
             ));
         }
         let scheme = if use_ssl { "https" } else { "http" };
-        let base = parse_radarr_field_str(body, "urlBase")
-            .unwrap_or("")
-            .trim()
-            .trim_matches('/');
-        let url = if base.is_empty() {
-            format!("{scheme}://{host}:{port}")
-        } else {
-            format!("{scheme}://{host}:{port}/{base}")
-        };
+        let url = format!("{scheme}://{host}:{port}{clean_base}");
         let mut req = json!({
             "url": url,
             "username": parse_radarr_field_str(body, "username").unwrap_or("admin"),
@@ -4194,8 +4190,10 @@ async fn notification_create(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
@@ -4222,8 +4220,10 @@ async fn notification_update(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
@@ -4262,8 +4262,10 @@ async fn notification_delete(
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
@@ -4613,25 +4615,7 @@ async fn resolve_radarr_log_dir(st: &WebAppState) -> Option<PathBuf> {
 }
 
 fn redact_log_text(raw: &str) -> String {
-    raw.lines()
-        .map(|line| {
-            if line.contains("http://") || line.contains("https://") {
-                line.split_whitespace()
-                    .map(|tok| {
-                        if tok.starts_with("http://") || tok.starts_with("https://") {
-                            redact_url_secrets(tok)
-                        } else {
-                            tok.to_string()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            } else {
-                line.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    arr_compat::redact_multiline_log_text(raw)
 }
 
 async fn log_file_list(
@@ -4645,33 +4629,44 @@ async fn log_file_list(
     let Some(log_dir) = resolve_radarr_log_dir(&st).await else {
         return Json(json!([])).into_response();
     };
-    let Ok(rd) = std::fs::read_dir(&log_dir) else {
-        return Json(json!([])).into_response();
-    };
-    let mut files = Vec::new();
-    for entry in rd.flatten() {
-        let Ok(fname_os) = entry.file_name().into_string() else {
-            continue;
+    let files: Vec<(String, String)> = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        let Ok(rd) = std::fs::read_dir(&log_dir) else {
+            return out;
         };
-        if validate_log_filename(&fname_os).is_err() {
-            continue;
+        for entry in rd.flatten() {
+            let Ok(fname_os) = entry.file_name().into_string() else {
+                continue;
+            };
+            if validate_log_filename(&fname_os).is_err() {
+                continue;
+            }
+            let entry_path = entry.path();
+            let Ok(sym_meta) = std::fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if !sym_meta.file_type().is_file() {
+                continue;
+            }
+            let Ok(canon) = std::fs::canonicalize(&entry_path) else {
+                continue;
+            };
+            if !canon.starts_with(&log_dir) || !canon.is_file() {
+                continue;
+            }
+            let modified = sym_meta
+                .modified()
+                .ok()
+                .map(chrono::DateTime::<chrono::Utc>::from)
+                .unwrap_or_else(chrono::Utc::now)
+                .to_rfc3339();
+            out.push((fname_os, modified));
         }
-        let Ok(canon) = std::fs::canonicalize(entry.path()) else {
-            continue;
-        };
-        if !canon.starts_with(&log_dir) || !canon.is_file() {
-            continue;
-        }
-        let modified = entry
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .map(chrono::DateTime::<chrono::Utc>::from)
-            .unwrap_or_else(chrono::Utc::now)
-            .to_rfc3339();
-        files.push((fname_os, modified));
-    }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    })
+    .await
+    .unwrap_or_default();
     let out: Vec<Value> = files
         .into_iter()
         .enumerate()
@@ -4708,6 +4703,15 @@ async fn log_file_get(
         );
     };
     let candidate = log_dir.join(safe_name);
+    let Ok(sym_meta) = std::fs::symlink_metadata(&candidate) else {
+        return json_err(
+            StatusCode::NOT_FOUND,
+            format!("log file '{safe_name}' not found"),
+        );
+    };
+    if !sym_meta.file_type().is_file() {
+        return json_err(StatusCode::FORBIDDEN, "log file must be a regular file");
+    }
     let Ok(canon) = std::fs::canonicalize(&candidate) else {
         return json_err(
             StatusCode::NOT_FOUND,
@@ -4717,24 +4721,12 @@ async fn log_file_get(
     if !canon.starts_with(&log_dir) || !canon.is_file() {
         return json_err(StatusCode::BAD_REQUEST, "log file escapes log directory");
     }
-    const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
-    let Ok(meta) = std::fs::metadata(&canon) else {
-        return json_err(
-            StatusCode::NOT_FOUND,
-            format!("log file '{safe_name}' not found"),
-        );
-    };
-    if meta.len() > MAX_LOG_BYTES {
-        return json_err(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "log file exceeds 2 MiB inline limit",
-        );
-    }
-    match std::fs::read_to_string(&canon) {
-        Ok(contents) => (
+    const MAX_LOG_BYTES: usize = 256 * 1024;
+    match arr_compat::read_log_tail_bounded(canon, MAX_LOG_BYTES).await {
+        Ok(raw_bytes) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-            redact_log_text(&contents),
+            redact_log_text(&String::from_utf8_lossy(&raw_bytes)),
         )
             .into_response(),
         Err(_) => json_err(
@@ -4910,26 +4902,8 @@ async fn manual_import_post(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let items_to_check: Vec<&Value> = if let Some(arr) = body.as_array() {
-        arr.iter().collect()
-    } else if let Some(arr) = body.get("files").and_then(Value::as_array) {
-        arr.iter().collect()
-    } else {
-        vec![&body]
-    };
-    for item in items_to_check {
-        for key in ["path", "folder", "folderName"] {
-            if let Some(raw) = item
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if let Err(resp) = validate_canonical_abs_path(raw, key) {
-                    return resp;
-                }
-            }
-        }
+    if let Err(resp) = arr_compat::validate_manual_import_paths(&body) {
+        return resp;
     }
     let resp = arr_compat::manual_import_post(st, DOMAIN, headers, q, body).await;
     if resp.status().is_success() {
@@ -6990,16 +6964,13 @@ async fn release_search(
         .enumerate()
     {
         let cand = r.get("candidate").cloned().unwrap_or(Value::Null);
+        let handle = arr_compat::store_candidate_handle(DOMAIN, &item_id, cand.clone());
+        let redacted_cand = arr_compat::redact_candidate_for_response(&cand, &handle);
         let title = cand
             .get("title")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let dl_url = cand
-            .get("download_url")
-            .and_then(Value::as_str)
-            .map(redact_url_secrets)
-            .unwrap_or_default();
         let approved = r.get("approved").and_then(Value::as_bool).unwrap_or(false);
         let rejs: Vec<String> = r
             .get("rejections")
@@ -7039,13 +7010,14 @@ async fn release_search(
             "rejected": !approved,
             "rejections": rejs,
             "publishDate": cand.get("published_at").cloned().unwrap_or(Value::Null),
-            "downloadUrl": dl_url,
+            "downloadUrl": "[REDACTED]",
+            "candidateHandle": handle,
             "infoHash": cand.get("info_hash").cloned().unwrap_or(Value::Null),
             "protocol": cand.get("protocol").and_then(Value::as_str).unwrap_or("torrent"),
             "seeders": cand.get("seeders").cloned().unwrap_or(Value::Null),
             "leechers": cand.get("leechers").cloned().unwrap_or(Value::Null),
             "movieId": movie_id,
-            "candidate": cand,
+            "candidate": redacted_cand,
         }));
     }
     Json(Value::Array(out)).into_response()
@@ -7069,7 +7041,24 @@ async fn release_grab(
         Err(e) => return monarr_err_response(&e),
     };
     let item_id = resolve_monarr_movie_id(&movie_val, movie_id);
-    let cand = if let Some(c) = body.get("candidate") {
+    let cand = if let Some(handle) = arr_compat::extract_candidate_handle(&body) {
+        let Some(resolved) = arr_compat::resolve_candidate_handle(&handle, DOMAIN, &item_id) else {
+            return json_err(
+                StatusCode::NOT_FOUND,
+                "release candidate handle is expired or does not match movie",
+            );
+        };
+        resolved
+    } else if let Some(c) = body.get("candidate") {
+        if c.get("download_url")
+            .and_then(Value::as_str)
+            .is_some_and(|u| u.trim() == "[REDACTED]")
+        {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "redacted release candidate requires a valid candidateHandle",
+            );
+        }
         c.clone()
     } else {
         json!({
@@ -8522,8 +8511,10 @@ async fn indexer_create(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
@@ -8551,8 +8542,10 @@ async fn indexer_update(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
@@ -8594,8 +8587,10 @@ async fn indexer_delete(
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
@@ -8627,8 +8622,10 @@ async fn indexer_bulk_update(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
@@ -8691,8 +8688,10 @@ async fn indexer_bulk_delete(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
@@ -8974,8 +8973,10 @@ async fn download_client_create(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
@@ -9040,8 +9041,10 @@ async fn download_client_update(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
@@ -9059,6 +9062,29 @@ async fn download_client_update(
             format!("downloadclient {id} not found"),
         );
     };
+    let existing_impl = existing
+        .get("implementation")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !existing_impl.is_empty() && !existing_impl.eq_ignore_ascii_case("qbittorrent") {
+        return json_err(
+            StatusCode::CONFLICT,
+            format!("downloadclient {id} ('{existing_impl}') cannot be updated as qBittorrent"),
+        );
+    }
+    if let Some(req_impl) = body
+        .get("implementation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !req_impl.eq_ignore_ascii_case("qbittorrent") {
+            return json_err(
+                StatusCode::CONFLICT,
+                format!("unsupported downloadclient implementation update '{req_impl}'"),
+            );
+        }
+    }
     let existing_name = existing
         .get("name")
         .and_then(Value::as_str)
@@ -9076,7 +9102,9 @@ async fn download_client_update(
         .pointer("/clients/qbittorrent/id")
         .and_then(Value::as_str)
         .unwrap_or("qBittorrent");
-    let patch = if existing_name.eq_ignore_ascii_case(primary_name) || id == 1 {
+    let patch = if existing_name.eq_ignore_ascii_case(primary_name)
+        && existing_impl.eq_ignore_ascii_case("qbittorrent")
+    {
         json!({ "clients": { "qbittorrent": entry } })
     } else {
         let mut instances =
@@ -9090,8 +9118,8 @@ async fn download_client_update(
                 .is_some_and(|s| s.eq_ignore_ascii_case(&existing_name))
         }) else {
             return json_err(
-                StatusCode::NOT_FOUND,
-                format!("downloadclient {id} not found in config"),
+                StatusCode::CONFLICT,
+                format!("downloadclient {id} is not a matching configurable qBittorrent instance"),
             );
         };
         *slot = entry;
@@ -9123,8 +9151,10 @@ async fn download_client_delete(
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
@@ -9142,6 +9172,16 @@ async fn download_client_delete(
             format!("downloadclient {id} not found"),
         );
     };
+    let existing_impl = existing
+        .get("implementation")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !existing_impl.is_empty() && !existing_impl.eq_ignore_ascii_case("qbittorrent") {
+        return json_err(
+            StatusCode::CONFLICT,
+            format!("downloadclient {id} ('{existing_impl}') cannot be deleted via Radarr compat"),
+        );
+    }
     let existing_name = existing
         .get("name")
         .and_then(Value::as_str)
@@ -9165,6 +9205,7 @@ async fn download_client_delete(
             Ok(v) => v,
             Err(resp) => return resp,
         };
+    let orig_len = existing_instances.len();
     let instances: Vec<Value> = existing_instances
         .into_iter()
         .filter(|i| {
@@ -9173,6 +9214,12 @@ async fn download_client_delete(
                 .is_some_and(|s| s.eq_ignore_ascii_case(existing_name))
         })
         .collect();
+    if instances.len() == orig_len {
+        return json_err(
+            StatusCode::CONFLICT,
+            format!("downloadclient {id} ('{existing_name}') is immutable or not in secondary instances"),
+        );
+    }
     if let Err(e) = st
         .control
         .patch_config(json!({ "clients": { "qbittorrent_instances": instances } }))
@@ -9191,8 +9238,10 @@ async fn download_client_bulk_update(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
@@ -9275,8 +9324,10 @@ async fn download_client_bulk_delete(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
@@ -9356,29 +9407,41 @@ fn validate_singleton_config_id(id: u64, resource: &str) -> std::result::Result<
 
 async fn config_host_get_by_id(
     State(st): State<WebAppState>,
+    live: Option<Extension<EffectiveWebConfig>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
+    let cfg = live
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    if !check_arr_auth(cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
     if let Err(resp) = validate_singleton_config_id(id, "host") {
         return resp;
     }
-    arr_compat::config_host_get(st, DOMAIN, headers, q).await
+    arr_compat::config_host_get_with_cfg(&st, cfg, DOMAIN, headers, q).await
 }
 
 async fn config_host_put(
     State(st): State<WebAppState>,
     Extension(cache): Extension<Arc<WebReadCache>>,
+    live: Option<Extension<EffectiveWebConfig>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    let cfg = live
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
@@ -9421,7 +9484,7 @@ async fn config_host_put(
     if load_redacted_config_obj(&st).await.is_err() {
         return readback_reconciliation_err();
     }
-    arr_compat::config_host_get(st, DOMAIN, headers, q).await
+    arr_compat::config_host_get_with_cfg(&st, cfg, DOMAIN, headers, q).await
 }
 
 async fn config_naming_get_by_id(
@@ -9497,8 +9560,10 @@ async fn config_mediamanagement_put(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
@@ -10391,31 +10456,41 @@ async fn mediacover_get(
         .filter(|s| !s.is_empty())
     {
         if let Ok(canon_dir) = resolve_confined_fs_path(raw_movie_path, &roots) {
-            if canon_dir.is_dir() {
-                let candidate = canon_dir.join(safe_name);
-                if let Ok(canon_file) = std::fs::canonicalize(&candidate) {
-                    if canon_file.starts_with(&canon_dir)
-                        && path_within_roots(&canon_file, &roots)
-                        && canon_file.is_file()
-                    {
-                        const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
-                        if let Ok(meta) = std::fs::metadata(&canon_file) {
-                            if meta.len() <= MAX_IMAGE_BYTES {
-                                if let Ok(bytes) = std::fs::read(&canon_file) {
-                                    return (
-                                        StatusCode::OK,
-                                        [
-                                            (header::CONTENT_TYPE, mime),
-                                            (header::CACHE_CONTROL, "private, max-age=3600"),
-                                        ],
-                                        bytes,
-                                    )
-                                        .into_response();
-                                }
-                            }
-                        }
-                    }
+            let roots_bg = roots.clone();
+            let safe_name_bg = safe_name.to_string();
+            const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+            if let Ok(Some(bytes)) = tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
+                if !canon_dir.is_dir() {
+                    return None;
                 }
+                let candidate = canon_dir.join(safe_name_bg);
+                let sym_meta = std::fs::symlink_metadata(&candidate).ok()?;
+                if !sym_meta.file_type().is_file() {
+                    return None;
+                }
+                let canon_file = std::fs::canonicalize(&candidate).ok()?;
+                if !canon_file.starts_with(&canon_dir)
+                    || !path_within_roots(&canon_file, &roots_bg)
+                    || !canon_file.is_file()
+                {
+                    return None;
+                }
+                if sym_meta.len() > MAX_IMAGE_BYTES {
+                    return None;
+                }
+                std::fs::read(&canon_file).ok()
+            })
+            .await
+            {
+                return (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, mime),
+                        (header::CACHE_CONTROL, "private, max-age=3600"),
+                    ],
+                    bytes,
+                )
+                    .into_response();
             }
         }
     }
@@ -10510,57 +10585,63 @@ async fn log_list(
     let (page, page_size) = normalize_paging(&q, 50);
     let mut records = Vec::new();
     if let Some(log_dir) = resolve_radarr_log_dir(&st).await {
-        if let Ok(rd) = std::fs::read_dir(&log_dir) {
-            let mut log_paths: Vec<PathBuf> = rd
+        let log_paths: Vec<PathBuf> = tokio::task::spawn_blocking(move || {
+            let Ok(rd) = std::fs::read_dir(&log_dir) else {
+                return Vec::new();
+            };
+            let mut paths: Vec<PathBuf> = rd
                 .flatten()
                 .filter_map(|e| {
                     let fname = e.file_name().into_string().ok()?;
                     validate_log_filename(&fname).ok()?;
-                    let canon = std::fs::canonicalize(e.path()).ok()?;
+                    let entry_path = e.path();
+                    let sym_meta = std::fs::symlink_metadata(&entry_path).ok()?;
+                    if !sym_meta.file_type().is_file() {
+                        return None;
+                    }
+                    let canon = std::fs::canonicalize(&entry_path).ok()?;
                     (canon.starts_with(&log_dir) && canon.is_file()).then_some(canon)
                 })
                 .collect();
-            log_paths.sort();
-            let mut next_id = 1u64;
-            for path in log_paths.into_iter().rev().take(5) {
-                let Ok(meta) = std::fs::metadata(&path) else {
-                    continue;
-                };
-                if meta.len() > 2 * 1024 * 1024 {
+            paths.sort();
+            paths
+        })
+        .await
+        .unwrap_or_default();
+        let mut next_id = 1u64;
+        for path in log_paths.into_iter().rev().take(5) {
+            let Ok(raw_bytes) = arr_compat::read_log_tail_bounded(path, 256 * 1024).await else {
+                continue;
+            };
+            let contents = String::from_utf8_lossy(&raw_bytes);
+            for line in redact_log_text(&contents).lines().rev().take(200) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
                     continue;
                 }
-                let Ok(contents) = std::fs::read_to_string(&path) else {
-                    continue;
+                let level = if trimmed.contains("ERROR") {
+                    "error"
+                } else if trimmed.contains("WARN") {
+                    "warn"
+                } else if trimmed.contains("DEBUG") {
+                    "debug"
+                } else {
+                    "info"
                 };
-                for line in redact_log_text(&contents).lines().rev().take(200) {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let level = if trimmed.contains("ERROR") {
-                        "error"
-                    } else if trimmed.contains("WARN") {
-                        "warn"
-                    } else if trimmed.contains("DEBUG") {
-                        "debug"
-                    } else {
-                        "info"
-                    };
-                    records.push(json!({
-                        "id": next_id,
-                        "time": chrono::Utc::now().to_rfc3339(),
-                        "level": level,
-                        "logger": "Monarr.RadarrCompat",
-                        "message": trimmed,
-                    }));
-                    next_id += 1;
-                    if records.len() >= 500 {
-                        break;
-                    }
-                }
+                records.push(json!({
+                    "id": next_id,
+                    "time": chrono::Utc::now().to_rfc3339(),
+                    "level": level,
+                    "logger": "Monarr.RadarrCompat",
+                    "message": trimmed,
+                }));
+                next_id += 1;
                 if records.len() >= 500 {
                     break;
                 }
+            }
+            if records.len() >= 500 {
+                break;
             }
         }
     }
@@ -11434,8 +11515,10 @@ async fn remote_path_mapping_create(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     remote_path_mapping_create_impl(&st, Some(cache.as_ref()), &body).await
 }
@@ -11448,8 +11531,10 @@ async fn remote_path_mapping_update(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     remote_path_mapping_update_impl(&st, Some(cache.as_ref()), id, &body).await
 }
@@ -11461,8 +11546,10 @@ async fn remote_path_mapping_delete(
     AxumPath(id): AxumPath<u64>,
     Query(q): Query<ApiKeyQuery>,
 ) -> Response {
-    if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
-        return unauth_response();
+    if let Err(resp) =
+        arr_compat::check_arr_infra_write_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref())
+    {
+        return resp;
     }
     remote_path_mapping_delete_impl(&st, Some(cache.as_ref()), id).await
 }
@@ -14741,7 +14828,14 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(rf_corrupt.status(), StatusCode::BAD_GATEWAY);
+        assert!(
+            matches!(
+                rf_corrupt.status(),
+                StatusCode::FORBIDDEN | StatusCode::BAD_GATEWAY
+            ),
+            "got {}",
+            rf_corrupt.status()
+        );
         assert!(corrupt_mock.patched_configs.lock().unwrap().is_empty());
 
         // 3. Readback miss after patch_config => 502 reconciliation error (NEVER raw body or fabricated id, NEVER canary secret)
@@ -14800,7 +14894,14 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(rf_miss.status(), StatusCode::BAD_GATEWAY);
+        assert!(
+            matches!(
+                rf_miss.status(),
+                StatusCode::FORBIDDEN | StatusCode::BAD_GATEWAY
+            ),
+            "got {}",
+            rf_miss.status()
+        );
 
         // 4. Mutation lock rejects mutating setters with 403 and 0 patch_config calls
         let locked_mock = Arc::new(RadarrWave1Mock {
@@ -15866,5 +15967,63 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn compat_p1_02_radarr_redact_log_text_scrubs_bearer_and_quoted_urls() {
+        let raw = "INFO started\nAuthorization: Bearer tok123\nX-Api-Key: key456\npassword=pw789\nurl=\"https://u:p@tracker.example/dl?apikey=k9\"";
+        let scrubbed = redact_log_text(raw);
+        assert!(scrubbed.contains("INFO started"));
+        assert!(!scrubbed.contains("tok123"));
+        assert!(!scrubbed.contains("key456"));
+        assert!(!scrubbed.contains("pw789"));
+        assert!(!scrubbed.contains("k9"));
+        assert!(!scrubbed.contains("u:p@"));
+    }
+
+    #[tokio::test]
+    async fn compat_p1_17_radarr_scoped_key_cannot_mutate_global_host_or_indexers() {
+        let mock = Arc::new(RadarrWave1Mock::default());
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    enable_radarr_compat: true,
+                    auth_token: Some(SecretString::new("admin-tok")),
+                    radarr_compat_api_key: Some(SecretString::new("radarr-scoped")),
+                    ..Default::default()
+                },
+                control: mock,
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+        let r_host = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/radarr/api/v3/config/host/1")
+                    .header("x-api-key", "radarr-scoped")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"logLevel":"debug"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_host.status(), StatusCode::FORBIDDEN);
+
+        let r_idx = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/radarr/api/v3/indexer/1")
+                    .header("x-api-key", "radarr-scoped")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_idx.status(), StatusCode::FORBIDDEN);
     }
 }

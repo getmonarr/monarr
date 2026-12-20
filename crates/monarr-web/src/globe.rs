@@ -65,33 +65,42 @@ pub(crate) struct GlobeGeocodeQuery {
     q: Option<String>,
 }
 
-pub(crate) async fn asset_world_land(headers: HeaderMap) -> Response {
-    crate::assets::serve_precompressed_asset(
-        &headers,
+pub(crate) async fn asset_world_land(
+    headers: HeaderMap,
+    Query(q): Query<AssetVersionQuery>,
+) -> Response {
+    globe_asset(
+        headers,
+        q,
         crate::assets::WORLD_LAND_BIN_GZ,
         "application/octet-stream",
         crate::assets::WORLD_LAND_ETAG,
-        "public, max-age=31536000, immutable",
     )
 }
 
-pub(crate) async fn asset_world_borders(headers: HeaderMap) -> Response {
-    crate::assets::serve_precompressed_asset(
-        &headers,
+pub(crate) async fn asset_world_borders(
+    headers: HeaderMap,
+    Query(q): Query<AssetVersionQuery>,
+) -> Response {
+    globe_asset(
+        headers,
+        q,
         crate::assets::WORLD_BORDERS_BIN_GZ,
         "application/octet-stream",
         crate::assets::WORLD_BORDERS_ETAG,
-        "public, max-age=31536000, immutable",
     )
 }
 
-pub(crate) async fn asset_world_fiber(headers: HeaderMap) -> Response {
-    crate::assets::serve_precompressed_asset(
-        &headers,
+pub(crate) async fn asset_world_fiber(
+    headers: HeaderMap,
+    Query(q): Query<AssetVersionQuery>,
+) -> Response {
+    globe_asset(
+        headers,
+        q,
         crate::assets::WORLD_FIBER_BIN_GZ,
         "application/octet-stream",
         crate::assets::WORLD_FIBER_ETAG,
-        "public, max-age=31536000, immutable",
     )
 }
 
@@ -379,7 +388,7 @@ pub(crate) async fn ws_globe(
             "too many active websocket connections",
         );
     };
-    ws.on_upgrade(move |socket| {
+    ws.max_message_size(64 * 1024).on_upgrade(move |socket| {
         handle_globe_ws(
             socket,
             st,

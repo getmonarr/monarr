@@ -118,7 +118,7 @@ pub fn toolset_for_tool(name: &str) -> &'static str {
     "ecosystem"
 }
 
-fn is_read_only_tool(name: &str) -> bool {
+pub(crate) fn is_read_only_tool(name: &str) -> bool {
     matches!(
         name,
         "monarr_operations"
@@ -232,54 +232,55 @@ fn is_dry_run_explicit_true(args: &Value) -> bool {
 
 fn annotations_for_tool(name: &str) -> Value {
     let read_only = is_read_only_tool(name);
-    let destructive = matches!(
-        name,
-        "monarr_action"
-            | "monarr_books_catalog"
-            | "monarr_comics_catalog"
-            | "monarr_music_catalog"
-            | "monarr_library_add"
-            | "monarr_transition_offline_import"
-            | "monarr_transition_discover"
-            | "monarr_transition_parity"
-            | "monarr_transition_shadow"
-            | "monarr_transition_cutover"
-            | "monarr_transition_rollback"
-            | "monarr_config_patch"
-            | "monarr_plex_settings"
-            | "monarr_plex_sync"
-            | "monarr_plex_scan"
-            | "monarr_transfer_recovery"
-            | "monarr_retention_recovery"
-            | "monarr_library_update"
-            | "monarr_library_bulk_delete"
-            | "monarr_usenet_policy"
-            | "monarr_library_files_edit"
-            | "monarr_indexer_test"
-            | "monarr_usenet_job_edit"
-            | "monarr_transfer_control"
-            | "monarr_transfers_batch"
-            | "monarr_guardian_prune"
-            | "monarr_retention_evaluate"
-            | "monarr_retention_queue"
-            | "monarr_transfer_blocklist"
-            | "monarr_bt_peers_ban"
-            | "monarr_qbit_preferences_patch"
-            | "monarr_qbit_speed_limits"
-            | "monarr_qbit_rotate_api_key"
-            | "monarr_transfer_add"
-            | "monarr_invite_create"
-            | "monarr_request_submit"
-            | "monarr_issue_report"
-            | "monarr_qbit_db_compact"
-            | "monarr_qbit_managed_action"
-            | "monarr_qbit_tuner"
-            | "monarr_delete_catalog_item"
-            | "monarr_cleanuperr_execute"
-            | "monarr_collections_overlay_reset"
-            | "monarr_livetv_session_control"
-            | "monarr_livetv_client_revoke"
-    );
+    let destructive = is_unconditionally_destructive_tool(name)
+        || matches!(
+            name,
+            "monarr_action"
+                | "monarr_books_catalog"
+                | "monarr_comics_catalog"
+                | "monarr_music_catalog"
+                | "monarr_library_add"
+                | "monarr_transition_offline_import"
+                | "monarr_transition_discover"
+                | "monarr_transition_parity"
+                | "monarr_transition_shadow"
+                | "monarr_transition_cutover"
+                | "monarr_transition_rollback"
+                | "monarr_config_patch"
+                | "monarr_plex_settings"
+                | "monarr_plex_sync"
+                | "monarr_plex_scan"
+                | "monarr_transfer_recovery"
+                | "monarr_retention_recovery"
+                | "monarr_library_update"
+                | "monarr_library_bulk_delete"
+                | "monarr_usenet_policy"
+                | "monarr_library_files_edit"
+                | "monarr_indexer_test"
+                | "monarr_usenet_job_edit"
+                | "monarr_transfer_control"
+                | "monarr_transfers_batch"
+                | "monarr_guardian_prune"
+                | "monarr_retention_evaluate"
+                | "monarr_retention_queue"
+                | "monarr_transfer_blocklist"
+                | "monarr_bt_peers_ban"
+                | "monarr_qbit_preferences_patch"
+                | "monarr_qbit_speed_limits"
+                | "monarr_qbit_rotate_api_key"
+                | "monarr_transfer_add"
+                | "monarr_invite_create"
+                | "monarr_request_submit"
+                | "monarr_issue_report"
+                | "monarr_qbit_db_compact"
+                | "monarr_qbit_managed_action"
+                | "monarr_qbit_tuner"
+                | "monarr_delete_catalog_item"
+                | "monarr_cleanuperr_execute"
+                | "monarr_collections_overlay_reset"
+                | "monarr_livetv_session_control"
+                | "monarr_livetv_client_revoke"
+        );
     let idempotent = read_only
         || matches!(
             name,
@@ -405,21 +406,34 @@ pub fn required_modules_for_tool(name: &str) -> (&'static [ModuleId], &'static [
     if name == "monarr_transfer_recovery" {
         return (&[], &[ModuleId::BtExternal, ModuleId::Guardian]);
     }
+    const ALL_MEDIA_MODULES: &[ModuleId] = &[
+        ModuleId::MediaTv,
+        ModuleId::MediaMovies,
+        ModuleId::MediaFeeds,
+        ModuleId::MediaMusic,
+        ModuleId::MediaBooks,
+        ModuleId::MediaIllustrated,
+    ];
     if matches!(
         name,
-        "monarr_library_update" | "monarr_library_bulk_delete" | "monarr_blocklist_list"
+        "monarr_library_update"
+            | "monarr_library_bulk_delete"
+            | "monarr_blocklist_list"
+            | "monarr_library_list"
+            | "monarr_library_add"
+            | "monarr_library_discover"
+            | "monarr_library_wall"
+            | "monarr_delete_preview"
+            | "monarr_delete_catalog_item"
+            | "monarr_import_lists"
+            | "monarr_item_provenance"
+            | "monarr_scoring_explain"
+            | "monarr_wanted_list"
+            | "monarr_rename_preview"
+            | "monarr_profiles_list"
+            | "monarr_interactive_search"
     ) {
-        return (
-            &[],
-            &[
-                ModuleId::MediaTv,
-                ModuleId::MediaMovies,
-                ModuleId::MediaFeeds,
-                ModuleId::MediaMusic,
-                ModuleId::MediaBooks,
-                ModuleId::MediaIllustrated,
-            ],
-        );
+        return (&[], ALL_MEDIA_MODULES);
     }
     if name == "monarr_library_files_edit" {
         return (
@@ -447,8 +461,14 @@ pub fn required_modules_for_tool(name: &str) -> (&'static [ModuleId], &'static [
     if name.starts_with("monarr_crossseed_") {
         return (&[ModuleId::CrossSeed, ModuleId::BtExternal], &[]);
     }
-    if name.starts_with("monarr_guardian_") || name.starts_with("monarr_cleanuperr_") {
+    if name.starts_with("monarr_guardian_")
+        || name.starts_with("monarr_cleanuperr_")
+        || name == "monarr_btn_intel"
+    {
         return (&[ModuleId::Guardian, ModuleId::BtExternal], &[]);
+    }
+    if name.starts_with("monarr_postprocess_") {
+        return (&[], monarr_core::POSTPROCESS_CAPABLE_MODULES);
     }
     if name.starts_with("monarr_racer_") {
         return (&[ModuleId::Racer], &[]);
@@ -490,8 +510,14 @@ pub fn required_modules_for_tool(name: &str) -> (&'static [ModuleId], &'static [
         return (&[ModuleId::PolicySync], &[]);
     }
     if name.starts_with("monarr_request")
-        || name == "monarr_issue_report"
-        || matches!(name, "monarr_invites_list" | "monarr_invite_create")
+        || matches!(
+            name,
+            "monarr_issue_report"
+                | "monarr_issues_list"
+                | "monarr_issue_resolve"
+                | "monarr_invites_list"
+                | "monarr_invite_create"
+        )
     {
         return (&[ModuleId::Requests], &[]);
     }
@@ -659,10 +685,10 @@ pub fn is_destructive_tool(name: &str, args: &Value) -> bool {
                 "books_preview" | "comics_preview" | "evaluate_variants"
             )
         }),
-        "monarr_delete_catalog_item"
-        | "monarr_qbit_preferences_patch"
-        | "monarr_arr_port"
-        | "monarr_library_discover" => {
+        "monarr_delete_catalog_item" | "monarr_qbit_preferences_patch" => {
+            !is_dry_run_default_true(args)
+        }
+        "monarr_arr_port" | "monarr_library_discover" => {
             // Live mutation unless explicitly called with dry_run=true.
             !is_dry_run_explicit_true(args)
         }
@@ -692,7 +718,7 @@ pub fn is_destructive_tool(name: &str, args: &Value) -> bool {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .is_some_and(|a| a.eq_ignore_ascii_case("check_upgrade"));
-            if is_dry_run_explicit_true(args) {
+            if is_dry_run_default_true(args) {
                 return false;
             }
             if is_check_upgrade && matches!(args.get("dry_run"), None | Some(Value::Bool(_))) {
@@ -755,7 +781,8 @@ pub fn all_tool_definitions() -> Value {
                 "required": ["module", "enabled"],
                 "properties": {
                     "module": { "type": "string", "description": "Module slug or alias (e.g. indexers, bt-external, media-tv, media-music, media-books, media-illustrated, cross-seed, guardian, media-server)" },
-                    "enabled": { "type": "boolean" }
+                    "enabled": { "type": "boolean" },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
                 }
             }
         },
@@ -857,6 +884,11 @@ pub fn all_tool_definitions() -> Value {
                     "paused": { "type": "boolean" },
                     "auto_tmm": { "type": "boolean" },
                     "content_layout": { "type": "string", "enum": ["Original", "Subfolder", "NoSubfolder"] },
+                    "ratio_limit": { "type": "number", "description": "Optional share ratio limit when action is set_share_limits" },
+                    "seeding_time_limit_mins": { "type": "integer", "description": "Optional seeding time limit in minutes when action is set_share_limits" },
+                    "inactive_seeding_time_limit_mins": { "type": "integer", "description": "Optional inactive seeding time limit in minutes when action is set_share_limits" },
+                    "download_limit_bps": { "type": "integer", "description": "Optional download speed limit in bytes/sec when action is set_speed_limits" },
+                    "upload_limit_bps": { "type": "integer", "description": "Optional upload speed limit in bytes/sec when action is set_speed_limits" },
                     "share_limits_mode": { "type": "string", "enum": ["Default", "MatchAny", "MatchAll"] },
                     "forced": { "type": "boolean" },
                     "downloader": { "type": "string", "minLength": 1 },
@@ -887,7 +919,7 @@ pub fn all_tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["tv", "movie", "music", "book", "audiobook", "comic", "manga", "adult", "channel_feed", "live_channel", "subtitle"] }
+                    "kind": { "type": "string", "enum": ["tv", "movie", "music", "book", "audiobook", "comic", "manga", "channel_feed", "live_channel", "subtitle"] }
                 }
             }
         },
@@ -903,7 +935,7 @@ pub fn all_tool_definitions() -> Value {
                 "type": "object",
                 "required": ["kind", "title"],
                 "properties": {
-                    "kind": { "type": "string", "enum": ["tv", "movie", "music", "book", "audiobook", "comic", "manga", "adult", "channel_feed", "live_channel", "subtitle"] },
+                    "kind": { "type": "string", "enum": ["tv", "movie", "music", "book", "audiobook", "comic", "manga", "channel_feed", "live_channel", "subtitle"] },
                     "title": { "type": "string" },
                     "year": { "type": "integer" },
                     "external_id": { "type": "string" },
@@ -912,7 +944,8 @@ pub fn all_tool_definitions() -> Value {
                     "tvmaze_id": { "type": "integer" },
                     "imdb_id": { "type": "string" },
                     "quality_profile": { "type": "string" },
-                    "monitored": { "type": "boolean" }
+                    "monitored": { "type": "boolean" },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
                 }
             }
         },
@@ -926,7 +959,7 @@ pub fn all_tool_definitions() -> Value {
                     "title": { "type": "string" },
                     "profile": { "type": "string", "description": "Canonical quality profile ID/name, preset (default, uhd-remux, hd-bluray-web), or JSON profile string" },
                     "profile_json": { "type": "object", "description": "Optional inline canonical, ARR v3, or legacy quality profile JSON" },
-                    "kind": { "type": "string", "enum": ["tv", "movie", "music", "book", "audiobook", "comic", "manga", "adult", "channel_feed", "live_channel", "subtitle"] },
+                    "kind": { "type": "string", "enum": ["tv", "movie", "music", "book", "audiobook", "comic", "manga", "channel_feed", "live_channel", "subtitle"] },
                     "item_id": { "type": "string", "description": "Optional catalog item ID to load profile, tags, runtime, and original language from DB" },
                     "size_bytes": { "type": "integer", "minimum": 0 }
                 }
@@ -1023,7 +1056,8 @@ pub fn all_tool_definitions() -> Value {
                     "tracker": { "type": "string", "description": "Optional tracker domain substring filter (e.g. landof.tv)" },
                     "info_hash": { "type": "string", "description": "Optional specific 40-char SHA-1 infohash to inspect" },
                     "key": { "type": "string", "description": "Optional vault key override (e.g. btn.passkey)" },
-                    "overwrite": { "type": "boolean", "default": false, "description": "Whether to overwrite an existing stored passkey if different" }
+                    "overwrite": { "type": "boolean", "default": false, "description": "Whether to overwrite an existing stored passkey if different" },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
                 }
             }
         },
@@ -1056,7 +1090,8 @@ pub fn all_tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "dry_run": { "type": "boolean", "default": false },
-                    "enable_matching_modules": { "type": "boolean", "default": false }
+                    "enable_matching_modules": { "type": "boolean", "default": false },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview when dry_run=false" }
                 }
             }
         },
@@ -1073,7 +1108,8 @@ pub fn all_tool_definitions() -> Value {
                 "properties": {
                     "roots": { "type": "array", "items": { "type": "string" } },
                     "sync_arr": { "type": "boolean", "default": true },
-                    "dry_run": { "type": "boolean", "default": false }
+                    "dry_run": { "type": "boolean", "default": false },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview when dry_run=false" }
                 }
             }
         }
@@ -1180,7 +1216,8 @@ pub fn all_tool_definitions() -> Value {
                                 "catalog_node_id": { "type": "string" }
                             }
                         }
-                    }
+                    },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
                 }
             }
         },
@@ -1193,7 +1230,8 @@ pub fn all_tool_definitions() -> Value {
                 "properties": {
                     "item_id": { "type": "string" },
                     "node_id": { "type": "string" },
-                    "priority": { "description": "0|1|6|7 or skip|normal|high|maximal" }
+                    "priority": { "description": "0|1|6|7 or skip|normal|high|maximal" },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
                 }
             }
         },
@@ -1277,6 +1315,10 @@ pub fn all_tool_definitions() -> Value {
                 }
             }
         },
+    ]) {
+        base.extend(bt_ops);
+    }
+    if let Value::Array(bt_ops_part2) = json!([
         {
             "name": "monarr_qbit_instances",
             "description": "List all configured qBittorrent fleet instances with sync freshness, 4.x/5.x capabilities, server state (free_space_on_disk, speed, cache/IO), VPN kill-switch status, and BTN whitelist verification.",
@@ -1301,6 +1343,11 @@ pub fn all_tool_definitions() -> Value {
                     "enabled": { "type": "boolean" },
                     "location": { "type": "string" },
                     "op": { "type": "string", "enum": ["top", "bottom", "increase", "decrease"] },
+                    "ratio_limit": { "type": "number", "description": "Optional share ratio limit when action is set_share_limits" },
+                    "seeding_time_limit_mins": { "type": "integer", "description": "Optional seeding time limit in minutes when action is set_share_limits" },
+                    "inactive_seeding_time_limit_mins": { "type": "integer", "description": "Optional inactive seeding time limit in minutes when action is set_share_limits" },
+                    "download_limit_bps": { "type": "integer", "description": "Optional download speed limit in bytes/sec when action is set_speed_limits" },
+                    "upload_limit_bps": { "type": "integer", "description": "Optional upload speed limit in bytes/sec when action is set_speed_limits" },
                     "share_limits_mode": { "type": "string", "enum": ["Default", "MatchAny", "MatchAll"] },
                     "share_limit_action": { "type": "string", "enum": ["Default", "Stop", "EnableSuperSeeding"] },
                     "confirm_token": { "type": "string", "description": "Two-phase confirmation token required for destructive batch remove operations" }
@@ -1328,7 +1375,7 @@ pub fn all_tool_definitions() -> Value {
                 "properties": {
                     "instance_id": { "type": "string", "description": "Configured qBittorrent instance_id" },
                     "patch": (crate::qbit::patch_schema()),
-                    "dry_run": { "type": "boolean", "default": false },
+                    "dry_run": { "type": "boolean", "default": true },
                     "confirm_token": { "type": "string", "description": "Two-phase confirmation token required for live preferences patch" }
                 }
             }
@@ -1350,6 +1397,11 @@ pub fn all_tool_definitions() -> Value {
                     "ratio_limit": { "type": "number", "description": "Optional per-category share ratio limit (WebAPI >= 2.16.2)" },
                     "seeding_time_limit": { "type": "integer", "description": "Optional per-category seeding time limit in minutes (WebAPI >= 2.16.2)" },
                     "inactive_seeding_time_limit": { "type": "integer", "description": "Optional per-category inactive seeding time limit in minutes (WebAPI >= 2.16.2)" },
+                    "ratio_limit": { "type": "number", "description": "Optional share ratio limit when action is set_share_limits" },
+                    "seeding_time_limit_mins": { "type": "integer", "description": "Optional seeding time limit in minutes when action is set_share_limits" },
+                    "inactive_seeding_time_limit_mins": { "type": "integer", "description": "Optional inactive seeding time limit in minutes when action is set_share_limits" },
+                    "download_limit_bps": { "type": "integer", "description": "Optional download speed limit in bytes/sec when action is set_speed_limits" },
+                    "upload_limit_bps": { "type": "integer", "description": "Optional upload speed limit in bytes/sec when action is set_speed_limits" },
                     "share_limits_mode": { "type": "string", "enum": ["Default", "MatchAny", "MatchAll"] },
                     "share_limit_action": { "type": "string", "enum": ["Default", "Stop", "EnableSuperSeeding"] },
                     "confirm_token": { "type": "string", "description": "Two-phase confirmation token required for remove" }
@@ -1381,7 +1433,8 @@ pub fn all_tool_definitions() -> Value {
                     "kind": { "type": "string", "enum": ["torrent", "file", "folder"] },
                     "new_name": { "type": "string", "description": "New torrent name (when kind='torrent')" },
                     "old_path": { "type": "string", "description": "Existing relative file/folder path (when kind='file' or 'folder')" },
-                    "new_path": { "type": "string", "description": "Target relative file/folder path (when kind='file' or 'folder')" }
+                    "new_path": { "type": "string", "description": "Target relative file/folder path (when kind='file' or 'folder')" },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
                 }
             }
         },
@@ -1422,7 +1475,7 @@ pub fn all_tool_definitions() -> Value {
             }
         }
     ]) {
-        base.extend(bt_ops);
+        base.extend(bt_ops_part2);
     }
     if let Value::Array(qbit_531_ops) = json!([
         {
@@ -1438,7 +1491,8 @@ pub fn all_tool_definitions() -> Value {
                 "required": ["instance_id", "action"],
                 "properties": {
                     "instance_id": { "type": "string", "description": "Configured qBittorrent instance_id" },
-                    "action": { "type": "string", "enum": ["pause", "resume"] }
+                    "action": { "type": "string", "enum": ["pause", "resume"] },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
                 }
             }
         },
@@ -1455,14 +1509,14 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_qbit_db_backup",
-            "description": "Create a live online hot backup of same-host qBittorrent torrents.db via VACUUM INTO with strict 0600 permissions and PRAGMA quick_check verification.",
+            "description": "Create a live online hot backup of same-host qBittorrent torrents.db via VACUUM INTO with strict 0600 permissions and PRAGMA quick_check verification. Pass output_path for a custom destination file path (backup_dir is not supported by the runtime).",
             "inputSchema": {
                 "type": "object",
                 "required": ["instance_id"],
                 "properties": {
                     "instance_id": { "type": "string" },
                     "output_path": { "type": "string", "description": "Optional target backup file path (no '..' traversal)" },
-                    "backup_dir": { "type": "string", "description": "Optional target backup directory path (no '..' traversal)" }
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
                 }
             }
         },
@@ -1501,7 +1555,7 @@ pub fn all_tool_definitions() -> Value {
                     "action": { "type": "string", "enum": ["init_config", "install", "start", "stop", "check_upgrade", "upgrade", "rollback"] },
                     "target_version": { "type": "string", "description": "Optional target release version for check_upgrade or upgrade" },
                     "lt_series": { "type": "string", "description": "Optional libtorrent series (e.g. 2.1.3, 2.0.16, 1.2.20)" },
-                    "dry_run": { "type": "boolean", "default": false },
+                    "dry_run": { "type": "boolean", "default": true },
                     "confirm_token": { "type": "string", "description": "Two-phase confirmation token required for live mutating actions" }
                 }
             }
@@ -1539,7 +1593,8 @@ pub fn all_tool_definitions() -> Value {
                     "source_tag": { "type": "string" },
                     "format": { "type": "string", "enum": ["v1", "v2", "hybrid"] },
                     "start_seeding": { "type": "boolean" },
-                    "btn_preflight": { "type": "boolean", "default": false }
+                    "btn_preflight": { "type": "boolean", "default": false },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
                 }
             }
         },
@@ -1585,7 +1640,8 @@ pub fn all_tool_definitions() -> Value {
                 "required": ["info_hash", "action"],
                 "properties": {
                     "info_hash": { "type": "string" },
-                    "action": { "type": "string", "enum": ["top", "bottom", "increase", "decrease", "up", "down"] }
+                    "action": { "type": "string", "enum": ["top", "bottom", "increase", "decrease", "up", "down"] },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
                 }
             }
         }
@@ -1668,7 +1724,8 @@ pub fn all_tool_definitions() -> Value {
                     "local_preview_revision": { "type": "string", "description": "64-hex local_preview_revision returned by preview" },
                     "expected_preview_revision": { "type": "string", "description": "Alias for local_preview_revision" },
                     "content_digest": { "type": "string", "description": "64-hex content_digest returned by preview" },
-                    "expected_content_digest": { "type": "string", "description": "Alias for content_digest" }
+                    "expected_content_digest": { "type": "string", "description": "Alias for content_digest" },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token required when dry_run=false" }
                 }
             }
         },
@@ -1704,11 +1761,14 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_request_approve",
-            "description": "Approve a pending media request and add it to the catalog (Seerr).",
+            "description": "Approve a pending media request and add it to the catalog (Seerr). Requires confirm_token when explicit confirmation is enabled.",
             "inputSchema": {
                 "type": "object",
                 "required": ["request_id"],
-                "properties": { "request_id": { "type": "string" } }
+                "properties": {
+                    "request_id": { "type": "string" },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
+                }
             }
         },
         {
@@ -2144,7 +2204,7 @@ pub fn all_tool_definitions() -> Value {
                 "properties": {
                     "kind": {
                         "type": "string",
-                        "enum": ["tv", "movie", "music", "book", "audiobook", "comic", "manga", "adult", "channel_feed", "live_channel", "subtitle"],
+                        "enum": ["tv", "movie", "music", "book", "audiobook", "comic", "manga", "channel_feed", "live_channel", "subtitle"],
                         "default": "tv"
                     }
                 }
@@ -2169,7 +2229,7 @@ pub fn all_tool_definitions() -> Value {
                 "properties": {
                     "kind": {
                         "type": "string",
-                        "enum": ["tv", "movie", "music", "book", "audiobook", "comic", "manga", "adult", "channel_feed", "live_channel", "subtitle"]
+                        "enum": ["tv", "movie", "music", "book", "audiobook", "comic", "manga", "channel_feed", "live_channel", "subtitle"]
                     }
                 }
             }
@@ -2287,7 +2347,7 @@ pub fn all_tool_definitions() -> Value {
                     "remove_transfers": { "type": "boolean", "default": false },
                     "add_import_exclusion": { "type": "boolean", "default": false },
                     "force_delete_protected": { "type": "boolean", "default": false },
-                    "dry_run": { "type": "boolean", "default": false, "description": "Set true to only return catalog_delete_preview without deleting" },
+                    "dry_run": { "type": "boolean", "default": true, "description": "Defaults to true (returns catalog_delete_preview without deleting); pass dry_run=false to execute live deletion" },
                     "review_digest": { "type": "string", "description": "Echo the current catalog preview digest to bind deletion to the reviewed safety state" },
                     "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
                 }
@@ -2312,7 +2372,22 @@ pub fn all_tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "mode": { "type": "string", "enum": ["all_due", "transfer", "data_dir"], "default": "all_due" },
+                    "mode": {
+                        "oneOf": [
+                            { "type": "string", "enum": ["all_due", "transfer", "data_dir"] },
+                            {
+                                "type": "object",
+                                "required": ["mode"],
+                                "additionalProperties": false,
+                                "properties": {
+                                    "mode": { "type": "string", "enum": ["all_due", "transfer", "data_dir"] },
+                                    "info_hash": { "type": "string" },
+                                    "path": { "type": "string" }
+                                }
+                            }
+                        ],
+                        "default": "all_due"
+                    },
                     "info_hash": { "type": "string", "description": "Required when mode='transfer'" },
                     "path": { "type": "string", "description": "Required when mode='data_dir'" },
                     "dry_run": { "type": "boolean", "default": true },
@@ -2420,7 +2495,7 @@ pub fn all_tool_definitions() -> Value {
                 "required": ["kind", "title", "issue_type", "message"],
                 "properties": {
                     "catalog_item_id": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["tv", "movie", "music", "book", "audiobook", "comic", "manga", "adult", "channel_feed", "live_channel", "subtitle"] },
+                    "kind": { "type": "string", "enum": ["tv", "movie", "music", "book", "audiobook", "comic", "manga", "channel_feed", "live_channel", "subtitle"] },
                     "title": { "type": "string" },
                     "tmdb_id": { "type": "integer" },
                     "season_number": { "type": "integer" },

@@ -16,10 +16,69 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
-use monarr_core::{IpScopePolicy, MediaKind, MonarrError, SecretString};
+use monarr_core::{IpScopePolicy, MediaKind, ModuleId, MonarrError, SecretString};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
+
+fn parity_review_digest_hex(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn orphan_purge_review_digest(principal: &str, preview: &Value) -> String {
+    let mut purged: Vec<String> = preview
+        .get("purged")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    purged.sort();
+    let mut skipped: Vec<String> = preview
+        .get("skipped")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    skipped.sort();
+    let disabled = if preview
+        .get("purge_disabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        "1"
+    } else {
+        "0"
+    };
+    let purged_joined = purged.join("\n");
+    let skipped_joined = skipped.join("\n");
+    parity_review_digest_hex(&[
+        "guardian_purge_orphans:v1",
+        principal,
+        disabled,
+        &purged_joined,
+        &skipped_joined,
+    ])
+}
 
 pub fn router() -> Router<WebAppState> {
     Router::new()
@@ -1033,16 +1092,33 @@ fn validate_opml_xml_safety(xml: &str) -> std::result::Result<(), Response> {
     }
     let bytes = xml.as_bytes();
     let lower = xml.to_ascii_lowercase();
-    for attr in ["xmlurl=", "htmlurl="] {
+    for attr in ["xmlurl", "htmlurl"] {
         let mut cursor = 0usize;
         while let Some(rel) = lower[cursor..].find(attr) {
-            let after_eq = cursor + rel + attr.len();
-            if after_eq >= bytes.len() {
+            let name_start = cursor + rel;
+            let name_end = name_start + attr.len();
+            if name_start > 0 && !bytes[name_start - 1].is_ascii_whitespace() {
+                cursor = name_end;
+                continue;
+            }
+            let mut idx = name_end;
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if idx >= bytes.len() || bytes[idx] != b'=' {
+                cursor = name_end;
+                continue;
+            }
+            idx += 1;
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if idx >= bytes.len() {
                 break;
             }
-            let quote = bytes[after_eq];
+            let quote = bytes[idx];
             if quote == b'"' || quote == b'\'' {
-                let start = after_eq + 1;
+                let start = idx + 1;
                 if let Some(end_rel) = xml[start..].find(quote as char) {
                     let candidate = xml[start..start + end_rel].trim();
                     if !candidate.is_empty() {
@@ -1052,7 +1128,7 @@ fn validate_opml_xml_safety(xml: &str) -> std::result::Result<(), Response> {
                     continue;
                 }
             }
-            cursor = after_eq + 1;
+            cursor = idx + 1;
         }
     }
     Ok(())
@@ -1356,18 +1432,92 @@ async fn api_library_bulk_delete(
 
 async fn api_library_file_delete(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
     Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath((id, file_id)): AxumPath<(String, String)>,
     body: Bytes,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
+    let live_cfg = eff_cfg_ext
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    if !check_auth(live_cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let opts = match parse_optional_json_body(&body) {
+    let mut opts = match parse_optional_json_body(&body) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let delete_from_disk = match opts.get("delete_from_disk") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return json_err_no_store(
+                StatusCode::BAD_REQUEST,
+                "'delete_from_disk' must be a boolean",
+            );
+        }
+    };
+    let dry_run = match opts.get("dry_run") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => {
+            return json_err_no_store(StatusCode::BAD_REQUEST, "'dry_run' must be a boolean");
+        }
+    };
+    let supplied_digest = opts
+        .get("review_digest")
+        .or_else(|| opts.get("confirm_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(obj) = opts.as_object_mut() {
+        obj.remove("dry_run");
+        obj.remove("review_digest");
+        obj.remove("confirm_token");
+    }
+    let principal = crate::handlers_transfers::derive_web_principal(live_cfg, &headers);
+    let expected_digest = parity_review_digest_hex(&[
+        "library_file_delete:v1",
+        &principal,
+        &id,
+        &file_id,
+        if delete_from_disk { "true" } else { "false" },
+    ]);
+    if dry_run == Some(true) || (delete_from_disk && dry_run != Some(false)) {
+        return json_ok_no_store(json!({
+            "dry_run": true,
+            "confirmation_required": true,
+            "action": "delete_media_file",
+            "catalog_item_id": id,
+            "media_file_id": file_id,
+            "delete_from_disk": delete_from_disk,
+            "review_digest": expected_digest,
+            "confirm_token": expected_digest,
+        }));
+    }
+    if delete_from_disk {
+        let Some(tok) = supplied_digest.as_deref() else {
+            return json_err_no_store(
+                StatusCode::BAD_REQUEST,
+                "preview required before deleting file from disk (send dry_run=true first, then dry_run=false with review_digest)",
+            );
+        };
+        if SecretString::new(tok.to_string()) != SecretString::new(expected_digest) {
+            return with_no_store(
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": "review_digest mismatch; re-preview required",
+                        "code": "stale_review",
+                    })),
+                )
+                    .into_response(),
+            );
+        }
+    }
     match st.control.delete_media_file(&id, &file_id, opts).await {
         Ok(v) => {
             cache.invalidate_library_and_wanted().await;
@@ -2397,11 +2547,34 @@ async fn api_youtube_playlists(
     ) {
         return resp;
     }
-    control_result_sanitized(
-        st.control
-            .youtube_channels_list(json!({ "kind": "playlist", "limit": 500 }))
-            .await,
-    )
+    let res = st
+        .control
+        .youtube_channels_list(json!({
+            "source_kind": "playlist",
+            "kind": "playlist",
+            "limit": 500
+        }))
+        .await
+        .map(|mut val| {
+            // Defense-in-depth until ControlPlane pushes source_kind filtering into SQL.
+            if let Some(items) = val.get_mut("items").and_then(Value::as_array_mut) {
+                let has_source_kind = items.iter().any(|it| it.get("source_kind").is_some());
+                if has_source_kind {
+                    items.retain(|it| {
+                        it.get("source_kind")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("playlist"))
+                    });
+                    let len = items.len();
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("count".to_string(), json!(len));
+                        obj.insert("total".to_string(), json!(len));
+                    }
+                }
+            }
+            val
+        });
+    control_result_sanitized(res)
 }
 
 async fn api_youtube_presets_list(
@@ -3389,20 +3562,20 @@ fn extract_webhook_supplied_token<'a>(
 
 async fn check_crossseed_webhook_auth(
     st: &WebAppState,
+    live_cfg: &monarr_core::config::WebConfig,
     principal: Option<&crate::auth::AuthPrincipal>,
     headers: &HeaderMap,
     query_apikey: Option<&str>,
 ) -> WebhookAuthVerdict {
-    let has_auth_token = st
-        .cfg
+    let has_auth_token = live_cfg
         .auth_token
         .as_ref()
         .is_some_and(|t| !t.expose_secret().trim().is_empty());
-    if has_auth_token && check_auth(&st.cfg, headers) {
+    if has_auth_token && check_auth(live_cfg, headers) {
         return WebhookAuthVerdict::Authorized;
     }
     let supplied = extract_webhook_supplied_token(headers, query_apikey);
-    if let (Some(supplied_key), Some(ref expected)) = (supplied, &st.cfg.auth_token) {
+    if let (Some(supplied_key), Some(ref expected)) = (supplied, &live_cfg.auth_token) {
         if !expected.expose_secret().trim().is_empty()
             && SecretString::new(supplied_key.to_string()) == *expected
         {
@@ -3445,59 +3618,79 @@ fn map_webhook_result(res: monarr_core::Result<Value>) -> Response {
 
 async fn api_crossseed_webhook(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
     maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Query(q): Query<WebhookAuthQuery>,
     Json(body): Json<Value>,
 ) -> Response {
+    let live_cfg = eff_cfg_ext
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
     let principal = maybe_principal.and_then(|Extension(p)| p);
-    let payload =
-        match check_crossseed_webhook_auth(&st, principal.as_ref(), &headers, q.apikey.as_deref())
-            .await
-        {
-            WebhookAuthVerdict::Authorized => body,
-            WebhookAuthVerdict::DelegateSecretCheck(tok) => {
-                json!({ "_auth_token": tok, "payload": body })
-            }
-            WebhookAuthVerdict::Forbidden => {
-                return json_err(
-                    StatusCode::FORBIDDEN,
-                    "forbidden: admin role or valid webhook secret required",
-                );
-            }
-            WebhookAuthVerdict::Unauthorized => {
-                return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-            }
-        };
+    let payload = match check_crossseed_webhook_auth(
+        &st,
+        live_cfg,
+        principal.as_ref(),
+        &headers,
+        q.apikey.as_deref(),
+    )
+    .await
+    {
+        WebhookAuthVerdict::Authorized => body,
+        WebhookAuthVerdict::DelegateSecretCheck(tok) => {
+            json!({ "_auth_token": tok, "payload": body })
+        }
+        WebhookAuthVerdict::Forbidden => {
+            return json_err(
+                StatusCode::FORBIDDEN,
+                "forbidden: admin role or valid webhook secret required",
+            );
+        }
+        WebhookAuthVerdict::Unauthorized => {
+            return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
+    };
     map_webhook_result(st.control.crossseed_webhook(payload).await)
 }
 
 async fn api_crossseed_announce(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
     maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Query(q): Query<WebhookAuthQuery>,
     Json(body): Json<Value>,
 ) -> Response {
+    let live_cfg = eff_cfg_ext
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
     let principal = maybe_principal.and_then(|Extension(p)| p);
-    let payload =
-        match check_crossseed_webhook_auth(&st, principal.as_ref(), &headers, q.apikey.as_deref())
-            .await
-        {
-            WebhookAuthVerdict::Authorized => body,
-            WebhookAuthVerdict::DelegateSecretCheck(tok) => {
-                json!({ "_auth_token": tok, "payload": body })
-            }
-            WebhookAuthVerdict::Forbidden => {
-                return json_err(
-                    StatusCode::FORBIDDEN,
-                    "forbidden: admin role or valid webhook secret required",
-                );
-            }
-            WebhookAuthVerdict::Unauthorized => {
-                return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-            }
-        };
+    let payload = match check_crossseed_webhook_auth(
+        &st,
+        live_cfg,
+        principal.as_ref(),
+        &headers,
+        q.apikey.as_deref(),
+    )
+    .await
+    {
+        WebhookAuthVerdict::Authorized => body,
+        WebhookAuthVerdict::DelegateSecretCheck(tok) => {
+            json!({ "_auth_token": tok, "payload": body })
+        }
+        WebhookAuthVerdict::Forbidden => {
+            return json_err(
+                StatusCode::FORBIDDEN,
+                "forbidden: admin role or valid webhook secret required",
+            );
+        }
+        WebhookAuthVerdict::Unauthorized => {
+            return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
+    };
     map_webhook_result(st.control.crossseed_announce(payload).await)
 }
 
@@ -3892,18 +4085,77 @@ async fn api_guardian_orphans_stage(
 
 async fn api_guardian_orphans_purge(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
+    let live_cfg = eff_cfg_ext
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    if !check_auth(live_cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let payload = match parse_optional_json_body(&body) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let dry_run = payload.get("dry_run").and_then(Value::as_bool);
-    json_control_result(st.control.guardian_purge_orphans(dry_run).await)
+    let dry_run = match payload.get("dry_run") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return json_err_no_store(StatusCode::BAD_REQUEST, "'dry_run' must be a boolean");
+        }
+    };
+    let principal = crate::handlers_transfers::derive_web_principal(live_cfg, &headers);
+    if dry_run {
+        return match st.control.guardian_purge_orphans(Some(true)).await {
+            Ok(mut v) => {
+                let digest = orphan_purge_review_digest(&principal, &v);
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("dry_run".to_string(), json!(true));
+                    obj.insert("confirmation_required".to_string(), json!(true));
+                    obj.insert("review_digest".to_string(), json!(digest));
+                    obj.insert("confirm_token".to_string(), json!(digest));
+                }
+                json_ok_no_store(v)
+            }
+            Err(e) => with_no_store(monarr_err_response(&e)),
+        };
+    }
+    let Some(supplied_digest) = payload
+        .get("review_digest")
+        .or_else(|| payload.get("confirm_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "preview orphan purge first with dry_run=true and pass review_digest",
+        );
+    };
+    let preview = match st.control.guardian_purge_orphans(Some(true)).await {
+        Ok(v) => v,
+        Err(e) => return with_no_store(monarr_err_response(&e)),
+    };
+    let expected_digest = orphan_purge_review_digest(&principal, &preview);
+    if SecretString::new(supplied_digest.to_string()) != SecretString::new(expected_digest) {
+        return with_no_store(
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "review_digest mismatch; re-preview required",
+                    "code": "stale_review",
+                })),
+            )
+                .into_response(),
+        );
+    }
+    match st.control.guardian_purge_orphans(Some(false)).await {
+        Ok(v) => json_ok_no_store(v),
+        Err(e) => with_no_store(monarr_err_response(&e)),
+    }
 }
 
 async fn api_guardian_orphans_clean(
@@ -3944,9 +4196,8 @@ async fn api_hygiene_rules_get(
     match st.control.get_redacted_config().await {
         Ok(cfg) => {
             let cleanuperr = cfg
-                .get("cleanuperr")
+                .pointer("/guardian/cleanuperr")
                 .cloned()
-                .or_else(|| cfg.get("arr").and_then(|a| a.get("cleanuperr")).cloned())
                 .unwrap_or_else(|| json!({}));
             json_ok_no_store(json!({
                 "rules": cleanuperr.get("rules").cloned().unwrap_or_else(|| json!([])),
@@ -3978,7 +4229,7 @@ async fn api_hygiene_rules_upsert(
     }
     match st
         .control
-        .patch_config(json!({ "cleanuperr": body.clone() }))
+        .patch_config(json!({ "guardian": { "cleanuperr": body.clone() } }))
         .await
     {
         Ok(_) => json_ok_no_store(json!({ "ok": true, "rule": body })),
@@ -4416,18 +4667,30 @@ async fn api_subtitles_providers(
     let account = credential("media.opensubtitles_username");
     let os_configured = application["configured"] == true;
     let subdl_configured = credential("media.subdl_api_key")["configured"] == true;
-    let sub_cfg = cfg
-        .get("subtitles")
-        .or_else(|| cfg.get("arr").and_then(|a| a.get("subtitles")));
+    let sub_cfg = cfg.pointer("/arr/subtitles");
     let provider_enabled = |id: &str, default_enabled: bool| {
         if let Some(enabled) = secrets["subtitle_providers"][id].as_bool() {
             return enabled;
         }
         sub_cfg
             .and_then(|s| s.get("providers"))
-            .and_then(|p| p.get(id))
-            .and_then(|p| p.get("enabled"))
-            .and_then(Value::as_bool)
+            .and_then(|p| {
+                if let Some(arr) = p.as_array() {
+                    arr.iter()
+                        .find(|entry| {
+                            entry
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| s.eq_ignore_ascii_case(id))
+                        })
+                        .and_then(|entry| entry.get("enabled"))
+                        .and_then(Value::as_bool)
+                } else {
+                    p.get(id)
+                        .and_then(|entry| entry.get("enabled"))
+                        .and_then(Value::as_bool)
+                }
+            })
             .unwrap_or(default_enabled)
     };
     json_ok_no_store(json!({
@@ -4541,22 +4804,84 @@ async fn api_subtitles_provider_update(
             }
         }
     }
-    let mut prov_map = serde_json::Map::new();
-    prov_map.insert(provider.clone(), body.clone());
-    let patch_body = json!({ "subtitles": { "providers": Value::Object(prov_map) } });
+    let explicit_enabled = match body.get("enabled") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => {
+            return json_err_no_store(StatusCode::BAD_REQUEST, "'enabled' must be a boolean");
+        }
+    };
+    let explicit_priority = match body.get("priority") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_i64().and_then(|n| i32::try_from(n).ok()) {
+            Some(p) => Some(p),
+            None => {
+                return json_err_no_store(
+                    StatusCode::BAD_REQUEST,
+                    "'priority' must be a 32-bit integer",
+                );
+            }
+        },
+    };
+    let should_patch_cfg = explicit_enabled.is_some() || explicit_priority.is_some();
+    let patch_body = if should_patch_cfg {
+        let current_cfg = match st.control.get_redacted_config().await {
+            Ok(c) => c,
+            Err(e) if e.is_module_unavailable() => json!({}),
+            Err(e) => return with_no_store(monarr_err_response(&e)),
+        };
+        let mut providers: Vec<Value> = current_cfg
+            .pointer("/arr/subtitles/providers")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(existing) = providers.iter_mut().find(|entry| {
+            entry
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case(&provider))
+        }) {
+            if let Some(obj) = existing.as_object_mut() {
+                obj.insert("id".to_string(), json!(provider));
+                if let Some(en) = explicit_enabled {
+                    obj.insert("enabled".to_string(), json!(en));
+                }
+                if let Some(pr) = explicit_priority {
+                    obj.insert("priority".to_string(), json!(pr));
+                }
+            }
+        } else {
+            providers.push(json!({
+                "id": provider,
+                "enabled": explicit_enabled.unwrap_or(true),
+                "priority": explicit_priority.unwrap_or(50),
+            }));
+        }
+        Some(json!({ "arr": { "subtitles": { "providers": providers } } }))
+    } else {
+        None
+    };
     let req = json!({
         "action": "upsert_provider",
         "provider": provider,
-        "enabled": body.get("enabled"),
+        "enabled": explicit_enabled,
         "config": body,
     });
     match st.control.subtitles_download(req).await {
         Ok(v) => {
-            let _ = st.control.patch_config(patch_body).await;
+            if let Some(pb) = patch_body {
+                if let Err(e) = st.control.patch_config(pb).await {
+                    return with_no_store(monarr_err_response(&e));
+                }
+            }
             json_ok_no_store(json!({ "ok": true, "provider": provider, "result": v }))
         }
         Err(e) if e.is_module_unavailable() => {
-            control_result_sanitized(st.control.patch_config(patch_body).await)
+            if let Some(pb) = patch_body {
+                control_result_sanitized(st.control.patch_config(pb).await)
+            } else {
+                with_no_store(monarr_err_response(&e))
+            }
         }
         Err(e) => with_no_store(monarr_err_response(&e)),
     }
@@ -5694,7 +6019,6 @@ async fn api_retention_item_exempt(
     State(st): State<WebAppState>,
     eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
     maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
-    cache: Option<Extension<Arc<WebReadCache>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     body: Bytes,
@@ -5708,10 +6032,9 @@ async fn api_retention_item_exempt(
     ) {
         return resp;
     }
-    let id = match validate_safe_id(&id, "item id") {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
+    if let Err(resp) = validate_safe_id(&id, "item id") {
+        return resp;
+    }
     let payload = match parse_optional_json_body(&body) {
         Ok(v) => v,
         Err(resp) => return with_no_store(resp),
@@ -5721,15 +6044,13 @@ async fn api_retention_item_exempt(
             return json_err_no_store(StatusCode::BAD_REQUEST, "'exempt' must be a boolean");
         }
     }
-    match st.control.guardian_restore_orphan(&id).await {
-        Ok(v) => {
-            if let Some(Extension(cache)) = cache {
-                cache.invalidate_library_and_wanted().await;
-            }
-            json_ok_no_store(v)
-        }
-        Err(e) => with_no_store(monarr_err_response(&e)),
+    if let Err(e) = st.control.require_module_enabled(ModuleId::Retention).await {
+        return with_no_store(monarr_err_response(&e));
     }
+    json_err_no_store(
+        StatusCode::NOT_IMPLEMENTED,
+        "retention item exemption is not yet implemented on ControlPlane; use retention rules to exclude items",
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -7717,6 +8038,9 @@ mod tests {
                 "api_key": "super-secret-key"
             }))
         }
+        async fn require_module_enabled(&self, _id: ModuleId) -> Result<()> {
+            Ok(())
+        }
         async fn list_modules(&self) -> Vec<ModuleDescriptor> {
             Vec::new()
         }
@@ -8231,7 +8555,7 @@ mod tests {
         let app = router().with_state(make_state(ctrl.clone(), Some("adm-tok")));
         let auth = &[("authorization", "Bearer adm-tok")];
 
-        // 1. Maintainerr retention exempt fails closed on backend error (ZERO fabricated 200 ok:true).
+        // 1. Maintainerr retention exempt returns honest 501 instead of miswiring guardian_restore_orphan.
         let (st, hdrs, _) = send_req(
             &app,
             "POST",
@@ -8240,7 +8564,7 @@ mod tests {
             Some(json!({ "exempt": true })),
         )
         .await;
-        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
         assert_eq!(hdrs.get(header::CACHE_CONTROL).unwrap(), "no-store");
 
         // 2. Hygiene rules upsert fails closed on Parse error (ZERO fabricated 200 ok:true).

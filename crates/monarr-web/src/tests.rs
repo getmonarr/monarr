@@ -126,6 +126,9 @@ impl ControlPlane for TestControl {
     async fn status_json(&self) -> Result<Value> {
         Ok(json!({ "instance_name": "monarr-test", "running_modules": 3 }))
     }
+    async fn seerr_auth_check(&self) -> Result<Value> {
+        Ok(json!({ "users_total": 0, "admins_total": 0, "setup_required": true }))
+    }
     async fn list_modules(&self) -> Vec<ModuleDescriptor> {
         vec![ModuleDescriptor {
             id: ModuleId::Indexers,
@@ -8375,7 +8378,7 @@ async fn api_indexer_test_returns_structured_ok_false_for_credential_and_indexer
             )
             .await
             .unwrap();
-        assert_eq!(err_resp.status(), StatusCode::OK);
+        assert_eq!(err_resp.status(), StatusCode::BAD_GATEWAY);
         let err_json: Value = serde_json::from_slice(
             &axum::body::to_bytes(err_resp.into_body(), 16 * 1024)
                 .await
@@ -10243,9 +10246,10 @@ async fn f067_f077_ssrf_redaction_telemetry_budget_and_youtube_oauth() {
             .unwrap(),
     )
     .unwrap();
+    // WEB-P2-04 / AS-76: untrusted X-Forwarded-Proto (no trusted_proxy_hops / peer_ip) is ignored.
     assert_eq!(
         ok_xfp_v["redirect_uri"],
-        "https://monarr.local/api/v1/youtube/oauth/callback"
+        "http://monarr.local/api/v1/youtube/oauth/callback"
     );
 
     let ok_loopback = app
@@ -10779,12 +10783,12 @@ async fn compat_shims_and_keys_toggle_dynamically_across_cutover_and_rollback() 
         Arc::clone(&live_web_cfg),
     );
 
-    // 1. Pre-cutover (all compat shims disabled) -> all return 404
-    for uri in [
-        "/sonarr/api/v3/system/status",
-        "/radarr/api/v3/system/status",
-        "/qbit/api/v2/app/version",
-        "/torznab/all/api?t=caps",
+    // 1. Pre-cutover (all compat shims disabled) -> compat routes return 404; unauth unknown /qbit/* returns 401 (WEB-P1-01).
+    for (uri, expected) in [
+        ("/sonarr/api/v3/system/status", StatusCode::NOT_FOUND),
+        ("/radarr/api/v3/system/status", StatusCode::NOT_FOUND),
+        ("/qbit/api/v2/app/version", StatusCode::UNAUTHORIZED),
+        ("/torznab/all/api?t=caps", StatusCode::NOT_FOUND),
     ] {
         let r = app
             .clone()
@@ -10793,8 +10797,8 @@ async fn compat_shims_and_keys_toggle_dynamically_across_cutover_and_rollback() 
             .unwrap();
         assert_eq!(
             r.status(),
-            StatusCode::NOT_FOUND,
-            "{uri} must 404 before cutover"
+            expected,
+            "{uri} must return {expected} before cutover"
         );
     }
 
@@ -12233,15 +12237,19 @@ async fn pwa_manifest_serves_without_auth_with_security_headers_and_html_link() 
         assert_eq!(manifest["name"], "Monarr");
         assert_eq!(manifest["short_name"], "Monarr");
         assert_eq!(manifest["start_url"], "/requests");
-        assert_eq!(manifest["scope"], "/");
+        assert_eq!(manifest["scope"], "/requests");
         assert_eq!(manifest["display"], "standalone");
         assert_eq!(manifest["theme_color"], "#0f141e");
         assert_eq!(manifest["background_color"], "#0f141e");
         let icons = manifest["icons"].as_array().expect("manifest icons array");
-        assert_eq!(icons.len(), 1);
-        assert_eq!(icons[0]["src"], "/favicon.ico");
-        assert_eq!(icons[0]["sizes"], "any");
-        assert_eq!(icons[0]["type"], "image/svg+xml");
+        assert_eq!(icons.len(), 3);
+        assert_eq!(icons[0]["src"], "/requests/icon-192.png");
+        assert_eq!(icons[0]["type"], "image/png");
+        assert_eq!(icons[1]["src"], "/requests/icon-512.png");
+        assert_eq!(icons[1]["type"], "image/png");
+        assert_eq!(icons[2]["src"], "/favicon.ico");
+        assert_eq!(icons[2]["sizes"], "any");
+        assert_eq!(icons[2]["type"], "image/svg+xml");
     };
 
     // 1. Unauthenticated request with configured auth_token succeeds.
@@ -14265,7 +14273,8 @@ async fn w3c_security_headers_enforce_coop_corp_and_validated_host_connect_src()
         .get(header::CONTENT_SECURITY_POLICY)
         .and_then(|v| v.to_str().ok())
         .unwrap();
-    assert!(csp_dom.contains("style-src 'self' 'unsafe-inline'"));
+    assert!(csp_dom.contains("style-src 'self';"));
+    assert!(!csp_dom.contains("'unsafe-inline'"));
     assert!(csp_dom
         .contains("connect-src 'self' ws://monarr.home.arpa:8787 wss://monarr.home.arpa:8787;"));
     assert!(!csp_dom.contains("ws: wss:"));
@@ -14845,7 +14854,7 @@ async fn w2b_auth_rate_limiter_no_public_reset_safe_eviction_and_plex_pin_guards
     );
     assert!(!ctrl.apply_called.load(Ordering::SeqCst));
 
-    // Admin ?apply=true succeeds.
+    // Admin GET ?apply=true is rejected (405 Method Not Allowed; apply must use POST).
     let mut admin_apply = Request::builder()
         .uri("/api/v1/auth/plex/pin/42?apply=true")
         .header(header::AUTHORIZATION, "Bearer good-tok")
@@ -14854,27 +14863,35 @@ async fn w2b_auth_rate_limiter_no_public_reset_safe_eviction_and_plex_pin_guards
     admin_apply.extensions_mut().insert(ConnectInfo(pin_peer));
     assert_eq!(
         app.clone().oneshot(admin_apply).await.unwrap().status(),
-        StatusCode::OK
+        StatusCode::METHOD_NOT_ALLOWED
     );
-    assert!(ctrl.apply_called.load(Ordering::SeqCst));
+    assert!(!ctrl.apply_called.load(Ordering::SeqCst));
 
-    // GET /api/v1/auth/plex/pin/{id} is rate-limited by AuthIpLimiter (429 after 10 attempts).
+    // GET /api/v1/auth/plex/pin/{id} uses dedicated PlexPinPollLimiter (60 polls / 300s per (ip, pin_id)),
+    // allowing 40 polls without locking out and returning 429 once the poll cap is exceeded.
     let spam_peer = SocketAddr::from(([203, 0, 113, 13], 4444));
     let mut got_429 = false;
-    for _ in 0..15 {
+    for i in 0..65 {
         let mut req = Request::builder()
             .uri("/api/v1/auth/plex/pin/99")
             .body(Body::empty())
             .unwrap();
         req.extensions_mut().insert(ConnectInfo(spam_peer));
-        if app.clone().oneshot(req).await.unwrap().status() == StatusCode::TOO_MANY_REQUESTS {
+        let status = app.clone().oneshot(req).await.unwrap().status();
+        if i < 60 {
+            assert_ne!(
+                status,
+                StatusCode::TOO_MANY_REQUESTS,
+                "poll #{i} must not hit 429 prematurely"
+            );
+        } else if status == StatusCode::TOO_MANY_REQUESTS {
             got_429 = true;
             break;
         }
     }
     assert!(
         got_429,
-        "GET /api/v1/auth/plex/pin/{{id}} must enforce AuthIpLimiter"
+        "GET /api/v1/auth/plex/pin/{{id}} must enforce PlexPinPollLimiter after 60 attempts"
     );
 }
 
@@ -15780,6 +15797,9 @@ async fn w2b_transfer_limits_get_returns_unsupported_200_only_when_no_limits_bac
     impl ControlPlane for LimitsProbeControl {
         async fn status_json(&self) -> Result<Value> {
             Ok(json!({ "ok": true }))
+        }
+        async fn seerr_auth_check(&self) -> Result<Value> {
+            Ok(json!({ "users_total": 0, "admins_total": 0, "setup_required": true }))
         }
         async fn list_modules(&self) -> Vec<ModuleDescriptor> {
             vec![]
@@ -18510,4 +18530,256 @@ fn f007_duplicate_catalog_item_policy_error_maps_to_conflict() {
     assert_eq!(crate::middleware::err_status(&err), StatusCode::CONFLICT);
     let other = MonarrError::Policy("forbidden".into());
     assert_eq!(crate::middleware::err_status(&other), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn wave_b_core_web_security_csp_pwa_and_scoring_explain_regressions() {
+    let app = build_router(
+        WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("secret-tok")),
+                auth_bypass_local_lan: false,
+                ..Default::default()
+            },
+            control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+            mcp: None,
+            events: EventBus::default(),
+        },
+        None,
+    );
+
+    // WEB-P1-01: Unauthenticated malformed JSON / wrong Content-Type returns 401 before extractors.
+    for (uri, ct, body) in [
+        ("/api/v1/config", "application/json", "{not-json"),
+        ("/api/v1/transfers", "text/plain", "nope"),
+        ("/api/v1/config", "text/plain", "nope"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, ct)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "{uri} ({ct}) must fail auth before extractor deserialization"
+        );
+    }
+
+    // WEB-P1-05 / UI-21: Strict CSP removes 'unsafe-inline' from style-src; oauth-callback.css is served.
+    assert!(!crate::middleware::CONTENT_SECURITY_POLICY_VALUE.contains("'unsafe-inline'"));
+    assert!(crate::middleware::CONTENT_SECURITY_POLICY_VALUE.contains("style-src 'self'"));
+    let css_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/assets/oauth-callback.css")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(css_resp.status(), StatusCode::OK);
+    assert!(css_resp.headers()[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .contains("text/css"));
+
+    // AS-76: Unauthenticated YouTube OAuth error callback without valid state returns 400 and omits script.
+    let spoof_cb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/youtube/oauth/callback?error=access_denied&error_description=SPOOF")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spoof_cb.status(), StatusCode::BAD_REQUEST);
+    let spoof_html = String::from_utf8_lossy(
+        &axum::body::to_bytes(spoof_cb.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .to_string();
+    assert!(!spoof_html.contains("oauth-callback.js"));
+    assert!(!spoof_html.contains("<style"));
+    assert!(!spoof_html.contains("SPOOF"));
+
+    // UI-28: /requests PWA manifest scope isolation, PNG icons, and service worker headers.
+    let req_manifest = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/requests/manifest.webmanifest")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(req_manifest.status(), StatusCode::OK);
+    let mf: Value = serde_json::from_slice(
+        &axum::body::to_bytes(req_manifest.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mf["scope"], "/requests");
+    assert_eq!(mf["start_url"], "/requests");
+    for icon_uri in [
+        "/requests/icon-192.png",
+        "/requests/icon-512.png",
+        "/requests/apple-touch-icon.png",
+    ] {
+        let icon_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(icon_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(icon_resp.status(), StatusCode::OK);
+        assert_eq!(icon_resp.headers()[header::CONTENT_TYPE], "image/png");
+    }
+    let sw_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/requests/sw.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sw_resp.status(), StatusCode::OK);
+    assert_eq!(sw_resp.headers()["service-worker-allowed"], "/requests");
+
+    // UI-29: Unversioned assets omit 'immutable'; mismatched ?v= omits 'immutable'.
+    for uri in [
+        "/assets/monarr-ui.css",
+        "/assets/monarr-ui.css?v=wrong-etag",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cc = resp.headers()[header::CACHE_CONTROL].to_str().unwrap();
+        assert!(
+            !cc.contains("immutable"),
+            "{uri} must not be immutable: {cc}"
+        );
+    }
+
+    // WEB-P1-08 & COMPAT-P1-02: Redact secrets in json_err, preserve prose in Torznab XML.
+    let err_resp = crate::middleware::json_err(
+        StatusCode::BAD_GATEWAY,
+        "fetch failed https://idx.example/api?apikey=TOPSECRET123",
+    );
+    let err_body = String::from_utf8_lossy(
+        &axum::body::to_bytes(err_resp.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .to_string();
+    assert!(!err_body.contains("TOPSECRET123"));
+    let t_resp = crate::middleware::torznab_xml_unavailable_response(&MonarrError::ModuleDisabled(
+        monarr_core::ModuleId::Indexers,
+    ));
+    let t_body = String::from_utf8_lossy(
+        &axum::body::to_bytes(t_resp.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .to_string();
+    assert!(!t_body.contains("[REDACTED_URL]"));
+    assert!(t_body.to_ascii_lowercase().contains("indexers"));
+
+    // WEB-P2-01: derive_web_principal ignores unrelated sibling cookies.
+    let cfg = WebConfig {
+        auth_token: None,
+        ..Default::default()
+    };
+    let mut h1 = HeaderMap::new();
+    h1.insert(
+        crate::auth::INTERNAL_SESSION_AUTH_HEADER,
+        header::HeaderValue::from_str(crate::auth::SESSION_AUTH_NONCE.as_str()).unwrap(),
+    );
+    h1.insert(
+        header::COOKIE,
+        header::HeaderValue::from_static("monarr_session=sess123; monarr_play=old"),
+    );
+    let mut h2 = h1.clone();
+    h2.insert(
+        header::COOKIE,
+        header::HeaderValue::from_static("monarr_session=sess123; monarr_play=new"),
+    );
+    assert_eq!(
+        crate::handlers_transfers::derive_web_principal(&cfg, &h1),
+        crate::handlers_transfers::derive_web_principal(&cfg, &h2)
+    );
+
+    // WEB-P2-02: api_tv_alerts_clear rejects '.' / '..' / 'a..b'.
+    for bad in ["..", "a..b"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/tv-alerts/{bad}/clear"))
+                    .header(header::AUTHORIZATION, "Bearer secret-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "bad id {bad:?}");
+    }
+
+    // WEB-P2-05: Malformed IPv6 Host header [::1]evil.com is rejected.
+    let mut bad_host = Request::builder()
+        .uri("/api/v1/health")
+        .header(header::HOST, "[::1]evil.com")
+        .body(Body::empty())
+        .unwrap();
+    bad_host
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+    let bh_resp = app.clone().oneshot(bad_host).await.unwrap();
+    assert_eq!(bh_resp.status(), StatusCode::FORBIDDEN);
+
+    // AS-43: /api/v1/scoring/explain supports Music/Books/Comics/Manga via Catalog context.
+    let explain = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/scoring/explain?kind=music&profile=lossless-flac&title=Pink+Floyd+-+Dark+Side+FLAC")
+                .header(header::AUTHORIZATION, "Bearer secret-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(explain.status(), StatusCode::OK);
+    let ej: Value = serde_json::from_slice(
+        &axum::body::to_bytes(explain.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ej["simulation"]["kind"], "music");
+    assert_eq!(ej["simulation"]["format"], "flac");
+    assert_eq!(ej["decision"]["approved"], true);
 }

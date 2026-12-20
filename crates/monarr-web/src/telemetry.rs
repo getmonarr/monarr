@@ -4,6 +4,7 @@ use crate::arr_compat;
 use crate::assistant_proxy::{assistant_json_post, resolved_assistant_url};
 use crate::middleware::{
     check_auth, check_ws_query_token, has_proxy_forwarding_header, is_local_lan_ip, json_err,
+    EffectiveWebConfig,
 };
 use crate::seerr_compat;
 use crate::ws::MAX_CONCURRENT_WS_CONNECTIONS;
@@ -1443,6 +1444,11 @@ pub(crate) async fn web_telemetry_middleware(
     let is_internal_ui = norm_path == "/"
         || norm_path == "/favicon.ico"
         || norm_path == "/manifest.webmanifest"
+        || norm_path == "/requests/manifest.webmanifest"
+        || norm_path == "/requests/sw.js"
+        || norm_path == "/requests/icon-192.png"
+        || norm_path == "/requests/icon-512.png"
+        || norm_path == "/requests/apple-touch-icon.png"
         || norm_path.starts_with("/assets/");
     let live_snapshot = if let Some(ref live) = live_web_cfg {
         Some(live.read().await.clone())
@@ -1558,18 +1564,23 @@ pub(crate) async fn api_web_errors_list(
 pub(crate) async fn api_web_errors_config(
     State(st): State<WebAppState>,
     Extension(tel): Extension<Arc<WebTelemetryState>>,
+    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
     headers: HeaderMap,
     Json(body): Json<ErrorConfigBody>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
+    let eff_cfg = eff_cfg_ext
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    if !check_auth(eff_cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     tel.auto_remediate_enabled
         .store(body.auto_remediate_enabled, Ordering::Relaxed);
-    if st.cfg.assistant_native_incidents {
+    if eff_cfg.assistant_native_incidents {
         return Json(tel.errors_snapshot()).into_response();
     }
-    let url = format!("{}/v1/config", resolved_assistant_url(&st.cfg));
+    let url = format!("{}/v1/config", resolved_assistant_url(eff_cfg));
     let enabled = body.auto_remediate_enabled;
     tokio::spawn(async move {
         let _ = assistant_json_post(url, json!({ "auto_triage_enabled": enabled }), 5).await;

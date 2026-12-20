@@ -227,7 +227,10 @@ fn clean_opt_str(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn validate_safe_rel_or_abs_path(raw: &str, field: &str) -> std::result::Result<String, Response> {
+pub(crate) fn validate_safe_rel_or_abs_path(
+    raw: &str,
+    field: &str,
+) -> std::result::Result<String, Response> {
     if raw.contains('\0') {
         return Err(json_err(
             StatusCode::BAD_REQUEST,
@@ -1061,7 +1064,7 @@ async fn api_qbit_preferences_patch(
         );
     };
     let dry_run = match obj.get("dry_run") {
-        None => false,
+        None => true,
         Some(v) => match v.as_bool() {
             Some(b) => b,
             None => {
@@ -1443,10 +1446,15 @@ async fn api_qbit_rotate_api_key(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let dry_run = payload
-        .get("dry_run")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let dry_run = match payload.get("dry_run") {
+        None => true,
+        Some(v) => match v.as_bool() {
+            Some(b) => b,
+            None => {
+                return json_err(StatusCode::BAD_REQUEST, "'dry_run' must be a boolean");
+            }
+        },
+    };
     if dry_run {
         return Json(json!({
             "instance_id": id,
@@ -1629,7 +1637,7 @@ async fn api_qbit_managed_action(
         }
     }
     let dry_run = match obj.get("dry_run") {
-        None => false,
+        None => true,
         Some(v) => match v.as_bool() {
             Some(b) => b,
             None => {
@@ -1637,6 +1645,10 @@ async fn api_qbit_managed_action(
             }
         },
     };
+    let mut body = body;
+    if let Some(m) = body.as_object_mut() {
+        m.entry("dry_run".to_string()).or_insert(Value::Bool(true));
+    }
     match st.control.qbit_managed_action(&id, body).await {
         Ok(mut v) => {
             if !dry_run && action != "check_upgrade" {

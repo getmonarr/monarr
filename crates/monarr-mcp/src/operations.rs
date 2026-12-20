@@ -599,20 +599,24 @@ impl McpServer {
             let action = format!("operator/{name}/{digest}");
             let message =
                 "Review the operation and exact input before confirming. No operation has run.";
-            if let Some(mut preview) = self
-                .guard_live_mutation(tool, &action, &args, message)
+            match self
+                .guard_live_mutation_outcome(tool, &action, &args, message)
                 .await?
             {
-                preview["operation"] = json!(name);
-                if !review.is_null() {
-                    preview["review"] = self.fence_payload_live(review).await;
+                super::ConfirmOutcome::Preview(mut preview) => {
+                    preview["operation"] = json!(name);
+                    if !review.is_null() {
+                        preview["review"] = self.fence_payload_live(review).await;
+                    }
+                    preview["input_digest"] = json!(digest);
+                    preview["arguments_validated"] = json!(true);
+                    return Ok(preview);
                 }
-                preview["input_digest"] = json!(digest);
-                preview["arguments_validated"] = json!(true);
-                return Ok(preview);
-            }
-            if !args.get("confirm_token").is_some_and(Value::is_string) {
-                return Err(MonarrError::Policy("explicit confirmation required".into()));
+                super::ConfirmOutcome::ConfirmedByToken
+                | super::ConfirmOutcome::ApprovedByPolicyOrRemote => {}
+                super::ConfirmOutcome::ConfirmationDisabled => {
+                    return Err(MonarrError::Policy("explicit confirmation required".into()));
+                }
             }
             self.check_read_only(tool, name).await?;
         }

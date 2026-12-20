@@ -11,7 +11,7 @@ use super::{
     parse_positive_i32_json, reject_detail_query, reject_duplicate_param, WebAppState,
 };
 use axum::body::Bytes;
-use axum::extract::{OriginalUri, Path as AxumPath, State};
+use axum::extract::{Extension, OriginalUri, Path as AxumPath, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -280,13 +280,12 @@ fn require_non_null_array_or_collection(
 }
 
 fn verify_lidarr_endpoint_auth(
-    st: &WebAppState,
+    cfg: &monarr_core::config::WebConfig,
     headers: &HeaderMap,
     raw_query: &str,
     allow_query_apikey: bool,
 ) -> Result<(), Response> {
-    let expected = st
-        .cfg
+    let expected = cfg
         .lidarr_compat_api_key
         .as_ref()
         .filter(|s| !s.expose_secret().trim().is_empty());
@@ -2387,15 +2386,11 @@ pub(super) async fn log_file_read(
     if !canonical.starts_with(&log_dir) {
         return json_err(StatusCode::FORBIDDEN, "log file path escapes log directory");
     }
-    let Ok(raw_bytes) = std::fs::read(&canonical) else {
+    let Ok(raw_bytes) = crate::arr_compat::read_log_tail_bounded(canonical, MAX_LOG_BYTES).await
+    else {
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, "failed to read log file");
     };
-    let slice = if raw_bytes.len() > MAX_LOG_BYTES {
-        &raw_bytes[raw_bytes.len() - MAX_LOG_BYTES..]
-    } else {
-        &raw_bytes[..]
-    };
-    let text = redact_log_text_secrets(&redact_audit_detail(&String::from_utf8_lossy(slice)));
+    let text = redact_log_text_secrets(&redact_audit_detail(&String::from_utf8_lossy(&raw_bytes)));
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -2542,6 +2537,98 @@ async fn config_get_section_by_id(
     }
 }
 
+fn is_forbidden_music_root(path: &Path, data_dir: Option<&Path>) -> bool {
+    if path == Path::new("/") {
+        return true;
+    }
+    for prefix in ["/etc", "/proc", "/sys", "/dev", "/root"] {
+        if path.starts_with(prefix) {
+            return true;
+        }
+    }
+    if let Some(dd) = data_dir {
+        if path.starts_with(dd) || dd.starts_with(path) {
+            return true;
+        }
+    }
+    false
+}
+
+fn canonicalize_music_path_or_ancestor(path: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return c;
+    }
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(mut base) = std::fs::canonicalize(parent) {
+            for part in suffix.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+pub(super) fn ensure_music_root_confined(
+    clean_path: &str,
+    cfg_val: &Value,
+) -> Result<(), Response> {
+    let data_dir = cfg_val
+        .pointer("/general/data_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| canonicalize_music_path_or_ancestor(Path::new(s)));
+    let candidate = canonicalize_music_path_or_ancestor(Path::new(clean_path));
+    if is_forbidden_music_root(Path::new(clean_path), data_dir.as_deref())
+        || is_forbidden_music_root(&candidate, data_dir.as_deref())
+    {
+        return Err(json_err(
+            StatusCode::FORBIDDEN,
+            "music rootfolder path is forbidden",
+        ));
+    }
+    let mut allowed = Vec::new();
+    for ptr in ["/storage/media_roots", "/storage/download_roots"] {
+        if let Some(arr) = cfg_val.pointer(ptr).and_then(Value::as_array) {
+            for p in arr.iter().filter_map(Value::as_str) {
+                let t = p.trim();
+                if !t.is_empty() {
+                    let c = canonicalize_music_path_or_ancestor(Path::new(t));
+                    if !is_forbidden_music_root(&c, data_dir.as_deref()) {
+                        allowed.push(c);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(music_root) = cfg_val
+        .pointer("/media/music_root")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let c = canonicalize_music_path_or_ancestor(Path::new(music_root));
+        if !is_forbidden_music_root(&c, data_dir.as_deref()) {
+            allowed.push(c);
+        }
+    }
+    if allowed.is_empty() || !allowed.iter().any(|r| candidate.starts_with(r)) {
+        return Err(json_err(
+            StatusCode::FORBIDDEN,
+            "music rootfolder path must reside within configured media or download roots",
+        ));
+    }
+    Ok(())
+}
+
 async fn config_put_section_by_id(
     st: &WebAppState,
     section: &str,
@@ -2576,9 +2663,10 @@ async fn config_put_section_by_id(
     };
 
     // Preflight read of current config BEFORE any write (0 mutations on read/shape error).
-    if let Err(resp) = load_validated_config(st).await {
-        return resp;
-    }
+    let cfg_val = match load_validated_config(st).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
 
     if section == "naming" {
         return match st
@@ -2616,6 +2704,9 @@ async fn config_put_section_by_id(
                         Ok(p) => p,
                         Err(resp) => return resp,
                     };
+                    if let Err(resp) = ensure_music_root_confined(&clean, &cfg_val) {
+                        return resp;
+                    }
                     expected_music_root = Some(clean.clone());
                     patch.insert("media".into(), json!({ "music_root": clean }));
                 }
@@ -3131,37 +3222,41 @@ async fn serve_mediacover_scoped(
         .join("mediacover")
         .join(scope_subdir)
         .join(id.to_string());
-    let Ok(canonical_base) = std::fs::canonicalize(&base_dir) else {
-        return json_err(StatusCode::NOT_FOUND, "mediacover asset not found");
-    };
-    let candidate = canonical_base.join(filename);
-    let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
-        return json_err(StatusCode::NOT_FOUND, "mediacover asset not found");
-    };
-    if !meta.file_type().is_file() {
-        return json_err(
-            StatusCode::FORBIDDEN,
-            "mediacover asset must be a regular file",
-        );
-    }
-    let Ok(canonical) = std::fs::canonicalize(&candidate) else {
-        return json_err(StatusCode::NOT_FOUND, "mediacover asset not found");
-    };
-    if !canonical.starts_with(&canonical_base) {
-        return json_err(
-            StatusCode::FORBIDDEN,
-            "mediacover asset path escapes confined directory",
-        );
-    }
+    let filename_owned = filename.to_string();
     const MAX_COVER_BYTES: u64 = 16 * 1024 * 1024;
-    if meta.len() > MAX_COVER_BYTES {
-        return json_err(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "mediacover asset exceeds limit",
-        );
-    }
-    match std::fs::read(&canonical) {
-        Ok(bytes) => (
+    let read_res =
+        tokio::task::spawn_blocking(move || -> Result<Vec<u8>, (StatusCode, &'static str)> {
+            let canonical_base = std::fs::canonicalize(&base_dir)
+                .map_err(|_| (StatusCode::NOT_FOUND, "mediacover asset not found"))?;
+            let candidate = canonical_base.join(&filename_owned);
+            let meta = std::fs::symlink_metadata(&candidate)
+                .map_err(|_| (StatusCode::NOT_FOUND, "mediacover asset not found"))?;
+            if !meta.file_type().is_file() {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "mediacover asset must be a regular file",
+                ));
+            }
+            let canonical = std::fs::canonicalize(&candidate)
+                .map_err(|_| (StatusCode::NOT_FOUND, "mediacover asset not found"))?;
+            if !canonical.starts_with(&canonical_base) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "mediacover asset path escapes confined directory",
+                ));
+            }
+            if meta.len() > MAX_COVER_BYTES {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "mediacover asset exceeds limit",
+                ));
+            }
+            std::fs::read(&canonical)
+                .map_err(|_| (StatusCode::NOT_FOUND, "mediacover asset not found"))
+        })
+        .await;
+    match read_res {
+        Ok(Ok(bytes)) => (
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, mime),
@@ -3170,7 +3265,8 @@ async fn serve_mediacover_scoped(
             bytes,
         )
             .into_response(),
-        Err(_) => json_err(StatusCode::NOT_FOUND, "mediacover asset not found"),
+        Ok(Err((code, msg))) => json_err(code, msg),
+        Err(_) => json_err(StatusCode::INTERNAL_SERVER_ERROR, "mediacover read failed"),
     }
 }
 
@@ -3213,11 +3309,16 @@ pub(super) async fn ping() -> Response {
 
 pub(super) async fn api_versions(
     State(st): State<WebAppState>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
     headers: HeaderMap,
     uri: OriginalUri,
 ) -> Response {
+    let cfg = live
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
     if let Err(resp) =
-        verify_lidarr_endpoint_auth(&st, &headers, uri.0.query().unwrap_or_default(), false)
+        verify_lidarr_endpoint_auth(cfg, &headers, uri.0.query().unwrap_or_default(), false)
     {
         return resp;
     }
@@ -3245,21 +3346,66 @@ fn escape_ics_text(raw: &str) -> String {
 
 pub(super) async fn calendar_ics(
     State(st): State<WebAppState>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
     headers: HeaderMap,
     uri: OriginalUri,
 ) -> Response {
+    let cfg = live
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
     let raw_query = uri.0.query().unwrap_or_default();
-    if let Err(resp) = verify_lidarr_endpoint_auth(&st, &headers, raw_query, true) {
+    if let Err(resp) = verify_lidarr_endpoint_auth(cfg, &headers, raw_query, true) {
         return resp;
     }
     let mut unmonitored = false;
+    let mut past_days: Option<i64> = None;
+    let mut future_days: Option<i64> = None;
+    let mut tag_filter: Option<std::collections::HashSet<u64>> = None;
     for (k, v) in url::form_urlencoded::parse(raw_query.as_bytes()) {
         match k.as_ref() {
             "unmonitored" => match parse_bool_exact(&v, "unmonitored") {
                 Ok(b) => unmonitored = b,
                 Err(resp) => return resp,
             },
-            "apikey" | "pastDays" | "futureDays" | "tags" => {}
+            "pastDays" => match v.trim().parse::<i64>() {
+                Ok(n) if (0..=3650).contains(&n) => past_days = Some(n),
+                _ => {
+                    return json_err(
+                        StatusCode::BAD_REQUEST,
+                        "pastDays must be an integer between 0 and 3650",
+                    );
+                }
+            },
+            "futureDays" => match v.trim().parse::<i64>() {
+                Ok(n) if (0..=3650).contains(&n) => future_days = Some(n),
+                _ => {
+                    return json_err(
+                        StatusCode::BAD_REQUEST,
+                        "futureDays must be an integer between 0 and 3650",
+                    );
+                }
+            },
+            "tags" => {
+                let mut set = std::collections::HashSet::new();
+                for part in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    match part.parse::<u64>() {
+                        Ok(id) if id > 0 => {
+                            set.insert(id);
+                        }
+                        _ => {
+                            return json_err(
+                                StatusCode::BAD_REQUEST,
+                                "tags must be comma-separated positive integers",
+                            );
+                        }
+                    }
+                }
+                if !set.is_empty() {
+                    tag_filter = Some(set);
+                }
+            }
+            "apikey" => {}
             other => {
                 return json_err(
                     StatusCode::BAD_REQUEST,
@@ -3282,6 +3428,7 @@ pub(super) async fn calendar_ics(
         Err(resp) => return resp,
     };
 
+    let mut artist_tags: HashMap<u64, Vec<u64>> = HashMap::new();
     let artists_by_id: HashMap<u64, String> = artists
         .into_iter()
         .filter_map(|a| {
@@ -3291,11 +3438,17 @@ pub(super) async fn calendar_ics(
                 .and_then(Value::as_str)
                 .unwrap_or("Unknown Artist")
                 .to_string();
+            if let Some(tags) = a.get("tags").and_then(Value::as_array) {
+                artist_tags.insert(id, tags.iter().filter_map(Value::as_u64).collect());
+            }
             Some((id, name))
         })
         .collect();
 
-    let dtstamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let now = Utc::now();
+    let min_dt = past_days.map(|d| now - chrono::Duration::days(d));
+    let max_dt = future_days.map(|d| now + chrono::Duration::days(d));
+    let dtstamp = now.format("%Y%m%dT%H%M%SZ").to_string();
     let mut ics = String::from(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Monarr//Lidarr Compat//EN\r\nCALSCALE:GREGORIAN\r\nX-WR-CALNAME:Monarr Music Schedule\r\n",
     );
@@ -3312,6 +3465,33 @@ pub(super) async fn calendar_ics(
         else {
             continue;
         };
+        if let Some(min) = min_dt {
+            if release_dt < min {
+                continue;
+            }
+        }
+        if let Some(max) = max_dt {
+            if release_dt > max {
+                continue;
+            }
+        }
+        if let Some(ref want_tags) = tag_filter {
+            let aid = album.get("artistId").and_then(Value::as_u64).unwrap_or(0);
+            let album_match = album
+                .get("tags")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_u64)
+                        .any(|t| want_tags.contains(&t))
+                });
+            let artist_match = artist_tags
+                .get(&aid)
+                .is_some_and(|arr| arr.iter().any(|t| want_tags.contains(t)));
+            if !album_match && !artist_match {
+                continue;
+            }
+        }
         let album_id = album.get("id").and_then(Value::as_u64).unwrap_or(0);
         let title = album
             .get("title")
@@ -4052,5 +4232,75 @@ mod tests {
             // Every line must terminate with CRLF (no bare LF).
             assert!(!body.replace("\r\n", "").contains('\n'));
         }
+    }
+
+    #[tokio::test]
+    async fn compat_p1_13_api_versions_and_ics_honor_live_effective_web_config() {
+        let ctrl = Arc::new(HardeningMockControl::new(Ok(json!({}))));
+        let rotated = crate::EffectiveWebConfig(Arc::new(monarr_core::config::WebConfig {
+            enable_lidarr_compat: true,
+            lidarr_compat_api_key: Some(monarr_core::SecretString::new("rotated-live-key")),
+            ..Default::default()
+        }));
+        let app = hardening_router(ctrl, Some("stale-boot-key")).layer(axum::Extension(rotated));
+
+        let old_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api")
+                    .header("x-api-key", "stale-boot-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(old_res.status(), StatusCode::UNAUTHORIZED);
+
+        let new_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api")
+                    .header("x-api-key", "rotated-live-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(new_res.status(), StatusCode::OK);
+
+        let ics_bad_days = app
+            .oneshot(
+                Request::builder()
+                    .uri("/feed/v1/calendar/Lidarr.ics?apikey=rotated-live-key&pastDays=abc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ics_bad_days.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn compat_lidarr_music_root_confinement_blocks_etc_and_data_dir() {
+        let cfg = json!({
+            "general": { "data_dir": "/data/monarr" },
+            "storage": { "media_roots": ["/media/music"] },
+            "media": { "music_root": "/media/music" }
+        });
+        assert!(super::ensure_music_root_confined("/media/music/rock", &cfg).is_ok());
+        assert_eq!(
+            super::ensure_music_root_confined("/etc", &cfg)
+                .unwrap_err()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            super::ensure_music_root_confined("/data/monarr/logs", &cfg)
+                .unwrap_err()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
     }
 }

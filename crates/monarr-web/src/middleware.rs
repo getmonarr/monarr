@@ -92,9 +92,28 @@ pub(crate) fn has_proxy_forwarding_header(headers: &HeaderMap) -> bool {
 fn host_without_port(host_hdr: &str) -> String {
     let trimmed = host_hdr.trim();
     if let Some(rest) = trimmed.strip_prefix('[') {
-        if let Some((ip, _)) = rest.split_once(']') {
-            return ip.to_ascii_lowercase();
+        let Some((ip, after)) = rest.split_once(']') else {
+            return String::new();
+        };
+        if !after.is_empty() {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return String::new();
+            };
+            if port_str.is_empty()
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+                || port_str.parse::<u16>().ok().filter(|&p| p > 0).is_none()
+            {
+                return String::new();
+            }
         }
+        return if ip.parse::<std::net::Ipv6Addr>().is_ok() {
+            ip.to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+    }
+    if trimmed.contains('[') || trimmed.contains(']') {
+        return String::new();
     }
     trimmed.split(':').next().unwrap_or("").to_ascii_lowercase()
 }
@@ -243,27 +262,40 @@ fn parse_host_and_port(host_hdr: &str, default_port: u16) -> Option<(String, u16
     Some((trimmed.to_ascii_lowercase(), default_port))
 }
 
+pub(crate) fn is_trusted_proxy_peer(cfg: &WebConfig, peer_ip: Option<IpAddr>) -> bool {
+    cfg.trusted_proxy_hops > 0
+        && peer_ip.is_some_and(|ip| monarr_core::net::canonicalize_ip(ip).is_loopback())
+}
+
+pub(crate) fn trusted_forwarded_proto(
+    cfg: &WebConfig,
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+) -> Option<&'static str> {
+    if !is_trusted_proxy_peer(cfg, peer_ip) {
+        return None;
+    }
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)?;
+    if proto.eq_ignore_ascii_case("https") {
+        Some("https")
+    } else if proto.eq_ignore_ascii_case("http") {
+        Some("http")
+    } else {
+        None
+    }
+}
+
 fn expected_origin_scheme(
     cfg: &WebConfig,
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
 ) -> &'static str {
-    let trusted_proxy = cfg.trusted_proxy_hops > 0
-        && peer_ip.is_some_and(|ip| monarr_core::net::canonicalize_ip(ip).is_loopback());
-    if trusted_proxy {
-        if let Some(proto) = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(str::trim)
-        {
-            if proto.eq_ignore_ascii_case("https") {
-                return "https";
-            }
-            if proto.eq_ignore_ascii_case("http") {
-                return "http";
-            }
-        }
+    if let Some(proto) = trusted_forwarded_proto(cfg, headers, peer_ip) {
+        return proto;
     }
     if cfg.cookie_secure {
         "https"
@@ -306,10 +338,17 @@ fn is_health_probe_route(method: &axum::http::Method, path: &str) -> bool {
 
 fn is_body_login_route(method: &axum::http::Method, path: &str) -> bool {
     *method == axum::http::Method::POST
-        && matches!(
+        && (matches!(
             path,
-            "/api/v1/auth/login" | "/seerr/api/v1/auth/local" | "/seerr/api/v1/auth/plex"
-        )
+            "/api/v1/auth/login"
+                | "/api/v1/auth/invite/redeem"
+                | "/api/v1/invites/redeem"
+                | "/seerr/api/v1/auth/local"
+                | "/seerr/api/v1/auth/plex"
+                | "/seerr/api/v1/auth/jellyfin"
+                | "/seerr/api/v1/auth/reset-password"
+                | "/sabnzbd/api"
+        ) || path.starts_with("/seerr/api/v1/auth/reset-password/"))
 }
 
 fn request_presented_auth_credential(headers: &HeaderMap, query: Option<&str>) -> bool {
@@ -602,8 +641,9 @@ pub(crate) fn monarr_err_response(e: &MonarrError) -> Response {
                 MonarrError::ModuleUnavailable(raw) => Some(raw.clone()),
                 _ => None,
             });
+        let safe_err = monarr_core::secret::redact_audit_detail(&e.to_string());
         let body = json!({
-            "error": e.to_string(),
+            "error": safe_err,
             "code": code,
             "module": module_str,
             "state": state,
@@ -635,7 +675,7 @@ pub(crate) fn torznab_xml_unavailable_response(e: &MonarrError) -> Response {
         .map(|(_, r)| r)
         .unwrap_or(monarr_core::ModuleUnavailableReason::Disabled);
     let state = reason.as_str();
-    let safe_msg = monarr_core::redact_url_secrets(&e.to_string())
+    let safe_msg = monarr_core::secret::redact_audit_detail(&e.to_string())
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -741,7 +781,7 @@ pub(crate) async fn prowlarr_gate_middleware(
     next.run(req).await
 }
 
-pub(crate) const CONTENT_SECURITY_POLICY_VALUE: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+pub(crate) const CONTENT_SECURITY_POLICY_VALUE: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob: https:; media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
 
 fn parse_validated_csp_host(raw: &str) -> Option<String> {
     if raw.is_empty()
@@ -799,7 +839,7 @@ fn build_csp_header_value(raw_host: Option<&str>, status: StatusCode) -> HeaderV
     if status != StatusCode::FORBIDDEN {
         if let Some(host) = raw_host.and_then(parse_validated_csp_host) {
             let csp = format!(
-                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob:; connect-src 'self' ws://{host} wss://{host}; font-src 'self' data:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob: https:; media-src 'self' blob:; connect-src 'self' ws://{host} wss://{host}; font-src 'self' data:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
             );
             if let Ok(hv) = HeaderValue::from_str(&csp) {
                 return hv;
@@ -985,6 +1025,45 @@ pub(crate) async fn torznab_gate_middleware(
             _ => {}
         }
     }
+    // COMPAT-P1-11: Peek bounded application/x-www-form-urlencoded POST body for apikey
+    // when absent from headers and query string (e.g. /nzbhydra/api, /prowlarr/{id}/api).
+    const MAX_TORZNAB_FORM_PEEK_BYTES: usize = 64 * 1024;
+    let has_header_key = req.headers().get("x-api-key").is_some();
+    if q_apikey.is_none()
+        && !has_header_key
+        && *req.method() == axum::http::Method::POST
+        && req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .map(str::trim)
+            .is_some_and(|ct| ct.eq_ignore_ascii_case("application/x-www-form-urlencoded"))
+    {
+        let (parts, body) = req.into_parts();
+        let bytes = match axum::body::to_bytes(body, MAX_TORZNAB_FORM_PEEK_BYTES).await {
+            Ok(b) => b,
+            Err(_) => {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+                    r#"<error code="201" description="Form body too large"/>"#,
+                )
+                    .into_response();
+            }
+        };
+        let mut form_apikey: Option<String> = None;
+        for (name, value) in url::form_urlencoded::parse(&bytes) {
+            match name.as_ref() {
+                "apikey" if form_apikey.is_none() => form_apikey = Some(value.into_owned()),
+                "walkId" if !has_walk => has_walk = true,
+                "apikey" | "walkId" => ambiguous = true,
+                _ => {}
+            }
+        }
+        q_apikey = form_apikey;
+        req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+    }
     let connect_info = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -1120,11 +1199,22 @@ pub(crate) async fn seerr_compat_gate_middleware(
                 return seerr_compat::unauth_response();
             }
             if !p.is_admin {
+                let is_manager = p.role.eq_ignore_ascii_case("manager");
                 let allowed_route =
                     if let Some(orig) = req.extensions().get::<axum::extract::OriginalUri>() {
-                        auth::seerr_session_read_route(req.method(), orig.0.path(), false)
+                        auth::seerr_session_allowed_route(
+                            req.method(),
+                            orig.0.path(),
+                            false,
+                            is_manager,
+                        )
                     } else {
-                        auth::seerr_session_read_route(req.method(), req.uri().path(), true)
+                        auth::seerr_session_allowed_route(
+                            req.method(),
+                            req.uri().path(),
+                            true,
+                            is_manager,
+                        )
                     };
                 if !allowed_route {
                     return json_err(
@@ -1209,18 +1299,84 @@ fn lidarr_x_api_key_matches(headers: &HeaderMap, expected: &SecretString) -> boo
     !trimmed.is_empty() && SecretString::new(trimmed.to_string()) == *expected
 }
 
+fn is_lidarr_ping_probe(req: &axum::extract::Request) -> bool {
+    if !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
+        return false;
+    }
+    let req_path = req.uri().path();
+    if req_path != "/ping" && req_path != "/lidarr/ping" {
+        return false;
+    }
+    match req.extensions().get::<axum::extract::OriginalUri>() {
+        Some(orig) => matches!(orig.0.path(), "/ping" | "/lidarr/ping"),
+        None => true,
+    }
+}
+
+fn is_lidarr_ical_path(req: &axum::extract::Request) -> bool {
+    *req.method() == axum::http::Method::GET
+        && (req
+            .uri()
+            .path()
+            .eq_ignore_ascii_case("/feed/v1/calendar/Lidarr.ics")
+            || req
+                .uri()
+                .path()
+                .eq_ignore_ascii_case("/lidarr/feed/v1/calendar/Lidarr.ics"))
+}
+
+fn lidarr_query_apikey_matches(query: Option<&str>, expected: &SecretString) -> bool {
+    let Some(q) = query else {
+        return false;
+    };
+    let mut found: Option<String> = None;
+    for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+        let low = k.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "api_key" | "x-api-key" | "token" | "access_token" | "ticket"
+        ) {
+            return false;
+        }
+        if low == "apikey" {
+            if found.is_some() {
+                return false;
+            }
+            found = Some(v.into_owned());
+        }
+    }
+    found.is_some_and(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty() && SecretString::new(trimmed.to_string()) == *expected
+    })
+}
+
 pub(crate) async fn lidarr_compat_gate_middleware(
     State(gate): State<CompatRouterGateState>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: Next,
 ) -> Response {
     let live_cfg = gate.resolve_web_config().await;
     if !live_cfg.enable_lidarr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let authorized = valid_lidarr_compat_key(&live_cfg.lidarr_compat_api_key)
-        .filter(|_| !has_query_credentials(req.uri().query()))
-        .is_some_and(|expected| lidarr_x_api_key_matches(req.headers(), &expected));
+    if is_lidarr_ping_probe(&req) {
+        return next.run(req).await;
+    }
+    let is_ical = is_lidarr_ical_path(&req);
+    let authorized =
+        valid_lidarr_compat_key(&live_cfg.lidarr_compat_api_key).is_some_and(|expected| {
+            let has_q_creds = has_query_credentials(req.uri().query());
+            if is_ical && has_q_creds {
+                !req.headers().contains_key("x-api-key")
+                    && lidarr_query_apikey_matches(req.uri().query(), &expected)
+            } else {
+                !has_q_creds && lidarr_x_api_key_matches(req.headers(), &expected)
+            }
+        });
     if !authorized {
         return (
             StatusCode::UNAUTHORIZED,
@@ -1228,6 +1384,8 @@ pub(crate) async fn lidarr_compat_gate_middleware(
         )
             .into_response();
     }
+    req.extensions_mut()
+        .insert(EffectiveWebConfig(Arc::new(live_cfg.clone())));
     let path = req.uri().path();
     let is_command_collection = path == "/api/v1/command";
     let is_command_path = is_command_collection || path.starts_with("/api/v1/command/");
@@ -1264,7 +1422,7 @@ pub(crate) async fn lidarr_compat_gate_middleware(
 }
 
 pub(crate) fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
-    let msg = msg.into();
+    let msg = monarr_core::secret::redact_audit_detail(&msg.into());
     let lower = msg.to_ascii_lowercase();
     let is_module_disabled = status == StatusCode::SERVICE_UNAVAILABLE
         && (lower.contains("disabled or unavailable")
@@ -1540,6 +1698,10 @@ mod tests {
             )
             .route("/api/v1/request/count", get(|| async { "ok" }))
             .route("/api/v1/request/{id}", get(|| async { "ok" }))
+            .route(
+                "/api/v1/request/{id}/approve",
+                axum::routing::post(|| async { "ok" }),
+            )
             .route("/api/v1/status", get(|| async { "ok" }))
             .route("/api/v1/settings/public", get(|| async { "ok" }))
             .route("/api/v1/auth/local", axum::routing::post(|| async { "ok" }))
@@ -1642,8 +1804,13 @@ mod tests {
                 (Method::GET, "/seerr/api/v1/request", StatusCode::OK),
                 (Method::GET, "/seerr/api/v1/request/count", StatusCode::OK),
                 (Method::GET, "/seerr/api/v1/request/req-1", StatusCode::OK),
-                (Method::POST, "/seerr/api/v1/request", write_or_status),
-                (Method::GET, "/seerr/api/v1/status", write_or_status),
+                (Method::POST, "/seerr/api/v1/request", StatusCode::OK),
+                (
+                    Method::POST,
+                    "/seerr/api/v1/request/req-1/approve",
+                    write_or_status,
+                ),
+                (Method::GET, "/seerr/api/v1/status", StatusCode::OK),
             ] {
                 let resp = app
                     .clone()

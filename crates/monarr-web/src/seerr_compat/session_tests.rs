@@ -467,19 +467,19 @@ async fn p08e_feature_gates_admin_static_key_and_post_denial() {
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
-    // Enabled service + portal: unsafe POST denied for session, admin static key still works globally.
+    // Enabled service + portal: self-scoped POST /request is allowed for sessions, while admin approve stays denied.
     let app = full_app(ctrl.clone(), true, true);
     let (s, _) = send(
         &app,
         "POST",
-        "/seerr/api/v1/request",
+        "/seerr/api/v1/request/req-1/approve",
         &[("Cookie", "monarr_session=sess-alice")],
-        Some(json!({ "mediaType": "movie", "mediaId": 550 })),
+        None,
     )
     .await;
     assert!(
         matches!(s, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
-        "session POST must be denied, got {s}"
+        "session approve POST must be denied, got {s}"
     );
     assert!(ctrl.submitted.lock().unwrap().is_empty());
 
@@ -505,4 +505,426 @@ async fn p08e_feature_gates_admin_static_key_and_post_denial() {
     assert_eq!(s, StatusCode::OK, "{admin_count}");
     assert_eq!(admin_count["total"], 3);
     assert_eq!(ctrl.global_calls.load(Ordering::SeqCst), 2);
+}
+
+struct SecurityFixTestControl {
+    auth_local_calls: AtomicUsize,
+    list_users_calls: AtomicUsize,
+    logout_tokens: Mutex<Vec<String>>,
+    plex_response: Mutex<Value>,
+    blocklist: Mutex<Vec<Value>>,
+    issues: Mutex<Vec<Value>>,
+}
+
+impl SecurityFixTestControl {
+    fn new() -> Self {
+        Self {
+            auth_local_calls: AtomicUsize::new(0),
+            list_users_calls: AtomicUsize::new(0),
+            logout_tokens: Mutex::new(Vec::new()),
+            plex_response: Mutex::new(
+                json!({ "user": { "id": "uid-alice", "username": "alice" } }),
+            ),
+            blocklist: Mutex::new(vec![
+                json!({ "tmdbId": 10, "mediaType": "movie", "title": "Standalone Ten" }),
+                json!({ "tmdbId": 10, "mediaType": "movie", "title": "collection:10" }),
+                json!({ "tmdbId": 11, "mediaType": "movie", "title": "collection:10:Part Two" }),
+            ]),
+            issues: Mutex::new(vec![
+                json!({
+                    "id": "iss-alice",
+                    "kind": "movie",
+                    "tmdb_id": 550,
+                    "issue_type": "video",
+                    "status": "open",
+                    "message": "alice issue",
+                    "reported_by_user_id": "uid-alice",
+                    "created_at": "2026-12-10T00:00:00Z",
+                    "updated_at": "2026-12-10T00:00:00Z"
+                }),
+                json!({
+                    "id": "iss-bob",
+                    "kind": "movie",
+                    "tmdb_id": 603,
+                    "issue_type": "audio",
+                    "status": "resolved",
+                    "message": "bob issue",
+                    "reported_by_user_id": "uid-bob",
+                    "created_at": "2026-12-10T01:00:00Z",
+                    "updated_at": "2026-12-10T01:00:00Z"
+                }),
+            ]),
+        }
+    }
+}
+
+#[async_trait]
+impl ControlPlane for SecurityFixTestControl {
+    async fn status_json(&self) -> Result<Value> {
+        Ok(json!({ "ok": true }))
+    }
+
+    async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+        vec![]
+    }
+
+    async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+        Ok(ModuleDescriptor {
+            id,
+            display_name: "Requests".to_string(),
+            description: "Requests".to_string(),
+            compiled: true,
+            enabled,
+            state: ModuleState::Running,
+            last_error: None,
+        })
+    }
+
+    async fn get_redacted_config(&self) -> Result<Value> {
+        Ok(json!({}))
+    }
+
+    async fn patch_config(&self, patch: Value) -> Result<Value> {
+        Ok(patch)
+    }
+
+    async fn seerr_authenticate_local(&self, username: &str, password: &str) -> Result<Value> {
+        self.auth_local_calls.fetch_add(1, Ordering::SeqCst);
+        if (username == "alice" || username == "alice@example.test") && password == "ValidPass123!"
+        {
+            Ok(json!({
+                "token": "sess-temp-1",
+                "user": {
+                    "id": "uid-alice",
+                    "username": "alice",
+                    "email": "alice@example.test",
+                    "permissions": 1,
+                    "created_at": "2026-12-10T00:00:00Z",
+                    "updated_at": "2026-12-10T00:00:00Z"
+                }
+            }))
+        } else {
+            Err(MonarrError::Policy("invalid credentials".into()))
+        }
+    }
+
+    async fn seerr_authenticate_plex(&self, _req: Value) -> Result<Value> {
+        Ok(self.plex_response.lock().unwrap().clone())
+    }
+
+    async fn seerr_logout_session(&self, token: &str) -> Result<Value> {
+        self.logout_tokens.lock().unwrap().push(token.to_string());
+        Ok(json!({ "revoked": true }))
+    }
+
+    async fn seerr_compat_user_id(&self, user_id: &str) -> Result<u64> {
+        match user_id {
+            "uid-alice" => Ok(42),
+            "uid-bob" => Ok(99),
+            _ => Err(MonarrError::NotFound("user not found".into())),
+        }
+    }
+
+    async fn seerr_list_users(&self) -> Result<Value> {
+        self.list_users_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(json!([
+            {
+                "id": "uid-alice",
+                "username": "alice",
+                "email": "alice@example.test",
+                "permissions": 1,
+                "created_at": "2026-12-10T00:00:00Z",
+                "updated_at": "2026-12-10T00:00:00Z"
+            },
+            {
+                "id": "uid-bob",
+                "username": "bob",
+                "email": "bob@example.test",
+                "permissions": 1,
+                "created_at": "2026-12-10T00:00:00Z",
+                "updated_at": "2026-12-10T00:00:00Z"
+            }
+        ]))
+    }
+
+    async fn seerr_user_quota(&self, user_id: &str) -> Result<Value> {
+        Ok(json!({
+            "user_id": user_id,
+            "movie_used": 1,
+            "movie_limit": 5,
+            "movie_days": 7,
+            "movie_remaining": 4,
+            "tv_used": 0,
+            "tv_limit": 3,
+            "tv_days": 7,
+            "tv_remaining": 3
+        }))
+    }
+
+    async fn seerr_user_settings_update(
+        &self,
+        _user_id: &str,
+        _section: &str,
+        _patch: Value,
+        _is_privileged: bool,
+    ) -> Result<Value> {
+        Ok(json!({ "updated": true }))
+    }
+
+    async fn seerr_blocklist_list(&self) -> Result<Value> {
+        Ok(Value::Array(self.blocklist.lock().unwrap().clone()))
+    }
+
+    async fn seerr_blocklist_remove(
+        &self,
+        tmdb_id: u64,
+        _kind: Option<monarr_core::MediaKind>,
+    ) -> Result<bool> {
+        let mut bl = self.blocklist.lock().unwrap();
+        let before = bl.len();
+        if let Some(pos) = bl.iter().position(|e| {
+            e["tmdbId"].as_u64() == Some(tmdb_id)
+                && e["title"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("collection:"))
+        }) {
+            bl.remove(pos);
+        }
+        Ok(bl.len() < before)
+    }
+
+    async fn seerr_list_issues(&self, _filter: Value) -> Result<Value> {
+        Ok(Value::Array(self.issues.lock().unwrap().clone()))
+    }
+
+    async fn seerr_reopen_issue(&self, issue_id: &str) -> Result<Value> {
+        Ok(json!({
+            "id": issue_id,
+            "kind": "movie",
+            "tmdb_id": 603,
+            "issue_type": "audio",
+            "status": "open",
+            "message": "bob issue",
+            "created_at": "2026-12-10T01:00:00Z",
+            "updated_at": "2026-12-11T00:00:00Z"
+        }))
+    }
+
+    async fn seerr_media_list(&self) -> Result<Value> {
+        Ok(json!([{ "id": "m1", "mediaType": "movie", "tmdbId": 550, "status": 5 }]))
+    }
+
+    async fn seerr_override_rules_list(&self) -> Result<Value> {
+        Ok(json!([]))
+    }
+}
+
+fn direct_security_app(
+    ctrl: Arc<SecurityFixTestControl>,
+    cfg: WebConfig,
+    principal: Option<crate::auth::AuthPrincipal>,
+) -> axum::Router {
+    let st = WebAppState {
+        cfg: cfg.clone(),
+        control: ctrl,
+        mcp: None,
+        events: EventBus::new(8),
+    };
+    super::router()
+        .merge(super::native_requests_extensions_router())
+        .with_state(st)
+        .layer(axum::Extension(principal))
+        .layer(axum::Extension(crate::EffectiveWebConfig(Arc::new(cfg))))
+        .layer(axum::Extension(Arc::new(crate::auth::AuthIpLimiter::new())))
+}
+
+#[tokio::test]
+async fn seerr_security_fixes_sentinel_cookie_rbac_numeric_id_and_issues() {
+    let ctrl = Arc::new(SecurityFixTestControl::new());
+    let cfg_db_only = WebConfig {
+        auth_token: None,
+        seerr_compat_api_key: Some(SecretString::new("seerr-key-123")),
+        enable_seerr_compat: true,
+        enable_requests_portal: true,
+        ..Default::default()
+    };
+
+    // WEB-P0-01: "__plex_pin__" sentinel rejected before hitting ControlPlane.
+    let anon_app = direct_security_app(ctrl.clone(), cfg_db_only.clone(), None);
+    let (s, _) = send(
+        &anon_app,
+        "POST",
+        "/api/v1/auth/local",
+        &[],
+        Some(json!({ "username": "__plex_pin__", "password": "{\"auth_token\":\"evil\"}" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!(ctrl.auth_local_calls.load(Ordering::SeqCst), 0);
+
+    // COMPAT-P1-06: authToken with ';' rejected (400); missing/unsafe server token fails closed (500) with no Set-Cookie.
+    let (s, _) = send(
+        &anon_app,
+        "POST",
+        "/api/v1/auth/plex",
+        &[],
+        Some(json!({ "authToken": "tok;Path=/admin" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    for bad_resp in [
+        json!({ "user": { "id": "uid-alice", "username": "alice" } }),
+        json!({ "token": "bad;Secure", "user": { "id": "uid-alice", "username": "alice" } }),
+    ] {
+        *ctrl.plex_response.lock().unwrap() = bad_resp;
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/plex")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "authToken": "validPlexToken" }).to_string(),
+            ))
+            .unwrap();
+        let resp = anon_app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(resp.headers().get(header::SET_COOKIE).is_none());
+    }
+
+    // COMPAT-P1-07: Under auth_token = None, non-admin session principal is denied (403).
+    let alice = crate::auth::AuthPrincipal {
+        kind: "session".to_string(),
+        user_id: Some("uid-alice".to_string()),
+        username: "alice".to_string(),
+        role: "requester".to_string(),
+        is_admin: false,
+        movie_quota_limit: Some(5),
+        tv_quota_limit: Some(3),
+        raw_user: Some(json!({
+            "id": "uid-alice",
+            "username": "alice",
+            "email": "alice@example.test",
+            "permissions": 1
+        })),
+    };
+    let alice_app = direct_security_app(ctrl.clone(), cfg_db_only.clone(), Some(alice));
+    let (s, _) = send(
+        &alice_app,
+        "GET",
+        "/api/v1/requests/service-defaults",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = send(
+        &alice_app,
+        "DELETE",
+        "/api/v1/requests/media/media-550/files",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // COMPAT-P1-16: Numeric compat_id resolves for self (200), denies cross-user (403) without listing users.
+    let (s, quota) = send(&alice_app, "GET", "/api/v1/user/42/quota", &[], None).await;
+    assert_eq!(s, StatusCode::OK, "{quota}");
+    let (s, _) = send(&alice_app, "GET", "/api/v1/user/99/quota", &[], None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(ctrl.list_users_calls.load(Ordering::SeqCst), 0);
+
+    // COMPAT-P1-05: Password change verifies currentPassword and revokes ephemeral + active tokens.
+    let (s, _) = send(
+        &alice_app,
+        "POST",
+        "/api/v1/user/42/settings/password",
+        &[("Cookie", "monarr_session=active-alice-sess")],
+        Some(json!({ "currentPassword": "ValidPass123!", "newPassword": "NewStrongPass!2026" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let revoked = ctrl.logout_tokens.lock().unwrap().clone();
+    assert!(revoked.iter().any(|t| t == "sess-temp-1"));
+    assert!(revoked.iter().any(|t| t == "active-alice-sess"));
+
+    // AS-61: Alice sees only her own issue and gets 403 on Bob's issue.
+    let (s, issues) = send(&alice_app, "GET", "/api/v1/issue", &[], None).await;
+    assert_eq!(s, StatusCode::OK, "{issues}");
+    assert_eq!(issues["pageInfo"]["results"], json!(1));
+    let (s, _) = send(&alice_app, "GET", "/api/v1/issue/iss-bob", &[], None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // AS-61: Manager can reopen an issue; standalone movie tmdbId=10 survives collection 10 delete.
+    let manager = crate::auth::AuthPrincipal {
+        kind: "session".to_string(),
+        user_id: Some("uid-mgr".to_string()),
+        username: "mgr".to_string(),
+        role: "manager".to_string(),
+        is_admin: false,
+        movie_quota_limit: None,
+        tv_quota_limit: None,
+        raw_user: Some(json!({
+            "id": "uid-mgr",
+            "username": "mgr",
+            "permissions": 1 << 4
+        })),
+    };
+    let mgr_app = direct_security_app(ctrl.clone(), cfg_db_only.clone(), Some(manager));
+    let (s, reopened) = send(&mgr_app, "POST", "/api/v1/issue/iss-bob/open", &[], None).await;
+    assert_eq!(s, StatusCode::OK, "{reopened}");
+    assert_eq!(reopened["status"], json!(1));
+
+    let admin_cfg = WebConfig {
+        auth_token: Some(SecretString::new("admin-tok")),
+        seerr_compat_api_key: Some(SecretString::new("seerr-key-123")),
+        enable_seerr_compat: true,
+        enable_requests_portal: true,
+        ..Default::default()
+    };
+    let admin = crate::auth::AuthPrincipal {
+        kind: "admin_token".to_string(),
+        user_id: None,
+        username: "admin".to_string(),
+        role: "admin".to_string(),
+        is_admin: true,
+        movie_quota_limit: None,
+        tv_quota_limit: None,
+        raw_user: None,
+    };
+    let admin_app = direct_security_app(ctrl.clone(), admin_cfg, Some(admin));
+    let (s, about) = send(
+        &admin_app,
+        "GET",
+        "/api/v1/settings/about",
+        &[("Authorization", "Bearer admin-tok")],
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{about}");
+    assert_eq!(about["totalMediaItems"], json!(1));
+
+    let (s, _) = send(
+        &admin_app,
+        "DELETE",
+        "/api/v1/blocklist/collection/10",
+        &[("Authorization", "Bearer admin-tok")],
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let remaining = ctrl.blocklist.lock().unwrap().clone();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["title"], json!("Standalone Ten"));
+
+    // AS-61: enrich_discover_media_info does not panic on non-object array items.
+    let st_enrich = WebAppState {
+        cfg: WebConfig::default(),
+        control: ctrl.clone(),
+        mcp: None,
+        events: EventBus::new(4),
+    };
+    let mut page = json!({ "results": ["not-an-object", 42, null] });
+    super::v1_extended::enrich_discover_media_info(&st_enrich, &mut page).await;
+    assert_eq!(page["results"].as_array().unwrap().len(), 3);
 }

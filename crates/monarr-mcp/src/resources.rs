@@ -206,11 +206,14 @@ pub async fn read_resource_with_policy(
                 };
                 match control.qbit_instance_diagnose(id).await {
                     Ok(diag) => reports.push(diag),
-                    Err(e) => reports.push(json!({
-                        "instance_id": id,
-                        "status": "critical",
-                        "error": e.to_string(),
-                    })),
+                    Err(e) => {
+                        let safe_err = crate::redact_text_with_qbit_tokens(&e.to_string());
+                        reports.push(json!({
+                            "instance_id": id,
+                            "status": "critical",
+                            "error": safe_err,
+                        }));
+                    }
                 }
             }
             json!({
@@ -256,6 +259,8 @@ pub async fn read_resource_with_policy(
             )));
         }
     };
+    crate::sanitize_restricted_catalog_output(&mut content)?;
+    crate::ensure_observed_at(&mut content);
     let is_untrusted = matches!(
         uri,
         "monarr://transfers"
@@ -265,7 +270,9 @@ pub async fn read_resource_with_policy(
     );
     if is_untrusted {
         content = server.fence_payload_live(content).await;
+        crate::scrub_inline_qbit_tokens_in_value(&mut content);
     } else {
+        crate::scrub_inline_qbit_tokens_in_value(&mut content);
         monarr_core::secret::redact_json_secrets(&mut content);
     }
     let pretty = serde_json::to_string_pretty(&content).unwrap_or_default();
