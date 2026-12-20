@@ -2202,15 +2202,16 @@ mod tests {
                 "expected cli_program={bad_prog:?} to be rejected"
             );
         }
+        // Use `/usr/bin/claude` (non-world-writable 0755 on Linux/macOS); some CI runners make `/usr/local/bin` world-writable.
         let ok_cli = CliCuratorBackend::for_preset(
             "cli",
             &HorizonCuratorConfig {
-                cli_program: Some("/usr/local/bin/claude".into()),
+                cli_program: Some("/usr/bin/claude".into()),
                 ..Default::default()
             },
         )
         .unwrap();
-        assert_eq!(ok_cli.program, "/usr/local/bin/claude");
+        assert_eq!(ok_cli.program, "/usr/bin/claude");
 
         for bad_model in ["sonnet\"; evil=true", "gpt-4\ninjected", "--flag", "a b"] {
             let cfg = HorizonCuratorConfig {

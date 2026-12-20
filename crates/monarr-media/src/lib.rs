@@ -9894,6 +9894,7 @@ mod tests {
         let budget =
             monarr_kernel::ContainerMemoryBudget::from_cgroup_limit(Some(256 * monarr_kernel::MIB));
         let admission = SharedAdmissionController::new(&budget);
+        admission.set_simulated_rss_bytes(Some(16 * monarr_kernel::MIB));
         mgr.set_admission(admission.clone());
 
         let movie_item = mgr

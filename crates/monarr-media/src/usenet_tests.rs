@@ -829,6 +829,7 @@ async fn exercise_pack_recovery(mode: ImportMode, verified_handoff: bool) -> Res
         let budget =
             monarr_kernel::ContainerMemoryBudget::from_cgroup_limit(Some(256 * monarr_kernel::MIB));
         let admission = SharedAdmissionController::new(&budget);
+        admission.set_simulated_rss_bytes(Some(16 * monarr_kernel::MIB));
         reopened.set_admission(admission.clone());
         let held = admission
             .acquire(monarr_kernel::AdmissionKind::UsenetProcessing)

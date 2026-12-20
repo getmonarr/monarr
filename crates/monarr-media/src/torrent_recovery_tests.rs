@@ -786,6 +786,7 @@ async fn cancelled_admission_and_cancelled_receipt_recover_only_observed_effects
     let admission = SharedAdmissionController::new(
         &monarr_kernel::ContainerMemoryBudget::from_cgroup_limit(Some(256 * monarr_kernel::MIB)),
     );
+    admission.set_simulated_rss_bytes(Some(16 * monarr_kernel::MIB));
     manager.set_admission(admission.clone());
     let occupied = admission.acquire_medium().await?;
     let grab = || {
