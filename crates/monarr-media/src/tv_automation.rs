@@ -11701,6 +11701,20 @@ impl MediaManager {
         if !cfg.tv_automation_enabled || self.is_stream_deferred() {
             return NORMAL;
         }
+        // Local evidence is useful even while a remote indexer is cooling down.
+        // Reconcile before selecting targets so existing videos are never retried
+        // merely because the scheduler saw the outage first.
+        if !cfg.tv_automation_dry_run
+            && self
+                .ensure_domain_mutation_allowed(MediaKind::Tv, "reconcile_dated_tv_files")
+                .is_ok()
+        {
+            match self.reconcile_dated_tv_files().await {
+                Ok(0) => {}
+                Ok(updated) => info!(updated, "Reconciled dated TV episode files"),
+                Err(err) => warn!(error = %err, "Dated TV file reconciliation failed"),
+            }
+        }
         let ready = if cfg.tv_automation_dry_run {
             None
         } else {
@@ -11783,6 +11797,36 @@ impl MediaManager {
                     .map_err(db_err)
             })
             .await
+    }
+
+    // A combined broadcast is safe only if the parsed release names exactly two
+    // adjacent episodes matching both resolved IDs, including the queried one.
+    fn explicit_recovery_pair(
+        title: &str,
+        ids: &[String],
+        requested: &CatalogNode,
+        nodes: &[CatalogNode],
+    ) -> bool {
+        if ids.len() != 2 || ids[0] == ids[1] || !ids.contains(&requested.id) {
+            return false;
+        }
+        let parsed = parse_episode_title(title);
+        let ([season], [a, b]) = (
+            parsed.season_numbers.as_slice(),
+            parsed.episode_numbers.as_slice(),
+        ) else {
+            return false;
+        };
+        parsed.release_type == monarr_scoring::ReleaseType::MultiEpisode
+            && a.abs_diff(*b) == 1
+            && [a, b].iter().all(|number| {
+                nodes.iter().any(|n| {
+                    ids.contains(&n.id)
+                        && n.node_kind == CatalogNodeKind::Episode
+                        && n.index_number == Some(*season)
+                        && n.secondary_index == Some(**number)
+                })
+            })
     }
 
     async fn hunt_tv_targets(
@@ -11871,7 +11915,16 @@ impl MediaManager {
         // Give recently aired, still missing episodes their own searches even
         // when older gaps would otherwise group them into a season pack.
         let mut recent = HashSet::new();
-        let recent_since = now - ChronoDuration::hours(48);
+        let priority_window = ChronoDuration::hours(48);
+        let recent_since = now - priority_window;
+        let live_backlog = scope.is_none() && !dry_run;
+        let recoveries = if live_backlog {
+            self.indexers.tv_backlog_recoveries().await?
+        } else {
+            Vec::new()
+        };
+        // Keep eligible pairs together even if one leg has already had a clean miss.
+        let mut recovery_targets = HashMap::new();
         let mut prepared_items = Vec::new();
         for item in items.into_iter().filter(|i| {
             i.monitored
@@ -11917,6 +11970,11 @@ impl MediaManager {
                     if scope.is_some_and(|(_, seasons)| {
                         !node.index_number.is_some_and(|s| seasons.contains(&s))
                     }) {
+                        return None;
+                    }
+                    // A verified date-based file can belong to a sibling catalog
+                    // entry and so be absent from this series' disk snapshots.
+                    if node.domain_meta[crate::dated_tv::KEY].as_str().is_some() {
                         return None;
                     }
                     if reserved.as_ref().is_some_and(|r| r.contains(&node.id)) {
@@ -11975,10 +12033,27 @@ impl MediaManager {
                     {
                         if let Some(s) = node.index_number {
                             *aired_missing_by_season.entry(s).or_default() += 1;
-                            if node
-                                .air_or_release_at
-                                .is_some_and(|air| (recent_since..=now).contains(&air))
+                            let Some(air) = node.air_or_release_at else {
+                                continue;
+                            };
+                            // One make-up lookup if the normal 48-hour priority expired
+                            // while this TV provider was down. Older gaps stay grouped.
+                            if air < recent_since
+                                && !existing_by_node.contains_key(&node.id)
+                                && !queue_by_node.contains_key(&node.id)
                             {
+                                let windows: Vec<_> = recoveries
+                                    .iter()
+                                    .filter(|w| {
+                                        air >= w.failed_at - priority_window
+                                            && air <= w.recovered_at - priority_window
+                                    })
+                                    .collect();
+                                if !windows.is_empty() {
+                                    recovery_targets.insert(node.id.clone(), windows);
+                                }
+                            }
+                            if air >= recent_since || recovery_targets.contains_key(&node.id) {
                                 *recent_by_season.entry(s).or_default() += 1;
                             }
                         }
@@ -11988,9 +12063,10 @@ impl MediaManager {
                     if node.node_kind == CatalogNodeKind::Episode
                         && node.monitored
                         && matches!(node.status, NodeStatus::Wanted | NodeStatus::Missing)
-                        && node
+                        && (node
                             .air_or_release_at
                             .is_some_and(|air| (recent_since..=now).contains(&air))
+                            || recovery_targets.contains_key(&node.id))
                     {
                         let binge_season = node.index_number.is_some_and(|s| {
                             let recent_cnt = recent_by_season.get(&s).copied().unwrap_or(0);
@@ -12061,7 +12137,7 @@ impl MediaManager {
 
         // Prioritize one completely missing season that has never been searched.
         // Keep the cursor for ordinary searches and retries in catalog order.
-        let live_backlog = scope.is_none() && !dry_run;
+        let mut submitted = HashSet::new();
         let history = if live_backlog {
             self.tv_hunt_history().await?
         } else {
@@ -12204,7 +12280,9 @@ impl MediaManager {
                         }
                     }
                     if (scope.is_some() && searched_seasons.contains(&season))
-                        || prep.queue_by_node.keys().any(|id| node_ids.contains(id))
+                        || node_ids
+                            .iter()
+                            .any(|id| submitted.contains(id) || prep.queue_by_node.contains_key(id))
                     {
                         continue;
                     }
@@ -12229,7 +12307,16 @@ impl MediaManager {
                     // A release can be indexed well after airtime. Retry recent
                     // misses within the existing batch and provider budgets.
                     let cooldown = ChronoDuration::hours(if is_recent { 2 } else { 24 });
-                    let cutoff_iso = (now - cooldown).to_rfc3339();
+                    let recovery = recovery_targets.get(&cooldown_key);
+                    // A post-recovery claim already spent the one retry. The same
+                    // atomic timestamp check fences concurrent and restarted workers.
+                    let mut cutoff = now - cooldown;
+                    if let Some(windows) = recovery {
+                        if let Some(at) = windows.iter().map(|w| w.recovered_at).max() {
+                            cutoff = cutoff.min(at - ChronoDuration::nanoseconds(1));
+                        }
+                    }
+                    let cutoff_iso = cutoff.to_rfc3339();
                     // Avoid a write transaction per cooling target on every fast tick.
                     if history.get(&key).is_some_and(|ts| ts > &cutoff_iso) {
                         skipped_cooldown += 1;
@@ -12261,18 +12348,46 @@ impl MediaManager {
                     let mut candidates = Vec::new();
                     let mut any_query_ran = queries.is_empty();
                     let mut last_deferred_msg: Option<String> = None;
-                    for q in &queries {
+                    for (idx, mut q) in queries.into_iter().enumerate() {
+                        if let Some(windows) = recovery {
+                            q.indexer_ids = windows.iter().map(|w| w.indexer_id.clone()).collect();
+                        }
                         let rep = self
                             .indexers
-                            .search_with_intent(q, IndexerSearchIntent::BacklogHunt)
+                            .search_with_intent(&q, IndexerSearchIntent::BacklogHunt)
                             .await;
+                        if recovery.is_some() {
+                            for id in &q.indexer_ids {
+                                let outcome = match rep.errors.get(id) {
+                                    Some(msg) if monarr_indexers::is_permanent_auth_error(msg) => "authentication_failed",
+                                    Some(msg) if crate::sonarr_radarr::catalog_review::is_transient_indexer_deferral_msg(msg) => "deferred",
+                                    Some(_) => "failed",
+                                    None if rep.queried_indexers.contains(id) => "searched",
+                                    None => "skipped",
+                                };
+                                info!(
+                                    node_id = %cooldown_key, indexer = %id, query = idx + 1, outcome,
+                                    results = rep.results.iter().filter(|r| &r.indexer_id == id).count(),
+                                    "TV recovery episode search"
+                                );
+                            }
+                        }
                         let deferred =
                             crate::sonarr_radarr::catalog_review::search_report_deferred_all(
                                 &rep.queried_indexers,
                                 &rep.errors,
                                 rep.results.is_empty(),
                             );
-                        if !deferred {
+                        // A provider that just lost authorization again has not
+                        // returned a miss. Leave this retry available behind its gate.
+                        let auth_blocked = recovery.is_some()
+                            && !rep.queried_indexers.is_empty()
+                            && rep.queried_indexers.iter().all(|id| {
+                                rep.errors.get(id).is_some_and(|msg|
+                                    monarr_indexers::is_permanent_auth_error(msg)
+                                    || crate::sonarr_radarr::catalog_review::is_transient_indexer_deferral_msg(msg))
+                            });
+                        if !deferred && !auth_blocked {
                             any_query_ran = true;
                         } else if last_deferred_msg.is_none() {
                             last_deferred_msg = rep.errors.values().next().cloned();
@@ -12342,12 +12457,40 @@ impl MediaManager {
                         &prep.queue_by_node,
                         false,
                     );
-                    if let Some(best) = decisions.into_iter().find(|d| {
+                    let best = decisions.iter().find(|d| {
                         d.decision.approved
                             && !d.decision.temporarily_rejected
                             && !d.target_node_ids.is_empty()
-                            && d.target_node_ids.iter().all(|id| node_ids.contains(id))
-                    }) {
+                            && !d.target_node_ids.iter().any(|id| submitted.contains(id))
+                            && (d.target_node_ids.iter().all(|id| node_ids.contains(id))
+                                || (recovery.is_some()
+                                    && d.target_node_ids.iter().all(|id| {
+                                        recovery_targets.get(id).is_some_and(|windows| {
+                                            windows
+                                                .iter()
+                                                .any(|w| w.indexer_id == d.candidate.indexer_id)
+                                        })
+                                    })
+                                    && Self::explicit_recovery_pair(
+                                        &d.candidate.title,
+                                        &d.target_node_ids,
+                                        target_node,
+                                        &prep.nodes,
+                                    )))
+                    });
+                    if recovery.is_some() {
+                        let mut reasons = BTreeMap::new();
+                        for d in &decisions {
+                            for rejection in &d.decision.rejections {
+                                *reasons
+                                    .entry(format!("{:?}", rejection.reason))
+                                    .or_insert(0) += 1;
+                            }
+                        }
+                        info!(node_id = %cooldown_key, candidates = candidates.len(),
+                              selected = best.is_some(), rejected = ?reasons, "TV recovery episode decision");
+                    }
+                    if let Some(best) = best {
                         if !dry_run {
                             let eval = score_explanation_from_sonarr_decision(
                                 &best.candidate.title,
@@ -12366,13 +12509,31 @@ impl MediaManager {
                             {
                                 continue;
                             }
+                            if recovery.is_some() {
+                                let fresh = self.db.list_catalog_nodes(&prep.item.id).await?;
+                                if !best.target_node_ids.iter().all(|id| {
+                                    fresh.iter().any(|n| {
+                                        &n.id == id
+                                            && n.monitored
+                                            && matches!(
+                                                n.status,
+                                                NodeStatus::Wanted | NodeStatus::Missing
+                                            )
+                                            && n.domain_meta[crate::dated_tv::KEY]
+                                                .as_str()
+                                                .is_none()
+                                    })
+                                }) {
+                                    continue;
+                                }
+                            }
                             match crate::sonarr_radarr::catalog_review::ACTIVE_GRAB_SEARCH_INTENT
                                 .scope(
                                     IndexerSearchIntent::BacklogHunt,
                                     self.grab_automated_candidate(
                                         guard,
                                         &prep.item.id,
-                                        best.target_node_ids,
+                                        best.target_node_ids.clone(),
                                         &best.candidate,
                                         &eval,
                                         Some(self.media_cfg().tv_download_category),
@@ -12381,6 +12542,7 @@ impl MediaManager {
                                 .await
                             {
                                 Ok(binding) => {
+                                    submitted.extend(binding.node_ids.iter().cloned());
                                     grabbed_count += 1;
                                     info!(
                                         binding_id = %binding.id,
@@ -16790,6 +16952,104 @@ mod tests {
         mgr.tv_backlog_cycle().await;
         assert_eq!(seen.lock().unwrap()[2]["name"], "Season 1");
         assert!(db.get_kv("tv.hunt.false.series:s01").await?.is_some());
+        // Two episodes aged out of the 48h queue while the provider was down.
+        // The other two gaps would normally force a season pack. Persisted
+        // telemetry and claims must work even without an in-memory transition.
+        let episodes: Vec<_> = (21..=24)
+            .map(|n| {
+                json!({
+                    "id": 100+n, "season":5, "number":n, "name":"Episode",
+                    "airstamp": now - ChronoDuration::hours(if n < 23 { 400 } else { 58 }),
+                    "type":"regular"
+                })
+            })
+            .collect();
+        mgr.sync_tv_episodes_from_tvmaze_array(&item, &episodes)
+            .await?;
+        db.with_conn(move |conn| {
+            // E24 had an earlier clean miss. E23's last attempt was an auth failure.
+            Database::record_indexer_event_at(
+                conn,
+                "btn-rpc",
+                2,
+                true,
+                None,
+                Some(0),
+                now - ChronoDuration::hours(52),
+            )?;
+            for (hours, ty, ok) in [(42, 4, false), (15, 4, false), (4, 5, true), (3, 5, true)] {
+                Database::record_indexer_event_at(
+                    conn,
+                    "btn-rpc",
+                    ty,
+                    ok,
+                    None,
+                    None,
+                    now - ChronoDuration::hours(hours),
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO kv_settings(key, value_json, updated_at)
+                 VALUES ('tv.hunt.false.series:s05e23','true',?1),
+                        ('tv.hunt.false.series:s05e24','true',?2)",
+                params![
+                    (now - ChronoDuration::hours(15)).to_rfc3339(),
+                    (now - ChronoDuration::hours(52)).to_rfc3339()
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await?;
+        for n in [23, 24] {
+            let before = seen.lock().unwrap().len();
+            clock.advance_secs(60);
+            mgr.tv_backlog_cycle().await;
+            assert_eq!(seen.lock().unwrap()[before]["name"], format!("S05E{n}"));
+            assert!(db
+                .get_kv(&format!("tv.hunt.false.series:s05e{n}"))
+                .await?
+                .is_some());
+        }
+        // Neither the ordinary two-hour cooldown nor another green probe
+        // earns a second retry after a clean search following recovery.
+        db.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE kv_settings SET updated_at=?1 WHERE key GLOB 'tv.hunt.false.series:s05e*'",
+                params![(now - ChronoDuration::minutes(150)).to_rfc3339()],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Database::record_indexer_event_at(conn, "btn-rpc", 5, true, None, None, now)
+        })
+        .await?;
+        let before = seen.lock().unwrap().len();
+        clock.advance_secs(60);
+        mgr.tv_backlog_cycle().await;
+        assert!(seen.lock().unwrap()[before..]
+            .iter()
+            .all(|q| q["name"] != "S05E23" && q["name"] != "S05E24"));
+
+        let nodes = db.list_catalog_nodes(&item.id).await?;
+        let ep = nodes.iter().find(|n| n.id == "series:s05e23").unwrap();
+        let pair = ["series:s05e23".to_owned(), "series:s05e24".to_owned()];
+        for (release, accept) in [
+            ("S05E23E24", true),
+            ("S05", false),
+            ("S05E22E23", false),
+            ("S05E23E24E25", false),
+            ("S04E23E24", false),
+        ] {
+            assert_eq!(
+                MediaManager::explicit_recovery_pair(
+                    &format!("Example.Series.{release}.720p.WEB-DL"),
+                    &pair,
+                    ep,
+                    &nodes
+                ),
+                accept,
+                "{release}"
+            );
+        }
         server.abort();
         Ok(())
     }

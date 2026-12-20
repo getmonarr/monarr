@@ -56,7 +56,93 @@ fn hourly_usage(raw: Option<String>, now: i64) -> Option<usize> {
     Some(stamps.into_iter().filter(|&t| t > now - 3600).count())
 }
 
+/// A run of failed observations followed by the first recorded success.
+/// A manual reset alone is not evidence that requests can reach the provider.
+pub struct TvBacklogRecovery {
+    pub indexer_id: String,
+    pub failed_at: DateTime<Utc>,
+    pub recovered_at: DateTime<Utc>,
+}
+
 impl IndexerHub {
+    /// Persisted observations let the scheduler catch a recovery across restarts.
+    /// Bound the catch-up to one day after recovery and a week of observations.
+    pub async fn tv_backlog_recoveries(&self) -> Result<Vec<TvBacklogRecovery>> {
+        let providers: Vec<_> = self
+            .indexers
+            .read()
+            .await
+            .iter()
+            .filter(|m| m.tv_hunt_enabled() && m.breaker.check_ready().is_ok())
+            .map(|m| m.cfg.id.clone())
+            .collect();
+        if providers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = self.clock.now_utc();
+        self.db
+            .with_conn(move |conn| {
+                let err = |e: rusqlite::Error| MonarrError::Database(e.to_string());
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT date,event_type,successful FROM indexer_events
+                 WHERE grab_id IS NULL AND indexer_id=?1 AND date BETWEEN ?2 AND ?3
+                 ORDER BY id",
+                    )
+                    .map_err(err)?;
+                let start = (now - chrono::Duration::days(7))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+                let end = now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+                let mut windows = Vec::new();
+                for id in providers {
+                    let mut rows = stmt.query(params![id, start, end]).map_err(err)?;
+                    let mut failure = None;
+                    let mut count = 0;
+                    while let Some(row) = rows.next().map_err(err)? {
+                        if !row.get::<_, bool>(2).map_err(err)? {
+                            // A single authentication rejection opens the circuit immediately.
+                            if failure.is_none() {
+                                failure = row
+                                    .get::<_, String>(0)
+                                    .map_err(err)?
+                                    .parse::<DateTime<Utc>>()
+                                    .ok();
+                            }
+                            count = if row.get::<_, i64>(1).map_err(err)? == 4 {
+                                super::CIRCUIT_FAILURE_THRESHOLD
+                            } else {
+                                count + 1
+                            };
+                            continue;
+                        }
+                        if let Some(failed_at) = failure
+                            .take()
+                            .filter(|_| count >= super::CIRCUIT_FAILURE_THRESHOLD)
+                        {
+                            if let Ok(recovered_at) = row
+                                .get::<_, String>(0)
+                                .map_err(err)?
+                                .parse::<DateTime<Utc>>()
+                            {
+                                if recovered_at > failed_at
+                                    && recovered_at >= now - chrono::Duration::days(1)
+                                {
+                                    windows.push(TvBacklogRecovery {
+                                        indexer_id: id.clone(),
+                                        failed_at,
+                                        recovered_at,
+                                    });
+                                }
+                            }
+                        }
+                        count = 0;
+                    }
+                }
+                Ok(windows)
+            })
+            .await
+    }
+
     /// Explain observed conditions without probing, changing gates or hydrating providers.
     pub async fn diagnose_indexer(&self, id: &str) -> Result<Value> {
         if id.is_empty()
@@ -202,6 +288,47 @@ mod tests {
                 .map_err(|e| MonarrError::Database(e.to_string()))
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn tv_recovery_needs_failure_and_first_success_on_the_same_provider() -> Result<()> {
+        let (hub, clock) = fixture()?;
+        let now = clock.now_utc();
+        let at = move |hours| now - chrono::Duration::hours(hours);
+        hub.db
+            .with_conn(move |conn| {
+                for (id, hours, ty, ok) in [
+                    ("one", 42, 4, false),
+                    ("one", 26, 5, true), // too old
+                    ("one", 20, 2, false),
+                    ("one", 19, 2, true), // transient
+                    ("one", 17, 4, false),
+                    ("other", 16, 5, true),
+                    ("one", 15, 4, false),
+                    ("one", 14, 5, true),
+                    ("one", 13, 5, true),
+                    ("one", 8, 2, false),
+                    ("one", 7, 2, false),
+                    ("one", 6, 2, false),
+                    ("one", 4, 2, true),
+                    ("one", 1, 4, false), // no recovery yet
+                ] {
+                    Database::record_indexer_event_at(conn, id, ty, ok, None, None, at(hours))?;
+                }
+                Ok(())
+            })
+            .await?;
+        let windows = hub.tv_backlog_recoveries().await?;
+        assert_eq!(windows.len(), 2);
+        assert_eq!(
+            (windows[0].failed_at, windows[0].recovered_at),
+            (at(17), at(14))
+        );
+        assert_eq!(
+            (windows[1].failed_at, windows[1].recovered_at),
+            (at(8), at(4))
+        );
+        Ok(())
     }
 
     #[tokio::test]

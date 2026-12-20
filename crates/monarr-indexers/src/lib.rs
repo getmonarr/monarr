@@ -24,6 +24,7 @@ pub mod telemetry;
 pub mod torznab;
 
 pub type IndexerRegistry = IndexerHub;
+pub use diagnosis::TvBacklogRecovery;
 pub use download::{
     DownloadedReleasePayload, TorrentDownloadRequest, DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_DOWNLOAD_TIMEOUT, DEFAULT_MAX_TORRENT_BYTES,
@@ -2320,7 +2321,19 @@ pub(crate) struct ManagedIndexer {
     pub(crate) searchable: bool,
 }
 
+const CIRCUIT_FAILURE_THRESHOLD: u32 = 3;
+
 impl ManagedIndexer {
+    fn tv_hunt_enabled(&self) -> bool {
+        let caps = &self.capabilities;
+        self.cfg.enabled
+            && self.searchable
+            && caps.hunt_enabled
+            && (caps.supported_kinds.is_empty() || caps.supported_kinds.contains(&MediaKind::Tv))
+            && (caps.categories.is_empty()
+                || caps.categories.iter().any(|&c| category_matches(c, 5000)))
+    }
+
     pub(crate) fn gate_core(&self, clock: Arc<dyn IndexerClock>) -> gate::ProviderGateCore {
         gate::ProviderGateCore {
             indexer_id: self.cfg.id.clone(),
@@ -3243,7 +3256,12 @@ impl IndexerHub {
             cfg.burst,
             Arc::clone(clock),
         );
-        let breaker = gate::ClockCircuitBreaker::new_with_clock(3, 30, 3600, Arc::clone(clock));
+        let breaker = gate::ClockCircuitBreaker::new_with_clock(
+            CIRCUIT_FAILURE_THRESHOLD,
+            30,
+            3600,
+            Arc::clone(clock),
+        );
 
         let mut btn_rpc: Option<Arc<btn_rpc::BtnJsonRpcClient>> = None;
         let mut client_enforces_quota = false;
@@ -5206,16 +5224,7 @@ impl IndexerHub {
         self.hydrate_provider_quotas_if_needed().await;
         let gate = {
             let indexers = self.indexers.read().await;
-            let mut tv = indexers.iter().filter(|m| {
-                let caps = &m.capabilities;
-                m.cfg.enabled
-                    && m.searchable
-                    && caps.hunt_enabled
-                    && (caps.supported_kinds.is_empty()
-                        || caps.supported_kinds.contains(&MediaKind::Tv))
-                    && (caps.categories.is_empty()
-                        || caps.categories.iter().any(|&c| category_matches(c, 5000)))
-            });
+            let mut tv = indexers.iter().filter(|m| m.tv_hunt_enabled());
             let provider = tv.next()?;
             if provider.btn_rpc.is_none() || tv.next().is_some() {
                 return None;

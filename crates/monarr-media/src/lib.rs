@@ -5,6 +5,8 @@ tokio::task_local! { pub(crate) static DEFER_TRANSFER_FINISH: (); }
 
 mod catalog_coverage;
 mod catalog_runtime;
+#[cfg(feature = "tv")]
+mod dated_tv;
 pub mod domain_automation;
 pub mod import_arr;
 pub mod metadata;
@@ -269,6 +271,8 @@ pub struct MediaManager {
     storage_download_roots: Arc<std::sync::RwLock<Vec<PathBuf>>>,
     arr_sources: Arc<std::sync::RwLock<Vec<ArrSourceConfig>>>,
     boot_discovered: Arc<AtomicBool>,
+    #[cfg(feature = "tv")]
+    dated_tv_scan: Arc<tokio::sync::Mutex<Option<Instant>>>,
     shared_runtime: Arc<tokio::sync::Mutex<MediaSharedRuntime>>,
     // Serialize completion, blocklist and recovery writes across event and polling paths.
     completion_lock: Arc<tokio::sync::Mutex<()>>,
@@ -421,6 +425,8 @@ impl MediaManager {
             storage_download_roots: Arc::new(std::sync::RwLock::new(Vec::new())),
             arr_sources: Arc::new(std::sync::RwLock::new(arr_sources)),
             boot_discovered: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "tv")]
+            dated_tv_scan: Default::default(),
             shared_runtime: Arc::new(tokio::sync::Mutex::new(MediaSharedRuntime::default())),
             completion_lock: Arc::new(tokio::sync::Mutex::new(())),
             transfer_visibility: Arc::new(tokio::sync::RwLock::new(())),
