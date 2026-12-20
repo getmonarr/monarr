@@ -32,6 +32,8 @@ pub const SESSION_COOKIE_NAME: &str = "monarr_session";
 pub const INTERNAL_SESSION_AUTH_HEADER: &str = "x-monarr-internal-session-ok";
 pub(crate) static SESSION_AUTH_NONCE: LazyLock<String> =
     LazyLock::new(|| uuid::Uuid::new_v4().to_string());
+pub(crate) static PLEX_PIN_INTERNAL_SENTINEL: LazyLock<String> =
+    LazyLock::new(|| format!("__plex_pin_internal_{}__", uuid::Uuid::new_v4().simple()));
 
 /// Return the process-internal session authentication header name and per-boot random nonce
 /// injected by `monarr-web` after verifying admin/session credentials (and stripped on ingress).
@@ -39,9 +41,19 @@ pub fn internal_session_auth_header() -> (&'static str, &'static str) {
     (INTERNAL_SESSION_AUTH_HEADER, SESSION_AUTH_NONCE.as_str())
 }
 
+/// Return the process-internal sentinel passed to `ControlPlane::seerr_authenticate_local`
+/// strictly after `monarr-web` verifies a Plex PIN login callback.
+pub fn internal_plex_pin_sentinel() -> &'static str {
+    PLEX_PIN_INTERNAL_SENTINEL.as_str()
+}
+
 const MAX_AUTH_RATE_LIMIT_IPS: usize = 512;
 const AUTH_RATE_LIMIT_MAX_ATTEMPTS: u32 = 10;
 const AUTH_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(300);
+
+const MAX_PLEX_PIN_POLL_KEYS: usize = 2048;
+const PLEX_PIN_POLL_MAX_ATTEMPTS: u32 = 60;
+const PLEX_PIN_POLL_WINDOW: Duration = Duration::from_secs(300);
 
 pub(crate) const WS_TICKET_TTL_SECS: u64 = 30;
 const MAX_WS_TICKETS: usize = 256;
@@ -470,6 +482,60 @@ pub(crate) fn check_auth_ip_rate_limit(limiter: Option<&AuthIpLimiter>, ip: IpAd
     limiter.unwrap_or(&AUTH_IP_LIMITER).check(ip)
 }
 
+#[derive(Debug)]
+pub(crate) struct PlexPinPollLimiter {
+    entries: Mutex<HashMap<(IpAddr, u64), AuthAttemptBucket>>,
+}
+
+impl PlexPinPollLimiter {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn check(&self, ip: IpAddr, pin_id: u64) -> bool {
+        let now = Instant::now();
+        let key = (ip, pin_id);
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_PLEX_PIN_POLL_KEYS && !guard.contains_key(&key) {
+            guard.retain(|_, b| now.duration_since(b.window_start) < PLEX_PIN_POLL_WINDOW);
+            if guard.len() >= MAX_PLEX_PIN_POLL_KEYS {
+                if let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, b)| b.window_start)
+                    .map(|(k, _)| *k)
+                {
+                    guard.remove(&oldest);
+                }
+            }
+        }
+        let entry = guard.entry(key).or_insert(AuthAttemptBucket {
+            count: 0,
+            window_start: now,
+        });
+        if now.duration_since(entry.window_start) >= PLEX_PIN_POLL_WINDOW {
+            entry.count = 0;
+            entry.window_start = now;
+        }
+        if entry.count >= PLEX_PIN_POLL_MAX_ATTEMPTS {
+            return false;
+        }
+        entry.count += 1;
+        true
+    }
+}
+
+static PLEX_PIN_POLL_LIMITER: LazyLock<PlexPinPollLimiter> = LazyLock::new(PlexPinPollLimiter::new);
+
+pub(crate) fn check_plex_pin_poll_rate_limit(
+    limiter: Option<&PlexPinPollLimiter>,
+    ip: IpAddr,
+    pin_id: u64,
+) -> bool {
+    limiter.unwrap_or(&PLEX_PIN_POLL_LIMITER).check(ip, pin_id)
+}
+
 /// Extract `monarr_session` cookie value from HTTP headers.
 pub fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())?;
@@ -826,6 +892,64 @@ pub(crate) fn has_seerr_api_key_credential(headers: &HeaderMap, query: Option<&s
     })
 }
 
+/// Public unauthenticated Seerr compatibility routes (login, reset-password, public settings, status).
+pub(crate) fn is_public_seerr_compat_route(method: &Method, path: &str, nested: bool) -> bool {
+    let sub = if nested {
+        path.strip_prefix("/seerr").unwrap_or(path)
+    } else {
+        let Some(sub) = path.strip_prefix("/seerr") else {
+            return false;
+        };
+        sub
+    };
+    match *method {
+        Method::GET => matches!(sub, "/api/v1/status" | "/api/v1/settings/public"),
+        Method::POST => {
+            matches!(
+                sub,
+                "/api/v1/auth/local"
+                    | "/api/v1/auth/plex"
+                    | "/api/v1/auth/jellyfin"
+                    | "/api/v1/auth/reset-password"
+            ) || sub
+                .strip_prefix("/api/v1/auth/reset-password/")
+                .is_some_and(|guid| !guid.is_empty() && !guid.contains('/'))
+        }
+        _ => false,
+    }
+}
+
+fn is_media_public_info_route(method: &Method, path: &str) -> bool {
+    matches!(*method, Method::GET | Method::HEAD)
+        && path.eq_ignore_ascii_case("/media/System/Info/Public")
+}
+
+fn has_jellyfin_auth_credential(headers: &HeaderMap, query: Option<&str>) -> bool {
+    for hname in ["x-emby-token", "x-mediabrowser-token"] {
+        if headers
+            .get(hname)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+    }
+    for hname in ["x-emby-authorization", "authorization"] {
+        if let Some(raw) = headers.get(hname).and_then(|v| v.to_str().ok()) {
+            let lower = raw.trim().to_ascii_lowercase();
+            if (lower.starts_with("mediabrowser ") || lower.starts_with("emby "))
+                && lower.contains("token=")
+            {
+                return true;
+            }
+        }
+    }
+    query.is_some_and(|q| {
+        url::form_urlencoded::parse(q.as_bytes())
+            .any(|(k, v)| k.eq_ignore_ascii_case("api_key") && !v.trim().is_empty())
+    })
+}
+
 /// Narrow allowlist for validated user-session GETs on `/seerr/api/v1/auth/me`
 /// and `/seerr/api/v1/request*`.
 ///
@@ -1060,7 +1184,8 @@ fn is_requester_playback_route(method: &Method, path: &str, principal_uid: Optio
             _ => false,
         };
     }
-    if sub == "/System/Info/Public" || sub == "/Items" || sub == "/Items/Resume" {
+    if sub == "/System/Info/Public" || sub == "/Items" || sub == "/Items/Resume" || sub == "/resume"
+    {
         return *method == Method::GET;
     }
     if let Some(rest) = sub.strip_prefix("/Users").and_then(|p| p.strip_prefix('/')) {
@@ -1379,17 +1504,34 @@ pub(crate) async fn session_rbac_middleware(
                     if let Ok(hv) = HeaderValue::from_str(&SESSION_AUTH_NONCE) {
                         req.headers_mut().insert(INTERNAL_SESSION_AUTH_HEADER, hv);
                     }
-                } else if !is_public && !is_self_authed && !is_media_path && !is_livetv_watch_ticket
+                } else if !(is_public
+                    || is_self_authed
+                    || is_media_path
+                    || is_livetv_watch_ticket
+                    || (eff_cfg.enable_seerr_compat
+                        && is_public_seerr_compat_route(&method, &path, false)))
                 {
                     return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
                 }
             }
             Err(e) if e.is_module_unavailable() => {
-                principal = Some(AuthPrincipal::admin_token());
-                if st.cfg.auth_token.as_ref().is_some_and(|t| !t.is_empty()) {
-                    if let Ok(hv) = HeaderValue::from_str(&SESSION_AUTH_NONCE) {
-                        req.headers_mut().insert(INTERNAL_SESSION_AUTH_HEADER, hv);
-                    }
+                tracing::warn!(
+                    error = %e,
+                    path = %path,
+                    "seerr_auth_check module unavailable without web.auth_token; failing closed"
+                );
+                if !(is_public
+                    || is_self_authed
+                    || is_compat_key
+                    || is_media_path
+                    || is_livetv_watch_ticket
+                    || (eff_cfg.enable_seerr_compat
+                        && is_public_seerr_compat_route(&method, &path, false)))
+                {
+                    return json_err(
+                        StatusCode::UNAUTHORIZED,
+                        "authentication required: configure web.auth_token or enable requests module",
+                    );
                 }
             }
             Err(e) => {
@@ -1441,7 +1583,7 @@ pub(crate) async fn session_rbac_middleware(
                 && eff_cfg.enable_seerr_compat
                 && p.user_id.as_deref().is_some_and(|id| !id.trim().is_empty())
                 && !has_seerr_api_key
-                && seerr_session_read_route(&method, &path, false)
+                && (p.is_admin || seerr_session_read_route(&method, &path, false))
         } else {
             let is_manager = p.role.eq_ignore_ascii_case("manager");
             let requester_media_allowed = is_media_path
@@ -1550,6 +1692,21 @@ pub(crate) async fn session_rbac_middleware(
                         return json_err(StatusCode::BAD_REQUEST, "invalid authenticated user id");
                     };
                     req.headers_mut().insert("x-monarr-user", hv);
+                } else if p.is_admin
+                    && matches!(p.kind.as_str(), "admin_token" | "lan_bypass")
+                    && path.starts_with("/media/reader/")
+                {
+                    let admin_uid = if p.kind == "lan_bypass" {
+                        "lan-admin"
+                    } else {
+                        "admin-token"
+                    };
+                    if let Err(resp) = enforce_media_user_binding(req.headers(), admin_uid) {
+                        return resp;
+                    }
+                    req.headers_mut().remove("x-monarr-user");
+                    req.headers_mut()
+                        .insert("x-monarr-user", HeaderValue::from_static(admin_uid));
                 }
             } else if is_file_ticket_only {
                 if let Err(resp) = enforce_media_user_binding(req.headers(), "default") {
@@ -1560,6 +1717,13 @@ pub(crate) async fn session_rbac_middleware(
             if let Ok(hv) = HeaderValue::from_str(&SESSION_AUTH_NONCE) {
                 req.headers_mut().insert(INTERNAL_SESSION_AUTH_HEADER, hv);
             }
+        } else if is_media_public_info_route(&method, &path)
+            || (cookie_tok.is_none()
+                && principal.is_none()
+                && has_jellyfin_auth_credential(req.headers(), req.uri().query()))
+        {
+            // Let MediaServerEngine / jellyfin_livetv_router perform their own fail-closed
+            // Jellyfin/Emby/LiveTV credential verification without internal session bypass.
         } else {
             return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
         }
@@ -1961,6 +2125,9 @@ async fn api_auth_login(
             "username and password are required",
         );
     }
+    if username.starts_with("__") {
+        return json_err(StatusCode::UNAUTHORIZED, "invalid credentials");
+    }
     match st
         .control
         .seerr_authenticate_local(username, &body.password)
@@ -2030,6 +2197,9 @@ async fn api_auth_plex_pin_create(
         .as_ref()
         .map(|Extension(c)| c.0.as_ref())
         .unwrap_or(&st.cfg);
+    if !eff_cfg.enable_requests_portal {
+        return json_err(StatusCode::FORBIDDEN, "requests portal is disabled");
+    }
     let peer_ip = resolve_request_client_ip(
         connect_info.map(|Extension(ConnectInfo(sa))| sa),
         &headers,
@@ -2053,7 +2223,7 @@ struct PlexPinCheckQuery {
 async fn api_auth_plex_pin_check(
     State(st): State<WebAppState>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
-    ip_limiter: Option<Extension<Arc<AuthIpLimiter>>>,
+    pin_limiter: Option<Extension<Arc<PlexPinPollLimiter>>>,
     eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
     Extension(principal): Extension<Option<AuthPrincipal>>,
     headers: HeaderMap,
@@ -2066,23 +2236,33 @@ async fn api_auth_plex_pin_check(
         .unwrap_or(&st.cfg);
     let raw_sa = connect_info.map(|Extension(ConnectInfo(sa))| sa);
     let peer_ip = resolve_request_client_ip(raw_sa, &headers, eff_cfg.trusted_proxy_hops);
-    if !check_auth_ip_rate_limit(ip_limiter.as_ref().map(|Extension(l)| l.as_ref()), peer_ip) {
+    if !check_plex_pin_poll_rate_limit(
+        pin_limiter.as_ref().map(|Extension(l)| l.as_ref()),
+        peer_ip,
+        id,
+    ) {
         return json_err(
             StatusCode::TOO_MANY_REQUESTS,
             "too many plex pin check attempts; try again later",
         );
     }
-    let apply_requested = q.apply.unwrap_or(false);
-    if apply_requested {
+    if q.apply.unwrap_or(false) {
         if let Err(r) = require_admin_with_cfg(eff_cfg, &headers, principal.as_ref()) {
             return r;
         }
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "POST")],
+            Json(json!({
+                "error": "PIN apply is not allowed on GET; use POST /api/v1/plex/auth/pin/{id}/apply"
+            })),
+        )
+            .into_response();
     }
-    let mut pin_val = match st
-        .control
-        .plex_auth_pin_check(id, apply_requested, None)
-        .await
-    {
+    if !eff_cfg.enable_requests_portal {
+        return json_err(StatusCode::FORBIDDEN, "requests portal is disabled");
+    }
+    let mut pin_val = match st.control.plex_auth_pin_check(id, false, None).await {
         Ok(v) => v,
         Err(e) => return monarr_err_response(&e),
     };
@@ -2105,7 +2285,7 @@ async fn api_auth_plex_pin_check(
     }
     match st
         .control
-        .seerr_authenticate_local("__plex_pin__", &pin_token_or_id)
+        .seerr_authenticate_local(internal_plex_pin_sentinel(), &pin_token_or_id)
         .await
     {
         Ok(sess_val) => {
@@ -7961,5 +8141,258 @@ mod tests {
             assert!(!upds[0].3); // alice non-privileged
             assert!(upds[1].3); // admin bearer token privileged
         }
+    }
+
+    #[tokio::test]
+    async fn w1_security_regressions_pin_sentinel_fail_closed_and_media_jellyfin() {
+        use super::{
+            is_requester_playback_route, session_rbac_middleware, INTERNAL_SESSION_AUTH_HEADER,
+        };
+        use axum::extract::ConnectInfo;
+        use axum::routing::get;
+        use axum::Router;
+        use std::net::SocketAddr;
+
+        struct UnavailAuthControl;
+        #[async_trait::async_trait]
+        impl monarr_kernel::ControlPlane for UnavailAuthControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<monarr_core::ModuleDescriptor> {
+                Vec::new()
+            }
+            async fn toggle_module(
+                &self,
+                id: monarr_core::ModuleId,
+                _enabled: bool,
+            ) -> Result<monarr_core::ModuleDescriptor> {
+                Err(MonarrError::ModuleNotCompiled(id))
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn seerr_auth_check(&self) -> Result<Value> {
+                Err(MonarrError::ModuleNotCompiled(
+                    monarr_core::ModuleId::Requests,
+                ))
+            }
+            async fn seerr_authenticate_local(&self, _u: &str, _p: &str) -> Result<Value> {
+                panic!("__plex_pin__ must be rejected before calling seerr_authenticate_local");
+            }
+            async fn plex_auth_pin_check(
+                &self,
+                _pin_id: u64,
+                apply: bool,
+                _server_url: Option<String>,
+            ) -> Result<Value> {
+                assert!(!apply, "GET pin check must never apply mutations");
+                Ok(json!({ "authenticated": false, "servers": [] }))
+            }
+        }
+
+        // 1. WEB-P0-07: ModuleNotCompiled with unset auth_token must fail closed (401), never grant admin.
+        let unauth_app = crate::build_router(
+            WebAppState {
+                cfg: crate::WebConfig {
+                    auth_token: None,
+                    ..Default::default()
+                },
+                control: Arc::new(UnavailAuthControl),
+                mcp: None,
+                events: crate::EventBus::default(),
+            },
+            None,
+        );
+        let resp = unauth_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/config")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. WEB-P0-01: public local login rejects __plex_pin__ sentinel without invoking control plane.
+        let login_resp = unauth_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "username": "__plex_pin__",
+                            "password": "{\"auth_token\":\"evil\"}"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. WEB-P1-03: 40x poll on GET /api/v1/auth/plex/pin/{id} succeeds without hitting 10-req AuthIpLimiter.
+        let peer = SocketAddr::from(([203, 0, 113, 55], 5000));
+        for i in 0..40 {
+            let mut req = Request::builder()
+                .uri("/api/v1/auth/plex/pin/555")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let r = unauth_app.clone().oneshot(req).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "poll {i} must not 429");
+        }
+
+        // 4. MSV-02 / LTV-07: Jellyfin public info, X-Emby-Token pass-through (no internal bypass), and admin reader header.
+        let media_router = Router::new()
+            .route(
+                "/System/Info/Public",
+                get(|req: axum::extract::Request| async move {
+                    if req.headers().contains_key(INTERNAL_SESSION_AUTH_HEADER) {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    } else {
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/Items",
+                get(|req: axum::extract::Request| async move {
+                    if req.headers().contains_key(INTERNAL_SESSION_AUTH_HEADER) {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    } else if req
+                        .headers()
+                        .get("x-emby-token")
+                        .and_then(|v| v.to_str().ok())
+                        == Some("jf-valid")
+                    {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::UNAUTHORIZED
+                    }
+                }),
+            )
+            .route(
+                "/reader/items/1/manifest",
+                get(|req: axum::extract::Request| async move {
+                    if req
+                        .headers()
+                        .get("x-monarr-user")
+                        .and_then(|v| v.to_str().ok())
+                        == Some("admin-token")
+                    {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::UNAUTHORIZED
+                    }
+                }),
+            );
+        let media_app =
+            Router::new()
+                .nest("/media", media_router)
+                .layer(axum::middleware::from_fn_with_state(
+                    WebAppState {
+                        cfg: crate::WebConfig {
+                            auth_token: Some(SecretString::new("adm-secret")),
+                            ..Default::default()
+                        },
+                        control: Arc::new(UnavailAuthControl),
+                        mcp: None,
+                        events: crate::EventBus::default(),
+                    },
+                    session_rbac_middleware,
+                ));
+
+        let pub_info = media_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/media/System/Info/Public")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pub_info.status(), StatusCode::OK);
+
+        let jf_ok = media_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/media/Items")
+                    .header("x-emby-token", "jf-valid")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(jf_ok.status(), StatusCode::OK);
+
+        let jf_bad = media_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/media/Items")
+                    .header("x-emby-token", "jf-wrong")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(jf_bad.status(), StatusCode::UNAUTHORIZED);
+
+        let reader_ok = media_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/media/reader/items/1/manifest")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reader_ok.status(), StatusCode::OK);
+
+        // PLX-02: GET /api/v1/plex/auth/pin/{id}?apply=true returns 405 without mutating.
+        let pin_app = crate::build_router(
+            WebAppState {
+                cfg: crate::WebConfig {
+                    auth_token: Some(SecretString::new("adm-secret")),
+                    ..Default::default()
+                },
+                control: Arc::new(UnavailAuthControl),
+                mcp: None,
+                events: crate::EventBus::default(),
+            },
+            None,
+        );
+        let get_apply = pin_app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/plex/auth/pin/42?apply=true")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_apply.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        // MSV-02: non-admin playback requester may GET /media/resume.
+        assert!(is_requester_playback_route(
+            &Method::GET,
+            "/media/resume",
+            Some("u-1")
+        ));
     }
 }

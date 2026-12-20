@@ -2153,6 +2153,11 @@ pub(crate) async fn api_plex_auth_pin_create(
     json_control_result(st.control.plex_auth_pin_create().await)
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct PlexPinApplyBody {
+    server_url: Option<String>,
+}
+
 pub(crate) async fn api_plex_auth_pin_check(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -2162,11 +2167,66 @@ pub(crate) async fn api_plex_auth_pin_check(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    if q.apply.unwrap_or(false) {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "POST")],
+            Json(json!({
+                "error": "PIN apply is not allowed on GET; use POST /api/v1/plex/auth/pin/{id}/apply"
+            })),
+        )
+            .into_response();
+    }
     json_control_result(
         st.control
-            .plex_auth_pin_check(id, q.apply.unwrap_or(false), q.server_url)
+            .plex_auth_pin_check(id, false, q.server_url)
             .await,
     )
+}
+
+pub(crate) async fn api_plex_auth_pin_apply(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<u64>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let parsed: PlexPinApplyBody = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        PlexPinApplyBody::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")),
+        }
+    };
+    let server_url = match parsed
+        .server_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let Ok(u) = url::Url::parse(raw) else {
+                return json_err(StatusCode::BAD_REQUEST, "invalid plex server_url");
+            };
+            if !matches!(u.scheme(), "http" | "https")
+                || !u.username().is_empty()
+                || u.password().is_some()
+                || u.query().is_some()
+                || u.fragment().is_some()
+            {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "server_url must be http(s) without credentials, query, or fragment",
+                );
+            }
+            Some(raw.to_string())
+        }
+        None => None,
+    };
+    json_control_result(st.control.plex_auth_pin_check(id, true, server_url).await)
 }
 
 pub(crate) async fn api_plex_artwork_signed(

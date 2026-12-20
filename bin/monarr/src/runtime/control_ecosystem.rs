@@ -1357,18 +1357,54 @@ impl MonarrRuntime {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned)
-                    .or_else(|| check.servers.iter().find_map(|s| s.recommended_url.clone()));
-                let machine_id = check
+                    .or_else(|| check.servers.iter().find_map(|s| s.recommended_url.clone()))
+                    .ok_or_else(|| {
+                        MonarrError::Policy("no verified Plex server URL available to apply".into())
+                    })?;
+                let parsed_target = reqwest::Url::parse(&target_url).map_err(|_| {
+                    MonarrError::Policy("selected server_url is not a valid URL".into())
+                })?;
+                if !matches!(parsed_target.scheme(), "http" | "https")
+                    || !parsed_target.username().is_empty()
+                    || parsed_target.password().is_some()
+                    || parsed_target.query().is_some()
+                    || parsed_target.fragment().is_some()
+                {
+                    return Err(MonarrError::Policy(
+                        "selected server_url must be http(s) without credentials, query, or fragment"
+                            .into(),
+                    ));
+                }
+                monarr_kernel::validate_http_url_with_policy(
+                    &target_url,
+                    monarr_kernel::IpScopePolicy::AllowPrivateButBlockMetadata,
+                )
+                .map_err(|e| MonarrError::Policy(format!("selected server_url rejected: {e}")))?;
+                let norm_target = target_url.trim_end_matches('/');
+                let matched_server = check
                     .servers
                     .iter()
                     .find(|s| {
-                        target_url.as_ref().is_some_and(|u| {
-                            s.connections.iter().any(|c| &c.uri == u)
-                                || s.recommended_url.as_ref() == Some(u)
+                        s.connections.iter().any(|c| {
+                            c.uri
+                                .trim_end_matches('/')
+                                .eq_ignore_ascii_case(norm_target)
+                        }) || s.recommended_url.as_deref().is_some_and(|u| {
+                            u.trim_end_matches('/').eq_ignore_ascii_case(norm_target)
                         })
                     })
-                    .or_else(|| check.servers.first())
-                    .map(|s| s.machine_id.clone());
+                    .ok_or_else(|| {
+                        MonarrError::Policy(
+                            "selected server_url is not a verified connection for this Plex account"
+                                .into(),
+                        )
+                    })?;
+                let machine_id = Some(matched_server.machine_id.clone())
+                    .filter(|m| !m.trim().is_empty())
+                    .ok_or_else(|| {
+                        MonarrError::Policy("verified Plex server is missing machine_id".into())
+                    })?;
+                let target_url = Some(norm_target.to_string());
 
                 let hint = mask_secret_hint(secret.expose_secret());
                 let (ciphertext, nonce) = self.vault.seal("plex.token", secret.expose_secret())?;
@@ -1389,9 +1425,7 @@ impl MonarrRuntime {
                     if let Some(ref u) = target_url {
                         cfg.plex.url = Some(u.clone());
                     }
-                    if let Some(ref mid) = machine_id {
-                        cfg.plex.machine_id = Some(mid.clone());
-                    }
+                    cfg.plex.machine_id = Some(machine_id.clone());
                     self.plex.update_config(&cfg);
                     json!({
                         "enabled": cfg.plex.enabled,

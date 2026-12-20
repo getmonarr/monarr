@@ -1034,6 +1034,118 @@ async fn root_folder_get(
     }
 }
 
+fn is_forbidden_root_folder_path(path: &Path, data_dir: Option<&Path>) -> bool {
+    if path.parent().is_none() {
+        return true;
+    }
+    const FORBIDDEN_PREFIXES: &[&str] = &[
+        "/etc", "/proc", "/sys", "/dev", "/root", "/boot", "/usr", "/bin", "/sbin",
+    ];
+    if FORBIDDEN_PREFIXES
+        .iter()
+        .any(|p| path.starts_with(Path::new(p)))
+    {
+        return true;
+    }
+    if let Some(dd) = data_dir {
+        if path.starts_with(dd) {
+            return true;
+        }
+    }
+    false
+}
+
+fn canonicalize_if_possible_or_ancestor(path: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return c;
+    }
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(mut base) = std::fs::canonicalize(parent) {
+            for part in suffix.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+fn ensure_root_folder_confined(
+    clean_path: &str,
+    cfg_val: &Value,
+) -> std::result::Result<(), Response> {
+    let data_dir = cfg_val
+        .pointer("/general/data_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| canonicalize_if_possible_or_ancestor(Path::new(s)));
+    let candidate = canonicalize_if_possible_or_ancestor(Path::new(clean_path));
+    if is_forbidden_root_folder_path(Path::new(clean_path), data_dir.as_deref())
+        || is_forbidden_root_folder_path(&candidate, data_dir.as_deref())
+    {
+        return Err(json_err(
+            StatusCode::FORBIDDEN,
+            "rootfolder path is forbidden",
+        ));
+    }
+    let mut allowed: Vec<PathBuf> = Vec::new();
+    for ptr in [
+        "/media/movie_root",
+        "/media/tv_root",
+        "/media/music_root",
+        "/media/book_root",
+    ] {
+        if let Some(p) = cfg_val
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let c = canonicalize_if_possible_or_ancestor(Path::new(p));
+            if !is_forbidden_root_folder_path(&c, data_dir.as_deref()) {
+                allowed.push(c);
+            }
+        }
+    }
+    for ptr in [
+        "/storage/media_roots",
+        "/storage/download_roots",
+        "/media/movie_extra_roots",
+        "/media/discovery_roots",
+    ] {
+        if let Some(arr) = cfg_val.pointer(ptr).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(p) = item
+                    .as_str()
+                    .or_else(|| item.get("path").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let c = canonicalize_if_possible_or_ancestor(Path::new(p));
+                    if !is_forbidden_root_folder_path(&c, data_dir.as_deref()) {
+                        allowed.push(c);
+                    }
+                }
+            }
+        }
+    }
+    if allowed.is_empty() || !allowed.iter().any(|r| candidate.starts_with(r)) {
+        return Err(json_err(
+            StatusCode::FORBIDDEN,
+            "rootfolder path must reside within configured media or download roots",
+        ));
+    }
+    Ok(())
+}
+
 async fn root_folder_create(
     State(st): State<WebAppState>,
     Extension(cache): Extension<Arc<WebReadCache>>,
@@ -1054,6 +1166,13 @@ async fn root_folder_create(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    let cfg_val = match load_redacted_config_obj(&st).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = ensure_root_folder_confined(&clean_path, &cfg_val) {
+        return resp;
+    }
     let existing = match st.control.radarr_compat_root_folders().await {
         Ok(Value::Array(arr)) => arr,
         Ok(_) => {
@@ -1074,10 +1193,6 @@ async fn root_folder_create(
             format!("rootfolder '{clean_path}' already exists"),
         );
     }
-    let cfg_val = match load_redacted_config_obj(&st).await {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
     let primary_root = match cfg_val.pointer("/media/movie_root") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => {
@@ -7313,6 +7428,7 @@ fn radarr_principal_key(
 
 async fn collect_confined_fs_roots(st: &WebAppState) -> Vec<PathBuf> {
     let mut raw_roots: Vec<String> = Vec::new();
+    let mut data_dir: Option<PathBuf> = None;
     if let Ok(Value::Array(roots)) = st.control.radarr_compat_root_folders().await {
         for r in roots {
             if let Some(p) = r.get("path").and_then(Value::as_str) {
@@ -7321,6 +7437,12 @@ async fn collect_confined_fs_roots(st: &WebAppState) -> Vec<PathBuf> {
         }
     }
     if let Ok(cfg) = st.control.get_redacted_config().await {
+        data_dir = cfg
+            .pointer("/general/data_dir")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| std::fs::canonicalize(s).ok());
         for ptr in [
             "/media/movie_root",
             "/media/tv_root",
@@ -7335,6 +7457,7 @@ async fn collect_confined_fs_roots(st: &WebAppState) -> Vec<PathBuf> {
             "/media/movie_extra_roots",
             "/media/discovery_roots",
             "/storage/download_roots",
+            "/storage/media_roots",
         ] {
             if let Some(arr) = cfg.pointer(ptr).and_then(Value::as_array) {
                 for item in arr {
@@ -7367,7 +7490,10 @@ async fn collect_confined_fs_roots(st: &WebAppState) -> Vec<PathBuf> {
             continue;
         };
         if let Ok(canon) = std::fs::canonicalize(&clean) {
-            if canon.is_dir() && seen.insert(canon.clone()) {
+            if canon.is_dir()
+                && !is_forbidden_root_folder_path(&canon, data_dir.as_deref())
+                && seen.insert(canon.clone())
+            {
                 canonical.push(canon);
             }
         }
@@ -13671,6 +13797,30 @@ mod tests {
             .unwrap();
         assert_eq!(rf_dup.status(), StatusCode::CONFLICT);
 
+        for bad_path in ["/", "/etc", "/tmp/outside-root"] {
+            let rf_escape = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/radarr/api/v3/rootfolder")
+                        .header("x-api-key", "rk-wave1")
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({ "path": bad_path }).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    rf_escape.status(),
+                    StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN
+                ),
+                "rootfolder must reject {bad_path}, got {}",
+                rf_escape.status()
+            );
+        }
+
         let rf_new = app
             .clone()
             .oneshot(
@@ -13680,7 +13830,7 @@ mod tests {
                     .header("x-api-key", "rk-wave1")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        json!({ "path": "/media/movies-remux" }).to_string(),
+                        json!({ "path": "/media/movies/remux" }).to_string(),
                     ))
                     .unwrap(),
             )

@@ -641,6 +641,8 @@ impl ControlPlane for MonarrRuntime {
         self.ensure_mutations_allowed("test_indexer").await?;
         if let Some(row) = self.db.get_native_indexer(id).await? {
             self.validate_indexer_target_url(&row.url, id).await?;
+        } else if let Some(snap) = self.indexers.runtime_indexer_snapshot(id).await {
+            self.validate_indexer_target_url(&snap.cfg.url, id).await?;
         }
         self.indexers.test_indexer(id).await
     }
@@ -657,6 +659,8 @@ impl ControlPlane for MonarrRuntime {
         self.ensure_mutations_allowed("test_indexer").await?;
         if let Some(row) = self.db.get_native_indexer(id).await? {
             self.validate_indexer_target_url(&row.url, id).await?;
+        } else if let Some(snap) = self.indexers.runtime_indexer_snapshot(id).await {
+            self.validate_indexer_target_url(&snap.cfg.url, id).await?;
         }
         self.indexers.test_indexer_if_current(id, revision).await
     }
@@ -670,6 +674,15 @@ impl ControlPlane for MonarrRuntime {
     #[cfg(feature = "indexers")]
     async fn search_indexers(&self, query: SearchQuery) -> Result<Value> {
         self.gate(ModuleId::Indexers)?;
+        for st in self.indexers.list_status().await {
+            if !st.enabled {
+                continue;
+            }
+            if let Some(snap) = self.indexers.runtime_indexer_snapshot(&st.id).await {
+                self.validate_indexer_target_url(&snap.cfg.url, &st.id)
+                    .await?;
+            }
+        }
         let rep = self.indexers.search(&query).await;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
@@ -6193,8 +6206,12 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "requests")]
     async fn seerr_authenticate_local(&self, username: &str, password: &str) -> Result<Value> {
-        if username == "__plex_pin__" {
+        #[cfg(feature = "web")]
+        if username == monarr_web::internal_plex_pin_sentinel() {
             return self.seerr_authenticate_plex_pin(password).await;
+        }
+        if username.starts_with("__") {
+            return Err(MonarrError::Policy("invalid credentials".into()));
         }
         let (user, sess) = self
             .auth_service

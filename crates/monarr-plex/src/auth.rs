@@ -314,14 +314,39 @@ impl PlexAuthClient {
                 .get("productVersion")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
-            let owned = r.get("owned").and_then(Value::as_bool).unwrap_or(true);
+            let owned = match r.get("owned") {
+                Some(Value::Bool(b)) => *b,
+                Some(Value::Number(n)) => n.as_i64() == Some(1),
+                Some(Value::String(s)) => {
+                    let t = s.trim();
+                    t == "1" || t.eq_ignore_ascii_case("true")
+                }
+                _ => false,
+            };
             let mut connections: Vec<PlexConnectionUri> = r
                 .get("connections")
                 .and_then(Value::as_array)
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|c| {
-                            let uri = c.get("uri").and_then(Value::as_str)?.to_string();
+                            let uri = c.get("uri").and_then(Value::as_str)?.trim().to_string();
+                            let parsed = reqwest::Url::parse(&uri).ok()?;
+                            if !matches!(parsed.scheme(), "http" | "https")
+                                || !parsed.username().is_empty()
+                                || parsed.password().is_some()
+                                || parsed.query().is_some()
+                                || parsed.fragment().is_some()
+                            {
+                                return None;
+                            }
+                            if validate_http_url_with_policy(
+                                &uri,
+                                IpScopePolicy::AllowPrivateButBlockMetadata,
+                            )
+                            .is_err()
+                            {
+                                return None;
+                            }
                             let local = c.get("local").and_then(Value::as_bool).unwrap_or(false);
                             let relay = c.get("relay").and_then(Value::as_bool).unwrap_or(false);
                             Some(PlexConnectionUri { uri, local, relay })
@@ -676,5 +701,59 @@ mod tests {
         assert!(!map.contains_key(&0));
         assert!(map.contains_key(&1));
         assert!(map.contains_key(&9999));
+    }
+
+    #[tokio::test]
+    async fn discover_servers_defaults_owned_false_and_filters_unsafe_connections() {
+        let app = Router::new().route(
+            "/api/v2/resources",
+            get(|| async {
+                Json(json!([
+                    { "name": "Missing", "clientIdentifier": "m-missing", "provides": "server", "connections": [] },
+                    { "name": "BoolFalse", "clientIdentifier": "m-bfalse", "provides": "server", "owned": false, "connections": [] },
+                    { "name": "IntZero", "clientIdentifier": "m-izero", "provides": "server", "owned": 0, "connections": [] },
+                    { "name": "StrZero", "clientIdentifier": "m-szero", "provides": "server", "owned": "0", "connections": [] },
+                    { "name": "StrFalse", "clientIdentifier": "m-sfalse", "provides": "server", "owned": "false", "connections": [] },
+                    { "name": "BoolTrue", "clientIdentifier": "m-btrue", "provides": "server", "owned": true, "connections": [
+                        { "uri": "http://169.254.169.254/latest/meta-data", "local": true, "relay": false },
+                        { "uri": "https://user:pass@example.com:32400", "local": false, "relay": false },
+                        { "uri": "https://example.com:32400?token=leak", "local": false, "relay": false },
+                        { "uri": "javascript:alert(1)", "local": false, "relay": false },
+                        { "uri": "https://192-168-1-5.plex.direct:32400", "local": true, "relay": false }
+                    ]},
+                    { "name": "IntOne", "clientIdentifier": "m-ione", "provides": "server", "owned": 1, "connections": [] },
+                    { "name": "StrOne", "clientIdentifier": "m-sone", "provides": "server", "owned": "1", "connections": [] }
+                ]))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let auth = PlexAuthClient::new(Some(&format!("http://{addr}"))).unwrap();
+        let tok = SecretString::new("tok-plx-01");
+        let servers = auth.discover_servers("cid", &tok).await.unwrap();
+        let owned_map: HashMap<&str, bool> = servers
+            .iter()
+            .map(|s| (s.machine_id.as_str(), s.owned))
+            .collect();
+        for k in ["m-missing", "m-bfalse", "m-izero", "m-szero", "m-sfalse"] {
+            assert_eq!(
+                owned_map.get(k),
+                Some(&false),
+                "{k} must default/parse false"
+            );
+        }
+        for k in ["m-btrue", "m-ione", "m-sone"] {
+            assert_eq!(owned_map.get(k), Some(&true), "{k} must parse true");
+        }
+        let btrue = servers.iter().find(|s| s.machine_id == "m-btrue").unwrap();
+        assert_eq!(btrue.connections.len(), 1);
+        assert_eq!(
+            btrue.connections[0].uri,
+            "https://192-168-1-5.plex.direct:32400"
+        );
     }
 }

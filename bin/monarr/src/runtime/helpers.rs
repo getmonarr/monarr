@@ -895,11 +895,43 @@ pub(super) fn is_secret_config_key(key: &str) -> bool {
             | "radarr_compat_api_key"
             | "lidarr_compat_api_key"
             | "seerr_compat_api_key"
+            | "torznab_api_key"
             | "tmdb_api_key"
             | "tvdb_api_key"
             | "opensubtitles_api_key"
+            | "opensubtitles_password"
+            | "subdl_api_key"
             | "plex_token"
+            | "webhook_secret"
+            | "client_secret"
+            | "passkey"
+            | "api_user"
+            | "muddlemail_provision_token"
+            | "secret"
+            | "server_password"
     )
+}
+
+fn is_forbidden_runtime_media_root(path: &std::path::Path, data_dir: &std::path::Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    if path.parent().is_none() {
+        return true;
+    }
+    const FORBIDDEN_PREFIXES: &[&str] = &[
+        "/etc", "/proc", "/sys", "/dev", "/root", "/boot", "/usr", "/bin", "/sbin",
+    ];
+    if FORBIDDEN_PREFIXES
+        .iter()
+        .any(|p| path.starts_with(std::path::Path::new(p)))
+    {
+        return true;
+    }
+    if data_dir.is_absolute() && path.starts_with(data_dir) {
+        return true;
+    }
+    false
 }
 
 pub(crate) fn validate_config_patch_policy(
@@ -908,6 +940,77 @@ pub(crate) fn validate_config_patch_policy(
     _patch: &Value,
 ) -> Result<()> {
     crate::email::validate_mail_overlay(current, candidate)?;
+    if current.horizon.curator.cli_program != candidate.horizon.curator.cli_program
+        || current.horizon.curator.cli_args != candidate.horizon.curator.cli_args
+    {
+        return Err(MonarrError::Policy(
+            "horizon.curator.cli_program and cli_args cannot be changed at runtime; edit monarr.toml and restart"
+                .into(),
+        ));
+    }
+    if current.media.tmdb_base_url != candidate.media.tmdb_base_url {
+        let has_tmdb_key = current
+            .media
+            .tmdb_api_key
+            .as_ref()
+            .is_some_and(|k| !k.is_empty());
+        if has_tmdb_key {
+            return Err(MonarrError::Policy(
+                "cannot change media.tmdb_base_url at runtime while a TMDB API key is configured"
+                    .into(),
+            ));
+        }
+        if let Some(ref raw) = candidate.media.tmdb_base_url {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                monarr_kernel::validate_http_url_with_policy(
+                    trimmed,
+                    monarr_kernel::IpScopePolicy::PublicOnly,
+                )
+                .map_err(|e| MonarrError::Policy(format!("invalid media.tmdb_base_url: {e}")))?;
+            }
+        }
+    }
+    if current.storage.media_roots != candidate.storage.media_roots {
+        for p in &candidate.storage.media_roots {
+            if !current.storage.media_roots.contains(p)
+                && is_forbidden_runtime_media_root(p, &candidate.general.data_dir)
+            {
+                return Err(MonarrError::Policy(format!(
+                    "media root '{}' is forbidden",
+                    p.display()
+                )));
+            }
+        }
+    }
+    if current.media.discovery_roots != candidate.media.discovery_roots {
+        for p in &candidate.media.discovery_roots {
+            if !current.media.discovery_roots.contains(p)
+                && is_forbidden_runtime_media_root(p, &candidate.general.data_dir)
+            {
+                return Err(MonarrError::Policy(format!(
+                    "media discovery root '{}' is forbidden",
+                    p.display()
+                )));
+            }
+        }
+    }
+    if current.media.movie_root != candidate.media.movie_root
+        && is_forbidden_runtime_media_root(&candidate.media.movie_root, &candidate.general.data_dir)
+    {
+        return Err(MonarrError::Policy(format!(
+            "media.movie_root '{}' is forbidden",
+            candidate.media.movie_root.display()
+        )));
+    }
+    if current.media.tv_root != candidate.media.tv_root
+        && is_forbidden_runtime_media_root(&candidate.media.tv_root, &candidate.general.data_dir)
+    {
+        return Err(MonarrError::Policy(format!(
+            "media.tv_root '{}' is forbidden",
+            candidate.media.tv_root.display()
+        )));
+    }
     // Both Plex endpoints can fall back to an existing vault credential. A
     // runtime URL change cannot carry that credential to another server.
     if (current.plex.url != candidate.plex.url
@@ -2251,5 +2354,60 @@ mod tests {
             named.api_key.is_none(),
             "rebound named qBit must never inherit base plaintext api_key"
         );
+    }
+
+    #[test]
+    fn w1_rc02_as07_as08_secret_keys_and_patch_policy() {
+        let patch = json!({
+            "web": { "torznab_api_key": "TZ_SECRET" },
+            "crossseed": { "webhook_secret": "CS_SECRET" },
+            "arr": {
+                "feeds": { "oauth": { "client_secret": "OAUTH_SECRET" } },
+                "notifications": { "channels": [{ "webhook_secret": "NOTIF_SECRET" }] }
+            },
+            "indexers": [{ "passkey": "PK_SECRET", "api_user": "USER_SECRET" }],
+            "email": { "muddlemail_provision_token": "MM_SECRET" }
+        });
+        let sanitized = sanitize_config_patch_for_overlay(&patch).to_string();
+        for needle in [
+            "TZ_SECRET",
+            "CS_SECRET",
+            "OAUTH_SECRET",
+            "NOTIF_SECRET",
+            "PK_SECRET",
+            "USER_SECRET",
+            "MM_SECRET",
+        ] {
+            assert!(
+                !sanitized.contains(needle),
+                "{needle} survived overlay sanitization: {sanitized}"
+            );
+        }
+
+        let base = MonarrConfig::default();
+        let mut cli_prog = base.clone();
+        cli_prog.horizon.curator.cli_program = Some("/tmp/claude".into());
+        assert!(validate_config_patch_policy(&base, &cli_prog, &json!({})).is_err());
+
+        let mut cli_args = base.clone();
+        cli_args.horizon.curator.cli_args = vec!["--dangerously-skip-permissions".into()];
+        assert!(validate_config_patch_policy(&base, &cli_args, &json!({})).is_err());
+
+        let mut with_tmdb = base.clone();
+        with_tmdb.media.tmdb_api_key = Some(SecretString::new("tmdb-live"));
+        let mut rebind_tmdb = with_tmdb.clone();
+        rebind_tmdb.media.tmdb_base_url = Some("https://attacker.example".into());
+        assert!(validate_config_patch_policy(&with_tmdb, &rebind_tmdb, &json!({})).is_err());
+
+        let mut priv_tmdb = base.clone();
+        priv_tmdb.media.tmdb_base_url = Some("http://169.254.169.254".into());
+        assert!(validate_config_patch_policy(&base, &priv_tmdb, &json!({})).is_err());
+
+        let mut bad_root = base.clone();
+        bad_root
+            .storage
+            .media_roots
+            .push(std::path::PathBuf::from("/etc"));
+        assert!(validate_config_patch_policy(&base, &bad_root, &json!({})).is_err());
     }
 }

@@ -360,8 +360,16 @@ async fn api_transfers_batch(
                     return json_err(
                         StatusCode::BAD_REQUEST,
                         format!(
-                            "invalid 'share_limit_action' '{act}'; expected Default, Stop, Remove, RemoveWithContent, or EnableSuperSeeding"
+                            "invalid 'share_limit_action' '{act}'; expected Default, Stop, or EnableSuperSeeding"
                         ),
+                    );
+                }
+                if act.eq_ignore_ascii_case("Remove")
+                    || act.eq_ignore_ascii_case("RemoveWithContent")
+                {
+                    return json_err(
+                        StatusCode::FORBIDDEN,
+                        "share_limit_action 'Remove' and 'RemoveWithContent' are blocked on HTTP transfer endpoints; use Stop or Guardian-reviewed removal",
                     );
                 }
             }
@@ -500,12 +508,20 @@ async fn api_bt_category_upsert(
         None => None,
     };
     let share_limit_action = match clean_opt_str(body.share_limit_action.as_deref()) {
+        Some(a)
+            if a.eq_ignore_ascii_case("Remove") || a.eq_ignore_ascii_case("RemoveWithContent") =>
+        {
+            return json_err(
+                StatusCode::FORBIDDEN,
+                "share_limit_action 'Remove' and 'RemoveWithContent' are blocked on HTTP transfer endpoints; use Stop or Guardian-reviewed removal",
+            );
+        }
         Some(a) if is_valid_share_limit_action(a) => Some(a.to_string()),
         Some(a) => {
             return json_err(
                 StatusCode::BAD_REQUEST,
                 format!(
-                    "invalid 'share_limit_action' '{a}'; expected Default, Stop, Remove, RemoveWithContent, or EnableSuperSeeding"
+                    "invalid 'share_limit_action' '{a}'; expected Default, Stop, or EnableSuperSeeding"
                 ),
             );
         }
@@ -4097,5 +4113,60 @@ mod tests {
         let captured_opts = ctrl.last_add_opts.lock().await.clone().unwrap();
         assert_eq!(captured_opts.share_limits_mode.as_deref(), Some("MatchAll"));
         assert_eq!(captured_opts.forced, Some(true));
+
+        // MCP-P0-01 HTTP counterpart: reject Remove and RemoveWithContent on both batch and category upsert.
+        for bad_action in ["Remove", "RemoveWithContent"] {
+            let batch_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/transfers/batch")
+                        .header(header::AUTHORIZATION, auth)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "hashes": ["h1"],
+                                "action": {
+                                    "action": "set_share_limits",
+                                    "ratio_limit": 0.0,
+                                    "share_limit_action": bad_action
+                                }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                batch_resp.status(),
+                StatusCode::FORBIDDEN,
+                "batch {bad_action}"
+            );
+
+            let cat_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/bt/categories")
+                        .header(header::AUTHORIZATION, auth)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "name": "test-cat",
+                                "save_path": "/downloads/test",
+                                "ratio_limit": 0.0,
+                                "share_limit_action": bad_action
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(cat_resp.status(), StatusCode::FORBIDDEN, "cat {bad_action}");
+        }
     }
 }

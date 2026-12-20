@@ -1110,18 +1110,6 @@ pub(crate) async fn seerr_compat_gate_middleware(
             if !live_cfg.enable_requests_portal {
                 return json_err(StatusCode::FORBIDDEN, "forbidden: requests portal disabled");
             }
-            let allowed_route =
-                if let Some(orig) = req.extensions().get::<axum::extract::OriginalUri>() {
-                    auth::seerr_session_read_route(req.method(), orig.0.path(), false)
-                } else {
-                    auth::seerr_session_read_route(req.method(), req.uri().path(), true)
-                };
-            if !allowed_route {
-                return json_err(
-                    StatusCode::FORBIDDEN,
-                    "forbidden: admin role required for this endpoint",
-                );
-            }
             if auth::has_seerr_api_key_credential(req.headers(), req.uri().query()) {
                 return json_err(
                     StatusCode::FORBIDDEN,
@@ -1130,6 +1118,20 @@ pub(crate) async fn seerr_compat_gate_middleware(
             }
             if p.user_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
                 return seerr_compat::unauth_response();
+            }
+            if !p.is_admin {
+                let allowed_route =
+                    if let Some(orig) = req.extensions().get::<axum::extract::OriginalUri>() {
+                        auth::seerr_session_read_route(req.method(), orig.0.path(), false)
+                    } else {
+                        auth::seerr_session_read_route(req.method(), req.uri().path(), true)
+                    };
+                if !allowed_route {
+                    return json_err(
+                        StatusCode::FORBIDDEN,
+                        "forbidden: admin role required for this endpoint",
+                    );
+                }
             }
             return next.run(req).await;
         }
@@ -1152,6 +1154,14 @@ pub(crate) async fn seerr_compat_gate_middleware(
                 return seerr_compat::unauth_response();
             }
         }
+    }
+    let is_public_seerr = if let Some(orig) = req.extensions().get::<axum::extract::OriginalUri>() {
+        auth::is_public_seerr_compat_route(req.method(), orig.0.path(), false)
+    } else {
+        auth::is_public_seerr_compat_route(req.method(), req.uri().path(), true)
+    };
+    if is_public_seerr {
+        return next.run(req).await;
     }
     let q_apikey = req.uri().query().and_then(|q| {
         url::form_urlencoded::parse(q.as_bytes())
@@ -1531,6 +1541,17 @@ mod tests {
             .route("/api/v1/request/count", get(|| async { "ok" }))
             .route("/api/v1/request/{id}", get(|| async { "ok" }))
             .route("/api/v1/status", get(|| async { "ok" }))
+            .route("/api/v1/settings/public", get(|| async { "ok" }))
+            .route("/api/v1/auth/local", axum::routing::post(|| async { "ok" }))
+            .route("/api/v1/auth/plex", axum::routing::post(|| async { "ok" }))
+            .route(
+                "/api/v1/auth/jellyfin",
+                axum::routing::post(|| async { "ok" }),
+            )
+            .route(
+                "/api/v1/auth/reset-password",
+                axum::routing::post(|| async { "ok" }),
+            )
             .layer(axum::middleware::from_fn_with_state(
                 gate,
                 super::seerr_compat_gate_middleware,
@@ -1605,19 +1626,24 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-        // Valid session (even admin) only gets GET /request, /request/count, /request/{id}.
+        // Non-admin session stays narrowed to GET readback; admin session may access all routes without API key.
         for is_admin in [false, true] {
             let app = seerr_gate_test_app(
                 true,
                 true,
                 Some(test_session_principal(Some("u-1"), is_admin)),
             );
+            let write_or_status = if is_admin {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            };
             for (method, uri, expected) in [
                 (Method::GET, "/seerr/api/v1/request", StatusCode::OK),
                 (Method::GET, "/seerr/api/v1/request/count", StatusCode::OK),
                 (Method::GET, "/seerr/api/v1/request/req-1", StatusCode::OK),
-                (Method::POST, "/seerr/api/v1/request", StatusCode::FORBIDDEN),
-                (Method::GET, "/seerr/api/v1/status", StatusCode::FORBIDDEN),
+                (Method::POST, "/seerr/api/v1/request", write_or_status),
+                (Method::GET, "/seerr/api/v1/status", write_or_status),
             ] {
                 let resp = app
                     .clone()
@@ -1679,6 +1705,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Unauthenticated public Seerr routes pass through without API key; private routes still fail closed.
+        let public_app = seerr_gate_test_app(true, true, None);
+        for (method, uri, expected) in [
+            (Method::GET, "/seerr/api/v1/status", StatusCode::OK),
+            (Method::GET, "/seerr/api/v1/settings/public", StatusCode::OK),
+            (Method::POST, "/seerr/api/v1/auth/local", StatusCode::OK),
+            (Method::POST, "/seerr/api/v1/auth/plex", StatusCode::OK),
+            (Method::POST, "/seerr/api/v1/auth/jellyfin", StatusCode::OK),
+            (
+                Method::POST,
+                "/seerr/api/v1/auth/reset-password",
+                StatusCode::OK,
+            ),
+            (
+                Method::GET,
+                "/seerr/api/v1/request",
+                StatusCode::UNAUTHORIZED,
+            ),
+        ] {
+            let resp = public_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected, "public unauth {uri}");
+        }
     }
 
     fn arr_gate_test_app(

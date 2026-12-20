@@ -2202,6 +2202,18 @@ impl MonarrRuntime {
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
         spec.detail_json = req.get("detail_json").cloned().unwrap_or_else(|| json!({}));
+        if let Some(obj) = spec.detail_json.as_object() {
+            for k in obj.keys() {
+                if matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "ffmpeg_bin" | "ffprobe_bin" | "media_roots"
+                ) {
+                    return Err(MonarrError::Policy(format!(
+                        "detail_json key '{k}' is forbidden; binary paths and media roots come strictly from server config"
+                    )));
+                }
+            }
+        }
         let job = self.postprocess_worker.enqueue(&spec).await?;
         serde_json::to_value(job).map_err(|e| MonarrError::Internal(e.to_string()))
     }
@@ -2844,14 +2856,26 @@ impl MonarrRuntime {
 
         let (client_id, configured_machine_id) = {
             let cfg = self.config.read().await;
-            (
-                cfg.plex
-                    .client_identifier
-                    .clone()
-                    .unwrap_or_else(|| "monarr-seerr".to_string()),
-                cfg.plex.machine_id.clone(),
-            )
+            let cid = cfg
+                .plex
+                .client_identifier
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| self.plex.client_id().to_string());
+            (cid, cfg.plex.machine_id.clone())
         };
+
+        let configured_mid = configured_machine_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                MonarrError::Policy(
+                    "Plex login requires a linked Plex server (plex.machine_id)".into(),
+                )
+            })?;
 
         let (plex_token, discovered_servers) = if let Some(tok) = direct_token_opt {
             let auth = PlexAuthClient::new(Some(&tv_base))?;
@@ -2860,9 +2884,13 @@ impl MonarrRuntime {
             (sec, servers)
         } else if let Some(pin_id) = pin_id_opt {
             let auth = PlexAuthClient::new(Some(&tv_base))?;
-            let check = auth
-                .check_pin_with_code(&client_id, pin_id, code_opt.as_deref())
-                .await?;
+            let check = match code_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(code) => {
+                    auth.check_pin_with_code(&client_id, pin_id, Some(code))
+                        .await?
+                }
+                None => auth.check_pin(&client_id, pin_id).await?,
+            };
             if !check.authenticated {
                 return Err(MonarrError::Policy(
                     "unauthorized: plex PIN not yet authorized".into(),
@@ -2878,16 +2906,13 @@ impl MonarrRuntime {
             ));
         };
 
-        let configured_mid = configured_machine_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(mid) = configured_mid {
-            if !discovered_servers.iter().any(|s| s.machine_id == mid) {
-                return Err(MonarrError::Policy(
-                    "unauthorized: Plex account does not have access to this Plex server".into(),
-                ));
-            }
+        if !discovered_servers
+            .iter()
+            .any(|s| s.machine_id == configured_mid)
+        {
+            return Err(MonarrError::Policy(
+                "unauthorized: Plex account does not have access to this Plex server".into(),
+            ));
         }
 
         let user_url = format!("{tv_base}/api/v2/user");
@@ -2945,11 +2970,9 @@ impl MonarrRuntime {
             .get("thumb")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
-        let is_owner = configured_mid.is_some_and(|mid| {
-            discovered_servers
-                .iter()
-                .any(|s| s.owned && s.machine_id == mid)
-        });
+        let is_owner = discovered_servers
+            .iter()
+            .any(|s| s.owned && s.machine_id == configured_mid);
         let default_role = if is_owner && self.auth_service.count_admins().await? == 0 {
             monarr_arr::ops::seerr::auth::UserRole::Admin
         } else {

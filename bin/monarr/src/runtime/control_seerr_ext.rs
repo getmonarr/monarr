@@ -1667,19 +1667,6 @@ impl MonarrRuntime {
             return Ok((validated, expected_sid, auto_create));
         }
 
-        #[cfg(test)]
-        if let Some(raw_host) = requested_host {
-            if let Some(loopback) = validate_test_loopback_ext_url(raw_host) {
-                let auto_create = self
-                    .db
-                    .get_kv("seerr.settings.jellyfin.auto_create")
-                    .await?
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                return Ok((loopback, requested_sid.map(ToOwned::to_owned), auto_create));
-            }
-        }
-
         Err(MonarrError::Config(
             "jellyfin authentication server is not configured".into(),
         ))
@@ -2089,7 +2076,7 @@ impl MonarrRuntime {
         })
     }
 
-    async fn cp_seerr_link_external_account(
+    pub(crate) async fn cp_seerr_link_external_account(
         &self,
         user_id: &str,
         provider: monarr_arr::ops::seerr::ExternalAuthProvider,
@@ -2124,9 +2111,20 @@ impl MonarrRuntime {
                     patch,
                     &["serverId", "serverInstance", "server_instance", "machineId"],
                 );
-                let server_instance = requested_sid.or(configured_mid).ok_or_else(|| {
-                    MonarrError::Parse("'serverId' is required for Plex linking".into())
+                let configured_mid = configured_mid.ok_or_else(|| {
+                    MonarrError::Policy(
+                        "Plex account linking requires a configured Plex server (plex.machine_id)"
+                            .into(),
+                    )
                 })?;
+                if let Some(ref req_sid) = requested_sid {
+                    if req_sid != &configured_mid {
+                        return Err(MonarrError::Policy(
+                            "requested serverId does not match configured Plex server".into(),
+                        ));
+                    }
+                }
+                let server_instance = configured_mid;
                 let expected_uid = extract_opt_str(patch, &["plexUserId", "plex_user_id"]);
                 self.verify_plex_token_identity(
                     &tv_base,
@@ -2151,19 +2149,17 @@ impl MonarrRuntime {
                     extract_opt_str(patch, &["hostname", "serverUrl", "server_url"]);
                 let requested_sid =
                     extract_opt_str(patch, &["serverId", "serverInstance", "server_instance"]);
-                let base_url = match requested_host {
-                    Some(h) => validate_jellyfin_base_url(&h)?,
-                    None => {
-                        self.resolve_configured_jellyfin_auth_target(None, requested_sid.as_deref())
-                            .await?
-                            .0
-                    }
-                };
+                let (base_url, expected_sid, _) = self
+                    .resolve_configured_jellyfin_auth_target(
+                        requested_host.as_deref(),
+                        requested_sid.as_deref(),
+                    )
+                    .await?;
                 self.verify_jellyfin_credentials(
                     &base_url,
                     &username,
                     password,
-                    requested_sid.as_deref(),
+                    expected_sid.as_deref().or(requested_sid.as_deref()),
                 )
                 .await?
             }

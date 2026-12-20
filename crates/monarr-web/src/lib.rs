@@ -25,7 +25,7 @@ mod usenet_compat;
 mod ws;
 
 pub use assistant_proxy::diagnostics::{local_assessment, scrub as scrub_diagnostic};
-pub use auth::internal_session_auth_header;
+pub use auth::{internal_plex_pin_sentinel, internal_session_auth_header};
 pub use middleware::{
     internal_lan_bypass_header, validate_web_bind_security, INTERNAL_AUTH_FAILED_HEADER,
 };
@@ -97,9 +97,9 @@ use crate::handlers_media::{
     api_movie_detail, api_movie_update, api_movies_collection_delete, api_movies_collection_update,
     api_movies_collections, api_movies_exclusion_add, api_movies_exclusion_delete,
     api_movies_exclusions_list, api_movies_refresh_metadata, api_movies_rss_sync, api_naming_get,
-    api_naming_set, api_plex_artwork_signed, api_plex_auth_pin_check, api_plex_auth_pin_create,
-    api_plex_drift, api_plex_scan, api_plex_sessions, api_plex_status, api_plex_sync,
-    api_plex_test, api_policy_bundles, api_policy_sync, api_profiles_cf_list,
+    api_naming_set, api_plex_artwork_signed, api_plex_auth_pin_apply, api_plex_auth_pin_check,
+    api_plex_auth_pin_create, api_plex_drift, api_plex_scan, api_plex_sessions, api_plex_status,
+    api_plex_sync, api_plex_test, api_policy_bundles, api_policy_sync, api_profiles_cf_list,
     api_profiles_cf_upsert, api_profiles_delay_list, api_profiles_quality_definitions_list,
     api_profiles_quality_definitions_upsert, api_profiles_quality_list,
     api_profiles_quality_upsert, api_profiles_release_list, api_request_approve,
@@ -659,6 +659,10 @@ fn build_router_with_telemetry_live_config_and_livetv(
         .route("/api/v1/plex/auth/pin", post(api_plex_auth_pin_create))
         .route("/api/v1/plex/auth/pin/{id}", get(api_plex_auth_pin_check))
         .route(
+            "/api/v1/plex/auth/pin/{id}/apply",
+            post(api_plex_auth_pin_apply),
+        )
+        .route(
             "/api/v1/plex/history/aggregate",
             get(plex_history::api_plex_history_aggregate),
         )
@@ -987,13 +991,31 @@ fn build_router_with_telemetry_live_config_and_livetv(
     let layer_state = state;
 
     if let Some(media_router) = extra_media_router {
+        let media_ctrl = Arc::clone(&layer_state.control);
         app = app.nest(
             "/media",
             media_router
                 .fallback(|| async { StatusCode::NOT_FOUND })
                 .layer(axum::middleware::from_fn_with_state(
-                    (Arc::clone(&layer_state.control), ModuleId::MediaServer),
-                    require_module_middleware,
+                    media_ctrl,
+                    |State(ctrl): State<Arc<dyn monarr_kernel::ControlPlane>>,
+                     req: axum::extract::Request,
+                     next: axum::middleware::Next| async move {
+                        let p = req.uri().path().as_bytes();
+                        let module = if p
+                            .get(..7)
+                            .is_some_and(|b| b.eq_ignore_ascii_case(b"/livetv"))
+                            && matches!(p.get(7), None | Some(b'/'))
+                        {
+                            ModuleId::LiveTv
+                        } else {
+                            ModuleId::MediaServer
+                        };
+                        if let Err(e) = ctrl.require_module_enabled(module).await {
+                            return monarr_err_response(&e);
+                        }
+                        next.run(req).await
+                    },
                 )),
         );
     } else {
@@ -1034,6 +1056,7 @@ fn build_router_with_telemetry_live_config_and_livetv(
         layer_state.cfg.auth_ban_secs,
     ));
     let auth_ip_limiter = Arc::new(auth::AuthIpLimiter::new());
+    let plex_pin_poll_limiter = Arc::new(auth::PlexPinPollLimiter::new());
     let ws_tickets = Arc::new(auth::WsTicketStore::new());
     let tel_state = (
         Arc::clone(&web_tel),
@@ -1054,6 +1077,7 @@ fn build_router_with_telemetry_live_config_and_livetv(
         ))
         .layer(Extension(auth_limiter))
         .layer(Extension(auth_ip_limiter))
+        .layer(Extension(plex_pin_poll_limiter))
         .layer(axum::middleware::from_fn_with_state(
             tel_state,
             web_telemetry_middleware,

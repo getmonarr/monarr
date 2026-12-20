@@ -474,6 +474,25 @@ impl MonarrRuntime {
             let mut candidate = cfg.clone();
             candidate.apply_json_patch(&patch)?;
             validate_config_patch_policy(&cfg, &candidate, &patch)?;
+            if cfg.media.tmdb_base_url != candidate.media.tmdb_base_url {
+                let has_vault_tmdb_key =
+                    self.db
+                        .list_vault_secrets_meta()
+                        .await?
+                        .into_iter()
+                        .any(|m| {
+                            matches!(
+                                m.key.as_str(),
+                                "media.tmdb_api_key" | "tmdb.api_key" | "tmdb_api_key"
+                            )
+                        });
+                if has_vault_tmdb_key {
+                    return Err(MonarrError::Policy(
+                        "cannot change media.tmdb_base_url at runtime while a TMDB API key is stored in Vault"
+                            .into(),
+                    ));
+                }
+            }
             if cfg.guardian.auto_replace_unregistered
                 && !candidate.guardian.auto_replace_unregistered
                 && !candidate.guardian.lock_dry_run
@@ -765,23 +784,7 @@ impl MonarrRuntime {
             let cfg = self.config.read().await;
             cfg.web.bind_addr.trim().to_string()
         };
-        validate_indexer_target_url_with_lookup(
-            url,
-            indexer_id,
-            &bind_addr,
-            |host, port| async move {
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    tokio::net::lookup_host((host.as_str(), port)),
-                )
-                .await
-                {
-                    Ok(Ok(addrs)) => addrs.map(|addr| addr.ip()).collect(),
-                    _ => Vec::new(),
-                }
-            },
-        )
-        .await
+        validate_indexer_target_url_for_bind(url, indexer_id, &bind_addr).await
     }
 
     #[cfg(feature = "indexers")]
@@ -1206,6 +1209,7 @@ impl MonarrRuntime {
     }
 
     pub(super) async fn cp_storage_scan(&self, req: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("storage_scan").await?;
         let compute_fingerprints = req
             .get("compute_fingerprints")
             .and_then(Value::as_bool)
@@ -1221,10 +1225,49 @@ impl MonarrRuntime {
                     .collect()
             })
             .unwrap_or_default();
+        let configured = self.configured_scan_roots().await;
         let roots = if requested_roots.is_empty() {
-            self.configured_scan_roots().await
+            configured
         } else {
-            requested_roots
+            let canonical_allowed: Vec<std::path::PathBuf> = configured
+                .iter()
+                .filter_map(|r| std::fs::canonicalize(r).ok())
+                .filter(|c| c.parent().is_some())
+                .collect();
+            if canonical_allowed.is_empty() {
+                return Err(MonarrError::Policy(
+                    "storage scan rejected: no configured media or download roots exist".into(),
+                ));
+            }
+            let mut validated = Vec::with_capacity(requested_roots.len());
+            for raw in requested_roots {
+                if !raw.is_absolute()
+                    || raw
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(MonarrError::Policy(format!(
+                        "storage scan root '{}' must be an absolute path without '..'",
+                        raw.display()
+                    )));
+                }
+                let canon = std::fs::canonicalize(&raw).map_err(|_| {
+                    MonarrError::Policy(format!(
+                        "storage scan root '{}' is outside configured roots or inaccessible",
+                        raw.display()
+                    ))
+                })?;
+                if canon.parent().is_none()
+                    || !canonical_allowed.iter().any(|root| canon.starts_with(root))
+                {
+                    return Err(MonarrError::Policy(format!(
+                        "storage scan root '{}' is outside configured media or download roots",
+                        raw.display()
+                    )));
+                }
+                validated.push(canon);
+            }
+            validated
         };
         let _inode_permit = self
             .admission
@@ -5559,6 +5602,26 @@ fn parse_bind_host_port(bind_addr: &str) -> (Option<std::net::IpAddr>, u16) {
 }
 
 #[cfg(feature = "indexers")]
+pub(super) async fn validate_indexer_target_url_for_bind(
+    url: &str,
+    indexer_id: &str,
+    bind_addr: &str,
+) -> Result<()> {
+    validate_indexer_target_url_with_lookup(url, indexer_id, bind_addr, |host, port| async move {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await
+        {
+            Ok(Ok(addrs)) => addrs.map(|addr| addr.ip()).collect(),
+            _ => Vec::new(),
+        }
+    })
+    .await
+}
+
+#[cfg(feature = "indexers")]
 async fn validate_indexer_target_url_with_lookup<F, Fut>(
     url: &str,
     indexer_id: &str,
@@ -5727,6 +5790,228 @@ mod indexer_ssrf_tests {
         )
         .await
         .expect("distinct loopback port should remain allowed");
+
+        rt.shutdown(std::time::Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn w1_rc01_as16_cds03_as09_web_p0_01_runtime_guards() {
+        let tmp = TempDirGuard::new("monarr-w1-runtime-guards");
+        let media_dir = tmp.0.join("media");
+        let outside_dir = tmp.0.join("outside");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = tmp.0.join("data");
+        cfg.general.db_path = Some(cfg.general.data_dir.join("monarr.db"));
+        cfg.general.lock_runtime_mutations = false;
+        cfg.storage.media_roots = vec![media_dir.clone()];
+        cfg.web.bind_addr = "127.0.0.1:49286".into();
+        cfg.modules.requests = true;
+        cfg.modules.plex = true;
+        cfg.modules.bt_external = true;
+        cfg.modules.integrity = true;
+        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
+
+        // RC-01: storage scan rejects outside root and respects lock_runtime_mutations.
+        let outside_err = rt
+            .cp_storage_scan(json!({ "roots": [outside_dir.to_string_lossy()] }))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(outside_err, MonarrError::Policy(_)),
+            "{outside_err:?}"
+        );
+        rt.config.write().await.general.lock_runtime_mutations = true;
+        let locked_err = rt.cp_storage_scan(json!({})).await.unwrap_err();
+        assert!(
+            matches!(locked_err, MonarrError::Policy(_)),
+            "{locked_err:?}"
+        );
+        rt.config.write().await.general.lock_runtime_mutations = false;
+
+        // WEB-P0-01: literal __plex_pin__ rejected on local login; unset machine_id fails closed.
+        let sent_err = rt
+            .seerr_authenticate_local("__plex_pin__", r#"{"auth_token":"fake"}"#)
+            .await
+            .unwrap_err();
+        assert!(matches!(sent_err, MonarrError::Policy(_)), "{sent_err:?}");
+        let mid_err = rt
+            .seerr_authenticate_plex_pin(r#"{"auth_token":"fake"}"#)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(mid_err, MonarrError::Policy(ref m) if m.contains("plex.machine_id")),
+            "{mid_err:?}"
+        );
+
+        // AS-16: reject detail_json.{ffmpeg_bin,ffprobe_bin,media_roots} at enqueue.
+        for key in ["ffmpeg_bin", "ffprobe_bin", "media_roots"] {
+            let err = rt
+                .cp_postprocess_enqueue_job(json!({
+                    "module_id": "integrity",
+                    "job_kind": "integrity_check",
+                    "dry_run": true,
+                    "detail_json": { key: "/tmp/evil" }
+                }))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, MonarrError::Policy(_)), "{key}: {err:?}");
+        }
+
+        // AS-09: Jellyfin linking rejects unconfigured attacker host with 0 outbound requests.
+        let jf_user = rt
+            .auth_service
+            .create_user(monarr_arr::ops::seerr::auth::CreateUserInput {
+                username: "jf-link-test".into(),
+                email: None,
+                display_name: None,
+                role: monarr_arr::ops::seerr::auth::UserRole::Requester,
+                password: None,
+                permissions: None,
+                movie_quota_limit: None,
+                movie_quota_days: None,
+                tv_quota_limit: None,
+                tv_quota_days: None,
+                auto_approve_movies: false,
+                auto_approve_tv: false,
+                auto_approve_4k: false,
+                allow_4k_requests: false,
+                enabled: true,
+            })
+            .await
+            .expect("create user");
+        let jf_unconf_err = rt
+            .cp_seerr_link_external_account(
+                &jf_user.id,
+                monarr_arr::ops::seerr::ExternalAuthProvider::Jellyfin,
+                &json!({
+                    "hostname": "http://127.0.0.1:9",
+                    "username": "victim",
+                    "password": "pw"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                jf_unconf_err,
+                MonarrError::Config(_) | MonarrError::Policy(_)
+            ),
+            "{jf_unconf_err:?}"
+        );
+        rt.db
+            .set_kv(
+                "seerr.settings.jellyfin",
+                &json!({ "hostname": "http://127.0.0.1:18888", "serverId": "srv-ok" }),
+            )
+            .await
+            .unwrap();
+        let jf_err = rt
+            .cp_seerr_link_external_account(
+                &jf_user.id,
+                monarr_arr::ops::seerr::ExternalAuthProvider::Jellyfin,
+                &json!({
+                    "hostname": "http://127.0.0.1:9",
+                    "username": "victim",
+                    "password": "pw"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(jf_err, MonarrError::Policy(_)), "{jf_err:?}");
+
+        // CDS-03: qbit_instance_test never sends primary Vault creds to an arbitrary new URL.
+        let (ct, nonce) = rt
+            .vault
+            .seal("clients.qbittorrent.password", "VAULT_PW_LEAK")
+            .unwrap();
+        rt.db
+            .upsert_vault_secret(
+                "clients.qbittorrent.password",
+                &ct,
+                &nonce,
+                "qbit pw",
+                "VA***AK",
+            )
+            .await
+            .unwrap();
+        let (ct2, nonce2) = rt
+            .vault
+            .seal("clients.qbittorrent.api_key", "qbt_LEAK_KEY_999")
+            .unwrap();
+        rt.db
+            .upsert_vault_secret(
+                "clients.qbittorrent.api_key",
+                &ct2,
+                &nonce2,
+                "qbit key",
+                "qb***99",
+            )
+            .await
+            .unwrap();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_clone = std::sync::Arc::clone(&captured);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cap_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                *captured_clone.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+                let _ = sock.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            }
+        });
+        let _ = rt
+            .cp_qbit_instance_test(json!({ "url": format!("http://{cap_addr}") }))
+            .await;
+        let seen = captured.lock().unwrap().clone();
+        assert!(
+            !seen.contains("VAULT_PW_LEAK"),
+            "Vault password leaked to arbitrary URL: {seen}"
+        );
+        assert!(
+            !seen.contains("qbt_LEAK_KEY_999"),
+            "Vault API key leaked to arbitrary URL: {seen}"
+        );
+
+        // RC-06: TOML/native indexer row targeting own bind_addr is skipped by apply_native_indexer_rows.
+        let skipped = rt
+            .apply_native_indexer_rows(vec![monarr_db::NativeIndexerRow {
+                id: "self-loop".into(),
+                name: "SelfLoop".into(),
+                kind: "torznab".into(),
+                url: "http://127.0.0.1:49286/torznab/all/api".into(),
+                privacy: "private".into(),
+                preset_id: None,
+                api_key_slot: None,
+                api_user_slot: None,
+                passkey_slot: None,
+                cookie_slot: None,
+                extra_params: std::collections::BTreeMap::new(),
+                enabled: true,
+                requests_per_minute: 10,
+                burst: 2,
+                priority: 10,
+                categories: vec![],
+                max_queries_per_hour: None,
+                interactive_reserve: None,
+                hunt_enabled: false,
+                seed_ratio: None,
+                seed_time_mins: None,
+                flaresolverr_enabled: false,
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            }])
+            .await;
+        assert_eq!(skipped, 0);
+        assert!(rt
+            .indexers
+            .runtime_indexer_snapshot("self-loop")
+            .await
+            .is_none());
 
         rt.shutdown(std::time::Duration::from_secs(2)).await;
     }

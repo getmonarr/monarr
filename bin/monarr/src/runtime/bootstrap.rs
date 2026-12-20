@@ -426,8 +426,26 @@ impl MonarrRuntime {
                 })
                 .cloned()
                 .collect();
+            let mut safe_indexers = Vec::with_capacity(cfg.indexers.len());
+            for idx in &cfg.indexers {
+                if let Err(err) = super::control_core::validate_indexer_target_url_for_bind(
+                    &idx.url,
+                    &idx.id,
+                    &cfg.web.bind_addr,
+                )
+                .await
+                {
+                    warn!(
+                        id = %idx.id,
+                        error = %err,
+                        "skipping TOML indexer targeting monarr listener"
+                    );
+                    continue;
+                }
+                safe_indexers.push(idx.clone());
+            }
             let hub = IndexerHub::from_configs_and_arr_with_proxy(
-                &cfg.indexers,
+                &safe_indexers,
                 &indexer_arr_sources,
                 &cfg.indexers_proxy,
                 cfg.web.enable_torznab_proxy,
@@ -574,8 +592,7 @@ impl MonarrRuntime {
                     uuid::Uuid::new_v4().simple()
                 )
             })
-            .await
-            .unwrap_or_else(|_| "monarr-ephemeral-artwork-hmac-key".to_string());
+            .await?;
         let art_max_mb = cfg
             .media
             .artwork_cache_max_mb
@@ -1245,6 +1262,12 @@ impl MonarrRuntime {
                 cfg.media.tv_root.clone(),
                 cfg.storage.staging_dir.clone(),
             );
+            let engine = match cfg.web.auth_token.as_ref() {
+                Some(tok) if !tok.expose_secret().trim().is_empty() => {
+                    engine.with_jellyfin_auth_token(tok.expose_secret())
+                }
+                _ => engine,
+            };
             if !local_secrets {
                 match engine.migrate_legacy_kv_channels().await {
                     Ok(migrated) if migrated > 0 => {
@@ -1787,7 +1810,9 @@ impl MonarrRuntime {
             );
             #[cfg(all(feature = "mediaserver", not(feature = "live-tv")))]
             let media_router = Some(runtime.mediaserver.clone().router());
-            #[cfg(not(feature = "mediaserver"))]
+            #[cfg(all(not(feature = "mediaserver"), feature = "live-tv"))]
+            let media_router = Some(runtime.livetv.jellyfin_livetv_router());
+            #[cfg(all(not(feature = "mediaserver"), not(feature = "live-tv")))]
             let media_router = None;
 
             #[cfg(feature = "live-tv")]
@@ -2060,8 +2085,21 @@ impl MonarrRuntime {
         &self,
         rows: Vec<monarr_db::NativeIndexerRow>,
     ) -> usize {
+        let bind_addr = self.config.read().await.web.bind_addr.trim().to_string();
         let mut loaded = 0usize;
         for row in rows {
+            if let Err(err) = super::control_core::validate_indexer_target_url_for_bind(
+                &row.url, &row.id, &bind_addr,
+            )
+            .await
+            {
+                warn!(
+                    id = %row.id,
+                    error = %err,
+                    "skipping native indexer targeting monarr listener"
+                );
+                continue;
+            }
             let kind = match parse_indexer_kind(&row.kind) {
                 Ok(k) => k,
                 Err(err) => {

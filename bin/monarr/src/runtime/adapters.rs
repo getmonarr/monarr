@@ -2125,23 +2125,9 @@ impl monarr_postprocess::PostProcessJobHandler for TranscodePostProcessHandler {
             Some(permit)
         };
 
-        let ffmpeg_override = job
-            .detail_json
-            .get("ffmpeg_bin")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from);
-        let ffprobe_override = job
-            .detail_json
-            .get("ffprobe_bin")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from);
-        let ffmpeg_path = ffmpeg_override.unwrap_or_else(|| std::path::PathBuf::from(ffmpeg_bin));
-        let ffprobe_path =
-            ffprobe_override.unwrap_or_else(|| std::path::PathBuf::from(ffprobe_bin));
+        // Never allow caller-controlled binary or media-root overrides from job detail_json.
+        let ffmpeg_path = std::path::PathBuf::from(ffmpeg_bin);
+        let ffprobe_path = std::path::PathBuf::from(ffprobe_bin);
 
         let v2_row = postprocess_record_to_v2_row(job, &ctx.lease_owner);
         match self
@@ -2241,32 +2227,9 @@ impl monarr_postprocess::PostProcessJobHandler for IntegrityPostProcessHandler {
                 cfg.mediaserver.ffmpeg_bin.clone(),
             )
         };
-        let ffprobe_path = if use_ffprobe {
-            Some(
-                job.detail_json
-                    .get("ffprobe_bin")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| std::path::PathBuf::from(cfg_ffprobe)),
-            )
-        } else {
-            None
-        };
-        let ffmpeg_path = if use_ffprobe {
-            Some(
-                job.detail_json
-                    .get("ffmpeg_bin")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| std::path::PathBuf::from(cfg_ffmpeg)),
-            )
-        } else {
-            None
-        };
+        // Never allow caller-controlled binary overrides from job detail_json.
+        let ffprobe_path = use_ffprobe.then(|| std::path::PathBuf::from(cfg_ffprobe));
+        let ffmpeg_path = use_ffprobe.then(|| std::path::PathBuf::from(cfg_ffmpeg));
 
         let v2_row = postprocess_record_to_v2_row(job, &ctx.lease_owner);
         match self

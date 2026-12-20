@@ -3290,6 +3290,58 @@ async fn prowlarr_proxies_delete(
     change_resource(&st, &headers, &q, IndexerResource::Proxy, id, None).await
 }
 
+fn redact_notification_target(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        if matches!(parsed.scheme(), "http" | "https") {
+            if let Some(host) = parsed.host_str() {
+                let port_suffix = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+                let has_sensitive = parsed.path().len() > 1
+                    || parsed.query().is_some()
+                    || parsed.fragment().is_some()
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some();
+                return if has_sensitive {
+                    format!("{}://{host}{port_suffix}/[REDACTED]", parsed.scheme())
+                } else {
+                    format!("{}://{host}{port_suffix}", parsed.scheme())
+                };
+            }
+        }
+        return "[REDACTED]".to_string();
+    }
+    if trimmed.contains(':') || trimmed.contains('/') {
+        return "[REDACTED]".to_string();
+    }
+    monarr_core::redact_audit_detail(&monarr_core::redact_embedded_urls(trimmed))
+}
+
+fn redact_prowlarr_notification_channel(mut ch: Value) -> Value {
+    if let Some(obj) = ch.as_object_mut() {
+        obj.remove("vault_secret_key");
+        if let Some(target_val) = obj.get_mut("target") {
+            if let Some(raw) = target_val.as_str() {
+                *target_val = Value::String(redact_notification_target(raw));
+            }
+        }
+        if let Some(err_val) = obj.get_mut("last_error") {
+            if let Some(raw) = err_val.as_str() {
+                *err_val = Value::String(monarr_core::redact_audit_detail(
+                    &monarr_core::redact_embedded_urls(raw),
+                ));
+            }
+        }
+        if let Some(cfg_val) = obj.get_mut("config_json") {
+            monarr_core::secret::redact_json_secrets(cfg_val);
+        }
+    }
+    monarr_core::secret::redact_json_secrets(&mut ch);
+    ch
+}
+
 async fn prowlarr_notifications_list(
     State(st): State<WebAppState>,
     live: Option<Extension<crate::EffectiveWebConfig>>,
@@ -3301,10 +3353,16 @@ async fn prowlarr_notifications_list(
     }
     match st.control.notification_list_channels().await {
         Ok(v) => {
-            let arr = v
+            let arr: Vec<Value> = v
                 .get("channels")
                 .and_then(Value::as_array)
-                .cloned()
+                .map(|items| {
+                    items
+                        .iter()
+                        .cloned()
+                        .map(redact_prowlarr_notification_channel)
+                        .collect()
+                })
                 .unwrap_or_default();
             Json(Value::Array(arr)).into_response()
         }
@@ -6006,5 +6064,36 @@ mod tests {
                 rot_resp.status()
             );
         }
+    }
+
+    #[test]
+    fn web_p0_03_prowlarr_notification_scrubs_secrets() {
+        let scrubbed = redact_prowlarr_notification_channel(json!({
+            "id": "ch-1",
+            "name": "Discord",
+            "kind": "discord",
+            "target": "https://discord.com/api/webhooks/12345/SECRET_TOKEN_XYZ",
+            "vault_secret_key": "notif.channel.ch-1.target",
+            "config_json": { "bot_token": "BOT_SECRET_999", "channel": "alerts" },
+            "last_error": "POST https://api.example.com/hook?token=ERR_SECRET failed"
+        }));
+        let text = scrubbed.to_string();
+        assert!(
+            !text.contains("SECRET_TOKEN_XYZ"),
+            "webhook token leaked: {text}"
+        );
+        assert!(
+            !text.contains("BOT_SECRET_999"),
+            "config_json secret leaked: {text}"
+        );
+        assert!(
+            !text.contains("ERR_SECRET"),
+            "last_error secret leaked: {text}"
+        );
+        assert!(
+            scrubbed.get("vault_secret_key").is_none(),
+            "vault_secret_key leaked: {text}"
+        );
+        assert_eq!(scrubbed["config_json"]["channel"], "alerts");
     }
 }

@@ -2344,12 +2344,13 @@ impl MonarrRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let mut test_cfg = if let Some(raw_url) = req
+        let custom_url_opt = req
             .get("url")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+            .filter(|s| !s.is_empty());
+
+        let (mut test_cfg, allow_vault_hydration) = if let Some(raw_url) = custom_url_opt {
             monarr_core::validate_qbit_instance_url(raw_url)?;
             let username = req
                 .get("username")
@@ -2371,35 +2372,75 @@ impl MonarrRuntime {
                 .get("path_mappings")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
-            monarr_core::config::QbittorrentConfig {
-                id: inst_id.map(ToOwned::to_owned),
-                display_name,
-                url: raw_url.to_string(),
-                username,
-                password: SecretString::new(password),
-                path_mappings,
-                ..Default::default()
-            }
+            let norm_raw_url = raw_url.trim_end_matches('/');
+            let matched_existing = if let Some(id) = inst_id {
+                let cfg = self.config.read().await;
+                cfg.clients.all_qbittorrent_configs().into_iter().any(|q| {
+                    q.effective_instance_id().eq_ignore_ascii_case(id)
+                        && q.url
+                            .trim()
+                            .trim_end_matches('/')
+                            .eq_ignore_ascii_case(norm_raw_url)
+                        && q.username == username
+                })
+            } else {
+                false
+            };
+            (
+                monarr_core::config::QbittorrentConfig {
+                    id: inst_id.map(ToOwned::to_owned),
+                    display_name,
+                    url: raw_url.to_string(),
+                    username,
+                    password: SecretString::new(password),
+                    path_mappings,
+                    ..Default::default()
+                },
+                matched_existing,
+            )
         } else if let Some(id) = inst_id {
             let cfg = self.config.read().await;
-            cfg.clients
+            let existing = cfg
+                .clients
                 .all_qbittorrent_configs()
                 .into_iter()
                 .find(|q| q.effective_instance_id().eq_ignore_ascii_case(id))
                 .ok_or_else(|| {
                     MonarrError::NotFound(format!("qBittorrent instance '{id}' not found"))
-                })?
+                })?;
+            (existing, true)
         } else {
             return Err(MonarrError::Parse(
                 "qbit_instance_test requires either 'url' or 'instance_id'".into(),
             ));
         };
 
-        if test_cfg.password.expose_secret().trim().is_empty()
-            || test_cfg.password.expose_secret().trim() == "[REDACTED]"
+        let is_primary_instance = test_cfg
+            .effective_instance_id()
+            .eq_ignore_ascii_case("qbittorrent");
+        let scoped_pw_keys: Vec<String> = test_cfg
+            .vault_password_keys()
+            .into_iter()
+            .filter(|k| {
+                is_primary_instance
+                    || !matches!(k.as_str(), "clients.qbittorrent.password" | "qbit.password")
+            })
+            .collect();
+        let scoped_api_keys: Vec<String> = test_cfg
+            .vault_api_key_keys()
+            .into_iter()
+            .filter(|k| {
+                is_primary_instance
+                    || !matches!(k.as_str(), "clients.qbittorrent.api_key" | "qbit.api_key")
+            })
+            .collect();
+
+        if allow_vault_hydration
+            && (test_cfg.password.expose_secret().trim().is_empty()
+                || test_cfg.password.expose_secret().trim() == "[REDACTED]")
         {
-            for k in test_cfg.vault_password_keys() {
-                if let Some(sec) = self.open_vault_secret_opt(&k).await? {
+            for k in &scoped_pw_keys {
+                if let Some(sec) = self.open_vault_secret_opt(k).await? {
                     test_cfg.password = sec;
                     break;
                 }
@@ -2412,19 +2453,23 @@ impl MonarrRuntime {
             .filter(|s| !s.is_empty() && *s != "[REDACTED]")
         {
             test_cfg.api_key = Some(SecretString::new(raw_api_key.to_string()));
-        } else if test_cfg.api_key.as_ref().is_none_or(|s| {
-            let t = s.expose_secret().trim();
-            t.is_empty() || t == "[REDACTED]" || t.starts_with("${secret:")
-        }) {
+        } else if allow_vault_hydration
+            && test_cfg.api_key.as_ref().is_none_or(|s| {
+                let t = s.expose_secret().trim();
+                t.is_empty() || t == "[REDACTED]" || t.starts_with("${secret:")
+            })
+        {
             test_cfg.api_key = None;
             let mut api_map = std::collections::HashMap::new();
-            for k in test_cfg.vault_api_key_keys() {
-                if let Some(sec) = self.open_vault_secret_opt(&k).await? {
-                    api_map.insert(k, sec);
+            for k in &scoped_api_keys {
+                if let Some(sec) = self.open_vault_secret_opt(k).await? {
+                    api_map.insert(k.clone(), sec);
                 }
             }
             test_cfg.api_key =
                 monarr_clients::resolve_qbit_vault_api_key(&test_cfg, |k| api_map.get(k).cloned());
+        } else if !allow_vault_hydration {
+            test_cfg.api_key = None;
         }
         monarr_core::validate_qbit_instance_url(&test_cfg.url)?;
         let res = QbittorrentBackend::test_connection(test_cfg).await;
