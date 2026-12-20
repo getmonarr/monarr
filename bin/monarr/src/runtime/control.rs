@@ -639,6 +639,9 @@ impl ControlPlane for MonarrRuntime {
     async fn test_indexer(&self, id: &str) -> Result<String> {
         self.gate(ModuleId::Indexers)?;
         self.ensure_mutations_allowed("test_indexer").await?;
+        if let Some(row) = self.db.get_native_indexer(id).await? {
+            self.validate_indexer_target_url(&row.url, id).await?;
+        }
         self.indexers.test_indexer(id).await
     }
 
@@ -652,6 +655,9 @@ impl ControlPlane for MonarrRuntime {
     async fn test_indexer_if_current(&self, id: &str, revision: &str) -> Result<()> {
         self.gate(ModuleId::Indexers)?;
         self.ensure_mutations_allowed("test_indexer").await?;
+        if let Some(row) = self.db.get_native_indexer(id).await? {
+            self.validate_indexer_target_url(&row.url, id).await?;
+        }
         self.indexers.test_indexer_if_current(id, revision).await
     }
 

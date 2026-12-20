@@ -85,6 +85,9 @@ const MIGRATION_0072: &str = include_str!("../migrations/0072_crossseed_preview.
 const MIGRATION_0071: &str = include_str!("../migrations/0071_queue_lookup_indexes.sql");
 const MIGRATION_0073: &str = include_str!("../migrations/0073_actor_speedup_indexes.sql");
 
+/// Latest schema migration version applied by [`Database::open`].
+pub const LATEST_SCHEMA_VERSION: i64 = 73;
+
 fn validate_sqlite_table_ident(table: &str) -> Result<()> {
     if table.is_empty()
         || !table
@@ -1900,7 +1903,7 @@ mod tests {
             let max_v: i64 = conn
                 .query_row("SELECT max(version) FROM schema_migrations", [], |r| r.get(0))
                 .map_err(db_err)?;
-            assert_eq!(max_v, 73);
+            assert_eq!(max_v, LATEST_SCHEMA_VERSION);
             assert!(migration_applied(conn, 69)?);
 
             let pins_exists: i64 = conn

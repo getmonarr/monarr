@@ -299,8 +299,24 @@ pub(crate) fn is_same_origin_header(
     origin_host == expected_host && origin_port == expected_port
 }
 
+fn is_health_probe_route(method: &axum::http::Method, path: &str) -> bool {
+    matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD)
+        && matches!(path, "/livez" | "/readyz" | "/healthz")
+}
+
+fn is_body_login_route(method: &axum::http::Method, path: &str) -> bool {
+    *method == axum::http::Method::POST
+        && matches!(
+            path,
+            "/api/v1/auth/login" | "/seerr/api/v1/auth/local" | "/seerr/api/v1/auth/plex"
+        )
+}
+
 fn request_presented_auth_credential(headers: &HeaderMap, query: Option<&str>) -> bool {
-    if auth::extract_bearer_token(headers).is_some()
+    if headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| !v.trim().is_empty())
         || auth::extract_session_cookie(headers).is_some()
         || headers
             .get("x-api-key")
@@ -311,7 +327,10 @@ fn request_presented_auth_credential(headers: &HeaderMap, query: Option<&str>) -
     }
     query.is_some_and(|q| {
         url::form_urlencoded::parse(q.as_bytes()).any(|(k, v)| {
-            matches!(k.as_ref(), "apikey" | "token" | "ticket") && !v.trim().is_empty()
+            matches!(
+                k.to_ascii_lowercase().as_str(),
+                "apikey" | "api_key" | "x-api-key" | "token" | "ticket"
+            ) && !v.trim().is_empty()
         })
     })
 }
@@ -417,17 +436,20 @@ pub(crate) async fn local_lan_auth_middleware(
     let rate_limit_ip =
         auth::resolve_request_client_ip(peer_sa, req.headers(), eff_cfg.trusted_proxy_hops);
 
-    if let Some(ref l) = limiter {
-        if let Some(retry_after) = l.check_banned(rate_limit_ip) {
-            let mut resp = json_err(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too many failed authentication attempts; temporarily locked out",
-            );
-            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
-                resp.headers_mut().insert(header::RETRY_AFTER, val);
+    let is_health_probe = is_health_probe_route(req.method(), req.uri().path());
+    if !is_health_probe {
+        if let Some(ref l) = limiter {
+            if let Some(retry_after) = l.check_banned(rate_limit_ip) {
+                let mut resp = json_err(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too many failed authentication attempts; temporarily locked out",
+                );
+                if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, val);
+                }
+                apply_security_headers(&mut resp);
+                return resp;
             }
-            apply_security_headers(&mut resp);
-            return resp;
         }
     }
 
@@ -486,11 +508,16 @@ pub(crate) async fn local_lan_auth_middleware(
     let authenticated_success = resp.status().is_success()
         && !handler_flagged_auth_failed
         && (login_succeeded || (!is_public_route && presented_cred));
-    if let Some(ref l) = limiter {
-        if handler_flagged_auth_failed || resp.status() == StatusCode::UNAUTHORIZED {
-            l.record_failure(rate_limit_ip);
-        } else if authenticated_success {
-            l.record_success(rate_limit_ip);
+    let is_body_login = is_body_login_route(&req_method, &req_path);
+    if !is_health_probe {
+        if let Some(ref l) = limiter {
+            if handler_flagged_auth_failed
+                || (resp.status() == StatusCode::UNAUTHORIZED && (presented_cred || is_body_login))
+            {
+                l.record_failure(rate_limit_ip);
+            } else if authenticated_success {
+                l.record_success(rate_limit_ip);
+            }
         }
     }
     apply_security_headers(&mut resp);
@@ -544,6 +571,9 @@ pub(crate) fn check_ws_query_token(cfg: &WebConfig, token: Option<&str>) -> bool
 
 pub(crate) fn err_status(e: &MonarrError) -> StatusCode {
     match e {
+        MonarrError::Policy(msg) if msg.starts_with("duplicate catalog item:") => {
+            StatusCode::CONFLICT
+        }
         MonarrError::Policy(_) => StatusCode::FORBIDDEN,
         MonarrError::NotFound(_) => StatusCode::NOT_FOUND,
         MonarrError::ModuleDisabled(_)

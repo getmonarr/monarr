@@ -1,5 +1,11 @@
 //! A display flag is always derived from local proof. Never import verification
 //! from a client tag, a media server label or an API request.
+#[cfg(any(
+    feature = "plex",
+    feature = "media-library",
+    feature = "media-subtitles",
+    feature = "media-feeds"
+))]
 use super::*;
 
 #[cfg(all(feature = "bt-external", feature = "media-library"))]

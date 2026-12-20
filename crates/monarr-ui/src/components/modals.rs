@@ -1496,61 +1496,64 @@ fn detail_drawer(app: AppState) -> AnyView {
                 let files_sv = StoredValue::new(raw_files);
                 let pending_links = episodes::pending_links(&data);
 
-                let tab_overview = k::show_if(
-                    Box::new(move || active_tab.get() == "overview"),
-                    Box::new(move || {
-                        let ns = nodes_sv.get_value();
-                        let cov = covered_sv.get_value();
-                        let iid = item_id_sv.get_value();
-                        let item_kind = kind_sv.get_value().to_ascii_lowercase();
-                        let mut pane_kids = vec![];
-                        if show_status {
-                            pane_kids.push(ext_ids_sv.with_value(|ids| title_info::panel(item_sv, ids, title_lookup)));
-                            let mut status = vec![dom::strong_t(availability.get_value())];
-                            if !stage.is_empty() {
-                                status.push(dom::span_t("field-hint", stage.into()));
-                            }
-                            if !destination.is_empty() {
-                                status.push(dom::btn("btn sm", action, move || {
-                                    select_tab(destination)
+                let tab_overview =
+                    k::show_if(
+                        Box::new(move || active_tab.get() == "overview"),
+                        Box::new(move || {
+                            let ns = nodes_sv.get_value();
+                            let cov = covered_sv.get_value();
+                            let iid = item_id_sv.get_value();
+                            let item_kind = kind_sv.get_value().to_ascii_lowercase();
+                            let mut pane_kids = vec![];
+                            if show_status {
+                                pane_kids.push(ext_ids_sv.with_value(|ids| {
+                                    title_info::panel(item_sv, ids, title_lookup)
                                 }));
+                                let mut status = vec![dom::strong_t(availability.get_value())];
+                                if !stage.is_empty() {
+                                    status.push(dom::span_t("field-hint", stage.into()));
+                                }
+                                if !destination.is_empty() {
+                                    status.push(dom::btn("btn sm", action, move || {
+                                        select_tab(destination)
+                                    }));
+                                }
+                                pane_kids.push(dom::el("item-lifecycle", status));
                             }
-                            pane_kids.push(dom::el("item-lifecycle", status));
-                        }
-                        if !ns.is_empty() {
-                            pane_kids.push(files_sv.with_value(|files| {
-                                episodes::entries(
+                            if !ns.is_empty() {
+                                pane_kids.push(files_sv.with_value(|files| {
+                                    episodes::entries(
+                                        app,
+                                        &item_sv.get_value(),
+                                        &ns,
+                                        files,
+                                        &cov,
+                                        node_mon_busy,
+                                        pending_links,
+                                    )
+                                }));
+                            } else if show_status && item_kind != "movie" {
+                                pane_kids.push(k::div_text(
+                                    "field-hint",
+                                    "No entries recorded for this title.".into(),
+                                ));
+                            }
+                            pane_kids.push(episodes::matches_panel(app, &ext_ids_sv.get_value()));
+                            if official_channels.with_value(|ids| ids.as_array().is_some()) {
+                                pane_kids.push(official_channels_panel(
                                     app,
-                                    &item_sv.get_value(),
-                                    &ns,
-                                    files,
-                                    &cov,
-                                    node_mon_busy,
-                                    pending_links,
-                                )
-                            }));
-                        } else if show_status && item_kind != "movie" {
-                            pane_kids.push(k::div_text(
-                                "field-hint",
-                                "No entries recorded for this title.".into(),
-                            ));
-                        }
-                        pane_kids.push(episodes::matches_panel(app, &ext_ids_sv.get_value()));
-                        if official_channels.with_value(|ids| ids.as_array().is_some()) {
-                            pane_kids.push(official_channels_panel(
-                                app,
-                                &iid,
-                                official_channels.get_value(),
-                            ));
-                        }
-                        if !catalog_entry::child_node_kinds_for_item(&item_kind).is_empty() {
-                            pane_kids.push(catalog_entry::native_node_add_disclosure(
-                                app, iid, item_kind, ns,
-                            ));
-                        }
-                        k::div("stack item-contents", pane_kids)
-                    }),
-                );
+                                    &iid,
+                                    official_channels.get_value(),
+                                ));
+                            }
+                            if !catalog_entry::child_node_kinds_for_item(&item_kind).is_empty() {
+                                pane_kids.push(catalog_entry::native_node_add_disclosure(
+                                    app, iid, item_kind, ns,
+                                ));
+                            }
+                            k::div("stack item-contents", pane_kids)
+                        }),
+                    );
 
                 let tab_transfers = k::show_if(
                     Box::new(move || active_tab.get() == "transfers"),
@@ -3261,7 +3264,10 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                                                 .to_string(),
                                         );
                                     } else if !queried_idx.is_empty() {
-                                        parts.push(crate::api::fmt_pre("Searched ", &queried_idx.join(", ")));
+                                        parts.push(crate::api::fmt_pre(
+                                            "Searched ",
+                                            &queried_idx.join(", "),
+                                        ));
                                     } else if active_idx > 0 {
                                         parts.push(crate::api::sbuf!(
                                             active_idx,
@@ -3398,8 +3404,13 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                                             let mut rel_kids =
                                                 vec![dom::div_t("sensitive-text fw-600", r_title)];
                                             let covered = arr_field(&r, &["target_node_ids"]).len();
-                                            if covered > 1 && rep["item"]["kind"].as_str() == Some("tv") {
-                                                rel_kids.push(dom::div_t("field-hint", format!("Covers {covered} episodes")));
+                                            if covered > 1
+                                                && rep["item"]["kind"].as_str() == Some("tv")
+                                            {
+                                                rel_kids.push(dom::div_t(
+                                                    "field-hint",
+                                                    format!("Covers {covered} episodes"),
+                                                ));
                                             }
                                             if !rejs.is_empty() {
                                                 rel_kids

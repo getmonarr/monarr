@@ -29,6 +29,7 @@ mod request_job_recovery;
 mod request_job_tests;
 mod request_jobs;
 mod schema;
+pub use schema::LATEST_SCHEMA_VERSION;
 mod transfer_recovery;
 mod transfers;
 pub use transfer_recovery::{RecoveryOutcome, RecoveryWork, RECOVERY_BATCH};

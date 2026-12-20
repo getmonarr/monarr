@@ -3,7 +3,7 @@
 //! disables networking and exposes only an empty private /scratch for writes.
 //! No module loop, executor, provider or publication worker is started.
 use monarr_db::rusqlite::{Connection, OpenFlags};
-use monarr_db::Database;
+use monarr_db::{Database, LATEST_SCHEMA_VERSION};
 use monarr_postprocess::subtitles::probe_embedded_tracks_cached;
 use monarr_postprocess::SubtitleModule;
 use serde_json::json;
@@ -70,11 +70,11 @@ async fn run() -> Result<()> {
     }
     {
         let c = Connection::open_with_flags(&copy, ro)?;
-        if !c.query_row("SELECT (SELECT max(version) FROM schema_migrations)=71
+        if !c.query_row("SELECT (SELECT max(version) FROM schema_migrations)=?1
           AND NOT EXISTS (SELECT 1 FROM media_file_revisions)
           AND NOT EXISTS (SELECT 1 FROM catalog_items WHERE kind IS NULL OR kind NOT IN ('movie','tv'))
           AND NOT EXISTS (SELECT 1 FROM kv_settings WHERE key GLOB 'publication.subtitle.v1.*'
-            AND json_extract(value_json,'$.state') IS NOT 'committed')", [],|r|r.get::<_,bool>(0))? {
+            AND json_extract(value_json,'$.state') IS NOT 'committed')", [LATEST_SCHEMA_VERSION],|r|r.get::<_,bool>(0))? {
             return Err("unexpected source".into());
         }
     }

@@ -825,4 +825,26 @@
   .req-detail-modal .modal-foot { padding-block: 8px; }
 }
 
+@media (max-width: 360px) {
+  .cal-toolbar .segmented {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+  }
+  .cal-toolbar .segmented .seg-btn {
+    justify-content: center;
+    min-height: 44px;
+  }
+  .cal-grid {
+    grid-template-columns: repeat(7, minmax(44px, 1fr));
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .cal-cell,
+  :root[data-density="compact"] .cal-cell,
+  .cal-dow {
+    min-width: 44px;
+  }
+}
+
 main :is(h1,h2)[tabindex="-1"] { scroll-margin-top: calc(var(--topbar-h) + 12px); }

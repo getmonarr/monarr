@@ -261,6 +261,56 @@ impl Database {
             .await
     }
 
+    /// Atomically insert a catalog item (and optional provider aliases) inside an
+    /// `IMMEDIATE` write transaction only if `find_duplicate` returns `None`.
+    /// Returns `Ok(None)` when inserted, or `Ok(Some(existing))` on duplicate.
+    pub async fn insert_catalog_item_if_absent(
+        &self,
+        item: &CatalogItem,
+        aliases: Vec<(ExternalIdScheme, String)>,
+        find_duplicate: impl FnOnce(&[CatalogItem]) -> Option<CatalogItem> + Send + 'static,
+    ) -> Result<Option<CatalogItem>> {
+        let prepared = Self::prepare_catalog_item_write(item)?;
+        self.with_conn(move |conn| {
+            let db_err = |e: rusqlite::Error| MonarrError::Database(e.to_string());
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .map_err(db_err)?;
+            let existing = {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "SELECT id, kind, title, year, external_id, monitored, quality_profile, root_path,
+                                status, metadata_json, created_at, updated_at
+                         FROM catalog_items WHERE kind = ?1",
+                    )
+                    .map_err(db_err)?;
+                collect_rows(&mut stmt, params![prepared.kind], |row| {
+                    map_raw_catalog_item(row).map(build_catalog_item)
+                })?
+            };
+            if let Some(dup) = find_duplicate(&existing) {
+                tx.commit().map_err(db_err)?;
+                return Ok(Some(dup));
+            }
+            Self::exec_upsert_catalog_item(&tx, &prepared)?;
+            for (scheme, value) in aliases {
+                Self::exec_upsert_external_id(
+                    &tx,
+                    &ExternalIdRef {
+                        catalog_item_id: prepared.id.clone(),
+                        scheme,
+                        value,
+                    },
+                )?;
+            }
+            tx.commit().map_err(db_err)?;
+            Ok(None)
+        })
+        .await
+    }
+
     /// Resolve search identity in the same transaction that publishes the
     /// new item, its provider aliases and initial bucket. A replay must not
     /// replace another item's settings or move it to a different bucket.

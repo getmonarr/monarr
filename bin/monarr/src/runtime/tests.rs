@@ -10988,3 +10988,62 @@ custom_formats:
 
     rt2.shutdown(Duration::from_secs(5)).await;
 }
+
+#[tokio::test]
+async fn f015_indexer_upsert_and_test_block_monarr_own_web_listener_port() {
+    let tmp = TempDirGuard::new("monarr-f015-ssrf");
+    let rt = build_test_runtime(&tmp.0).await;
+    rt.config.write().await.web.bind_addr = "127.0.0.1:49284".into();
+
+    for bad_url in [
+        "http://127.0.0.1:49284/healthz",
+        "http://localhost:49284/healthz",
+        "http://[::1]:49284/healthz",
+        "http://0.0.0.0:49284/healthz",
+    ] {
+        let err = rt
+            .upsert_native_indexer(json!({
+                "id": "ssrf-self",
+                "name": "Self",
+                "kind": "torznab",
+                "url": bad_url
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MonarrError::Policy(_)),
+            "expected Policy error for {bad_url}, got {err:?}"
+        );
+    }
+
+    // Distinct loopback port (e.g., local Torznab mock) remains permitted.
+    let ok = rt
+        .upsert_native_indexer(json!({
+            "id": "local-mock",
+            "name": "Local Mock",
+            "kind": "torznab",
+            "url": "http://127.0.0.1:18802/api"
+        }))
+        .await;
+    assert!(
+        ok.is_ok(),
+        "separate loopback port must remain allowed: {ok:?}"
+    );
+
+    // Pre-existing DB row targeting self web port is also blocked on /test.
+    let mut row = rt
+        .db
+        .get_native_indexer("local-mock")
+        .await
+        .unwrap()
+        .unwrap();
+    row.url = "http://127.0.0.1:49284/healthz".into();
+    rt.db.upsert_native_indexer(&row).await.unwrap();
+    let test_err = rt.test_indexer("local-mock").await.unwrap_err();
+    assert!(
+        matches!(test_err, MonarrError::Policy(_)),
+        "expected Policy error on test_indexer self port, got {test_err:?}"
+    );
+
+    let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
+}

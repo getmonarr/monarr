@@ -756,6 +756,65 @@ impl MonarrRuntime {
     }
 
     #[cfg(feature = "indexers")]
+    pub(super) async fn validate_indexer_target_url(
+        &self,
+        url: &str,
+        indexer_id: &str,
+    ) -> Result<()> {
+        let parsed = monarr_indexers::validate_indexer_url(url, indexer_id)?;
+        let bind_addr = {
+            let cfg = self.config.read().await;
+            cfg.web.bind_addr.trim().to_string()
+        };
+        let (bind_host, bind_port) = if let Ok(sa) = bind_addr.parse::<std::net::SocketAddr>() {
+            (Some(sa.ip()), sa.port())
+        } else if let Some(rest) = bind_addr.strip_prefix('[') {
+            rest.split_once("]:")
+                .and_then(|(h, p)| {
+                    Some((h.parse::<std::net::IpAddr>().ok(), p.parse::<u16>().ok()?))
+                })
+                .unwrap_or((None, 0))
+        } else if let Some((h, p)) = bind_addr.rsplit_once(':') {
+            (
+                h.parse::<std::net::IpAddr>().ok(),
+                p.parse::<u16>().unwrap_or(0),
+            )
+        } else {
+            (None, 0)
+        };
+        if bind_port > 0 && parsed.port_or_known_default() == Some(bind_port) {
+            let target_host = parsed
+                .host_str()
+                .map(|h| {
+                    h.trim_matches(['[', ']'])
+                        .trim_end_matches('.')
+                        .to_ascii_lowercase()
+                })
+                .unwrap_or_default();
+            let target_ip = target_host
+                .parse::<std::net::IpAddr>()
+                .ok()
+                .map(|ip| match ip {
+                    std::net::IpAddr::V6(v6) => {
+                        v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(ip)
+                    }
+                    other => other,
+                });
+            let is_self_host = target_host == "localhost"
+                || target_host.ends_with(".localhost")
+                || target_host == "ip6-localhost"
+                || target_ip.is_some_and(|ip| ip.is_loopback() || ip.is_unspecified())
+                || bind_host.zip(target_ip).is_some_and(|(bh, ti)| bh == ti);
+            if is_self_host {
+                return Err(MonarrError::Policy(format!(
+                    "indexer '{indexer_id}' url blocked: refuses targeting monarr's own web listener port {bind_port}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "indexers")]
     pub(super) async fn cp_upsert_native_indexer(&self, req: Value) -> Result<Value> {
         self.gate(ModuleId::Indexers)?;
         self.ensure_mutations_allowed("upsert_native_indexer")
@@ -823,7 +882,7 @@ impl MonarrRuntime {
                 normalize_indexer_slug(source)
             });
         let id = validate_secret_key(&raw_id)?;
-        monarr_indexers::validate_indexer_url(&url, &id)?;
+        self.validate_indexer_target_url(&url, &id).await?;
 
         let existing = self.db.get_native_indexer(&id).await?;
         let preset_id =

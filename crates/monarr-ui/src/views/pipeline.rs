@@ -5504,7 +5504,9 @@ fn run_yt_search(
 ) {
     let trimmed = q.trim().to_string();
     if trimmed.is_empty() {
-        search.error.set(Some("Enter a YouTube search query".to_string()));
+        search
+            .error
+            .set(Some("Enter a YouTube search query".to_string()));
         return;
     }
     let generation = search.generation.get_untracked().wrapping_add(1);

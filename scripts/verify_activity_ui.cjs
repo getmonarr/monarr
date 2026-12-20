@@ -82,7 +82,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   }));
   await mock('transfers', () => ({ transfers: rows() }));
   let badges = [];
-  await mock('transfers/badges', () => ({ badges }));
+  await mock('transfers/badges?scope=owned', () => ({ badges }));
   await mock('transfers?summary=true', () => ({
     total: rows().length, active: 2, download_rate_bps: 1350000, upload_rate_bps: 0,
   }));
@@ -261,7 +261,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
     await mock('transfers', () => ({ transfers: [...rows().slice(0, 2), row] }));
     let hold;
     const held = new Promise(resolve => { hold = resolve; });
-    await page.route(base + '/api/v1/transfers/badges', route =>
+    await page.route(base + '/api/v1/transfers/badges?scope=owned', route =>
       route.request().method() === 'GET' ? hold(route) : route.fallback(), { times: 1 });
     await page.getByTitle('Refresh current view', { exact: true }).click();
     try { await idleName.getByText('Verifying', { exact: true }).waitFor({ timeout: 4000 }); } catch (e) { console.error('DEBUG_IDLE_HTML:', await idleName.innerHTML()); throw e; }

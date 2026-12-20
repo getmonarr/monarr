@@ -7,7 +7,7 @@
 //! No worker, provider, publication or automatic library scan is started.
 use monarr_db::{
     rusqlite::{Connection, OpenFlags},
-    Database,
+    Database, LATEST_SCHEMA_VERSION,
 };
 use monarr_postprocess::legacy_subtitles::{
     refresh, refresh_trusted, validate, Policy, Report, Selection,
@@ -47,12 +47,12 @@ fn detached(source: &Path) -> Result<()> {
     let c =
         Connection::open_with_flags(format!("file:{}?mode=ro&immutable=1", source.display()), ro)?;
     c.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")?;
-    let ok=c.query_row("SELECT (SELECT max(version) FROM schema_migrations)=71
+    let ok=c.query_row("SELECT (SELECT max(version) FROM schema_migrations)=?1
         AND NOT EXISTS(SELECT 1 FROM catalog_items WHERE kind IS NULL OR kind NOT IN ('tv','movie'))
         AND NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check)
         AND NOT EXISTS(SELECT 1 FROM arr_commands WHERE lower(trim(status))='started' AND ended_at IS NULL
           AND ((lower(trim(domain)) IN ('sonarr','radarr') AND lower(trim(name))='backup')
-            OR (lower(trim(domain))='lidarr' AND lower(trim(name))='rescanfolders')))",[],|r|r.get::<_,bool>(0))?;
+            OR (lower(trim(domain))='lidarr' AND lower(trim(name))='rescanfolders')))",[LATEST_SCHEMA_VERSION],|r|r.get::<_,bool>(0))?;
     ensure(ok, "unexpected or unclean queue")
 }
 

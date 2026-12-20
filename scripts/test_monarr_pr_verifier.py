@@ -108,13 +108,63 @@ class TestWasmGzipCapWithGlobeJs(unittest.TestCase):
             os.makedirs(os.path.dirname(source))
             with open(source, "w", encoding="utf-8"):
                 pass
-            sizes = dict.fromkeys(assets, 10)
-            sizes[verifier.WASM_GLOBE_ASSET_NAME] = 5
-            report = json.dumps({"gzip_bytes": sizes})
+            startup_sizes = dict.fromkeys(verifier.WASM_DIST_ASSET_NAMES, 10)
+            globe_sizes = {
+                verifier.WASM_GLOBE_ASSET_NAME: 5,
+                "monarr_globe.js": 7,
+                "monarr_globe_bg.wasm": 13,
+            }
+            report = json.dumps(
+                {
+                    "gzip_bytes": startup_sizes,
+                    "total": 40,
+                    "limit": verifier.WASM_UI_GZ_CAP_BYTES,
+                    "globe_on_demand": {
+                        "gzip_bytes": globe_sizes,
+                        "total": 20,
+                        "served_total_with_loader": 25,
+                        "limit": verifier.WASM_GLOBE_GZ_CAP_BYTES,
+                    },
+                }
+            )
             with mock.patch.object(subprocess, "check_output", return_value=report):
-                self.assertEqual(verifier.check_wasm_dist_gzip_cap(dist, 45), (45, sizes))
-                with self.assertRaisesRegex(RuntimeError, "exceeds 44"):
-                    verifier.check_wasm_dist_gzip_cap(dist, 44)
+                self.assertEqual(
+                    verifier.check_wasm_dist_gzip_cap(dist, 40, globe_limit_bytes=25),
+                    (40, startup_sizes),
+                )
+                with self.assertRaisesRegex(RuntimeError, "WASM UI gzipped bundle 40 B exceeds 39"):
+                    verifier.check_wasm_dist_gzip_cap(dist, 39, globe_limit_bytes=25)
+                with self.assertRaisesRegex(RuntimeError, "On-demand globe gzipped bundle 25 B exceeds 24"):
+                    verifier.check_wasm_dist_gzip_cap(dist, 40, globe_limit_bytes=24)
+
+            # Inline script accepts actual xtask schema and rejects oversized startup/globe.
+            for startup_lim, globe_lim, expected_rc in ((40, 25, 0), (39, 25, 1), (40, 24, 1)):
+                script = verifier._WASM_CAP_CHECK_PY.replace(
+                    f"limit = {verifier.WASM_UI_GZ_CAP_BYTES}", f"limit = {startup_lim}"
+                ).replace(
+                    f"globe_limit = {verifier.WASM_GLOBE_GZ_CAP_BYTES}", f"globe_limit = {globe_lim}"
+                )
+                with mock.patch.object(subprocess, "check_output", return_value=report.encode("utf-8")):
+                    code = (
+                        "import subprocess, sys; "
+                        f"subprocess.check_output = lambda *a, **k: {report.encode('utf-8')!r}; "
+                        + script
+                    )
+                    proc = subprocess.run(
+                        [sys.executable, "-c", code],
+                        cwd=tmp,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, expected_rc, proc.stderr + proc.stdout)
+                    self.assertIn("GLOBE_GZ_TOTAL", proc.stdout)
+
+            # Missing globe_on_demand section must fail closed as incomplete.
+            legacy_report = json.dumps({"gzip_bytes": startup_sizes})
+            with mock.patch.object(subprocess, "check_output", return_value=legacy_report):
+                with self.assertRaisesRegex(RuntimeError, "Incomplete WASM bundle report"):
+                    verifier.check_wasm_dist_gzip_cap(dist, 40, globe_limit_bytes=25)
 
     def test_includes_globe_js_and_rejects_when_combined_exceeds_limit(self):
         # Deterministic incompressible-ish pseudo-random bytes so gzip size is predictable.

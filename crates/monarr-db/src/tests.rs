@@ -5242,7 +5242,7 @@ async fn migration_0045_to_0060_real_offline_upgrade_preserves_tv_auth_and_trans
                     r.get(0)
                 })
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
-            assert_eq!(max_ver, 73);
+            assert_eq!(max_ver, LATEST_SCHEMA_VERSION);
 
             let mut stmt = conn
                 .prepare("SELECT version, applied_at FROM schema_migrations ORDER BY version ASC")

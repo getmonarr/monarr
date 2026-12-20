@@ -905,8 +905,88 @@ impl IndexerClient for TorznabAdapter {
             let safe_desc = redact_cfg_secrets(&desc, &self.cfg);
             return Err(Self::torznab_xml_error(&self.cfg.id, &code, &safe_desc));
         }
+        validate_torznab_caps_xml(&self.cfg.id, &body)?;
         Ok(format!("caps ok (HTTP {})", status.as_u16()))
     }
+}
+
+/// Validate that a Torznab/Newznab `?t=caps` response body is well-formed XML
+/// with a `<caps>` or `<rss>` root element (rejects JSON/HTML/arbitrary HTTP 200 bodies).
+fn validate_torznab_caps_xml(indexer_id: &str, xml: &str) -> Result<()> {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut saw_root = false;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(XmlEvent::Start(ref e)) => {
+                let local = parse_xml_local_name(e.name().as_ref());
+                if stack.is_empty() {
+                    if saw_root || !matches!(local.as_str(), "caps" | "rss") {
+                        return Err(MonarrError::Indexer {
+                            indexer: indexer_id.to_string(),
+                            message: "unexpected root element in caps XML response".into(),
+                        });
+                    }
+                    saw_root = true;
+                }
+                stack.push(local);
+            }
+            Ok(XmlEvent::Empty(ref e)) => {
+                let local = parse_xml_local_name(e.name().as_ref());
+                if stack.is_empty() {
+                    if saw_root || !matches!(local.as_str(), "caps" | "rss") {
+                        return Err(MonarrError::Indexer {
+                            indexer: indexer_id.to_string(),
+                            message: "unexpected root element in caps XML response".into(),
+                        });
+                    }
+                    saw_root = true;
+                }
+            }
+            Ok(XmlEvent::Text(ref e)) => {
+                if stack.is_empty() {
+                    let text = e
+                        .decode()
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).into_owned());
+                    if !text.trim().is_empty() {
+                        return Err(MonarrError::Indexer {
+                            indexer: indexer_id.to_string(),
+                            message: "non-XML content in caps response".into(),
+                        });
+                    }
+                }
+            }
+            Ok(XmlEvent::End(ref e)) => {
+                let local = parse_xml_local_name(e.name().as_ref());
+                if stack.pop().as_deref() != Some(local.as_str()) {
+                    return Err(MonarrError::Indexer {
+                        indexer: indexer_id.to_string(),
+                        message: "mismatched XML end tag in caps response".into(),
+                    });
+                }
+            }
+            Ok(XmlEvent::Eof) => break,
+            Err(e) => {
+                return Err(MonarrError::Indexer {
+                    indexer: indexer_id.to_string(),
+                    message: format!("invalid caps XML response: {e}"),
+                });
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if !saw_root || !stack.is_empty() {
+        return Err(MonarrError::Indexer {
+            indexer: indexer_id.to_string(),
+            message: "incomplete or missing <caps> XML response".into(),
+        });
+    }
+    Ok(())
 }
 
 const TORZNAB_CAPS_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -9573,5 +9653,84 @@ search:
             let _ = t.await;
         }
         assert_eq!(backlog_hits.load(AtomicOrdering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn f015_torznab_test_connection_requires_valid_caps_xml() {
+        let app = Router::new()
+            .route(
+                "/json",
+                get(|| async { r#"{"status":"ok"}"# }),
+            )
+            .route(
+                "/html",
+                get(|| async { "<html><body>ok</body></html>" }),
+            )
+            .route("/empty", get(|| async { "" }))
+            .route("/other", get(|| async { r#"<?xml version="1.0"?><other/>"# }))
+            .route(
+                "/rss",
+                get(|| async { r#"<?xml version="1.0"?><rss version="2.0"><channel/></rss>"# }),
+            )
+            .route(
+                "/caps",
+                get(|| async {
+                    r#"<?xml version="1.0"?><caps><server title="Mock"/><searching><search available="yes" supportedParams="q"/></searching></caps>"#
+                }),
+            )
+            .route("/caps-empty", get(|| async { "<caps/>" }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let hub = IndexerHub::from_configs(&[], db, EventBus::default()).unwrap();
+        for (id, path) in [
+            ("bad-json", "/json"),
+            ("bad-html", "/html"),
+            ("bad-empty", "/empty"),
+            ("bad-other", "/other"),
+        ] {
+            hub.upsert_runtime_indexer(IndexerConfig {
+                id: id.into(),
+                name: id.into(),
+                kind: IndexerKind::Torznab,
+                url: format!("http://{addr}{path}"),
+                enabled: true,
+                requests_per_minute: 60,
+                burst: 5,
+                ..Default::default()
+            })
+            .await;
+            let err = hub.test_indexer(id).await.unwrap_err().to_string();
+            assert!(
+                err.contains("caps") || err.contains("XML"),
+                "{id} must fail caps XML validation, got: {err}"
+            );
+        }
+        for (id, path) in [
+            ("ok-caps", "/caps"),
+            ("ok-caps-empty", "/caps-empty"),
+            ("ok-rss", "/rss"),
+        ] {
+            hub.upsert_runtime_indexer(IndexerConfig {
+                id: id.into(),
+                name: id.into(),
+                kind: IndexerKind::Torznab,
+                url: format!("http://{addr}{path}"),
+                enabled: true,
+                requests_per_minute: 60,
+                burst: 5,
+                ..Default::default()
+            })
+            .await;
+            let msg = hub
+                .test_indexer(id)
+                .await
+                .expect("valid caps XML must pass");
+            assert!(msg.contains("caps ok"), "{msg}");
+        }
     }
 }

@@ -20,6 +20,36 @@ struct CmdEntry {
     action: CmdAction,
 }
 
+fn cmd_match_rank(title: &str, subtitle: &str, group: &str, q: &str) -> Option<u8> {
+    if q.is_empty() {
+        return Some(0);
+    }
+    let tl = title.to_ascii_lowercase();
+    let seg = tl.rsplit_once(" · ").map_or(tl.as_str(), |(_, s)| s);
+    if tl == q || seg == q {
+        Some(0)
+    } else if tl.starts_with(q) || seg.starts_with(q) {
+        Some(1)
+    } else if tl.contains(q) {
+        Some(2)
+    } else if subtitle.to_ascii_lowercase().contains(q) {
+        Some(3)
+    } else if group.to_ascii_lowercase().contains(q) {
+        Some(4)
+    } else {
+        None
+    }
+}
+
+fn rank_cmd_entries(all: Vec<CmdEntry>, q: &str, limit: usize) -> Vec<CmdEntry> {
+    let mut ranked: Vec<(u8, CmdEntry)> = all
+        .into_iter()
+        .filter_map(|e| cmd_match_rank(&e.title, &e.subtitle, e.group, q).map(|r| (r, e)))
+        .collect();
+    ranked.sort_by_key(|(r, _)| *r);
+    ranked.into_iter().map(|(_, e)| e).take(limit).collect()
+}
+
 #[derive(Clone)]
 enum CmdAction {
     Nav(Route),
@@ -502,16 +532,7 @@ pub fn cmd_palette() -> AnyView {
             }
         }
 
-        let mut out: Vec<CmdEntry> = all
-            .into_iter()
-            .filter(|e| {
-                q.is_empty()
-                    || e.title.to_ascii_lowercase().contains(&q)
-                    || e.subtitle.to_ascii_lowercase().contains(&q)
-                    || e.group.to_ascii_lowercase().contains(&q)
-            })
-            .take(23)
-            .collect();
+        let mut out = rank_cmd_entries(all, &q, 23);
         let raw_q = query.get().trim().to_string();
         if is_admin && !raw_q.is_empty() {
             out.push(CmdEntry {
@@ -742,4 +763,77 @@ pub fn cmd_palette() -> AnyView {
         )}
     }
     .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(group: &'static str, title: &str, subtitle: &str) -> CmdEntry {
+        CmdEntry {
+            group,
+            title: title.to_string(),
+            subtitle: subtitle.to_string(),
+            action: CmdAction::ToggleTheme,
+        }
+    }
+
+    #[test]
+    fn vault_query_ranks_secrets_vault_ahead_of_subtitle_match() {
+        let entries = vec![
+            entry(
+                "Workspace",
+                "Manage · Live TV Sources & Client Endpoints",
+                "M3U/Xtream Vault, Profiles, Tokens & HDHR/XC Copy Cards",
+            ),
+            entry(
+                "Workspace",
+                "Manage · Secrets Vault",
+                "AES-256-GCM Credentials & Passkey Extractor",
+            ),
+        ];
+        let ranked = rank_cmd_entries(entries, "vault", 23);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].title, "Manage · Secrets Vault");
+        assert_eq!(
+            ranked[1].title,
+            "Manage · Live TV Sources & Client Endpoints"
+        );
+    }
+
+    #[test]
+    fn match_rank_orders_exact_prefix_title_subtitle_group_and_keeps_ties() {
+        assert_eq!(cmd_match_rank("Any", "Sub", "Grp", ""), Some(0));
+        assert_eq!(cmd_match_rank("Vault", "x", "y", "vault"), Some(0));
+        assert_eq!(cmd_match_rank("Manage · Vault", "x", "y", "vault"), Some(0));
+        assert_eq!(cmd_match_rank("Vault Lab", "x", "y", "vault"), Some(1));
+        assert_eq!(
+            cmd_match_rank("Manage · Vaults", "x", "y", "vault"),
+            Some(1)
+        );
+        assert_eq!(
+            cmd_match_rank("Manage · Secrets Vault", "x", "y", "vault"),
+            Some(2)
+        );
+        assert_eq!(
+            cmd_match_rank("Live TV", "M3U Vault", "y", "vault"),
+            Some(3)
+        );
+        assert_eq!(cmd_match_rank("Item", "Sub", "Vaults", "vault"), Some(4));
+        assert_eq!(
+            cmd_match_rank("Home", "Overview", "Workspace", "vault"),
+            None
+        );
+
+        let mut all: Vec<CmdEntry> = (0..25)
+            .map(|i| entry("Workspace", &format!("Item {i}"), "contains vault"))
+            .collect();
+        all.push(entry("Workspace", "Manage · Secrets Vault", "AES"));
+        all.push(entry("Workspace", "Manage · Vault", "Exact segment"));
+        let ranked = rank_cmd_entries(all, "vault", 23);
+        assert_eq!(ranked.len(), 23);
+        assert_eq!(ranked[0].title, "Manage · Vault");
+        assert_eq!(ranked[1].title, "Manage · Secrets Vault");
+        assert_eq!(ranked[2].title, "Item 0");
+    }
 }

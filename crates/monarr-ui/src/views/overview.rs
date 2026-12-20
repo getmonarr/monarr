@@ -285,7 +285,14 @@ pub fn overview_view() -> AnyView {
                             span_kids(
                                 "",
                                 vec![
-                                    strong_t(crate::api::fmt_suf(&(pending_prunes), " transfers")),
+                                    strong_t(crate::api::fmt_suf(
+                                        &(pending_prunes),
+                                        if pending_prunes == 1 {
+                                            " transfer"
+                                        } else {
+                                            " transfers"
+                                        },
+                                    )),
                                     text(" eligible for review."),
                                 ],
                             ),
@@ -366,7 +373,7 @@ pub fn overview_view() -> AnyView {
 
     // Keep the readiness probe alive for the write restrictions banner even
     // when the user removes every optional widget.
-    let readiness_card = super::readiness::panel(app, false, readiness);
+    let readiness_card = super::readiness::panel(app, false, readiness, None);
 
     let incident_rows = dyn_v(move || {
         let list = incidents.get().unwrap_or_default();
@@ -639,29 +646,41 @@ fn now_playing(app: AppState) -> AnyView {
         let (playing, detail) = sessions.as_ref().map_or_else(unavailable, |s| {
             (s.len().to_string(), "Plex sessions".to_string())
         });
-        let summary = summary_item(
-            IconKind::Play,
-            Widget::Playing.label(),
-            playing,
-            detail,
+        let mut card_kids = vec![
+            el(
+                "overview-label",
+                vec![icon(IconKind::Play, 18), text(Widget::Playing.label())],
+            ),
+            strong_cls("overview-value", playing),
+            div_t("overview-detail", detail),
             btn("btn ghost", "Open Plex", move || {
                 open_workspace(app, Route::Ops(OpsTab::Plex))
             }),
-        );
-        let mut cards = vec![summary];
-        for session in sessions.unwrap_or_default() {
-            let title = s_field(&session, &["title", "grandparent_title"]);
-            let user = s_field(&session, &["user", "username"]);
-            let state = s_field(&session, &["state", "player_state"]);
-            cards.push(el(
-                "subbox sensitive-text",
-                vec![
-                    div_t("fw-600", title.into()),
-                    div_t("field-hint", format!("{user} · {state}")),
-                ],
-            ));
+        ];
+        let active = sessions.unwrap_or_default();
+        if !active.is_empty() {
+            let mut list = Vec::with_capacity(active.len());
+            for session in active {
+                let title = s_field(&session, &["title", "grandparent_title"]);
+                let user = s_field(&session, &["user", "username"]);
+                let state = s_field(&session, &["state", "player_state"]);
+                list.push(el(
+                    "subbox",
+                    vec![
+                        div_t("fw-600 sensitive-text", title.into()),
+                        el(
+                            "field-hint",
+                            vec![
+                                span_t("sensitive-text", user.into()),
+                                span_t("", format!(" · {state}")),
+                            ],
+                        ),
+                    ],
+                ));
+            }
+            card_kids.push(el("stack overview-sessions", list));
         }
-        el("stack", cards)
+        el("card overview-stat", card_kids)
     })
 }
 

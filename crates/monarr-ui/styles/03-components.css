@@ -50,6 +50,12 @@
   background: var(--accent-hover);
   border-color: var(--accent-hover);
 }
+.btn.primary:disabled {
+  background: var(--bg-elevated);
+  border-color: var(--border);
+  color: var(--ink-3);
+  opacity: 0.72;
+}
 .btn.ghost {
   background: transparent;
   border-color: transparent;
@@ -1200,7 +1206,13 @@ button.live-rate-pill.alt-on {
 
 
 /* A separate scroll area keeps transient messages clear of all active controls. */
-#app { --notice-space: 0px; --notice-height: clamp(50px, 16dvh, 72px); }
+#app { --notice-space: 0px; --notice-height: clamp(44px, 12dvh, 56px); }
+@media (max-width: 720px) {
+  #app { --notice-height: clamp(84px, 12dvh, 96px); }
+}
+@media (max-width: 360px) {
+  #app { --notice-height: clamp(102px, 20dvh, 116px); }
+}
 #app.notice-space {
   --notice-space: calc(var(--notice-height) + env(safe-area-inset-bottom));
   height: calc(100dvh - var(--notice-space));
@@ -1216,20 +1228,32 @@ body:has(#app.notice-space) { overflow:hidden; }
   overflow-y: auto;
   overscroll-behavior: contain;
   gap: 3px;
-  pointer-events: auto;
+  padding-inline: 12px;
+  pointer-events: none;
   scrollbar-gutter: stable;
+}
+@media (min-width: 901px) {
+  #app:has(.app-shell) .toast-stack {
+    left: var(--rail-w);
+    right: 0;
+    width: auto;
+  }
+  #app:has(.app-shell.rail-collapsed) .toast-stack {
+    left: var(--rail-collapsed-w);
+  }
 }
 #app .toast {
   flex: none;
-  width: min(100%, 780px);
-  min-height: var(--notice-height);
+  width: min(100%, 680px);
+  min-height: 44px;
   align-items: center;
   margin-inline: auto;
   padding: 5px 12px;
   overflow-wrap: anywhere;
+  pointer-events: auto;
 }
 .toast > .flex { min-width: 0; }
-.toast .btn { flex: none; align-self:flex-start; }
+.toast .btn { flex: none; align-self: center; }
 #app .app-rail, #app .app-shell, #app .portal-shell { min-height: calc(100dvh - var(--notice-space)); }
 #app .app-rail { height: calc(100dvh - var(--notice-space)); }
 #app .page-wrap.full-bleed { height: calc(100dvh - var(--topbar-h) - var(--notice-space)); }

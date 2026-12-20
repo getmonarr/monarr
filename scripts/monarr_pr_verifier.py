@@ -87,9 +87,15 @@ def run_cmd(cmd, cwd=None, timeout=600, env=None, input_text=None):
 SHARED_CORE_CRATES = frozenset({"monarr-kernel", "monarr-core", "monarr-db"})
 SHARED_DOWNSTREAM_CRATES = ("monarr-web",)
 WASM_UI_GZ_CAP_BYTES = 1_048_576
+WASM_GLOBE_GZ_CAP_BYTES = 65_536
 WASM_DIST_DIR_REL = os.path.join("crates", "monarr-web", "src", "ui", "dist")
 WASM_GLOBE_JS_REL = os.path.join("crates", "monarr-web", "src", "ui", "dist", "globe.min.js")
 WASM_GLOBE_ASSET_NAME = "globe.min.js"
+WASM_GLOBE_ON_DEMAND_ASSET_NAMES = (
+    "globe.min.js",
+    "monarr_globe.js",
+    "monarr_globe_bg.wasm",
+)
 WASM_DIST_ASSET_NAMES = (
     "monarr_ui_bg.wasm",
     "monarr_ui.js",
@@ -141,17 +147,21 @@ _WASM_CAP_CHECK_PY = (
     f"names = {WASM_DIST_ASSET_NAMES!r}; "
     f"globe = {WASM_GLOBE_JS_REL!r}; "
     f"globe_name = {WASM_GLOBE_ASSET_NAME!r}; "
+    f"globe_names = {WASM_GLOBE_ON_DEMAND_ASSET_NAMES!r}; "
     f"limit = {WASM_UI_GZ_CAP_BYTES}; "
+    f"globe_limit = {WASM_GLOBE_GZ_CAP_BYTES}; "
     "assets = [(n, os.path.join(d, n)) for n in names] + [(globe_name, globe)]; "
     "missing = [p for _, p in assets if not os.path.isfile(p)]; "
     "assert not missing, f'missing dist/ui files: {missing}'; "
-    f"sizes = (json.loads(subprocess.check_output({_WASM_BUNDLE_CMD!r}))['gzip_bytes'] "
-    f"if os.path.isfile({_WASM_BUNDLE_SRC!r}) else "
-    "{n: len(gzip.compress(open(p, 'rb').read(), 9)) for n, p in assets}); "
-    "assert set(sizes) == {n for n, _ in assets}, 'incomplete WASM bundle report'; "
+    f"has_xtask = os.path.isfile({_WASM_BUNDLE_SRC!r}); "
+    f"report = json.loads(subprocess.check_output({_WASM_BUNDLE_CMD!r})) if has_xtask else None; "
+    "sizes = report.get('gzip_bytes') if has_xtask else {n: len(gzip.compress(open(p, 'rb').read(), 9)) for n, p in assets}; "
+    "globe_sizes = (report.get('globe_on_demand') or {}).get('gzip_bytes') if (has_xtask and isinstance(report, dict) and isinstance(report.get('globe_on_demand'), dict)) else None; "
+    "assert (isinstance(sizes, dict) and set(sizes) == set(names) and all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in sizes.values()) and isinstance(globe_sizes, dict) and set(globe_sizes) == set(globe_names) and all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in globe_sizes.values())) if has_xtask else (set(sizes) == {n for n, _ in assets}), 'incomplete WASM bundle report'; "
     "total = sum(sizes.values()); "
-    "print('WASM_GZ_TOTAL', total, sizes); "
-    "sys.exit(0 if total <= limit else 1)"
+    "globe_total = sum(globe_sizes.values()) if has_xtask else None; "
+    "print('WASM_GZ_TOTAL', total, sizes, ('GLOBE_GZ_TOTAL', globe_total, globe_sizes) if has_xtask else ''); "
+    "sys.exit(0 if (total <= limit and (not has_xtask or globe_total <= globe_limit)) else 1)"
 )
 
 
@@ -262,10 +272,22 @@ def detect_pr_changed_files(wt_dir, base_ref="origin/main"):
     return []
 
 
+def _valid_size_map(mapping, expected_keys):
+    return (
+        isinstance(mapping, dict)
+        and set(mapping) == set(expected_keys)
+        and all(
+            isinstance(v, int) and not isinstance(v, bool) and v >= 0
+            for v in mapping.values()
+        )
+    )
+
+
 def check_wasm_dist_gzip_cap(
     dist_dir=WASM_DIST_DIR_REL,
     limit_bytes=WASM_UI_GZ_CAP_BYTES,
     globe_js_path=None,
+    globe_limit_bytes=WASM_GLOBE_GZ_CAP_BYTES,
 ):
     if globe_js_path is None:
         globe_js_path = os.path.join(os.path.normpath(dist_dir), WASM_GLOBE_ASSET_NAME)
@@ -283,20 +305,36 @@ def check_wasm_dist_gzip_cap(
             and os.path.abspath(globe_js_path) == os.path.join(root, WASM_GLOBE_JS_REL)
             and os.path.isfile(os.path.join(root, _WASM_BUNDLE_SRC))):
         report = json.loads(subprocess.check_output(_WASM_BUNDLE_CMD, cwd=root))
-        breakdown = report["gzip_bytes"]
-        if set(breakdown) != {name for name, _ in asset_paths}:
+        breakdown = report.get("gzip_bytes") if isinstance(report, dict) else None
+        globe_section = report.get("globe_on_demand") if isinstance(report, dict) else None
+        globe_breakdown = globe_section.get("gzip_bytes") if isinstance(globe_section, dict) else None
+        if (
+            not _valid_size_map(breakdown, WASM_DIST_ASSET_NAMES)
+            or not _valid_size_map(globe_breakdown, WASM_GLOBE_ON_DEMAND_ASSET_NAMES)
+        ):
             raise RuntimeError("Incomplete WASM bundle report")
+        total = sum(breakdown.values())
+        if total > limit_bytes:
+            raise RuntimeError(
+                f"WASM UI gzipped bundle {total} B exceeds {limit_bytes} B limit ({breakdown})"
+            )
+        globe_total = sum(globe_breakdown.values())
+        if globe_total > globe_limit_bytes:
+            raise RuntimeError(
+                f"On-demand globe gzipped bundle {globe_total} B exceeds {globe_limit_bytes} B limit ({globe_breakdown})"
+            )
+        return total, breakdown
     else:
         breakdown = {}
         for name, path in asset_paths:
             with open(path, "rb") as fh:
                 breakdown[name] = len(gzip.compress(fh.read(), compresslevel=9))
-    total = sum(breakdown.values())
-    if total > limit_bytes:
-        raise RuntimeError(
-            f"WASM UI gzipped bundle {total} B exceeds {limit_bytes} B limit ({breakdown})"
-        )
-    return total, breakdown
+        total = sum(breakdown.values())
+        if total > limit_bytes:
+            raise RuntimeError(
+                f"WASM UI gzipped bundle {total} B exceeds {limit_bytes} B limit ({breakdown})"
+            )
+        return total, breakdown
 
 
 def determine_checks(changed_files):

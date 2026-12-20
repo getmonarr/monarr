@@ -830,7 +830,7 @@ pub fn library_view(tab: Signal<LibraryTab>) -> AnyView {
         vec![
             view! { <div class="subnav-bar" class:hidden=move || tab.get()==LibraryTab::Schedule>{el("subnav-tabs", tabs)}</div> }.into_any(),
             show_if(
-                move || tab.get() == LibraryTab::Youtube,
+                move || tab.get() == LibraryTab::Youtube && app.module_active("media-feeds"),
                 move || bucket_bar(app),
             ),
             dyn_v(move || match tab.get() {
@@ -1762,6 +1762,54 @@ fn channel_image(class: &'static str, url: &str) -> AnyView {
 }
 
 fn youtube_workspace(app: AppState) -> AnyView {
+    let active = Memo::new(move |_| {
+        app.modules
+            .with(|mods| crate::state::module_active_in(mods, "media-feeds"))
+    });
+    dyn_v(move || {
+        if active.get() {
+            return active_youtube_workspace(app);
+        }
+        if app.modules.with(Vec::is_empty) {
+            return el(
+                "page-wrap",
+                vec![empty_state(
+                    "Checking YouTube / Media Feeds status",
+                    "Waiting for module status.",
+                )],
+            );
+        }
+        let msg = if app.module_status("media-feeds") == crate::state::ModuleStatus::NotCompiled {
+            "This build excludes the media-feeds module."
+        } else {
+            "Enable media-feeds in Setup & Modules to manage channels, queues, and RSS feeds."
+        };
+        el(
+            "page-wrap",
+            vec![el(
+                "card guard-off",
+                vec![
+                    icon(IconKind::Youtube, 24),
+                    el(
+                        "stack",
+                        vec![
+                            h3_t("card-title", "YouTube / Media Feeds is disabled".into()),
+                            p_t("workspace-description", msg.into()),
+                            el(
+                                "flex wrap",
+                                vec![btn("btn sm primary", "Open module settings", move || {
+                                    app.navigate(Route::Settings(SettingsTab::Setup))
+                                })],
+                            ),
+                        ],
+                    ),
+                ],
+            )],
+        )
+    })
+}
+
+fn active_youtube_workspace(app: AppState) -> AnyView {
     let yt_status = RwSignal::new(Value::Null);
     let channels = RwSignal::new(Vec::<Value>::new());
     let videos = RwSignal::new(Vec::<Value>::new());
@@ -2134,13 +2182,16 @@ fn youtube_workspace(app: AppState) -> AnyView {
                         &eng.get("muxer").cloned().unwrap_or(Value::Null),
                         &["ready"],
                     ) || b_field(&st, &["ready"]);
+                    let has_err = !s_field(&st, &["error"]).is_empty()
+                        || !s_field(&eng, &["error"]).is_empty();
+                    let fallback_tone = if has_err { "warn" } else { "info" };
                     vec![
                         status_badge(
-                            if dl_ready { "ok" } else { "warn" },
+                            if dl_ready { "ok" } else { fallback_tone },
                             "Stream Engine: Built-in".to_string(),
                         ),
                         status_badge(
-                            if mx_ready { "ok" } else { "warn" },
+                            if mx_ready { "ok" } else { fallback_tone },
                             "MP4 Remuxer: Built-in".to_string(),
                         ),
                     ]
@@ -3412,7 +3463,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
                             app.open_find_add("");
                         },
                     ),
-                    input_sig("text", "input-sm", "Add @handle, URL, or UC...", add_ch_in),
+                    input_sig("text", "input-sm", "Channel @handle or URL", add_ch_in),
                     btn_dyn(
                         || "btn sm",
                         move || add_ch_busy.get(),

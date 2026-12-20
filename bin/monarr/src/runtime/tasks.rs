@@ -11,6 +11,18 @@ impl MonarrRuntime {
         #[allow(unused_variables)] stream_defer_flag: Arc<std::sync::atomic::AtomicBool>,
         core_tasks: &mut Vec<(&'static str, tokio::task::JoinHandle<()>)>,
     ) {
+        #[cfg(not(all(
+            feature = "plex",
+            any(
+                feature = "mediaserver",
+                feature = "media-subtitles",
+                feature = "media-feeds",
+                feature = "collections",
+                feature = "media-library",
+                feature = "retention"
+            )
+        )))]
+        let _ = &defer_events;
         if local_secrets {
             return;
         }

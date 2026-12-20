@@ -1252,13 +1252,15 @@ pub fn system_workspace() -> AnyView {
     });
 
     let readiness = d::sig_null();
+    let fallback_rss =
+        Signal::derive(move || tel.get().get("process_rss_bytes").and_then(Value::as_u64));
     d::el(
         "page-wrap",
         vec![
             d::dyn_v_boxed(Box::new(move || {
                 render_health_kpis(&tel.get(), &readiness.get())
             })),
-            super::readiness::panel(app, true, readiness),
+            super::readiness::panel(app, true, readiness, Some(fallback_rss)),
             super::overview::event_viewer(app),
             render_mcp_card(app, cfg, mcp_tab, mcp_audit, audit_unavail),
             render_config_editor_card(app, cfg, form, cfg_saving, cfg_error),

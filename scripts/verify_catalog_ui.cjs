@@ -998,7 +998,7 @@ async function runVerification() {
     const editionProvResp = await editionProvReload;
     assert.equal(editionProvResp.status(), 200, 'drawer provenance reload after edition create failed');
 
-    const editionRow = drawer.locator('tr', { hasText: editionTitle });
+    const editionRow = drawer.locator('.item-entry[role="listitem"]', { hasText: editionTitle });
     await editionRow.waitFor({ state: 'visible' });
 
     setStage('add_track_node');
@@ -1035,13 +1035,14 @@ async function runVerification() {
     const trackProvResp = await trackProvReload;
     assert.equal(trackProvResp.status(), 200, 'drawer provenance reload after track create failed');
 
-    const trackRow = drawer.locator('tr', { hasText: trackTitle });
+    const trackRow = drawer.locator('.item-entry[role="listitem"]', { hasText: trackTitle });
     await trackRow.waitFor({ state: 'visible' });
 
     setStage('toggle_monitor');
     await trackRow.getByRole('button', { name: 'Unmonitor' }).click();
     await trackRow.getByRole('button', { name: 'Monitor' }).waitFor({ state: 'visible' });
-    await trackRow.getByText('Unmonitored').waitFor({ state: 'visible' });
+    await trackRow.locator('.item-entry-status .badge').getByText('Unmonitored', { exact: true }).waitFor({ state: 'visible' });
+    await trackRow.locator('.item-entry-status .field-hint', { hasText: /^Unmonitored$/ }).waitFor({ state: 'visible' });
 
     setStage('verify_api');
     const authHeaders = { Authorization: `Bearer ${token}` };
@@ -1079,16 +1080,18 @@ async function runVerification() {
     await page.locator('.poster-card', { hasText: artistTitle }).click();
     await drawer.waitFor({ state: 'visible' });
     await drawer.getByRole('heading', { name: artistTitle }).waitFor({ state: 'visible' });
-    await drawer.locator('tr', { hasText: editionTitle }).waitFor({ state: 'visible' });
-    const reloadedRow = drawer.locator('tr', { hasText: trackTitle });
+    await drawer.locator('.item-entry[role="listitem"]', { hasText: editionTitle }).waitFor({ state: 'visible' });
+    const reloadedRow = drawer.locator('.item-entry[role="listitem"]', { hasText: trackTitle });
     await reloadedRow.waitFor({ state: 'visible' });
     await reloadedRow.getByRole('button', { name: 'Monitor' }).waitFor({ state: 'visible' });
-    await reloadedRow.getByText('Unmonitored').waitFor({ state: 'visible' });
+    await reloadedRow.locator('.item-entry-status .badge').getByText('Unmonitored', { exact: true }).waitFor({ state: 'visible' });
+    await reloadedRow.locator('.item-entry-status .field-hint', { hasText: /^Unmonitored$/ }).waitFor({ state: 'visible' });
 
     setStage('toggle_remonitor');
     await reloadedRow.getByRole('button', { name: 'Monitor' }).click();
     await reloadedRow.getByRole('button', { name: 'Unmonitor' }).waitFor({ state: 'visible' });
-    await reloadedRow.getByText('Missing').waitFor({ state: 'visible' });
+    await reloadedRow.locator('.item-entry-status .badge').getByText('Missing', { exact: true }).waitFor({ state: 'visible' });
+    await reloadedRow.locator('.item-entry-status .field-hint', { hasText: /^Monitored$/ }).waitFor({ state: 'visible' });
     const remonProvResp = await context.request.get(provUrl, { headers: authHeaders });
     assert.equal(remonProvResp.status(), 200, 'GET /api/v1/library/{id}/provenance after remonitor failed');
     const remonProvJson = await remonProvResp.json();

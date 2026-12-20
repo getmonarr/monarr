@@ -8,7 +8,7 @@
 //! Historical proofs also require /ownership/arr/arr-candidates.json and
 //! /arrstate/arr.db. Keep all three stages separate.
 use monarr_core::MonarrError;
-use monarr_db::Database;
+use monarr_db::{Database, LATEST_SCHEMA_VERSION};
 use ring::digest::{Context, SHA256};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use rustix::fs::{flock, openat, statvfs, FlockOperation, Mode, OFlags, StatVfsMountFlags};
@@ -727,13 +727,13 @@ async fn stage(p: &Paths, guid: &str) -> Result<Counts> {
     original.execute_batch(
         "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;",
     )?;
-    let sql = "SELECT (SELECT max(version) FROM schema_migrations)=71
+    let sql = "SELECT (SELECT max(version) FROM schema_migrations)=?1
       AND NOT EXISTS(SELECT 1 FROM media_file_revisions)
       AND NOT EXISTS(SELECT 1 FROM catalog_items WHERE kind IS NULL OR kind NOT IN ('tv','movie'))
       AND NOT EXISTS(SELECT 1 FROM arr_commands WHERE lower(trim(status))='started' AND ended_at IS NULL
         AND ((lower(trim(domain)) IN ('sonarr','radarr') AND lower(trim(name))='backup')
          OR (lower(trim(domain))='lidarr' AND lower(trim(name))='rescanfolders')))";
-    let ok: bool = original.query_row(sql, [], |r| r.get(0))?;
+    let ok: bool = original.query_row(sql, [LATEST_SCHEMA_VERSION], |r| r.get(0))?;
     ensure(
         ok,
         "expected a legacy TV/movie snapshot without revisions or startup repairs",

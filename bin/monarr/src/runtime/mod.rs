@@ -258,9 +258,30 @@ impl ArtworkEnrichmentCache {
     }
 }
 
+#[cfg(any(
+    test,
+    feature = "bt-external",
+    feature = "usenet",
+    feature = "crossseed",
+    feature = "guardian"
+))]
 const GLOBE_INPUTS_FRESH_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+#[cfg(any(
+    test,
+    feature = "bt-external",
+    feature = "usenet",
+    feature = "crossseed",
+    feature = "guardian"
+))]
 const GLOBE_INPUTS_STALE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 
+#[cfg(any(
+    test,
+    feature = "bt-external",
+    feature = "usenet",
+    feature = "crossseed",
+    feature = "guardian"
+))]
 #[derive(Clone)]
 struct GlobeInputsSnapshot {
     fetched_at: std::time::Instant,
@@ -268,6 +289,13 @@ struct GlobeInputsSnapshot {
     clients: Vec<monarr_core::ClientVersionInfo>,
 }
 
+#[cfg(any(
+    test,
+    feature = "bt-external",
+    feature = "usenet",
+    feature = "crossseed",
+    feature = "guardian"
+))]
 enum GlobeInputsLookup {
     Fresh(
         Vec<monarr_core::TorrentPeerBatch>,
@@ -280,9 +308,22 @@ enum GlobeInputsLookup {
     Miss,
 }
 
-#[allow(dead_code)]
+#[cfg(any(
+    test,
+    feature = "bt-external",
+    feature = "usenet",
+    feature = "crossseed",
+    feature = "guardian"
+))]
 struct GlobeRefreshInflightGuard(Arc<std::sync::atomic::AtomicBool>);
 
+#[cfg(any(
+    test,
+    feature = "bt-external",
+    feature = "usenet",
+    feature = "crossseed",
+    feature = "guardian"
+))]
 impl Drop for GlobeRefreshInflightGuard {
     fn drop(&mut self) {
         self.0.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -290,31 +331,95 @@ impl Drop for GlobeRefreshInflightGuard {
 }
 
 pub(crate) struct GlobeInputsCache {
+    #[cfg(any(
+        test,
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
     state: std::sync::Mutex<(u64, Option<GlobeInputsSnapshot>)>,
+    #[cfg(any(
+        test,
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
     refresh_lock: tokio::sync::Mutex<()>,
+    #[cfg(any(
+        test,
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
     refresh_inflight: Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[allow(dead_code)]
 impl GlobeInputsCache {
     fn new() -> Self {
         Self {
+            #[cfg(any(
+                test,
+                feature = "bt-external",
+                feature = "usenet",
+                feature = "crossseed",
+                feature = "guardian"
+            ))]
             state: std::sync::Mutex::new((0, None)),
+            #[cfg(any(
+                test,
+                feature = "bt-external",
+                feature = "usenet",
+                feature = "crossseed",
+                feature = "guardian"
+            ))]
             refresh_lock: tokio::sync::Mutex::new(()),
+            #[cfg(any(
+                test,
+                feature = "bt-external",
+                feature = "usenet",
+                feature = "crossseed",
+                feature = "guardian"
+            ))]
             refresh_inflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
     pub(crate) fn invalidate(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.0 = guard.0.wrapping_add(1);
-        guard.1 = None;
+        #[cfg(any(
+            test,
+            feature = "bt-external",
+            feature = "usenet",
+            feature = "crossseed",
+            feature = "guardian"
+        ))]
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.0 = guard.0.wrapping_add(1);
+            guard.1 = None;
+        }
     }
 
+    #[cfg(any(
+        test,
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
     fn current_gen(&self) -> u64 {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).0
     }
 
+    #[cfg(any(
+        test,
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
     fn lookup(&self) -> GlobeInputsLookup {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match guard.1.as_ref() {
@@ -332,6 +437,13 @@ impl GlobeInputsCache {
         }
     }
 
+    #[cfg(any(
+        test,
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
     fn store_if_gen(
         &self,
         expected_gen: u64,
@@ -348,6 +460,13 @@ impl GlobeInputsCache {
         }
     }
 
+    #[cfg(any(
+        test,
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
     fn try_claim_refresh(&self) -> Option<GlobeRefreshInflightGuard> {
         self.refresh_inflight
             .compare_exchange(

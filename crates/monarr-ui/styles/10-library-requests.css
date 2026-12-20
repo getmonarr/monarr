@@ -237,8 +237,9 @@
 }
 .library-catalog .alpha-btn:focus-visible {outline:2px solid var(--accent);outline-offset:1px}
 .library-catalog .alpha-wall > div:first-child {min-width:0}
-.library-catalog .poster-card {min-width:0}
-.library-catalog .poster-meta {min-width:0;flex:1 0 auto;gap:6px}
+.library-catalog .poster-card {min-width:0;height:100%}
+.library-catalog .poster-meta {min-width:0;flex:1 1 auto;gap:6px;display:flex;flex-direction:column}
+.library-catalog .poster-title {min-height:calc(2 * 1.25em)}
 .library-catalog .poster-meta > * {flex-shrink:0}
 .library-catalog .poster-corner .badge {background:var(--bg-surface)}
 .library-catalog .poster-card:hover {transform:none}
@@ -262,8 +263,8 @@
 @media (max-width:900px),(pointer:coarse) {
   .library-catalog .alpha-wall {grid-template-columns:minmax(0,1fr)}
   .library-catalog .alpha-rail {
-    order:-1;flex-direction:row;flex-wrap:nowrap;position:sticky;top:var(--topbar-h);z-index:3;
-    overflow-x:auto;overflow-y:hidden;scrollbar-gutter:auto;gap:4px;max-height:none;
+    order:-1;flex-direction:row;flex-wrap:wrap;justify-content:flex-start;position:sticky;top:var(--topbar-h);z-index:3;
+    overflow-x:visible;overflow-y:visible;scrollbar-gutter:auto;gap:4px;max-height:none;
   }
   .library-catalog .alpha-btn,.library-catalog .alpha-btn:first-child {
     flex:none;min-width:max(44px,2.7rem);width:auto;min-height:44px;padding-inline:.5rem

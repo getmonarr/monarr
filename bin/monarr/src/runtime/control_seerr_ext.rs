@@ -23,6 +23,7 @@ struct ProwlarrCommandBucket {
     items: Vec<Value>,
 }
 
+#[cfg(feature = "requests")]
 fn request_title_kind(payload: &Value) -> Result<MediaKind> {
     let mut kind = None;
     for key in ["mediaType", "media_type", "kind"] {

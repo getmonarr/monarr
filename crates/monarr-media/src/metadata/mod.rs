@@ -1004,22 +1004,21 @@ impl MediaManager {
         hints: AddItemMetadataHints,
     ) -> Result<CatalogItem> {
         let item = self.prepare_item_with_hints(req, &hints)?;
-        self.db.upsert_catalog_item(&item).await?;
         let ids = lookup_ids(
             hints.tmdb_id,
             hints.tvdb_id,
             hints.tvmaze_id,
             hints.imdb_id.as_deref(),
         );
-        for (scheme, value) in ids {
-            let _ = self
-                .db
-                .upsert_external_id(&ExternalIdRef {
-                    catalog_item_id: item.id.clone(),
-                    scheme,
-                    value,
-                })
-                .await;
+        let candidate = item.clone();
+        if let Some(dup) = self
+            .db
+            .insert_catalog_item_if_absent(&item, ids, move |existing| {
+                crate::find_duplicate_catalog_item(existing, &candidate)
+            })
+            .await?
+        {
+            return Err(crate::duplicate_catalog_item_error(&dup));
         }
         self.hydrate_new_item(item, hints).await
     }

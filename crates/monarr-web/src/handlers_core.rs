@@ -9,6 +9,7 @@ use crate::middleware::{
 use crate::telemetry::WebTelemetryState;
 use crate::WebAppState;
 use crate::WebReadCache;
+use axum::body::Bytes;
 use axum::extract::ConnectInfo;
 use axum::extract::Extension;
 use axum::extract::Path as AxumPath;
@@ -331,11 +332,15 @@ pub(crate) async fn api_module_toggle(
     Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     AxumPath(id_str): AxumPath<String>,
-    Json(body): Json<ToggleReq>,
+    body: Bytes,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    let body: ToggleReq = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid json body: {e}")),
+    };
     let Some(id) = ModuleId::parse(&id_str) else {
         return json_err(
             StatusCode::BAD_REQUEST,

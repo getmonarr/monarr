@@ -319,7 +319,7 @@ body {
   display: flex;
   align-items: center;
   gap: 10px;
-  flex: 1 1 0;
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
 }
@@ -329,7 +329,7 @@ body {
   align-items: baseline;
   gap: 8px;
   min-width: 0;
-  flex: 0 1 auto;
+  flex: 1 0 auto;
 }
 .topbar-title {
   font-size: var(--text-md);
@@ -350,9 +350,9 @@ body {
 
 .cmd-trigger {
   height: max(32px, 2rem);
-  width: 13.5rem;
-  min-width: 36px;
-  flex: 0 1 auto;
+  width: clamp(10rem, 18vw, 13.5rem);
+  min-width: 44px;
+  flex: 0 1 13.5rem;
   max-width: 17.5rem;
   overflow: hidden;
   padding: 0 10px;
@@ -521,16 +521,23 @@ body {
   .service-status .service-count { display:none; }
   .service-status .service-label { display:inline; }
 }
-@container toolbar (max-width: 64rem) or (78rem < width <= 91rem) {
+@container toolbar (max-width: 72rem) or (78rem < width <= 91rem) {
   .topbar-right .status-toggle span, .topbar-right .display-label, .topbar-right .privacy-pill span,
   .topbar-right > .btn[aria-label=Help] span, .topbar-right > .btn[aria-label=Refresh] span { display:none; }
 }
+@container toolbar (max-width: 60rem) {
+  .topbar-left .cmd-trigger { width:auto; flex:0 1 10rem; }
+}
 @container toolbar (max-width: 42rem) {
   .topbar-left .cmd-trigger-text, .topbar-left .cmd-trigger kbd { display:none; }
-  .topbar-left .cmd-trigger { width:44px; min-width:44px; justify-content:center; }
+  .topbar-left .cmd-trigger { width:44px; min-width:44px; flex:none; justify-content:center; padding:0; }
 }
 @container toolbar (max-width: 380px) {
-  .topbar-right > button.btn.sm, .app-topbar .topbar-left .btn.sm, .app-topbar .topbar-left .cmd-trigger { min-width:44px; min-height:44px; padding-inline:5px; }
-  .topbar-right > .service-status { gap:4px; }
-  .service-status:has(~ .privacy-pill) .service-label { display:none; }
+  .app-topbar { padding:0 4px; gap:2px; }
+  .topbar-left, .topbar-right { gap:2px; }
+  .topbar-left { flex:0 0 auto; overflow:visible; }
+  .topbar-title-group { display:none; }
+  .topbar-right > button.btn.sm, .app-topbar .topbar-left .btn.sm, .app-topbar .topbar-left .cmd-trigger { min-width:44px; min-height:44px; padding-inline:4px; }
+  .topbar-right > .service-status { gap:0; }
+  .service-status .service-label { display:none; }
 }

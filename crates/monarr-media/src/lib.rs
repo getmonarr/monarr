@@ -1001,7 +1001,16 @@ impl MediaManager {
 
     pub async fn add_item(&self, req: AddCatalogRequest) -> Result<CatalogItem> {
         let item = self.prepare_item(req)?;
-        self.db.upsert_catalog_item(&item).await?;
+        let candidate = item.clone();
+        if let Some(dup) = self
+            .db
+            .insert_catalog_item_if_absent(&item, Vec::new(), move |existing| {
+                find_duplicate_catalog_item(existing, &candidate)
+            })
+            .await?
+        {
+            return Err(duplicate_catalog_item_error(&dup));
+        }
         Ok(item)
     }
 
@@ -6522,6 +6531,52 @@ fn fs_entry_matches_catalog_item(
         (Some(ya), Some(yb)) => ya == yb,
         _ => true,
     }
+}
+
+fn duplicate_catalog_item_error(existing: &CatalogItem) -> MonarrError {
+    MonarrError::Policy(format!(
+        "duplicate catalog item: '{}' already exists (id={})",
+        existing.title, existing.id
+    ))
+}
+
+fn find_duplicate_catalog_item(
+    existing: &[CatalogItem],
+    candidate: &CatalogItem,
+) -> Option<CatalogItem> {
+    let cand_ext = candidate
+        .external_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(ext) = cand_ext {
+        return existing
+            .iter()
+            .find(|row| {
+                row.kind == candidate.kind
+                    && row
+                        .external_id
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+            })
+            .cloned();
+    }
+    let cand_title = canonical_title_key(&candidate.title);
+    if cand_title.is_empty() {
+        return None;
+    }
+    let cand_year = effective_catalog_year(candidate);
+    let cand_root = normalize_path_key(&candidate.root_path);
+    existing
+        .iter()
+        .find(|row| {
+            row.kind == candidate.kind
+                && canonical_title_key(&row.title) == cand_title
+                && effective_catalog_year(row) == cand_year
+                && normalize_path_key(&row.root_path) == cand_root
+        })
+        .cloned()
 }
 
 fn find_matching_preferred_index(
@@ -15158,6 +15213,143 @@ mod tests {
             automated_size < guarded_size,
             "grab_automated_candidate future ({automated_size}B) should be smaller than guarded ({guarded_size}B)"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn f007_add_item_deduplicates_atomically_under_concurrency() -> Result<()> {
+        let db = Database::open_in_memory()?;
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone())?;
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let mgr = Arc::new(MediaManager::new(
+            MediaConfig::default(),
+            ImportMode::Hardlink,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        ));
+
+        // 1. 12-way concurrent identical external_id => 1 success, 11 duplicate errors, 1 row.
+        let mut tasks = Vec::new();
+        for _ in 0..12 {
+            let m = Arc::clone(&mgr);
+            tasks.push(tokio::spawn(async move {
+                m.add_item(AddCatalogRequest {
+                    kind: MediaKind::Movie,
+                    title: "Race Dup Movie".into(),
+                    year: Some(2025),
+                    external_id: Some("tmdb:964271".into()),
+                    quality_profile: None,
+                    monitored: true,
+                    root_path: None,
+                })
+                .await
+            }));
+        }
+        let mut ok_count = 0usize;
+        let mut dup_count = 0usize;
+        for t in tasks {
+            match t.await.unwrap() {
+                Ok(_) => ok_count += 1,
+                Err(MonarrError::Policy(msg)) if msg.starts_with("duplicate catalog item:") => {
+                    dup_count += 1;
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert_eq!(ok_count, 1);
+        assert_eq!(dup_count, 11);
+        assert_eq!(
+            db.list_catalog_items(Some(MediaKind::Movie)).await?.len(),
+            1
+        );
+
+        // 2. Different external_id with same title/year still succeeds.
+        mgr.add_item(AddCatalogRequest {
+            kind: MediaKind::Movie,
+            title: "Race Dup Movie".into(),
+            year: Some(2025),
+            external_id: Some("tmdb:964272".into()),
+            quality_profile: None,
+            monitored: true,
+            root_path: None,
+        })
+        .await?;
+        assert_eq!(
+            db.list_catalog_items(Some(MediaKind::Movie)).await?.len(),
+            2
+        );
+
+        // 3. 12-way concurrent identical (kind, title, year) without external_id => 1 ok, 11 dup.
+        let mut tasks2 = Vec::new();
+        for _ in 0..12 {
+            let m = Arc::clone(&mgr);
+            tasks2.push(tokio::spawn(async move {
+                m.add_item(AddCatalogRequest {
+                    kind: MediaKind::Movie,
+                    title: "Dune".into(),
+                    year: Some(2021),
+                    external_id: None,
+                    quality_profile: None,
+                    monitored: true,
+                    root_path: None,
+                })
+                .await
+            }));
+        }
+        let (mut ok2, mut dup2) = (0usize, 0usize);
+        for t in tasks2 {
+            match t.await.unwrap() {
+                Ok(_) => ok2 += 1,
+                Err(MonarrError::Policy(msg)) if msg.starts_with("duplicate catalog item:") => {
+                    dup2 += 1;
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert_eq!(ok2, 1);
+        assert_eq!(dup2, 11);
+
+        // 4. Different year, different root_path, and different kind still succeed.
+        mgr.add_item(AddCatalogRequest {
+            kind: MediaKind::Movie,
+            title: "Dune".into(),
+            year: Some(1984),
+            external_id: None,
+            quality_profile: None,
+            monitored: true,
+            root_path: None,
+        })
+        .await?;
+        mgr.add_item(AddCatalogRequest {
+            kind: MediaKind::Movie,
+            title: "Dune".into(),
+            year: Some(2021),
+            external_id: None,
+            quality_profile: None,
+            monitored: true,
+            root_path: Some(PathBuf::from("/movies-alt")),
+        })
+        .await?;
+        mgr.add_item(AddCatalogRequest {
+            kind: MediaKind::Tv,
+            title: "Dune".into(),
+            year: Some(2021),
+            external_id: None,
+            quality_profile: None,
+            monitored: true,
+            root_path: None,
+        })
+        .await?;
+        assert_eq!(
+            db.list_catalog_items(Some(MediaKind::Movie)).await?.len(),
+            5
+        );
+        assert_eq!(db.list_catalog_items(Some(MediaKind::Tv)).await?.len(), 1);
         Ok(())
     }
 }

@@ -18291,3 +18291,223 @@ async fn lingering_tcp_stream_enforces_byte_and_idle_caps() {
     assert_eq!(resp2, b"HTTP/1.1 413\r\n\r\n");
     srv2.await.unwrap();
 }
+
+#[tokio::test]
+async fn f005_health_probes_exempt_from_auth_ban_and_missing_creds_do_not_lockout() {
+    let app = build_router(
+        WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("good-tok")),
+                auth_max_failures: 3,
+                auth_ban_secs: 120,
+                ..Default::default()
+            },
+            control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+            mcp: None,
+            events: EventBus::default(),
+        },
+        None,
+    );
+    let shared_ip = SocketAddr::from(([198, 51, 100, 42], 51234));
+
+    // 1. Repeated unauthenticated requests with NO credential presented must return 401
+    //    and MUST NOT trigger an IP lockout.
+    for _ in 0..12 {
+        let mut req = Request::builder()
+            .uri("/api/v1/status")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(shared_ip));
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let mut valid_after_unauth = Request::builder()
+        .uri("/api/v1/status")
+        .header(header::AUTHORIZATION, "Bearer good-tok")
+        .body(Body::empty())
+        .unwrap();
+    valid_after_unauth
+        .extensions_mut()
+        .insert(ConnectInfo(shared_ip));
+    assert_eq!(
+        app.clone()
+            .oneshot(valid_after_unauth)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 2. Repeated invalid credentials still lock out API routes with 429, while
+    //    /livez, /readyz, and /healthz (GET/HEAD) remain 200 OK.
+    for _ in 0..3 {
+        let mut bad = Request::builder()
+            .uri("/api/v1/status")
+            .header(header::AUTHORIZATION, "Bearer wrong-tok")
+            .body(Body::empty())
+            .unwrap();
+        bad.extensions_mut().insert(ConnectInfo(shared_ip));
+        assert_eq!(
+            app.clone().oneshot(bad).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let mut api_banned = Request::builder()
+        .uri("/api/v1/status")
+        .header(header::AUTHORIZATION, "Bearer good-tok")
+        .body(Body::empty())
+        .unwrap();
+    api_banned.extensions_mut().insert(ConnectInfo(shared_ip));
+    assert_eq!(
+        app.clone().oneshot(api_banned).await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    for method in ["GET", "HEAD"] {
+        for probe in ["/livez", "/readyz", "/healthz"] {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(probe)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(shared_ip));
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::OK,
+                "{method} {probe} must remain 200 while IP is banned"
+            );
+        }
+    }
+
+    // 3. Body-based login brute force without Authorization header still locks out.
+    struct FailingLoginControl;
+    #[async_trait]
+    impl ControlPlane for FailingLoginControl {
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            vec![]
+        }
+        async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+            Ok(ModuleDescriptor {
+                id,
+                display_name: id.as_str().into(),
+                description: String::new(),
+                compiled: true,
+                enabled,
+                state: ModuleState::Running,
+                last_error: None,
+            })
+        }
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, _patch: Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn seerr_authenticate_local(
+            &self,
+            _username: &str,
+            _password: &str,
+        ) -> Result<Value> {
+            Err(MonarrError::Policy("invalid credentials".into()))
+        }
+    }
+    let login_app = build_router(
+        WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("good-tok")),
+                auth_max_failures: 3,
+                auth_ban_secs: 120,
+                ..Default::default()
+            },
+            control: Arc::new(FailingLoginControl),
+            mcp: None,
+            events: EventBus::default(),
+        },
+        None,
+    );
+    let login_ip = SocketAddr::from(([198, 51, 100, 43], 51235));
+    for _ in 0..3 {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"username":"admin","password":"wrong"}"#))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(login_ip));
+        assert_eq!(
+            login_app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let mut login_banned = Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"username":"admin","password":"wrong"}"#))
+        .unwrap();
+    login_banned.extensions_mut().insert(ConnectInfo(login_ip));
+    assert_eq!(
+        login_app.oneshot(login_banned).await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
+async fn f014_module_toggle_checks_auth_before_json_deserialization() {
+    let app = build_router(
+        WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("secret-tok")),
+                ..Default::default()
+            },
+            control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+            mcp: None,
+            events: EventBus::default(),
+        },
+        None,
+    );
+    for body in ["", r#"{"__bad__":1}"#, "{not-json"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/modules/indexers/toggle")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated toggle with body {body:?} must return 401"
+        );
+    }
+    let bad_authed = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/modules/indexers/toggle")
+                .header(header::AUTHORIZATION, "Bearer secret-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"__bad__":1}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_authed.status(), StatusCode::BAD_REQUEST);
+}
+
+#[test]
+fn f007_duplicate_catalog_item_policy_error_maps_to_conflict() {
+    let err = MonarrError::Policy("duplicate catalog item: 'Dune' already exists (id=1)".into());
+    assert_eq!(crate::middleware::err_status(&err), StatusCode::CONFLICT);
+    let other = MonarrError::Policy("forbidden".into());
+    assert_eq!(crate::middleware::err_status(&other), StatusCode::FORBIDDEN);
+}

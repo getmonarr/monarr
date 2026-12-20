@@ -65,7 +65,7 @@ fn ownership(report: &Value) -> AnyView {
     )
 }
 
-fn memory(report: &Value, history: &[u64]) -> AnyView {
+fn memory(report: &Value, history: &[u64], fallback_rss: Option<u64>) -> AnyView {
     let m = report.get("memory").unwrap_or(&Value::Null);
     let c = m.get("cgroup").unwrap_or(&Value::Null);
     let limit = if c.get("unlimited").and_then(Value::as_bool) == Some(true) {
@@ -78,6 +78,7 @@ fn memory(report: &Value, history: &[u64]) -> AnyView {
             "Process RSS",
             m.get("rss_bytes")
                 .and_then(Value::as_u64)
+                .or(fallback_rss)
                 .map(resident)
                 .unwrap_or_else(|| "Unavailable".into()),
             "kv-val",
@@ -114,7 +115,12 @@ fn memory(report: &Value, history: &[u64]) -> AnyView {
     ])
 }
 
-pub fn panel(app: AppState, system: bool, snapshot: RwSignal<Value>) -> AnyView {
+pub fn panel(
+    app: AppState,
+    system: bool,
+    snapshot: RwSignal<Value>,
+    fallback_rss: Option<Signal<Option<u64>>>,
+) -> AnyView {
     let loading = sig_bool(true);
     let history = RwSignal::new(Vec::<u64>::new());
     let reviewed = RwSignal::new(Vec::<String>::new());
@@ -236,11 +242,29 @@ pub fn panel(app: AppState, system: bool, snapshot: RwSignal<Value>) -> AnyView 
                     if system && key != "memory_headroom" {
                         continue;
                     }
-                    let (tone, verdict) = match s_field(check, &["status"]) {
-                        "block" if completed(check) => ("ok", "Handoff complete"),
-                        "ok" | "pass" => ("ok", "Pass"),
-                        "block" | "error" | "fail" => ("danger", "Handoff blocked"),
-                        _ => ("warn", "Warning"),
+                    let proc_rss = rd.pointer("/memory/rss_bytes").and_then(Value::as_u64);
+                    let fb_rss = if key == "memory_headroom" && proc_rss.is_none() {
+                        fallback_rss.and_then(|s| s.get())
+                    } else {
+                        None
+                    };
+                    let (tone, verdict) = if fb_rss.is_some() {
+                        ("info", "Info")
+                    } else {
+                        match s_field(check, &["status"]) {
+                            "block" if completed(check) => ("ok", "Handoff complete"),
+                            "ok" | "pass" => ("ok", "Pass"),
+                            "block" | "error" | "fail" => ("danger", "Handoff blocked"),
+                            _ => ("warn", "Warning"),
+                        }
+                    };
+                    let detail = if let Some(b) = fb_rss {
+                        format!(
+                            "{} resident via process API. Linux /proc/self/status and cgroup counters are unavailable on this host.",
+                            resident(b)
+                        )
+                    } else {
+                        s_field(check, &["detail", "message"]).into()
                     };
                     let mut body = vec![
                         el(
@@ -250,16 +274,13 @@ pub fn panel(app: AppState, system: bool, snapshot: RwSignal<Value>) -> AnyView 
                                 strong_t(s_field(check, &["label", "id"]).into()),
                             ],
                         ),
-                        div_t(
-                            "overview-detail",
-                            s_field(check, &["detail", "message"]).into(),
-                        ),
+                        div_t("overview-detail", detail),
                     ];
                     if key == "pending_duties" {
                         body.push(ownership(&rd));
                     }
                     if system {
-                        body.push(memory(&rd, &history.get()));
+                        body.push(memory(&rd, &history.get(), fb_rss));
                     }
                     let (action, route) = match key {
                         "memory_headroom" => {
@@ -285,7 +306,7 @@ pub fn panel(app: AppState, system: bool, snapshot: RwSignal<Value>) -> AnyView 
                             super::overview::open_workspace(app, route.clone())
                         }));
                     }
-                    if tone != "ok" {
+                    if tone != "ok" && tone != "info" {
                         let id = key.to_owned();
                         let done = reviewed.with(|ids| ids.contains(&id));
                         actions.push(btn_boxed(

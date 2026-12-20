@@ -258,7 +258,8 @@
     border: 0;
     text-align: left;
   }
-  .guard-table td.guard-pick { position: absolute; left: var(--pad-card); top: .9rem; }
+  .guard-table td.guard-pick { position: absolute; left: 4px; top: 4px; }
+  .guard-table td.guard-pick ~ td { padding-left: 44px; }
   .guard-table td.guard-release { grid-area: release; }
   .guard-table td.guard-tracker { grid-area: tracker; }
   .guard-table td.guard-decision { grid-area: decision; }
@@ -311,7 +312,34 @@
   .guard-table td.guard-tracker, .guard-table td.guard-files { font-size: var(--text-xs); }
   .guard-table td::before { display: block; }
   .guard-table td.guard-class { max-width: 100%; }
-  .guard-pick input { width: 1.2rem; height: 1.2rem; }
+  .guard-pick input {
+    appearance: none;
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    margin: 0;
+    background: transparent;
+    border: 0;
+    cursor: pointer;
+  }
+  .guard-pick input::before {
+    content: "";
+    width: 20px;
+    height: 20px;
+    border-radius: 4px;
+    border: 1.5px solid var(--border-strong);
+    background: var(--bg-inset);
+    box-sizing: border-box;
+  }
+  .guard-pick input:checked::before {
+    background: var(--accent);
+    border-color: var(--accent);
+    box-shadow: inset 0 0 0 4px var(--bg-inset);
+  }
+  .guard-pick input:focus-visible { outline: 2px solid var(--accent); outline-offset: -4px; }
 }
 @container audit (max-width: 21rem) {
   .guard-metric .kpi-card, .guard-actions { grid-template-columns: minmax(0,1fr); }
@@ -473,8 +501,11 @@
 .home-preview select { min-height: var(--ctrl-h-sm); padding-block: 2px; font-size: var(--text-xs); }
 .home-available { border-top: 1px solid var(--border-subtle); padding-top: 12px; }
 .home-available strong { margin-right: 8px; font-size: var(--text-sm); }
-@container home (max-width: 55rem) {
+.overview-sessions { width: 100%; margin-top: .5rem; gap: .35rem; border-top: 1px solid var(--border-subtle); padding-top: .5rem; }
+.overview-sessions .subbox { padding: .35rem 0; background: transparent; border: 0; }
+@container home (max-width: 45rem) {
   .home-grid > [data-width="third"] { grid-column: span 3; }
+  .home-grid > [data-width="third"]:nth-child(3 of [data-width="third"]) { grid-column: 1 / -1; }
 }
 @container home (max-width: 40rem) {
   .home-grid > [data-width] { grid-column: 1/-1; }

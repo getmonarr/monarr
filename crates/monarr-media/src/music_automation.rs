@@ -1764,6 +1764,10 @@ mod tests {
             events,
         );
 
+        let ambig_root = music_root.join("ambig");
+        let self_root = music_root.join("self");
+        std::fs::create_dir_all(&ambig_root)?;
+        std::fs::create_dir_all(&self_root)?;
         let artist_ambig = mgr
             .add_item(AddCatalogRequest {
                 kind: MediaKind::Music,
@@ -1772,7 +1776,7 @@ mod tests {
                 external_id: None,
                 quality_profile: None,
                 monitored: true,
-                root_path: Some(music_root.clone()),
+                root_path: Some(ambig_root),
             })
             .await?;
         let artist_self = mgr
@@ -1783,7 +1787,7 @@ mod tests {
                 external_id: None,
                 quality_profile: None,
                 monitored: true,
-                root_path: Some(music_root.clone()),
+                root_path: Some(self_root),
             })
             .await?;
 
