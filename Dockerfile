@@ -1,6 +1,6 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1.7
 
-ARG RUST_VERSION=1.88
+ARG RUST_VERSION=1.99.1
 
 FROM rust:${RUST_VERSION}-bookworm AS toolchain
 
@@ -9,6 +9,7 @@ ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends \
     binaryen \
     ca-certificates \
+    curl \
     musl-tools \
     && rm -rf /var/lib/apt/lists/*
 
@@ -19,10 +20,35 @@ RUN rustup target add wasm32-unknown-unknown \
          *) echo "ERROR: unsupported TARGETARCH '${TARGETARCH:-unknown}'" >&2; exit 1 ;; \
        esac
 
-# Pin matches wasm-bindgen = "=0.2.130" in crates/monarr-ui/Cargo.toml
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    cargo install --locked wasm-bindgen-cli --version 0.2.130
+# SHA-256-pinned prebuilt wasm-bindgen-cli 0.2.130 (matches crates/monarr-ui/Cargo.toml)
+# and static musl sccache v0.21.0 from official GitHub release assets.
+RUN set -eux; \
+    arch="$(uname -m)"; \
+    case "$arch" in \
+        x86_64) \
+            wb_arch="x86_64-unknown-linux-musl"; \
+            wb_sha="9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f"; \
+            sc_arch="x86_64-unknown-linux-musl"; \
+            sc_sha="178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80"; \
+            ;; \
+        aarch64|arm64) \
+            wb_arch="aarch64-unknown-linux-musl"; \
+            wb_sha="99ffc93ce80081b91632e2b539b782821a8f3439ab0fddc645287462b2f55d3d"; \
+            sc_arch="aarch64-unknown-linux-musl"; \
+            sc_sha="3665b29aa28a6bf40eb13cbc559a0597822d3cf6c868015de1dacd8372266918"; \
+            ;; \
+        *) echo "Unsupported builder arch: $arch" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-${wb_arch}.tar.gz" -o /tmp/wb.tgz; \
+    echo "${wb_sha}  /tmp/wb.tgz" | sha256sum -c -; \
+    tar -xzf /tmp/wb.tgz -C /usr/local/bin --strip-components=1 "wasm-bindgen-0.2.130-${wb_arch}/wasm-bindgen"; \
+    curl -fsSL "https://github.com/mozilla/sccache/releases/download/v0.21.0/sccache-v0.21.0-${sc_arch}.tar.gz" -o /tmp/sccache.tgz; \
+    echo "${sc_sha}  /tmp/sccache.tgz" | sha256sum -c -; \
+    tar -xzf /tmp/sccache.tgz -C /usr/local/bin --strip-components=1 "sccache-v0.21.0-${sc_arch}/sccache"; \
+    chmod 0755 /usr/local/bin/wasm-bindgen /usr/local/bin/sccache; \
+    rm -f /tmp/wb.tgz /tmp/sccache.tgz; \
+    wasm-bindgen --version; \
+    sccache --version
 
 FROM toolchain AS ui-builder
 
@@ -32,11 +58,15 @@ COPY scripts/build_ui_wasm.sh scripts/monarr_css.rs scripts/monarr_js.rs scripts
 COPY crates/monarr-ui crates/monarr-ui
 COPY crates/monarr-web/src/ui/globe.js crates/monarr-web/src/ui/player.js crates/monarr-web/src/ui/reader.js crates/monarr-web/src/ui/backlog.js crates/monarr-web/src/ui/workflows.js crates/monarr-web/src/ui/
 
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,id=monarr-target-wasm,target=/target-wasm \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=monarr-sccache,target=/sccache,sharing=locked \
+    --mount=type=cache,id=monarr-target-wasm,target=/target-wasm,sharing=locked \
     chmod +x scripts/build_ui_wasm.sh \
-    && CARGO_TARGET_DIR=/target-wasm ./scripts/build_ui_wasm.sh
+    && export RUSTC_WRAPPER=sccache SCCACHE_DIR=/sccache SCCACHE_CACHE_SIZE=4G CARGO_INCREMENTAL=0 \
+    && CARGO_TARGET_DIR=/target-wasm ./scripts/build_ui_wasm.sh \
+    && sccache --show-stats \
+    && (sccache --stop-server >/dev/null 2>&1 || true)
 
 FROM toolchain AS builder
 
@@ -53,12 +83,14 @@ COPY crates crates
 COPY bin bin
 COPY --from=ui-builder /src/crates/monarr-web/src/ui/dist crates/monarr-web/src/ui/dist
 
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,id=monarr-target-bin-musl,target=/target \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=monarr-sccache,target=/sccache,sharing=locked \
+    --mount=type=cache,id=monarr-target-bin-musl,target=/target,sharing=locked \
     sh -eu -c ' \
       mkdir -p /out; \
       export CARGO_TARGET_DIR=/target; \
+      export RUSTC_WRAPPER=sccache SCCACHE_DIR=/sccache SCCACHE_CACHE_SIZE=4G CARGO_INCREMENTAL=0; \
       case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
         amd64) \
           MUSL_TARGET="x86_64-unknown-linux-musl"; \
@@ -80,6 +112,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
       else \
         cargo build --release --locked --target "${MUSL_TARGET}" --no-default-features --features "${MONARR_FEATURES}" --bin monarr; \
       fi; \
+      sccache --show-stats; \
+      (sccache --stop-server >/dev/null 2>&1 || true); \
       cp "/target/${MUSL_TARGET}/release/monarr" /out/monarr; \
       chmod 0755 /out/monarr \
     '

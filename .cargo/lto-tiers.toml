@@ -1,0 +1,32 @@
+schema = 1
+linker = "lld"
+cold_opt_level = "s"
+core_cgu = 4
+hot_cgu = 8
+cold_cgu = 16
+core_lto = [
+  "monarr_core",
+  "monarr_db",
+  "monarr_kernel",
+  "monarr_storage",
+  "monarr_scoring",
+  "monarr_usenet",
+  "monarr_archive",
+  "monarr_metainfo",
+  "monarr_probe",
+]
+hot_native = [
+  "ring",
+  "sha1",
+  "sha2",
+  "argon2",
+  "flate2",
+  "zlib_rs",
+  "zopfli",
+  "rusqlite",
+  "libsqlite3_sys",
+  "libmimalloc_sys",
+]
+disable_targets = ["wasm32-*", "*-windows-*"]
+disable_profiles = ["release-full", "sdk-release", "wasm-release", "packaged"]
+disable_bins = []

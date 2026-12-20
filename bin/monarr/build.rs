@@ -33,6 +33,22 @@ fn git_path(rel: &str) -> Option<PathBuf> {
     }
 }
 
+fn git_symbolic_ref() -> Option<String> {
+    let out = Command::new("git")
+        .args(["symbolic-ref", "-q", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
 fn utc_build_timestamp() -> String {
     if let Ok(out) = Command::new("date")
         .args(["-u", "+%Y-%m-%dT%H:%M:%SZ"])
@@ -53,17 +69,28 @@ fn utc_build_timestamp() -> String {
 fn main() {
     println!("cargo:rerun-if-env-changed=MONARR_GIT_SHA");
     println!("cargo:rerun-if-env-changed=MONARR_BUILD_UTC");
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     if let Some(head) = git_path("HEAD") {
         if head.exists() {
             println!("cargo:rerun-if-changed={}", head.display());
         }
     }
-    if let Some(refs) = git_path("refs/heads") {
-        if refs.exists() {
-            println!("cargo:rerun-if-changed={}", refs.display());
+    // Watch only the active branch ref and packed-refs (not all of refs/heads),
+    // so commits on unrelated worktree branches do not trigger a monarr relink.
+    if let Some(sym) = git_symbolic_ref() {
+        if let Some(ref_path) = git_path(&sym) {
+            if ref_path.exists() {
+                println!("cargo:rerun-if-changed={}", ref_path.display());
+            }
+        }
+    }
+    if let Some(packed) = git_path("packed-refs") {
+        if packed.exists() {
+            println!("cargo:rerun-if-changed={}", packed.display());
         }
     }
 
+    let profile = std::env::var("PROFILE").unwrap_or_default();
     let sha = std::env::var("MONARR_GIT_SHA")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -72,7 +99,19 @@ fn main() {
     let build_utc = std::env::var("MONARR_BUILD_UTC")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(utc_build_timestamp);
+        .or_else(|| {
+            std::env::var("SOURCE_DATE_EPOCH")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!("epoch:{s}"))
+        })
+        .unwrap_or_else(|| {
+            if profile == "release" {
+                utc_build_timestamp()
+            } else {
+                "dev".to_string()
+            }
+        });
 
     println!("cargo:rustc-env=MONARR_GIT_SHA={sha}");
     println!("cargo:rustc-env=MONARR_BUILD_UTC={build_utc}");

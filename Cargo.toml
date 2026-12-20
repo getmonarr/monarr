@@ -148,6 +148,10 @@ lto = "thin"
 strip = "symbols"
 panic = "abort"
 
+# Opt-in selective ThinLTO tier (cargo-tier-wrapper reads .cargo/lto-tiers.toml).
+[profile.release-tiered]
+inherits = "release"
+
 [profile.release.package.sha1]
 opt-level = 3
 
