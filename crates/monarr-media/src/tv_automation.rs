@@ -655,12 +655,13 @@ impl MediaManager {
         if !dry_run {
             self.ensure_domain_mutation_allowed(MediaKind::Tv, "run_tv_rss_sync_cycle")?;
         }
-        let canary_only = !cfg.tv_canary_item_ids.is_empty();
+        let canary_ids = crate::wanted_search::normalized_canary_ids(&cfg.tv_canary_item_ids);
+        let canary_only = !canary_ids.is_empty();
 
         let all_tv = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
         let monitored_items: Vec<CatalogItem> = all_tv
             .into_iter()
-            .filter(|i| i.monitored && (!canary_only || cfg.tv_canary_item_ids.contains(&i.id)))
+            .filter(|i| i.monitored && (!canary_only || canary_ids.contains(&i.id)))
             .collect();
 
         let sources = self.rss_sources().await?;
@@ -751,7 +752,16 @@ impl MediaManager {
                 };
 
                 for q in queries {
-                    if !all_candidates.is_empty() && q.tvdb_id.is_none() && q.text.is_some() {
+                    let item_matched_rss = all_candidates.iter().any(|c| {
+                        let parsed = parse_episode_title(&c.title);
+                        let meta = SonarrSeriesMeta::from_catalog_item(item);
+                        let alts: Vec<String> = scene_mappings
+                            .iter()
+                            .map(|sm| sm.parse_term.clone())
+                            .collect();
+                        tv_series_matches_title(&parsed, None, item, &meta, &alts)
+                    });
+                    if item_matched_rss && q.tvdb_id.is_none() && q.text.is_some() {
                         continue;
                     }
                     let rep = self
@@ -1024,9 +1034,20 @@ impl MediaManager {
                         skipped += 1;
                         continue;
                     }
-                    pending
-                        .ensure_source(self, &dec.candidate.indexer_id)
-                        .await?;
+                    if let Err(err) = pending.ensure_source(self, &dec.candidate.indexer_id).await {
+                        warn!(
+                            series = %item.title,
+                            release = %dec.candidate.title,
+                            error = %err,
+                            "TV RSS source changed before dispatch (skipping candidate)"
+                        );
+                        errors.insert(
+                            format!("{}:{}", item.id, dec.candidate.title),
+                            err.to_string(),
+                        );
+                        skipped += 1;
+                        continue;
+                    }
                     // A lost reply must not dispatch an overlapping fallback in
                     // this pass. Later passes also check durable reservations.
                     cycle_grabbed_nodes.extend(dec.target_node_ids.iter().cloned());
@@ -1091,7 +1112,8 @@ impl MediaManager {
         let cfg = self.media_cfg();
         Ok(TvRssSyncReport {
             dry_run: dry_run_override.unwrap_or(cfg.tv_automation_dry_run),
-            canary_only: !cfg.tv_canary_item_ids.is_empty(),
+            canary_only: !crate::wanted_search::normalized_canary_ids(&cfg.tv_canary_item_ids)
+                .is_empty(),
             rss_candidates: 0,
             searched_canary_items: 0,
             monitored_series: 0,
@@ -1356,23 +1378,35 @@ impl MediaManager {
         }
 
         let all_scene_mappings = self.db.list_scene_mappings(None).await.unwrap_or_default();
-        let matched_item = monitored_items.into_iter().find(|it| {
-            let meta = SonarrSeriesMeta::from_catalog_item(it);
-            let alt_titles: Vec<String> = meta
-                .tvdb_id
-                .map(|tid| {
-                    all_scene_mappings
-                        .iter()
-                        .filter(|sm| sm.tvdb_id == tid)
-                        .map(|sm| sm.parse_term.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-            tv_series_matches_title(&parsed, None, it, &meta, &alt_titles)
-        });
-        let Some(item) = matched_item else {
+        let matched_items: Vec<&CatalogItem> = monitored_items
+            .iter()
+            .copied()
+            .filter(|it| {
+                let meta = SonarrSeriesMeta::from_catalog_item(it);
+                let alt_titles: Vec<String> = meta
+                    .tvdb_id
+                    .map(|tid| {
+                        all_scene_mappings
+                            .iter()
+                            .filter(|sm| sm.tvdb_id == tid)
+                            .map(|sm| sm.parse_term.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                tv_series_matches_title(&parsed, None, it, &meta, &alt_titles)
+            })
+            .collect();
+        if matched_items.len() != 1 {
+            if matched_items.len() > 1 {
+                debug!(
+                    release = %title,
+                    count = matched_items.len(),
+                    "skipping ambiguous IRC TV announce matching multiple series"
+                );
+            }
             return Ok(None);
-        };
+        }
+        let item = matched_items[0];
 
         let meta = SonarrSeriesMeta::from_catalog_item(item);
         let nodes = self.db.list_catalog_nodes(&item.id).await?;
@@ -1426,7 +1460,8 @@ impl MediaManager {
             return Ok(None);
         }
         self.ensure_domain_mutation_allowed(MediaKind::Tv, "handle_irc_announce_tv")?;
-        if !cfg.tv_canary_item_ids.is_empty() && !cfg.tv_canary_item_ids.contains(&item.id) {
+        let canary_ids = crate::wanted_search::normalized_canary_ids(&cfg.tv_canary_item_ids);
+        if !canary_ids.is_empty() && !canary_ids.contains(&item.id) {
             return Ok(None);
         }
 
@@ -1505,9 +1540,22 @@ impl MediaManager {
             &custom_formats,
         );
 
+        let requested_seasons: Option<Vec<i32>> = item
+            .metadata_json
+            .get("requested_seasons")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_i64().and_then(|n| i32::try_from(n).ok()))
+                    .collect()
+            })
+            .filter(|v: &Vec<i32>| !v.is_empty());
         let has_wanted = resolved_node_ids.iter().any(|nid| {
             nodes.iter().find(|n| &n.id == nid).is_some_and(|n| {
-                n.monitored
+                requested_seasons
+                    .as_ref()
+                    .is_none_or(|seasons| n.index_number.is_some_and(|s| seasons.contains(&s)))
+                    && n.monitored
                     && (n.status != NodeStatus::Available
                         || !n.cutoff_met
                         || (profile.upgrade_allowed
@@ -2834,7 +2882,7 @@ impl MediaManager {
                     .find(|e| e.scheme == ExternalIdScheme::Tvdb)
                     .map(|e| e.value.as_str())
                 {
-                    if let Ok(found) = tmdb_client.find_by_external_id("tvdb_id", tvdb_s).await {
+                    if let Ok(found) = tmdb_client.find_by_external_id(tvdb_s, "tvdb_id").await {
                         tmdb_id = found.tv_id;
                     }
                 }
@@ -2890,6 +2938,12 @@ impl MediaManager {
         if api_key.trim().is_empty() {
             return Err(MonarrError::Config("TMDB API key not configured".into()));
         }
+        let mut validated_base = monarr_kernel::validate_http_url_with_policy(
+            base_url.trim().trim_end_matches('/'),
+            monarr_core::IpScopePolicy::AllowPrivateButBlockMetadata,
+        )?;
+        validated_base.set_query(None);
+        validated_base.set_fragment(None);
 
         let mut synthetic_eps = Vec::new();
         let mut season_nums: Vec<i32> = detail.seasons.iter().map(|s| s.season_number).collect();
@@ -2898,13 +2952,21 @@ impl MediaManager {
         }
         for s_num in season_nums {
             self.tmdb_limiter.acquire().await;
-            let url = format!(
-                "{}/tv/{tmdb_id}/season/{s_num}?api_key={api_key}",
-                base_url.trim_end_matches('/')
-            );
+            let mut url = validated_base.clone();
+            {
+                let Ok(mut segs) = url.path_segments_mut() else {
+                    continue;
+                };
+                segs.pop_if_empty();
+                segs.push("tv");
+                segs.push(&tmdb_id.to_string());
+                segs.push("season");
+                segs.push(&s_num.to_string());
+            }
+            url.query_pairs_mut().append_pair("api_key", &api_key);
             let tmdb_http = self.tmdb_http_client_for(Some(base_url.as_str()));
             let Ok(resp) = tmdb_http
-                .get(&url)
+                .get(url)
                 .timeout(Duration::from_secs(6))
                 .send()
                 .await
@@ -2928,7 +2990,7 @@ impl MediaManager {
                         continue;
                     }
                     synthetic_eps.push(json!({
-                        "id": ep.get("id").cloned().unwrap_or(Value::Null),
+                        "id": Value::Null,
                         "season": s_num,
                         "number": e_num,
                         "name": ep.get("name").and_then(Value::as_str).unwrap_or("Episode"),
@@ -2959,9 +3021,10 @@ impl MediaManager {
             return Err(MonarrError::Config("TVDB API key not configured".into()));
         };
 
-        let token = self.tvdb_v4_token(&api_key).await?;
+        let mut token = self.tvdb_v4_token(&api_key, false).await?;
         let mut synthetic_eps = Vec::new();
         let mut page = 0u32;
+        let mut retried_401 = false;
         loop {
             let url = format!(
                 "https://api4.thetvdb.com/v4/series/{tvdb_id}/episodes/default?page={page}"
@@ -2974,11 +3037,15 @@ impl MediaManager {
                 .send()
                 .await
                 .map_err(|e| MonarrError::Network(format!("TVDB request failed: {e}")))?;
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED && !retried_401 {
+                retried_401 = true;
+                token = self.tvdb_v4_token(&api_key, true).await?;
+                continue;
+            }
             if !resp.status().is_success() {
                 break;
             }
-            let body: Value = resp
-                .json()
+            let body: Value = monarr_kernel::read_bounded_json(resp, 8 * 1024 * 1024)
                 .await
                 .map_err(|e| MonarrError::Parse(format!("TVDB JSON parse failed: {e}")))?;
             let eps = body
@@ -2996,7 +3063,7 @@ impl MediaManager {
                     continue;
                 }
                 synthetic_eps.push(json!({
-                    "id": ep.get("id").cloned().unwrap_or(Value::Null),
+                    "id": Value::Null,
                     "season": s_num,
                     "number": e_num,
                     "name": ep.get("name").and_then(Value::as_str).unwrap_or("Episode"),
@@ -3020,21 +3087,29 @@ impl MediaManager {
     }
 
     #[cfg(feature = "tv")]
-    async fn tvdb_v4_token(&self, api_key: &str) -> Result<String> {
-        /// Cached `(jwt, expires_at)` for the TVDB v4 API.
-        type TvdbJwtCache = Mutex<Option<(String, DateTime<Utc>)>>;
+    async fn tvdb_v4_token(&self, api_key: &str, force_refresh: bool) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        /// Cached `(jwt, expires_at)` keyed by `(sha256(api_key), base_url)`.
+        type TvdbJwtCache = Mutex<HashMap<(String, String), (String, DateTime<Utc>)>>;
         static TVDB_JWT_CACHE: OnceLock<TvdbJwtCache> = OnceLock::new();
-        let cache = TVDB_JWT_CACHE.get_or_init(|| Mutex::new(None));
-        if let Ok(guard) = cache.lock() {
-            if let Some((tok, exp)) = guard.as_ref() {
-                if *exp > Utc::now() + ChronoDuration::minutes(5) {
-                    return Ok(tok.clone());
+        let login_url = "https://api4.thetvdb.com/v4/login";
+        let key_hash = format!("{:x}", Sha256::digest(api_key.as_bytes()));
+        let cache_key = (key_hash, login_url.to_string());
+        let cache = TVDB_JWT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if !force_refresh {
+            if let Ok(guard) = cache.lock() {
+                if let Some((tok, exp)) = guard.get(&cache_key) {
+                    if *exp > Utc::now() + ChronoDuration::minutes(5) {
+                        return Ok(tok.clone());
+                    }
                 }
             }
+        } else if let Ok(mut guard) = cache.lock() {
+            guard.remove(&cache_key);
         }
         let resp = self
             .http
-            .post("https://api4.thetvdb.com/v4/login")
+            .post(login_url)
             .json(&json!({ "apikey": api_key }))
             .timeout(Duration::from_secs(6))
             .send()
@@ -3046,8 +3121,7 @@ impl MediaManager {
                 resp.status()
             )));
         }
-        let body: Value = resp
-            .json()
+        let body: Value = monarr_kernel::read_bounded_json(resp, 1024 * 1024)
             .await
             .map_err(|e| MonarrError::Parse(format!("TVDB login JSON error: {e}")))?;
         let token = body
@@ -3057,7 +3131,13 @@ impl MediaManager {
             .ok_or_else(|| MonarrError::Parse("TVDB login missing token".into()))?
             .to_string();
         if let Ok(mut guard) = cache.lock() {
-            *guard = Some((token.clone(), Utc::now() + ChronoDuration::hours(24)));
+            if guard.len() >= 16 {
+                guard.clear();
+            }
+            guard.insert(
+                cache_key,
+                (token.clone(), Utc::now() + ChronoDuration::hours(24)),
+            );
         }
         Ok(token)
     }
@@ -3124,26 +3204,34 @@ impl MediaManager {
             .unwrap_or(1);
 
         let shows: Vec<Value> = if let Some(tvdb_str) = trimmed.strip_prefix("tvdb:") {
-            match self
-                .tvmaze_get_json(&format!(
-                    "https://api.tvmaze.com/lookup/shows?thetvdb={}",
-                    tvdb_str.trim()
-                ))
-                .await
-            {
-                Ok(v) => vec![v],
-                Err(_) => Vec::new(),
+            let val = tvdb_str.trim();
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                Vec::new()
+            } else if let Ok(mut u) = url::Url::parse("https://api.tvmaze.com/lookup/shows") {
+                u.query_pairs_mut().append_pair("thetvdb", val);
+                match self.tvmaze_get_json(u.as_str()).await {
+                    Ok(v) => vec![v],
+                    Err(_) => Vec::new(),
+                }
+            } else {
+                Vec::new()
             }
         } else if let Some(imdb_str) = trimmed.strip_prefix("imdb:") {
-            match self
-                .tvmaze_get_json(&format!(
-                    "https://api.tvmaze.com/lookup/shows?imdb={}",
-                    imdb_str.trim()
-                ))
-                .await
+            let val = imdb_str.trim();
+            if val.is_empty()
+                || !val
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
             {
-                Ok(v) => vec![v],
-                Err(_) => Vec::new(),
+                Vec::new()
+            } else if let Ok(mut u) = url::Url::parse("https://api.tvmaze.com/lookup/shows") {
+                u.query_pairs_mut().append_pair("imdb", val);
+                match self.tvmaze_get_json(u.as_str()).await {
+                    Ok(v) => vec![v],
+                    Err(_) => Vec::new(),
+                }
+            } else {
+                Vec::new()
             }
         } else {
             let arr = self
@@ -3696,9 +3784,10 @@ impl MediaManager {
             .get("year")
             .and_then(Value::as_u64)
             .and_then(|y| u16::try_from(y).ok());
+        let safe_title = crate::sanitize_filename(&title);
         let folder_name = match year {
-            Some(y) if y > 0 => format!("{title} ({y})"),
-            _ => title.clone(),
+            Some(y) if y > 0 => format!("{safe_title} ({y})"),
+            _ => safe_title,
         };
         let series_path = body
             .get("path")
@@ -5060,6 +5149,7 @@ impl MediaManager {
             )
             .await?
         };
+        let rep_empty = rep.results.is_empty();
         if let Some(best) = rep.results.into_iter().find(|r| r.approved) {
             let (targets, eval) = self
                 .review_manual_grab(
@@ -5087,6 +5177,14 @@ impl MediaManager {
                 "info_hash": binding.info_hash,
                 "release_title": binding.release_title,
             }));
+        }
+        let deferred_all = crate::sonarr_radarr::catalog_review::search_report_deferred_all(
+            &rep.queried_indexers,
+            &rep.errors,
+            rep_empty,
+        );
+        if deferred_all {
+            return Ok(json!({ "grabbed": false, "deferred": true }));
         }
         Ok(json!({ "grabbed": false }))
     }
@@ -5171,8 +5269,9 @@ impl MediaManager {
                         break;
                     }
                 }
-                let mut results = Vec::with_capacity(targets.len());
-                for (item_id, node_id) in targets {
+                let mut results = Vec::new();
+                for (item_id, node_id) in targets.into_iter().take(200) {
+                    let _dispatch = self.lock_item_dispatch(&item_id).await;
                     results.push(
                         self.sonarr_compat_search_item_with_intent(
                             &item_id,
@@ -5296,6 +5395,18 @@ impl MediaManager {
 
     #[cfg(feature = "tv")]
     pub async fn sonarr_compat_release_push(&self, body: Value) -> Result<Value> {
+        let cfg = self.media_cfg();
+        if !cfg.tv_automation_enabled || cfg.tv_automation_dry_run {
+            return Ok(json!([{
+                "approved": false,
+                "rejections": [if !cfg.tv_automation_enabled {
+                    "TV automation disabled"
+                } else {
+                    "TV automation is in dry_run mode"
+                }]
+            }]));
+        }
+        self.ensure_domain_mutation_allowed(MediaKind::Tv, "sonarr_compat_release_push")?;
         let title = body
             .get("title")
             .and_then(Value::as_str)
@@ -5309,7 +5420,7 @@ impl MediaManager {
         let parsed = parse_episode_title(&title);
         let all_scene = self.db.list_scene_mappings(None).await.unwrap_or_default();
         let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
-        let canary_ids = self.media_cfg().tv_canary_item_ids;
+        let canary_ids = crate::wanted_search::normalized_canary_ids(&cfg.tv_canary_item_ids);
         let canary_only = !canary_ids.is_empty();
         let matched = items.into_iter().find(|it| {
             if !it.monitored || (canary_only && !canary_ids.contains(&it.id)) {
@@ -5334,6 +5445,20 @@ impl MediaManager {
                 "rejections": ["Unknown Series"]
             }]));
         };
+        let _dispatch_guard = self.lock_item_dispatch(&item.id).await;
+        let Some(reserved_nodes) = self.tv_rss_reserved(&item.id).await? else {
+            return Ok(json!([{ "approved": false, "rejections": ["Reservation unavailable"] }]));
+        };
+        let requested_seasons: Option<Vec<i32>> = item
+            .metadata_json
+            .get("requested_seasons")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_i64().and_then(|n| i32::try_from(n).ok()))
+                    .collect()
+            })
+            .filter(|v: &Vec<i32>| !v.is_empty());
 
         let nodes = self.db.list_catalog_nodes(&item.id).await?;
         let profile = self
@@ -5405,12 +5530,12 @@ impl MediaManager {
             if let Some(ref ih) = b.info_hash {
                 bl_hashes.insert(ih.to_ascii_lowercase());
             }
-            bl_titles.insert(b.source_title.clone());
+            bl_titles.insert(b.source_title.to_ascii_lowercase());
         }
         for tb in &all_bindings {
             if tb.blocklisted {
                 bl_hashes.insert(tb.info_hash.to_ascii_lowercase());
-                bl_titles.insert(tb.release_title.clone());
+                bl_titles.insert(tb.release_title.to_ascii_lowercase());
             }
         }
         let files = self
@@ -5431,6 +5556,17 @@ impl MediaManager {
             &profile,
             &custom_formats,
         );
+        let item_meta = SonarrSeriesMeta::from_catalog_item(&item);
+        let series_scene: Vec<_> = item_meta
+            .tvdb_id
+            .map(|tid| {
+                all_scene
+                    .iter()
+                    .filter(|sm| sm.tvdb_id == tid)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let decisions = SonarrDomain::evaluate_sonarr_candidates(
             &item,
@@ -5441,7 +5577,7 @@ impl MediaManager {
             &custom_formats,
             &delay_profile,
             &release_profiles,
-            &all_scene,
+            &series_scene,
             &item_tags,
             &bl_hashes,
             &bl_titles,
@@ -5461,14 +5597,45 @@ impl MediaManager {
                 .collect();
             return Ok(json!([{ "approved": false, "rejections": rejs }]));
         }
+        if dec.target_node_ids.is_empty() {
+            return Ok(
+                json!([{ "approved": false, "rejections": ["No target episodes matched"] }]),
+            );
+        }
+        if dec
+            .target_node_ids
+            .iter()
+            .any(|id| reserved_nodes.contains(id))
+        {
+            return Ok(
+                json!([{ "approved": false, "rejections": ["Target episode already reserved"] }]),
+            );
+        }
+        if let Some(ref allowed_seasons) = requested_seasons {
+            let in_scope = dec.target_node_ids.iter().all(|tid| {
+                nodes
+                    .iter()
+                    .find(|n| n.id == *tid)
+                    .and_then(|n| n.index_number)
+                    .is_some_and(|s| allowed_seasons.contains(&s))
+            });
+            if !in_scope {
+                return Ok(
+                    json!([{ "approved": false, "rejections": ["Outside requested seasons"] }]),
+                );
+            }
+        }
         let eval = score_explanation_from_sonarr_decision(&cand.title, &dec.decision, &profile);
-        let binding = self
-            .grab_candidate_for_item(
-                &item.id,
-                dec.target_node_ids,
-                &cand,
-                &eval,
-                Some(self.media_cfg().tv_download_category),
+        let binding = crate::sonarr_radarr::catalog_review::ACTIVE_GRAB_SEARCH_INTENT
+            .scope(
+                IndexerSearchIntent::RssSync,
+                self.grab_candidate_for_item(
+                    &item.id,
+                    dec.target_node_ids,
+                    &cand,
+                    &eval,
+                    Some(cfg.tv_download_category),
+                ),
             )
             .await?;
         Ok(json!([{
@@ -6304,19 +6471,7 @@ const MAX_IMPORT_LIST_RUNS: usize = 100;
 const MAX_BULK_ITEMS: usize = 200;
 
 fn sanitize_folder_name(name: &str) -> String {
-    let cleaned: String = name
-        .chars()
-        .map(|c| match c {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
-            _ => c,
-        })
-        .collect();
-    let trimmed = cleaned.trim().trim_matches('.');
-    if trimmed.is_empty() {
-        "Media".to_string()
-    } else {
-        trimmed.to_string()
-    }
+    crate::sanitize_filename(name)
 }
 
 fn shared_admission_or_default(
@@ -8507,6 +8662,34 @@ impl MediaManager {
             req.config_json
         };
         validate_import_list_request_user_id(&provider, req.enable_auto_add, &config_json)?;
+        let root_path_clean = req.root_path.trim().to_string();
+        if !root_path_clean.is_empty() {
+            let rp = PathBuf::from(&root_path_clean);
+            let target_kinds: Vec<MediaKind> = match kind.as_str() {
+                "tv" => vec![MediaKind::Tv],
+                "movie" => vec![MediaKind::Movie],
+                _ => vec![MediaKind::Tv, MediaKind::Movie],
+            };
+            let mut valid = false;
+            let mut last_err = None;
+            for mk in target_kinds {
+                let sample = rp.join("item");
+                match self.validate_compat_media_paths(mk, &rp, &sample).await {
+                    Ok(()) => {
+                        valid = true;
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if !valid {
+                return Err(last_err.unwrap_or_else(|| {
+                    MonarrError::Policy(
+                        "import list root_path outside configured media roots".into(),
+                    )
+                }));
+            }
+        }
         let record = ImportListRecord {
             id: id.clone(),
             name,
@@ -8907,11 +9090,34 @@ impl MediaManager {
                             "movie/popular"
                         },
                     );
-                    format!(
-                        "{}/{}?api_key={api_key}",
-                        base.trim_end_matches('/'),
-                        endpoint.trim_start_matches('/')
-                    )
+                    let mut url =
+                        url::Url::parse(base.trim().trim_end_matches('/')).map_err(|e| {
+                            MonarrError::Config(format!("invalid TMDB import list URL: {e}"))
+                        })?;
+                    {
+                        let mut segs = url.path_segments_mut().map_err(|_| {
+                            MonarrError::Config("TMDB base URL cannot be a base".into())
+                        })?;
+                        segs.pop_if_empty();
+                        for seg in endpoint
+                            .trim_start_matches('/')
+                            .split('?')
+                            .next()
+                            .unwrap_or("")
+                            .split('/')
+                        {
+                            if !seg.is_empty() && seg != "." && seg != ".." {
+                                segs.push(seg);
+                            }
+                        }
+                    }
+                    if let Some((_, qs)) = endpoint.split_once('?') {
+                        for (k, v) in url::form_urlencoded::parse(qs.as_bytes()) {
+                            url.query_pairs_mut().append_pair(&k, &v);
+                        }
+                    }
+                    url.query_pairs_mut().append_pair("api_key", &api_key);
+                    url.to_string()
                 }
             }
             "trakt" => {
@@ -9089,13 +9295,17 @@ impl MediaManager {
                 fetched_at: started_at,
             })
             .collect();
-        let stored_count = self.replace_import_list_items(&list.id, &rows).await?;
+        let dry_run = dry_run_override.unwrap_or(false);
+        let stored_count = if dry_run {
+            rows.len()
+        } else {
+            self.replace_import_list_items(&list.id, &rows).await?
+        };
 
         let mut added_count = 0usize;
         let mut excluded_count = 0usize;
         let mut skipped_existing = 0usize;
         let mut searched_count = 0usize;
-        let dry_run = dry_run_override.unwrap_or(false);
 
         if let Some(ref user_id) = request_user_id {
             if list.enabled {
@@ -9151,7 +9361,7 @@ impl MediaManager {
                     }
                 }
             }
-        } else if list.enable_auto_add {
+        } else if list.enabled && list.enable_auto_add {
             let mut existing_ext = self.load_existing_import_ext_ids().await;
 
             let policy = self.mutation_policy();
@@ -9184,6 +9394,9 @@ impl MediaManager {
                 } else {
                     PathBuf::from(list.root_path.trim())
                 };
+                let item_root = base_root.join(sanitize_folder_name(&cand.title));
+                self.validate_compat_media_paths(cand.kind, &base_root, &item_root)
+                    .await?;
                 let item_id = Uuid::new_v4().to_string();
                 let mut meta = json!({
                     "root_folder_path": base_root.to_string_lossy(),
@@ -9210,7 +9423,7 @@ impl MediaManager {
                     external_id: Some(format!("{}:{}", cand.scheme, cand.external_id)),
                     monitored: !list.monitor_mode.eq_ignore_ascii_case("none"),
                     quality_profile: list.quality_profile.clone(),
-                    root_path: base_root.join(sanitize_folder_name(&cand.title)),
+                    root_path: item_root,
                     status: if list.monitor_mode.eq_ignore_ascii_case("none") {
                         "unmonitored".to_string()
                     } else {
@@ -9245,7 +9458,8 @@ impl MediaManager {
                     at: now,
                 });
 
-                if list.search_on_add
+                if !dry_run
+                    && list.search_on_add
                     && searched_count < 5
                     && self
                         .ensure_search_released(&item_id, None, None)
@@ -9253,34 +9467,46 @@ impl MediaManager {
                         .is_ok()
                 {
                     searched_count += 1;
-                    let _ = self
-                        .backlog_search(
-                            &item_id,
-                            InteractiveSearchRequest {
-                                node_id: None,
-                                season: None,
-                                profile: None,
-                                user_invoked: Some(false),
-                                ..Default::default()
-                            },
-                        )
-                        .await;
+                    match cand.kind {
+                        #[cfg(feature = "tv")]
+                        MediaKind::Tv => {
+                            let _ = self
+                                .sonarr_compat_search_item_with_intent(
+                                    &item_id,
+                                    None,
+                                    IndexerSearchIntent::BacklogHunt,
+                                )
+                                .await;
+                        }
+                        #[cfg(feature = "movies")]
+                        MediaKind::Movie => {
+                            let _ = self
+                                .radarr_compat_search_movie_with_intent(
+                                    &item_id,
+                                    IndexerSearchIntent::BacklogHunt,
+                                )
+                                .await;
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
 
-        let run = ImportListRunRecord {
-            id: Uuid::new_v4().to_string(),
-            list_id: list.id.clone(),
-            status: "ok".to_string(),
-            fetched_count,
-            added_count,
-            excluded_count,
-            error: None,
-            started_at,
-            finished_at: Utc::now(),
-        };
-        self.record_import_list_run(&run, None).await?;
+        if !dry_run {
+            let run = ImportListRunRecord {
+                id: Uuid::new_v4().to_string(),
+                list_id: list.id.clone(),
+                status: "ok".to_string(),
+                fetched_count,
+                added_count,
+                excluded_count,
+                error: None,
+                started_at,
+                finished_at: Utc::now(),
+            };
+            self.record_import_list_run(&run, None).await?;
+        }
 
         Ok(ImportListSyncReport {
             list_id: list.id.clone(),
@@ -10606,6 +10832,17 @@ impl MediaManager {
         let mut skipped_protected = false;
         let reasons = verdict.reasons.clone();
 
+        let deleted_node_ids: HashSet<String> = if item.kind == MediaKind::Tv {
+            self.db
+                .get_media_file_details(&mf.id)
+                .await
+                .ok()
+                .flatten()
+                .map(|d| d.node_ids.into_iter().collect())
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
         if opts.delete_from_disk {
             if verdict.safe_to_delete_file {
                 sidecars_deleted = self
@@ -10634,6 +10871,15 @@ impl MediaManager {
         // Reconcile episode nodes & item status
         let now = Utc::now();
         if item.kind == MediaKind::Tv {
+            let remaining_covered: HashSet<String> = self
+                .db
+                .list_media_file_details_for_item(&item.id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|d| d.media_file_id != mf.id)
+                .flat_map(|d| d.node_ids)
+                .collect();
             let mut nodes = self
                 .db
                 .list_catalog_nodes(&item.id)
@@ -10641,9 +10887,12 @@ impl MediaManager {
                 .unwrap_or_default();
             let mut dirty = Vec::new();
             for n in &mut nodes {
+                let legacy_match = n.domain_meta.get("episode_file_id").and_then(Value::as_str)
+                    == Some(mf.id.as_str());
+                let native_match = deleted_node_ids.contains(&n.id);
                 if n.node_kind == CatalogNodeKind::Episode
-                    && n.domain_meta.get("episode_file_id").and_then(Value::as_str)
-                        == Some(mf.id.as_str())
+                    && (legacy_match || native_match)
+                    && !remaining_covered.contains(&n.id)
                 {
                     if let Some(obj) = n.domain_meta.as_object_mut() {
                         obj.remove("episode_file_id");
@@ -10794,12 +11043,38 @@ impl MediaManager {
     }
 
     pub async fn delete_delay_profile_record(&self, id: &str) -> Result<usize> {
-        self.ensure_domain_mutation_allowed(MediaKind::Tv, "delete_delay_profile")?;
+        let policy = self.mutation_policy();
         let pid = id.to_string();
         self.db
             .with_conn(move |conn| {
-                conn.execute("DELETE FROM delay_profiles WHERE id = ?1", params![pid])
-                    .map_err(|e| MonarrError::Database(e.to_string()))
+                use monarr_db::rusqlite::{OptionalExtension, TransactionBehavior};
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let kind_raw: Option<String> = tx
+                    .query_row(
+                        "SELECT kind FROM delay_profiles WHERE id = ?1",
+                        params![&pid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let Some(kind_raw) = kind_raw else {
+                    return Ok(0);
+                };
+                let kind = MediaKind::parse(&kind_raw).ok_or_else(|| {
+                    MonarrError::Policy(format!("unknown delay profile kind '{kind_raw}'"))
+                })?;
+                policy.ensure_allowed(kind, "delete_delay_profile")?;
+                let n = tx
+                    .execute(
+                        "DELETE FROM delay_profiles WHERE id = ?1 AND kind = ?2",
+                        params![&pid, kind_raw],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(n)
             })
             .await
     }
@@ -10814,34 +11089,112 @@ impl MediaManager {
     }
 
     pub async fn delete_release_profile_record(&self, id: &str) -> Result<usize> {
-        self.ensure_domain_mutation_allowed(MediaKind::Tv, "delete_release_profile")?;
+        let policy = self.mutation_policy();
         let pid = id.to_string();
         self.db
             .with_conn(move |conn| {
-                conn.execute("DELETE FROM release_profiles WHERE id = ?1", params![pid])
-                    .map_err(|e| MonarrError::Database(e.to_string()))
+                use monarr_db::rusqlite::{OptionalExtension, TransactionBehavior};
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let kind_raw: Option<String> = tx
+                    .query_row(
+                        "SELECT kind FROM release_profiles WHERE id = ?1",
+                        params![&pid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let Some(kind_raw) = kind_raw else {
+                    return Ok(0);
+                };
+                let kind = MediaKind::parse(&kind_raw).ok_or_else(|| {
+                    MonarrError::Policy(format!("unknown release profile kind '{kind_raw}'"))
+                })?;
+                policy.ensure_allowed(kind, "delete_release_profile")?;
+                let n = tx
+                    .execute(
+                        "DELETE FROM release_profiles WHERE id = ?1 AND kind = ?2",
+                        params![&pid, kind_raw],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(n)
             })
             .await
     }
 
     pub async fn delete_quality_profile_record(&self, id: &str) -> Result<usize> {
-        self.ensure_domain_mutation_allowed(MediaKind::Tv, "delete_quality_profile")?;
+        let policy = self.mutation_policy();
         let pid = id.to_string();
         self.db
             .with_conn(move |conn| {
-                conn.execute("DELETE FROM quality_profiles WHERE id = ?1", params![pid])
-                    .map_err(|e| MonarrError::Database(e.to_string()))
+                use monarr_db::rusqlite::{OptionalExtension, TransactionBehavior};
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let kind_raw: Option<String> = tx
+                    .query_row(
+                        "SELECT kind FROM quality_profiles WHERE id = ?1",
+                        params![&pid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let Some(kind_raw) = kind_raw else {
+                    return Ok(0);
+                };
+                let kind = MediaKind::parse(&kind_raw).ok_or_else(|| {
+                    MonarrError::Policy(format!("unknown quality profile kind '{kind_raw}'"))
+                })?;
+                policy.ensure_allowed(kind, "delete_quality_profile")?;
+                let n = tx
+                    .execute(
+                        "DELETE FROM quality_profiles WHERE id = ?1 AND kind = ?2",
+                        params![&pid, kind_raw],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(n)
             })
             .await
     }
 
     pub async fn delete_custom_format_record(&self, id: &str) -> Result<usize> {
-        self.ensure_domain_mutation_allowed(MediaKind::Tv, "delete_custom_format")?;
+        let policy = self.mutation_policy();
         let cid = id.to_string();
         self.db
             .with_conn(move |conn| {
-                conn.execute("DELETE FROM custom_formats WHERE id = ?1", params![cid])
-                    .map_err(|e| MonarrError::Database(e.to_string()))
+                use monarr_db::rusqlite::{OptionalExtension, TransactionBehavior};
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let kind_raw: Option<String> = tx
+                    .query_row(
+                        "SELECT kind FROM custom_formats WHERE id = ?1",
+                        params![&cid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let Some(kind_raw) = kind_raw else {
+                    return Ok(0);
+                };
+                let kind = MediaKind::parse(&kind_raw).ok_or_else(|| {
+                    MonarrError::Policy(format!("unknown custom format kind '{kind_raw}'"))
+                })?;
+                policy.ensure_allowed(kind, "delete_custom_format")?;
+                let n = tx
+                    .execute(
+                        "DELETE FROM custom_formats WHERE id = ?1 AND kind = ?2",
+                        params![&cid, kind_raw],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(n)
             })
             .await
     }
@@ -10921,6 +11274,19 @@ impl MediaManager {
                 let target_item_path = target_root.join(sanitize_folder_name(&item.title));
                 self.validate_compat_media_paths(MediaKind::Tv, &target_root, &target_item_path)
                     .await?;
+                if target_item_path != item.root_path {
+                    let active_files = self.db.list_media_files(Some(item.id.clone())).await?;
+                    if patch.move_files && !active_files.is_empty() {
+                        return Err(MonarrError::Policy(
+                            "moving series files across roots is not yet supported; relocate files before changing root_path".into(),
+                        ));
+                    }
+                    if !active_files.is_empty() {
+                        return Err(MonarrError::Policy(
+                            "cannot change series root_path while active media files exist under the old root".into(),
+                        ));
+                    }
+                }
                 if !item.metadata_json.is_object() {
                     item.metadata_json = json!({});
                 }
@@ -11174,6 +11540,9 @@ impl MediaManager {
                 .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| self.media_cfg().tv_root);
+            let series_path = root.join(sanitize_folder_name(&req.title));
+            self.validate_compat_media_paths(MediaKind::Tv, &root, &series_path)
+                .await?;
             let now = Utc::now();
             let id = req
                 .tvdb_id
@@ -11190,7 +11559,7 @@ impl MediaManager {
                     .quality_profile
                     .clone()
                     .unwrap_or_else(|| "HD-1080p".to_string()),
-                root_path: root.join(sanitize_folder_name(&req.title)),
+                root_path: series_path,
                 status: "wanted".to_string(),
                 metadata_json: json!({
                     "tvdb_id": req.tvdb_id,
@@ -11455,7 +11824,8 @@ impl MediaManager {
         let eff_limit = batch_limit.clamp(1, 50);
         let mut items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
         items.sort_by(|a, b| a.id.cmp(&b.id));
-        let canary_ids = self.media_cfg().tv_canary_item_ids;
+        let canary_ids =
+            crate::wanted_search::normalized_canary_ids(&self.media_cfg().tv_canary_item_ids);
         let canary_only = !canary_ids.is_empty();
 
         let all_scene = self.db.list_scene_mappings(None).await?;
@@ -11592,6 +11962,28 @@ impl MediaManager {
                 .collect();
             let mut hunt_targets = Vec::new();
             if scope.is_none() {
+                // Preserve simultaneous streaming binge-drop seasons for season-pack grouping:
+                // only peel off recently-aired episodes individually when fewer than 3 episodes
+                // in that season aired in the 48h window (or the season already has non-recent gaps).
+                let mut recent_by_season: HashMap<i32, usize> = HashMap::new();
+                let mut aired_missing_by_season: HashMap<i32, usize> = HashMap::new();
+                for node in &wanted {
+                    if node.node_kind == CatalogNodeKind::Episode
+                        && node.monitored
+                        && matches!(node.status, NodeStatus::Wanted | NodeStatus::Missing)
+                        && node.air_or_release_at.is_some_and(|air| air <= now)
+                    {
+                        if let Some(s) = node.index_number {
+                            *aired_missing_by_season.entry(s).or_default() += 1;
+                            if node
+                                .air_or_release_at
+                                .is_some_and(|air| (recent_since..=now).contains(&air))
+                            {
+                                *recent_by_season.entry(s).or_default() += 1;
+                            }
+                        }
+                    }
+                }
                 wanted.retain(|node| {
                     if node.node_kind == CatalogNodeKind::Episode
                         && node.monitored
@@ -11600,6 +11992,14 @@ impl MediaManager {
                             .air_or_release_at
                             .is_some_and(|air| (recent_since..=now).contains(&air))
                     {
+                        let binge_season = node.index_number.is_some_and(|s| {
+                            let recent_cnt = recent_by_season.get(&s).copied().unwrap_or(0);
+                            let total_cnt = aired_missing_by_season.get(&s).copied().unwrap_or(0);
+                            recent_cnt >= 3 && recent_cnt == total_cnt
+                        });
+                        if binge_season {
+                            return true;
+                        }
                         recent.insert(node.id.clone());
                         hunt_targets.push(TvHuntTarget::Episode {
                             node_id: node.id.clone(),
@@ -11914,6 +12314,17 @@ impl MediaManager {
                         last_searched_cursor = Some(cursor_key);
                     }
 
+                    let hunt_meta = SonarrSeriesMeta::from_catalog_item(&prep.item);
+                    let series_scene: Vec<_> = hunt_meta
+                        .tvdb_id
+                        .map(|tid| {
+                            all_scene
+                                .iter()
+                                .filter(|sm| sm.tvdb_id == tid)
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     let decisions = SonarrDomain::evaluate_sonarr_candidates(
                         &prep.item,
                         &prep.nodes,
@@ -11923,7 +12334,7 @@ impl MediaManager {
                         &custom_formats,
                         &prep.delay_profile,
                         &release_profiles,
-                        &all_scene,
+                        &series_scene,
                         &prep.item_tags,
                         &bl_hashes,
                         &bl_titles,

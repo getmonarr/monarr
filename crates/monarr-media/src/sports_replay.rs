@@ -297,12 +297,35 @@ fn validate_record_eligible(record: &SportsEventRecord) -> Result<()> {
     Ok(())
 }
 
+fn fold_latin_diacritic(ch: char) -> char {
+    match ch {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => 'a',
+        'ç' | 'Ç' => 'c',
+        'è' | 'é' | 'ê' | 'ë' | 'È' | 'É' | 'Ê' | 'Ë' => 'e',
+        'ì' | 'í' | 'î' | 'ï' | 'Ì' | 'Í' | 'Î' | 'Ï' => 'i',
+        'ñ' | 'Ñ' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' => 'o',
+        'ù' | 'ú' | 'û' | 'ü' | 'Ù' | 'Ú' | 'Û' | 'Ü' => 'u',
+        'ý' | 'ÿ' | 'Ý' | 'Ÿ' => 'y',
+        'š' | 'Š' => 's',
+        'ž' | 'Ž' => 'z',
+        'ć' | 'č' | 'Ć' | 'Č' => 'c',
+        'ł' | 'Ł' => 'l',
+        'ř' | 'Ř' => 'r',
+        'ź' | 'ż' | 'Ź' | 'Ż' => 'z',
+        other => other,
+    }
+}
+
 fn tokenize_ascii_lower(raw: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            current.push(ch.to_ascii_lowercase());
+        let folded = fold_latin_diacritic(ch);
+        if folded.is_alphanumeric() {
+            for low in folded.to_lowercase() {
+                current.push(low);
+            }
         } else if !current.is_empty() {
             tokens.push(std::mem::take(&mut current));
         }

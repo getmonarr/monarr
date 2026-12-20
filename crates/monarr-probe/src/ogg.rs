@@ -20,27 +20,41 @@ pub(super) fn layout(channels: u8) -> Option<&'static str> {
         .copied()
 }
 
+const CRC_TABLE: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < table.len() {
+        let mut word = (i as u32) << 24;
+        let mut bit = 0;
+        while bit < 8 {
+            word = (word << 1) ^ if word >> 31 != 0 { 0x04c11db7 } else { 0 };
+            bit += 1;
+        }
+        table[i] = word;
+        i += 1;
+    }
+    table
+};
+
+fn crc_step(mut acc: u32, data: &[u8]) -> u32 {
+    for &b in data {
+        acc = (acc << 8) ^ CRC_TABLE[((acc >> 24) as u8 ^ b) as usize];
+    }
+    acc
+}
+
 // RFC 3533 section 6. The Ogg CRC is unreflected, with zero initial and
 // final masks. The checksum field itself is cleared before calculation.
 pub(super) fn crc(data: &[u8]) -> u32 {
-    const TABLE: [u32; 256] = {
-        let mut table = [0; 256];
-        let mut i = 0;
-        while i < table.len() {
-            let mut word = (i as u32) << 24;
-            let mut bit = 0;
-            while bit < 8 {
-                word = (word << 1) ^ if word >> 31 != 0 { 0x04c11db7 } else { 0 };
-                bit += 1;
-            }
-            table[i] = word;
-            i += 1;
-        }
-        table
-    };
-    data.iter().fold(0u32, |v, b| {
-        (v << 8) ^ TABLE[((v >> 24) as u8 ^ b) as usize]
-    })
+    crc_step(0, data)
+}
+
+/// Zero-allocation Ogg page CRC-32 hashing `[..22]`, `[0; 4]`, `[26..]` sequentially.
+pub(super) fn crc_page(data: &[u8]) -> u32 {
+    debug_assert!(data.len() >= PAGE_HEADER);
+    let acc = crc_step(0, &data[..22]);
+    let acc = crc_step(acc, &[0u8; 4]);
+    crc_step(acc, &data[26..])
 }
 
 enum Codec {

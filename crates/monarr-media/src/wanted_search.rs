@@ -34,6 +34,16 @@ use tokio_util::sync::CancellationToken;
 const MIN_LIMIT: usize = 1;
 const MAX_LIMIT: usize = 25;
 const CURSOR_PREFIX: &str = "ws1:";
+const CURSOR_V2_PREFIX: &str = "ws2:";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WantedCursor {
+    Deferred(usize),
+    Main {
+        catalog_item_id: String,
+        node_id: Option<String>,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WantedTarget {
@@ -67,15 +77,21 @@ struct WantedSearchItemResult {
     outcome: WantedOutcome,
 }
 
-fn encode_cursor(kind: MediaKind, catalog_item_id: &str, node_id: Option<&str>) -> String {
-    let raw = format!(
-        "{}\0{}\0{}",
-        kind.as_str(),
-        catalog_item_id,
-        node_id.unwrap_or("")
-    );
-    let mut out = String::with_capacity(CURSOR_PREFIX.len() + raw.len() * 2);
-    out.push_str(CURSOR_PREFIX);
+fn encode_cursor_v2(kind: MediaKind, cursor: &WantedCursor) -> String {
+    let raw = match cursor {
+        WantedCursor::Deferred(idx) => format!("{}\0d\0{idx}", kind.as_str()),
+        WantedCursor::Main {
+            catalog_item_id,
+            node_id,
+        } => format!(
+            "{}\0m\0{}\0{}",
+            kind.as_str(),
+            catalog_item_id,
+            node_id.as_deref().unwrap_or("")
+        ),
+    };
+    let mut out = String::with_capacity(CURSOR_V2_PREFIX.len() + raw.len() * 2);
+    out.push_str(CURSOR_V2_PREFIX);
     for byte in raw.as_bytes() {
         use std::fmt::Write as _;
         let _ = write!(out, "{byte:02x}");
@@ -83,7 +99,82 @@ fn encode_cursor(kind: MediaKind, catalog_item_id: &str, node_id: Option<&str>) 
     out
 }
 
-fn decode_cursor(kind: MediaKind, raw: &str) -> Result<(String, Option<String>)> {
+#[cfg(test)]
+fn encode_cursor(kind: MediaKind, catalog_item_id: &str, node_id: Option<&str>) -> String {
+    encode_cursor_v2(
+        kind,
+        &WantedCursor::Main {
+            catalog_item_id: catalog_item_id.to_string(),
+            node_id: node_id.map(str::to_owned),
+        },
+    )
+}
+
+fn decode_cursor(kind: MediaKind, raw: &str) -> Result<WantedCursor> {
+    if let Some(hex) = raw.strip_prefix(CURSOR_V2_PREFIX) {
+        if hex.is_empty() || !hex.len().is_multiple_of(2) {
+            return Err(MonarrError::Parse("invalid 'after' cursor".into()));
+        }
+        let mut bytes = Vec::with_capacity(hex.len() / 2);
+        for pair in hex.as_bytes().chunks_exact(2) {
+            let s = std::str::from_utf8(pair)
+                .map_err(|_| MonarrError::Parse("invalid 'after' cursor".into()))?;
+            let b = u8::from_str_radix(s, 16)
+                .map_err(|_| MonarrError::Parse("invalid 'after' cursor".into()))?;
+            bytes.push(b);
+        }
+        let decoded = String::from_utf8(bytes)
+            .map_err(|_| MonarrError::Parse("invalid 'after' cursor".into()))?;
+        let mut parts = decoded.split('\0');
+        let cursor_kind = parts
+            .next()
+            .ok_or_else(|| MonarrError::Parse("invalid 'after' cursor".into()))?;
+        let phase = parts
+            .next()
+            .ok_or_else(|| MonarrError::Parse("invalid 'after' cursor".into()))?;
+        if cursor_kind != kind.as_str() {
+            return Err(MonarrError::Parse("invalid 'after' cursor".into()));
+        }
+        return match phase {
+            "d" => {
+                let idx_s = parts
+                    .next()
+                    .ok_or_else(|| MonarrError::Parse("invalid 'after' cursor".into()))?;
+                if parts.next().is_some() {
+                    return Err(MonarrError::Parse("invalid 'after' cursor".into()));
+                }
+                let idx = idx_s
+                    .parse::<usize>()
+                    .map_err(|_| MonarrError::Parse("invalid 'after' cursor".into()))?;
+                Ok(WantedCursor::Deferred(idx))
+            }
+            "m" => {
+                let item_id = parts
+                    .next()
+                    .ok_or_else(|| MonarrError::Parse("invalid 'after' cursor".into()))?;
+                let node_id = parts
+                    .next()
+                    .ok_or_else(|| MonarrError::Parse("invalid 'after' cursor".into()))?;
+                if parts.next().is_some() || item_id.trim().is_empty() {
+                    return Err(MonarrError::Parse("invalid 'after' cursor".into()));
+                }
+                let node_opt = if node_id.is_empty() {
+                    None
+                } else {
+                    if kind == MediaKind::Movie {
+                        return Err(MonarrError::Parse("invalid 'after' cursor".into()));
+                    }
+                    Some(node_id.to_string())
+                };
+                Ok(WantedCursor::Main {
+                    catalog_item_id: item_id.to_string(),
+                    node_id: node_opt,
+                })
+            }
+            _ => Err(MonarrError::Parse("invalid 'after' cursor".into())),
+        };
+    }
+
     let hex = raw
         .strip_prefix(CURSOR_PREFIX)
         .ok_or_else(|| MonarrError::Parse("invalid 'after' cursor".into()))?;
@@ -121,7 +212,10 @@ fn decode_cursor(kind: MediaKind, raw: &str) -> Result<(String, Option<String>)>
         }
         Some(node_id.to_string())
     };
-    Ok((item_id.to_string(), node_opt))
+    Ok(WantedCursor::Main {
+        catalog_item_id: item_id.to_string(),
+        node_id: node_opt,
+    })
 }
 
 #[cfg(any(feature = "tv", feature = "movies"))]
@@ -179,8 +273,7 @@ fn compute_selection_revision(
     out
 }
 
-#[cfg(any(feature = "tv", feature = "movies"))]
-fn normalized_canary_ids(raw: &[String]) -> Vec<String> {
+pub(crate) fn normalized_canary_ids(raw: &[String]) -> Vec<String> {
     raw.iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -406,51 +499,78 @@ impl MediaManager {
 
             let canary_ids =
                 normalized_canary_ids(&self.media_cfg().domain_automation(kind).canary_item_ids);
-            let mut targets = wanted_targets(&listed, &canary_ids);
-
-            if after_key.is_none() {
-                let deferred_list = self.load_wanted_deferred(kind, cutoff).await?;
-                if !deferred_list.is_empty() {
-                    let deferred_pos: std::collections::HashMap<(String, Option<String>), usize> =
-                        deferred_list
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, pair)| (pair.clone(), idx))
-                            .collect();
-                    let mut prioritized = Vec::new();
-                    let mut rest = Vec::new();
-                    for t in targets {
-                        if deferred_pos
-                            .contains_key(&(t.catalog_item_id.clone(), t.node_id.clone()))
-                        {
-                            prioritized.push(t);
-                        } else {
-                            rest.push(t);
-                        }
-                    }
-                    prioritized.sort_by_key(|t| {
-                        deferred_pos
-                            .get(&(t.catalog_item_id.clone(), t.node_id.clone()))
-                            .copied()
-                            .unwrap_or(usize::MAX)
-                    });
-                    prioritized.extend(rest);
-                    targets = prioritized;
+            let all_targets = wanted_targets(&listed, &canary_ids);
+            let deferred_list = self.load_wanted_deferred(kind, cutoff).await?;
+            let deferred_pos: std::collections::HashMap<(String, Option<String>), usize> =
+                deferred_list
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, pair)| (pair.clone(), idx))
+                    .collect();
+            let mut prioritized: Vec<(usize, WantedTarget)> = Vec::new();
+            let mut rest: Vec<WantedTarget> = Vec::new();
+            for t in all_targets {
+                if let Some(&idx) =
+                    deferred_pos.get(&(t.catalog_item_id.clone(), t.node_id.clone()))
+                {
+                    prioritized.push((idx, t));
+                } else {
+                    rest.push(t);
                 }
-            } else if let Some((ref after_item, ref after_node)) = after_key {
-                let after_pair = (after_item.as_str(), after_node.as_deref().unwrap_or(""));
-                targets.retain(|t| t.sort_key() > after_pair);
             }
+            prioritized.sort_by_key(|(idx, _)| *idx);
 
-            let has_more = targets.len() > limit;
-            targets.truncate(limit);
+            let ordered: Vec<(WantedCursor, WantedTarget)> = match after_key {
+                None => prioritized
+                    .into_iter()
+                    .map(|(idx, t)| (WantedCursor::Deferred(idx), t))
+                    .chain(rest.into_iter().map(|t| {
+                        let c = WantedCursor::Main {
+                            catalog_item_id: t.catalog_item_id.clone(),
+                            node_id: t.node_id.clone(),
+                        };
+                        (c, t)
+                    }))
+                    .collect(),
+                Some(WantedCursor::Deferred(prev_idx)) => prioritized
+                    .into_iter()
+                    .filter(|(idx, _)| *idx > prev_idx)
+                    .map(|(idx, t)| (WantedCursor::Deferred(idx), t))
+                    .chain(rest.into_iter().map(|t| {
+                        let c = WantedCursor::Main {
+                            catalog_item_id: t.catalog_item_id.clone(),
+                            node_id: t.node_id.clone(),
+                        };
+                        (c, t)
+                    }))
+                    .collect(),
+                Some(WantedCursor::Main {
+                    ref catalog_item_id,
+                    ref node_id,
+                }) => {
+                    let after_pair = (catalog_item_id.as_str(), node_id.as_deref().unwrap_or(""));
+                    rest.into_iter()
+                        .filter(|t| t.sort_key() > after_pair)
+                        .map(|t| {
+                            let c = WantedCursor::Main {
+                                catalog_item_id: t.catalog_item_id.clone(),
+                                node_id: t.node_id.clone(),
+                            };
+                            (c, t)
+                        })
+                        .collect()
+                }
+            };
+
+            let has_more = ordered.len() > limit;
+            let mut page: Vec<(WantedCursor, WantedTarget)> = ordered;
+            page.truncate(limit);
             let next_after = if has_more {
-                targets
-                    .last()
-                    .map(|t| encode_cursor(kind, &t.catalog_item_id, t.node_id.as_deref()))
+                page.last().map(|(c, _)| encode_cursor_v2(kind, c))
             } else {
                 None
             };
+            let targets: Vec<WantedTarget> = page.into_iter().map(|(_, t)| t).collect();
 
             let pilot = monarr_core::movie_owner::current()?.filter(|o| {
                 kind == MediaKind::Movie && targets.iter().any(|t| t.catalog_item_id == o.item_id)
@@ -577,22 +697,6 @@ impl MediaManager {
     }
 
     #[cfg(any(feature = "tv", feature = "movies"))]
-    async fn save_wanted_deferred(
-        &self,
-        kind: MediaKind,
-        cutoff: bool,
-        pairs: &[(String, Option<String>)],
-    ) -> Result<()> {
-        let key = Self::wanted_deferred_kv_key(kind, cutoff);
-        if pairs.is_empty() {
-            self.db.delete_kv(&key).await?;
-        } else {
-            self.db.set_kv(&key, &json!(pairs)).await?;
-        }
-        Ok(())
-    }
-
-    #[cfg(any(feature = "tv", feature = "movies"))]
     async fn begin_wanted_target_cooldown(
         &self,
         kind: MediaKind,
@@ -621,6 +725,23 @@ impl MediaManager {
     }
 
     #[cfg(any(feature = "tv", feature = "movies"))]
+    async fn release_wanted_target_cooldown(&self, claim: &(String, String)) {
+        let key_del = claim.0.clone();
+        let ts_del = claim.1.clone();
+        let _ = self
+            .db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "DELETE FROM kv_settings WHERE key = ?1 AND updated_at = ?2",
+                    params![key_del, ts_del],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await;
+    }
+
+    #[cfg(any(feature = "tv", feature = "movies"))]
     async fn finalize_wanted_target_outcome(
         &self,
         kind: MediaKind,
@@ -629,48 +750,73 @@ impl MediaManager {
         claim: (String, String),
         outcome: WantedOutcome,
     ) -> Result<WantedOutcome> {
+        use monarr_db::rusqlite::{OptionalExtension, TransactionBehavior};
         let pair = (target.catalog_item_id.clone(), target.node_id.clone());
-        let mut deferred = self.load_wanted_deferred(kind, cutoff).await?;
-        let orig_len = deferred.len();
-        match outcome {
-            WantedOutcome::Deferred => {
-                let (key_del, ts_del) = claim;
-                self.db
-                    .with_conn(move |conn| {
-                        conn.execute(
-                            "DELETE FROM kv_settings WHERE key = ?1 AND updated_at = ?2",
-                            params![key_del, ts_del],
-                        )
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                        Ok(())
-                    })
-                    .await?;
-                if !deferred.contains(&pair) {
-                    deferred.push(pair);
+        let deferred_key = Self::wanted_deferred_kv_key(kind, cutoff);
+        let (key_del, ts_del) = claim;
+        self.db
+            .with_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                if matches!(outcome, WantedOutcome::Deferred | WantedOutcome::Held) {
+                    tx.execute(
+                        "DELETE FROM kv_settings WHERE key = ?1 AND updated_at = ?2",
+                        params![key_del, ts_del],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
                 }
-            }
-            WantedOutcome::Held => {
-                let (key_del, ts_del) = claim;
-                self.db
-                    .with_conn(move |conn| {
-                        conn.execute(
-                            "DELETE FROM kv_settings WHERE key = ?1 AND updated_at = ?2",
-                            params![key_del, ts_del],
+                let current_raw: Option<String> = tx
+                    .query_row(
+                        "SELECT value_json FROM kv_settings WHERE key = ?1",
+                        params![&deferred_key],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut deferred: Vec<(String, Option<String>)> = current_raw
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let orig_len = deferred.len();
+                match outcome {
+                    WantedOutcome::Deferred => {
+                        if !deferred.contains(&pair) {
+                            deferred.push(pair);
+                        }
+                    }
+                    WantedOutcome::Held
+                    | WantedOutcome::Grabbed
+                    | WantedOutcome::NoMatch => {
+                        deferred.retain(|p| p != &pair);
+                    }
+                    WantedOutcome::Preview => {}
+                }
+                if deferred.len() != orig_len {
+                    if deferred.is_empty() {
+                        tx.execute(
+                            "DELETE FROM kv_settings WHERE key = ?1",
+                            params![&deferred_key],
                         )
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
-                        Ok(())
-                    })
-                    .await?;
-                deferred.retain(|p| p != &pair);
-            }
-            WantedOutcome::Grabbed | WantedOutcome::NoMatch => {
-                deferred.retain(|p| p != &pair);
-            }
-            WantedOutcome::Preview => {}
-        }
-        if deferred.len() != orig_len || outcome == WantedOutcome::Deferred {
-            self.save_wanted_deferred(kind, cutoff, &deferred).await?;
-        }
+                    } else {
+                        let encoded = serde_json::to_string(&deferred)
+                            .map_err(|e| MonarrError::Parse(e.to_string()))?;
+                        let updated_at = Utc::now().to_rfc3339();
+                        tx.execute(
+                            "INSERT INTO kv_settings(key, value_json, updated_at) VALUES (?1, ?2, ?3)
+                             ON CONFLICT(key) DO UPDATE SET
+                               value_json = excluded.value_json,
+                               updated_at = excluded.updated_at",
+                            params![&deferred_key, encoded, updated_at],
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    }
+                }
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await?;
         Ok(outcome)
     }
 
@@ -826,7 +972,7 @@ impl MediaManager {
             return Ok(WantedOutcome::Held);
         };
 
-        let rep = self
+        let rep = match self
             .backlog_search(
                 &item.id,
                 InteractiveSearchRequest {
@@ -837,7 +983,14 @@ impl MediaManager {
                     ..Default::default()
                 },
             )
-            .await?;
+            .await
+        {
+            Ok(rep) => rep,
+            Err(err) => {
+                self.release_wanted_target_cooldown(&claim).await;
+                return Err(err);
+            }
+        };
 
         if crate::sonarr_radarr::catalog_review::search_report_deferred_all(
             &rep.queried_indexers,
@@ -919,7 +1072,13 @@ impl MediaManager {
                 )
                 .await;
         };
-        let fresh_nodes = self.db.list_catalog_nodes(&item.id).await?;
+        let fresh_nodes = match self.db.list_catalog_nodes(&item.id).await {
+            Ok(n) => n,
+            Err(err) => {
+                self.release_wanted_target_cooldown(&claim).await;
+                return Err(err);
+            }
+        };
         if !Self::tv_pack_targets_eligible(
             node_id,
             &targets,
@@ -1057,7 +1216,7 @@ impl MediaManager {
             return Ok(None);
         };
 
-        let rep = self
+        let rep = match self
             .backlog_search(
                 &item.id,
                 InteractiveSearchRequest {
@@ -1068,7 +1227,14 @@ impl MediaManager {
                     ..Default::default()
                 },
             )
-            .await?;
+            .await
+        {
+            Ok(rep) => rep,
+            Err(err) => {
+                self.release_wanted_target_cooldown(&claim).await;
+                return Err(err);
+            }
+        };
 
         if crate::sonarr_radarr::catalog_review::search_report_deferred_all(
             &rep.queried_indexers,
@@ -1128,9 +1294,13 @@ impl MediaManager {
 
         let _dispatch_guard = self.lock_item_dispatch(&item.id).await;
         // The search may have outlived a module stop or a concurrent library import.
-        let fresh = self
-            .revalidate_movie_wanted_target(&item.id, cutoff)
-            .await?;
+        let fresh = match self.revalidate_movie_wanted_target(&item.id, cutoff).await {
+            Ok(f) => f,
+            Err(err) => {
+                self.release_wanted_target_cooldown(&claim).await;
+                return Err(err);
+            }
+        };
         if scheduled.is_some_and(|stop| stop.is_cancelled() || self.is_stream_deferred())
             || fresh.is_none_or(|(_, reserved)| {
                 reserved.blocks_movie(

@@ -106,12 +106,18 @@ pub fn infer_network_origin_tz(network: Option<&str>) -> Tz {
         "paramount+",
         "paramount plus",
         "peacock",
-        "max",
         "prime video",
         "amazon",
     ]
     .iter()
     .any(|k| raw.contains(k))
+        || matches!(raw.as_str(), "max" | "hbo max")
+        || raw
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|t| t == "max")
+            && !raw.contains("cinemax")
+            && !raw.contains("newsmax")
+            && !raw.contains("showmax")
     {
         return chrono_tz::America::Los_Angeles;
     }
@@ -299,14 +305,15 @@ pub async fn next_adaptive_rss_delay(
         .unwrap_or_default();
     let fresh_metrics = filter_fresh_metrics(&metrics, items);
     let lag_by_net = network_lag_map(&fresh_metrics);
-    let canary_only = !cfg.tv_canary_item_ids.is_empty();
+    let canary_ids = crate::wanted_search::normalized_canary_ids(&cfg.tv_canary_item_ids);
+    let canary_only = !canary_ids.is_empty();
 
     let mut active_shows = Vec::new();
     for item in items {
         if item.kind != MediaKind::Tv || !item.monitored {
             continue;
         }
-        if canary_only && !cfg.tv_canary_item_ids.contains(&item.id) {
+        if canary_only && !canary_ids.contains(&item.id) {
             continue;
         }
         let nodes = db.list_catalog_nodes(&item.id).await.unwrap_or_default();

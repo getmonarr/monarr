@@ -983,20 +983,26 @@ async fn reader_transfer_failed_absent_item_under_domain_root_allowed_and_outsid
     }
 
     // Item placed outside its configured domain root (e.g. Manga directly under book_root) is denied.
+    // Seed directly into SQLite because add_item enforces domain-root confinement (MP-P0-06).
     let manga_spec = &READER_SPECS[3];
     let outside_root = dir.path().join("books").join("manga-outside");
     std::fs::create_dir_all(&outside_root)?;
-    let outside_item = mgr
-        .add_item(AddCatalogRequest {
-            kind: manga_spec.kind,
-            title: manga_spec.item_title.into(),
-            year: Some(2024),
-            external_id: None,
-            quality_profile: None,
-            monitored: true,
-            root_path: Some(outside_root),
-        })
-        .await?;
+    let seed_now = Utc::now();
+    let outside_item = CatalogItem {
+        id: "manga-outside-item".into(),
+        kind: manga_spec.kind,
+        title: manga_spec.item_title.into(),
+        year: Some(2024),
+        external_id: None,
+        monitored: true,
+        quality_profile: "default".into(),
+        root_path: outside_root,
+        status: "wanted".into(),
+        metadata_json: serde_json::json!({}),
+        created_at: seed_now,
+        updated_at: seed_now,
+    };
+    db.upsert_catalog_item(&outside_item).await?;
     let now = Utc::now();
     let outside_node = "manga-outside-node".to_string();
     db.upsert_catalog_node(&CatalogNode {

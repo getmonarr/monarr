@@ -1653,11 +1653,15 @@ pub async fn apply_detached_video_migration(
 
     let mut file_revisions: Vec<(String, MediaRevision)> = Vec::with_capacity(spec.files.len());
     for pf in &spec.files {
-        let item_dir = item_dirs
+        let Some(item_dir) = item_dirs
             .get(&pf.file.catalog_item_id)
             .map(PathBuf::as_path)
-            .or_else(|| pf.file.path.parent())
-            .unwrap_or(&approved_root);
+        else {
+            return Err(MonarrError::Policy(format!(
+                "missing canonical root_path for catalog item '{}'",
+                pf.file.catalog_item_id
+            )));
+        };
         let (canon_file, dev, ino) = validate_contained_regular_file(
             &approved_root,
             item_dir,

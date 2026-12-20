@@ -105,6 +105,20 @@ fn is_bzip_tar(lower_name: &str) -> bool {
         || lower_name.ends_with(".tb2")
 }
 
+fn old_rar_part_index(ext: &str) -> Option<u32> {
+    let bytes = ext.as_bytes();
+    if bytes.len() != 3 || !bytes[1..].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let prefix = bytes[0];
+    if !(b'r'..=b'y').contains(&prefix) {
+        return None;
+    }
+    let tens = (bytes[1] - b'0') as u32;
+    let ones = (bytes[2] - b'0') as u32;
+    Some(((prefix - b'r') as u32) * 100 + tens * 10 + ones)
+}
+
 fn is_native_monarr_archive(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if [".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".rar", ".7z"]
@@ -128,7 +142,7 @@ fn is_native_monarr_archive(name: &str) -> bool {
             && ext.bytes().all(|b| b.is_ascii_digit())
             && ext.parse::<u32>().is_ok_and(|idx| idx >= 1)
             && (stem.ends_with(".zip") || stem.ends_with(".7z")))
-        || (ext.len() == 3 && ext.starts_with('r') && ext[1..].bytes().all(|b| b.is_ascii_digit()))
+        || old_rar_part_index(ext).is_some()
 }
 
 fn unsupported_archive_or_disc_image_reason(name: &str) -> Option<&'static str> {
@@ -176,7 +190,7 @@ fn is_archive_or_parity_like(name: &str) -> bool {
     matches!(ext, "par2" | "bz2" | "gz" | "xz" | "zst" | "sfv")
         || (ext.starts_with('z') && ext.len() >= 2 && ext[1..].bytes().all(|b| b.is_ascii_digit()))
         || (ext.len() == 3 && ext.bytes().all(|b| b.is_ascii_digit()))
-        || (ext.len() == 3 && ext.starts_with('r') && ext[1..].bytes().all(|b| b.is_ascii_digit()))
+        || old_rar_part_index(ext).is_some()
 }
 
 fn parse_archive_file(path: &Path) -> Option<ParsedArchiveFile> {
@@ -247,8 +261,7 @@ fn parse_archive_file(path: &Path) -> Option<ParsedArchiveFile> {
         });
     }
 
-    if ext.len() == 3 && ext.starts_with('r') && ext[1..].bytes().all(|b| b.is_ascii_digit()) {
-        let part = ext[1..].parse::<u32>().ok()?;
+    if let Some(part) = old_rar_part_index(ext) {
         return Some(ParsedArchiveFile::OldRarPart {
             parent,
             base: stem.to_string(),

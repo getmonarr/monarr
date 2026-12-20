@@ -445,20 +445,23 @@ impl MediaManager {
             reject_reasons: Vec::new(),
         };
 
-        let res = IMPORT_BINDING
+        let res = crate::DEFER_TRANSFER_FINISH
             .scope(
-                binding.id.clone(),
-                self.import_file_core(
-                    &binding.catalog_item_id,
-                    file_path,
-                    &binding.release_title,
-                    Some(binding.info_hash.clone()),
-                    Some(planned_dest),
-                    Some(eval_override),
-                    None,
-                    Some(mediainfo),
-                    false,
-                    Some(source_stamp),
+                (),
+                IMPORT_BINDING.scope(
+                    binding.id.clone(),
+                    self.import_file_core(
+                        &binding.catalog_item_id,
+                        file_path,
+                        &binding.release_title,
+                        Some(binding.info_hash.clone()),
+                        Some(planned_dest),
+                        Some(eval_override),
+                        None,
+                        Some(mediainfo),
+                        false,
+                        Some(source_stamp),
+                    ),
                 ),
             )
             .await?;
@@ -559,6 +562,8 @@ impl MediaManager {
 
         self.db
             .update_transfer_import_state(binding, TransferBindingState::Seeding)
+            .await?;
+        self.finish_transfer_import(item, &binding.info_hash, file_path, &res.media_file_id)
             .await?;
 
         Ok(Some(vec![res]))

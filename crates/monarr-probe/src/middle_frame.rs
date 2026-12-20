@@ -12,6 +12,9 @@ const PREFIX_SCAN_BYTES: usize = 64 * 1024;
 const MIDPOINT_WINDOW_BYTES: usize = 128 * 1024;
 const MAX_OGG_PAGE_BYTES: usize = 27 + 255 + 255 * 255;
 const MIN_ZERO_FILL_REJECT_RUN: usize = 4096;
+const ZERO_FILL_SCAN_RADIUS: usize = 8192;
+const MAX_OGG_CORRUPT_CAPTURES: usize = 8;
+const MAX_OGG_CRC_BYTES: usize = 2 * MIDPOINT_WINDOW_BYTES;
 
 /// Supported audio container/codec kinds for O(1) middle-frame verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,7 +92,7 @@ pub fn verify_audio_middle_frame(path: &Path) -> Result<MiddleFrameProof, Middle
         verify_flac_middle(&mut file, len, &prefix)?
     } else if prefix.starts_with(b"OggS\0") {
         verify_ogg_opus_middle(&mut file, len, &prefix)?
-    } else if prefix.starts_with(b"ID3") || (prefix[0] == 0xff && (prefix[1] & 0xe0) == 0xe0) {
+    } else if prefix.starts_with(b"ID3") || (prefix[0] == 0xff && (prefix[1] & 0xe6) == 0xe2) {
         verify_mp3_middle(&mut file, len, &prefix)?
     } else {
         return Err(MiddleFrameError::UnsupportedFormat(
@@ -142,19 +145,35 @@ fn has_zero_filled_midpoint(buf: &[u8], window_start: u64, mid: u64) -> bool {
     let rel_mid = usize::try_from(mid.saturating_sub(window_start))
         .unwrap_or(buf.len() / 2)
         .min(buf.len() - 1);
-    if buf[rel_mid] != 0 {
-        return false;
+    if buf[rel_mid] == 0 {
+        let mut left = rel_mid;
+        while left > 0 && buf[left - 1] == 0 {
+            left -= 1;
+        }
+        let mut right = rel_mid + 1;
+        while right < buf.len() && buf[right] == 0 {
+            right += 1;
+        }
+        let run = right - left;
+        if run >= MIN_ZERO_FILL_REJECT_RUN || (buf.len() >= 1024 && run * 2 >= buf.len()) {
+            return true;
+        }
     }
-    let mut left = rel_mid;
-    while left > 0 && buf[left - 1] == 0 {
-        left -= 1;
+    // Also detect large zero-filled holes beginning or ending near `rel_mid` (e.g. at `mid + 1`).
+    let scan_lo = rel_mid.saturating_sub(ZERO_FILL_SCAN_RADIUS);
+    let scan_hi = rel_mid.saturating_add(ZERO_FILL_SCAN_RADIUS).min(buf.len());
+    let mut cur_run = 0usize;
+    for &b in &buf[scan_lo..scan_hi] {
+        if b == 0 {
+            cur_run += 1;
+            if cur_run >= MIN_ZERO_FILL_REJECT_RUN {
+                return true;
+            }
+        } else {
+            cur_run = 0;
+        }
     }
-    let mut right = rel_mid + 1;
-    while right < buf.len() && buf[right] == 0 {
-        right += 1;
-    }
-    let run = right - left;
-    run >= MIN_ZERO_FILL_REJECT_RUN || (buf.len() >= 1024 && run * 2 >= buf.len())
+    false
 }
 
 // ---- FLAC middle-frame verification ----
@@ -386,12 +405,17 @@ fn verify_flac_middle(
         .unwrap_or(buf.len() / 2)
         .min(buf.len().saturating_sub(1));
 
+    if buf.len() < 6 {
+        return Err(MiddleFrameError::CorruptOrZeroFilledMiddle(
+            "FLAC midpoint window shorter than minimum frame header",
+        ));
+    }
+
     // Scan outward from the exact midpoint for a valid CRC-8 verified FLAC frame header.
     let mut found_offsets: Vec<usize> = Vec::new();
-    let max_scan = buf.len().saturating_sub(6);
-    for i in 0..=max_scan {
-        if buf[i] == 0xff
-            && (buf[i + 1] & 0xfe) == 0xf8
+    for (i, w) in buf.windows(6).enumerate() {
+        if w[0] == 0xff
+            && (w[1] & 0xfe) == 0xf8
             && validate_flac_frame_header_at(&buf[i..], params.rate, params.channels, params.bits)
                 .is_some()
         {
@@ -415,7 +439,7 @@ fn verify_flac_middle(
     };
 
     // For multi-frame files larger than a small single-frame fixture, require a frame within the
-    // interior rather than only at `audio_start`.
+    // interior rather than only at `audio_start`, and bound distance from midpoint.
     let verified_offset = win_start + best_rel as u64;
     if len - params.audio_start >= 8192
         && verified_offset == params.audio_start
@@ -423,6 +447,11 @@ fn verify_flac_middle(
     {
         return Err(MiddleFrameError::CorruptOrZeroFilledMiddle(
             "only initial FLAC frame found; interior frames missing or corrupted",
+        ));
+    }
+    if buf.len() >= 96 * 1024 && best_rel.abs_diff(rel_mid) > 48 * 1024 {
+        return Err(MiddleFrameError::CorruptOrZeroFilledMiddle(
+            "no valid CRC-8 FLAC frame header found near midpoint",
         ));
     }
 
@@ -605,19 +634,17 @@ fn validate_ogg_page_at(data: &[u8], expected_serial: [u8; 4]) -> Option<usize> 
         return None;
     }
     let seg_count = usize::from(data[26]);
-    let header_len = 27 + seg_count;
+    let header_len = 27usize.checked_add(seg_count)?;
     if data.len() < header_len {
         return None;
     }
     let payload_len: usize = data[27..header_len].iter().map(|&n| usize::from(n)).sum();
-    let total_len = header_len + payload_len;
+    let total_len = header_len.checked_add(payload_len)?;
     if total_len > MAX_OGG_PAGE_BYTES || data.len() < total_len {
         return None;
     }
     let expected_crc = u32::from_le_bytes([data[22], data[23], data[24], data[25]]);
-    let mut copy = data[..total_len].to_vec();
-    copy[22..26].fill(0);
-    if crate::ogg::crc(&copy) != expected_crc {
+    if crate::ogg::crc_page(&data[..total_len]) != expected_crc {
         return None;
     }
     Some(total_len)
@@ -666,41 +693,59 @@ fn verify_ogg_opus_middle(
         .min(buf.len().saturating_sub(1));
 
     // Locate `OggS\0` capture patterns around the midpoint; if a page directly covers `rel_mid`
-    // and fails CRC-32, fail closed immediately!
+    // and fails CRC-32, fail closed immediately! Bound total CRC work and corrupt captures so
+    // crafted overlapping headers cannot trigger quadratic CPU amplification.
     let mut best_valid: Option<(usize, usize)> = None;
-    let mut saw_corrupt_capture = false;
+    let mut corrupt_captures = 0usize;
+    let mut total_crc_bytes = 0usize;
     let mut i = 0usize;
     while i + 27 <= buf.len() {
         if &buf[i..i + 5] == b"OggS\0" && buf[i + 14..i + 18] == serial {
             let seg_count = usize::from(buf[i + 26]);
-            let header_end = i + 27 + seg_count;
-            if header_end <= buf.len() {
-                let payload_len: usize = buf[i + 27..header_end]
-                    .iter()
-                    .map(|&n| usize::from(n))
-                    .sum();
-                let page_end = header_end + payload_len;
-                if page_end <= buf.len() {
-                    if let Some(valid_len) = validate_ogg_page_at(&buf[i..], serial) {
-                        if best_valid.is_none_or(|(prev_pos, _)| {
-                            i.abs_diff(rel_mid) < prev_pos.abs_diff(rel_mid)
-                        }) {
-                            best_valid = Some((i, valid_len));
+            if let Some(header_end) = i.checked_add(27).and_then(|v| v.checked_add(seg_count)) {
+                if header_end <= buf.len() {
+                    let payload_len: usize = buf[i + 27..header_end]
+                        .iter()
+                        .map(|&n| usize::from(n))
+                        .sum();
+                    if let Some(page_end) = header_end.checked_add(payload_len) {
+                        let page_len = page_end - i;
+                        if page_end <= buf.len() && page_len <= MAX_OGG_PAGE_BYTES {
+                            total_crc_bytes = total_crc_bytes.saturating_add(page_len);
+                            if total_crc_bytes > MAX_OGG_CRC_BYTES {
+                                return Err(MiddleFrameError::CorruptOrZeroFilledMiddle(
+                                    "Ogg/Opus midpoint CRC verification budget exceeded",
+                                ));
+                            }
+                            if let Some(valid_len) = validate_ogg_page_at(&buf[i..], serial) {
+                                if best_valid.is_none_or(|(prev_pos, _)| {
+                                    i.abs_diff(rel_mid) < prev_pos.abs_diff(rel_mid)
+                                }) {
+                                    best_valid = Some((i, valid_len));
+                                }
+                                i += valid_len;
+                                continue;
+                            } else if i <= rel_mid && rel_mid < page_end {
+                                return Err(MiddleFrameError::CorruptOrZeroFilledMiddle(
+                                    "Ogg/Opus page covering midpoint failed CRC-32 checksum",
+                                ));
+                            } else {
+                                corrupt_captures += 1;
+                                if corrupt_captures >= MAX_OGG_CORRUPT_CAPTURES {
+                                    return Err(MiddleFrameError::CorruptOrZeroFilledMiddle(
+                                        "excessive corrupt Ogg/Opus page captures in midpoint window",
+                                    ));
+                                }
+                            }
                         }
-                        i += valid_len;
-                        continue;
-                    } else if i <= rel_mid && rel_mid < page_end {
-                        return Err(MiddleFrameError::CorruptOrZeroFilledMiddle(
-                            "Ogg/Opus page covering midpoint failed CRC-32 checksum",
-                        ));
-                    } else {
-                        saw_corrupt_capture = true;
                     }
                 }
             }
         }
         i += 1;
     }
+
+    let saw_corrupt_capture = corrupt_captures > 0;
 
     if saw_corrupt_capture && best_valid.is_none() {
         return Err(MiddleFrameError::CorruptOrZeroFilledMiddle(
@@ -1004,6 +1049,101 @@ mod tests {
         assert!(matches!(
             verify_audio_middle_frame(&unknown),
             Err(MiddleFrameError::UnsupportedFormat(_))
+        ));
+
+        // MP-P2-04: AAC ADTS (0xFF 0xF1) must return UnsupportedFormat, not MP3 CorruptOrZeroFilledMiddle.
+        let adts = dir.path().join("sample.aac");
+        std::fs::write(
+            &adts,
+            [
+                0xff, 0xf1, 0x50, 0x80, 0x02, 0x1f, 0xfc, 0xde, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+            ],
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_audio_middle_frame(&adts),
+            Err(MiddleFrameError::UnsupportedFormat(_))
+        ));
+    }
+
+    #[test]
+    fn mp_p0_01_flac_43_byte_single_ff_returns_err_instead_of_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut flac = Vec::new();
+        flac.extend_from_slice(b"fLaC");
+        flac.extend_from_slice(&[0x80, 0x00, 0x00, 34]); // last = 1, STREAMINFO len = 34
+        flac.extend_from_slice(&16u16.to_be_bytes());
+        flac.extend_from_slice(&16u16.to_be_bytes());
+        flac.extend_from_slice(&[0, 0, 10]);
+        flac.extend_from_slice(&[0, 0, 20]);
+        let packed: u64 = (44_100u64 << 44) | (15 << 36) | 100;
+        flac.extend_from_slice(&packed.to_be_bytes());
+        flac.extend_from_slice(&[0u8; 16]);
+        flac.push(0xff);
+        assert_eq!(flac.len(), 43);
+
+        let path = dir.path().join("min43.flac");
+        std::fs::write(&path, &flac).unwrap();
+        assert!(matches!(
+            verify_audio_middle_frame(&path),
+            Err(MiddleFrameError::CorruptOrZeroFilledMiddle(_))
+        ));
+    }
+
+    #[test]
+    fn mp_p1_03_ogg_opus_many_overlapping_bad_crc_captures_fails_closed_fast() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut out = Vec::new();
+        let serial = 0x1234_5678u32.to_le_bytes();
+        out.extend_from_slice(&build_ogg_page(
+            2,
+            0,
+            0,
+            b"OpusHead\x01\x01\x38\x01\x80\xbb\0\0\0\0\0",
+        ));
+        out.extend_from_slice(&build_ogg_page(0, 1, 0, b"OpusTags\0\0\0\0\0\0\0\0"));
+        let header_len = out.len();
+        // Pack 2,000 overlapping bad-CRC OggS\0 captures with matching serial before midpoint.
+        let mut body = vec![0x41u8; 132 * 1024 - header_len];
+        for k in 0..2_000usize {
+            let pos = k * 30;
+            if pos + 28 >= body.len() {
+                break;
+            }
+            body[pos..pos + 5].copy_from_slice(b"OggS\0");
+            body[pos + 14..pos + 18].copy_from_slice(&serial);
+            body[pos + 26] = 1;
+            body[pos + 27] = 1;
+        }
+        out.extend_from_slice(&body);
+        let path = dir.path().join("dos.opus");
+        std::fs::write(&path, &out).unwrap();
+        let start = std::time::Instant::now();
+        assert!(matches!(
+            verify_audio_middle_frame(&path),
+            Err(MiddleFrameError::CorruptOrZeroFilledMiddle(_))
+        ));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "Ogg bad-CRC DoS check took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn mp_p2_04_detects_zero_fill_hole_starting_after_midpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut flac, audio_start, _) = build_multiframe_flac(800);
+        let mid = audio_start + (flac.len() - audio_start) / 2;
+        // Keep exact midpoint byte non-zero and zero-fill 6 KiB starting at mid + 1.
+        flac[mid] = 0x55;
+        flac[mid + 1..mid + 1 + 6144].fill(0);
+        let path = dir.path().join("offset_zero.flac");
+        std::fs::write(&path, &flac).unwrap();
+        assert!(matches!(
+            verify_audio_middle_frame(&path),
+            Err(MiddleFrameError::CorruptOrZeroFilledMiddle(_))
         ));
     }
 }

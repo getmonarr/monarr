@@ -13,6 +13,7 @@ const METADATA_MARKER: &[u8] = b"\xab\xcd\xefMaxMind.com";
 const DATA_SECTION_SEPARATOR_LEN: usize = 16;
 const MAX_CACHE_ENTRIES: usize = 16_384;
 const MAX_DECODE_DEPTH: usize = 32;
+const MAX_MMDB_DECODE_NODES: usize = 4_096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -271,8 +272,13 @@ impl MmdbReader {
             .ok_or_else(|| {
                 MonarrError::Config("invalid MMDB file: MaxMind metadata marker not found".into())
             })?;
-        let meta_offset = tail_start + rel_pos + METADATA_MARKER.len();
-        let (meta_val, _) = decode_data_value(&data, meta_offset, meta_offset, 0)?;
+        let meta_offset = tail_start
+            .checked_add(rel_pos)
+            .and_then(|v| v.checked_add(METADATA_MARKER.len()))
+            .ok_or_else(|| MonarrError::Config("MMDB metadata offset overflow".into()))?;
+        let mut meta_budget = MAX_MMDB_DECODE_NODES;
+        let (meta_val, _) =
+            decode_data_value(&data, meta_offset, meta_offset, 0, &mut meta_budget)?;
 
         let node_count = meta_val
             .get("node_count")
@@ -308,9 +314,16 @@ impl MmdbReader {
             .and_then(MmdbValue::as_u64)
             .unwrap_or(0);
 
-        let node_byte_size = (record_size as usize * 2) / 8;
-        let tree_size = node_count as usize * node_byte_size;
-        let data_start = tree_size + DATA_SECTION_SEPARATOR_LEN;
+        let node_byte_size = (record_size as usize)
+            .checked_mul(2)
+            .map(|v| v / 8)
+            .ok_or_else(|| MonarrError::Config("MMDB node size overflow".into()))?;
+        let tree_size = (node_count as usize)
+            .checked_mul(node_byte_size)
+            .ok_or_else(|| MonarrError::Config("MMDB search tree size overflow".into()))?;
+        let data_start = tree_size
+            .checked_add(DATA_SECTION_SEPARATOR_LEN)
+            .ok_or_else(|| MonarrError::Config("MMDB data section offset overflow".into()))?;
         if data_start > meta_offset {
             return Err(MonarrError::Config(
                 "invalid MMDB file: search tree exceeds metadata offset".into(),
@@ -355,8 +368,13 @@ impl MmdbReader {
     fn read_node_record(&self, node: u32, bit: u8) -> Result<u32> {
         let rs = self.metadata.record_size as usize;
         let node_size = (rs * 2) / 8;
-        let base = node as usize * node_size;
-        if base + node_size > self.tree_size || node_size > 8 {
+        let base = (node as usize)
+            .checked_mul(node_size)
+            .ok_or_else(|| MonarrError::Config("MMDB node index overflow".into()))?;
+        let end = base
+            .checked_add(node_size)
+            .ok_or_else(|| MonarrError::Config("MMDB node index overflow".into()))?;
+        if end > self.tree_size || node_size > 8 {
             return Err(MonarrError::Config("MMDB node index out of bounds".into()));
         }
         let mut b = [0u8; 8];
@@ -419,12 +437,20 @@ impl MmdbReader {
             return Ok(None);
         }
         if node > self.metadata.node_count {
-            let offset = (node - self.metadata.node_count) as usize - DATA_SECTION_SEPARATOR_LEN;
-            let abs = self.tree_size + DATA_SECTION_SEPARATOR_LEN + offset;
+            let offset = (node - self.metadata.node_count)
+                .checked_sub(DATA_SECTION_SEPARATOR_LEN as u32)
+                .ok_or_else(|| {
+                    MonarrError::Config("MMDB data pointer falls inside separator".into())
+                })? as usize;
+            let abs = self
+                .data_start
+                .checked_add(offset)
+                .ok_or_else(|| MonarrError::Config("MMDB data pointer overflow".into()))?;
             if abs >= self.data.len() {
                 return Ok(None);
             }
-            let (val, _) = decode_data_value(&self.data, self.data_start, abs, 0)?;
+            let mut budget = MAX_MMDB_DECODE_NODES;
+            let (val, _) = decode_data_value(&self.data, self.data_start, abs, 0, &mut budget)?;
             return Ok(Some(val));
         }
         Ok(None)
@@ -436,23 +462,36 @@ fn decode_data_value(
     data_start: usize,
     pos: usize,
     depth: usize,
+    budget: &mut usize,
 ) -> Result<(MmdbValue, usize)> {
     if depth > MAX_DECODE_DEPTH {
         return Err(MonarrError::Config(
             "MMDB data recursion depth exceeded".into(),
         ));
     }
+    if *budget == 0 {
+        return Err(MonarrError::Config(
+            "MMDB decoded value budget exceeded".into(),
+        ));
+    }
+    *budget -= 1;
     let ctrl = src
         .read_u8_at(pos)
         .map_err(|_| MonarrError::Config("MMDB unexpected EOF reading control byte".into()))?;
-    let mut next = pos + 1;
+    let mut next = pos
+        .checked_add(1)
+        .ok_or_else(|| MonarrError::Config("MMDB offset overflow".into()))?;
     let mut ty = ctrl >> 5;
     if ty == 0 {
         let ext = src
             .read_u8_at(next)
             .map_err(|_| MonarrError::Config("MMDB unexpected EOF reading extended type".into()))?;
-        next += 1;
-        ty = ext + 7;
+        next = next
+            .checked_add(1)
+            .ok_or_else(|| MonarrError::Config("MMDB offset overflow".into()))?;
+        ty = ext
+            .checked_add(7)
+            .ok_or_else(|| MonarrError::Config("MMDB extended type overflow".into()))?;
     }
 
     // Pointer (type 1) encodes size differently and skips normal payload size logic.
@@ -465,35 +504,49 @@ fn decode_data_value(
                     .read_u8_at(next)
                     .map_err(|_| MonarrError::Config("MMDB truncated pointer".into()))?
                     as usize;
-                next += 1;
+                next = next
+                    .checked_add(1)
+                    .ok_or_else(|| MonarrError::Config("MMDB offset overflow".into()))?;
                 (val_bits << 8) | b0
             }
             1 => {
                 let mut b = [0u8; 2];
                 src.read_exact_at(next, &mut b)?;
-                next += 2;
-                ((val_bits << 16) | ((b[0] as usize) << 8) | (b[1] as usize)) + 2048
+                next = next
+                    .checked_add(2)
+                    .ok_or_else(|| MonarrError::Config("MMDB offset overflow".into()))?;
+                ((val_bits << 16) | ((b[0] as usize) << 8) | (b[1] as usize))
+                    .checked_add(2048)
+                    .ok_or_else(|| MonarrError::Config("MMDB pointer overflow".into()))?
             }
             2 => {
                 let mut b = [0u8; 3];
                 src.read_exact_at(next, &mut b)?;
-                next += 3;
+                next = next
+                    .checked_add(3)
+                    .ok_or_else(|| MonarrError::Config("MMDB offset overflow".into()))?;
                 ((val_bits << 24)
                     | ((b[0] as usize) << 16)
                     | ((b[1] as usize) << 8)
                     | (b[2] as usize))
-                    + 526_336
+                    .checked_add(526_336)
+                    .ok_or_else(|| MonarrError::Config("MMDB pointer overflow".into()))?
             }
             3 => {
                 let mut b = [0u8; 4];
                 src.read_exact_at(next, &mut b)?;
-                next += 4;
-                u32::from_be_bytes(b) as usize
+                next = next
+                    .checked_add(4)
+                    .ok_or_else(|| MonarrError::Config("MMDB offset overflow".into()))?;
+                usize::try_from(u32::from_be_bytes(b))
+                    .map_err(|_| MonarrError::Config("MMDB pointer overflow".into()))?
             }
             _ => unreachable!(),
         };
-        let target = data_start + ptr_rel;
-        let (val, _) = decode_data_value(src, data_start, target, depth + 1)?;
+        let target = data_start
+            .checked_add(ptr_rel)
+            .ok_or_else(|| MonarrError::Config("MMDB pointer target overflow".into()))?;
+        let (val, _) = decode_data_value(src, data_start, target, depth + 1, budget)?;
         return Ok((val, next));
     }
 
@@ -506,26 +559,42 @@ fn decode_data_value(
                 .read_u8_at(next)
                 .map_err(|_| MonarrError::Config("MMDB truncated length".into()))?
                 as usize;
-            next += 1;
-            29 + b0
+            next = next
+                .checked_add(1)
+                .ok_or_else(|| MonarrError::Config("MMDB offset overflow".into()))?;
+            29usize
+                .checked_add(b0)
+                .ok_or_else(|| MonarrError::Config("MMDB length overflow".into()))?
         } else if raw == 30 {
             let mut b = [0u8; 2];
             src.read_exact_at(next, &mut b)?;
-            next += 2;
-            285 + (((b[0] as usize) << 8) | (b[1] as usize))
+            next = next
+                .checked_add(2)
+                .ok_or_else(|| MonarrError::Config("MMDB offset overflow".into()))?;
+            285usize
+                .checked_add(((b[0] as usize) << 8) | (b[1] as usize))
+                .ok_or_else(|| MonarrError::Config("MMDB length overflow".into()))?
         } else {
             let mut b = [0u8; 3];
             src.read_exact_at(next, &mut b)?;
-            next += 3;
-            65_821 + (((b[0] as usize) << 16) | ((b[1] as usize) << 8) | (b[2] as usize))
+            next = next
+                .checked_add(3)
+                .ok_or_else(|| MonarrError::Config("MMDB offset overflow".into()))?;
+            65_821usize
+                .checked_add(((b[0] as usize) << 16) | ((b[1] as usize) << 8) | (b[2] as usize))
+                .ok_or_else(|| MonarrError::Config("MMDB length overflow".into()))?
         }
     };
+
+    let payload_end = next
+        .checked_add(payload_len)
+        .ok_or_else(|| MonarrError::Config("MMDB payload offset overflow".into()))?;
 
     match ty {
         2 => {
             let s = src.read_vec_at(next, payload_len)?;
             let text = String::from_utf8_lossy(&s).into_owned();
-            Ok((MmdbValue::Utf8String(text), next + payload_len))
+            Ok((MmdbValue::Utf8String(text), payload_end))
         }
         3 => {
             if payload_len != 8 {
@@ -534,11 +603,11 @@ fn decode_data_value(
             let mut b = [0u8; 8];
             src.read_exact_at(next, &mut b)?;
             let v = f64::from_be_bytes(b);
-            Ok((MmdbValue::Double(v), next + 8))
+            Ok((MmdbValue::Double(v), payload_end))
         }
         4 => {
             let b = src.read_vec_at(next, payload_len)?;
-            Ok((MmdbValue::Bytes(b), next + payload_len))
+            Ok((MmdbValue::Bytes(b), payload_end))
         }
         5 | 6 | 9 => {
             if payload_len > 8 {
@@ -550,36 +619,43 @@ fn decode_data_value(
             for &byte in &b[..payload_len] {
                 acc = (acc << 8) | byte as u64;
             }
-            Ok((MmdbValue::Uint(acc), next + payload_len))
+            Ok((MmdbValue::Uint(acc), payload_end))
         }
         7 => {
+            if payload_len.saturating_mul(2) > *budget {
+                return Err(MonarrError::Config(
+                    "MMDB map entry count exceeds decoded value budget".into(),
+                ));
+            }
             let mut entries = Vec::with_capacity(payload_len.min(64));
             let mut cursor = next;
             for _ in 0..payload_len {
-                let (k_val, after_k) = decode_data_value(src, data_start, cursor, depth + 1)?;
+                let (k_val, after_k) =
+                    decode_data_value(src, data_start, cursor, depth + 1, budget)?;
                 let key = k_val
                     .as_str()
                     .ok_or_else(|| MonarrError::Config("MMDB map key must be UTF-8".into()))?
                     .to_string();
-                let (v_val, after_v) = decode_data_value(src, data_start, after_k, depth + 1)?;
+                let (v_val, after_v) =
+                    decode_data_value(src, data_start, after_k, depth + 1, budget)?;
                 entries.push((key, v_val));
                 cursor = after_v;
             }
             Ok((MmdbValue::Map(entries), cursor))
         }
         8 => {
-            let b = src.read_vec_at(next, payload_len)?;
+            if payload_len > 4 {
+                return Err(MonarrError::Config("MMDB invalid int32 length".into()));
+            }
+            let mut b = [0u8; 4];
+            src.read_exact_at(next, &mut b[..payload_len])?;
             let mut arr = [0u8; 4];
-            let pad = 4usize.saturating_sub(b.len());
-            if !b.is_empty() && (b[0] & 0x80) != 0 {
+            let pad = 4 - payload_len;
+            if payload_len > 0 && (b[0] & 0x80) != 0 {
                 arr.fill(0xFF);
             }
-            let take = b.len().min(4);
-            arr[pad..pad + take].copy_from_slice(&b[..take]);
-            Ok((
-                MmdbValue::Int32(i32::from_be_bytes(arr)),
-                next + payload_len,
-            ))
+            arr[pad..].copy_from_slice(&b[..payload_len]);
+            Ok((MmdbValue::Int32(i32::from_be_bytes(arr)), payload_end))
         }
         10 => {
             if payload_len > 16 {
@@ -591,13 +667,18 @@ fn decode_data_value(
             for &byte in &b[..payload_len] {
                 acc = (acc << 8) | byte as u128;
             }
-            Ok((MmdbValue::Uint128(acc), next + payload_len))
+            Ok((MmdbValue::Uint128(acc), payload_end))
         }
         11 => {
+            if payload_len > *budget {
+                return Err(MonarrError::Config(
+                    "MMDB array length exceeds decoded value budget".into(),
+                ));
+            }
             let mut items = Vec::with_capacity(payload_len.min(64));
             let mut cursor = next;
             for _ in 0..payload_len {
-                let (item, after) = decode_data_value(src, data_start, cursor, depth + 1)?;
+                let (item, after) = decode_data_value(src, data_start, cursor, depth + 1, budget)?;
                 items.push(item);
                 cursor = after;
             }
@@ -611,11 +692,11 @@ fn decode_data_value(
             let mut b = [0u8; 4];
             src.read_exact_at(next, &mut b)?;
             let v = f32::from_be_bytes(b);
-            Ok((MmdbValue::Float(v), next + 4))
+            Ok((MmdbValue::Float(v), payload_end))
         }
         _ => Ok((
             MmdbValue::Bytes(src.read_vec_at(next, payload_len)?),
-            next + payload_len,
+            payload_end,
         )),
     }
 }
@@ -1463,7 +1544,8 @@ mod tests {
         enc_str("longitude", &mut out);
         enc_f64(0.0, &mut out);
 
-        let (val, _) = decode_data_value(&MmdbBacking::Memory(out), 0, 0, 0).unwrap();
+        let mut budget = MAX_MMDB_DECODE_NODES;
+        let (val, _) = decode_data_value(&MmdbBacking::Memory(out), 0, 0, 0, &mut budget).unwrap();
         let loc = extract_city_location(&val).unwrap();
         // Should fall back to US centroid instead of (0.0, 0.0)
         assert_eq!(loc.precision, GeoPrecision::CountryCentroid);
@@ -1491,5 +1573,65 @@ mod tests {
 
         let miss = resolver.resolve(IpAddr::V4(Ipv4Addr::new(200, 1, 1, 1)), None);
         assert_eq!(miss.precision, GeoPrecision::Unknown);
+    }
+
+    #[test]
+    fn cds20_mmdb_rejects_separator_pointer_ext_overflow_oversized_int32_and_pointer_dag() {
+        // 1. Extended type overflow: ctrl=0x00 (ty=0), ext=0xFF -> 255 + 7 overflows u8.
+        let mut budget = MAX_MMDB_DECODE_NODES;
+        assert!(
+            decode_data_value(&MmdbBacking::Memory(vec![0x00, 0xFF]), 0, 0, 0, &mut budget)
+                .is_err()
+        );
+
+        // 2. Oversized Int32 (ty=8 => ext=1, payload_len=5).
+        let mut budget = MAX_MMDB_DECODE_NODES;
+        assert!(decode_data_value(
+            &MmdbBacking::Memory(vec![0x05, 0x01, 0, 0, 0, 0, 1]),
+            0,
+            0,
+            0,
+            &mut budget
+        )
+        .is_err());
+
+        // 3. 32-level binary pointer-DAG: each level is a 2-element array pointing to the next level.
+        let mut dag = Vec::new();
+        let mut offsets = Vec::new();
+        for _ in 0..31 {
+            offsets.push(dag.len());
+            dag.push(0x02); // len = 2
+            dag.push(0x04); // ext = 4 => ty = 11 (array)
+            dag.push(0x20); // pointer size=0 -> placeholder
+            dag.push(0x00);
+            dag.push(0x20);
+            dag.push(0x00);
+        }
+        let leaf_off = dag.len();
+        dag.push(0x41); // UTF-8 string len 1
+        dag.push(b'x');
+        for i in 0..31 {
+            let next_off = if i == 30 { leaf_off } else { offsets[i + 1] };
+            let off = offsets[i];
+            dag[off + 2] = 0x20 | ((next_off >> 8) as u8 & 0x07);
+            dag[off + 3] = (next_off & 0xff) as u8;
+            dag[off + 4] = 0x20 | ((next_off >> 8) as u8 & 0x07);
+            dag[off + 5] = (next_off & 0xff) as u8;
+        }
+        let start = std::time::Instant::now();
+        let mut budget = MAX_MMDB_DECODE_NODES;
+        assert!(decode_data_value(&MmdbBacking::Memory(dag), 0, 0, 0, &mut budget).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_millis(200));
+
+        // 4. Record pointing inside the 16-byte separator (node = node_count + 1).
+        let mut bytes = build_synthetic_mmdb(24, 4);
+        // node_count == 2: overwrite node 1 left pointer (bit 0, bytes 6..9) to node_count + 1 = 3.
+        bytes[6] = 0;
+        bytes[7] = 0;
+        bytes[8] = 3;
+        let reader = MmdbReader::from_bytes(bytes).unwrap();
+        assert!(reader
+            .lookup_raw(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)))
+            .is_err());
     }
 }

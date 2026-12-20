@@ -572,6 +572,20 @@ fn is_strict_child_of_any_root(dir: &Path, allowed_roots: &[PathBuf]) -> bool {
     false
 }
 
+fn has_symlink_sidecar_candidate(dir: &Path, kind: &str) -> bool {
+    let stems: &[&str] = match kind.trim().to_ascii_lowercase().as_str() {
+        "fanart" | "backdrop" => &["fanart", "backdrop"],
+        _ => &["poster", "folder"],
+    };
+    const EXTS: &[&str] = &["jpg", "jpeg", "png", "webp"];
+    stems.iter().any(|stem| {
+        EXTS.iter().any(|ext| {
+            std::fs::symlink_metadata(dir.join(format!("{stem}.{ext}")))
+                .is_ok_and(|m| m.file_type().is_symlink())
+        })
+    })
+}
+
 fn item_media_dirs(
     item: &CatalogItem,
     files: &[monarr_db::MediaFileEntry],
@@ -705,11 +719,25 @@ impl MediaManager {
         {
             return Ok(existing);
         }
-        let dir = std::env::temp_dir().join("monarr-artwork-cache");
+        let dir = std::env::temp_dir().join(format!(
+            "monarr-artwork-cache-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        if !dir.exists() {
+            let _ = std::fs::create_dir_all(&dir);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let mut ephemeral_key = [0u8; 32];
+        ephemeral_key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        ephemeral_key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         let fallback = Arc::new(ArtworkStore::new(
             dir,
             self.media_cfg().artwork_cache_max_mb,
-            b"monarr-fallback-artwork-key",
+            &ephemeral_key,
         )?);
         let mut g = self
             .artwork_store
@@ -2434,6 +2462,11 @@ impl MediaManager {
                     validate_path_within_roots(&sc, &[dir])?;
                     return read_sidecar_bytes(&sc);
                 }
+                if selector == "sidecar" && has_symlink_sidecar_candidate(&dir, kind.as_str()) {
+                    return Err(MonarrError::Policy(
+                        "refusing symlink sidecar artwork".into(),
+                    ));
+                }
             }
             return Err(MonarrError::NotFound(format!(
                 "no local sidecar artwork for '{item_id}'"
@@ -2500,6 +2533,11 @@ impl MediaManager {
                 if let Some(sc) = detect_sidecar_artwork(&dir, kind.as_str()) {
                     validate_path_within_roots(&sc, &[dir])?;
                     return read_sidecar_bytes(&sc);
+                }
+                if has_symlink_sidecar_candidate(&dir, kind.as_str()) {
+                    return Err(MonarrError::Policy(
+                        "refusing symlink sidecar artwork".into(),
+                    ));
                 }
             }
         }

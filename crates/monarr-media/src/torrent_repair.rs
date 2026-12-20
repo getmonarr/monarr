@@ -13,6 +13,13 @@ use monarr_scoring::{ProperDownloadTypes, QualityModel, UpgradableSpecification}
 
 tokio::task_local! { pub(super) static REPAIR_GUARD: AutomationGuard; }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RepairOutcome {
+    Grabbed,
+    NoMatch,
+    Deferred,
+}
+
 impl MediaManager {
     pub(crate) fn torrent_repair_enabled(&self, item: &CatalogItem) -> bool {
         let cfg = self.media_cfg().domain_automation(item.kind);
@@ -128,7 +135,7 @@ impl MediaManager {
                                 || n.air_or_release_at.is_some_and(|at| at <= Utc::now()))
                     });
                     if !eligible {
-                        return Ok(false);
+                        return Ok(RepairOutcome::NoMatch);
                     }
                     if let Some(file_id) = withdrawal {
                         return self.search_withdrawal(&item, &claim, file_id).await;
@@ -140,7 +147,13 @@ impl MediaManager {
                             IndexerSearchIntent::BacklogHunt,
                         )
                         .await?;
-                    Ok(result["grabbed"] == true)
+                    if result["grabbed"] == true {
+                        Ok(RepairOutcome::Grabbed)
+                    } else if result["deferred"] == true {
+                        Ok(RepairOutcome::Deferred)
+                    } else {
+                        Ok(RepairOutcome::NoMatch)
+                    }
                 }
                 #[cfg(feature = "movies")]
                 MediaKind::Movie => {
@@ -151,7 +164,7 @@ impl MediaManager {
                             Utc::now(),
                         )
                     {
-                        return Ok(false);
+                        return Ok(RepairOutcome::NoMatch);
                     }
                     if let Some(file_id) = withdrawal {
                         return self.search_withdrawal(&item, &claim, file_id).await;
@@ -162,18 +175,25 @@ impl MediaManager {
                             IndexerSearchIntent::BacklogHunt,
                         )
                         .await?;
-                    Ok(result["grabbed"] == true)
+                    if result["grabbed"] == true {
+                        Ok(RepairOutcome::Grabbed)
+                    } else if result["deferred"] == true {
+                        Ok(RepairOutcome::Deferred)
+                    } else {
+                        Ok(RepairOutcome::NoMatch)
+                    }
                 }
-                _ => Ok(false),
+                _ => Ok(RepairOutcome::NoMatch),
             }
         };
         let result = claim.run(REPAIR_GUARD.scope(guard, Box::pin(search))).await;
-        // A reservation already consumed this claim atomically. Finish only
-        // this exact revision if the bounded search ended without a reservation.
-        if !matches!(result, Ok(true)) {
+        // Finish the claim ONLY on an authoritative completed NoMatch.
+        // Reservations already consumed Grabbed; transient errors and rate-limit
+        // deferrals must remain pending so the repair retries later.
+        if matches!(result, Ok(RepairOutcome::NoMatch)) {
             self.db.finish_torrent_repair(&claim).await?;
         }
-        result
+        result.map(|o| o == RepairOutcome::Grabbed)
     }
 
     // Keep the original in the ordinary on-disk scoring snapshot. A tracker
@@ -183,32 +203,33 @@ impl MediaManager {
         item: &CatalogItem,
         claim: &monarr_db::TorrentRepairClaim,
         file_id: &str,
-    ) -> Result<bool> {
+    ) -> Result<RepairOutcome> {
         let Some(details) = self.db.get_media_file_details(file_id).await? else {
-            return Ok(false);
+            return Ok(RepairOutcome::NoMatch);
         };
         let Ok(old) = serde_json::from_value::<QualityModel>(details.quality_json.clone()) else {
-            return Ok(false);
+            return Ok(RepairOutcome::NoMatch);
         };
         let profile = self
             .resolve_arr_quality_profile(item.kind, &item.quality_profile)
             .await;
         let formats = self.load_custom_formats_for(item.kind).await;
         let Some(old_score) = local_format_points(&details, &profile, &formats) else {
-            return Ok(false);
+            return Ok(RepairOutcome::NoMatch);
         };
         let edition = normalize_movie_edition(details.edition.as_deref());
         let dual = item
             .metadata_json
             .get("allow_dual_version")
-            .is_some_and(|value| value.as_bool() != Some(false));
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         if !profile.upgrade_allowed
             || old.quality.resolution_px() == 0
             || details.node_ids.as_slice() != claim.node_id.as_slice()
             || details.edition.is_some() && edition.is_none()
             || !self.media_cfg().withdrawal_repair_enabled
         {
-            return Ok(false);
+            return Ok(RepairOutcome::NoMatch);
         }
         let report = self
             .backlog_search(
@@ -220,6 +241,11 @@ impl MediaManager {
                 },
             )
             .await?;
+        let deferred_all = crate::sonarr_radarr::catalog_review::search_report_deferred_all(
+            &report.queried_indexers,
+            &report.errors,
+            report.results.is_empty(),
+        );
         let Some(best) = report.results.into_iter().find(|r| {
             r.approved
                 && !r.temporarily_rejected
@@ -246,7 +272,11 @@ impl MediaManager {
                 )
                 .is_ok()
         }) else {
-            return Ok(false);
+            return Ok(if deferred_all {
+                RepairOutcome::Deferred
+            } else {
+                RepairOutcome::NoMatch
+            });
         };
         let _dispatch = self.lock_item_dispatch(&item.id).await;
         let (targets, eval) = self
@@ -254,7 +284,7 @@ impl MediaManager {
             .await?;
         let cfg = self.media_cfg();
         if !cfg.withdrawal_repair_enabled || targets.as_slice() != claim.node_id.as_slice() {
-            return Ok(false);
+            return Ok(RepairOutcome::NoMatch);
         }
         let category = if claim.node_id.is_some() {
             cfg.tv_download_category
@@ -273,6 +303,6 @@ impl MediaManager {
                 ),
             )
             .await?;
-        Ok(true)
+        Ok(RepairOutcome::Grabbed)
     }
 }

@@ -1,6 +1,7 @@
 // Scoped across awaits, never inherited by unrelated tasks. Publication
 // receipts distinguish a deliberate new attempt from a replay of the old one.
 tokio::task_local! { static IMPORT_BINDING: String; }
+tokio::task_local! { pub(crate) static DEFER_TRANSFER_FINISH: (); }
 
 mod catalog_coverage;
 mod catalog_runtime;
@@ -919,7 +920,7 @@ impl MediaManager {
     }
 
     pub fn set_arr_sources(&self, sources: Vec<ArrSourceConfig>) {
-        *self.arr_sources.write().expect("arr_sources write") = sources;
+        *self.arr_sources.write().unwrap_or_else(|e| e.into_inner()) = sources;
     }
 
     pub fn ensure_domain_mutation_allowed(&self, kind: MediaKind, action: &str) -> Result<()> {
@@ -2658,10 +2659,7 @@ impl MediaManager {
         let ih = info_hash.trim().to_ascii_lowercase();
         let is_item_importable = |path: &Path| {
             if CatalogCoverage::supports(item.kind) {
-                let lower = path.to_string_lossy().to_ascii_lowercase();
-                CatalogCoverage::accepts(item.kind, path)
-                    && !lower.contains("sample")
-                    && !lower.contains("trailer")
+                CatalogCoverage::accepts(item.kind, path) && !is_sample_or_trailer_extra_path(path)
             } else {
                 is_importable_file(path)
             }
@@ -4380,11 +4378,15 @@ impl MediaManager {
                     imported_file_id = Some(file.id.clone());
                     continue;
                 }
-                let release_hint = file_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| s.len() > 8)
-                    .unwrap_or(&binding.release_title);
+                let release_hint_owned;
+                let release_hint = match file_path.file_stem().and_then(|s| s.to_str()) {
+                    Some(stem) if stem.len() > 8 => stem,
+                    Some(stem) if !stem.trim().is_empty() => {
+                        release_hint_owned = format!("{} {}", binding.release_title, stem.trim());
+                        release_hint_owned.as_str()
+                    }
+                    _ => binding.release_title.as_str(),
+                };
                 let multi_node_single_illustrated = candidates.len() == 1
                     && is_multi_illustrated
                     && !has_missing_or_multi_illustrated_evidence;
@@ -5471,7 +5473,7 @@ impl MediaManager {
         }
         self.arr_sources
             .read()
-            .expect("arr_sources read")
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .any(|src| {
                 src.enabled
@@ -5560,7 +5562,11 @@ impl MediaManager {
 
         // Step A — *arr Catalog & Settings Port (Sonarr/Radarr live sync retired; non-video v1 settings preserved).
         if sync_arr {
-            let sources = self.arr_sources.read().expect("arr_sources read").clone();
+            let sources = self
+                .arr_sources
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             for src in &sources {
                 if !src.enabled || !src.sync_library {
                     continue;
@@ -5616,7 +5622,8 @@ impl MediaManager {
             .map(|record| record.catalog_item_id.as_str())
             .collect();
         let mut active_items: Vec<CatalogItem> = db_items_snapshot.clone();
-        if !dry_run {
+        let mut dry_run_deleted_fs_ids: HashSet<String> = HashSet::new();
+        {
             let mut non_fs: Vec<CatalogItem> = active_items
                 .iter()
                 .filter(|i| !is_fs_catalog_item(i))
@@ -5636,21 +5643,26 @@ impl MediaManager {
                     if merge_fs_into_preferred(&mut non_fs[idx], fs_item) {
                         updated_preferred.push(non_fs[idx].clone());
                     }
-                    self.db
-                        .delete_catalog_item_with_replacement(
-                            &fs_item.id,
-                            Some(non_fs[idx].id.clone()),
-                        )
-                        .await?;
+                    if !dry_run {
+                        self.db
+                            .delete_catalog_item_with_replacement(
+                                &fs_item.id,
+                                Some(non_fs[idx].id.clone()),
+                            )
+                            .await?;
+                    }
                     deleted_fs_ids.insert(fs_item.id.clone());
                 }
             }
-            if !updated_preferred.is_empty() {
+            if !dry_run && !updated_preferred.is_empty() {
                 self.db
                     .upsert_catalog_items_batch(&updated_preferred)
                     .await?;
             }
             if !deleted_fs_ids.is_empty() {
+                if dry_run {
+                    dry_run_deleted_fs_ids = deleted_fs_ids.clone();
+                }
                 active_items.retain(|i| !deleted_fs_ids.contains(&i.id));
                 for up in updated_preferred {
                     if let Some(slot) = active_items.iter_mut().find(|i| i.id == up.id) {
@@ -5865,6 +5877,7 @@ impl MediaManager {
         let final_items = if dry_run {
             let mut merged: BTreeMap<String, CatalogItem> = db_items_snapshot
                 .into_iter()
+                .filter(|item| !dry_run_deleted_fs_ids.contains(&item.id))
                 .map(|item| (item.id.clone(), item))
                 .collect();
             for item in fs_writes {
@@ -6586,7 +6599,7 @@ fn parse_external_id_pair(raw: &str) -> Option<(String, String)> {
         }
     }
     if let Some((scheme, value)) = trimmed.split_once(':') {
-        let norm_scheme = ExternalIdScheme::parse(scheme)
+        let norm_scheme = monarr_core::ExternalIdScheme::parse(scheme)
             .as_str()
             .to_ascii_lowercase();
         let norm_val = value.trim().to_ascii_lowercase();
@@ -7153,12 +7166,29 @@ fn collect_library_roots(
     }
 }
 
+const MAX_DISCOVERY_DEPTH: usize = 4;
+const MAX_DISCOVERY_ENTRIES: usize = 4096;
+
 fn scan_media_shallow(dir: &Path, depth: usize, files: &mut Vec<(PathBuf, std::fs::Metadata)>) {
+    let mut visited = 0usize;
+    scan_media_bounded(dir, depth, &mut visited, files);
+}
+
+fn scan_media_bounded(
+    dir: &Path,
+    depth: usize,
+    visited: &mut usize,
+    files: &mut Vec<(PathBuf, std::fs::Metadata)>,
+) {
     let Some(entries) = read_dir_sorted(dir) else {
         return;
     };
 
     for path in entries {
+        if *visited >= MAX_DISCOVERY_ENTRIES {
+            return;
+        }
+        *visited += 1;
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
@@ -7174,8 +7204,8 @@ fn scan_media_shallow(dir: &Path, depth: usize, files: &mut Vec<(PathBuf, std::f
             if meta.len() > 0 && is_media_path(&path) {
                 files.push((path, meta));
             }
-        } else if meta.is_dir() && depth < 1 {
-            scan_media_shallow(&path, depth + 1, files);
+        } else if meta.is_dir() && depth < MAX_DISCOVERY_DEPTH {
+            scan_media_bounded(&path, depth + 1, visited, files);
         }
     }
 }
@@ -7214,13 +7244,61 @@ fn is_archive_part(path: &Path) -> bool {
         || (ext.len() == 3 && ext.starts_with('r') && ext[1..].bytes().all(|b| b.is_ascii_digit()))
 }
 
+fn is_extra_stem_marker(stem_lower: &str, marker: &str) -> bool {
+    let trimmed = stem_lower.trim_end_matches(|c: char| c.is_ascii_digit());
+    if trimmed == marker {
+        return true;
+    }
+    trimmed.strip_suffix(marker).is_some_and(|prefix| {
+        prefix
+            .chars()
+            .last()
+            .is_some_and(|c| matches!(c, '.' | '_' | '-' | ' ' | '(' | '['))
+    })
+}
+
+pub(crate) fn is_trailer_extra_path(path: &Path) -> bool {
+    let has_trailer_dir = path.parent().is_some_and(|parent| {
+        parent.components().any(|comp| {
+            matches!(comp, Component::Normal(os) if {
+                let l = os.to_string_lossy().to_ascii_lowercase();
+                matches!(l.as_str(), "trailer" | "trailers")
+            })
+        })
+    });
+    if has_trailer_dir {
+        return true;
+    }
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| is_extra_stem_marker(&stem.to_ascii_lowercase(), "trailer"))
+}
+
+pub(crate) fn is_sample_or_trailer_extra_path(path: &Path) -> bool {
+    let has_extra_dir = path.parent().is_some_and(|parent| {
+        parent.components().any(|comp| {
+            matches!(comp, Component::Normal(os) if {
+                let l = os.to_string_lossy().to_ascii_lowercase();
+                matches!(l.as_str(), "sample" | "samples" | "trailer" | "trailers")
+            })
+        })
+    });
+    if has_extra_dir {
+        return true;
+    }
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| {
+            let low = stem.to_ascii_lowercase();
+            is_extra_stem_marker(&low, "sample") || is_extra_stem_marker(&low, "trailer")
+        })
+}
+
 fn is_accepted_coverage_file(kind: MediaKind, path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let lower = path.to_string_lossy().to_ascii_lowercase();
     CatalogCoverage::accepts(kind, path)
         && !name.starts_with('.')
-        && !lower.contains("sample")
-        && !lower.contains("trailer")
+        && !is_sample_or_trailer_extra_path(path)
 }
 
 /// A client's file list is authoritative for shared folders (notably NZB
@@ -7277,7 +7355,7 @@ fn completion_candidates(kind: MediaKind, live: Option<&TransferInfo>) -> (Vec<P
             if file.priority == TransferFilePriority::DoNotDownload
                 || !CatalogCoverage::accepts(kind, path)
                 || name.starts_with('.')
-                || name.to_ascii_lowercase().contains("sample")
+                || is_sample_or_trailer_extra_path(path)
             {
                 continue;
             }
@@ -7319,7 +7397,7 @@ fn collect_importable_media_files(save_path: &Path) -> Vec<PathBuf> {
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if name_l.contains("sample") || name_l.starts_with('.') || p.is_symlink() {
+        if is_sample_or_trailer_extra_path(&p) || name_l.starts_with('.') || p.is_symlink() {
             continue;
         }
         if p.is_file() && is_media_path(&p) {
@@ -7591,8 +7669,7 @@ fn is_importable_file(path: &Path) -> bool {
     if !is_media_path(path) && ext != "srt" {
         return false;
     }
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    !lower.contains("sample") && !lower.contains("trailer")
+    !is_sample_or_trailer_extra_path(path)
 }
 
 fn match_tv_node_for_file(
@@ -10431,6 +10508,7 @@ mod tests {
         let mgr = MediaManager::new(
             MediaConfig {
                 book_root: book_root.clone(),
+                discovery_roots: vec![dir.path().join("media")],
                 ..Default::default()
             },
             ImportMode::Hardlink,
@@ -12242,6 +12320,7 @@ mod tests {
         let mgr = MediaManager::new(
             MediaConfig {
                 book_root: dir.path().join("media/books"),
+                discovery_roots: vec![dir.path().join("media")],
                 ..Default::default()
             },
             ImportMode::Hardlink,
@@ -13213,6 +13292,7 @@ mod tests {
         let mgr = MediaManager::new(
             MediaConfig {
                 book_root: dir.path().join("media/books"),
+                discovery_roots: vec![dir.path().join("media")],
                 ..Default::default()
             },
             ImportMode::Hardlink,
@@ -13294,6 +13374,7 @@ mod tests {
         let mgr = MediaManager::new(
             MediaConfig {
                 book_root: dir.path().join("media/books"),
+                discovery_roots: vec![dir.path().join("media")],
                 ..Default::default()
             },
             ImportMode::Hardlink,
@@ -13905,6 +13986,7 @@ mod tests {
         let mgr = MediaManager::new(
             MediaConfig {
                 book_root: book_root.clone(),
+                discovery_roots: vec![dir.path().join("media")],
                 ..Default::default()
             },
             ImportMode::Hardlink,
@@ -14151,6 +14233,7 @@ mod tests {
         let mgr = MediaManager::new(
             MediaConfig {
                 book_root: book_root.clone(),
+                discovery_roots: vec![dir.path().join("media")],
                 ..Default::default()
             },
             ImportMode::Hardlink,
@@ -14641,6 +14724,7 @@ mod tests {
         let mgr = MediaManager::new(
             MediaConfig {
                 book_root: dir.path().join("media/books"),
+                discovery_roots: vec![dir.path().join("media")],
                 ..Default::default()
             },
             ImportMode::Hardlink,
@@ -14890,6 +14974,7 @@ mod tests {
         let mgr = MediaManager::new(
             MediaConfig {
                 book_root: dir.path().join("media/books"),
+                discovery_roots: vec![dir.path().join("media")],
                 ..Default::default()
             },
             ImportMode::Hardlink,
@@ -15373,7 +15458,10 @@ mod tests {
         let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone())?;
         let router = TransferRouter::new(ExternalClientsConfig::default());
         let mgr = Arc::new(MediaManager::new(
-            MediaConfig::default(),
+            MediaConfig {
+                discovery_roots: vec![PathBuf::from("/movies-alt")],
+                ..Default::default()
+            },
             ImportMode::Hardlink,
             db.clone(),
             storage,

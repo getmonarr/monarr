@@ -141,7 +141,13 @@ impl MediaManager {
                         .is_some_and(|h| tb.info_hash.eq_ignore_ascii_case(h)))
         });
         if in_queue {
-            decision.temporarily_rejected = true;
+            if !decision
+                .rejections
+                .iter()
+                .any(|r| r.rejection_type == monarr_scoring::RejectionType::Permanent)
+            {
+                decision.temporarily_rejected = true;
+            }
             push_rejection_once(
                 decision,
                 explanation,

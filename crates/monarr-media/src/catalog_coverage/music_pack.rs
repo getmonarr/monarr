@@ -341,7 +341,10 @@ mod tests {
     fn make_test_mgr(db: &Database) -> Result<MediaManager> {
         let events = EventBus::default();
         Ok(MediaManager::new(
-            MediaConfig::default(),
+            MediaConfig {
+                discovery_roots: vec![std::env::temp_dir()],
+                ..Default::default()
+            },
             ImportMode::Hardlink,
             db.clone(),
             StorageEngine::new(db.clone()),

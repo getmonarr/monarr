@@ -58,6 +58,7 @@ pub(super) struct Pending {
     now: DateTime<Utc>,
     expected_stored: Option<Value>,
     needs_vault: bool,
+    orig_len: usize,
 }
 
 impl MediaManager {
@@ -97,6 +98,7 @@ impl MediaManager {
             now,
             expected_stored: stored.clone(),
             needs_vault: false,
+            orig_len: 0,
         };
         if let Some(stored) = stored {
             let invalid =
@@ -116,6 +118,7 @@ impl MediaManager {
             if rows.len() > MAX_PENDING {
                 return Err(invalid());
             }
+            pending.orig_len = rows.len();
             for row in rows {
                 if row.expires <= now {
                     continue;
@@ -312,12 +315,12 @@ impl Pending {
             return Ok(());
         }
         self.next.sort_by_key(|row| row.due);
-        if self.next.len() > MAX_PENDING {
+        if self.next.len() > MAX_PENDING && self.next.len() >= self.orig_len {
             return Err(MonarrError::Policy("pending RSS capacity exceeded".into()));
         }
         let raw = serde_json::to_string(&self.next)
             .map_err(|_| MonarrError::Parse("invalid pending RSS state".into()))?;
-        if raw.len() > MAX_BYTES {
+        if raw.len() > MAX_BYTES && self.next.len() >= self.orig_len {
             return Err(MonarrError::Policy(
                 "pending RSS payload limit exceeded".into(),
             ));
@@ -537,6 +540,7 @@ mod tests {
             now,
             expected_stored: None,
             needs_vault: false,
+            orig_len: 1,
         };
         let mut live = vec![reused_id_b.clone()];
         pending.merge("show-1", &mut live);
@@ -956,6 +960,7 @@ mod tests {
             now,
             expected_stored: None,
             needs_vault: false,
+            orig_len: 2,
         };
         let approved_decision = DownloadDecision {
             release_title: approved_cand.title.clone(),

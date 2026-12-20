@@ -138,12 +138,7 @@ fn check_manifest(owner: &MovieOwner, info: &TransferInfo) -> Result<()> {
                             | "mpeg"
                     )
                 })
-            && !videos[0]
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .contains("trailer")
+            && !crate::is_trailer_extra_path(&videos[0])
             && info.files.iter().all(|f| !is_archive_part(&f.path)),
     )?;
     Ok(())

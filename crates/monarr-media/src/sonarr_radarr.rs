@@ -13,7 +13,9 @@ use monarr_arr::domains::radarr::{
     MovieStatusType, RadarrCandidateDecision, RadarrDomain, RadarrMovieMeta,
 };
 #[cfg(feature = "tv")]
-use monarr_arr::domains::sonarr::{RenamePreviewItem, SeriesType, SonarrDomain, SonarrSeriesMeta};
+use monarr_arr::domains::sonarr::{
+    RenamePreviewItem, SeriesType, SonarrDomain, SonarrEpisodeMeta, SonarrSeriesMeta,
+};
 use monarr_core::config::ArrSourceConfig;
 use monarr_core::{
     CatalogItem, CatalogNode, CatalogNodeKind, ExternalIdRef, ExternalIdScheme,
@@ -45,6 +47,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use tracing::warn;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1403,6 +1406,14 @@ impl MediaManager {
                 .await
             }
             _ => {
+                #[cfg(not(feature = "movies"))]
+                if item.kind == MediaKind::Movie {
+                    return Err(MonarrError::ModuleUnavailable("media-movies".into()));
+                }
+                #[cfg(not(feature = "tv"))]
+                if item.kind == MediaKind::Tv {
+                    return Err(MonarrError::ModuleUnavailable("media-tv".into()));
+                }
                 if supplied.is_some() {
                     return Err(MonarrError::Policy(
                         "manual review requires a TV or movie domain".into(),
@@ -1840,7 +1851,7 @@ impl MediaManager {
                     )
                 };
                 #[cfg(not(feature = "movies"))]
-                let (gate_ok, release_date): (bool, Option<DateTime<Utc>>) = (true, None);
+                let (gate_ok, release_date): (bool, Option<DateTime<Utc>>) = (false, None);
                 if gate_ok {
                     records.push(json!({
                         "kind": "movie",
@@ -2409,32 +2420,50 @@ impl MediaManager {
         };
 
         let file_paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
-        let nlinks: Vec<u64> = tokio::task::spawn_blocking(move || {
+        let nlinks: Vec<Result<u64>> = tokio::task::spawn_blocking(move || {
             file_paths
                 .into_iter()
-                .map(|p| {
-                    StorageEngine::inspect_file(&p)
-                        .map(|id| id.nlink)
-                        .unwrap_or(1)
-                })
+                .map(|p| StorageEngine::inspect_file(&p).map(|id| id.nlink))
                 .collect()
         })
         .await
-        .unwrap_or_else(|_| vec![1; files.len()]);
+        .map_err(|e| MonarrError::Internal(format!("preview_rename inspect task failed: {e}")))?;
 
-        let mut previews = Vec::new();
-        for (f, nlink) in files.into_iter().zip(nlinks.into_iter()) {
-            let hnr_locked = f.source_info_hash.as_ref().is_some_and(|h| {
-                bindings
+        let mut previews: Vec<Value> = Vec::new();
+        for (f, nlink_res) in files.into_iter().zip(nlinks.into_iter()) {
+            let mut hnr_locked = false;
+            if let Some(ref h) = f.source_info_hash {
+                let norm = h.to_ascii_lowercase();
+                hnr_locked = bindings
                     .iter()
-                    .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
-            });
-            let links = if nlink == 2 && self.owns_prepared_link(&f).await? {
-                1
-            } else {
-                nlink
+                    .any(|b| b.info_hash.eq_ignore_ascii_case(&norm) && b.hnr_protected);
+                if !hnr_locked {
+                    if let Ok(global_bindings) = self.db.find_transfer_bindings_by_hash(&norm).await
+                    {
+                        hnr_locked = global_bindings.iter().any(|b| b.hnr_protected);
+                    }
+                }
+            }
+            let (safety, _inspect_err) = match nlink_res {
+                Ok(nlink) => {
+                    let links = if nlink == 2 && self.owns_prepared_link(&f).await? {
+                        1
+                    } else {
+                        nlink
+                    };
+                    (build_safety_verdict(links, hnr_locked), None)
+                }
+                Err(e) => (
+                    monarr_core::SafetyVerdict {
+                        safe_to_delete_file: false,
+                        safe_to_transcode_in_place: false,
+                        hardlink_count: 0,
+                        hnr_locked,
+                        reasons: vec![format!("file inspection failed: {e}")],
+                    },
+                    Some(e),
+                ),
             };
-            let safety = build_safety_verdict(links, hnr_locked);
             let det = details.iter().find(|d| d.media_file_id == f.id);
             let release_hint = det
                 .and_then(|d| d.scene_name.as_deref())
@@ -2561,13 +2590,14 @@ impl MediaManager {
                 None
             };
             #[cfg(feature = "tv")]
-            let row = RenamePreviewItem {
+            let row = serde_json::to_value(RenamePreviewItem {
                 media_file_id: f.id,
                 current_path: f.path,
                 proposed_path: proposed,
                 safe_to_rename: safety.safe_to_delete_file,
                 block_reason,
-            };
+            })
+            .unwrap_or_else(|_| json!({}));
             #[cfg(not(feature = "tv"))]
             let row = json!({
                 "media_file_id": f.id,
@@ -2578,6 +2608,35 @@ impl MediaManager {
             });
             previews.push(row);
         }
+        // Fail closed on duplicate proposed destination paths so two files cannot collide.
+        let mut prop_counts: HashMap<String, usize> = HashMap::new();
+        for row in &previews {
+            if let Some(p) = row
+                .get("proposed_path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                *prop_counts.entry(p.to_string()).or_default() += 1;
+            }
+        }
+        for row in &mut previews {
+            let collides = row
+                .get("proposed_path")
+                .and_then(Value::as_str)
+                .is_some_and(|p| prop_counts.get(p).copied().unwrap_or(0) > 1);
+            if collides {
+                if let Some(obj) = row.as_object_mut() {
+                    obj.insert("safe_to_rename".to_string(), json!(false));
+                    let next_reason = match obj.get("block_reason").and_then(Value::as_str) {
+                        Some(existing) if !existing.is_empty() => {
+                            format!("{existing}; duplicate proposed destination path")
+                        }
+                        _ => "duplicate proposed destination path".to_string(),
+                    };
+                    obj.insert("block_reason".to_string(), json!(next_reason));
+                }
+            }
+        }
         Ok(json!({
             "catalog_item_id": item_id,
             "count": previews.len(),
@@ -2587,6 +2646,12 @@ impl MediaManager {
 
     /// Apply Organizer renames (defaults `dry_run = true`; NEVER touches `nlink > 1` or HnR-locked inodes).
     pub async fn apply_rename(&self, item_id: &str, dry_run: bool) -> Result<Value> {
+        if !dry_run {
+            let item = self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
+                MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
+            })?;
+            self.ensure_domain_mutation_allowed(item.kind, "apply_rename")?;
+        }
         let preview = self.preview_rename(item_id).await?;
         let items = preview
             .get("items")
@@ -2653,9 +2718,21 @@ impl MediaManager {
                 }));
                 continue;
             }
-            let sidecars_moved = self
+            let sidecars_moved = match self
                 .publish_video_rename(item_id, &mf_id, &cur, &prop)
-                .await?;
+                .await
+            {
+                Ok(n) => n,
+                Err(e) => {
+                    skipped.push(json!({
+                        "media_file_id": mf_id,
+                        "from": cur,
+                        "to": prop,
+                        "reason": format!("rename failed: {e}"),
+                    }));
+                    continue;
+                }
+            };
             self.events.publish(MonarrEvent::FileRenamed {
                 catalog_item_id: item_id.to_string(),
                 media_file_id: mf_id.clone(),
@@ -3042,6 +3119,18 @@ impl MediaManager {
                             let rel = ef.get("relativePath").and_then(Value::as_str).unwrap_or("");
                             item.root_path.join(rel)
                         });
+                    if crate::has_parent_dir_component(&fpath)
+                        || crate::is_restricted_catalog_path(&fpath)
+                        || (!item.root_path.as_os_str().is_empty()
+                            && !fpath.starts_with(&item.root_path))
+                    {
+                        warn!(
+                            item_id = %item.id,
+                            episode_file_id = ef_id,
+                            "skipping out-of-root or restricted Sonarr episode file path during deep sync"
+                        );
+                        continue;
+                    }
                     let qname = ef
                         .pointer("/quality/quality/name")
                         .and_then(Value::as_str)
@@ -3283,6 +3372,18 @@ impl MediaManager {
                         let rel = mf.get("relativePath").and_then(Value::as_str).unwrap_or("");
                         item.root_path.join(rel)
                     });
+                if crate::has_parent_dir_component(&fpath)
+                    || crate::is_restricted_catalog_path(&fpath)
+                    || (!item.root_path.as_os_str().is_empty()
+                        && !fpath.starts_with(&item.root_path))
+                {
+                    warn!(
+                        item_id = %item.id,
+                        movie_file_id = mf_num,
+                        "skipping out-of-root or restricted Radarr movie file path during deep sync"
+                    );
+                    continue;
+                }
                 let qid = mf
                     .pointer("/quality/quality/id")
                     .and_then(Value::as_u64)
@@ -3496,7 +3597,11 @@ impl MediaManager {
                 .get(key)
                 .is_some_and(|v| v.as_bool() != Some(false))
         };
-        let dual = protects("allow_dual_version");
+        let dual = item
+            .metadata_json
+            .get("allow_dual_version")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let keep = ["keep_original", "keep_existing", "keep_versions"]
             .iter()
             .any(|key| protects(key));
@@ -3765,6 +3870,17 @@ impl MediaManager {
             .await;
         }
 
+        let (is_tv, is_movie) = (item.kind == MediaKind::Tv, item.kind == MediaKind::Movie);
+        #[cfg(not(feature = "tv"))]
+        if is_tv {
+            return Err(MonarrError::ModuleUnavailable("media-tv".into()));
+        }
+        #[cfg(not(feature = "movies"))]
+        if is_movie {
+            return Err(MonarrError::ModuleUnavailable("media-movies".into()));
+        }
+        let _ = (is_tv, is_movie);
+
         #[cfg_attr(not(feature = "tv"), allow(unused_variables))]
         let mut nodes = self.db.list_catalog_nodes(item_id).await?;
         let profile = self
@@ -3832,8 +3948,12 @@ impl MediaManager {
                     );
                     if by_file.is_empty() {
                         explicit_node_ids.to_vec()
-                    } else {
+                    } else if by_file.iter().all(|id| explicit_node_ids.contains(id)) {
                         by_file
+                    } else {
+                        return Err(MonarrError::Policy(
+                            "parsed episode nodes exceed explicit transfer binding scope".into(),
+                        ));
                     }
                 };
                 let target_eps: Vec<CatalogNode> = nodes
@@ -3940,8 +4060,27 @@ impl MediaManager {
             }
         });
         // Execute atomic hardlink/copy import via core method using the computed destination path.
-        let res = self
-            .import_file_core(
+        let defer_tv_transfer = item.kind == MediaKind::Tv && source_info_hash.is_some();
+        let res = if defer_tv_transfer {
+            crate::DEFER_TRANSFER_FINISH
+                .scope(
+                    (),
+                    self.import_file_core(
+                        item_id,
+                        source_path,
+                        release_title,
+                        source_info_hash.clone(),
+                        planned_dest,
+                        eval_override,
+                        season_ep_opt,
+                        mediainfo,
+                        item.kind != MediaKind::Tv,
+                        Some(source_stamp),
+                    ),
+                )
+                .await?
+        } else {
+            self.import_file_core(
                 item_id,
                 source_path,
                 release_title,
@@ -3953,7 +4092,8 @@ impl MediaManager {
                 item.kind != MediaKind::Tv,
                 Some(source_stamp),
             )
-            .await?;
+            .await?
+        };
 
         details.media_file_id = res.media_file_id.clone();
         self.db.upsert_media_file_details(&details).await?;
@@ -3986,6 +4126,9 @@ impl MediaManager {
                 .await?;
             if source_info_hash.is_none() {
                 self.finish_manual_import(&item, source_path, &res.media_file_id)
+                    .await?;
+            } else if let Some(ref hash) = source_info_hash {
+                self.finish_transfer_import(&item, hash, source_path, &res.media_file_id)
                     .await?;
             }
             let (season, episode) = season_ep_opt.unwrap_or_default();
@@ -4078,6 +4221,15 @@ pub(crate) fn plan_sonarr_import_path_with_mediainfo(
                 item.root_path.clone()
             }
         });
+    let meta_abs: Vec<i32> = target_episodes
+        .iter()
+        .filter_map(|ep| SonarrEpisodeMeta::from_node(ep).absolute_episode_number)
+        .collect();
+    let absolute_numbers = if meta_abs.is_empty() {
+        parsed.absolute_episode_numbers
+    } else {
+        meta_abs
+    };
     build_sonarr_episode_path_with_mediainfo(
         &base_root,
         naming,
@@ -4089,7 +4241,7 @@ pub(crate) fn plan_sonarr_import_path_with_mediainfo(
             tmdb_id: meta.tmdb_id,
             season_number,
             episode_numbers,
-            absolute_numbers: parsed.absolute_episode_numbers,
+            absolute_numbers,
             episode_title,
             air_date,
             is_daily: meta.series_type == SeriesType::Daily,
@@ -4561,16 +4713,20 @@ mod tests {
         assert_eq!((f_ep_ok.dev, f_ep_ok.ino), (ep_ok_id.dev, ep_ok_id.ino));
         assert_ne!(f_ep_ok.ino, 0);
 
-        for zero_id in [
-            "sonarr:ef:102",
-            "sonarr:ef:103",
-            "sonarr:ef:104",
-            "sonarr:ef:105",
-            "radarr:mf:202:radarr:999999",
-        ] {
+        for zero_id in ["sonarr:ef:102", "sonarr:ef:103"] {
             let f = by_id(zero_id);
             assert_eq!((f.dev, f.ino), (0, 0), "{zero_id} must remain (0, 0)");
         }
+        // Out-of-root and parent-traversal paths are skipped during deep sync (MP-P2-23).
+        for skipped_id in ["sonarr:ef:104", "sonarr:ef:105"] {
+            assert!(
+                files.iter().all(|f| f.id != skipped_id),
+                "{skipped_id} must be skipped as out-of-root/traversal"
+            );
+        }
+        // Out-of-root movie under its own configured outside_dir keeps (0, 0).
+        let f_mv_out = by_id("radarr:mf:202:radarr:999999");
+        assert_eq!((f_mv_out.dev, f_mv_out.ino), (0, 0));
         #[cfg(unix)]
         {
             let f_sym = by_id("sonarr:ef:106");

@@ -72,21 +72,6 @@ async fn bounded_read(input: impl AsyncRead + Unpin, limit: u64) -> io::Result<V
     Ok(bytes)
 }
 
-async fn bounded_drain(mut input: impl AsyncRead + Unpin, limit: u64) -> io::Result<()> {
-    let mut buf = [0u8; 4096];
-    let mut total = 0u64;
-    loop {
-        let n = input.read(&mut buf).await?;
-        if n == 0 {
-            return Ok(());
-        }
-        total = total.saturating_add(n as u64);
-        if total > limit {
-            return Err(invalid_data("subprocess stderr exceeded limit"));
-        }
-    }
-}
-
 async fn count_pcm_stream(mut input: impl AsyncRead + Unpin, max_bytes: u64) -> io::Result<u64> {
     let mut buf = vec![0u8; DECODE_CHUNK_BYTES];
     let mut total = 0u64;
@@ -99,6 +84,54 @@ async fn count_pcm_stream(mut input: impl AsyncRead + Unpin, max_bytes: u64) -> 
         if total > max_bytes {
             return Err(invalid_data("decoded audio exceeded expected duration"));
         }
+    }
+}
+
+fn sanitize_stderr_snippet(raw: &[u8], source: &Path) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let src_str = source.to_string_lossy();
+    let scrubbed = if !src_str.is_empty() {
+        text.replace(src_str.as_ref(), "<source>")
+    } else {
+        text.into_owned()
+    };
+    let mut out = String::new();
+    for ch in scrubbed.chars() {
+        if out.len() >= 240 {
+            break;
+        }
+        if ch.is_control() {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn process_exit_error(
+    tool: &str,
+    status: std::process::ExitStatus,
+    stderr_bytes: &[u8],
+    source: &Path,
+) -> io::Error {
+    let code = status
+        .code()
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "signal".to_owned());
+    let detail = sanitize_stderr_snippet(stderr_bytes, source);
+    if detail.is_empty() {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{tool} exited with status {code}"),
+        )
+    } else {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{tool} exited with status {code}: {detail}"),
+        )
     }
 }
 
@@ -477,7 +510,7 @@ async fn run_ffprobe(ffprobe_bin: &Path, source: &Path) -> io::Result<Value> {
 
     let mut child = cmd
         .spawn()
-        .map_err(|_| invalid_input("failed to launch ffprobe"))?;
+        .map_err(|e| io::Error::new(e.kind(), format!("failed to launch ffprobe: {}", e.kind())))?;
     let stdout = match child.stdout.take() {
         Some(s) => s,
         None => {
@@ -494,19 +527,19 @@ async fn run_ffprobe(ffprobe_bin: &Path, source: &Path) -> io::Result<Value> {
     };
 
     let result = tokio::time::timeout(FFPROBE_TIMEOUT, async {
-        let (stdout_bytes, ()) = tokio::try_join!(
+        let (stdout_bytes, stderr_bytes) = tokio::try_join!(
             bounded_read(stdout, MAX_FFPROBE_STDOUT),
-            bounded_drain(stderr, MAX_STDERR),
+            bounded_read(stderr, MAX_STDERR),
         )?;
         let status = child
             .wait()
             .await
-            .map_err(|_| invalid_data("ffprobe wait failed"))?;
-        Ok::<_, io::Error>((stdout_bytes, status))
+            .map_err(|e| io::Error::new(e.kind(), format!("ffprobe wait failed: {}", e.kind())))?;
+        Ok::<_, io::Error>((stdout_bytes, stderr_bytes, status))
     })
     .await;
-    let (stdout_bytes, status) = match result {
-        Ok(Ok(pair)) => pair,
+    let (stdout_bytes, stderr_bytes, status) = match result {
+        Ok(Ok(triple)) => triple,
         Ok(Err(err)) => {
             crate::kill_and_reap(&mut child).await;
             return Err(err);
@@ -518,7 +551,7 @@ async fn run_ffprobe(ffprobe_bin: &Path, source: &Path) -> io::Result<Value> {
     };
 
     if !status.success() {
-        return Err(invalid_data("ffprobe exited with error"));
+        return Err(process_exit_error("ffprobe", status, &stderr_bytes, source));
     }
     serde_json::from_slice::<Value>(&stdout_bytes)
         .map_err(|_| invalid_data("ffprobe returned invalid json"))
@@ -558,7 +591,7 @@ async fn run_ffmpeg_decode(
 
     let mut child = cmd
         .spawn()
-        .map_err(|_| invalid_input("failed to launch ffmpeg"))?;
+        .map_err(|e| io::Error::new(e.kind(), format!("failed to launch ffmpeg: {}", e.kind())))?;
     let stdout = match child.stdout.take() {
         Some(s) => s,
         None => {
@@ -575,19 +608,19 @@ async fn run_ffmpeg_decode(
     };
 
     let result = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
-        let (decoded_bytes, ()) = tokio::try_join!(
+        let (decoded_bytes, stderr_bytes) = tokio::try_join!(
             count_pcm_stream(stdout, max_bytes),
-            bounded_drain(stderr, MAX_STDERR),
+            bounded_read(stderr, MAX_STDERR),
         )?;
         let status = child
             .wait()
             .await
-            .map_err(|_| invalid_data("ffmpeg wait failed"))?;
-        Ok::<_, io::Error>((decoded_bytes, status))
+            .map_err(|e| io::Error::new(e.kind(), format!("ffmpeg wait failed: {}", e.kind())))?;
+        Ok::<_, io::Error>((decoded_bytes, stderr_bytes, status))
     })
     .await;
-    let (decoded_bytes, status) = match result {
-        Ok(Ok(pair)) => pair,
+    let (decoded_bytes, stderr_bytes, status) = match result {
+        Ok(Ok(triple)) => triple,
         Ok(Err(err)) => {
             crate::kill_and_reap(&mut child).await;
             return Err(err);
@@ -602,7 +635,12 @@ async fn run_ffmpeg_decode(
     };
 
     if !status.success() {
-        return Err(invalid_data("ffmpeg decode exited with error"));
+        return Err(process_exit_error(
+            "ffmpeg decode",
+            status,
+            &stderr_bytes,
+            source,
+        ));
     }
     Ok(decoded_bytes)
 }
@@ -629,9 +667,12 @@ pub async fn inspect_audio_part(
     if !source.is_absolute() {
         return Err(invalid_input("audio part source must be an absolute path"));
     }
-    let meta_before = tokio::fs::symlink_metadata(source)
-        .await
-        .map_err(|_| invalid_input("audio part source is not accessible"))?;
+    let meta_before = tokio::fs::symlink_metadata(source).await.map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("audio part source is not accessible: {}", e.kind()),
+        )
+    })?;
     if meta_before.file_type().is_symlink() || !meta_before.is_file() {
         return Err(invalid_input("audio part source must be a regular file"));
     }
@@ -1052,6 +1093,43 @@ mod tests {
         assert_eq!(
             parse_ffprobe_report(&oversized).unwrap_err().kind(),
             io::ErrorKind::InvalidData
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mp_p2_05_preserves_error_kinds_and_sanitized_exit_diagnostics() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist.mp3");
+        let err = inspect_audio_part(Path::new("ffprobe"), Path::new("ffmpeg"), &missing)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        let media = dir.path().join("book.mp3");
+        std::fs::write(&media, b"fake").unwrap();
+        let bad_ffprobe = dir.path().join("bad_ffprobe");
+        std::fs::write(
+            &bad_ffprobe,
+            format!(
+                "#!/bin/sh\necho 'demux error on {}' >&2\nexit 7\n",
+                media.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bad_ffprobe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = inspect_audio_part(&bad_ffprobe, Path::new("ffmpeg"), &media)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let msg = err.to_string();
+        assert!(msg.contains("status 7"), "missing exit code: {msg}");
+        assert!(msg.contains("demux error"), "missing stderr snippet: {msg}");
+        assert!(
+            !msg.contains(&*media.to_string_lossy()),
+            "raw path leaked: {msg}"
         );
     }
 }

@@ -540,20 +540,24 @@ impl TierGate {
         request.counters.waits.fetch_add(1, Ordering::Relaxed);
         let mut ticket = self.register_with_cancel_tracking(request, true)?;
         loop {
-            // Register for changes before examining the queue so that an
-            // intervening cancellation or release is never lost.
+            // Register and enable notification BEFORE examining the queue so that
+            // an intervening cancellation or release is never lost.
             let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
             if !self.selected(&ticket) {
                 changed.await;
                 continue;
             }
             let tier = tokio::select! {
                 biased;
-                _ = changed => continue,
+                _ = changed.as_mut() => continue,
                 result = self.slots.clone().acquire_owned() =>
                     result.map_err(|_| MonarrError::Internal("tier admission semaphore closed".into()))?,
             };
             let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
             let pressure = inner.observe_pressure(inner.monitor.pressure_level());
             if pressure == MemoryPressureLevel::Hard
                 || should_shed_at_entry(ticket.request.priority, pressure)
@@ -576,7 +580,7 @@ impl TierGate {
             // users can also release capacity outside our notification path.
             if pressure == MemoryPressureLevel::Soft {
                 tokio::select! {
-                    _ = changed => {},
+                    _ = changed.as_mut() => {},
                     _ = tokio::time::sleep(Duration::from_secs(1)) => {},
                 }
             }
@@ -2203,5 +2207,45 @@ mod tests {
             drop(mem_blocker);
             assert_all_released(&ctrl);
         }
+    }
+
+    #[tokio::test]
+    async fn cds05_tier_gate_notified_enabled_before_wait_never_loses_wakeup() {
+        let budget = ContainerMemoryBudget::from_cgroup_limit(Some(2048 * MIB));
+        let ctrl = Arc::new(SharedAdmissionController::new(&budget));
+        let gate = &ctrl.inner.heavy;
+
+        // Deterministic regression for Notify::notified() enabling before checking state:
+        let notify = Arc::new(Notify::new());
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        notify.notify_waiters();
+        tokio::time::timeout(Duration::from_millis(50), notified)
+            .await
+            .expect("enabled Notified future must observe notify_waiters fired before first poll");
+
+        // Concurrent stress across many acquire/release cycles on a 1-slot gate.
+        let held = ctrl.acquire(AdmissionKind::Ffmpeg).await.unwrap();
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let c = Arc::clone(&ctrl);
+            tasks.push(tokio::spawn(async move {
+                let p = c.acquire(AdmissionKind::Ffmpeg).await.unwrap();
+                tokio::task::yield_now().await;
+                drop(p);
+            }));
+        }
+        tokio::task::yield_now().await;
+        drop(held);
+        let joined = tokio::time::timeout(Duration::from_secs(5), async {
+            for t in tasks {
+                t.await.unwrap();
+            }
+        })
+        .await;
+        assert!(joined.is_ok(), "TierGate::acquire lost a wakeup and hung");
+        assert_eq!(gate.pending.lock().unwrap().len(), 0);
+        assert_all_released(&ctrl);
     }
 }

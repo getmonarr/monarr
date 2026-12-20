@@ -421,6 +421,7 @@ pub async fn import_arr_snapshot(
             db.upsert_native_indexer(&row).await?;
             inserted.push(row);
         }
+        imported = imported.saturating_add(inserted.len());
     }
 
     Ok(ArrImportSummary {
@@ -1061,7 +1062,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(summary.discovered, 1);
-        assert_eq!(summary.imported, 0);
+        assert_eq!(summary.imported, 1);
         assert_eq!(summary.indexers[0]["kind"], "newznab");
         assert_eq!(summary.indexers[0]["url"], "[REDACTED]");
         assert_eq!(summary.indexers[0]["api_key"], "[REDACTED]");
@@ -1484,7 +1485,7 @@ mod tests {
             .unwrap();
         assert!(!apply1.dry_run);
         assert_eq!(apply1.discovered, 2);
-        assert_eq!(apply1.imported, 0);
+        assert_eq!(apply1.imported, 2);
 
         let rows_after_1 = db.list_native_indexers().await.unwrap();
         assert_eq!(rows_after_1.len(), 2);

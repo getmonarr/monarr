@@ -390,6 +390,7 @@ async fn illustrated_pack_process_completed_transfer_publishes_two_file_pack_rep
     let mgr = MediaManager::new(
         MediaConfig {
             book_root: dir.path().join("media/books"),
+            discovery_roots: vec![dir.path().join("media")],
             ..Default::default()
         },
         ImportMode::Hardlink,
@@ -611,6 +612,7 @@ async fn illustrated_pack_holds_mismatch_missing_and_duplicate_before_publicatio
         let mgr = MediaManager::new(
             MediaConfig {
                 book_root: dir.path().join("media/books"),
+                discovery_roots: vec![dir.path().join("media")],
                 ..Default::default()
             },
             ImportMode::Hardlink,
@@ -681,6 +683,7 @@ async fn illustrated_pack_held_transfer_retains_occurrence_reservation() -> Resu
     let mgr = MediaManager::new(
         MediaConfig {
             book_root: dir.path().join("media/books"),
+            discovery_roots: vec![dir.path().join("media")],
             ..Default::default()
         },
         ImportMode::Hardlink,
@@ -770,6 +773,7 @@ async fn illustrated_pack_slots_and_identity_enforce_bijective_cbz_metadata() ->
     let mgr = MediaManager::new(
         MediaConfig {
             book_root: dir.path().join("media/books"),
+            discovery_roots: vec![dir.path().join("media")],
             ..Default::default()
         },
         ImportMode::Hardlink,
@@ -930,6 +934,7 @@ async fn comic_issue_and_special_edition_upgrade_preserves_seed_bytes_and_siblin
     let mgr = MediaManager::new(
         MediaConfig {
             book_root: dir.path().join("media/books"),
+            discovery_roots: vec![dir.path().join("media")],
             ..Default::default()
         },
         ImportMode::Hardlink,
@@ -1139,6 +1144,7 @@ async fn kaizoku_failed_translation_upgrade_retains_prior_revision_across_reopen
         let mgr = MediaManager::new(
             MediaConfig {
                 book_root: dir.path().join("media/books"),
+                discovery_roots: vec![dir.path().join("media")],
                 ..Default::default()
             },
             ImportMode::Hardlink,

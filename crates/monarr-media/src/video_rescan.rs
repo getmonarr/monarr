@@ -92,7 +92,7 @@ fn is_video_candidate_name(path: &Path) -> bool {
     if !is_media_path(path) {
         return false;
     }
-    if is_sample_filename(path, None) || fname.to_ascii_lowercase().contains("trailer") {
+    if is_sample_filename(path, None) || crate::is_trailer_extra_path(path) {
         return false;
     }
     true

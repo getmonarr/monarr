@@ -115,6 +115,97 @@ fn aac(entry: &[u8], strict: bool) -> Option<(u32, u8)> {
     Some((rate, channels))
 }
 
+fn acmod_channels(acmod: u8, lfeon: u8) -> Option<u8> {
+    let base = match acmod {
+        0 => 2, // 1+1 dual mono
+        1 => 1, // 1/0 C
+        2 => 2, // 2/0 L, R
+        3 => 3, // 3/0 L, C, R
+        4 => 3, // 2/1 L, R, S
+        5 => 4, // 3/1 L, C, R, S
+        6 => 4, // 2/2 L, R, SL, SR
+        7 => 5, // 3/2 L, C, R, SL, SR
+        _ => return None,
+    };
+    Some(base + u8::from(lfeon != 0))
+}
+
+fn sample_entry_child_atoms(entry: &[u8]) -> Option<Vec<Atom<'_>>> {
+    let version = u16::from_be_bytes(entry.get(8..10)?.try_into().ok()?);
+    let offset = match version {
+        0 => 28,
+        1 => 44,
+        2 => 64,
+        _ => return None,
+    };
+    atoms(entry.get(offset..)?)
+}
+
+fn sample_entry_channels(entry: &[u8]) -> Option<u8> {
+    let ch = u16::from_be_bytes(entry.get(16..18)?.try_into().ok()?);
+    (1..=64).contains(&ch).then_some(ch as u8)
+}
+
+fn non_aac_audio_channels(id: &[u8; 4], entry: &[u8]) -> Option<u8> {
+    let children = sample_entry_child_atoms(entry);
+    let from_box = children.as_deref().and_then(|boxes| match id {
+        b"ac-3" => {
+            let dac3 = single(boxes, b"dac3")?;
+            let b1 = *dac3.get(1)?;
+            acmod_channels((b1 >> 3) & 0x07, (b1 >> 2) & 0x01)
+        }
+        b"ec-3" => {
+            let dec3 = single(boxes, b"dec3")?;
+            if dec3.len() < 5 {
+                return None;
+            }
+            let num_ind_sub = dec3[1] & 0x07;
+            // Parse independent substream 0 (primary program); avoid double-counting dependent
+            // substreams unless we know their exact chan_loc contribution.
+            let b1 = dec3[3];
+            let base = acmod_channels((b1 >> 1) & 0x07, b1 & 0x01)?;
+            let num_dep_sub = (dec3[4] >> 1) & 0x0f;
+            if num_ind_sub == 0 && num_dep_sub == 0 {
+                Some(base)
+            } else if num_dep_sub > 0 && dec3.len() >= 6 {
+                // ETSI TS 102 366 F.6.1 chan_loc (9 bits): 5 channel pairs + 4 single channels.
+                let chan_loc = (u16::from(dec3[4] & 0x01) << 8) | u16::from(dec3[5]);
+                let weights = [2u8, 2, 1, 1, 2, 2, 2, 1, 1];
+                let mut extra = 0u8;
+                for (bit, &w) in weights.iter().enumerate() {
+                    if (chan_loc >> (8 - bit)) & 1 != 0 {
+                        extra = extra.saturating_add(w);
+                    }
+                }
+                let total = base.saturating_add(extra);
+                (1..=64).contains(&total).then_some(total)
+            } else {
+                sample_entry_channels(entry).or(Some(base))
+            }
+        }
+        b"Opus" => {
+            let dops = single(boxes, b"dOps")?;
+            let ch = *dops.get(1)?;
+            (1..=64).contains(&ch).then_some(ch)
+        }
+        b"fLaC" => {
+            let dfla = single(boxes, b"dfLa")?;
+            if dfla.len() < 26 || (dfla[4] & 0x7f) != 0 {
+                return None;
+            }
+            let packed = u64::from_be_bytes(dfla.get(18..26)?.try_into().ok()?);
+            Some((((packed >> 41) & 7) as u8) + 1)
+        }
+        b"alac" => {
+            let alac = single(boxes, b"alac")?;
+            let ch = *alac.get(13)?;
+            (1..=64).contains(&ch).then_some(ch)
+        }
+        _ => None,
+    });
+    from_box.or_else(|| sample_entry_channels(entry))
+}
+
 fn stream(track: &[u8], index: usize) -> Option<Value> {
     let media = atoms(single(&atoms(track)?, b"mdia")?)?;
     let handler = single(&media, b"hdlr")?.get(8..12)?;
@@ -157,7 +248,11 @@ fn stream(track: &[u8], index: usize) -> Option<Value> {
                 b"alac" => "alac",
                 _ => return None,
             };
-            json!({"codec_type": "audio", "codec_name": codec})
+            let mut obj = json!({"codec_type": "audio", "codec_name": codec});
+            if let Some(channels) = non_aac_audio_channels(id, entry) {
+                obj["channels"] = json!(channels);
+            }
+            obj
         }
         b"sbtl" | b"text" if id == b"tx3g" => {
             json!({"codec_type": "subtitle", "codec_name": "mov_text"})
@@ -219,4 +314,82 @@ pub(super) fn metadata(file: &mut File, file_len: u64) -> Option<Value> {
         pos += size;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn atom(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let len = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(len as usize);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn audio_sample_entry(codec: &[u8; 4], channels_field: u16, extra: &[u8]) -> Vec<u8> {
+        let mut payload = vec![0u8; 28];
+        payload[16..18].copy_from_slice(&channels_field.to_be_bytes());
+        payload.extend_from_slice(extra);
+        atom(codec, &payload)
+    }
+
+    fn track_with_audio_entry(entry: Vec<u8>) -> Vec<u8> {
+        let mut stsd_payload = vec![0u8; 8];
+        stsd_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsd_payload.extend_from_slice(&entry);
+        let stbl = atom(b"stbl", &atom(b"stsd", &stsd_payload));
+        let minf = atom(b"minf", &stbl);
+        let mut hdlr_payload = vec![0u8; 12];
+        hdlr_payload[8..12].copy_from_slice(b"soun");
+        let mut mdia_payload = atom(b"hdlr", &hdlr_payload);
+        mdia_payload.extend_from_slice(&minf);
+        atom(b"mdia", &mdia_payload)
+    }
+
+    #[test]
+    fn msv08_non_aac_mp4_audio_populates_channels() {
+        // AC-3 5.1: acmod=7 (111), lfeon=1 => b1 = (7 << 3) | (1 << 2) = 0x3c.
+        let dac3 = atom(b"dac3", &[0x08, 0x3c, 0x00]);
+        let ac3_trak = track_with_audio_entry(audio_sample_entry(b"ac-3", 2, &dac3));
+        let ac3 = stream(&ac3_trak, 0).unwrap();
+        assert_eq!(ac3["codec_name"], "ac3");
+        assert_eq!(ac3["channels"], 6);
+
+        // E-AC-3 5.1 (no dep sub): dec3[3] = (acmod=7 << 1) | lfeon=1 = 0x0f.
+        let dec3 = atom(b"dec3", &[0x00, 0x00, 0x00, 0x0f, 0x00]);
+        let eac3_trak = track_with_audio_entry(audio_sample_entry(b"ec-3", 2, &dec3));
+        let eac3 = stream(&eac3_trak, 0).unwrap();
+        assert_eq!(eac3["codec_name"], "eac3");
+        assert_eq!(eac3["channels"], 6);
+
+        // Opus 2ch via dOps.
+        let dops = atom(b"dOps", &[0, 2, 0x01, 0x38, 0, 0, 0xbb, 0x80]);
+        let opus_trak = track_with_audio_entry(audio_sample_entry(b"Opus", 2, &dops));
+        let opus = stream(&opus_trak, 0).unwrap();
+        assert_eq!(opus["codec_name"], "opus");
+        assert_eq!(opus["channels"], 2);
+
+        // FLAC 6ch via dfLa (STREAMINFO packed at offset 18..26: channels-1 = 5).
+        let mut dfla_payload = vec![0u8; 42];
+        dfla_payload[4] = 0x80; // STREAMINFO block type 0
+        let packed: u64 = (48_000u64 << 44) | (5u64 << 41) | (23u64 << 36);
+        dfla_payload[18..26].copy_from_slice(&packed.to_be_bytes());
+        let dfla = atom(b"dfLa", &dfla_payload);
+        let flac_trak = track_with_audio_entry(audio_sample_entry(b"fLaC", 2, &dfla));
+        let flac = stream(&flac_trak, 0).unwrap();
+        assert_eq!(flac["codec_name"], "flac");
+        assert_eq!(flac["channels"], 6);
+
+        // ALAC 2ch via alac specific config (byte 13).
+        let mut alac_payload = vec![0u8; 28];
+        alac_payload[13] = 2;
+        let alac_box = atom(b"alac", &alac_payload);
+        let alac_trak = track_with_audio_entry(audio_sample_entry(b"alac", 1, &alac_box));
+        let alac = stream(&alac_trak, 0).unwrap();
+        assert_eq!(alac["codec_name"], "alac");
+        assert_eq!(alac["channels"], 2);
+    }
 }

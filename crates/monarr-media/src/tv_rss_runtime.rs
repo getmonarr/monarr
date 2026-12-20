@@ -216,7 +216,10 @@ pub(crate) fn spawn_tv_automation_loops(
                     );
                 }
                 Err(err) => {
-                    warn!(error = %err, "periodic TV RSS sync failed");
+                    warn!(
+                        error = %sanitize_error_without_raw_paths(&err.to_string()),
+                        "periodic TV RSS sync failed"
+                    );
                 }
             }
             let rss_cfg_snap = mgr.media_cfg();
@@ -257,7 +260,10 @@ pub(crate) fn spawn_tv_automation_loops(
         tv_metadata_interval,
         |mgr| async move {
             if let Err(err) = mgr.refresh_tv_series_metadata(None).await {
-                warn!(error = %err, "periodic TV metadata refresh failed");
+                warn!(
+                    error = %sanitize_error_without_raw_paths(&err.to_string()),
+                    "periodic TV metadata refresh failed"
+                );
             }
             tv_metadata_interval(&mgr.media_cfg())
         },
@@ -314,7 +320,10 @@ pub(crate) fn spawn_movie_automation_loops(
                     );
                 }
                 Err(err) => {
-                    warn!(error = %err, "periodic Movie RSS sync failed");
+                    warn!(
+                        error = %sanitize_error_without_raw_paths(&err.to_string()),
+                        "periodic Movie RSS sync failed"
+                    );
                 }
             }
             rss_interval(&mgr.media_cfg())
@@ -330,7 +339,10 @@ pub(crate) fn spawn_movie_automation_loops(
         movie_metadata_interval,
         |mgr| async move {
             if let Err(err) = mgr.refresh_movie_metadata(None).await {
-                warn!(error = %err, "periodic Movie metadata refresh failed");
+                warn!(
+                    error = %sanitize_error_without_raw_paths(&err.to_string()),
+                    "periodic Movie metadata refresh failed"
+                );
             }
             movie_metadata_interval(&mgr.media_cfg())
         },

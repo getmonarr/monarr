@@ -1439,11 +1439,29 @@ fn is_forbidden_system_scan_path(path: &Path) -> bool {
         "/Library",
         "/private/etc",
     ];
-    let path_str = path.to_string_lossy();
-    path == Path::new("/")
-        || FORBIDDEN_PREFIXES
-            .iter()
-            .any(|p| path_str.as_ref() == *p || path_str.starts_with(&format!("{p}/")))
+    let check_one = |candidate: &Path| {
+        let path_str = candidate.to_string_lossy();
+        candidate == Path::new("/")
+            || FORBIDDEN_PREFIXES
+                .iter()
+                .any(|p| path_str.as_ref() == *p || path_str.starts_with(&format!("{p}/")))
+    };
+    if check_one(path) {
+        return true;
+    }
+    // Canonicalize the path (or nearest existing ancestor) so ancestor symlinks like
+    // `/tmp/link_to_etc/subdir` cannot bypass prefix checks.
+    let mut probe = Some(path);
+    while let Some(cur) = probe {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            if check_one(&canon) {
+                return true;
+            }
+            break;
+        }
+        probe = cur.parent();
+    }
+    false
 }
 
 fn collect_movie_manual_import_candidates(folder: &Path, max_count: usize) -> Vec<PathBuf> {
@@ -1474,7 +1492,7 @@ fn collect_movie_manual_import_candidates(folder: &Path, max_count: usize) -> Ve
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             if name_l.starts_with('.')
-                || name_l.contains("sample")
+                || crate::is_sample_or_trailer_extra_path(&p)
                 || crate::is_restricted_catalog_component(&name_l)
                 || p.is_symlink()
             {
@@ -1640,12 +1658,12 @@ impl MediaManager {
             if let Some(ref ih) = b.info_hash {
                 bl_hashes.insert(ih.to_ascii_lowercase());
             }
-            bl_titles.insert(b.source_title.clone());
+            bl_titles.insert(b.source_title.to_ascii_lowercase());
         }
         for tb in &all_bindings {
             if tb.blocklisted {
                 bl_hashes.insert(tb.info_hash.to_ascii_lowercase());
-                bl_titles.insert(tb.release_title.clone());
+                bl_titles.insert(tb.release_title.to_ascii_lowercase());
             }
         }
 
@@ -2081,12 +2099,12 @@ impl MediaManager {
             if let Some(ref ih) = b.info_hash {
                 bl_hashes.insert(ih.to_ascii_lowercase());
             }
-            bl_titles.insert(b.source_title.clone());
+            bl_titles.insert(b.source_title.to_ascii_lowercase());
         }
         for tb in &all_bindings {
             if tb.blocklisted {
                 bl_hashes.insert(tb.info_hash.to_ascii_lowercase());
-                bl_titles.insert(tb.release_title.clone());
+                bl_titles.insert(tb.release_title.to_ascii_lowercase());
             }
         }
 
@@ -2514,15 +2532,26 @@ impl MediaManager {
         self.tmdb_limiter.acquire().await;
         let raw_key = api_key.expose_secret().trim().to_string();
         let is_bearer = raw_key.len() > 40 && raw_key.contains('.');
-        let mut url = url::Url::parse(&format!(
-            "https://api.themoviedb.org/3/collection/{tmdb_col_id}"
-        ))
-        .map_err(|e| MonarrError::Config(format!("invalid TMDB collection URL: {e}")))?;
+        let cfg_base = self
+            .media_cfg()
+            .tmdb_base_url
+            .unwrap_or_else(|| "https://api.themoviedb.org/3".to_string());
+        let base_trimmed = cfg_base.trim().trim_end_matches('/');
+        let mut url = url::Url::parse(base_trimmed)
+            .map_err(|e| MonarrError::Config(format!("invalid TMDB collection URL: {e}")))?;
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|_| MonarrError::Config("TMDB base URL cannot be a base".into()))?;
+            segs.pop_if_empty();
+            segs.push("collection");
+            segs.push(&tmdb_col_id.to_string());
+        }
         if !is_bearer {
             url.query_pairs_mut().append_pair("api_key", &raw_key);
         }
-        let mut req = self
-            .http
+        let tmdb_http = self.tmdb_http_client_for(Some(base_trimmed));
+        let mut req = tmdb_http
             .get(url)
             .timeout(std::time::Duration::from_secs(6));
         if is_bearer {
@@ -2534,17 +2563,33 @@ impl MediaManager {
                 redact_embedded_urls(&e.to_string())
             ))
         })?;
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(5);
+            self.tmdb_limiter
+                .note_retry_after(retry_after.min(60))
+                .await;
+            return Err(MonarrError::RateLimited {
+                retry_after_ms: retry_after.saturating_mul(1000),
+            });
+        }
         if !resp.status().is_success() {
             return Err(MonarrError::Network(format!(
                 "TMDB collection {tmdb_col_id} returned HTTP {}",
                 resp.status()
             )));
         }
-        let val: Value = resp.json().await.map_err(|e| {
-            MonarrError::Parse(format!(
-                "TMDB collection {tmdb_col_id} JSON parse error: {e}"
-            ))
-        })?;
+        let val: Value = monarr_kernel::read_bounded_json(resp, 8 * 1024 * 1024)
+            .await
+            .map_err(|e| {
+                MonarrError::Parse(format!(
+                    "TMDB collection {tmdb_col_id} JSON parse error: {e}"
+                ))
+            })?;
         let parts: Vec<CollectionPartCache> = val
             .get("parts")
             .and_then(Value::as_array)
@@ -2754,9 +2799,10 @@ impl MediaManager {
                     .as_deref()
                     .and_then(|d| d.get(0..4))
                     .and_then(|y| y.parse::<u16>().ok());
+                let safe_title = crate::sanitize_filename(&part.title);
                 let folder_name = match year {
-                    Some(y) if y > 0 => format!("{} ({y})", part.title),
-                    _ => part.title.clone(),
+                    Some(y) if y > 0 => format!("{safe_title} ({y})"),
+                    _ => safe_title,
                 };
                 let item_path = base_root.join(&folder_name);
                 if self
@@ -3138,11 +3184,23 @@ impl MediaManager {
                 None
             };
 
+            let is_disc = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("m2ts") || e.eq_ignore_ascii_case("bdmv"));
+            let emit_name = if is_disc {
+                mv_hint.as_str()
+            } else {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+            };
             let rec = json!({
                 "id": idx + 1,
                 "path": path.to_string_lossy(),
                 "relativePath": name,
-                "name": path.file_stem().and_then(|s| s.to_str()).unwrap_or_default(),
+                "name": emit_name,
+                "releaseTitle": if is_disc { mv_hint.as_str() } else { name.as_str() },
                 "size": size,
                 "kind": matched_item.map(|i| i.kind.as_str()),
                 "catalogItemId": matched_item.map(|i| i.id.clone()),
@@ -3228,10 +3286,9 @@ impl MediaManager {
 
     pub async fn arr_compat_root_folders(&self, kind: MediaKind) -> Result<Value> {
         kind.ensure_public_catalog()?;
-        let default_root = match kind {
-            MediaKind::Tv => self.media_cfg().tv_root,
-            _ => self.media_cfg().movie_root,
-        };
+        let default_root = self
+            .default_root_for(kind)
+            .unwrap_or_else(|_| self.media_cfg().movie_root);
         let items = self.db.list_catalog_items(Some(kind)).await?;
         let mut roots: BTreeMap<String, usize> = BTreeMap::new();
         roots
@@ -4849,26 +4906,43 @@ impl MediaManager {
             .and_then(Value::as_u64)
             .and_then(|y| u16::try_from(y).ok());
         let req_qp_id = body.get("qualityProfileId").and_then(Value::as_u64);
-        let quality_profile = req_qp_id
-            .and_then(|pid| {
-                resolve_quality_profile_row_for_movie(&pid.to_string(), &profiles)
-                    .map(|p| p.name.clone())
-            })
-            .unwrap_or_else(|| {
-                profiles
-                    .first()
-                    .map(|p| p.name.clone())
-                    .unwrap_or_else(|| "default".into())
-            });
+        let req_qp_name = body
+            .get("qualityProfile")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let quality_profile = if let Some(pid) = req_qp_id {
+            resolve_quality_profile_row_for_movie(&pid.to_string(), &profiles)
+                .map(|p| p.name.clone())
+                .ok_or_else(|| {
+                    MonarrError::NotFound(format!("movie quality profile id {pid} not found"))
+                })?
+        } else if let Some(pname) = req_qp_name {
+            if let Some(p) = resolve_quality_profile_row_for_movie(pname, &profiles) {
+                p.name.clone()
+            } else if profiles.is_empty() {
+                pname.to_string()
+            } else {
+                return Err(MonarrError::NotFound(format!(
+                    "movie quality profile '{pname}' not found"
+                )));
+            }
+        } else {
+            profiles
+                .first()
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "default".into())
+        };
         let root_folder_path = body
             .get("rootFolderPath")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| self.media_cfg().movie_root);
+        let safe_title = crate::sanitize_filename(&title);
         let folder_name = match year {
-            Some(y) if y > 0 => format!("{title} ({y})"),
-            _ => title.clone(),
+            Some(y) if y > 0 => format!("{safe_title} ({y})"),
+            _ => safe_title,
         };
         let movie_path = body
             .get("path")
@@ -5995,18 +6069,44 @@ impl MediaManager {
             .list_transfer_bindings_for_item(&mf.catalog_item_id)
             .await?;
         let mf_path = mf.path.clone();
-        let nlink = tokio::task::spawn_blocking(move || {
-            StorageEngine::inspect_file(&mf_path)
-                .map(|i| i.nlink)
-                .unwrap_or(1)
-        })
-        .await
-        .unwrap_or(1);
-        let hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
+        let inspect = tokio::task::spawn_blocking(move || StorageEngine::inspect_file(&mf_path))
+            .await
+            .map_err(|e| MonarrError::Internal(format!("movie file inspect task failed: {e}")))?
+            .map_err(|e| {
+                MonarrError::Policy(format!(
+                    "refusing movie file delete; unable to inspect '{}': {e}",
+                    mf.path.display()
+                ))
+            })?;
+        let nlink = inspect.nlink;
+        let mut hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
             bindings
                 .iter()
                 .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
         });
+        if !hnr_locked {
+            if let Some(ref h) = mf.source_info_hash {
+                if let Ok(global_b) = self.db.find_transfer_bindings_by_hash(h).await {
+                    hnr_locked = global_b.iter().any(|b| b.hnr_protected);
+                }
+            }
+        }
+        if !hnr_locked {
+            if let Ok(siblings) = self
+                .db
+                .find_sibling_hashes_by_inode(inspect.dev, inspect.ino)
+                .await
+            {
+                for sib_hash in siblings {
+                    if let Ok(sib_b) = self.db.find_transfer_bindings_by_hash(&sib_hash).await {
+                        if sib_b.iter().any(|b| b.hnr_protected) {
+                            hnr_locked = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         let verdict = build_safety_verdict(nlink, hnr_locked);
         if !verdict.safe_to_delete_file {
             return Err(MonarrError::Policy(format!(
@@ -6058,18 +6158,44 @@ impl MediaManager {
             .list_transfer_bindings_for_item(&mf.catalog_item_id)
             .await?;
         let mf_path = mf.path.clone();
-        let nlink = tokio::task::spawn_blocking(move || {
-            StorageEngine::inspect_file(&mf_path)
-                .map(|i| i.nlink)
-                .unwrap_or(1)
-        })
-        .await
-        .unwrap_or(1);
-        let hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
+        let inspect = tokio::task::spawn_blocking(move || StorageEngine::inspect_file(&mf_path))
+            .await
+            .map_err(|e| MonarrError::Internal(format!("movie file inspect task failed: {e}")))?
+            .map_err(|e| {
+                MonarrError::Policy(format!(
+                    "refusing movie file delete; unable to inspect '{}': {e}",
+                    mf.path.display()
+                ))
+            })?;
+        let nlink = inspect.nlink;
+        let mut hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
             bindings
                 .iter()
                 .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
         });
+        if !hnr_locked {
+            if let Some(ref h) = mf.source_info_hash {
+                if let Ok(global_b) = self.db.find_transfer_bindings_by_hash(h).await {
+                    hnr_locked = global_b.iter().any(|b| b.hnr_protected);
+                }
+            }
+        }
+        if !hnr_locked {
+            if let Ok(siblings) = self
+                .db
+                .find_sibling_hashes_by_inode(inspect.dev, inspect.ino)
+                .await
+            {
+                for sib_hash in siblings {
+                    if let Ok(sib_b) = self.db.find_transfer_bindings_by_hash(&sib_hash).await {
+                        if sib_b.iter().any(|b| b.hnr_protected) {
+                            hnr_locked = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         let verdict = build_safety_verdict(nlink, hnr_locked);
         let roots = self.configured_media_roots(MediaKind::Movie);
         let changed = if verdict.safe_to_delete_file {
@@ -6628,6 +6754,7 @@ impl MediaManager {
             .await?
         };
         let reserved = self.movie_rss_reserved(&rep.item.id).await?;
+        let rep_empty = rep.results.is_empty();
         if let Some(best) = rep
             .results
             .into_iter()
@@ -6661,6 +6788,14 @@ impl MediaManager {
                 "info_hash": binding.info_hash,
                 "release_title": binding.release_title,
             }));
+        }
+        let deferred_all = crate::sonarr_radarr::catalog_review::search_report_deferred_all(
+            &rep.queried_indexers,
+            &rep.errors,
+            rep_empty,
+        );
+        if deferred_all {
+            return Ok(json!({ "grabbed": false, "deferred": true }));
         }
         Ok(json!({ "grabbed": false }))
     }
@@ -6742,13 +6877,14 @@ impl MediaManager {
         let active_queue: Vec<ExistingMediaSnapshot> = bindings
             .into_iter()
             .filter(|b| {
-                matches!(
-                    b.state,
-                    TransferBindingState::Snatched
-                        | TransferBindingState::Downloading
-                        | TransferBindingState::PendingUnpack
-                        | TransferBindingState::ReadyToImport
-                )
+                !b.blocklisted
+                    && matches!(
+                        b.state,
+                        TransferBindingState::Snatched
+                            | TransferBindingState::Downloading
+                            | TransferBindingState::PendingUnpack
+                            | TransferBindingState::ReadyToImport
+                    )
             })
             .map(|b| {
                 let p = parse_movie_title(&b.release_title);
@@ -7062,7 +7198,8 @@ impl MediaManager {
                             .and_then(Value::as_str)?
                             .to_string();
                         let release_title = rec
-                            .get("name")
+                            .get("releaseTitle")
+                            .or_else(|| rec.get("name"))
                             .and_then(Value::as_str)
                             .map(ToOwned::to_owned);
                         Some(ManualImportExecuteItem {
@@ -7480,23 +7617,52 @@ impl MediaManager {
                 &rename_cf_names,
                 mediainfo.as_ref(),
             );
-            let nlink = match StorageEngine::inspect_file(&f.path) {
-                Ok(id) => id.nlink,
-                Err(_) => 1,
-            };
-            let hnr_locked = f.source_info_hash.as_ref().is_some_and(|h| {
+            let inspect_res = StorageEngine::inspect_file(&f.path);
+            let mut hnr_locked = f.source_info_hash.as_ref().is_some_and(|h| {
                 bindings
                     .iter()
                     .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
             });
+            if !hnr_locked {
+                if let Some(ref h) = f.source_info_hash {
+                    if let Ok(global_b) = self.db.find_transfer_bindings_by_hash(h).await {
+                        hnr_locked = global_b.iter().any(|b| b.hnr_protected);
+                    }
+                }
+            }
+            if !hnr_locked {
+                if let Ok(ref id) = inspect_res {
+                    if let Ok(siblings) = self.db.find_sibling_hashes_by_inode(id.dev, id.ino).await
+                    {
+                        for sib_hash in siblings {
+                            if let Ok(sib_b) =
+                                self.db.find_transfer_bindings_by_hash(&sib_hash).await
+                            {
+                                if sib_b.iter().any(|b| b.hnr_protected) {
+                                    hnr_locked = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let (nlink, inspect_failed) = match inspect_res {
+                Ok(id) => (id.nlink, false),
+                Err(_) => (0, true),
+            };
             let verdict = build_safety_verdict(nlink, hnr_locked);
-            let safe_to_rename = !hnr_locked && verdict.safe_to_delete_file || nlink > 1;
+            let safe_to_rename =
+                !inspect_failed && !hnr_locked && (verdict.safe_to_delete_file || nlink > 1);
             let same_fs = match (f.path.parent(), proposed.parent()) {
                 (Some(a), Some(b)) => StorageEngine::same_filesystem(a, b).unwrap_or(false),
                 _ => false,
             };
-            let can_rename = proposed != f.path && (!hnr_locked && (nlink <= 1 || same_fs));
-            let block_reason = if hnr_locked {
+            let can_rename =
+                !inspect_failed && proposed != f.path && (!hnr_locked && (nlink <= 1 || same_fs));
+            let block_reason = if inspect_failed {
+                Some("inspect_file_failed".to_string())
+            } else if hnr_locked {
                 Some("hnr_protected".to_string())
             } else if nlink > 1 && !same_fs {
                 Some("cross_filesystem_seeding_hardlink".to_string())
@@ -8590,6 +8756,8 @@ impl MediaManager {
                     "movieFileId": deterministic_compat_id(mf_id, 500_000_000),
                     "existingPath": existing,
                     "newPath": new_path,
+                    "safeToRename": row.get("safeToRename").and_then(Value::as_bool).unwrap_or(false),
+                    "blockReason": row.get("blockReason").cloned().unwrap_or(Value::Null),
                 }))
             })
             .collect();
@@ -15084,6 +15252,7 @@ mod tests {
     }
 }
 
+#[cfg(any(test, feature = "movies"))]
 fn redact_release_candidate_json(candidate: &ReleaseCandidate) -> (String, Value) {
     let redacted_dl = redact_embedded_urls(&candidate.download_url);
     let mut candidate_json = serde_json::to_value(candidate).unwrap_or(Value::Null);

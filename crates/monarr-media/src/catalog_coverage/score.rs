@@ -132,7 +132,10 @@ mod tests {
         let db = Database::open(&dir.path().join("monarr.db"))?;
         let events = EventBus::default();
         let mgr = MediaManager::new(
-            MediaConfig::default(),
+            MediaConfig {
+                music_root: dir.path().join("music"),
+                ..Default::default()
+            },
             ImportMode::Hardlink,
             db.clone(),
             StorageEngine::new(db.clone()),

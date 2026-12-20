@@ -175,26 +175,42 @@ pub fn is_valid_qbit_api_key(raw: &str) -> bool {
 /// alphabetic/`+` suffix inside the primary version token).
 /// Must be checked *before* numeric semver parsing so strings like `v5.3.0beta1`
 /// or `v5.3.1rc1` cannot bypass strict private-tracker whitelists.
+fn is_allowed_build_suffix(rest: &str) -> bool {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let Some(inner) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+        return false;
+    };
+    !inner.is_empty()
+        && (inner.bytes().all(|b| b.is_ascii_hexdigit())
+            || matches!(inner.to_ascii_lowercase().as_str(), "32-bit" | "64-bit"))
+}
+
 pub fn is_prerelease_version(raw: &str) -> bool {
-    let token = raw
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .split([' ', '('])
-        .next()
-        .unwrap_or("");
-    if token.is_empty() {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed);
+    if stripped.is_empty() {
         return false;
     }
-    let low = token.to_ascii_lowercase();
+    let full_low = stripped.to_ascii_lowercase();
     if [
         "alpha", "beta", "rc", "dev", "git", "pre", "nightly", "snapshot", "canary",
     ]
     .iter()
-    .any(|kw| low.contains(kw))
+    .any(|kw| full_low.contains(kw))
+        || full_low.contains('+')
     {
         return true;
     }
-    if low.contains('+') || low.bytes().any(|b| b.is_ascii_alphabetic()) {
+    let split_idx = stripped.find([' ', '(']).unwrap_or(stripped.len());
+    let (token, rest) = stripped.split_at(split_idx);
+    if token.is_empty() {
+        return false;
+    }
+    let low = token.to_ascii_lowercase();
+    if low.bytes().any(|b| b.is_ascii_alphabetic()) {
         return true;
     }
     if let Some((_, suffix)) = low.split_once('-') {
@@ -202,7 +218,7 @@ pub fn is_prerelease_version(raw: &str) -> bool {
             return true;
         }
     }
-    false
+    !is_allowed_build_suffix(rest)
 }
 
 /// Returns `true` for valid qBittorrent `shareLimitsMode` values (`WebAPI >= 2.15.3`).
@@ -290,24 +306,21 @@ pub struct QbitCapabilities {
 }
 
 pub fn parse_semver_triple(raw: &str) -> Option<(u32, u32, u32)> {
-    let cleaned = raw
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .split([' ', '('])
-        .next()
-        .unwrap_or("");
-    let nums: Vec<u32> = cleaned
-        .split('.')
-        .take(3)
-        .filter_map(|p| {
-            let digits: String = p.chars().take_while(|c| c.is_ascii_digit()).collect();
-            digits.parse::<u32>().ok()
-        })
-        .collect();
-    if nums.len() < 2 {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed);
+    let cleaned = stripped.split([' ', '(']).next().unwrap_or("");
+    let parts: Vec<&str> = cleaned.split('.').collect();
+    if !(2..=3).contains(&parts.len()) {
         return None;
     }
-    Some((nums[0], nums[1], nums.get(2).copied().unwrap_or(0)))
+    let mut nums = [0u32; 3];
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        nums[idx] = part.parse::<u32>().ok()?;
+    }
+    Some((nums[0], nums[1], nums[2]))
 }
 
 /// Parse a strict stable semver triple, returning `None` if the string is a prerelease or unparseable.
@@ -1639,6 +1652,49 @@ mod tests {
         assert!(!is_valid_qbit_api_key("qbt_short"));
         assert!(!is_valid_qbit_api_key("bad_AbCdEfGhIjKlMnOpQrStUvWxYz12"));
         assert!(!is_valid_qbit_api_key("qbt_AbCdEfGhIjKlMnOpQrStUvWxYz1!"));
+    }
+
+    #[test]
+    fn cli03_rejects_prerelease_and_malformed_versions() {
+        for bad in [
+            "5.3.1 (beta)",
+            "v5.3.1 (beta)",
+            "5.3.1 rc1",
+            "5.3.1 git",
+            "5.3.1-dev",
+            "5.3.1+git1234",
+            "5.3.1 foo",
+            "5.3.1 (nightly)",
+        ] {
+            assert!(
+                is_prerelease_version(bad),
+                "{bad} must be rejected as prerelease"
+            );
+            assert!(
+                parse_strict_stable_semver(bad).is_none(),
+                "{bad} must fail strict stable semver"
+            );
+            assert!(!is_ptp_qbittorrent_version_whitelisted(bad));
+        }
+        for malformed in ["5..1", "5.1.0.99", ".5.1", "5.1.", "5", "5.1.x"] {
+            assert!(
+                parse_semver_triple(malformed).is_none(),
+                "{malformed} must fail parse_semver_triple"
+            );
+            assert!(
+                parse_strict_stable_semver(malformed).is_none(),
+                "{malformed} must fail parse_strict_stable_semver"
+            );
+            assert!(!is_ptp_qbittorrent_version_whitelisted(malformed));
+        }
+        // Legitimate Transmission commit-hash suffix remains parseable as stable.
+        assert!(!is_prerelease_version("4.0.6 (38c164933e)"));
+        assert_eq!(
+            parse_strict_stable_semver("4.0.6 (38c164933e)"),
+            Some((4, 0, 6))
+        );
+        assert_eq!(parse_strict_stable_semver("v5.3.1"), Some((5, 3, 1)));
+        assert_eq!(parse_strict_stable_semver("3.00"), Some((3, 0, 0)));
     }
 
     #[test]

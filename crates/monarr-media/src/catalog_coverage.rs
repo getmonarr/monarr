@@ -1242,7 +1242,10 @@ mod tests {
         let db = Database::open_in_memory()?;
         let events = EventBus::default();
         let mgr = MediaManager::new(
-            MediaConfig::default(),
+            MediaConfig {
+                discovery_roots: vec![std::env::temp_dir()],
+                ..Default::default()
+            },
             ImportMode::Hardlink,
             db.clone(),
             StorageEngine::new(db.clone()),
@@ -1393,7 +1396,10 @@ mod tests {
         let make_mgr = |db: &Database| -> Result<MediaManager> {
             let events = EventBus::default();
             Ok(MediaManager::new(
-                MediaConfig::default(),
+                MediaConfig {
+                    discovery_roots: vec![std::env::temp_dir()],
+                    ..Default::default()
+                },
                 ImportMode::Hardlink,
                 db.clone(),
                 StorageEngine::new(db.clone()),
@@ -1548,7 +1554,10 @@ mod tests {
         let make_mgr = |db: &Database| -> Result<MediaManager> {
             let events = EventBus::default();
             Ok(MediaManager::new(
-                MediaConfig::default(),
+                MediaConfig {
+                    discovery_roots: vec![std::env::temp_dir()],
+                    ..Default::default()
+                },
                 ImportMode::Hardlink,
                 db.clone(),
                 StorageEngine::new(db.clone()),
@@ -1657,7 +1666,10 @@ mod tests {
         let make_mgr = |db: &Database| -> Result<MediaManager> {
             let events = EventBus::default();
             Ok(MediaManager::new(
-                MediaConfig::default(),
+                MediaConfig {
+                    discovery_roots: vec![std::env::temp_dir()],
+                    ..Default::default()
+                },
                 ImportMode::Hardlink,
                 db.clone(),
                 StorageEngine::new(db.clone()),
@@ -1816,7 +1828,10 @@ mod tests {
     ) -> Result<MediaManager> {
         let events = EventBus::default();
         Ok(MediaManager::new(
-            MediaConfig::default(),
+            MediaConfig {
+                discovery_roots: vec![std::env::temp_dir()],
+                ..Default::default()
+            },
             import_mode,
             db.clone(),
             StorageEngine::new(db.clone()),

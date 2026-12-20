@@ -91,11 +91,11 @@ fn positive_u32(val: Option<i32>, label: &str) -> Result<Option<u32>> {
 fn parse_canonical_nonzero_u32(raw: &str) -> Option<u32> {
     let trimmed = raw.trim();
     let bytes = trimmed.as_bytes();
-    if bytes.is_empty() || !matches!(bytes[0], b'1'..=b'9') || !bytes.iter().all(u8::is_ascii_digit)
-    {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    trimmed.parse::<u32>().ok()
+    let val = trimmed.parse::<u32>().ok()?;
+    (val > 0).then_some(val)
 }
 
 fn parse_position_tag(raw: &str) -> Option<u32> {
@@ -171,11 +171,60 @@ fn parse_opus_track_tags(path: &Path) -> std::io::Result<Option<FlacTrackTags>> 
         return Ok(None);
     }
 
-    let (_flags1, payload1, _end1) = match read_ogg_page(next_offset) {
+    let (flags1, payload1, mut next_offset) = match read_ogg_page(next_offset) {
         Some(v) => v,
         None => return Ok(None),
     };
-    let Some(mut rest) = payload1.strip_prefix(b"OpusTags") else {
+    let mut tags_packet = payload1.to_vec();
+    let mut last_flags = flags1;
+    let mut page_end_continued = (last_flags & 0x01) != 0;
+    // Reassemble multi-page OpusTags header packets when a page finishes with a 255-byte lace.
+    // Determine continuation directly by reading the following page's header continuation flag (0x01).
+    let mut pages_read = 2usize;
+    let last_page_ended_full = |offset: usize| -> bool {
+        bytes
+            .get(offset..offset + 27)
+            .and_then(|hdr| {
+                let seg_count = usize::from(hdr[26]);
+                if seg_count == 0 {
+                    return Some(false);
+                }
+                bytes
+                    .get(offset + 27 + seg_count - 1)
+                    .map(|&last_lace| last_lace == 255)
+            })
+            .unwrap_or(false)
+    };
+    let mut prev_page_offset = {
+        let (_, _, end0) = match read_ogg_page(0) {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+        end0
+    };
+    while (last_page_ended_full(prev_page_offset) || page_end_continued)
+        && pages_read < 32
+        && next_offset < bytes.len()
+    {
+        let Some((cont_flags, cont_payload, cont_end)) = read_ogg_page(next_offset) else {
+            break;
+        };
+        if (cont_flags & 0x01) == 0 {
+            break;
+        }
+        if tags_packet.len().saturating_add(cont_payload.len())
+            > MAX_OPUS_HEADER_SCAN_BYTES as usize
+        {
+            return Ok(None);
+        }
+        tags_packet.extend_from_slice(cont_payload);
+        prev_page_offset = next_offset;
+        next_offset = cont_end;
+        last_flags = cont_flags;
+        page_end_continued = (last_flags & 0x01) != 0;
+        pages_read += 1;
+    }
+    let Some(mut rest) = tags_packet.strip_prefix(b"OpusTags") else {
         return Ok(None);
     };
 
@@ -214,13 +263,26 @@ fn parse_opus_track_tags(path: &Path) -> std::io::Result<Option<FlacTrackTags>> 
         };
         let entry_len =
             u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
-        if entry_len == 0 || entry_len > MAX_OPUS_TAG_ENTRY_BYTES {
+        if entry_len == 0 {
             return Ok(None);
         }
-        let Some(entry_raw) = rest.get(4..4 + entry_len) else {
+        let Some(entry_end) = 4usize.checked_add(entry_len) else {
             return Ok(None);
         };
-        rest = &rest[4 + entry_len..];
+        let Some(entry_raw) = rest.get(4..entry_end) else {
+            return Ok(None);
+        };
+        rest = &rest[entry_end..];
+        if entry_len > MAX_OPUS_TAG_ENTRY_BYTES {
+            // Skip oversized embedded artwork (METADATA_BLOCK_PICTURE) rather than rejecting valid files.
+            if entry_raw
+                .get(..23)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"METADATA_BLOCK_PICTURE="))
+            {
+                continue;
+            }
+            return Ok(None);
+        }
         let Ok(entry_str) = std::str::from_utf8(entry_raw) else {
             return Ok(None);
         };
@@ -380,15 +442,24 @@ pub(crate) async fn verify_audio_stream_and_tags_proof(
 
     let probe_path = source.to_path_buf();
     let download_roots = mgr.storage_download_roots();
-    let (before, report_opt, tags_opt, after) =
+    let ffprobe_bin = mgr.media_cfg().ffprobe_bin.clone();
+    let (before, mut report_opt, middle_ok, mut tags_opt, mut after) = {
+        let probe_path = probe_path.clone();
+        let download_roots = download_roots.clone();
         tokio::task::spawn_blocking(move || -> Result<_> {
-            let _permit = permit;
             let before = StorageEngine::catalog_source_identity(&probe_path, &download_roots)?;
             let report = monarr_probe::probe(&probe_path)?;
+            let middle_ok = if report.is_none() {
+                // Deferral path (e.g., cover art, >8 MiB Opus, >32 MiB MP3): verify middle frame
+                // integrity before consulting bounded ffprobe asynchronously.
+                monarr_probe::verify_audio_middle_frame(&probe_path).is_ok()
+            } else {
+                false
+            };
             let tags = match fmt {
                 AudioTrackFormat::Flac => monarr_probe::flac_track_tags(&probe_path)?,
                 AudioTrackFormat::Opus => {
-                    if report.is_some() {
+                    if report.is_some() || middle_ok {
                         parse_opus_track_tags(&probe_path)?
                     } else {
                         None
@@ -397,12 +468,42 @@ pub(crate) async fn verify_audio_stream_and_tags_proof(
                 AudioTrackFormat::Mp3 => report.as_ref().and_then(extract_mp3_track_tags),
             };
             let after = StorageEngine::catalog_source_identity(&probe_path, &download_roots)?;
-            Ok((before, report, tags, after))
+            Ok((before, report, middle_ok, tags, after))
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("{fmt_label} track proof task failed: {e}")))??
+    };
+
+    if report_opt.is_none() && middle_ok {
+        let bin = Path::new(ffprobe_bin.trim());
+        let bin_path = if bin.as_os_str().is_empty() {
+            Path::new("ffprobe")
+        } else {
+            bin
+        };
+        if let Ok(out) =
+            monarr_probe::ffprobe(bin_path, &probe_path, monarr_probe::Profile::Metadata).await
+        {
+            if out.status.success() {
+                if let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) {
+                    if fmt == AudioTrackFormat::Mp3 && tags_opt.is_none() {
+                        tags_opt = extract_mp3_track_tags(&val);
+                    }
+                    report_opt = Some(val);
+                }
+            }
+        }
+        let dl_roots = download_roots.clone();
+        let p = probe_path.clone();
+        after = tokio::task::spawn_blocking(move || {
+            StorageEngine::catalog_source_identity(&p, &dl_roots)
         })
         .await
         .map_err(|e| {
-            MonarrError::Internal(format!("{fmt_label} track proof task failed: {e}"))
+            MonarrError::Internal(format!("{fmt_label} track proof identity task failed: {e}"))
         })??;
+    }
+    drop(permit);
 
     if !initial_identity.same_revision(&before) || !before.same_revision(&after) {
         return Err(MonarrError::Policy(format!(
@@ -586,7 +687,10 @@ mod tests {
         let db = Database::open(&root_dir.join("monarr.db"))?;
         let events = EventBus::default();
         let mgr = MediaManager::new(
-            MediaConfig::default(),
+            MediaConfig {
+                discovery_roots: vec![std::env::temp_dir()],
+                ..Default::default()
+            },
             ImportMode::Hardlink,
             db.clone(),
             StorageEngine::new(db.clone()),
@@ -839,7 +943,10 @@ mod tests {
         let db = Database::open(&root_dir.join("monarr.db"))?;
         let events = EventBus::default();
         let mgr = MediaManager::new(
-            MediaConfig::default(),
+            MediaConfig {
+                discovery_roots: vec![std::env::temp_dir()],
+                ..Default::default()
+            },
             ImportMode::Hardlink,
             db.clone(),
             StorageEngine::new(db.clone()),
@@ -982,7 +1089,10 @@ mod tests {
         let db = Database::open(&root_dir.join("monarr.db"))?;
         let events = EventBus::default();
         let mgr = MediaManager::new(
-            MediaConfig::default(),
+            MediaConfig {
+                discovery_roots: vec![std::env::temp_dir()],
+                ..Default::default()
+            },
             ImportMode::Hardlink,
             db.clone(),
             StorageEngine::new(db.clone()),

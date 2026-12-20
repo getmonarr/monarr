@@ -237,8 +237,20 @@ impl TmdbClient {
         }
 
         self.limiter.acquire().await;
-        let mut url = url::Url::parse(&format!("{}/{path_clean}", self.base_url))
+        let mut url = url::Url::parse(&self.base_url)
             .map_err(|e| MonarrError::Config(format!("invalid TMDB URL: {e}")))?;
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|_| MonarrError::Config("TMDB base URL cannot be a base".into()))?;
+            segs.pop_if_empty();
+            for seg in path_clean.split('/') {
+                if seg.is_empty() || seg == "." || seg == ".." {
+                    return Err(MonarrError::Policy("invalid TMDB API path segment".into()));
+                }
+                segs.push(seg);
+            }
+        }
         {
             let mut pairs = url.query_pairs_mut();
             if !self.is_bearer_token() {
@@ -451,15 +463,32 @@ impl TmdbClient {
         Ok(out)
     }
 
+    fn validate_path_segment(raw: &str, label: &str) -> Result<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(MonarrError::Policy(format!(
+                "invalid TMDB {label} path segment"
+            )));
+        }
+        Ok(trimmed.to_string())
+    }
+
     pub async fn find_by_external_id(
         &self,
         external_id: &str,
         external_source: &str,
     ) -> Result<TmdbFindResult> {
+        let clean_id = Self::validate_path_segment(external_id, "external_id")?;
+        let clean_source = Self::validate_path_segment(external_source, "external_source")?;
         let val = self
             .get_json(
-                &format!("find/{external_id}"),
-                &[("external_source", external_source)],
+                &format!("find/{clean_id}"),
+                &[("external_source", clean_source.as_str())],
             )
             .await?;
         let movie_id = val
@@ -963,12 +992,10 @@ impl TmdbClient {
     }
 
     pub async fn list_items(&self, list_id: &str, page: u32) -> Result<TmdbListDetail> {
+        let clean_id = Self::validate_path_segment(list_id, "list_id")?;
         let page_s = page.max(1).to_string();
         let val = self
-            .get_json(
-                &format!("list/{}", list_id.trim()),
-                &[("page", page_s.as_str())],
-            )
+            .get_json(&format!("list/{clean_id}"), &[("page", page_s.as_str())])
             .await?;
         let raw_items = val
             .get("items")
@@ -1173,7 +1200,11 @@ fn parse_movie_release_dates(det: &Value) -> ParsedReleaseDates {
     let mut in_cinemas: Option<DateTime<Utc>> = None;
     let mut digital: Option<DateTime<Utc>> = None;
     let mut physical: Option<DateTime<Utc>> = None;
+    let mut us_in_cinemas: Option<DateTime<Utc>> = None;
+    let mut us_digital: Option<DateTime<Utc>> = None;
+    let mut us_physical: Option<DateTime<Utc>> = None;
     let mut cert: Option<String> = None;
+    let mut fallback_cert: Option<String> = None;
 
     for country in preferred {
         let is_us = country.get("iso_3166_1").and_then(Value::as_str) == Some("US");
@@ -1183,13 +1214,17 @@ fn parse_movie_release_dates(det: &Value) -> ParsedReleaseDates {
             .into_iter()
             .flatten()
         {
-            if cert.is_none() && is_us {
-                cert = rel
-                    .get("certification")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned);
+            let rel_cert = rel
+                .get("certification")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(c) = rel_cert {
+                if is_us && cert.is_none() {
+                    cert = Some(c.to_owned());
+                } else if fallback_cert.is_none() {
+                    fallback_cert = Some(c.to_owned());
+                }
             }
             let rtype = rel.get("type").and_then(Value::as_u64).unwrap_or(0);
             let Some(dt) = rel
@@ -1201,21 +1236,47 @@ fn parse_movie_release_dates(det: &Value) -> ParsedReleaseDates {
             };
             match rtype {
                 2 | 3 => {
+                    if is_us {
+                        us_in_cinemas = Some(us_in_cinemas.map_or(dt, |cur| cur.min(dt)));
+                    }
                     in_cinemas = Some(in_cinemas.map_or(dt, |cur| cur.min(dt)));
                 }
                 4 => {
+                    if is_us {
+                        us_digital = Some(us_digital.map_or(dt, |cur| cur.min(dt)));
+                    }
                     digital = Some(digital.map_or(dt, |cur| cur.min(dt)));
                 }
                 5 => {
+                    if is_us {
+                        us_physical = Some(us_physical.map_or(dt, |cur| cur.min(dt)));
+                    }
                     physical = Some(physical.map_or(dt, |cur| cur.min(dt)));
                 }
                 _ => {}
             }
         }
-        if in_cinemas.is_some() && digital.is_some() && physical.is_some() && cert.is_some() {
+        if is_us
+            && us_in_cinemas.is_some()
+            && us_digital.is_some()
+            && us_physical.is_some()
+            && cert.is_some()
+        {
+            break;
+        }
+        if in_cinemas.is_some()
+            && digital.is_some()
+            && physical.is_some()
+            && (cert.is_some() || fallback_cert.is_some())
+        {
             break;
         }
     }
+
+    let mut in_cinemas = us_in_cinemas.or(in_cinemas);
+    let digital = us_digital.or(digital);
+    let physical = us_physical.or(physical);
+    let cert = cert.or(fallback_cert);
 
     if in_cinemas.is_none() {
         in_cinemas = det

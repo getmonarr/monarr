@@ -151,6 +151,8 @@ struct Publication {
     reader_pages: Option<Vec<VerifiedReaderPage>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reader_comic_info: Option<ComicInfoIdentity>,
+    #[serde(default)]
+    pilot: bool,
 }
 
 #[derive(Clone)]
@@ -196,7 +198,11 @@ impl Publication {
     }
 
     fn check_set(&self, roots: &Roots) -> Result<()> {
-        if matches!(self.kind, MediaKind::Tv | MediaKind::Movie) {
+        if self.pilot {
+            if !self.companions.is_empty() {
+                return Err(conflict());
+            }
+        } else if matches!(self.kind, MediaKind::Tv | MediaKind::Movie) {
             let mut paths = sidecars(&self.video.source, &self.video.destination)?;
             // A renamed stem can extend its old name in the same directory.
             paths.retain(|(path, _)| !self.companions.iter().any(|f| f.destination == *path));
@@ -447,10 +453,8 @@ impl MediaManager {
             .iter()
             .filter(|sb| {
                 let p = Path::new(&sb.relative_path);
-                let lower = sb.relative_path.to_ascii_lowercase();
                 monarr_db::CatalogCoverage::accepts(item.kind, p)
-                    && !lower.contains("sample")
-                    && !lower.contains("trailer")
+                    && !crate::is_sample_or_trailer_extra_path(p)
             })
             .collect();
         if !accepted_slots.is_empty()
@@ -1258,6 +1262,7 @@ impl MediaManager {
                             node_ids,
                             reader_pages: None,
                             reader_comic_info: None,
+                            pilot,
                         },
                         staged_digest,
                     ))
@@ -1379,9 +1384,10 @@ impl MediaManager {
             crate::usenet_tests::publication_checkpoint("committed");
             intent.committed = true;
         }
-        if !rename && intent.file.source_info_hash.is_none() {
-            // Manual moves need a retryable source through the later mapping
-            // and coverage writes. The caller releases it only after success.
+        let defer_transfer_finish = intent.file.source_info_hash.is_some()
+            && crate::DEFER_TRANSFER_FINISH.try_with(|()| ()).is_ok();
+        if (!rename && intent.file.source_info_hash.is_none()) || defer_transfer_finish {
+            // Keep receipts alive through the caller's mapping/details/node/slot writes.
             self.verify_publication_owner_with_proof(&intent, validated_proof.as_ref())
                 .await?;
         } else {
@@ -1418,6 +1424,31 @@ impl MediaManager {
             || receipt.kind != item.kind
             || receipt.mode
                 != self.effective_import_mode(source, receipt.file.source_info_hash.as_deref())
+        {
+            return Err(conflict());
+        }
+        self.finish_publication(key, &receipt, self.publication_roots(item.kind, false))
+            .await
+    }
+
+    pub(crate) async fn finish_transfer_import(
+        &self,
+        item: &CatalogItem,
+        info_hash: &str,
+        source: &Path,
+        id: &str,
+    ) -> Result<()> {
+        let key = import_key(&item.id, Some(info_hash), source);
+        let Some(receipt) = self.publication(&key).await? else {
+            return Ok(());
+        };
+        if !receipt.committed
+            || receipt.rename
+            || receipt.file.id != id
+            || receipt.file.catalog_item_id != item.id
+            || receipt.video.source != source
+            || receipt.root != item.root_path
+            || receipt.kind != item.kind
         {
             return Err(conflict());
         }
@@ -1684,6 +1715,7 @@ mod tests {
             rename: false,
             retire: false,
             committed: false,
+            pilot: false,
             node_ids: None,
             reader_pages: None,
             reader_comic_info: None,
@@ -2899,6 +2931,7 @@ mod tests {
             rename: false,
             retire: false,
             committed: false,
+            pilot: false,
             node_ids: Some(vec![node_id.clone()]),
             reader_pages: None,
             reader_comic_info: None,
@@ -3045,6 +3078,7 @@ mod tests {
             rename: false,
             retire: false,
             committed: false,
+            pilot: false,
             node_ids: Some(vec![node_id.clone()]),
             reader_pages: None,
             reader_comic_info: None,
@@ -3210,6 +3244,7 @@ mod tests {
             rename: false,
             retire: false,
             committed: false,
+            pilot: false,
             node_ids: Some(vec![node_clean.clone()]),
             reader_pages: None,
             reader_comic_info: None,
@@ -3745,6 +3780,7 @@ mod tests {
             rename: false,
             retire: false,
             committed: false,
+            pilot: false,
             node_ids: Some(vec![node_id.clone()]),
             reader_pages: Some(vec![VerifiedReaderPage {
                 page_index: 1,
@@ -4030,6 +4066,7 @@ mod tests {
             rename: false,
             retire: false,
             committed: false,
+            pilot: false,
             node_ids: Some(vec![node_id.clone()]),
             reader_pages: Some(vec![VerifiedReaderPage {
                 page_index: 1,

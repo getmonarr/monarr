@@ -177,7 +177,7 @@ pub(super) fn metadata(head: &[u8], file_len: u64) -> Option<Value> {
         if len > file_len.checked_sub((head.len() - data.len()) as u64)? {
             return None;
         }
-        data = &data[..data.len().min(usize::try_from(len).ok()?)];
+        data = &data[..len.min(data.len() as u64) as usize];
     }
     let mut report = json!({ "format": { "format_name": "matroska,webm" } });
     let mut streams = Vec::new();
