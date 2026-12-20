@@ -379,7 +379,7 @@
 .series-caption-fields {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) minmax(6.5rem, .45fr);
-  gap: var(--space-3, .75rem);
+  gap: .75rem;
   align-items: end;
 }
 .series-caption-fields > * { min-width: 0; }

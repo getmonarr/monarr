@@ -293,6 +293,9 @@
   .queue-main[data-x-left="1"] .vscroll-table :is(th,td)[data-col=name] {
     box-shadow:4px 0 8px -2px oklch(0 0 0 / 0.28), 1px 0 var(--border);
   }
+  :root[data-theme="light"] .queue-main[data-x-left="1"] .vscroll-table :is(th,td)[data-col=name] {
+    box-shadow:4px 0 8px -2px oklch(0.2 0.02 252 / 0.14), 1px 0 var(--border);
+  }
   .vscroll-table :is(th:first-child,th[data-col=name]) { z-index:3; }
   .vscroll-table th:first-child { z-index:4; }
   .vscroll-table tr.clickable { background:var(--bg-surface); }
@@ -393,7 +396,7 @@
     width:20px;
     height:20px;
     border-radius:4px;
-    border:1.5px solid var(--border-strong);
+    border:1.5px solid var(--border-control);
     background:var(--bg-inset);
     box-sizing:border-box;
   }

@@ -1031,7 +1031,7 @@
         mode: 'live', proj: '3d', routeMode: 'fiber', backendFilter: 'all', dirFilter: 'all', hashFilter: '', cumLens: 'net', historyRange: '24h',
         layers: { subseaCables: true, overlandCables: true, satellites: true, homeStarlink: false, borders: true, geoLabels: true, pulses: true, ripples: true, idleTethers: true, clusters: true, terminator: true, labels: true },
         privacyMask: document.documentElement?.dataset?.incognito === 'true',
-        _armedBanToken: null, _armedBanTimer: 0, autoOrbit: false,
+        _armedBanToken: null, _armedBanTimer: 0, _armedWan: false, autoOrbit: false,
         reducedMotion: Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches),
         dropPinMode: false, homeDraft: false, _initialHomeSnapped: false, _homeFarSide: null,
         _searchDebounce: 0, _liveUiTimer: 0, _liveNeedsFullSync: false,
@@ -1050,6 +1050,7 @@
         this._incognitoObserver = new MutationObserver(() => this.setPrivacyMask(document.documentElement.dataset.incognito === 'true'));
         this._incognitoObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-incognito'] });
       }
+      window.matchMedia?.('(prefers-reduced-motion: reduce)')?.addEventListener?.('change', (e) => { this.reducedMotion = e.matches; this._markDirty(); });
     }
 
     _markDirty() {
@@ -1089,12 +1090,7 @@
     }
 
     _authHeader() {
-      const tok =
-        localStorage.getItem('monarr_token') ||
-        sessionStorage.getItem('monarr_token') ||
-        localStorage.getItem('monarr_bearer') ||
-        sessionStorage.getItem('monarr_bearer') ||
-        '';
+      const tok = this._readToken();
       return tok ? { Authorization: 'Bearer ' + tok } : {};
     }
 
@@ -1159,6 +1155,11 @@
         try { this._stageObserver.disconnect(); } catch (_) {}
         this._stageObserver = null;
       }
+      this._domAc?.abort();
+      this._domAc = null;
+      this._lastDpr = 0;
+      this._armedWan = false;
+      clearTimeout(this._armedWanT);
       this._unbindGlContextListeners();
       if (this.glRenderer) {
         this.glRenderer.destroy();
@@ -1421,7 +1422,7 @@
       const overlay = $id('globe-label-canvas');
       if (!host) return;
       const rect = this._getStageRect();
-      const dpr = getDpr(), w = Math.max(1, Math.floor(rect.width * dpr)), h = Math.max(1, Math.floor(rect.height * dpr));
+      const dpr = (this._lastDpr = getDpr()), w = Math.max(1, Math.floor(rect.width * dpr)), h = Math.max(1, Math.floor(rect.height * dpr));
       for (const c of [glCanvas, c2dCanvas, overlay]) {
         if (c && (c.width !== w || c.height !== h)) {
           c.width = w;
@@ -1432,6 +1433,8 @@
     }
 
     _bindDom() {
+      this._domAc?.abort();
+      const o = { signal: (this._domAc = new AbortController()).signal };
       const section = $id('tab-globe');
       this._boundSection = section || null;
       if (section) {
@@ -1466,29 +1469,29 @@
             if (d[k]) return this[m](d[k]);
           }
           if (d.gaction && gActs[d.gaction]) gActs[d.gaction]();
-        });
+        }, o);
         $on(section, 'change', (ev) => {
           const cb = ev.target?.closest?.('[data-glayer]');
           if (cb && section.contains(cb)) this.toggleLayer(cb.dataset.glayer);
-        });
-        $on($id('globe-torrent-select'), 'change', (e) => this.setFilterHash(e.target.value));
-        $on($id('globe-replay-slider'), 'input', (e) => this.scrubReplay(e.target.value));
-        $on($id('globe-tl-slider'), 'input', (e) => this.scrubTimelapse(e.target.value));
+        }, o);
+        $on($id('globe-torrent-select'), 'change', (e) => this.setFilterHash(e.target.value), o);
+        $on($id('globe-replay-slider'), 'input', (e) => this.scrubReplay(e.target.value), o);
+        $on($id('globe-tl-slider'), 'input', (e) => this.scrubTimelapse(e.target.value), o);
         $on($id('globe-location'), 'input', (e) => {
           if (e.target.id !== 'globe-home-search') {
             this.homeDraft = true;
             this._clearSearch();
           }
-        });
+        }, o);
         const hsIn = $id('globe-home-search');
         if (hsIn) {
           $on(hsIn, 'input', () => {
             clearTimeout(this._searchDebounce);
             this.searchHomeLocation(false);
-          });
+          }, o);
           $on(hsIn, 'keydown', (e) => {
             if (e.key === 'Enter') { e.preventDefault(); this.searchHomeLocation(true); }
-          });
+          }, o);
         }
       }
 
@@ -1519,7 +1522,7 @@
           this.camera.cancel();
           stage.style.cursor = 'grabbing';
           stage.setPointerCapture(e.pointerId);
-        });
+        }, o);
 
         stage.addEventListener('pointermove', (e) => {
           const rect = this._getStageRect();
@@ -1550,18 +1553,20 @@
               });
             }
           }
-        });
+        }, o);
 
-        stage.addEventListener('pointerup', (e) => {
+        const endDrag = (e, click) => {
           if (!dragging) return;
           dragging = false;
           stage.style.cursor = 'grab';
           try { stage.releasePointerCapture(e.pointerId); } catch (_) {}
-          if (!moved) {
+          if (click && !moved) {
             const rect = this._getStageRect();
             this._handleClick(e.clientX - rect.left, e.clientY - rect.top);
           }
-        });
+        };
+        stage.addEventListener('pointerup', (e) => endDrag(e, true), o);
+        stage.addEventListener('pointercancel', (e) => endDrag(e, false), o);
 
         stage.addEventListener('wheel', (e) => {
           if (e.target.closest('.globe-drawer, .globe-table-drawer, .globe-popover')) return;
@@ -1571,7 +1576,7 @@
             this._syncCamera();
             this._markDirty();
           }
-        }, { passive: false });
+        }, { passive: false, signal: o.signal });
       }
 
       if (!this._globalListenersBound) {
@@ -1941,7 +1946,16 @@
 
     async resetHomeToWan() {
       const field = $id('globe-location');
-      if (this.privacyMask || field.disabled || !window.confirm('Look up the server’s approximate city once? An external service will see its public IP address. Your pin stays unchanged until you save.')) return;
+      if (this.privacyMask || field.disabled) return;
+      if (!this._armedWan) {
+        this._armedWan = true;
+        $txt('globe-home-feedback', 'External lookup sees server IP. Click Use WAN again within 4s to confirm.');
+        clearTimeout(this._armedWanT);
+        this._armedWanT = setTimeout(() => { this._armedWan = false; }, 4000);
+        return;
+      }
+      this._armedWan = false;
+      clearTimeout(this._armedWanT);
       field.disabled = true;
       $txt('globe-home-feedback', 'Locating the server…');
       try {
@@ -2047,13 +2061,12 @@
     }
 
     _readToken() {
-      return (
-        localStorage.getItem('monarr_token') ||
-        sessionStorage.getItem('monarr_token') ||
-        localStorage.getItem('monarr_bearer') ||
-        sessionStorage.getItem('monarr_bearer') ||
-        ''
-      );
+      for (const s of ['localStorage', 'sessionStorage']) {
+        for (const k of ['monarr_token', 'monarr_bearer']) {
+          try { const v = window[s]?.getItem(k); if (v) return v; } catch (_) {}
+        }
+      }
+      return '';
     }
 
     async _mintWsTicket(tok) {
@@ -2553,14 +2566,16 @@
         this.camera.advance(now, this.autoOrbit && !this.reducedMotion && !this.selectedKey);
       if (cameraMoved) this._syncCamera();
 
-      const pal = themePalette(), use2D = this._is2d();
+      if (getDpr() !== this._lastDpr) this._resize();
+      const pal = themePalette(), use2D = this._is2d(), themeChanged = pal.light !== this._lastThemeLight;
       const termBucket = this.layers.terminator ? Math.floor(Date.now() / 15000) : -1;
       const hasRipples = Boolean(this.layers.ripples && this.ripples.length);
       const hasPulses = Boolean(this.layers.pulses && !this.reducedMotion && this._hasActivePulses);
       const hasSats = Boolean(this.layers.satellites && !this.reducedMotion);
-      if (this.proj === '3d' && !use2D && !this._dirty && !cameraMoved && !tlStepped && !hasRipples && !hasPulses && !hasSats && pal.light === this._lastThemeLight && termBucket === this._lastTermBucket) return;
+      if (this.proj === '3d' && !use2D && !this._dirty && !cameraMoved && !tlStepped && !hasRipples && !hasPulses && !hasSats && !themeChanged && termBucket === this._lastTermBucket) return;
 
       this._lastThemeLight = pal.light;
+      if (themeChanged && this.mode === 'timelapse') this._drawSparkline();
       this._lastTermBucket = termBucket;
       this._dirty = false;
 
@@ -2843,8 +2858,8 @@
       }
 
       for (const { it, p } of peerDraws) {
-        const text = this.privacyMask && !it.isCluster
-          ? (it.peer?.country_code || 'Region')
+        const text = this.privacyMask
+          ? (it.isCluster ? `${it.peers?.[0]?.country_code || 'Region'} (${it.count})` : (it.peer?.country_code || 'Region'))
           : it.area_label;
         const activeBorder = (it.key === this.selectedKey || it.key === this.hoverKey) ? it.colorHex : borderCol;
         this._drawPillLabel(ctx, text, p.x, p.y, bgFill, activeBorder, textCol);
@@ -2906,9 +2921,9 @@
         }
       }
       tip.textContent = lines.join('\n');
-      tip.style.left = Math.min(window.innerWidth - 270, clientX + 14) + 'px';
-      tip.style.top = Math.min(window.innerHeight - 120, clientY + 14) + 'px';
       tip.classList.remove('hidden');
+      tip.style.left = Math.max(8, Math.min(window.innerWidth - (tip.offsetWidth || 270) - 8, clientX + 14)) + 'px';
+      tip.style.top = Math.max(8, Math.min(window.innerHeight - (tip.offsetHeight || 120) - 8, clientY + 14)) + 'px';
     }
 
     _handleClick(cssX, cssY) {
@@ -2963,8 +2978,7 @@
       if (it.isCluster) {
         addRow('Aggregate Download', fmtRate(it.dl_bps));
         addRow('Aggregate Upload', fmtRate(it.ul_bps));
-        const list = $el('div', 'view-stack');
-        list.style.cssText = 'gap:6px;margin-top:8px';
+        const list = $el('div', 'stack g-6 mt-8');
         for (const p of it.peers.slice(0, 12)) {
           const netVal = p.network_label ? (this.privacyMask ? 'Masked ASN' : p.network_label) : '';
           const btn = $el('button', 'btn sm', `${p.client || backendNiceName(p.backend)}${netVal ? ' · ' + netVal : ''} · ↓${fmtRate(p.dl_bps)} ↑${fmtRate(p.ul_bps)}`);
@@ -2999,7 +3013,7 @@
           const capList = (arr, empty) => arr.length ? arr.slice(0, 4).join(' → ') + (arr.length > 4 ? ` (+${arr.length - 4})` : '') : empty;
           addRow('Est. Fiber Path', `${route.totalKm.toLocaleString()} km (${route.subseaKm.toLocaleString()} km subsea · ${route.overlandKm.toLocaleString()} km overland)`);
           addRow('Subsea Cables', capList(route.cables || [], 'Overland Backbone'));
-          if ((route.landings || []).length > 0) addRow('Cable Landings', capList(route.landings, ''));
+          if (!this.privacyMask && (route.landings || []).length > 0) addRow('Cable Landings', capList(route.landings, ''));
           if (this.layers.satellites && (it.isStarlink || (it.peer && StarlinkShell.isStarlinkNetwork(it.peer.network_label)) || this.layers.homeStarlink)) {
             addRow('Satellite Hop', 'Starlink LEO (53° shell · AS14593)');
           }
@@ -3090,15 +3104,15 @@
       for (const b of buckets) {
         maxVal = Math.max(maxVal, b.total_in || 0, b.total_out || 0);
       }
-      const barW = Math.max(2, w / buckets.length);
+      const pal = themePalette(), barW = Math.max(2, w / buckets.length);
       for (let i = 0; i < buckets.length; i++) {
         const b = buckets[i];
         const x = (i / buckets.length) * w;
         const hIn = ((b.total_in || 0) / maxVal) * (h * 0.48);
         const hOut = ((b.total_out || 0) / maxVal) * (h * 0.48);
-        ctx.fillStyle = i === this.tlIndex ? '#ffffff' : 'rgba(56, 189, 248, 0.80)';
+        ctx.fillStyle = i === this.tlIndex ? (pal.light ? '#0f172a' : '#fff') : pal.inbound;
         ctx.fillRect(x, h * 0.5 - hIn, barW - 0.5, hIn);
-        ctx.fillStyle = i === this.tlIndex ? '#fde68a' : 'rgba(245, 158, 11, 0.80)';
+        ctx.fillStyle = i === this.tlIndex ? (pal.light ? '#92400e' : '#fde68a') : pal.outbound;
         ctx.fillRect(x, h * 0.5, barW - 0.5, hOut);
       }
     }
@@ -3141,11 +3155,11 @@
           for (const inst of qbitInstances) {
             const key = inst.instance_id.trim().toLowerCase();
             if (existingKeys.has(key)) continue;
-            const btn = $el('button', 'seg-btn');
+            const btn = $el('button', 'globe-seg-btn');
             btn.type = 'button';
             btn.dataset.gbackend = key; btn.dataset.gdyn = '1';
             btn.setAttribute('role', 'tab'); btn.setAttribute('aria-selected', 'false');
-            const cnt = $el('span', 'globe-pill-count', '0'); cnt.dataset.gcount = key;
+            const cnt = $el('span', 'globe-seg-count', '0'); cnt.dataset.gcount = key;
             btn.append($el('span', 'globe-dot idle'), $el('span', '', inst.label || inst.instance_id), cnt);
             seg.appendChild(btn);
             existingKeys.add(key);

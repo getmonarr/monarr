@@ -127,9 +127,9 @@
   color: var(--accent-fg);
 }
 
-.globe-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ink-3); }
-.globe-dot.ok { background: var(--ok); }
-.globe-dot.bad { background: var(--danger); }
+.globe-dot { width: 7px; height: 7px; border-radius: 50%; background: transparent; border: 1.5px solid var(--ink-3); box-sizing: border-box; }
+.globe-dot.ok { background: var(--ok); border-color: var(--ok); }
+.globe-dot.bad { background: var(--danger); border-color: var(--danger); border-radius: 1px; transform: rotate(45deg); }
 .globe-seg-count {
   font-size: 11px;
   padding: 1px 6px;

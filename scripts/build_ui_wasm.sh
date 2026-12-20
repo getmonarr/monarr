@@ -146,7 +146,15 @@ D.addEventListener('click', async e => {
     else if (k === 'workflow') await (await import('/assets/monarr-workflows.js?v=__WORKFLOWS_V__')).openWorkflow(d);
     else await (await import('/assets/monarr-backlog.js?v=__BACKLOG_V__')).openBacklog(d);
   } catch (err) {
-    alert('Could not open ' + k + ': ' + err.message);
+    const msg = 'Could not open ' + k + ': ' + err.message;
+    if (window.monarrGlobeNotice) window.monarrGlobeNotice('danger', msg);
+    else {
+      const s = Q('.toast-stack') || M('div', 'toast-stack'), t = M('div', 'toast danger', msg);
+      t.setAttribute('role', 'alert');
+      s.append(t);
+      if (!s.isConnected) D.body.append(s);
+      setTimeout(() => t.remove(), 5000);
+    }
   }
 }, true);
 
@@ -176,20 +184,21 @@ D.addEventListener('click', async e => {
     const tools = M('nav', 'flex wrap g-6');
     tools.setAttribute('aria-label', 'More tools');
     nav.append(M('summary', '', 'More tools'), tools);
-    const pills = 'requests,Requests,|usenet,Usenet,/pipeline|media,Media Files,/library|music,Music,|offline-import,Offline Import,/transition|indexers,Indexers,/settings'
+    const pills = 'requests,Requests,|usenet,Usenet,/pipeline|media,Media Files,/library|music,Music,|offline-import,Offline Import,/settings/transition|indexers,Indexers,/settings/indexers'
       .split('|')
       .map(s => {
         const [k, l, p] = s.split(','), b = M('button', C, l);
         b.type = 'button';
         b.dataset.workflow = k;
         tools.append(b);
-        return [b, p || '/' + k];
+        return [b, k, p || '/' + k];
       });
+    const hit = (p, k, x) => p === x || (k === 'usenet' ? p.startsWith('/pipeline/usenet') : k === 'offline-import' ? p === '/transition' || p.startsWith(x + '/') : k === 'indexers' ? p === '/settings' || p.startsWith(x + '/') : p.startsWith(x + '/'));
     const sync = () => {
       const p = location.pathname || '', show = !Q('.auth-gate') && !!Q('.app-shell') && !p.startsWith('/globe') && !Q('#tab-globe,.mass-bar,.confirm-layer');
       nav.hidden = !show;
       nav.style.display = show ? '' : 'none';
-      for (const [b, x] of pills) b.className = p === x ? C + ' primary' : C;
+      for (const [b, k, x] of pills) b.className = hit(p, k, x) ? C + ' primary' : C;
     };
     D.body.append(nav);
     sync();

@@ -901,6 +901,16 @@
   .tab-btn {
     flex: 1 1 auto;
   }
+}
+
+@media (max-width: 900px), (pointer: coarse) {
+  .preset-btn,
+  .feature-chip,
+  .tab-btn,
+  .hero-cmd-tab {
+    min-height: 44px;
+    min-width: 44px;
+  }
 
   .footer-links a {
     min-height: 44px;

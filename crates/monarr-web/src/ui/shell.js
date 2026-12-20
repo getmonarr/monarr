@@ -59,6 +59,7 @@ function syncNoticeSpace() {
 }
 function syncFocus() {
   syncNoticeSpace();
+  if (Q('.auth-gate')) D.querySelectorAll('dialog[open]').forEach(d => d.close());
   // Native dialogs manage their own focus and may be mounted outside #app.
   if (Q('dialog[open]')) return;
   const changed = route !== location.pathname;
@@ -134,6 +135,10 @@ D.addEventListener('keydown', e => {
   if (e.key === 'Escape' && e.target.matches?.('.show-tags input')) return e.preventDefault();
   if (e.target.matches?.('input,textarea,select') && e.key !== 'Escape' && e.key !== 'Tab'
     && !e.metaKey && !e.ctrlKey) return;
+  const key = e.key.toLowerCase();
+  if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && key === 'i') return;
+  if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && key === 'k'
+    && (layer.matches('.cmd-palette,#cmd-palette') || layer.querySelector('.cmd-palette,#cmd-palette,.cmd-input,#command-list'))) return;
   e.stopImmediatePropagation();
   if (e.defaultPrevented || e.isComposing) return;
   if (e.key === 'Escape') {
@@ -161,8 +166,12 @@ new MutationObserver(syncFocus).observe(Q('#app'), {
 // Recheck on boot so even an offline reload stays locked until revocation.
 addEventListener('storage', e => {
   if (e.key === 'monarr_logout_pending' && e.newValue === '1') {
-    sessionStorage.removeItem('monarr_token');
-    sessionStorage.removeItem('monarr_bearer');
+    try {
+      sessionStorage.removeItem('monarr_token');
+      sessionStorage.removeItem('monarr_bearer');
+      localStorage.removeItem('monarr_token');
+      localStorage.removeItem('monarr_bearer');
+    } catch (_) {}
     location.reload();
   }
 });

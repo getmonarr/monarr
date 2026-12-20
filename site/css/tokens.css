@@ -28,7 +28,7 @@
   /* Ink Hierarchy (WCAG AA/AAA verified against --bg-canvas & --bg-surface) */
   --ink-1: oklch(0.955 0.006 250);
   --ink-2: oklch(0.815 0.012 250);
-  --ink-3: oklch(0.655 0.014 250);
+  --ink-3: oklch(0.72 0.016 250);
   --ink-on-accent: oklch(0.14 0.02 230);
 
   /* Brand & Semantic Accents */
@@ -131,7 +131,7 @@
 
   --ink-1: oklch(0.205 0.018 252);
   --ink-2: oklch(0.36 0.018 252);
-  --ink-3: oklch(0.51 0.016 252);
+  --ink-3: oklch(0.42 0.016 252);
   --ink-on-accent: oklch(0.99 0.004 220);
 
   --accent: oklch(0.51 0.16 226);

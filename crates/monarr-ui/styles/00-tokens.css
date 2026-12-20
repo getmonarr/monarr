@@ -23,6 +23,9 @@
   --border-subtle: oklch(0.265 0.014 252);
   --border: oklch(0.315 0.015 252);
   --border-strong: oklch(0.41 0.018 252);
+  --border-control: oklch(0.52 0.018 252);
+  --surface-2: var(--bg-elevated);
+  --bg-2: var(--bg-elevated);
 
   /* Ink Hierarchy (WCAG AA/AAA verified against --bg-surface) */
   --ink-1: oklch(0.955 0.006 250);
@@ -51,6 +54,8 @@
   --warn-bg: oklch(0.78 0.165 75 / 0.15);
   --warn-border: oklch(0.78 0.165 75 / 0.45);
   --warn-fg: oklch(0.86 0.14 78);
+  --warn-solid-bg: var(--warn);
+  --warn-solid-ink: var(--ink-on-accent);
 
   --danger: oklch(0.66 0.21 24);
   --danger-bg: oklch(0.66 0.21 24 / 0.16);
@@ -143,6 +148,7 @@
   --border-subtle: oklch(0.91 0.007 248);
   --border: oklch(0.855 0.01 248);
   --border-strong: oklch(0.74 0.014 248);
+  --border-control: oklch(0.60 0.016 248);
 
   --ink-1: oklch(0.205 0.018 252);
   --ink-2: oklch(0.36 0.018 252);
@@ -169,6 +175,8 @@
   --warn-bg: oklch(0.68 0.17 72 / 0.14);
   --warn-border: oklch(0.62 0.165 68 / 0.42);
   --warn-fg: oklch(0.45 0.14 62);
+  --warn-solid-bg: oklch(0.50 0.15 62);
+  --warn-solid-ink: oklch(0.99 0.004 220);
 
   --danger: oklch(0.53 0.21 25);
   --danger-bg: oklch(0.53 0.21 25 / 0.11);
@@ -207,22 +215,22 @@
 }
 
 /* Global Incognito / Screenshot Privacy Mask */
-:root[data-incognito="true"] .sensitive-text {
+:root[data-incognito="true"] :is(.sensitive-text,pre,.modal-head :is(h2,h3,.card-sub),.drawer-head :is(h2,h3,.card-sub),.toast-stack .toast>.flex) {
   filter: blur(7px);
   user-select: none;
   transition: filter 0.15s ease;
 }
-:root[data-incognito="true"] .sensitive-text:hover {
+:root[data-incognito="true"] :is(.sensitive-text,pre,.modal-head :is(h2,h3,.card-sub),.drawer-head :is(h2,h3,.card-sub),.toast-stack .toast>.flex):hover {
   filter: blur(0px);
   transition: filter 0.15s ease 0.2s;
 }
 
-/* Poster art can spell out the title even while its caption is masked. */
-:root[data-incognito="true"] .poster-card :is(.poster-art img,.poster-fallback,.poster-title) {
+/* Poster art and media previews can spell out the title even while captions are masked. */
+:root[data-incognito="true"] :is(.poster-card :is(.poster-art img,.poster-fallback,.poster-title),.req-detail-hero img,.req-detail-poster,.radar-card-poster,.cal-insp-thumb,.item-thumb,.thumb-sm,.thumb-sm-ph,.yt-search-thumb,.yt-channel-banner,.yt-channel-avatar,.pipeline-video-thumb,.overlay-thumb,.artwork-preview img,.cal-premiere-poster) {
   filter:blur(14px);
   transition:filter .15s ease;
 }
-:root[data-incognito="true"] .poster-card :is(.poster-art img,.poster-fallback,.poster-title):hover {
+:root[data-incognito="true"] :is(.poster-card :is(.poster-art img,.poster-fallback,.poster-title),.req-detail-hero img,.req-detail-poster,.radar-card-poster,.cal-insp-thumb,.item-thumb,.thumb-sm,.thumb-sm-ph,.yt-search-thumb,.yt-channel-banner,.yt-channel-avatar,.pipeline-video-thumb,.overlay-thumb,.artwork-preview img,.cal-premiere-poster):hover {
   filter:none;
   transition-delay:.2s;
 }

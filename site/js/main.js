@@ -96,6 +96,9 @@
     if (saved === 'light' || saved === 'dark') {
       return saved;
     }
+    if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
+      return 'light';
+    }
     const attr = document.documentElement.dataset.theme;
     return attr === 'light' ? 'light' : 'dark';
   }
@@ -132,6 +135,8 @@
     const opts = options || {};
     const normalized = theme === 'light' ? 'light' : 'dark';
     document.documentElement.dataset.theme = normalized;
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) metaTheme.setAttribute('content', normalized === 'light' ? '#f3f5f8' : '#070a0f');
     syncThemeControls(normalized);
 
     if (opts.persist) {

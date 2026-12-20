@@ -128,8 +128,49 @@ function makeDatalist(id, values) {
   return dl;
 }
 
+function armBtn(className, label, armedLabel, onConfirm, attrs = {}) {
+  let armed = false;
+  let timer = 0;
+  const reset = () => {
+    armed = false;
+    clearTimeout(timer);
+    timer = 0;
+    b.textContent = label;
+    b.setAttribute('aria-pressed', 'false');
+  };
+  const b = btn(className, label, () => {
+    if (!armed) {
+      armed = true;
+      b.textContent = armedLabel;
+      b.setAttribute('aria-pressed', 'true');
+      timer = setTimeout(reset, 4000);
+      return;
+    }
+    reset();
+    return onConfirm();
+  }, {'aria-pressed': 'false', ...attrs});
+  return b;
+}
+
+function inlineConfirm(host, message) {
+  return new Promise(resolve => {
+    if (!host?.isConnected) return resolve(false);
+    host.querySelector?.('.wf-inline-confirm')?.remove?.();
+    const bar = el('div', 'banner warn wf-inline-confirm');
+    bar.setAttribute('role', 'alert');
+    const done = val => { bar.remove(); resolve(val); };
+    const acts = el('div', 'flex g-6');
+    acts.append(
+      btn('btn xs warning', 'Confirm', () => done(true)),
+      btn('btn xs ghost', 'Cancel', () => done(false)),
+    );
+    bar.append(el('span', 'fs-sm sensitive-text', message), acts);
+    host.prepend(bar);
+  });
+}
+
 function checkboxField(labelText, checked = false, name) {
-  const wrap = el('label', 'flex g-6');
+  const wrap = el('label', 'check-row');
   const inp = el('input', '');
   inp.type = 'checkbox';
   if (name) inp.name = name;
@@ -391,11 +432,13 @@ const WORKFLOW_META = {
 // tree and cannot reload the active tab or replace its status.
 function workflowTabs(container, tabs, dataset, report, render) {
   const nav = el('div', 'segmented');
+  nav.setAttribute('role', 'tablist');
   const host = el('div', 'stack g-8');
   function select(active) {
     for (const child of nav.children) {
-      child.classList.toggle('active', child.dataset.tab === active);
-      child.setAttribute('aria-pressed', String(child.dataset.tab === active));
+      const on = child.dataset.tab === active;
+      child.classList.toggle('active', on);
+      child.setAttribute('aria-selected', String(on));
     }
     const pane = el('div', 'stack g-8');
     host.replaceChildren(pane);
@@ -405,7 +448,7 @@ function workflowTabs(container, tabs, dataset, report, render) {
     return render(active, pane, status, reload).catch(err => status('danger', err.message));
   }
   for (const [key, label] of tabs) {
-    nav.append(btn('seg-btn', label, () => { select(key); }, {'data-tab': key}));
+    nav.append(btn('seg-btn', label, () => { select(key); }, {'data-tab': key, role: 'tab', 'aria-selected': 'false'}));
   }
   container.append(nav, host);
   select(tabs.some(([key]) => key === dataset.tab) ? dataset.tab : tabs[0][0]);
@@ -465,7 +508,7 @@ function renderRequestsWorkflow(container, setStatus, dataset = {}) {
           const mediaType = it.mediaType || it.media_type || it.kind;
           const lbl = (it.title || 'TMDB #' + id) + ' · ' + (mediaType || 'media')
             + (it.auto_request || it.autoRequest ? ' · auto-request' : '');
-          row.append(el('span', 'fs-sm', lbl));
+          row.append(el('span', 'fs-sm sensitive-text', lbl));
           if (id) {
             row.append(btn('btn xs danger', 'Remove', async () => {
               try {
@@ -525,6 +568,7 @@ function renderRequestsWorkflow(container, setStatus, dataset = {}) {
         }
 
         const reqSelect = inputField('Selected Request', {name: 'request_select', select: true, options: reqOptions});
+        reqSelect.inp.classList.toggle('sensitive-text', true);
         const revHint = el('div', 'field-hint mono', 'Select a request to edit.');
         const quality = inputField('Quality Profile', {name: 'quality_profile', list: profileListId, placeholder: 'HD-1080p'});
         const rootPath = inputField('Root Folder', {name: 'root_path', list: rootListId, placeholder: '/media/movies'});
@@ -628,7 +672,7 @@ function renderRequestsWorkflow(container, setStatus, dataset = {}) {
           const is4kFlag = Boolean(it.is_4k ?? it.is4k ?? false);
           const txt = '#' + id + ' · ' + (it.title || it.media_title || 'Untitled')
             + ' [' + (it.status || 'unknown') + ']' + (is4kFlag ? ' · 4K' : '');
-          row.append(el('span', 'fs-sm', txt));
+          row.append(el('span', 'fs-sm sensitive-text', txt));
           const acts = el('div', 'flex g-6');
           acts.append(btn('btn xs', it.status === 'pending' ? 'Select / Edit' : 'Select', () => selectRequestById(id), {'data-select-request': id}));
           if (id && it.status === 'failed') {
@@ -767,11 +811,11 @@ function renderRequestsWorkflow(container, setStatus, dataset = {}) {
             r.language ? 'lang=' + r.language : '',
             r.rootFolder || r.root_folder || '',
           ].filter(Boolean);
-          row.append(el('span', 'fs-sm', summaryParts.join(' · ')));
+          row.append(el('span', 'fs-sm sensitive-text', summaryParts.join(' · ')));
           const acts = el('div', 'flex g-6');
           acts.append(btn('btn xs', 'Edit', () => loadRuleForEdit(r), {'data-edit-rule': id}));
           if (id !== '') {
-            acts.append(btn('btn xs danger', 'Delete', async () => {
+            acts.append(armBtn('btn xs danger', 'Delete', 'Confirm Delete', async () => {
               try {
                 await api('/api/v1/requests/rules/' + enc(id), {method: 'DELETE'});
                 setStatus('ok', 'Deleted rule #' + id + '.');
@@ -821,7 +865,7 @@ function renderRequestsWorkflow(container, setStatus, dataset = {}) {
           const row = el('div', 'row spread g-8');
           const id = it.tmdb_id || it.tmdbId || '';
           const mediaType = it.mediaType || it.media_type || it.kind;
-          row.append(el('span', 'fs-sm', 'TMDB #' + id + ' · ' + (mediaType || 'media') + (it.title ? ' · ' + it.title : '') + (it.reason ? ' — ' + it.reason : '')));
+          row.append(el('span', 'fs-sm sensitive-text', 'TMDB #' + id + ' · ' + (mediaType || 'media') + (it.title ? ' · ' + it.title : '') + (it.reason ? ' — ' + it.reason : '')));
           if (id) {
             row.append(btn('btn xs danger', 'Unblock', async () => {
               try {
@@ -866,8 +910,9 @@ function renderRequestsWorkflow(container, setStatus, dataset = {}) {
               const cid = String(c.id ?? c.comment_id ?? '');
               const card = el('div', 'stack g-6');
               const metaRow = el('div', 'row spread g-8');
-              metaRow.append(el('span', 'field-hint', (c.author_name || c.author || c.username || 'User') + (cid ? ' · #' + cid : '')));
+              metaRow.append(el('span', 'field-hint sensitive-text', (c.author_name || c.author || c.username || 'User') + (cid ? ' · #' + cid : '')));
               const msgInp = inputField('Comment', {name: 'comment_message_' + cid, value: c.message || c.body || ''});
+              msgInp.inp.classList.toggle('sensitive-text', true);
               const btnGroup = el('div', 'flex g-6');
               if (cid) {
                 btnGroup.append(
@@ -885,7 +930,7 @@ function renderRequestsWorkflow(container, setStatus, dataset = {}) {
                       setStatus('danger', err.message);
                     }
                   }, {'data-save-comment': cid}),
-                  btn('btn xs danger', 'Delete', async () => {
+                  armBtn('btn xs danger', 'Delete', 'Confirm Delete', async () => {
                     try {
                       await api('/api/v1/issues/comments/' + enc(cid), {method: 'DELETE'});
                       setStatus('ok', 'Deleted comment #' + cid + '.');
@@ -934,7 +979,7 @@ function renderRequestsWorkflow(container, setStatus, dataset = {}) {
           const acts = el('div', 'flex g-6');
           if (id) {
             acts.append(btn('btn xs', 'Inspect / Comments', () => openIssueDetail(id), {'data-inspect-issue': id}));
-            acts.append(btn('btn xs danger', 'Delete Issue', async () => {
+            acts.append(armBtn('btn xs danger', 'Delete Issue', 'Confirm Delete', async () => {
               try {
                 await api('/api/v1/issues/' + enc(id), {method: 'DELETE'});
                 setStatus('ok', 'Deleted issue #' + id + '.');
@@ -994,9 +1039,9 @@ const SCHEDULE_DAYS = [
   ['sun', 'Sun'],
 ];
 
-function confirmRemovals(before, after, key) {
+async function confirmRemovals(host, before, after, key) {
   const removed = before.filter(row => !after.some(next => next[key] === row[key]));
-  return !removed.length || window.confirm('Remove these saved entries?\n' + removed.map(row => row[key]).join('\n'));
+  return !removed.length || inlineConfirm(host, 'Remove these saved entries? ' + removed.map(row => row[key]).join(', '));
 }
 
 function renderUsenetWorkflow(container, setStatus, dataset = {}) {
@@ -1258,7 +1303,7 @@ function renderUsenetWorkflow(container, setStatus, dataset = {}) {
         let expected = {providers: policies.slice()};
         const expert = draftEditor('Save Raw Quotas JSON', () => ({providers: policies.slice()}), async (body, raw) => {
           if (!Array.isArray(body.providers)) throw new Error('Expected a providers list.');
-          if (raw && !confirmRemovals(expected.providers, body.providers, 'provider_name')) return;
+          if (raw && !await confirmRemovals(pane, expected.providers, body.providers, 'provider_name')) return;
           const providers = body.providers;
           await api('/api/v1/usenet/quotas', {method: 'PUT', body: {providers, expected}});
           expected = {providers};
@@ -1488,7 +1533,7 @@ function renderUsenetWorkflow(container, setStatus, dataset = {}) {
         );
         const expert = draftEditor('Save Raw Schedule JSON', scheduleDraft, async (draft, raw) => {
           if (!Array.isArray(draft.rules)) throw new Error('Expected a schedule rules list.');
-          if (raw && !confirmRemovals(expected.rules, draft.rules, 'id')) return;
+          if (raw && !await confirmRemovals(pane, expected.rules, draft.rules, 'id')) return;
           const body = {rules: draft.rules, expected};
           const value = baseSpeedNum.inp.value;
           const unit = baseSpeedUnit.inp.value;
@@ -1713,6 +1758,7 @@ function renderMediaWorkflow(container, setStatus, dataset = {}) {
           const lbl = (it.title || id) + ' [' + (it.kind || it.media_kind || 'media') + ']';
           opts.push([id, lbl]);
         }
+        itemSelect.inp.classList.toggle('sensitive-text', true);
         const prev = itemSelect.inp.value || String(dataset.itemId || '');
         setSelectOptions(itemSelect.inp, opts);
         if (prev && filtered.some(it => String(it.id) === prev)) {
@@ -1767,6 +1813,7 @@ function renderMediaWorkflow(container, setStatus, dataset = {}) {
               false,
               'file_select_' + fid,
             );
+            cb.wrap.classList.toggle('sensitive-text', true);
             cb.inp.addEventListener('change', () => {
               if (cb.inp.checked) selectedFileIds.add(fid);
               else selectedFileIds.delete(fid);
@@ -1828,7 +1875,7 @@ function renderMediaWorkflow(container, setStatus, dataset = {}) {
         if (updates.some(row => !Object.keys(row).some(k => k !== 'id'))) {
           throw new Error('Fill at least one metadata field for each selected file.');
         }
-        if (raw && !window.confirm('Apply metadata edits to file IDs ' + updates.map(row => row.id).join(', ') + '?')) return;
+        if (raw && !await inlineConfirm(pane, 'Apply metadata edits to file IDs ' + updates.map(row => row.id).join(', ') + '?')) return;
         const qs = body.domain ? '?domain=' + enc(body.domain) : '';
         let res;
         if (updates.length === 1) {
@@ -1981,7 +2028,7 @@ function renderMediaWorkflow(container, setStatus, dataset = {}) {
               renderConditions();
             }));
             if (id !== '') {
-              acts.append(btn('btn xs danger', 'Delete', async () => {
+              acts.append(armBtn('btn xs danger', 'Delete', 'Confirm Delete', async () => {
                 try {
                   await api('/api/v1/filters/' + enc(id) + '?domain=' + enc(kind), {method: 'DELETE'});
                   if (version !== filterVersion) return;
@@ -2058,7 +2105,7 @@ function renderMusicWorkflow(container, setStatus) {
         const row = el('div', 'row spread g-8');
         const id = alb.id ?? alb.album_id ?? '';
         const monitored = Boolean(alb.monitored);
-        row.append(el('span', 'fs-sm', (alb.title || 'Album #' + id) + (monitored ? ' · Monitored' : ' · Unmonitored')));
+        row.append(el('span', 'fs-sm sensitive-text', (alb.title || 'Album #' + id) + (monitored ? ' · Monitored' : ' · Unmonitored')));
         if (id !== '') {
           row.append(btn('btn xs', monitored ? 'Unmonitor' : 'Monitor', async () => {
             try {
@@ -2128,7 +2175,9 @@ function renderOfflineImportWorkflow(container, setStatus) {
     setSelectOptions(appSel.inp, opts);
   });
   const snapPath = inputField('Detached SQLite Snapshot Path', {name: 'offline_snapshot_path', placeholder: '/backups/readarr.db'});
+  snapPath.inp.classList.toggle('sensitive-text', true);
   const sourceInst = inputField('Source Instance Label', {name: 'offline_source_instance', placeholder: 'readarr-main'});
+  sourceInst.inp.classList.toggle('sensitive-text', true);
   const stageCheck = checkboxField('Stage into shadow catalog (files_moved: 0; unchecked = read-only dry-run preview)', false, 'offline_stage');
   const out = el('div', 'stack g-6');
 
@@ -2377,33 +2426,7 @@ export async function openWorkflow(dataset = {}) {
   closeFootBtn.type = 'button';
   foot.append(closeFootBtn);
 
-  // Keep layout with the lazy workflow module. Shared .btn/.field styles otherwise
-  // override the browser's [hidden] rule and dialog UA padding consumes mobile space.
-  const styles = el('style', '', `
-    dialog.workflow-modal { padding:0; color:var(--ink-1); overflow-wrap:anywhere }
-    .workflow-modal [hidden] { display:none !important }
-    .workflow-modal .row { flex-wrap:wrap }
-    .workflow-modal .field, .workflow-modal .field > *, .workflow-modal .badge,
-    .workflow-modal .btn, .workflow-modal .seg-btn { min-width:0; max-width:100%; white-space:normal }
-    @media (max-width:900px), (pointer:coarse) {
-      .workflow-modal .btn, .workflow-modal .seg-btn { min-width:44px; min-height:44px }
-    }
-    .workflow-modal .row.wrap > .field { flex:1 1 10rem }
-    .workflow-modal .row.wrap > .field > :is(input,select) { width:100%; white-space:nowrap; text-overflow:ellipsis }
-    .workflow-modal .modal-head button { flex:none }
-    .workflow-modal summary { cursor:pointer }
-    .workflow-modal textarea { width:100%; white-space:pre-wrap }
-    @media (max-width:520px), (max-height:480px) {
-      .workflow-modal :is(.modal-head,.modal-body,.modal-foot) { padding:8px 12px }
-      .workflow-modal .modal-head .card-sub { display:none }
-      .workflow-modal .ops-scroll-list > .row { gap:6px }
-    }
-    @media (max-height:480px) {
-      dialog.workflow-modal { overflow-y:auto }
-      .workflow-modal .modal-body { overflow:visible; flex:none }
-    }
-  `);
-  dialog.append(styles, head, body, foot);
+  dialog.append(head, body, foot);
   document.body.append(dialog);
   dialog.showModal();
   closeTopBtn.focus();
@@ -2428,7 +2451,9 @@ export async function openWorkflow(dataset = {}) {
     closeDialog();
   });
   dialog.addEventListener('click', e => {
-    if (e.target === dialog) closeDialog();
+    if (e.target !== dialog) return;
+    const r = dialog.getBoundingClientRect();
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) closeDialog();
   });
 
   if (key === 'requests') renderRequestsWorkflow(content, setStatus, dataset);

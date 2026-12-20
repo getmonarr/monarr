@@ -433,6 +433,10 @@
   .touch-target,
   .epg-ch-btn,
   .epg-prog,
+  .bucket-pill,
+  .bucket-add-chip,
+  .bucket-del-btn,
+  .bucket-inline-sel,
   .priority-row,
   .globe-rank-row,
   .globe-search-item,
@@ -450,7 +454,12 @@
     min-height: 44px;
     height: auto;
   }
+  .epg-track {
+    height: 50px;
+  }
   .brand-btn,
+  .rail-collapse-btn,
+  .bucket-del-btn,
   .check-row,
   .subnav-tab,
   .cal-legend-toggle,
@@ -583,7 +592,9 @@
 }
 
 @media (max-width: 600px) {
-  :root {
+  html:root,
+  html:root[data-density="compact"],
+  html:root:not([data-density="compact"]) {
     --pad-page: 12px;
     --pad-card: 12px;
   }
@@ -771,12 +782,6 @@
   .ops-callout .btn,
   .ops-step .btn {
     min-width: 44px;
-  }
-  .bucket-pill,
-  .bucket-add-chip,
-  .bucket-del-btn,
-  .bucket-inline-sel {
-    min-height: 44px;
   }
   .backdrop {
     padding: 10px;

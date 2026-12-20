@@ -737,8 +737,8 @@
 .swatch-dark-ink-2 { background-color: oklch(0.815 0.012 250); color: oklch(0.145 0.012 252); }
 .swatch-light-ink-2 { background-color: oklch(0.36 0.018 252); color: oklch(0.985 0.004 248); }
 
-.swatch-dark-ink-3 { background-color: oklch(0.655 0.014 250); color: oklch(0.145 0.012 252); }
-.swatch-light-ink-3 { background-color: oklch(0.51 0.016 252); color: oklch(0.985 0.004 248); }
+.swatch-dark-ink-3 { background-color: oklch(0.72 0.016 250); color: oklch(0.145 0.012 252); }
+.swatch-light-ink-3 { background-color: oklch(0.42 0.016 252); color: oklch(0.985 0.004 248); }
 
 .swatch-dark-accent { background-color: oklch(0.75 0.145 218); color: oklch(0.14 0.02 230); }
 .swatch-light-accent { background-color: oklch(0.51 0.16 226); color: oklch(0.99 0.004 220); }
@@ -1142,6 +1142,12 @@
   .lane-row {
     grid-template-columns: minmax(0, 1fr);
     gap: 0.625rem;
+  }
+}
+
+@media (max-width: 900px), (pointer: coarse) {
+  .footer-links a {
+    min-height: 44px;
   }
 }
 

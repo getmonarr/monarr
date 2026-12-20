@@ -71,8 +71,9 @@
   color: var(--warn-fg);
 }
 .btn.warning:hover:not(:disabled) {
-  background: var(--warn);
-  color: var(--ink-on-accent);
+  background: var(--warn-solid-bg);
+  border-color: var(--warn-solid-bg);
+  color: var(--warn-solid-ink);
 }
 .btn.danger {
   background: var(--danger-bg);
@@ -88,14 +89,14 @@
 /* Inputs & Form Controls */
 .input, .select, .textarea,
 input[type="text"], input[type="password"], input[type="search"], input[type="email"],
-input[type="url"], input[type="number"], input[type="date"],
+input[type="url"], input[type="number"], input[type="date"], input[type="time"],
 select, textarea {
   min-height: var(--ctrl-h);
   min-width: 0;
   max-width: 100%;
   padding: 0.375rem 0.625rem;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-control);
   background: var(--bg-inset);
   color: var(--ink-1);
   font-size: 0.84375rem;
@@ -109,9 +110,12 @@ select, textarea {
   max-width: 100%;
 }
 input:focus, select:focus, textarea:focus {
+  border-color: var(--accent);
+}
+input:focus-visible, select:focus-visible, textarea:focus-visible {
   outline: none;
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px var(--accent-bg);
+  box-shadow: var(--focus-ring);
 }
 textarea {
   min-height: 5.75rem;
@@ -594,6 +598,28 @@ span.trunc { display: inline-block; vertical-align: bottom; }
 }
 .modal-card.narrow { width: min(560px, 100%); }
 .modal-card.wide { width: min(1040px, 100%); }
+dialog.modal-card { padding: 0; color: var(--ink-1); }
+dialog.workflow-modal { overflow-wrap: anywhere; }
+.workflow-modal .row { flex-wrap: wrap; }
+.workflow-modal .field, .workflow-modal .field > *, .workflow-modal .badge,
+.workflow-modal .btn, .workflow-modal .seg-btn { min-width: 0; max-width: 100%; white-space: normal; }
+@media (max-width: 900px), (pointer: coarse) {
+  .workflow-modal .btn, .workflow-modal .seg-btn { min-width: 44px; min-height: 44px; }
+}
+.workflow-modal .row.wrap > .field { flex: 1 1 10rem; }
+.workflow-modal .row.wrap > .field > :is(input,select) { width: 100%; white-space: nowrap; text-overflow: ellipsis; }
+.workflow-modal .modal-head button { flex: none; }
+.workflow-modal summary { cursor: pointer; }
+.workflow-modal textarea { width: 100%; white-space: pre-wrap; }
+@media (max-width: 520px), (max-height: 480px) {
+  .workflow-modal :is(.modal-head,.modal-body,.modal-foot) { padding: 8px 12px; }
+  .workflow-modal .modal-head .card-sub { display: none; }
+  .workflow-modal .ops-scroll-list > .row { gap: 6px; }
+}
+@media (max-height: 480px) {
+  dialog.workflow-modal { overflow-y: auto; }
+  .workflow-modal .modal-body { overflow: visible; flex: none; }
+}
 
 .modal-head {
   padding: 14px 18px;
@@ -828,9 +854,9 @@ span.trunc { display: inline-block; vertical-align: bottom; }
   margin: 64px auto;
   padding: 20px;
   border-radius: 10px;
-  background: #1e222b;
-  color: #f1f5f9;
-  border: 1px solid #ef4444;
+  background: var(--bg-surface);
+  color: var(--ink-1);
+  border: 1px solid var(--danger-border);
   font-family: system-ui, sans-serif;
 }
 .boot-error-title {
@@ -838,7 +864,7 @@ span.trunc { display: inline-block; vertical-align: bottom; }
 }
 .boot-error-msg {
   margin: 0;
-  color: #fca5a5;
+  color: var(--danger-fg);
   font-size: 13px;
   word-break: break-word;
 }
@@ -974,8 +1000,8 @@ tbody tr.row-focused {
   min-width: 1px;
 }
 .piece-seg.have { background: var(--ok); }
-.piece-seg.part { background: var(--warn); }
-.piece-seg.dl { background: var(--accent); }
+.piece-seg.part { background: repeating-linear-gradient(45deg, var(--warn) 0 3px, var(--warn-bg) 3px 6px); }
+.piece-seg.dl { background: repeating-linear-gradient(-45deg, var(--accent) 0 3px, var(--accent-bg) 3px 6px); }
 .piece-seg.miss { background: transparent; }
 button.live-rate-pill {
   cursor: pointer;
@@ -1067,6 +1093,9 @@ button.live-rate-pill.alt-on {
 }
 
 /* CSP-safe utility classes (replaces all inline styles) */
+.d-none { display: none; }
+.d-block { display: block; }
+.d-grid { display: grid; }
 .g-2 { gap: 2px; }
 .g-3 { gap: 3px; }
 .g-4 { gap: 4px; }

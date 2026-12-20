@@ -330,7 +330,7 @@
     width: 20px;
     height: 20px;
     border-radius: 4px;
-    border: 1.5px solid var(--border-strong);
+    border: 1.5px solid var(--border-control);
     background: var(--bg-inset);
     box-sizing: border-box;
   }
@@ -404,7 +404,7 @@
 .overview-cal-body .cal-premiere-poster { max-width: 32%; height: auto; aspect-ratio: 2 / 3; }
 .overview-cal-body:has(.cal-main-panel) { max-height: none; }
 .overview-cal-body .cal-grid .cal-cell { min-height: 4.5rem; }
-:root[data-incognito="true"] .overview-cal-body :is(.cal-week-card-meta,.cal-agenda-sub,.cal-premiere-poster):not(:hover) {
+:root[data-incognito="true"] :is(.cal-week-card-meta,.cal-agenda-sub,.cal-cell-pill):not(:hover) {
   filter: blur(7px);
   user-select: none;
 }
