@@ -2232,8 +2232,7 @@ impl monarr_postprocess::PostProcessJobHandler for IntegrityPostProcessHandler {
         let ffprobe_path = use_ffprobe.then(|| std::path::PathBuf::from(cfg_ffprobe));
         let ffmpeg_path = use_ffprobe.then(|| std::path::PathBuf::from(cfg_ffmpeg));
 
-        let mut v2_row = postprocess_record_to_v2_row(job, &ctx.lease_owner);
-        v2_row.dry_run = effective_dry_run;
+        let v2_row = postprocess_record_to_v2_row(job, &ctx.lease_owner);
         match self
             .checkrr
             .execute_claimed_postprocess_job_with_tools(
