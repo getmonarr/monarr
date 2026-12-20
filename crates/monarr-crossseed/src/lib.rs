@@ -7437,14 +7437,14 @@ mod tests {
             guard[0].state = TransferState::Paused;
             guard[0].client_state = Some("stoppedUP".into());
         }
-        tokio::time::timeout(Duration::from_secs(3), async {
+        // Wait for the monotonic post-recovery state; subsequent 40ms ticks overwrite
+        // `last_recovery_summary` with `recovered == 0` once `pending_receipts == 0`.
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let st = eng.runtime_status().await;
                 if st.pending_receipts == 0
-                    && st
-                        .last_recovery_summary
-                        .as_ref()
-                        .is_some_and(|s| s.recovered == 1)
+                    && backend.resumes.load(Ordering::SeqCst) == 1
+                    && st.last_recovery_summary.is_some()
                 {
                     break;
                 }
