@@ -193,9 +193,11 @@ fn describe(r: &Value) -> String {
 fn rule_list(app: AppState, data: RwSignal<Value>, form: RuleForm, posters: bool) -> AnyView {
     let diff = sig_null();
     let busy = sig_bool(false);
+    let preview_seq = RwSignal::new(0u64);
     let selected = sig_null();
     Effect::new(move |_| {
         let _ = data.get();
+        preview_seq.update(|n| *n = n.wrapping_add(1));
         diff.set(Value::Null);
     });
     dyn_v(move || {
@@ -248,6 +250,11 @@ fn rule_list(app: AppState, data: RwSignal<Value>, form: RuleForm, posters: bool
                     move || busy.get(),
                     || "Preview titles".into(),
                     move || {
+                        if busy.get_untracked() {
+                            return;
+                        }
+                        let seq = preview_seq.get_untracked().wrapping_add(1);
+                        preview_seq.set(seq);
                         busy.set(true);
                         selected.set(r.clone());
                         diff.set(Value::Null);
@@ -255,6 +262,9 @@ fn rule_list(app: AppState, data: RwSignal<Value>, form: RuleForm, posters: bool
                         spawn_local(async move {
                             let res = api_post("/api/v1/collections/dry-run", payload).await;
                             let _ = busy.try_set(false);
+                            if preview_seq.try_get_untracked() != Some(seq) {
+                                return;
+                            }
                             match res {
                                 Ok(v) => {
                                     let _ = diff.try_set(v);
@@ -317,7 +327,7 @@ fn rule_list(app: AppState, data: RwSignal<Value>, form: RuleForm, posters: bool
                             ),
                         ],
                     ),
-                    div_t("overview-detail", desc),
+                    div_t("overview-detail sensitive-text", desc),
                     el("flex wrap", actions),
                 ],
             ));
@@ -361,13 +371,26 @@ fn rule_list(app: AppState, data: RwSignal<Value>, form: RuleForm, posters: bool
     })
 }
 
-fn backup_list(app: AppState, overlays: RwSignal<Value>) -> AnyView {
+fn backup_list(
+    app: AppState,
+    overlays: RwSignal<Value>,
+    overlays_err: RwSignal<String>,
+) -> AnyView {
     dyn_v(move || {
+        let err = overlays_err.get();
         let status = overlays.get();
         if status.is_null() {
-            return div_t(
-                "field-hint",
-                "Backup status unavailable. Refresh to retry.".into(),
+            let msg = if err.is_empty() {
+                "Backup status unavailable. Refresh to retry.".to_string()
+            } else {
+                format!("Backup status unavailable: {err}")
+            };
+            return el(
+                "banner warn",
+                vec![
+                    div_t("f-1", msg),
+                    btn("btn sm", "Retry", move || app.trigger_refresh()),
+                ],
             );
         }
         let mut rows = vec![strong_t(format!(
@@ -382,20 +405,33 @@ fn backup_list(app: AppState, overlays: RwSignal<Value>) -> AnyView {
             let rk = s_field(st, &["plex_item_rating_key"]).to_string();
             let cid = s_field(st, &["catalog_item_id"]).to_string();
             let verified = sig_bool(false);
+            let verifying = sig_bool(false);
+            let verify_seq = RwSignal::new(0u64);
             let check = rk.clone();
             rows.push(el("subbox flex wrap",vec![
                 span_t("sensitive-text",format!("Plex #{rk} · {cid}")),
-                btn("btn sm","Verify backup",move||{
+                btn_busy_lbl("btn sm","Verify backup","Verifying…",Box::new(move||verifying.get()),Box::new(move||{
+                    if verifying.get_untracked() {
+                        return;
+                    }
+                    let seq = verify_seq.get_untracked().wrapping_add(1);
+                    verify_seq.set(seq);
+                    verifying.set(true);
                     let id=check.clone();
                     verified.set(false);
                     spawn_local(async move{
                         let res=api_post(&format!("/api/v1/collections/overlays/preview/{}",url_encode(&id)),json!({"__fetch_original":true})).await;
+                        let _ = verifying.try_set(false);
+                        if verify_seq.try_get_untracked() != Some(seq) {
+                            return;
+                        }
                         match res {
                             Ok(v) if s_field(&v,&["rating_key"])==id=>{let _=verified.try_set(true);},
+                            Err(e)=>app.toast("danger",format!("Backup verification failed: {e}")),
                             _=>app.toast("warn","Backup missing or identity check failed.")
                         }
                     });
-                }),
+                })),
                 show_if(move||verified.get(),move||{
                     let id=rk.clone();
                     btn("btn sm danger","Restore this poster",move||{
@@ -635,7 +671,9 @@ fn poster_editor(app: AppState) -> AnyView {
 
 pub(super) fn workspace(app: AppState, yaml_open: RwSignal<bool>, yaml_modal: AnyView) -> AnyView {
     let data = sig_null();
+    let rules_err = sig_str("");
     let overlays = sig_null();
+    let overlays_err = sig_str("");
     let form = RuleForm::new();
     let posters = sig_bool(false);
     let loading = sig_bool(true);
@@ -645,16 +683,44 @@ pub(super) fn workspace(app: AppState, yaml_open: RwSignal<bool>, yaml_modal: An
         let n = seq.get_untracked().wrapping_add(1);
         seq.set(n);
         loading.set(true);
+        rules_err.set(String::new());
+        overlays_err.set(String::new());
         leptos::task::spawn_local_scoped_with_cancellation(async move {
             let rules = api_get("/api/v1/collections/rules").await;
             if seq.try_get_untracked() != Some(n) {
                 return;
             }
-            data.set(rules.unwrap_or_default());
+            match rules {
+                Ok(v) => {
+                    data.set(v);
+                    rules_err.set(String::new());
+                }
+                Err(e) => {
+                    data.set(Value::Null);
+                    rules_err.set(if e.status > 0 {
+                        format!("HTTP {}: {}", e.status, e.message)
+                    } else {
+                        e.to_string()
+                    });
+                }
+            }
             loading.set(false);
             let status = api_get("/api/v1/collections/overlays").await;
             if seq.try_get_untracked() == Some(n) {
-                overlays.set(status.unwrap_or_default());
+                match status {
+                    Ok(v) => {
+                        overlays.set(v);
+                        overlays_err.set(String::new());
+                    }
+                    Err(e) => {
+                        overlays.set(Value::Null);
+                        overlays_err.set(if e.status > 0 {
+                            format!("HTTP {}: {}", e.status, e.message)
+                        } else {
+                            e.to_string()
+                        });
+                    }
+                }
             }
         });
     });
@@ -689,10 +755,16 @@ pub(super) fn workspace(app: AppState, yaml_open: RwSignal<bool>, yaml_modal: An
                 if loading.get() {
                     div_t("field-hint", "Checking saved rules…".into())
                 } else if data.get().is_null() {
+                    let err = rules_err.get();
+                    let msg = if err.is_empty() {
+                        "Rules unavailable.".to_string()
+                    } else {
+                        format!("Rules unavailable: {err}")
+                    };
                     el(
                         "banner warn",
                         vec![
-                            text("Rules unavailable. Check administrator access."),
+                            div_t("f-1", msg),
                             btn("btn sm", "Retry", move || app.trigger_refresh()),
                         ],
                     )
@@ -716,7 +788,7 @@ pub(super) fn workspace(app: AppState, yaml_open: RwSignal<bool>, yaml_modal: An
                         "stack",
                         vec![
                             poster_editor(app),
-                            backup_list(app, overlays),
+                            backup_list(app, overlays, overlays_err),
                             details_box(
                                 "work-disclosure",
                                 "",

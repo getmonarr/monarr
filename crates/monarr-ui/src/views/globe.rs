@@ -18,6 +18,20 @@ fn globe_backend_btn(key: String, lbl: String) -> AnyView {
 pub fn globe_view() -> AnyView {
     let app = expect_context::<AppState>();
 
+    let c2d_ref = NodeRef::<leptos::html::Canvas>::new();
+    Effect::new(move |_| {
+        if let Some(el) = c2d_ref.get() {
+            let st = web_sys::HtmlElement::style(el.as_ref());
+            if st
+                .get_property_value("display")
+                .unwrap_or_default()
+                .is_empty()
+            {
+                let _ = st.set_property("display", "none");
+            }
+        }
+    });
+
     Effect::new(move |_| {
         if app.module_active("bt-external") && app.qbit_instances.get_untracked().is_empty() {
             fetch_qbit_instances(app);
@@ -57,7 +71,7 @@ pub fn globe_view() -> AnyView {
             <section id="tab-globe" class="globe-section" aria-label="Swarm Globe">
                 <div id="globe-stage" class="globe-stage" data-bt=move || app.module_active("bt-external").to_string()>
                     <canvas id="globe-canvas"></canvas>
-                    <canvas id="globe-2d-canvas" style="display:none"></canvas>
+                    <canvas id="globe-2d-canvas" node_ref=c2d_ref></canvas>
                     <canvas id="globe-label-canvas"></canvas>
                     <div id="globe-a11y-live" class="sr-only" aria-live="polite"></div>
                     <div id="globe-tooltip" class="globe-tooltip hidden"></div>
@@ -294,12 +308,12 @@ pub fn globe_view() -> AnyView {
                     </div>
 
                     <div class="globe-cam-rail" aria-label="Camera Controls">
-                        <button class="globe-cam-btn" type="button" data-gaction="zoomIn" title="Zoom In (+)">"+"</button>
-                        <button class="globe-cam-btn" type="button" data-gaction="zoomOut" title="Zoom Out (-)">"−"</button>
-                        <button class="globe-cam-btn" type="button" data-gaction="flyHome" title="Home Anchor (H)">"⌂"</button>
-                        <button class="globe-cam-btn" type="button" data-gaction="flyTopFlow" title="Focus Top Peer">"⚡"</button>
-                        <button id="globe-orbit-btn" class="globe-cam-btn active" type="button" data-gaction="toggleOrbit" title="Auto-Orbit">"↻"</button>
-                        <button class="globe-cam-btn" type="button" data-gaction="resetView" title="Reset View">"⟲"</button>
+                        <button class="globe-cam-btn" type="button" data-gaction="zoomIn" title="Zoom In (+)" aria-label="Zoom In">"+"</button>
+                        <button class="globe-cam-btn" type="button" data-gaction="zoomOut" title="Zoom Out (-)" aria-label="Zoom Out">"−"</button>
+                        <button class="globe-cam-btn" type="button" data-gaction="flyHome" title="Home Anchor (H)" aria-label="Home Anchor">"⌂"</button>
+                        <button class="globe-cam-btn" type="button" data-gaction="flyTopFlow" title="Focus Top Peer" aria-label="Focus Top Peer">"⚡"</button>
+                        <button id="globe-orbit-btn" class="globe-cam-btn active" type="button" data-gaction="toggleOrbit" title="Auto-Orbit" aria-label="Auto-Orbit">"↻"</button>
+                        <button class="globe-cam-btn" type="button" data-gaction="resetView" title="Reset View" aria-label="Reset View">"⟲"</button>
                     </div>
                 </div>
             </section>

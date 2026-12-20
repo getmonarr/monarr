@@ -1,6 +1,6 @@
 use crate::api::{
-    arr_field, b_field, copy_to_clipboard, f_field, fmt_fixed1, i_field, s_field, spawn_mutation,
-    spawn_req_res, url_encode,
+    arr_field, b_field, copy_to_clipboard, f_field, fmt_fixed1, i_field, s_field, spawn_req_res,
+    url_encode,
 };
 use crate::components::dom as d;
 use crate::json_lite::{json, Value};
@@ -562,6 +562,8 @@ pub fn requests_view(tab: Signal<RequestsTab>) -> AnyView {
             st.tracking.reset();
             st.issues.reset();
             st.quota.reset();
+            st.users.reset();
+            st.invites.reset();
             return;
         }
         match tab.get() {
@@ -819,7 +821,7 @@ fn discover_workspace(app: AppState, st: ReqState, sug: suggestions::Suggestions
             sections.push(d::el(
                 "workspace-heading request-results",
                 vec![
-                    d::h3_t("", format!("Results for “{q}”")),
+                    d::h3_t("sensitive-text", format!("Results for “{q}”")),
                     d::btn("btn", "Clear search", move || {
                         st.discover_q.set(String::new());
                         st.run_discover();
@@ -1027,10 +1029,19 @@ fn discover_card(app: AppState, st: ReqState, mut it: Value, source: &'static st
     if !label.is_empty() {
         meta.push(d::div_t("discover-status", format!("● {label}")));
     }
+    let incog = app.incognito.get();
     let details = d::btn_kids(
         "poster-details",
         String::new(),
-        format!("{name} {label}"),
+        if incog {
+            if label.is_empty() {
+                "Open title details".to_string()
+            } else {
+                format!("Open title details · {label}")
+            }
+        } else {
+            format!("{name} {label}")
+        },
         Box::new(move || st.open_discover_detail(row.get_value())),
         vec![d::el("poster-art", vec![art]), d::el("poster-meta", meta)],
     );
@@ -1049,6 +1060,7 @@ fn discover_card(app: AppState, st: ReqState, mut it: Value, source: &'static st
         children.push(d::dyn_v(move || {
             let state = blocked.get();
             let text = state.unwrap_or(idle);
+            let incog = app.incognito.get();
             d::btn_aria(
                 if state.is_some() {
                     "btn poster-request"
@@ -1056,7 +1068,11 @@ fn discover_card(app: AppState, st: ReqState, mut it: Value, source: &'static st
                     "btn primary poster-request"
                 },
                 text.into(),
-                format!("{text} · {name}"),
+                if incog {
+                    text.to_string()
+                } else {
+                    format!("{text} · {name}")
+                },
                 String::new(),
                 state.is_some(),
                 move || {
@@ -1280,6 +1296,9 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
     );
     let remove_open = d::sig_bool(false);
     let remove_target = RwSignal::new((String::new(), String::new()));
+    let decline_open = d::sig_bool(false);
+    let decline_target = RwSignal::new((String::new(), String::new()));
+    let decline_reason = d::sig_str("");
     let requests = d::el(
         "card stack",
         vec![
@@ -1332,7 +1351,7 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
 
                         let mut title_cell = vec![d::span_t("sensitive-text", title)];
                         if !reason.is_empty() {
-                            title_cell.push(d::div_t("field-hint", reason));
+                            title_cell.push(d::div_t("field-hint sensitive-text", reason));
                         }
 
                         let actions = d::dyn_v_boxed(Box::new(move || {
@@ -1375,20 +1394,10 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
                                     st.req_busy_id,
                                     id_sv,
                                     Box::new(move || {
-                                        let i = id_sv.get_value();
-                                        run_id_toast_api(
-                                            app,
-                                            st.req_busy_id,
-                                            i.clone(),
-                                            "POST",
-                                            crate::api::fmt_wrap(
-                                                "/api/v1/request/",
-                                                &(url_encode(&i)),
-                                                "/decline",
-                                            ),
-                                            json!({}),
-                                            "Request declined",
-                                        );
+                                        decline_target
+                                            .set((id_sv.get_value(), title_sv.get_value()));
+                                        decline_reason.set(String::new());
+                                        decline_open.set(true);
                                     }),
                                 ));
                             }
@@ -1448,9 +1457,66 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
             ]),
         ])
     });
+    let decline_modal = d::modal_narrow(decline_open, "Decline this request?", move || {
+        let (id, title) = decline_target.get_untracked();
+        d::el(
+            "stack",
+            vec![
+                d::h3_t("sensitive-text", title),
+                d::p_t(
+                    "field-hint",
+                    "Optionally share a brief reason with the requester.".into(),
+                ),
+                d::field_input_ty(
+                    "Reason (optional)",
+                    "text",
+                    "e.g. Unavailable or duplicate request",
+                    decline_reason,
+                ),
+                d::el(
+                    "flex wrap",
+                    vec![
+                        d::btn("btn", "Cancel", move || decline_open.set(false)),
+                        d::btn("btn warning", "Decline request", move || {
+                            if !decline_open.get_untracked() || id.is_empty() {
+                                return;
+                            }
+                            let reason = decline_reason.get_untracked().trim().to_string();
+                            let body = if reason.is_empty() {
+                                json!({})
+                            } else {
+                                json!({ "reason": reason })
+                            };
+                            decline_open.set(false);
+                            decline_reason.set(String::new());
+                            run_id_toast_api(
+                                app,
+                                st.req_busy_id,
+                                id.clone(),
+                                "POST",
+                                crate::api::fmt_wrap(
+                                    "/api/v1/request/",
+                                    &url_encode(&id),
+                                    "/decline",
+                                ),
+                                body,
+                                "Request declined",
+                            );
+                        }),
+                    ],
+                ),
+            ],
+        )
+    });
     d::el(
         "stack request-tracker",
-        vec![filter, requests, tracking_panel(app, st, query), confirm],
+        vec![
+            filter,
+            requests,
+            tracking_panel(app, st, query),
+            confirm,
+            decline_modal,
+        ],
     )
 }
 
@@ -1463,13 +1529,24 @@ fn render_issues_tab(app: AppState, st: ReqState) -> AnyView {
                 "card-title",
                 "Report Playback or Subtitle Issue".to_string(),
             ),
-            d::input_sig("text", "", "Title or episode affected", st.issue_title),
-            d::textarea_sig(
-                "3",
+            d::input_aria(
+                "text",
                 "",
-                "Describe missing audio, wrong video, or subtitle sync...",
-                st.issue_msg,
+                "Title or episode affected",
+                "Title or episode affected",
+                st.issue_title,
+                None,
             ),
+            view! {
+                <textarea
+                    rows="3"
+                    aria-label="Describe missing audio, wrong video, or subtitle sync"
+                    placeholder="Describe missing audio, wrong video, or subtitle sync..."
+                    prop:value=move || st.issue_msg.get()
+                    on:input=move |ev| st.issue_msg.set(event_target_value(&ev))
+                ></textarea>
+            }
+            .into_any(),
             d::show_if(
                 move || {
                     validate.get()
@@ -1560,12 +1637,12 @@ fn render_issues_tab(app: AppState, st: ReqState) -> AnyView {
                     let mut left = vec![d::el(
                         "flex wrap",
                         vec![
-                            d::strong_t(t),
+                            d::strong_cls("sensitive-text", t),
                             d::status_badge(if is_resolved { "ok" } else { "warn" }, status),
                         ],
                     )];
                     if !msg.is_empty() {
-                        left.push(d::div_t("field-hint", msg));
+                        left.push(d::div_t("field-hint sensitive-text", msg));
                     }
                     let resolve_btn = d::show_if_boxed(
                         Box::new(move || is_admin(app) && !is_resolved),
@@ -1708,6 +1785,9 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                 ],
             ),
             d::dyn_v_boxed(Box::new(move || {
+                if !requests_portal_available(app) {
+                    return unavailable(app);
+                }
                 let list = match admin_read(app, st.users, &["users", "items"]) {
                     Ok(rows) => rows,
                     Err(view) => return view,
@@ -1883,6 +1963,9 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
             d::dyn_v_boxed(Box::new(move || {
                 if !app.is_module_compiled("requests") {
                     return d::empty_state("Invites not compiled in this build", "");
+                }
+                if !requests_portal_available(app) {
+                    return unavailable(app);
                 }
                 let list = match admin_read(app, st.invites, &["invites", "items"]) {
                     Ok(rows) => rows,
@@ -2215,350 +2298,477 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
     d::show_if_boxed(
         Box::new(move || !st.selected_item.get().is_null()),
         Box::new(move || {
-            let it = st.selected_item.get();
-            let title = s_field(&it, &["title", "name"]).to_string();
-            let year = extract_year(&it);
-            let kind = norm_kind(&it);
-            let tmdb_id = tmdb_id_of(&it);
-            let poster_src = tmdb_img(s_field(&it, &["poster_url", "poster_path"]), "w342");
-            let backdrop_src = tmdb_img(
-                s_field(&it, &["backdrop_url", "backdrop_path", "fanart_url"]),
-                "w780",
-            );
-            let vote = f_field(&it, &["vote_average"]);
-            let runtime = i_field(&it, &["runtime"]);
-            let seasons = i_field(&it, &["number_of_seasons"]);
-            let tmdb_status = s_field(&it, &["status"]).to_string();
-            let tagline = s_field(&it, &["tagline"]).to_string();
-            let overview = s_field(&it, &["overview", "description"]).to_string();
-            let catalog_item_id = s_field(&it, &["catalog_item_id"]).to_string();
-
-            let imdb_raw = {
-                let top = s_field(&it, &["imdb_id"]);
-                if !top.is_empty() {
-                    top.to_string()
-                } else {
-                    it.pointer("/external_ids/imdb_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string()
-                }
-            };
-            let imdb_id = valid_imdb_id(&imdb_raw);
-
-            let quick = request_key(&it).and_then(|key| st.quick_status(key));
-            let mut monarr_status = discover_status(&it);
-            if can_quick_request(&monarr_status) {
-                match quick {
-                    Some(QuickRequest::Submitting) => monarr_status = "submitting".into(),
-                    Some(QuickRequest::Submitted) => monarr_status = "requested".into(),
-                    None => {}
-                }
-            }
-            let is_available = monarr_status == "available";
-            let tracked = matches!(monarr_status.as_str(), "tracking" | "waiting_release");
-            let already_queued = tracked
-                || quick == Some(QuickRequest::Submitted)
-                || matches!(
-                    monarr_status.as_str(),
-                    "pending" | "approved" | "processing"
-                );
-            let selected_4k = st.req_is_4k.get();
-            let quality_taken = if selected_4k {
-                b_field(&it, &["queued_4k"])
-            } else {
-                quick == Some(QuickRequest::Submitted)
-                    || it
-                        .get("queued_hd")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(already_queued)
-            };
-            let is_requested = (already_queued || is_available) && quality_taken && kind != "tv";
-
-            let genres: Vec<String> = arr_field(&it, &["genres"])
-                .iter()
-                .filter_map(|g| {
-                    g.as_str()
-                        .or_else(|| g.get("name").and_then(Value::as_str))
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned)
-                })
-                .take(6)
-                .collect();
-
-            let heading = if year > 0 {
-                crate::api::sbuf!(title, " (", year, ")")
-            } else {
-                title.clone()
-            };
-            if let Some(receipt) = st.receipt.get() {
-                return detail_modal_shell(
-                    Box::new(move || st.close_detail()),
-                    vec![
-                        d::el_role(
-                            "modal-body stack request-receipt",
-                            "status",
-                            String::new(),
-                            false,
-                            vec![
-                                d::span_t("badge ok", "Request submitted".into()),
-                                d::h3_t("sensitive-text", heading),
-                                d::p_t("", receipt),
-                            ],
-                        ),
-                        d::el(
-                            "modal-foot",
-                            vec![
-                                d::btn("btn", "Back to Discover", move || st.close_detail()),
-                                track_title(app, st, title),
-                            ],
-                        ),
-                    ],
-                );
-            }
-            let additional = kind == "tv" && (is_available || already_queued) && quality_taken;
-            let runtime_lbl = if kind == "tv" && seasons > 0 {
-                crate::api::sbuf!(seasons, " Season", if seasons == 1 { "" } else { "s" })
-            } else if runtime > 0 {
-                fmt_runtime(runtime)
-            } else {
-                String::new()
-            };
-            let title_req = title.clone();
-
-            let mut hero_kids = Vec::new();
-            if !backdrop_src.is_empty() {
-                hero_kids.push(d::img(
-                    "req-detail-backdrop",
-                    backdrop_src,
-                    String::new(),
-                    false,
-                ));
-            }
-            if poster_src.is_empty() {
-                hero_kids.push(d::div_t("req-detail-poster poster-fallback", title.clone()));
-            } else {
-                hero_kids.push(d::img("req-detail-poster", poster_src, title, false));
-            }
-
-            let mut meta_badges = vec![d::span_t(
-                "badge accent",
-                if kind == "tv" {
-                    "TV Series".to_string()
-                } else {
-                    "Movie".to_string()
-                },
-            )];
-            if vote > 0.0 {
-                meta_badges.push(d::span_t(
-                    "badge info",
-                    crate::api::fmt_pre("★ ", &(fmt_fixed1(vote))),
-                ));
-            }
-            if !runtime_lbl.is_empty() {
-                meta_badges.push(d::span_t("badge", runtime_lbl));
-            }
-            if !tmdb_status.is_empty() {
-                meta_badges.push(d::span_t("badge", tmdb_status));
-            }
-            meta_badges.push(d::status_badge(
-                request_status_tone(&monarr_status),
-                modal_status_label(&monarr_status).to_string(),
-            ));
-
-            let mut head_meta = vec![
-                d::el(
-                    "row",
-                    vec![
-                        d::h3_dyn(Box::new(move || heading.clone())),
-                        d::btn_dis_fn(
-                            "btn sm",
-                            "Close",
-                            Box::new(move || st.req_submitting.get()),
-                            "",
-                            Box::new(move || st.close_detail()),
-                        ),
-                    ],
-                ),
-                d::el("flex wrap", meta_badges),
-            ];
-            if !tagline.is_empty() {
-                head_meta.push(d::div_t("req-detail-tagline", tagline));
-            }
-            if !genres.is_empty() {
-                let genre_badges = genres.into_iter().map(|g| d::span_t("badge", g)).collect();
-                head_meta.push(d::el("flex wrap", genre_badges));
-            }
-            hero_kids.push(d::el("req-detail-head-meta", head_meta));
-
-            let mut link_kids = Vec::new();
-            if tmdb_id > 0 {
-                link_kids.push(d::ext_link(
-                    "btn xs",
-                    crate::api::sbuf!("https://www.themoviedb.org/", kind, "/", tmdb_id),
-                    "TMDB",
-                ));
-            }
-            if let Some(id) = imdb_id {
-                link_kids.push(d::ext_link(
-                    "btn xs",
-                    crate::api::fmt_wrap("https://www.imdb.com/title/", &(id), "/"),
-                    "IMDb",
-                ));
-            }
-            if !catalog_item_id.is_empty() && is_admin(app) {
-                link_kids.push(d::btn_boxed(
-                    "btn xs",
-                    "Open in Library".to_string(),
-                    false,
-                    Box::new(move || {
-                        st.close_detail();
-                        app.detail_target.set(Some(DetailTarget {
-                            item_id: catalog_item_id.clone(),
-                            initial_tab: "overview".to_string(),
-                        }));
-                    }),
-                ));
-            }
-
-            if already_queued && kind == "tv" {
-                link_kids.push(track_title(app, st, title_req.clone()));
-            }
-            if is_available {
-                let destination = if b_field(&it, &["available_on_plex"]) {
-                    "Available on Plex. Open Plex and search for this title."
-                } else {
-                    "Available in the library. Search for this title in your media player."
-                };
-                link_kids.push(d::p_t("request-destination", destination.into()));
-            }
-
-            let body = d::el(
-                "modal-body",
-                vec![
-                    d::show_if_boxed(
-                        Box::new(move || st.detail_loading.get()),
-                        Box::new(|| d::div_t("field-hint", "Loading TMDB details...".to_string())),
-                    ),
-                    d::show_if_boxed(
-                        Box::new(move || !st.detail_err.get().is_empty()),
-                        Box::new(move || d::div_t("field-hint", st.detail_err.get())),
-                    ),
-                    d::p_t(
-                        "req-detail-overview",
-                        if overview.is_empty() {
-                            "No synopsis available.".to_string()
+            let receipt_view = d::show_if_boxed(
+                Box::new(move || st.receipt.get().is_some()),
+                Box::new(move || {
+                    d::dyn_v_boxed(Box::new(move || {
+                        let receipt = st.receipt.get().unwrap_or_default();
+                        let it = st.selected_item.get();
+                        let title = s_field(&it, &["title", "name"]).to_string();
+                        let year = extract_year(&it);
+                        let heading = if year > 0 {
+                            crate::api::sbuf!(title, " (", year, ")")
                         } else {
-                            overview
-                        },
-                    ),
-                    d::el("req-detail-links", link_kids),
-                    if kind == "tv" {
-                        d::field_input_ty(
-                            if additional {
-                                "Additional seasons (required)"
-                            } else {
-                                "Seasons"
-                            },
-                            "text",
-                            if additional {
-                                "Enter season numbers, e.g. 3, 4"
-                            } else {
-                                "Leave blank for all, or enter 1, 3, 4"
-                            },
-                            st.req_seasons,
+                            title.clone()
+                        };
+                        d::el(
+                            "stack",
+                            vec![
+                                d::el_role(
+                                    "modal-body stack request-receipt",
+                                    "status",
+                                    String::new(),
+                                    false,
+                                    vec![
+                                        d::span_t("badge ok", "Request submitted".into()),
+                                        d::h3_t("sensitive-text", heading),
+                                        d::p_t("sensitive-text", receipt),
+                                    ],
+                                ),
+                                d::el(
+                                    "modal-foot",
+                                    vec![
+                                        d::btn("btn", "Back to Discover", move || {
+                                            st.close_detail()
+                                        }),
+                                        track_title(app, st, title),
+                                    ],
+                                ),
+                            ],
                         )
-                    } else {
-                        d::empty()
-                    },
-                    d::show_if_boxed(
+                    }))
+                }),
+            );
+
+            let detail_view = d::show_if_boxed(
+                Box::new(move || st.receipt.get().is_none()),
+                Box::new(move || {
+                    let hero_view = d::dyn_v_boxed(Box::new(move || {
+                        let it = st.selected_item.get();
+                        let title = s_field(&it, &["title", "name"]).to_string();
+                        let year = extract_year(&it);
+                        let kind = norm_kind(&it);
+                        let poster_src =
+                            tmdb_img(s_field(&it, &["poster_url", "poster_path"]), "w342");
+                        let backdrop_src = tmdb_img(
+                            s_field(&it, &["backdrop_url", "backdrop_path", "fanart_url"]),
+                            "w780",
+                        );
+                        let vote = f_field(&it, &["vote_average"]);
+                        let runtime = i_field(&it, &["runtime"]);
+                        let seasons = i_field(&it, &["number_of_seasons"]);
+                        let tmdb_status = s_field(&it, &["status"]).to_string();
+                        let tagline = s_field(&it, &["tagline"]).to_string();
+                        let quick = request_key(&it).and_then(|key| st.quick_status(key));
+                        let mut monarr_status = discover_status(&it);
+                        if can_quick_request(&monarr_status) {
+                            match quick {
+                                Some(QuickRequest::Submitting) => {
+                                    monarr_status = "submitting".into()
+                                }
+                                Some(QuickRequest::Submitted) => monarr_status = "requested".into(),
+                                None => {}
+                            }
+                        }
+                        let genres: Vec<String> = arr_field(&it, &["genres"])
+                            .iter()
+                            .filter_map(|g| {
+                                g.as_str()
+                                    .or_else(|| g.get("name").and_then(Value::as_str))
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned)
+                            })
+                            .take(6)
+                            .collect();
+                        let heading = if year > 0 {
+                            crate::api::sbuf!(title, " (", year, ")")
+                        } else {
+                            title.clone()
+                        };
+                        let runtime_lbl = if kind == "tv" && seasons > 0 {
+                            crate::api::sbuf!(
+                                seasons,
+                                " Season",
+                                if seasons == 1 { "" } else { "s" }
+                            )
+                        } else if runtime > 0 {
+                            fmt_runtime(runtime)
+                        } else {
+                            String::new()
+                        };
+                        let mut hero_kids = Vec::new();
+                        if !backdrop_src.is_empty() {
+                            hero_kids.push(d::img(
+                                "req-detail-backdrop",
+                                backdrop_src,
+                                String::new(),
+                                false,
+                            ));
+                        }
+                        if poster_src.is_empty() {
+                            hero_kids.push(d::div_t(
+                                "req-detail-poster poster-fallback sensitive-text",
+                                title.clone(),
+                            ));
+                        } else {
+                            hero_kids.push(d::img("req-detail-poster", poster_src, title, false));
+                        }
+                        let mut meta_badges = vec![d::span_t(
+                            "badge accent",
+                            if kind == "tv" {
+                                "TV Series".to_string()
+                            } else {
+                                "Movie".to_string()
+                            },
+                        )];
+                        if vote > 0.0 {
+                            meta_badges.push(d::span_t(
+                                "badge info",
+                                crate::api::fmt_pre("★ ", &(fmt_fixed1(vote))),
+                            ));
+                        }
+                        if !runtime_lbl.is_empty() {
+                            meta_badges.push(d::span_t("badge", runtime_lbl));
+                        }
+                        if !tmdb_status.is_empty() {
+                            meta_badges.push(d::span_t("badge", tmdb_status));
+                        }
+                        meta_badges.push(d::status_badge(
+                            request_status_tone(&monarr_status),
+                            modal_status_label(&monarr_status).to_string(),
+                        ));
+                        let mut head_meta = vec![
+                            d::el(
+                                "row",
+                                vec![
+                                    d::h3_t("sensitive-text", heading),
+                                    d::btn_dis_fn(
+                                        "btn sm",
+                                        "Close",
+                                        Box::new(move || st.req_submitting.get()),
+                                        "",
+                                        Box::new(move || st.close_detail()),
+                                    ),
+                                ],
+                            ),
+                            d::el("flex wrap", meta_badges),
+                        ];
+                        if !tagline.is_empty() {
+                            head_meta.push(d::div_t("req-detail-tagline sensitive-text", tagline));
+                        }
+                        if !genres.is_empty() {
+                            let genre_badges =
+                                genres.into_iter().map(|g| d::span_t("badge", g)).collect();
+                            head_meta.push(d::el("flex wrap", genre_badges));
+                        }
+                        hero_kids.push(d::el("req-detail-head-meta", head_meta));
+                        d::el("req-detail-hero", hero_kids)
+                    }));
+
+                    let overview_and_links = d::dyn_v_boxed(Box::new(move || {
+                        let it = st.selected_item.get();
+                        let title_req = s_field(&it, &["title", "name"]).to_string();
+                        let kind = norm_kind(&it);
+                        let tmdb_id = tmdb_id_of(&it);
+                        let overview = s_field(&it, &["overview", "description"]).to_string();
+                        let catalog_item_id = s_field(&it, &["catalog_item_id"]).to_string();
+                        let imdb_raw = {
+                            let top = s_field(&it, &["imdb_id"]);
+                            if !top.is_empty() {
+                                top.to_string()
+                            } else {
+                                it.pointer("/external_ids/imdb_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string()
+                            }
+                        };
+                        let imdb_id = valid_imdb_id(&imdb_raw);
+                        let quick = request_key(&it).and_then(|key| st.quick_status(key));
+                        let mut monarr_status = discover_status(&it);
+                        if can_quick_request(&monarr_status) {
+                            match quick {
+                                Some(QuickRequest::Submitting) => {
+                                    monarr_status = "submitting".into()
+                                }
+                                Some(QuickRequest::Submitted) => monarr_status = "requested".into(),
+                                None => {}
+                            }
+                        }
+                        let is_available = monarr_status == "available";
+                        let tracked =
+                            matches!(monarr_status.as_str(), "tracking" | "waiting_release");
+                        let already_queued = tracked
+                            || quick == Some(QuickRequest::Submitted)
+                            || matches!(
+                                monarr_status.as_str(),
+                                "pending" | "approved" | "processing"
+                            );
+                        let mut link_kids = Vec::new();
+                        if tmdb_id > 0 {
+                            link_kids.push(d::ext_link(
+                                "btn xs",
+                                crate::api::sbuf!(
+                                    "https://www.themoviedb.org/",
+                                    kind,
+                                    "/",
+                                    tmdb_id
+                                ),
+                                "TMDB",
+                            ));
+                        }
+                        if let Some(id) = imdb_id {
+                            link_kids.push(d::ext_link(
+                                "btn xs",
+                                crate::api::fmt_wrap("https://www.imdb.com/title/", &(id), "/"),
+                                "IMDb",
+                            ));
+                        }
+                        if !catalog_item_id.is_empty() && is_admin(app) {
+                            link_kids.push(d::btn_boxed(
+                                "btn xs",
+                                "Open in Library".to_string(),
+                                false,
+                                Box::new(move || {
+                                    st.close_detail();
+                                    app.detail_target.set(Some(DetailTarget {
+                                        item_id: catalog_item_id.clone(),
+                                        initial_tab: "overview".to_string(),
+                                    }));
+                                }),
+                            ));
+                        }
+                        if already_queued && kind == "tv" {
+                            link_kids.push(track_title(app, st, title_req));
+                        }
+                        if is_available {
+                            let destination = if b_field(&it, &["available_on_plex"]) {
+                                "Available on Plex. Open Plex and search for this title."
+                            } else {
+                                "Available in the library. Search for this title in your media player."
+                            };
+                            link_kids.push(d::p_t("request-destination", destination.into()));
+                        }
+                        d::el(
+                            "stack",
+                            vec![
+                                d::p_t(
+                                    "req-detail-overview sensitive-text",
+                                    if overview.is_empty() {
+                                        "No synopsis available.".to_string()
+                                    } else {
+                                        overview
+                                    },
+                                ),
+                                d::el("req-detail-links", link_kids),
+                            ],
+                        )
+                    }));
+
+                    let seasons_field = d::show_if_boxed(
+                        Box::new(move || st.selected_item.with(|it| norm_kind(it) == "tv")),
+                        Box::new(move || {
+                            let additional_now = move || {
+                                let it = st.selected_item.get();
+                                let quick = request_key(&it).and_then(|key| st.quick_status(key));
+                                let mut ms = discover_status(&it);
+                                if can_quick_request(&ms) {
+                                    match quick {
+                                        Some(QuickRequest::Submitting) => ms = "submitting".into(),
+                                        Some(QuickRequest::Submitted) => ms = "requested".into(),
+                                        None => {}
+                                    }
+                                }
+                                let is_available = ms == "available";
+                                let already_queued = matches!(
+                                    ms.as_str(),
+                                    "tracking"
+                                        | "waiting_release"
+                                        | "pending"
+                                        | "approved"
+                                        | "processing"
+                                ) || quick == Some(QuickRequest::Submitted);
+                                let q4k = st.req_is_4k.get();
+                                let taken = if q4k {
+                                    b_field(&it, &["queued_4k"])
+                                } else {
+                                    quick == Some(QuickRequest::Submitted)
+                                        || it
+                                            .get("queued_hd")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(already_queued)
+                                };
+                                (is_available || already_queued) && taken
+                            };
+                            view! {
+                        <div class="field">
+                            <label>{move || if additional_now() { "Additional seasons (required)" } else { "Seasons" }}</label>
+                            <input
+                                type="text"
+                                aria-label="Seasons"
+                                placeholder=move || if additional_now() { "Enter season numbers, e.g. 3, 4" } else { "Leave blank for all, or enter 1, 3, 4" }
+                                prop:value=move || st.req_seasons.get()
+                                on:input=move |ev| st.req_seasons.set(event_target_value(&ev))
+                            />
+                        </div>
+                    }
+                    .into_any()
+                        }),
+                    );
+
+                    let four_k_field = d::show_if_boxed(
                         Box::new(move || {
                             st.quota.data.with(|q| b_field(q, &["can_request_4k"])) || is_admin(app)
                         }),
                         Box::new(move || {
                             d::checkbox_row("check-row", "Request 4K quality", st.req_is_4k)
                         }),
-                    ),
-                ],
-            );
+                    );
 
-            let blocked = request_limit(app, st, kind, selected_4k);
-            let primary_action = if quick == Some(QuickRequest::Submitting) {
-                d::btn_dis("btn", "Requesting…".into(), true, || {})
-            } else if is_available && !selected_4k && kind != "tv" {
-                d::empty()
-            } else if monarr_status == "unknown" || is_requested {
-                track_title(app, st, title_req.clone())
-            } else if let Some(reason) = blocked {
-                d::btn_dis("btn", reason.into(), true, || {})
-            } else {
-                let selection = st.detail_epoch.get_untracked();
-                d::btn_busy_dis(
-                    "btn primary",
-                    "Submit Request",
-                    "Submitting...",
-                    Box::new(move || st.req_submitting.get()),
-                    Box::new(move || {
-                        st.req_submitting.get()
-                            || (additional && st.req_seasons.with(|s| missing_seasons(s)))
-                    }),
-                    Box::new(move || {
-                        if st.req_submitting.get_untracked()
-                            || st.detail_epoch.get_untracked() != selection
-                        {
-                            return;
-                        }
-                        let seasons = st.req_seasons.get_untracked();
-                        if additional && missing_seasons(&seasons) {
-                            app.toast("warn", "Enter the additional seasons you need.");
-                            return;
-                        }
-                        let body = match build_request_payload(&it, selected_4k, &seasons) {
-                            Ok(b) => b,
-                            Err(msg) => {
-                                app.toast("danger", msg);
-                                return;
+                    let body = d::el(
+                        "modal-body",
+                        vec![
+                            d::show_if_boxed(
+                                Box::new(move || st.detail_loading.get()),
+                                Box::new(|| {
+                                    d::div_t("field-hint", "Loading TMDB details...".to_string())
+                                }),
+                            ),
+                            d::show_if_boxed(
+                                Box::new(move || !st.detail_err.get().is_empty()),
+                                Box::new(move || d::div_t("field-hint", st.detail_err.get())),
+                            ),
+                            overview_and_links,
+                            seasons_field,
+                            four_k_field,
+                        ],
+                    );
+
+                    let foot_action = d::dyn_v_boxed(Box::new(move || {
+                        let it = st.selected_item.get();
+                        let kind = norm_kind(&it);
+                        let title_req = s_field(&it, &["title", "name"]).to_string();
+                        let quick = request_key(&it).and_then(|key| st.quick_status(key));
+                        let mut monarr_status = discover_status(&it);
+                        if can_quick_request(&monarr_status) {
+                            match quick {
+                                Some(QuickRequest::Submitting) => {
+                                    monarr_status = "submitting".into()
+                                }
+                                Some(QuickRequest::Submitted) => monarr_status = "requested".into(),
+                                None => {}
                             }
+                        }
+                        let is_available = monarr_status == "available";
+                        let already_queued = matches!(
+                            monarr_status.as_str(),
+                            "tracking" | "waiting_release" | "pending" | "approved" | "processing"
+                        ) || quick == Some(QuickRequest::Submitted);
+                        let selected_4k = st.req_is_4k.get();
+                        let quality_taken = if selected_4k {
+                            b_field(&it, &["queued_4k"])
+                        } else {
+                            quick == Some(QuickRequest::Submitted)
+                                || it
+                                    .get("queued_hd")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(already_queued)
                         };
-                        let scope = request_scope(kind, &seasons, selected_4k);
-                        st.req_submitting.set(true);
-                        run_api(
-                            "POST",
-                            "/api/v1/request".to_string(),
-                            body,
-                            Box::new(move |response| {
-                                if st.detail_epoch.try_get_untracked() == Some(selection) {
-                                    let outcome = request_outcome(&response);
-                                    st.receipt.set(Some(format!("{scope} · {outcome}")));
-                                } else {
-                                    app.toast("ok", "Request submitted");
-                                }
-                                app.trigger_refresh();
-                            }),
-                            Box::new(move |e| app.toast("danger", e)),
-                            Some(Box::new(move || {
-                                if st.detail_epoch.try_get_untracked() == Some(selection) {
-                                    st.req_submitting.set(false);
-                                }
-                            })),
-                        );
-                    }),
-                )
-            };
+                        let is_requested =
+                            (already_queued || is_available) && quality_taken && kind != "tv";
+                        let additional =
+                            kind == "tv" && (is_available || already_queued) && quality_taken;
+                        let blocked = request_limit(app, st, kind, selected_4k);
+                        if quick == Some(QuickRequest::Submitting) {
+                            d::btn_dis("btn", "Requesting…".into(), true, || {})
+                        } else if is_available && !selected_4k && kind != "tv" {
+                            d::empty()
+                        } else if monarr_status == "unknown" || is_requested {
+                            track_title(app, st, title_req)
+                        } else if let Some(reason) = blocked {
+                            d::btn_dis("btn", reason.into(), true, || {})
+                        } else {
+                            let selection = st.detail_epoch.get_untracked();
+                            d::btn_busy_dis(
+                                "btn primary",
+                                "Submit Request",
+                                "Submitting...",
+                                Box::new(move || st.req_submitting.get()),
+                                Box::new(move || {
+                                    st.req_submitting.get()
+                                        || (additional
+                                            && st.req_seasons.with(|s| missing_seasons(s)))
+                                }),
+                                Box::new(move || {
+                                    if st.req_submitting.get_untracked()
+                                        || st.detail_epoch.get_untracked() != selection
+                                    {
+                                        return;
+                                    }
+                                    let seasons = st.req_seasons.get_untracked();
+                                    if additional && missing_seasons(&seasons) {
+                                        app.toast("warn", "Enter the additional seasons you need.");
+                                        return;
+                                    }
+                                    let it_now = st.selected_item.get_untracked();
+                                    let sel_4k = st.req_is_4k.get_untracked();
+                                    let body =
+                                        match build_request_payload(&it_now, sel_4k, &seasons) {
+                                            Ok(b) => b,
+                                            Err(msg) => {
+                                                app.toast("danger", msg);
+                                                return;
+                                            }
+                                        };
+                                    let scope = request_scope(kind, &seasons, sel_4k);
+                                    st.req_submitting.set(true);
+                                    run_api(
+                                        "POST",
+                                        "/api/v1/request".to_string(),
+                                        body,
+                                        Box::new(move |response| {
+                                            if st.detail_epoch.try_get_untracked()
+                                                == Some(selection)
+                                            {
+                                                let outcome = request_outcome(&response);
+                                                st.receipt
+                                                    .set(Some(format!("{scope} · {outcome}")));
+                                            } else {
+                                                app.toast("ok", "Request submitted");
+                                            }
+                                            app.trigger_refresh();
+                                        }),
+                                        Box::new(move |e| app.toast("danger", e)),
+                                        Some(Box::new(move || {
+                                            if st.detail_epoch.try_get_untracked()
+                                                == Some(selection)
+                                            {
+                                                st.req_submitting.set(false);
+                                            }
+                                        })),
+                                    );
+                                }),
+                            )
+                        }
+                    }));
 
-            let foot = d::el(
-                "modal-foot",
-                vec![
-                    d::btn_dis_fn(
-                        "btn",
-                        "Back to Discover",
-                        Box::new(move || st.req_submitting.get()),
-                        "",
-                        Box::new(move || st.close_detail()),
-                    ),
-                    primary_action,
-                ],
+                    let foot = d::el(
+                        "modal-foot",
+                        vec![
+                            d::btn_dis_fn(
+                                "btn",
+                                "Back to Discover",
+                                Box::new(move || st.req_submitting.get()),
+                                "",
+                                Box::new(move || st.close_detail()),
+                            ),
+                            foot_action,
+                        ],
+                    );
+
+                    d::el("stack", vec![hero_view, body, foot])
+                }),
             );
 
             detail_modal_shell(
@@ -2567,7 +2777,7 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                         st.close_detail();
                     }
                 }),
-                vec![d::el("req-detail-hero", hero_kids), body, foot],
+                vec![receipt_view, detail_view],
             )
         }),
     )
@@ -2609,7 +2819,7 @@ fn render_email_feedback(fb_sig: RwSignal<Value>) -> AnyView {
 
         let mut head = vec![d::strong_t(title)];
         if !detail.is_empty() {
-            head.push(d::span_t("field-hint", detail));
+            head.push(d::span_t("field-hint sensitive-text", detail));
         }
         let mut kids = vec![d::el("row w-full", head)];
         if !checks.is_empty() {
@@ -2631,7 +2841,7 @@ fn render_email_feedback(fb_sig: RwSignal<Value>) -> AnyView {
                         d::strong_t(lbl),
                     ];
                     if !det.is_empty() {
-                        row.push(d::span_t("field-hint", det));
+                        row.push(d::span_t("field-hint sensitive-text", det));
                     }
                     d::el("flex wrap fs-125", row)
                 })
@@ -2714,6 +2924,7 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
     let channels = PortalRead::new();
     let channel_epoch = RwSignal::new(0u64);
     let channel_busy = d::sig_bool(false);
+    let ch_action_busy_id = RwSignal::new(Option::<String>::None);
     let email_revision = RwSignal::new(0u64);
     let email_dirty = d::sig_bool(false);
     let email_epoch = RwSignal::new(0u64);
@@ -2812,23 +3023,31 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
     let save_email = move || {
         let mode = em_mode.get_untracked();
         let proto = em_in_proto.get_untracked();
-        let Some(smtp_port) = valid_port(&em_smtp_port.get_untracked()) else {
-            set_email_feedback(
-                email_feedback,
-                "danger",
-                "Invalid SMTP port",
-                "Enter a whole number from 1 to 65535",
-            );
-            return;
-        };
-        let Some(in_port) = valid_port(&em_in_port.get_untracked()) else {
-            set_email_feedback(
-                email_feedback,
-                "danger",
-                "Invalid incoming port",
-                "Enter a whole number from 1 to 65535",
-            );
-            return;
+        let (smtp_port, in_port) = if mode == "muddlemail" {
+            (
+                valid_port(&em_smtp_port.get_untracked()).unwrap_or(587),
+                valid_port(&em_in_port.get_untracked()).unwrap_or(993),
+            )
+        } else {
+            let Some(sp) = valid_port(&em_smtp_port.get_untracked()) else {
+                set_email_feedback(
+                    email_feedback,
+                    "danger",
+                    "Invalid SMTP port",
+                    "Enter a whole number from 1 to 65535",
+                );
+                return;
+            };
+            let Some(ip) = valid_port(&em_in_port.get_untracked()) else {
+                set_email_feedback(
+                    email_feedback,
+                    "danger",
+                    "Invalid incoming port",
+                    "Enter a whole number from 1 to 65535",
+                );
+                return;
+            };
+            (sp, ip)
         };
         email_epoch.update(|id| *id += 1);
         let revision = email_revision.get_untracked();
@@ -3207,14 +3426,23 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                 "subbox stack",
                 vec![
                     d::div_t("field-label", "Send Test Email".to_string()),
-                    d::field_input_ty(
-                        "",
+                    d::input_aria(
                         "text",
+                        "sensitive-text",
                         "To (optional CSV; defaults to Notify Recipients)",
+                        "Test email recipients",
                         send_to,
+                        None,
                     ),
-                    d::field_input_ty("", "text", "Subject", send_subj),
-                    d::field_input_ty("", "text", "Message body...", send_body),
+                    d::input_aria("text", "", "Subject", "Test email subject", send_subj, None),
+                    d::input_aria(
+                        "text",
+                        "",
+                        "Message body...",
+                        "Test email message body",
+                        send_body,
+                        None,
+                    ),
                     busy_btn(
                         "btn sm",
                         "Send Email",
@@ -3299,9 +3527,17 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                         d::el(
                             "two-col",
                             vec![
-                                d::field_input_ty("", "text", "Channel name", ch_name),
-                                d::field_select(
+                                d::input_aria(
+                                    "text",
+                                    "sensitive-text",
+                                    "Channel name",
+                                    "Notification channel name",
+                                    ch_name,
+                                    None,
+                                ),
+                                d::select_static(
                                     "",
+                                    "Notification channel kind",
                                     ch_kind,
                                     &[
                                         ("discord", "Discord"),
@@ -3315,8 +3551,22 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                                 ),
                             ],
                         ),
-                        d::field_input_ty("", "url", "Webhook URL or target endpoint", ch_target),
-                        d::field_input_ty("", "password", "Optional secret / token", ch_secret),
+                        d::input_aria(
+                            "url",
+                            "sensitive-text",
+                            "Webhook URL or target endpoint",
+                            "Webhook URL or target endpoint",
+                            ch_target,
+                            None,
+                        ),
+                        d::input_aria(
+                            "password",
+                            "",
+                            "Optional secret / token",
+                            "Optional notification channel secret",
+                            ch_secret,
+                            None,
+                        ),
                         d::btn_busy_lbl(
                             "btn sm primary",
                             "+ Add Channel",
@@ -3398,8 +3648,8 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                                 s_field(&n, &["kind", "channel_type", "provider"]).to_string();
                             let target = s_field(&n, &["target", "webhook_url", "url"]).to_string();
                             let enabled = b_field(&n, &["enabled"]);
-                            let id_t = id.clone();
-                            let id_tog = id.clone();
+                            let id_t = StoredValue::new(id.clone());
+                            let id_tog = StoredValue::new(id.clone());
                             let id_del = id;
                             let name_del = name.clone();
                             let mut tog_payload = n.clone();
@@ -3410,7 +3660,7 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                             let mut left = vec![d::el(
                                 "flex wrap",
                                 vec![
-                                    d::strong_t(name),
+                                    d::strong_cls("sensitive-text", name),
                                     d::span_t("badge", kind),
                                     d::span_t(
                                         if enabled { "badge ok" } else { "badge info" },
@@ -3428,16 +3678,20 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                             let acts = d::el(
                                 "flex",
                                 vec![
-                                    d::btn_boxed(
+                                    id_busy_btn(
                                         "btn xs",
-                                        "Test".to_string(),
-                                        false,
+                                        "Test",
+                                        "Testing...",
+                                        ch_action_busy_id,
+                                        id_t,
                                         Box::new(move || {
+                                            let cid = id_t.get_value();
+                                            ch_action_busy_id.set(Some(cid.clone()));
                                             run_api(
                                                 "POST",
                                                 crate::api::fmt_wrap(
                                                     "/api/v1/notifications/channels/",
-                                                    &(url_encode(&id_t)),
+                                                    &(url_encode(&cid)),
                                                     "/test",
                                                 ),
                                                 json!({}),
@@ -3453,29 +3707,43 @@ pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
                                                     }
                                                 }),
                                                 Box::new(move |e| app.toast("danger", e)),
-                                                None,
+                                                Some(Box::new(move || {
+                                                    let _ = ch_action_busy_id.try_set(None);
+                                                })),
                                             );
                                         }),
                                     ),
-                                    d::btn_boxed(
+                                    id_busy_btn(
                                         "btn xs",
-                                        if enabled { "Disable" } else { "Enable" }.to_string(),
-                                        false,
+                                        if enabled { "Disable" } else { "Enable" },
+                                        "Saving...",
+                                        ch_action_busy_id,
+                                        id_tog,
                                         Box::new(move || {
-                                            spawn_mutation(
-                                                app,
+                                            let cid = id_tog.get_value();
+                                            ch_action_busy_id.set(Some(cid.clone()));
+                                            run_api(
                                                 "PATCH",
                                                 crate::api::fmt_pre(
                                                     "/api/v1/notifications/channels/",
-                                                    &(url_encode(&id_tog)),
+                                                    &(url_encode(&cid)),
                                                 ),
-                                                Some(tog_payload.clone()),
-                                                if enabled {
-                                                    "Channel disabled"
-                                                } else {
-                                                    "Channel enabled"
-                                                },
-                                                Some(local_tick),
+                                                tog_payload.clone(),
+                                                Box::new(move |_| {
+                                                    app.toast(
+                                                        "ok",
+                                                        if enabled {
+                                                            "Channel disabled"
+                                                        } else {
+                                                            "Channel enabled"
+                                                        },
+                                                    );
+                                                    let _ = local_tick.try_update(|n| *n += 1);
+                                                }),
+                                                Box::new(move |e| app.toast("danger", e)),
+                                                Some(Box::new(move || {
+                                                    let _ = ch_action_busy_id.try_set(None);
+                                                })),
                                             );
                                         }),
                                     ),

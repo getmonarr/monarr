@@ -377,15 +377,16 @@ fn render_suggestion_row(
         None => item.title.clone(),
     };
     let kind_lbl = if item.kind == "tv" { "TV" } else { "Movie" };
+    let incog = app.incognito.get();
     let mut left = vec![d::el(
         "flex wrap",
         vec![
-            d::strong_t(heading),
+            d::strong_cls("sensitive-text", heading),
             d::span_t("badge", kind_lbl.to_string()),
         ],
     )];
     if !item.reason.is_empty() {
-        left.push(d::div_t("field-hint", item.reason.clone()));
+        left.push(d::div_t("field-hint sensitive-text", item.reason.clone()));
     }
 
     let mut acts = Vec::new();
@@ -394,7 +395,11 @@ fn render_suggestion_row(
         acts.push(d::btn_aria_boxed(
             "btn xs primary",
             "Open".to_string(),
-            crate::api::fmt_wrap("Open ", &(item.title), " to request"),
+            if incog {
+                "Open suggestion to request".to_string()
+            } else {
+                crate::api::fmt_wrap("Open ", &(item.title), " to request")
+            },
             String::new(),
             busy,
             Box::new(move || cb(discover_val.clone())),
@@ -406,7 +411,11 @@ fn render_suggestion_row(
     acts.push(d::btn_aria_boxed(
         "btn xs",
         "Dismiss".to_string(),
-        crate::api::fmt_pre("Dismiss ", &(item.title)),
+        if incog {
+            "Dismiss suggestion".to_string()
+        } else {
+            crate::api::fmt_pre("Dismiss ", &(item.title))
+        },
         String::new(),
         busy,
         Box::new(move || sug.dismiss(app, d_kind.clone(), d_id)),
@@ -536,16 +545,20 @@ pub fn render_watched_action(
                 )
         }),
         Box::new(move || {
-            let aria = crate::api::fmt_wrap(
-                "Mark ",
-                &(title_sv.get_value()),
-                " as watched for suggestions",
-            );
             d::dyn_v_boxed(Box::new(move || {
+                let aria = if app.incognito.get() {
+                    "Mark item as watched for suggestions".to_string()
+                } else {
+                    crate::api::fmt_wrap(
+                        "Mark ",
+                        &(title_sv.get_value()),
+                        " as watched for suggestions",
+                    )
+                };
                 d::btn_aria_boxed(
                     "btn xs",
                     "Watched".to_string(),
-                    aria.clone(),
+                    aria,
                     String::new(),
                     sug.busy.get(),
                     Box::new(move || sug.mark_watched(app, id_sv.get_value())),

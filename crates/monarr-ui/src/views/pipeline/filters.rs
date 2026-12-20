@@ -197,11 +197,14 @@ impl Group {
                     let pressed = key.clone();
                     let count = key.clone();
                     let icon = (self == Self::Status).then(|| status_icon(&key));
-                    let label_class = if key.starts_with('=') && key.len() > 1 {
+                    let is_sensitive = key.starts_with('=') && key.len() > 1;
+                    let label_class = if is_sensitive {
                         "trunc sensitive-text"
                     } else {
                         "trunc"
                     };
+                    let app = expect_context::<AppState>();
+                    let tip = label.clone();
                     view! {
                         <button type="button" class="queue-filter"
                             aria-pressed=move || selected.with(|s| if s == &pressed {"true"} else {"false"})
@@ -210,7 +213,13 @@ impl Group {
                                 scroll_top.set(0.0);
                             }>
                             {icon}
-                            <span class=label_class title=label>{label.clone()}</span>
+                            <span class=label_class title=move || {
+                                if is_sensitive && app.incognito.get() {
+                                    None
+                                } else {
+                                    Some(tip.clone())
+                                }
+                            }>{label.clone()}</span>
                             <span class="queue-filter-count">
                                 {move || counts.with(|m| m.get(&count).copied().unwrap_or_default())}
                             </span>

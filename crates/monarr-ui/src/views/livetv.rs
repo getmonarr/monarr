@@ -28,7 +28,21 @@ mod lt {
     }
 
     pub fn div_ds(cls: &'static str, style: String, kids: Vec<AnyView>) -> AnyView {
-        view! { <div class=cls style=style>{kids}</div> }.into_any()
+        let mut h = None::<String>;
+        let mut l = None::<String>;
+        let mut w = None::<String>;
+        for part in style.split(';') {
+            if let Some((k, v)) = part.split_once(':') {
+                let val = v.trim().to_string();
+                match k.trim() {
+                    "height" => h = Some(val),
+                    "left" => l = Some(val),
+                    "width" => w = Some(val),
+                    _ => {}
+                }
+            }
+        }
+        view! { <div class=cls style:height=h style:left=l style:width=w>{kids}</div> }.into_any()
     }
 
     pub fn sens(text: String) -> AnyView {
@@ -39,24 +53,16 @@ mod lt {
         dom::strong_cls("sensitive-text", text)
     }
 
-    pub fn p_s(style: &'static str, text: String) -> AnyView {
-        sk::el_s("", style, vec![dom::p_t("", text)])
-    }
-
     pub fn field(label: &'static str, ctrl: AnyView) -> AnyView {
         dom::label_field("", label, ctrl)
     }
 
-    pub fn field_s(style: &'static str, label: &'static str, ctrl: AnyView) -> AnyView {
-        sk::el_s(
-            "field",
-            style,
-            vec![hk::label_for("", label.to_string()), ctrl],
-        )
+    pub fn field_s(_style: &'static str, label: &'static str, ctrl: AnyView) -> AnyView {
+        dom::el("field", vec![hk::label_for("", label.to_string()), ctrl])
     }
 
     pub fn two_col(a: AnyView, b: AnyView) -> AnyView {
-        sk::el_s("two-col", "gap:8px;", vec![a, b])
+        dom::el("two-col g-8", vec![a, b])
     }
 
     pub fn seg_tab(
@@ -115,11 +121,18 @@ mod lt {
         let step = (!c.step.is_empty()).then_some(c.step);
         let sig = c.sig;
         let extra = c.on_extra;
+        let w = if c.style.contains("92px") {
+            Some("92px")
+        } else {
+            None
+        };
+        let aria = if c.ph.is_empty() { None } else { Some(c.ph) };
         view! {
             <input
                 type=c.ty
                 class=c.cls
-                style=c.style
+                style:width=w
+                aria-label=aria
                 placeholder=c.ph
                 autocomplete=ac
                 min=min
@@ -198,11 +211,12 @@ mod lt {
         }
     }
 
-    pub fn checkbox_only(
+    pub fn checkbox_only_aria(
+        aria_label: String,
         checked: Box<dyn Fn() -> bool + Send + Sync>,
         on_change: Box<dyn Fn(bool)>,
     ) -> AnyView {
-        dom::checkbox_aria(String::new(), checked, on_change)
+        dom::checkbox_aria(aria_label, checked, on_change)
     }
 
     pub fn estimate_vlist_height(is_epg: bool) -> f64 {
@@ -330,13 +344,24 @@ mod lt {
         } else {
             "vlist-row clickable"
         };
+        let click_rc = std::rc::Rc::new(on_click);
+        let key_rc = click_rc.clone();
+        let h = crate::api::fmt_suf(&(fmt_fixed0(row_h)), "px");
         view! {
             <div
                 class=cls
-                style=crate::api::fmt_wrap("height:", &(fmt_fixed0(row_h)), "px;")
+                style:height=h
                 role="option"
+                tabindex="0"
                 aria-selected=if active { "true" } else { "false" }
-                on:click=move |_| on_click()
+                on:click=move |_| click_rc()
+                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                    let key = ev.key();
+                    if key == "Enter" || key == " " {
+                        ev.prevent_default();
+                        key_rc();
+                    }
+                }
             >{kids}</div>
         }
         .into_any()
@@ -438,8 +463,8 @@ mod lt {
                 ),
                 dom::btn_kids(
                     "btn sm ghost",
-                    String::new(),
-                    String::new(),
+                    "Close".to_string(),
+                    "Close".to_string(),
                     Box::new(move || revealed_secret.set(None)),
                     vec![sk::icon(IconKind::Close, 15)],
                 ),
@@ -453,18 +478,37 @@ mod lt {
         )
     }
 
-    pub fn video_el(src: RwSignal<String>, on_err: Box<dyn Fn()>) -> AnyView {
-        view! {
-            <video
-                controls=true
-                autoplay=true
-                playsinline=true
-                style="width:100%;max-height:68vh;background:#000;border-radius:6px;"
-                prop:src=move || src.get()
-                on:error=move |_| on_err()
-            />
-        }
-        .into_any()
+    pub fn video_el(
+        src: RwSignal<String>,
+        on_err: Box<dyn Fn()>,
+        on_playing: Box<dyn Fn()>,
+    ) -> AnyView {
+        let on_err = StoredValue::new_local(on_err);
+        let on_playing = StoredValue::new_local(on_playing);
+        dom::show_if_boxed(
+            Box::new(move || !src.get().is_empty()),
+            Box::new(move || {
+                view! {
+                    <video
+                        controls=true
+                        autoplay=true
+                        playsinline=true
+                        class="w-full"
+                        style:max-height="68vh"
+                        style:background="#000"
+                        style:border-radius="6px"
+                        prop:src=move || src.get()
+                        on:playing=move |_| on_playing.with_value(|f| f())
+                        on:error=move |_| {
+                            if !src.get_untracked().is_empty() {
+                                on_err.with_value(|f| f());
+                            }
+                        }
+                    />
+                }
+                .into_any()
+            }),
+        )
     }
 
     pub fn dialog_modal(
@@ -534,10 +578,13 @@ fn render_watch_modal(watch_target: RwSignal<Option<Value>>) -> AnyView {
     let mode = hk::sig_str("remux");
     let src_url = hk::sig_str("");
     let err_msg = hk::sig_str("");
+    let req_gen = RwSignal::new(0u64);
 
     k::effect(Box::new(move || {
         let target = watch_target.get();
         let m = mode.get();
+        let my_gen = req_gen.get_untracked().wrapping_add(1);
+        req_gen.set(my_gen);
         err_msg.set(String::new());
         src_url.set(String::new());
         let Some(t) = target else {
@@ -570,22 +617,29 @@ fn render_watch_modal(watch_target: RwSignal<Option<Value>>) -> AnyView {
                 "POST",
                 "/api/v1/livetv/watch-ticket".into(),
                 Some(body),
-                Box::new(move |res| match res {
-                    Ok(v) => {
-                        let wt = s_field(&v, &["wt"]);
-                        if wt.is_empty() {
-                            err_msg.set("Missing watch ticket".into());
-                        } else {
-                            src_url.set(crate::api::sbuf!(base, "&wt=", url_encode(wt)));
-                        }
+                Box::new(move |res| {
+                    if req_gen.try_get_untracked() != Some(my_gen) {
+                        return;
                     }
-                    Err(e) => {
-                        let (_, msg) = classify_watch_error(&e.to_string());
-                        err_msg.set(msg);
+                    match res {
+                        Ok(v) => {
+                            let wt = s_field(&v, &["wt"]);
+                            if wt.is_empty() {
+                                err_msg.set("Missing watch ticket".into());
+                            } else {
+                                err_msg.set(String::new());
+                                src_url.set(crate::api::sbuf!(base, "&wt=", url_encode(wt)));
+                            }
+                        }
+                        Err(e) => {
+                            let (_, msg) = classify_watch_error(&e.to_string());
+                            err_msg.set(msg);
+                        }
                     }
                 }),
             );
         } else {
+            err_msg.set(String::new());
             src_url.set(base);
         }
     }));
@@ -645,10 +699,17 @@ fn render_watch_modal(watch_target: RwSignal<Option<Value>>) -> AnyView {
                     );
                     err_msg.set(msg);
                 }),
+                Box::new(move || {
+                    let _ = err_msg.try_set(String::new());
+                }),
             );
             lt::dialog_modal(
                 watch_target,
-                title,
+                if expect_context::<AppState>().incognito.get() {
+                    "Live Player".to_string()
+                } else {
+                    title
+                },
                 vec![controls, err_banner, player],
                 vec![k::btn(
                     "btn sm ghost",
@@ -1019,25 +1080,56 @@ fn live_tv_dashboard(app: AppState) -> AnyView {
     let telemetry = hk::sig_null();
     let sessions = hk::sig_vals();
     let sources = hk::sig_vals();
+    let dash_err = hk::sig_str("");
+    let dash_gen = RwSignal::new(0u64);
     let syncing_id = dom::sig_opt_str();
+    let kick_target = RwSignal::new(Option::<Value>::None);
+    let kick_busy = hk::sig_bool(false);
 
     k::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
         let _ev = app.livetv_event_tick.get();
+        let my_gen = dash_gen.get_untracked().wrapping_add(1);
+        dash_gen.set(my_gen);
+        dash_err.set(String::new());
         fetch_json(
             "/api/v1/livetv/telemetry".to_string(),
-            Box::new(move |v| telemetry.set(v)),
-            None,
+            Box::new(move |v| {
+                if dash_gen.try_get_untracked() == Some(my_gen) {
+                    let _ = telemetry.try_set(v);
+                }
+            }),
+            Some(Box::new(move |st| {
+                if dash_gen.try_get_untracked() == Some(my_gen) && st != 503 {
+                    let _ = dash_err.try_set(format!("Telemetry load failed (HTTP {st})"));
+                }
+            })),
         );
-        fetch_list(
+        fetch_json(
             "/api/v1/livetv/sessions".to_string(),
-            &["sessions", "items"],
-            sessions,
+            Box::new(move |v| {
+                if dash_gen.try_get_untracked() == Some(my_gen) {
+                    let _ = sessions.try_set(arr_field(&v, &["sessions", "items"]).to_vec());
+                }
+            }),
+            Some(Box::new(move |st| {
+                if dash_gen.try_get_untracked() == Some(my_gen) && st != 503 {
+                    let _ = dash_err.try_set(format!("Sessions load failed (HTTP {st})"));
+                }
+            })),
         );
-        fetch_list(
+        fetch_json(
             "/api/v1/livetv/sources".to_string(),
-            &["sources", "items"],
-            sources,
+            Box::new(move |v| {
+                if dash_gen.try_get_untracked() == Some(my_gen) {
+                    let _ = sources.try_set(arr_field(&v, &["sources", "items"]).to_vec());
+                }
+            }),
+            Some(Box::new(move |st| {
+                if dash_gen.try_get_untracked() == Some(my_gen) && st != 503 {
+                    let _ = dash_err.try_set(format!("Sources load failed (HTTP {st})"));
+                }
+            })),
         );
     }));
 
@@ -1160,7 +1252,7 @@ fn live_tv_dashboard(app: AppState) -> AnyView {
             }
             let rows = list
                 .into_iter()
-                .map(|sess| render_session_row(app, sess))
+                .map(|sess| render_session_row(app, sess, kick_target))
                 .collect();
             sk::table_view(
                 &[
@@ -1230,9 +1322,103 @@ fn live_tv_dashboard(app: AppState) -> AnyView {
         })),
     ]);
 
+    let err_banner = k::show_if(
+        Box::new(move || !dash_err.get().is_empty()),
+        Box::new(move || {
+            k::div(
+                "banner warn",
+                vec![
+                    k::span("f-1", dash_err.get()),
+                    dom::btn("btn sm", "Retry", move || app.trigger_refresh()),
+                ],
+            )
+        }),
+    );
+
+    let kick_modal = k::show_if(
+        Box::new(move || kick_target.get().is_some()),
+        Box::new(move || {
+            let kt = kick_target.get().unwrap_or(Value::Null);
+            let ch_id = s_field(&kt, &["channel_id"]).to_string();
+            let ch_name = s_field(&kt, &["channel_name"]).to_string();
+            let cid_run = ch_id.clone();
+            lt::dialog_modal(
+                kick_target,
+                "Kick / Kill Channel Viewers".to_string(),
+                vec![
+                    lt::strong_sens(ch_name),
+                    dom::p_t(
+                        "field-hint",
+                        format!("Disconnects all active viewers on channel {ch_id}."),
+                    ),
+                ],
+                vec![
+                    k::btn(
+                        "btn sm ghost",
+                        "Cancel",
+                        Box::new(move || kick_target.set(None)),
+                    ),
+                    lt::btn_d(
+                        "btn sm danger",
+                        "Kill Channel Viewers".to_string(),
+                        Box::new(move || kick_busy.get()),
+                        Box::new(move || {
+                            if kick_busy.get_untracked() || cid_run.is_empty() {
+                                return;
+                            }
+                            kick_busy.set(true);
+                            spawn_req_res(
+                                "POST",
+                                crate::api::fmt_wrap(
+                                    "/api/v1/livetv/channels/",
+                                    &(url_encode(&cid_run)),
+                                    "/kick",
+                                ),
+                                Some(json!({})),
+                                Box::new(move |res| {
+                                    let _ = kick_busy.try_set(false);
+                                    let _ = kick_target.try_set(None);
+                                    match res {
+                                        Ok(v) => {
+                                            let kicked_cnt = i_field(&v, &["kicked_count"]);
+                                            let kicked_ok = v
+                                                .get("kicked")
+                                                .and_then(Value::as_bool)
+                                                .unwrap_or(kicked_cnt > 0);
+                                            if !kicked_ok || kicked_cnt == 0 {
+                                                app.toast(
+                                                    "warn",
+                                                    "No active viewers were disconnected on that channel.",
+                                                );
+                                            } else {
+                                                app.toast(
+                                                    "ok",
+                                                    format!("Disconnected {kicked_cnt} active viewer(s)"),
+                                                );
+                                            }
+                                            app.trigger_refresh();
+                                        }
+                                        Err(e) => app.toast("danger", format!("Kick failed: {e}")),
+                                    }
+                                }),
+                            );
+                        }),
+                    ),
+                ],
+            )
+        }),
+    );
+
     k::div(
         "stack",
-        vec![kpi_section, providers_card, sessions_card, events_card],
+        vec![
+            err_banner,
+            kpi_section,
+            providers_card,
+            sessions_card,
+            events_card,
+            kick_modal,
+        ],
     )
 }
 
@@ -1313,7 +1499,10 @@ fn render_provider_health_card(
                 sk::el_s(
                     "flex",
                     "min-width:0;",
-                    vec![sk::strong_cls("trunc", name), k::span("badge mono", kind)],
+                    vec![
+                        sk::strong_cls("trunc sensitive-text", name),
+                        k::span("badge mono", kind),
+                    ],
                 ),
                 sk::status_badge(health_tone, health_lbl),
             ],
@@ -1380,18 +1569,13 @@ fn render_provider_health_card(
         ),
     ];
     if !last_err.is_empty() {
-        kids.push(sk::div_ts(
-            "field-hint",
-            "color:var(--danger-fg);",
-            last_err,
-        ));
+        kids.push(dom::div_t("field-hint fg-danger sensitive-text", last_err));
     }
     k::div("subbox stack", kids)
 }
 
-fn render_session_row(app: AppState, sess: Value) -> AnyView {
+fn render_session_row(app: AppState, sess: Value, kick_target: RwSignal<Option<Value>>) -> AnyView {
     let ch_id = s_field(&sess, &["channel_id", "id"]).to_string();
-    let sess_id = s_field(&sess, &["session_id", "id", "channel_id"]).to_string();
     let ch_name = s_field(&sess, &["channel_name", "name"]).to_string();
     let stream_lbl = s_field(&sess, &["stream_name", "active_stream_id", "stream_id"]).to_string();
     let state_lbl = s_field(&sess, &["state", "status"]).to_string();
@@ -1403,7 +1587,7 @@ fn render_session_row(app: AppState, sess: Value) -> AnyView {
 
     let ch_failover = ch_id.clone();
     let ch_reconnect = ch_id.clone();
-    let kick_target = sess_id.clone();
+    let kick_target_id = ch_id.clone();
     let kick_name = ch_name.clone();
 
     let state_tone = match state_lbl.to_ascii_lowercase().as_str() {
@@ -1542,25 +1726,10 @@ fn render_session_row(app: AppState, sess: Value) -> AnyView {
                         "btn xs danger",
                         "Kick / Kill",
                         Box::new(move || {
-                            ask_danger(
-                                app,
-                                "Kick / Kill Live Session",
-                                kick_name.clone(),
-                                crate::api::fmt_wrap(
-                                    "Terminates session ",
-                                    &(kick_target),
-                                    " and disconnects active viewer(s) on this channel.",
-                                ),
-                                "Kill Session",
-                                crate::api::fmt_wrap(
-                                    "/api/v1/livetv/sessions/",
-                                    &(url_encode(&kick_target)),
-                                    "/kick",
-                                ),
-                                "POST",
-                                json!({}),
-                                "Live TV session terminated",
-                            );
+                            kick_target.set(Some(json!({
+                                "channel_id": kick_target_id,
+                                "channel_name": kick_name,
+                            })));
                         }),
                     ),
                 ],
@@ -1672,6 +1841,13 @@ struct StudioState {
     pl_tz: RwSignal<String>,
     pl_expected_rev: RwSignal<String>,
     pl_items_spec: RwSignal<String>,
+    pl_error: RwSignal<String>,
+    pl_busy: RwSignal<bool>,
+    ch_gen: RwSignal<u64>,
+    st_gen: RwSignal<u64>,
+    sel_gen: RwSignal<u64>,
+    studio_err: RwSignal<String>,
+    rules_preview_busy: RwSignal<bool>,
 }
 
 impl StudioState {
@@ -1723,24 +1899,47 @@ impl StudioState {
             pl_tz: hk::sig_str("UTC"),
             pl_expected_rev: hk::sig_str(""),
             pl_items_spec: hk::sig_str(""),
+            pl_error: hk::sig_str(""),
+            pl_busy: hk::sig_bool(false),
+            ch_gen: RwSignal::new(0u64),
+            st_gen: RwSignal::new(0u64),
+            sel_gen: RwSignal::new(0u64),
+            studio_err: hk::sig_str(""),
+            rules_preview_busy: hk::sig_bool(false),
         }
     }
 
     fn load_playout(&self, ch_id: String) {
-        let (p_state, p_res, p_guide, p_rev) = (
+        let (p_state, p_res, p_guide, p_rev, p_err, selected, sel_gen) = (
             self.playout_state,
             self.playout_resolve,
             self.playout_guide,
             self.pl_expected_rev,
+            self.pl_error,
+            self.selected_channel,
+            self.sel_gen,
         );
+        let my_gen = sel_gen.get_untracked();
+        p_err.set(String::new());
         p_state.set(Value::Null);
         p_res.set(Value::Null);
         p_guide.set(Value::Null);
         let base =
             crate::api::fmt_wrap("/api/v1/livetv/channels/", &url_encode(&ch_id), "/playout");
+        let ch1 = ch_id.clone();
         fetch_json(
             base.clone(),
             Box::new(move |v| {
+                if sel_gen.try_get_untracked() != Some(my_gen)
+                    || selected
+                        .try_get_untracked()
+                        .flatten()
+                        .as_ref()
+                        .map(|c| s_field(c, &["id"]))
+                        != Some(ch1.as_str())
+                {
+                    return;
+                }
                 let rev = v
                     .get("playout")
                     .and_then(|p| p.get("active"))
@@ -1753,30 +1952,80 @@ impl StudioState {
                 });
                 p_state.set(v);
             }),
-            None,
+            Some(Box::new(move |st| {
+                if sel_gen.try_get_untracked() == Some(my_gen) && st != 404 && st != 503 {
+                    let _ = p_err.try_set(format!("Playout load failed (HTTP {st})"));
+                }
+            })),
         );
+        let ch2 = ch_id.clone();
         fetch_json(
             crate::api::fmt_suf(&base, "/resolve"),
-            Box::new(move |v| p_res.set(v)),
+            Box::new(move |v| {
+                if sel_gen.try_get_untracked() == Some(my_gen)
+                    && selected
+                        .try_get_untracked()
+                        .flatten()
+                        .as_ref()
+                        .map(|c| s_field(c, &["id"]))
+                        == Some(ch2.as_str())
+                {
+                    p_res.set(v);
+                }
+            }),
             None,
         );
         fetch_json(
             crate::api::fmt_suf(&base, "/guide?hours=6"),
-            Box::new(move |v| p_guide.set(v)),
+            Box::new(move |v| {
+                if sel_gen.try_get_untracked() == Some(my_gen)
+                    && selected
+                        .try_get_untracked()
+                        .flatten()
+                        .as_ref()
+                        .map(|c| s_field(c, &["id"]))
+                        == Some(ch_id.as_str())
+                {
+                    p_guide.set(v);
+                }
+            }),
             None,
         );
     }
 
     fn load_channel_streams(&self, ch_id: String) {
         let bound = self.bound_streams;
+        let selected = self.selected_channel;
+        let sel_gen = self.sel_gen;
+        let studio_err = self.studio_err;
+        let my_gen = sel_gen.get_untracked().wrapping_add(1);
+        sel_gen.set(my_gen);
+        let ch_chk = ch_id.clone();
         fetch_json(
             crate::api::fmt_wrap(
                 "/api/v1/livetv/channels/",
                 &(url_encode(&ch_id)),
                 "/streams",
             ),
-            Box::new(move |v| bound.set(arr_field(&v, &["streams", "items"]).to_vec())),
-            Some(Box::new(move |_| bound.set(Vec::new()))),
+            Box::new(move |v| {
+                if sel_gen.try_get_untracked() != Some(my_gen)
+                    || selected
+                        .try_get_untracked()
+                        .flatten()
+                        .as_ref()
+                        .map(|c| s_field(c, &["id"]))
+                        != Some(ch_chk.as_str())
+                {
+                    return;
+                }
+                bound.set(arr_field(&v, &["streams", "items"]).to_vec());
+            }),
+            Some(Box::new(move |st| {
+                if sel_gen.try_get_untracked() == Some(my_gen) {
+                    bound.set(Vec::new());
+                    let _ = studio_err.try_set(format!("Channel streams load failed (HTTP {st})"));
+                }
+            })),
         );
     }
 
@@ -1917,9 +2166,15 @@ fn live_tv_studio(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyVi
         if !gid.is_empty() {
             url.push_str(&crate::api::fmt_pre("&group_id=", &(url_encode(&gid))));
         }
+        let my_gen = st.ch_gen.get_untracked().wrapping_add(1);
+        st.ch_gen.set(my_gen);
+        st.studio_err.set(String::new());
         fetch_json(
             url,
             Box::new(move |v| {
+                if st.ch_gen.try_get_untracked() != Some(my_gen) {
+                    return;
+                }
                 let items = arr_field(&v, &["items", "channels"]).to_vec();
                 let total = i_field(&v, &["total"]).max(items.len() as i64) as usize;
                 if st.channels.is_disposed() {
@@ -1927,6 +2182,22 @@ fn live_tv_studio(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyVi
                 }
                 st.channels.set(items.clone());
                 st.channels_total.set(total);
+                if let Some(sel) = st.selected_channel.get_untracked() {
+                    let sid = s_field(&sel, &["id"]);
+                    if !sid.is_empty()
+                        && q.trim().is_empty()
+                        && gid.is_empty()
+                        && off == 0
+                        && total <= items.len()
+                    {
+                        if let Some(updated) = items.iter().find(|c| s_field(c, &["id"]) == sid) {
+                            st.selected_channel.set(Some(updated.clone()));
+                        } else {
+                            st.selected_channel.set(None);
+                            st.bound_streams.set(Vec::new());
+                        }
+                    }
+                }
                 if let Some(focus_id) = app.livetv_focus_channel.get_untracked() {
                     app.livetv_focus_channel.set(None);
                     if let Some(found) = items.into_iter().find(|c| s_field(c, &["id"]) == focus_id)
@@ -1935,32 +2206,58 @@ fn live_tv_studio(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyVi
                     }
                 }
             }),
-            None,
+            Some(Box::new(move |code| {
+                if st.ch_gen.try_get_untracked() == Some(my_gen) && code != 503 {
+                    let _ = st
+                        .studio_err
+                        .try_set(format!("Channels load failed (HTTP {code})"));
+                }
+            })),
         );
     }));
 
     // Server-paginated raw streams fetch
     k::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
+        if st.catalog_mode.get() == "rules" {
+            return;
+        }
         let q = st.search.get();
         let sid = st.filter_source.get();
         let off = st.st_offset.get();
-        let mut url = crate::api::fmt_pre("/api/v1/livetv/streams?limit=250&offset=", &(off));
+        let inc_adult = if app.incognito.get() { "false" } else { "true" };
+        let mut url = crate::api::sbuf!(
+            "/api/v1/livetv/streams?limit=250&offset=",
+            off,
+            "&include_adult=",
+            inc_adult
+        );
         if !q.trim().is_empty() {
             url.push_str(&crate::api::fmt_pre("&q=", &(url_encode(q.trim()))));
         }
         if !sid.is_empty() {
             url.push_str(&crate::api::fmt_pre("&source_id=", &(url_encode(&sid))));
         }
+        let my_gen = st.st_gen.get_untracked().wrapping_add(1);
+        st.st_gen.set(my_gen);
         fetch_json(
             url,
             Box::new(move |v| {
+                if st.st_gen.try_get_untracked() != Some(my_gen) {
+                    return;
+                }
                 let items = arr_field(&v, &["items", "streams"]).to_vec();
                 let total = i_field(&v, &["total"]).max(items.len() as i64) as usize;
                 st.streams.set(items);
                 st.streams_total.set(total);
             }),
-            None,
+            Some(Box::new(move |code| {
+                if st.st_gen.try_get_untracked() == Some(my_gen) && code != 503 {
+                    let _ = st
+                        .studio_err
+                        .try_set(format!("Streams load failed (HTTP {code})"));
+                }
+            })),
         );
     }));
 
@@ -1977,9 +2274,30 @@ fn live_tv_studio(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyVi
         }
     }));
 
+    let studio_err_banner = k::show_if(
+        Box::new(move || !st.studio_err.get().is_empty()),
+        Box::new(move || {
+            k::div(
+                "banner danger row",
+                vec![
+                    k::span("f-1", st.studio_err.get()),
+                    k::btn(
+                        "btn xs",
+                        "Retry",
+                        Box::new(move || {
+                            st.studio_err.set(String::new());
+                            app.trigger_refresh();
+                        }),
+                    ),
+                ],
+            )
+        }),
+    );
+
     k::div(
         "stack",
         vec![
+            studio_err_banner,
             k::div(
                 "toolbar",
                 vec![
@@ -2093,7 +2411,7 @@ fn studio_rules_view(app: AppState, st: StudioState) -> AnyView {
                         lt::select_aria(
                             "",
                             "",
-                            "",
+                            "Source scope",
                             st.rule_src,
                             None,
                             named_options(st.sources, "Any source", usize::MAX),
@@ -2176,12 +2494,12 @@ fn studio_rules_view(app: AppState, st: StudioState) -> AnyView {
                                     k::div(
                                         "flex wrap",
                                         vec![
-                                            k::strong(rname),
+                                            lt::strong_sens(rname),
                                             sk::status_badge(if en { "ok" } else { "info" }, ract),
                                         ],
                                     ),
                                     k::div_text(
-                                        "field-hint mono trunc",
+                                        "field-hint mono trunc sensitive-text",
                                         crate::api::sbuf!("group: ", if gre.is_empty() { "*" } else { &gre }, " · name: ", if nre.is_empty() { "*" } else { &nre }),
                                     ),
                                 ],
@@ -2213,10 +2531,15 @@ fn studio_rules_view(app: AppState, st: StudioState) -> AnyView {
             "Mandatory Dry-Run Preview & Apply",
             "Compute deterministic plan_hash diff before committing bulk mutations",
             vec![
-                k::btn(
+                lt::btn_d(
                     "btn sm",
-                    "Dry-Run Preview",
+                    "Dry-Run Preview".to_string(),
+                    Box::new(move || st.rules_preview_busy.get()),
                     Box::new(move || {
+                        if st.rules_preview_busy.get_untracked() {
+                            return;
+                        }
+                        st.rules_preview_busy.set(true);
                         run_api(
                             app,
                             "POST",
@@ -2226,16 +2549,20 @@ fn studio_rules_view(app: AppState, st: StudioState) -> AnyView {
                             "Preview failed",
                             false,
                             Some(Box::new(move |v| st.rules_preview.set(v))),
-                            None,
+                            Some(Box::new(move || st.rules_preview_busy.set(false))),
                         );
                     }),
                 ),
                 k::dyn_v(Box::new(move || {
                     let prev = st.rules_preview.get();
                     let hash = s_field(&prev, &["plan_hash"]).to_string();
-                    let add_n = i_field(&prev, &["add", "added", "create_count"]);
-                    let upd_n = i_field(&prev, &["update", "updated", "update_count"]);
-                    let rem_n = i_field(&prev, &["remove", "removed", "delete_count"]);
+                    let sum = prev.get("summary").unwrap_or(&prev);
+                    let create_n = i_field(sum, &["channels_to_create"]);
+                    let upd_n = i_field(sum, &["channels_to_update"]);
+                    let dis_n = i_field(sum, &["channels_to_disable"]);
+                    let grp_n = i_field(sum, &["groups_to_create"]);
+                    let bind_n = i_field(sum, &["bindings_to_add"]);
+                    let prune_n = i_field(sum, &["stale_to_prune"]);
                     let disabled = hash.is_empty();
                     lt::btn_d(
                         "btn sm danger",
@@ -2247,14 +2574,8 @@ fn studio_rules_view(app: AppState, st: StudioState) -> AnyView {
                                 app,
                                 "Apply Bulk Curation Rules",
                                 crate::api::fmt_pre("Plan hash: ", &(h)),
-                                crate::api::sbuf!(
-                                    "Will apply +",
-                                    add_n,
-                                    " creates, ~",
-                                    upd_n,
-                                    " updates, -",
-                                    rem_n,
-                                    " removals against Live TV channels."
+                                format!(
+                                    "Will apply +{create_n} channel create(s), ~{upd_n} update(s), -{dis_n} disable(s), -{prune_n} stale prune(s), +{grp_n} group(s), +{bind_n} binding(s)."
                                 ),
                                 "Apply Curation Plan",
                                 "/api/v1/livetv/rules/apply".to_string(),
@@ -2262,6 +2583,7 @@ fn studio_rules_view(app: AppState, st: StudioState) -> AnyView {
                                 json!({ "plan_hash": h, "dry_run": false }),
                                 "Curation rules applied",
                             );
+                            st.rules_preview.set(Value::Null);
                         }),
                     )
                 })),
@@ -2286,7 +2608,10 @@ fn studio_rules_view(app: AppState, st: StudioState) -> AnyView {
                     ],
                 ));
             }
-            kids.push(sk::structured(prev, "", true));
+            kids.push(k::div(
+                "sensitive-text",
+                vec![sk::structured(prev, "", true)],
+            ));
             k::div("stack", kids)
         })),
     ]);
@@ -2411,6 +2736,7 @@ fn studio_catalog_view(
                                 if st.new_grp_name_intent.busy.get_untracked() {return;}
                         let gn = st.new_grp_name.get_untracked().trim().to_string();
                         if gn.is_empty() {
+                            app.toast("warn", "Enter a group name");
                             return;
                         }
                         let adult = st.new_grp_adult.get_untracked();
@@ -2531,7 +2857,7 @@ fn render_raw_stream_row(app: AppState, st: StudioState, item: Value, row_h: f64
 
     let mut left = vec![k::span("sensitive-text trunc", sname)];
     if !grp.is_empty() {
-        left.push(k::span("badge", grp));
+        left.push(k::span("badge sensitive-text", grp));
     }
     if stale {
         left.push(sk::status_badge("warn", "Stale".to_string()));
@@ -2674,7 +3000,7 @@ fn render_channel_inspector(
                     lt::select_aria(
                         "",
                         "",
-                        "",
+                        "Channel group",
                         st.ed_group,
                         None,
                         group_options(app, st.groups, "Ungrouped"),
@@ -2685,7 +3011,7 @@ fn render_channel_inspector(
                     lt::select_aria(
                         "",
                         "",
-                        "",
+                        "Channel stream profile",
                         st.ed_profile,
                         None,
                         named_options(st.stream_profiles, "Default profile", usize::MAX),
@@ -2792,7 +3118,7 @@ fn render_channel_inspector(
                             lt::select_aria(
                                 "input-sm",
                                 "flex:1;min-width:160px;",
-                                "",
+                                "Stream to add to failover chain",
                                 st.add_stream_id,
                                 None,
                                 named_options(
@@ -2807,6 +3133,18 @@ fn render_channel_inspector(
                                 Box::new(move || {
                                     let sid = st.add_stream_id.get_untracked();
                                     if sid.is_empty() {
+                                        return;
+                                    }
+                                    if st.bound_streams.with_untracked(|list| {
+                                        list.iter().any(|row| {
+                                            s_field(
+                                                row.get("binding").unwrap_or(row),
+                                                &["stream_id"],
+                                            ) == sid
+                                        })
+                                    }) {
+                                        app.toast("info", "Stream is already in failover chain");
+                                        st.add_stream_id.set(String::new());
                                         return;
                                     }
                                     let found = st
@@ -2841,13 +3179,21 @@ fn render_channel_inspector(
                             .map(|(idx, row)| {
                                 let sr = row.get("stream").unwrap_or(&row);
                                 let sname = s_field(sr, &["name", "stream_id", "id"]).to_string();
-                                let aria_lbl = crate::api::sbuf!(
-                                    "Priority ",
-                                    idx + 1,
-                                    " stream ",
-                                    sname,
-                                    ". Press Alt+Up or Alt+Down to reorder."
-                                );
+                                let aria_lbl = if app.incognito.get() {
+                                    crate::api::sbuf!(
+                                        "Priority ",
+                                        idx + 1,
+                                        " stream. Press Alt+Up or Alt+Down to reorder."
+                                    )
+                                } else {
+                                    crate::api::sbuf!(
+                                        "Priority ",
+                                        idx + 1,
+                                        " stream ",
+                                        sname,
+                                        ". Press Alt+Up or Alt+Down to reorder."
+                                    )
+                                };
                                 let hint = s_field(sr, &["url_display_hint"]).to_string();
                                 let fails = i_field(sr, &["consecutive_failures"]);
                                 let mut name_col = vec![k::span("sensitive-text trunc", sname)];
@@ -3024,7 +3370,7 @@ fn live_tv_guide(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyVie
             k::div(
                 "toolbar-group",
                 vec![
-                    hk::div_role("segmented", "", "", "EPG Time Window", hour_btns),
+                    hk::div_role("segmented", "", "group", "EPG Time Window", hour_btns),
                     k::btn(
                         "btn sm",
                         "◀ Earlier",
@@ -3073,12 +3419,17 @@ fn live_tv_guide(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyVie
                             false,
                             Some(Box::new(move |v| {
                                 let mut pre = BTreeSet::new();
-                                for p in arr_field(&v, &["proposals", "matches", "items"]) {
-                                    let tier = s_field(p, &["tier", "match_tier", "kind"])
+                                for p in arr_field(&v, &["proposals", "matches", "items"])
+                                    .iter()
+                                    .take(100)
+                                {
+                                    let tier_i = i_field(p, &["tier"]);
+                                    let tier_s = s_field(p, &["tier", "match_tier", "kind"])
                                         .to_ascii_lowercase();
                                     let conf = f_field(p, &["confidence", "score"]);
-                                    if tier.contains("exact")
-                                        || tier.contains("normal")
+                                    if matches!(tier_i, 1 | 2)
+                                        || tier_s.contains("exact")
+                                        || tier_s.contains("normal")
                                         || conf >= 0.90
                                     {
                                         let cid = s_field(p, &["channel_id"]).to_string();
@@ -3268,7 +3619,11 @@ fn live_tv_guide(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyVie
                                     let width_pct =
                                         (((pstop - pstart) as f64 / span_secs) * 100.0).max(2.0);
                                     let title = s_field(&p, &["title"]).to_string();
-                                    let title_attr = title.clone();
+                                    let title_attr = if app.incognito.get() {
+                                        String::new()
+                                    } else {
+                                        title.clone()
+                                    };
                                     let cp = cid_p.clone();
                                     let cnp = cname_p.clone();
                                     track_kids.push(lt::btn_kids_ds(
@@ -3377,10 +3732,10 @@ fn live_tv_guide(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyVie
                 ],
             )];
             if !sub.is_empty() {
-                kids.push(k::div_text("field-hint", sub));
+                kids.push(k::div_text("field-hint sensitive-text", sub));
             }
             if !desc.is_empty() {
-                kids.push(lt::p_s("font-size:13px;color:var(--ink-2);", desc));
+                kids.push(dom::p_t("fs-13 sensitive-text", desc));
             }
             k::div("subbox stack", kids)
         })),
@@ -3572,6 +3927,14 @@ fn live_tv_guide(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyVie
             let unm = i_field(&val, &["unmatched", "unmatched_count"]);
             let props = arr_field(&val, &["proposals", "matches", "items"]).to_vec();
 
+            let total_props = props.len();
+            let visible_props: Vec<Value> = props.into_iter().take(100).collect();
+            let visible_ids: Vec<String> = visible_props
+                .iter()
+                .map(|p| s_field(p, &["channel_id"]).to_string())
+                .filter(|id| !id.is_empty())
+                .collect();
+            let shown_n = visible_props.len();
             let mut kids = vec![k::div(
                 "flex wrap",
                 vec![
@@ -3581,33 +3944,96 @@ fn live_tv_guide(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyVie
                     sk::status_badge("info", crate::api::fmt_pre("Unmatched: ", &(unm))),
                 ],
             )];
-            if !props.is_empty() {
-                let rows = props
+            if total_props > 0 {
+                let vis_sel = visible_ids.clone();
+                kids.push(k::div(
+                    "row flex wrap",
+                    vec![
+                        k::span(
+                            "field-hint",
+                            if total_props > shown_n {
+                                format!("Showing {shown_n} of {total_props} proposals (pre-selection capped to visible rows)")
+                            } else {
+                                format!("Showing {shown_n} of {total_props} proposals")
+                            },
+                        ),
+                        k::div(
+                            "flex wrap",
+                            vec![
+                                k::btn(
+                                    "btn xs",
+                                    "Select Visible",
+                                    Box::new(move || {
+                                        let mut next = BTreeSet::new();
+                                        for id in &vis_sel {
+                                            next.insert(id.clone());
+                                        }
+                                        approved_ids.set(next);
+                                    }),
+                                ),
+                                k::btn(
+                                    "btn xs ghost",
+                                    "Deselect All",
+                                    Box::new(move || approved_ids.set(BTreeSet::new())),
+                                ),
+                            ],
+                        ),
+                    ],
+                ));
+            }
+            if !visible_props.is_empty() {
+                let rows = visible_props
                     .into_iter()
-                    .take(100)
                     .map(|p| {
                         let cid = s_field(&p, &["channel_id"]).to_string();
                         let cid_chk = cid.clone();
                         let cid_chg = cid;
                         let cname = s_field(&p, &["channel_name", "channel_id"]).to_string();
-                        let ename =
-                            s_field(&p, &["epg_display_name", "xmltv_id", "epg_channel_id"])
-                                .to_string();
-                        let tier = s_field(&p, &["tier", "match_tier", "kind"]).to_string();
+                        let ename = s_field(
+                            &p,
+                            &[
+                                "proposed_display_name",
+                                "proposed_xmltv_id",
+                                "proposed_epg_channel_id",
+                                "epg_display_name",
+                                "xmltv_id",
+                                "epg_channel_id",
+                            ],
+                        )
+                        .to_string();
+                        let tier_num = i_field(&p, &["tier"]);
+                        let tier = match tier_num {
+                            1 => "Exact".to_string(),
+                            2 => "Normalized".to_string(),
+                            3 => "Fuzzy".to_string(),
+                            _ => s_field(&p, &["tier", "match_tier", "kind"]).to_string(),
+                        };
                         let conf = f_field(&p, &["confidence", "score"]);
-                        let tone = if tier.to_ascii_lowercase().contains("exact") || conf >= 0.99 {
+                        let tone = if tier_num == 1
+                            || tier.to_ascii_lowercase().contains("exact")
+                            || conf >= 0.99
+                        {
                             "ok"
-                        } else if tier.to_ascii_lowercase().contains("norm") || conf >= 0.91 {
+                        } else if tier_num == 2
+                            || tier.to_ascii_lowercase().contains("norm")
+                            || conf >= 0.91
+                        {
                             "accent"
-                        } else if conf > 0.0 {
+                        } else if tier_num == 3 || conf > 0.0 {
                             "warn"
                         } else {
                             "info"
                         };
+                        let chk_lbl = if app.incognito.get() {
+                            "Approve proposed EPG match".to_string()
+                        } else {
+                            format!("Approve match for {cname}")
+                        };
                         sk::tr_cells(vec![
                             sk::td_v(
                                 "",
-                                lt::checkbox_only(
+                                lt::checkbox_only_aria(
+                                    chk_lbl,
                                     Box::new(move || approved_ids.get().contains(&cid_chk)),
                                     Box::new(move |checked| {
                                         let key = cid_chg.clone();
@@ -3780,11 +4206,14 @@ fn live_tv_endpoints(app: AppState) -> AnyView {
                 let Some(selected) = ep.selected_client_id.try_get_untracked() else {
                     return;
                 };
-                if selected.is_empty() {
-                    if let Some(first) = list.first() {
-                        ep.selected_client_id
-                            .set(s_field(first, &["id"]).to_string());
-                    }
+                let still_exists =
+                    !selected.is_empty() && list.iter().any(|c| s_field(c, &["id"]) == selected);
+                if !still_exists {
+                    let next = list
+                        .first()
+                        .map(|first| s_field(first, &["id"]).to_string())
+                        .unwrap_or_default();
+                    ep.selected_client_id.set(next);
                 }
                 ep.clients.set(list);
             }),
@@ -3846,7 +4275,7 @@ fn live_tv_endpoints(app: AppState) -> AnyView {
                                 ),
                             ],
                         ),
-                        k::div_text("endpoint-url mono", raw_tok),
+                        k::div_text("endpoint-url mono sensitive-text", raw_tok),
                     ],
                 ));
             }
@@ -3871,7 +4300,7 @@ fn live_tv_endpoints(app: AppState) -> AnyView {
                                 ),
                             ],
                         ),
-                        k::div_text("endpoint-url mono", xc_p),
+                        k::div_text("endpoint-url mono sensitive-text", xc_p),
                     ],
                 ));
             }
@@ -4336,6 +4765,21 @@ fn endpoints_epg_sources_card(app: AppState, ep: EndpointsState) -> AnyView {
                                 }
                                 let ek = ep.epg_kind.get_untracked();
                                 let sid = ep.epg_source_id.get_untracked();
+                                let url_in = ep.epg_url.get_untracked().trim().to_string();
+                                if ek == "xmltv_url"
+                                    && !(url_in.starts_with("http://")
+                                        || url_in.starts_with("https://"))
+                                {
+                                    app.toast(
+                                        "warn",
+                                        "Enter a valid http:// or https:// XMLTV URL",
+                                    );
+                                    return;
+                                }
+                                if ek == "xtream_epg" && sid.is_empty() {
+                                    app.toast("warn", "Select a parent Xtream source");
+                                    return;
+                                }
                                 run_api(
                                     app,
                                     "POST",
@@ -4344,7 +4788,7 @@ fn endpoints_epg_sources_card(app: AppState, ep: EndpointsState) -> AnyView {
                                         "name": n,
                                         "kind": ek,
                                         "source_id": if sid.is_empty() { Value::Null } else { json!(sid) },
-                                        "url": ep.epg_url.get_untracked().trim().to_string(),
+                                        "url": url_in,
                                         "ingest_matched_only": ep.epg_matched_only.get_untracked(),
                                         "allow_private_ip": ep.epg_private_ip.get_untracked(),
                                         "enabled": true,
@@ -4502,7 +4946,7 @@ fn endpoints_profiles_card(app: AppState, ep: EndpointsState) -> AnyView {
                         lt::select_aria(
                             "",
                             "",
-                            "",
+                            "Default stream profile",
                             ep.prof_sp_id,
                             None,
                             Box::new(move || {
@@ -4652,7 +5096,9 @@ fn endpoints_profiles_card(app: AppState, ep: EndpointsState) -> AnyView {
 }
 
 fn endpoints_clients_card(app: AppState, ep: EndpointsState) -> AnyView {
-    lt::card(vec![
+    let rotate_target = RwSignal::new(Option::<Value>::None);
+    let rotate_busy = hk::sig_bool(false);
+    let card = lt::card(vec![
         sk::card_head(
             "Scoped Client Tokens & Xtream Credentials",
             "Generated tokens & XC passwords are shown exactly once on creation or rotation",
@@ -4671,7 +5117,7 @@ fn endpoints_clients_card(app: AppState, ep: EndpointsState) -> AnyView {
                         lt::select_aria(
                             "",
                             "",
-                            "",
+                            "Client channel profile",
                             ep.cl_profile,
                             None,
                             named_options(ep.profiles, "All Channels", usize::MAX),
@@ -4783,6 +5229,7 @@ fn endpoints_clients_card(app: AppState, ep: EndpointsState) -> AnyView {
                     let id_del = id;
                     let name = s_field(&c, &["name"]).to_string();
                     let name_del = name.clone();
+                    let name_rot = name.clone();
                     let prefix = s_field(&c, &["token_prefix"]).to_string();
                     let prefix_del = prefix.clone();
                     let xcu = s_field(&c, &["xc_username"]).to_string();
@@ -4822,26 +5269,13 @@ fn endpoints_clients_card(app: AppState, ep: EndpointsState) -> AnyView {
                                 "flex wrap",
                                 vec![
                                     k::btn(
-                                        "btn xs",
+                                        "btn xs warning",
                                         "Rotate",
                                         Box::new(move || {
-                                            run_api(
-                                                app,
-                                                "POST",
-                                                crate::api::fmt_wrap(
-                                                    "/api/v1/livetv/clients/",
-                                                    &(url_encode(&id_rot)),
-                                                    "/rotate",
-                                                ),
-                                                json!({}),
-                                                "Client token & XC password rotated",
-                                                "Rotate failed",
-                                                true,
-                                                Some(Box::new(move |v| {
-                                                    ep.revealed_secret.set(Some(v));
-                                                })),
-                                                None,
-                                            );
+                                            rotate_target.set(Some(json!({
+                                                "id": id_rot,
+                                                "name": name_rot,
+                                            })));
                                         }),
                                     ),
                                     k::btn(
@@ -4876,7 +5310,67 @@ fn endpoints_clients_card(app: AppState, ep: EndpointsState) -> AnyView {
                 .collect();
             k::div("stack", rows)
         })),
-    ])
+    ]);
+    let rotate_modal = k::show_if(
+        Box::new(move || rotate_target.get().is_some()),
+        Box::new(move || {
+            let Some(tgt) = rotate_target.get() else {
+                return sk::empty();
+            };
+            let id = s_field(&tgt, &["id"]).to_string();
+            let nm = s_field(&tgt, &["name"]).to_string();
+            lt::dialog_modal(
+                rotate_target,
+                "Rotate Client Token & XC Password?".to_string(),
+                vec![
+                    k::div("stack", vec![
+                        lt::strong_sens(nm),
+                        k::div_text(
+                            "field-hint",
+                            "Immediately invalidates the active HDHR/M3U/XMLTV token and Xtream password. Configured players will disconnect until updated. The new credentials will be shown once right after rotation.".into(),
+                        ),
+                    ]),
+                ],
+                vec![
+                    k::btn(
+                        "btn sm ghost",
+                        "Cancel",
+                        Box::new(move || rotate_target.set(None)),
+                    ),
+                    dom::btn_busy(
+                        "btn sm danger",
+                        "Rotate Credentials",
+                        rotate_busy,
+                        move || {
+                            if rotate_busy.get_untracked() || id.is_empty() {
+                                return;
+                            }
+                            rotate_busy.set(true);
+                            run_api(
+                                app,
+                                "POST",
+                                crate::api::fmt_wrap(
+                                    "/api/v1/livetv/clients/",
+                                    &(url_encode(&id)),
+                                    "/rotate",
+                                ),
+                                json!({}),
+                                "Client credentials rotated",
+                                "Rotate failed",
+                                true,
+                                Some(Box::new(move |v| {
+                                    rotate_target.set(None);
+                                    ep.revealed_secret.set(Some(v));
+                                })),
+                                Some(Box::new(move || rotate_busy.set(false))),
+                            );
+                        },
+                    ),
+                ],
+            )
+        }),
+    );
+    k::div("stack", vec![card, rotate_modal])
 }
 
 // ---------------------------------------------------------------------------
@@ -4897,6 +5391,16 @@ fn endpoints_onboarding_card(app: AppState, ep: EndpointsState) -> AnyView {
     let ob_hide_adult = hk::sig_bool(true);
     let ob_sync_vod = hk::sig_bool(true);
     let ob_done = hk::sig_null();
+    k::effect(Box::new(move || {
+        if ep.revealed_secret.get().is_none() {
+            let _ = ob_done.try_update(|v| {
+                if let Some(cl) = v.get_mut("client").and_then(Value::as_object_mut) {
+                    cl.remove("token_once");
+                    cl.remove("xc_password_once");
+                }
+            });
+        }
+    }));
 
     let probe_btn = lt::btn_d(
         "btn sm",
@@ -5062,12 +5566,14 @@ fn endpoints_onboarding_card(app: AppState, ep: EndpointsState) -> AnyView {
                 let cname_chk = cname.clone();
                 let cname_set = cname.clone();
                 let lbl = crate::api::sbuf!(cname, " (", cnt, ")");
-                cat_checks.push(k::div(
-                    "check-row",
-                    vec![
-                        lt::checkbox_only(
-                            Box::new(move || ob_selected.get().contains(&cname_chk)),
-                            Box::new(move |on| {
+                cat_checks.push(view! {
+                    <label class="check-row">
+                        <input
+                            type="checkbox"
+                            aria-label=if app.incognito.get() { "Select category".to_string() } else { cname.clone() }
+                            prop:checked=move || ob_selected.get().contains(&cname_chk)
+                            on:change=move |ev| {
+                                let on = event_target_checked(&ev);
                                 ob_selected.update(|s| {
                                     if on {
                                         s.insert(cname_set.clone());
@@ -5075,11 +5581,11 @@ fn endpoints_onboarding_card(app: AppState, ep: EndpointsState) -> AnyView {
                                         s.remove(&cname_set);
                                     }
                                 });
-                            }),
-                        ),
-                        k::span("trunc", lbl),
-                    ],
-                ));
+                            }
+                        />
+                        <span class="trunc sensitive-text">{lbl}</span>
+                    </label>
+                }.into_any());
             }
 
             let meta_row = k::div(
@@ -5151,17 +5657,24 @@ fn endpoints_onboarding_card(app: AppState, ep: EndpointsState) -> AnyView {
                                         "Provider imported & Plex lineup ready",
                                         "Onboarding failed",
                                         true,
-                                        Some(Box::new(move |v| {
-                                            if let Some(cl) = v.get("client") {
-                                                let tok = s_field(cl, &["token_once"]).to_string();
+                                        Some(Box::new(move |mut v| {
+                                            let mut token_issued = false;
+                                            if let Some(cl) = v.get_mut("client").and_then(Value::as_object_mut) {
+                                                let tok = cl.remove("token_once").and_then(|x| x.as_str().map(ToString::to_string)).unwrap_or_default();
+                                                let xcp = cl.remove("xc_password_once").and_then(|x| x.as_str().map(ToString::to_string)).unwrap_or_default();
+                                                let xcu = cl.get("xc_username").and_then(Value::as_str).unwrap_or("").to_string();
                                                 if !tok.is_empty() {
+                                                    token_issued = true;
                                                     ep.revealed_secret.set(Some(json!({
                                                         "token": tok,
-                                                        "xc_username": s_field(cl, &["xc_username"]),
-                                                        "xc_password": s_field(cl, &["xc_password_once"]),
+                                                        "xc_username": xcu,
+                                                        "xc_password": xcp,
                                                     })));
                                                 }
+                                                cl.insert("token_issued".into(), json!(token_issued));
                                             }
+                                            let _ = ob_pass.try_set(String::new());
+                                            let _ = ob_url.try_set(String::new());
                                             ob_done.set(v);
                                         })),
                                         Some(Box::new(move || ob_busy.set(false))),
@@ -5188,51 +5701,44 @@ fn endpoints_onboarding_card(app: AppState, ep: EndpointsState) -> AnyView {
                 return sk::empty();
             }
             let cur = i_field(&done, &["channels_curated"]);
-            let tok = done
+            let token_issued = done
                 .get("client")
-                .map(|c| s_field(c, &["token_once"]).to_string())
-                .unwrap_or_default();
+                .is_some_and(|c| b_field(c, &["token_issued"]));
             let base = current_origin();
-            let hdhr_u = if tok.is_empty() {
-                crate::api::fmt_pre(&base, "/hdhr")
-            } else {
-                crate::api::sbuf!(base, "/hdhr/", tok)
-            };
-            let xmltv_u = if tok.is_empty() {
-                crate::api::fmt_pre(&base, "/livetv/epg.xml")
-            } else {
-                crate::api::sbuf!(base, "/livetv/epg/", tok, ".xml")
-            };
+            let hdhr_u = crate::api::fmt_pre(&base, "/hdhr");
+            let xmltv_u = crate::api::fmt_pre(&base, "/api/v1/livetv/epg.xml");
             let h_copy = hdhr_u.clone();
             let x_copy = xmltv_u.clone();
-            k::div(
-                "banner ok stack",
+            let mut kids = vec![k::strong(crate::api::sbuf!("Ready for Plex: ", cur, " curated channels"))];
+            if token_issued {
+                kids.push(k::span(
+                    "field-hint",
+                    "A scoped stream token was shown in the One-Time Secret Reveal dialog. Copy it before closing; it is never persisted on this page.".to_string(),
+                ));
+            }
+            kids.push(k::div(
+                "row",
                 vec![
-                    k::strong(crate::api::sbuf!("Ready for Plex: ", cur, " curated channels")),
-                    k::div(
-                        "row",
-                        vec![
-                            k::span("mono trunc", crate::api::fmt_pre("HDHR: ", &hdhr_u)),
-                            k::btn(
-                                "btn xs primary",
-                                "Copy HDHR",
-                                Box::new(move || copy_to_clipboard(app, &h_copy, "HDHR URL copied")),
-                            ),
-                        ],
-                    ),
-                    k::div(
-                        "row",
-                        vec![
-                            k::span("mono trunc", crate::api::fmt_pre("XMLTV: ", &xmltv_u)),
-                            k::btn(
-                                "btn xs primary",
-                                "Copy XMLTV",
-                                Box::new(move || copy_to_clipboard(app, &x_copy, "XMLTV URL copied")),
-                            ),
-                        ],
+                    k::span("mono trunc sensitive-text", crate::api::fmt_pre("HDHR Base: ", &hdhr_u)),
+                    k::btn(
+                        "btn xs primary",
+                        "Copy HDHR",
+                        Box::new(move || copy_to_clipboard(app, &h_copy, "HDHR base URL copied")),
                     ),
                 ],
-            )
+            ));
+            kids.push(k::div(
+                "row",
+                vec![
+                    k::span("mono trunc sensitive-text", crate::api::fmt_pre("XMLTV: ", &xmltv_u)),
+                    k::btn(
+                        "btn xs primary",
+                        "Copy XMLTV",
+                        Box::new(move || copy_to_clipboard(app, &x_copy, "XMLTV URL copied")),
+                    ),
+                ],
+            ));
+            k::div("banner ok stack", kids)
         })),
     ])
 }
@@ -5257,16 +5763,26 @@ fn live_tv_dvr(app: AppState) -> AnyView {
     let r_cat = hk::sig_str("");
     let r_kind = hk::sig_str("tv");
 
+    let dvr_del_target = RwSignal::new(Option::<Value>::None);
+    let dvr_rec_busy = hk::sig_bool(false);
+    let dvr_err = hk::sig_str("");
+
     k::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
-        fetch_list(
+        let inc_adult = if app.incognito.get() { "false" } else { "true" };
+        dvr_err.set(String::new());
+        fetch_json(
             "/api/v1/livetv/dvr/recordings".into(),
-            &["items"],
-            recordings,
+            Box::new(move |v| recordings.set(arr_field(&v, &["items"]).to_vec())),
+            Some(Box::new(move |st| {
+                if st != 503 {
+                    let _ = dvr_err.try_set(format!("DVR recordings load failed (HTTP {st})"));
+                }
+            })),
         );
         fetch_list("/api/v1/livetv/dvr/rules".into(), &["items"], rules);
         fetch_list(
-            "/api/v1/livetv/channels/page?limit=250&offset=0&enabled_only=true".into(),
+            format!("/api/v1/livetv/channels/page?limit=250&offset=0&enabled_only=true&include_adult={inc_adult}"),
             &["channels", "items"],
             channels,
         );
@@ -5302,10 +5818,14 @@ fn live_tv_dvr(app: AppState) -> AnyView {
                             "Duration (mins)",
                             lt::num_inp("", "", "60", "1", "1", rec_mins),
                         ),
-                        k::btn(
+                        dom::btn_busy(
                             "btn sm primary",
                             "Record Now",
-                            Box::new(move || {
+                            dvr_rec_busy,
+                            move || {
+                                if dvr_rec_busy.get_untracked() {
+                                    return;
+                                }
                                 let cid = rec_ch.get_untracked();
                                 if cid.is_empty() {
                                     app.toast("warn", "Select a channel first");
@@ -5313,6 +5833,7 @@ fn live_tv_dvr(app: AppState) -> AnyView {
                                 }
                                 let t = rec_title.get_untracked().trim().to_string();
                                 let mins = rec_mins.get_untracked().parse::<i64>().unwrap_or(60).clamp(1, 720);
+                                dvr_rec_busy.set(true);
                                 run_api(
                                     app,
                                     "POST",
@@ -5327,9 +5848,9 @@ fn live_tv_dvr(app: AppState) -> AnyView {
                                     "Record failed",
                                     true,
                                     Some(Box::new(move |_| rec_title.set(String::new()))),
-                                    None,
+                                    Some(Box::new(move || dvr_rec_busy.set(false))),
                                 );
-                            }),
+                            },
                         ),
                     ],
                 ),
@@ -5362,41 +5883,37 @@ fn live_tv_dvr(app: AppState) -> AnyView {
                         "failed" | "cancelled" => "danger",
                         _ => "info",
                     };
+                    let has_temp_ts = !s_field(&r, &["temp_ts_path"]).is_empty();
                     let mut btns = Vec::new();
                     if matches!(st.as_str(), "scheduled" | "recording") {
                         btns.push(k::btn(
                             "btn xs",
                             "Stop",
                             Box::new(move || {
-                                run_api(
+                                ask_danger(
                                     app,
-                                    "POST",
+                                    "Stop Active Recording?",
+                                    t_del.clone(),
+                                    "Aborts the in-progress DVR capture immediately.".to_string(),
+                                    "Stop Recording",
                                     crate::api::sbuf!("/api/v1/livetv/dvr/recordings/", url_encode(&id_stop), "/stop"),
+                                    "POST",
                                     json!({}),
                                     "Recording stopped",
-                                    "Stop failed",
-                                    true,
-                                    None,
-                                    None,
                                 );
                             }),
                         ));
                     }
+                    let t_del2 = title.clone();
                     btns.push(k::btn(
                         "btn xs danger",
                         "Delete",
                         Box::new(move || {
-                            ask_danger(
-                                app,
-                                "Delete DVR Recording",
-                                t_del.clone(),
-                                "Removes the recording, including any saved recovery file.".into(),
-                                "Delete",
-                                crate::api::sbuf!("/api/v1/livetv/dvr/recordings/", url_encode(&id_del), "?delete_file=true"),
-                                "DELETE",
-                                json!({}),
-                                "DVR recording deleted",
-                            );
+                            dvr_del_target.set(Some(json!({
+                                "id": id_del,
+                                "title": t_del2,
+                                "has_temp_ts": has_temp_ts,
+                            })));
                         }),
                     ));
                     k::div(
@@ -5411,12 +5928,12 @@ fn live_tv_dvr(app: AppState) -> AnyView {
                                         vec![
                                             lt::strong_sens(title),
                                             sk::status_badge(tone, st),
-                                            k::span("badge", ch_name),
+                                            k::span("badge sensitive-text", ch_name),
                                             k::span("badge mono", fmt_bytes(bytes)),
                                         ],
                                     ),
                                     k::div_text(
-                                        "field-hint mono trunc",
+                                        "field-hint mono trunc sensitive-text",
                                         if outp.is_empty() {
                                             crate::api::sbuf!(fmt_epoch_date(start), " ", fmt_epoch_hm(start))
                                         } else {
@@ -5559,7 +6076,134 @@ fn live_tv_dvr(app: AppState) -> AnyView {
         })),
     ]);
 
-    k::div("stack", vec![rec_card, rules_card])
+    let dvr_err_banner = k::show_if(
+        Box::new(move || !dvr_err.get().is_empty()),
+        Box::new(move || {
+            k::div(
+                "banner danger row",
+                vec![
+                    k::span("f-1", dvr_err.get()),
+                    k::btn(
+                        "btn xs",
+                        "Retry",
+                        Box::new(move || {
+                            dvr_err.set(String::new());
+                            app.trigger_refresh();
+                        }),
+                    ),
+                ],
+            )
+        }),
+    );
+
+    let dvr_del_busy = hk::sig_bool(false);
+    let dvr_del_modal = k::show_if(
+        Box::new(move || dvr_del_target.get().is_some()),
+        Box::new(move || {
+            let Some(tgt) = dvr_del_target.get() else {
+                return sk::empty();
+            };
+            let id_rec = s_field(&tgt, &["id"]).to_string();
+            let id_both = id_rec.clone();
+            let title = s_field(&tgt, &["title"]).to_string();
+            let has_temp_ts = b_field(&tgt, &["has_temp_ts"]);
+            let mut body = vec![
+                lt::strong_sens(if title.is_empty() {
+                    "Untitled Recording".to_string()
+                } else {
+                    title
+                }),
+                k::div_text(
+                    "field-hint",
+                    if has_temp_ts {
+                        "This capture retains a temporary .ts file for recovery. Deleting the file on disk is disabled while recovery retention is active; you may remove the database record only.".into()
+                    } else {
+                        "Choose whether to remove only the DVR record or also delete the recorded file from disk.".into()
+                    },
+                ),
+            ];
+            if has_temp_ts {
+                body.push(k::div(
+                    "banner warn",
+                    vec![sk::text(
+                        "File deletion unavailable: DVR capture retained for recovery.",
+                    )],
+                ));
+            }
+            let mut foot = vec![
+                k::btn(
+                    "btn sm ghost",
+                    "Cancel",
+                    Box::new(move || dvr_del_target.set(None)),
+                ),
+                dom::btn_busy(
+                    "btn sm warning",
+                    "Delete Record Only",
+                    dvr_del_busy,
+                    move || {
+                        if dvr_del_busy.get_untracked() || id_rec.is_empty() {
+                            return;
+                        }
+                        dvr_del_busy.set(true);
+                        run_api(
+                            app,
+                            "DELETE",
+                            crate::api::sbuf!(
+                                "/api/v1/livetv/dvr/recordings/",
+                                url_encode(&id_rec),
+                                "?delete_file=false"
+                            ),
+                            json!({}),
+                            "DVR record deleted",
+                            "Delete failed",
+                            true,
+                            Some(Box::new(move |_| dvr_del_target.set(None))),
+                            Some(Box::new(move || dvr_del_busy.set(false))),
+                        );
+                    },
+                ),
+            ];
+            if !has_temp_ts {
+                foot.push(dom::btn_busy(
+                    "btn sm danger",
+                    "Delete Record & File",
+                    dvr_del_busy,
+                    move || {
+                        if dvr_del_busy.get_untracked() || id_both.is_empty() {
+                            return;
+                        }
+                        dvr_del_busy.set(true);
+                        run_api(
+                            app,
+                            "DELETE",
+                            crate::api::sbuf!(
+                                "/api/v1/livetv/dvr/recordings/",
+                                url_encode(&id_both),
+                                "?delete_file=true"
+                            ),
+                            json!({}),
+                            "DVR recording and file deleted",
+                            "Delete failed",
+                            true,
+                            Some(Box::new(move |_| dvr_del_target.set(None))),
+                            Some(Box::new(move || dvr_del_busy.set(false))),
+                        );
+                    },
+                ));
+            }
+            lt::dialog_modal(
+                dvr_del_target,
+                "Delete DVR Recording?".to_string(),
+                vec![k::div("stack", body)],
+                foot,
+            )
+        }),
+    );
+
+    k::div(
+        "stack",
+        vec![dvr_err_banner, rec_card, rules_card, dvr_del_modal],
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -5575,7 +6219,26 @@ fn live_tv_vod(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyView 
     let cats = hk::sig_vals();
     let items = hk::sig_vals();
     let downloads = hk::sig_vals();
+    let vod_err = hk::sig_str("");
+    let vod_gen = RwSignal::new(0u64);
     let ep_modal = RwSignal::new(Option::<Value>::None);
+
+    k::effect(Box::new(move || {
+        let _tick = app.refresh_tick.get();
+        let k_str = kind.get();
+        let inc_adult = if app.incognito.get() { "false" } else { "true" };
+        fetch_list(
+            crate::api::sbuf!(
+                "/api/v1/livetv/vod/categories?vod_kind=",
+                url_encode(&k_str),
+                "&include_adult=",
+                inc_adult
+            ),
+            &["items"],
+            cats,
+        );
+        fetch_list("/api/v1/livetv/vod/downloads".into(), &["items"], downloads);
+    }));
 
     k::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
@@ -5583,19 +6246,17 @@ fn live_tv_vod(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyView 
         let c_str = cat.get();
         let q_str = search.get();
         let off = offset.get();
-        fetch_list(
-            crate::api::fmt_pre(
-                "/api/v1/livetv/vod/categories?vod_kind=",
-                &(url_encode(&k_str)),
-            ),
-            &["items"],
-            cats,
-        );
+        let inc_adult = if app.incognito.get() { "false" } else { "true" };
+        let my_gen = vod_gen.get_untracked().wrapping_add(1);
+        vod_gen.set(my_gen);
+        vod_err.set(String::new());
         let mut url = crate::api::sbuf!(
             "/api/v1/livetv/vod/mappings?vod_kind=",
             url_encode(&k_str),
             "&limit=60&offset=",
-            off
+            off,
+            "&include_adult=",
+            inc_adult
         );
         if !c_str.is_empty() {
             url.push_str(&crate::api::fmt_pre(
@@ -5612,12 +6273,18 @@ fn live_tv_vod(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyView 
         fetch_json(
             url,
             Box::new(move |v| {
+                if vod_gen.try_get_untracked() != Some(my_gen) {
+                    return;
+                }
                 total.set(i_field(&v, &["total"]).max(0) as usize);
                 items.set(arr_field(&v, &["items"]).to_vec());
             }),
-            None,
+            Some(Box::new(move |st| {
+                if vod_gen.try_get_untracked() == Some(my_gen) && st != 503 {
+                    let _ = vod_err.try_set(format!("VOD load failed (HTTP {st})"));
+                }
+            })),
         );
-        fetch_list("/api/v1/livetv/vod/downloads".into(), &["items"], downloads);
     }));
 
     let toolbar = k::div(
@@ -5684,16 +6351,27 @@ fn live_tv_vod(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyView 
                 "toolbar-group",
                 vec![
                     k::dyn_v(Box::new(move || {
-                        k::span("badge mono", crate::api::fmt_suf(&(total.get()), " items"))
+                        let tot = total.get();
+                        let off = offset.get();
+                        let lbl = if tot == 0 {
+                            "0 items".to_string()
+                        } else {
+                            let start = off + 1;
+                            let end = (off + 60).min(tot);
+                            format!("Showing {start}–{end} of {tot}")
+                        };
+                        k::span("badge mono", lbl)
                     })),
-                    k::btn(
+                    lt::btn_d(
                         "btn xs",
-                        "Prev",
+                        "Prev".to_string(),
+                        Box::new(move || offset.get() == 0),
                         Box::new(move || offset.update(|o| *o = o.saturating_sub(60))),
                     ),
-                    k::btn(
+                    lt::btn_d(
                         "btn xs",
-                        "Next",
+                        "Next".to_string(),
+                        Box::new(move || offset.get() + 60 >= total.get()),
                         Box::new(move || {
                             let nxt = offset.get_untracked() + 60;
                             if nxt < total.get_untracked() {
@@ -5848,24 +6526,25 @@ fn live_tv_vod(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyView 
                     };
                     let mut btns = Vec::new();
                     if matches!(st.as_str(), "queued" | "downloading") {
+                        let title_c = title.clone();
                         btns.push(k::btn(
-                            "btn xs",
+                            "btn xs warning",
                             "Cancel",
                             Box::new(move || {
-                                run_api(
+                                ask_danger(
                                     app,
-                                    "POST",
+                                    "Cancel VOD Download?",
+                                    title_c.clone(),
+                                    "Stops the queued or active VOD download immediately.".to_string(),
+                                    "Cancel Download",
                                     crate::api::sbuf!(
                                         "/api/v1/livetv/vod/downloads/",
                                         url_encode(&id_c),
                                         "/cancel"
                                     ),
+                                    "POST",
                                     json!({}),
                                     "Download cancelled",
-                                    "Cancel failed",
-                                    true,
-                                    None,
-                                    None,
                                 );
                             }),
                         ));
@@ -6019,7 +6698,11 @@ fn live_tv_vod(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyView 
             }
             lt::dialog_modal(
                 ep_modal,
-                crate::api::fmt_suf(&(vtitle), " · Episodes"),
+                if app.incognito.get() {
+                    "Series Episodes".to_string()
+                } else {
+                    crate::api::fmt_suf(&(vtitle), " · Episodes")
+                },
                 ep_rows,
                 vec![k::btn(
                     "btn sm ghost",
@@ -6030,7 +6713,30 @@ fn live_tv_vod(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyView 
         }),
     );
 
-    k::div("stack", vec![catalog_card, queue_card, episodes_dialog])
+    let vod_err_banner = k::show_if(
+        Box::new(move || !vod_err.get().is_empty()),
+        Box::new(move || {
+            k::div(
+                "banner danger row",
+                vec![
+                    k::span("f-1", vod_err.get()),
+                    k::btn(
+                        "btn xs",
+                        "Retry",
+                        Box::new(move || {
+                            vod_err.set(String::new());
+                            app.trigger_refresh();
+                        }),
+                    ),
+                ],
+            )
+        }),
+    );
+
+    k::div(
+        "stack",
+        vec![vod_err_banner, catalog_card, queue_card, episodes_dialog],
+    )
 }
 
 fn parse_playout_items(raw: &str) -> Result<Vec<Value>, String> {
@@ -6071,28 +6777,86 @@ fn parse_playout_items(raw: &str) -> Result<Vec<Value>, String> {
     Ok(items)
 }
 
-fn playout_timezone_spec(raw: &str) -> Value {
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64 - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = m as u64;
+    let doy = (153 * (if mp > 2 { mp - 3 } else { mp + 9 }) + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn nth_sunday_utc(year: i32, month: u32, nth: u32, utc_hour: i64) -> i64 {
+    let first = days_from_civil(year, month, 1);
+    let dow = (first + 4).rem_euclid(7) as u32; // 0=Sunday (1970-01-01 was Thursday=4)
+    let first_sun = 1 + (7 - dow) % 7;
+    let day = first_sun + 7 * (nth - 1);
+    days_from_civil(year, month, day) * 86_400 + utc_hour * 3600
+}
+
+fn last_sunday_utc(year: i32, month: u32, days_in_month: u32, utc_hour: i64) -> i64 {
+    let last = days_from_civil(year, month, days_in_month);
+    let dow = (last + 4).rem_euclid(7) as u32;
+    let day = days_in_month - dow;
+    days_from_civil(year, month, day) * 86_400 + utc_hour * 3600
+}
+
+fn playout_timezone_spec_for_year(raw: &str, base_year: i32) -> Value {
     let name = raw.trim();
     let name = if name.is_empty() { "UTC" } else { name };
-    let (std_off, dst_val) = match name {
-        "America/New_York" => (-18000, Value::from(-14400)),
-        "America/Chicago" => (-21600, Value::from(-18000)),
-        "America/Los_Angeles" => (-28800, Value::from(-25200)),
-        "Europe/London" => (0, Value::from(3600)),
+    let (std_off, dst_opt, is_uk) = match name {
+        "America/New_York" => (-18000, Some(-14400), false),
+        "America/Chicago" => (-21600, Some(-18000), false),
+        "America/Los_Angeles" => (-28800, Some(-25200), false),
+        "Europe/London" => (0, Some(3600), true),
         _ => (
             name.strip_prefix("UTC")
                 .and_then(|r| r.parse::<i32>().ok())
                 .map(|h| h.saturating_mul(3600))
                 .unwrap_or(0),
-            Value::Null,
+            None,
+            false,
         ),
     };
+    let mut transitions = Vec::new();
+    if let Some(dst_off) = dst_opt {
+        for y in base_year..=(base_year + 1) {
+            if is_uk {
+                transitions.push(json!({
+                    "at_utc": last_sunday_utc(y, 3, 31, 1),
+                    "offset_secs": dst_off,
+                }));
+                transitions.push(json!({
+                    "at_utc": last_sunday_utc(y, 10, 31, 1),
+                    "offset_secs": std_off,
+                }));
+            } else {
+                // US DST: 2nd Sunday of March 02:00 standard -> 1st Sunday of November 02:00 DST
+                let spring_utc = nth_sunday_utc(y, 3, 2, 2) - std_off as i64;
+                let fall_utc = nth_sunday_utc(y, 11, 1, 2) - dst_off as i64;
+                transitions.push(json!({
+                    "at_utc": spring_utc,
+                    "offset_secs": dst_off,
+                }));
+                transitions.push(json!({
+                    "at_utc": fall_utc,
+                    "offset_secs": std_off,
+                }));
+            }
+        }
+    }
     json!({
         "name": name,
         "standard_offset_secs": std_off,
-        "dst_offset_secs": dst_val,
-        "transitions": []
+        "dst_offset_secs": dst_opt.map(Value::from).unwrap_or(Value::Null),
+        "transitions": transitions
     })
+}
+
+fn playout_timezone_spec(raw: &str) -> Value {
+    let year = js_sys::Date::new_0().get_utc_full_year() as i32;
+    playout_timezone_spec_for_year(raw, year)
 }
 
 #[inline(never)]
@@ -6161,17 +6925,23 @@ fn render_playout_panel(
         k::div(
             "flex wrap",
             vec![
-                k::btn(
+                dom::btn_busy(
                     "btn sm primary",
                     "Publish Revision",
-                    Box::new(move || {
+                    st.pl_busy,
+                    move || {
                         let items = match parse_playout_items(&st.pl_items_spec.get_untracked()) {
                             Ok(v) => v,
                             Err(msg) => {
-                                st.playout_state.set(json!({ "error": msg }));
+                                st.pl_error.set(msg);
                                 return;
                             }
                         };
+                        if st.pl_busy.get_untracked() {
+                            return;
+                        }
+                        st.pl_error.set(String::new());
+                        st.pl_busy.set(true);
                         let exp = st
                             .pl_expected_rev
                             .get_untracked()
@@ -6210,25 +6980,29 @@ fn render_playout_panel(
                                 "/playout/publish",
                             ),
                             Some(body),
-                            Box::new(move |res| match res {
-                                Ok(_) => {
-                                    app.toast("ok", "Published playout revision");
-                                    st.load_playout(cid_reload);
-                                    app.trigger_refresh();
-                                }
-                                Err(e) => {
-                                    let pre = if e.status == 409 {
-                                        "Stale revision (409): "
-                                    } else {
-                                        "Publish failed: "
-                                    };
-                                    let msg = crate::api::fmt_pre(pre, &e);
-                                    st.playout_state.set(json!({ "error": msg }));
-                                    app.toast("danger", &msg);
+                            Box::new(move |res| {
+                                let _ = st.pl_busy.try_set(false);
+                                match res {
+                                    Ok(_) => {
+                                        let _ = st.pl_error.try_set(String::new());
+                                        app.toast("ok", "Published playout revision");
+                                        st.load_playout(cid_reload);
+                                        app.trigger_refresh();
+                                    }
+                                    Err(e) => {
+                                        let pre = if e.status == 409 {
+                                            "Stale revision (409): "
+                                        } else {
+                                            "Publish failed: "
+                                        };
+                                        let msg = crate::api::fmt_pre(pre, &e);
+                                        let _ = st.pl_error.try_set(msg.clone());
+                                        app.toast("danger", &msg);
+                                    }
                                 }
                             }),
                         );
-                    }),
+                    },
                 ),
                 k::btn(
                     "btn sm",
@@ -6252,7 +7026,12 @@ fn render_playout_panel(
             let pst = st.playout_state.get();
             let res = st.playout_resolve.get();
             let guide = st.playout_guide.get();
-            let err = s_field(&pst, &["error"]);
+            let err_sig = st.pl_error.get();
+            let err = if !err_sig.is_empty() {
+                err_sig
+            } else {
+                s_field(&pst, &["error"]).to_string()
+            };
             let act = pst.get("playout").and_then(|p| p.get("active"));
             let rev = act.map(|a| i_field(a, &["revision"])).unwrap_or(0);
             let s = if rev > 0 {
@@ -6284,9 +7063,12 @@ fn render_playout_panel(
             } else {
                 "Unpublished".into()
             };
-            let mut pane = vec![k::span("badge mono", s)];
+            let mut pane = vec![k::span("badge mono sensitive-text", s)];
             if !err.is_empty() {
-                pane.push(k::div("banner danger", vec![k::span("", err.to_string())]));
+                pane.push(k::div(
+                    "banner danger",
+                    vec![k::span("sensitive-text", err)],
+                ));
             }
             for e in arr_field(&guide, &["entries"]).iter().take(6) {
                 let mut row = s_field(e, &["title"]).to_string();
@@ -6353,9 +7135,44 @@ mod tests {
         assert!(parse_playout_items("").is_err());
         assert!(parse_playout_items("mf-1:0").is_err());
 
-        let ny = playout_timezone_spec("America/New_York");
+        let ny = playout_timezone_spec_for_year("America/New_York", 2026);
         assert_eq!(ny["standard_offset_secs"], json!(-18000));
         assert_eq!(ny["dst_offset_secs"], json!(-14400));
+        let ny_tr = ny["transitions"].as_array().unwrap();
+        assert_eq!(ny_tr.len(), 4);
+        assert!(ny_tr
+            .windows(2)
+            .all(|w| w[0]["at_utc"].as_i64() < w[1]["at_utc"].as_i64()));
+        // 2026-03-08 07:00 UTC (2nd Sunday of March, 02:00 EST -> 03:00 EDT)
+        assert_eq!(
+            ny_tr[0]["at_utc"],
+            json!(days_from_civil(2026, 3, 8) * 86_400 + 7 * 3600)
+        );
+        assert_eq!(ny_tr[0]["offset_secs"], json!(-14400));
+        // 2026-11-01 06:00 UTC (1st Sunday of November, 02:00 EDT -> 01:00 EST)
+        assert_eq!(
+            ny_tr[1]["at_utc"],
+            json!(days_from_civil(2026, 11, 1) * 86_400 + 6 * 3600)
+        );
+        assert_eq!(ny_tr[1]["offset_secs"], json!(-18000));
+
+        let uk = playout_timezone_spec_for_year("Europe/London", 2026);
+        let uk_tr = uk["transitions"].as_array().unwrap();
+        assert_eq!(uk_tr.len(), 4);
+        assert!(uk_tr
+            .windows(2)
+            .all(|w| w[0]["at_utc"].as_i64() < w[1]["at_utc"].as_i64()));
+        assert_eq!(
+            uk_tr[0]["at_utc"],
+            json!(days_from_civil(2026, 3, 29) * 86_400 + 3600)
+        );
+        assert_eq!(
+            uk_tr[1]["at_utc"],
+            json!(days_from_civil(2026, 10, 25) * 86_400 + 3600)
+        );
+
+        let utc = playout_timezone_spec_for_year("UTC", 2026);
+        assert_eq!(utc["transitions"].as_array().unwrap().len(), 0);
 
         assert_eq!(
             classify_watch_error("HTTP 422 incompatible").0,

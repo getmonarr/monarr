@@ -275,11 +275,13 @@ pub(super) fn panel(
                     if ctrl.can_schedule {
                         let c = ctrl.clone();
                         let j = job.clone();
-                        row.push(d::input_sig(
+                        row.push(d::input_aria(
                             "number",
                             "input-sm mono w-76",
                             "Priority",
+                            "Usenet priority",
                             prio_in,
+                            None,
                         ));
                         row.push(k::btn(
                             "btn sm",

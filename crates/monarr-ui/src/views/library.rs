@@ -715,9 +715,13 @@ fn poster_card_view(
         right_corner.push(span_t(k_cls, k_lbl.to_string()));
     }
     if mass_edit.get() {
+        let chk_aria = if app.incognito.get() {
+            "Select media item".to_string()
+        } else {
+            crate::api::fmt_pre("Select ", &title)
+        };
         right_corner.push(
-            view! { <input type="checkbox" prop:checked=is_sel aria-label=crate::api::fmt_pre("Select ", &title) /> }
-                .into_any(),
+            view! { <input type="checkbox" prop:checked=is_sel aria-label=chk_aria /> }.into_any(),
         );
     } else {
         right_corner.push(play_button(app, &it));
@@ -798,11 +802,34 @@ fn poster_card_view(
     )
 }
 
+fn is_safe_overlay_src(url: &str) -> bool {
+    let u = url.trim();
+    u.starts_with("https://")
+        || u.starts_with("http://")
+        || (u.starts_with('/') && !u.starts_with("//"))
+        || u.starts_with("data:image/jpeg;base64,")
+        || u.starts_with("data:image/png;base64,")
+        || u.starts_with("data:image/webp;base64,")
+        || u.starts_with("data:image/gif;base64,")
+}
+
+fn safe_img_mime(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "image/png" => "image/png",
+        "image/webp" => "image/webp",
+        "image/gif" => "image/gif",
+        _ => "image/jpeg",
+    }
+}
+
 fn overlay_thumb(label: &'static str, url: String, alt: &'static str) -> AnyView {
+    if !is_safe_overlay_src(&url) {
+        return empty();
+    }
     view! {
         <div>
             <div class="field-label">{label}</div>
-            <img class="overlay-thumb" src=url alt=alt />
+            <img class="overlay-thumb" src=url alt=alt referrerpolicy="no-referrer" />
         </div>
     }
     .into_any()
@@ -905,6 +932,14 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     Ok(v) => {
                         tag_index.load(&v);
                         let list = arr_field(&v, &["items", "series", "movies"]);
+                        let present: BTreeSet<String> = list
+                            .iter()
+                            .map(|it| s_field(it, &["id"]).to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let _ = selected.try_update(|sel| {
+                            sel.retain(|sid| present.contains(sid));
+                        });
                         total.set(
                             list.iter()
                                 .filter(|it| item_matches_kind_filter(it, kind, "all"))
@@ -984,15 +1019,80 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         items.with(|list| resolve_available_kinds(|id| app.is_module_compiled(id), list))
     };
 
-    let rss_ep = if kind == "movie" {
-        "/api/v1/movies/rss-sync"
-    } else {
-        "/api/v1/tv/rss-sync"
-    };
-    let meta_ep = if kind == "movie" {
-        "/api/v1/movies/refresh-metadata"
-    } else {
-        "/api/v1/tv/refresh-metadata"
+    let rss_busy = sig_bool(false);
+    let meta_busy = sig_bool(false);
+    let fanout_media_post = move |is_rss: bool| {
+        let busy = if is_rss { rss_busy } else { meta_busy };
+        if busy.get_untracked() {
+            return;
+        }
+        let mut eps = Vec::new();
+        if kind == "movie" {
+            eps.push(if is_rss {
+                "/api/v1/movies/rss-sync"
+            } else {
+                "/api/v1/movies/refresh-metadata"
+            });
+        } else if kind == "tv" {
+            eps.push(if is_rss {
+                "/api/v1/tv/rss-sync"
+            } else {
+                "/api/v1/tv/refresh-metadata"
+            });
+        } else {
+            if app.module_active("media-movies") {
+                eps.push(if is_rss {
+                    "/api/v1/movies/rss-sync"
+                } else {
+                    "/api/v1/movies/refresh-metadata"
+                });
+            }
+            if app.module_active("media-tv") {
+                eps.push(if is_rss {
+                    "/api/v1/tv/rss-sync"
+                } else {
+                    "/api/v1/tv/refresh-metadata"
+                });
+            }
+        }
+        if eps.is_empty() {
+            app.toast("warn", "No active movie or TV media module.");
+            return;
+        }
+        busy.set(true);
+        let label = if is_rss {
+            "RSS sync"
+        } else {
+            "Artwork & metadata refresh"
+        };
+        spawn_local(async move {
+            let mut ok_n = 0usize;
+            let mut errs = Vec::new();
+            for ep in eps {
+                match api_post(ep, json!({})).await {
+                    Ok(_) => ok_n += 1,
+                    Err(e) => errs.push(format!("{ep}: {e}")),
+                }
+            }
+            let _ = busy.try_set(false);
+            if errs.is_empty() {
+                app.toast("ok", format!("{label} completed ({ok_n} module(s))"));
+            } else if ok_n > 0 {
+                app.toast(
+                    "warn",
+                    format!(
+                        "{label}: {ok_n} ok, {} failed ({})",
+                        errs.len(),
+                        errs.join("; ")
+                    ),
+                );
+            } else {
+                app.toast("danger", format!("{label} failed: {}", errs.join("; ")));
+            }
+            if !is_rss && ok_n > 0 {
+                app.trigger_refresh();
+            }
+        });
     };
 
     let import = move |sync_arr: bool| {
@@ -1090,24 +1190,20 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     el(
                         "toolbar-group",
                         vec![
-                            btn("btn sm", "RSS Sync", move || {
-                                fire_post(
-                                    app,
-                                    rss_ep.into(),
-                                    json!({}),
-                                    "RSS sync triggered",
-                                    false,
-                                );
-                            }),
-                            btn("btn sm", "Refresh Artwork", move || {
-                                fire_post(
-                                    app,
-                                    meta_ep.into(),
-                                    json!({}),
-                                    "Artwork & metadata refreshed",
-                                    true,
-                                );
-                            }),
+                            btn_busy_lbl(
+                                "btn sm",
+                                "RSS Sync",
+                                "Syncing…",
+                                Box::new(move || rss_busy.get()),
+                                Box::new(move || fanout_media_post(true)),
+                            ),
+                            btn_busy_lbl(
+                                "btn sm",
+                                "Refresh Artwork",
+                                "Refreshing…",
+                                Box::new(move || meta_busy.get()),
+                                Box::new(move || fanout_media_post(false)),
+                            ),
                             btn_busy("btn sm", "Discover Disk", importing, move || import(true)),
                             span_t(
                                 "field-hint",
@@ -1817,6 +1913,10 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
     let presets = RwSignal::new(Vec::<Value>::new());
     let rss_feeds = RwSignal::new(Vec::<Value>::new());
     let rss_items = RwSignal::new(Vec::<Value>::new());
+    let yt_loading = RwSignal::new(true);
+    let yt_err = RwSignal::new(String::new());
+    let yt_seq = RwSignal::new(0u64);
+    let rss_seq = RwSignal::new(0u64);
     let subtab = RwSignal::new("channels".to_string());
     let show_connect = RwSignal::new(false);
     let custom_oauth_open = RwSignal::new(false);
@@ -1855,7 +1955,6 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
     let oauth_cid_seeded = RwSignal::new(false);
     let oauth_save_busy = RwSignal::new(false);
     let oauth_sync_busy = RwSignal::new(false);
-    let oauth_disconnect_busy = RwSignal::new(false);
 
     let web_oauth_busy = RwSignal::new(false);
     let web_oauth_waiting = RwSignal::new(false);
@@ -1882,55 +1981,106 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
 
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
+        let my_seq = yt_seq.get_untracked().wrapping_add(1);
+        yt_seq.set(my_seq);
+        yt_loading.set(true);
+        yt_err.set(String::new());
         spawn_local(async move {
-            if let Ok(v) = api_get("/api/v1/youtube/status").await {
-                if let Some(oa) = v.get("oauth") {
-                    let cid_val = s_field(oa, &["client_id"]);
-                    if !cid_val.is_empty()
-                        && oauth_cid_seeded.try_get_untracked() == Some(false)
-                        && oauth_cid
-                            .try_get_untracked()
-                            .is_some_and(|s| s.trim().is_empty())
-                    {
-                        let _ = oauth_cid.try_set(cid_val.to_string());
-                        let _ = oauth_cid_seeded.try_set(true);
+            let mut errs: Vec<String> = Vec::new();
+            match api_get("/api/v1/youtube/status").await {
+                Ok(v) => {
+                    if yt_seq.try_get_untracked() != Some(my_seq) {
+                        return;
                     }
+                    if let Some(oa) = v.get("oauth") {
+                        let cid_val = s_field(oa, &["client_id"]);
+                        if !cid_val.is_empty()
+                            && oauth_cid_seeded.try_get_untracked() == Some(false)
+                            && oauth_cid
+                                .try_get_untracked()
+                                .is_some_and(|s| s.trim().is_empty())
+                        {
+                            let _ = oauth_cid.try_set(cid_val.to_string());
+                            let _ = oauth_cid_seeded.try_set(true);
+                        }
+                    }
+                    let has_cookies = v
+                        .get("config")
+                        .is_some_and(|c| b_field(c, &["cookies_configured"]));
+                    if prev_cookies_cfg.try_get_untracked() == Some(true) && !has_cookies {
+                        let _ = cookies_text.try_set(String::new());
+                        let _ = cookies_file_lbl.try_set(String::new());
+                    }
+                    let _ = prev_cookies_cfg.try_set(has_cookies);
+                    let _ = yt_status.try_set(v);
                 }
-                let has_cookies = v
-                    .get("config")
-                    .is_some_and(|c| b_field(c, &["cookies_configured"]));
-                if prev_cookies_cfg.try_get_untracked() == Some(true) && !has_cookies {
-                    let _ = cookies_text.try_set(String::new());
-                    let _ = cookies_file_lbl.try_set(String::new());
-                }
-                let _ = prev_cookies_cfg.try_set(has_cookies);
-                let _ = yt_status.try_set(v);
+                Err(e) => errs.push(format!("status: {e}")),
             }
             let mut all = Vec::new();
-            while let Ok(v) = api_get(&crate::api::sbuf!(
-                "/api/v1/youtube/channels?limit=500&offset=",
-                all.len()
-            ))
-            .await
-            {
-                let page = arr_field(&v, &["channels", "items"]);
-                all.extend_from_slice(page);
-                if page.is_empty() || all.len() as i64 >= i_field(&v, &["total"]) {
-                    let _ = channels.try_set(all);
-                    break;
+            loop {
+                match api_get(&crate::api::sbuf!(
+                    "/api/v1/youtube/channels?limit=500&offset=",
+                    all.len()
+                ))
+                .await
+                {
+                    Ok(v) => {
+                        if yt_seq.try_get_untracked() != Some(my_seq) {
+                            return;
+                        }
+                        let page = arr_field(&v, &["channels", "items"]);
+                        all.extend_from_slice(page);
+                        if page.is_empty() || all.len() as i64 >= i_field(&v, &["total"]) {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        errs.push(format!("channels: {e}"));
+                        break;
+                    }
                 }
             }
-            if let Ok(v) = api_get("/api/v1/youtube/videos").await {
-                let _ = videos.try_set(arr_field(&v, &["videos", "items"]).to_vec());
+            if yt_seq.try_get_untracked() != Some(my_seq) {
+                return;
             }
-            if let Ok(v) = api_get("/api/v1/youtube/playlists").await {
-                let _ = playlists.try_set(arr_field(&v, &["playlists", "items"]).to_vec());
+            if !all.is_empty() || errs.iter().all(|s| !s.starts_with("channels:")) {
+                let _ = channels.try_set(all);
             }
-            if let Ok(v) = api_get("/api/v1/youtube/presets").await {
-                let _ = presets.try_set(arr_field(&v, &["presets", "items"]).to_vec());
+            match api_get("/api/v1/youtube/videos").await {
+                Ok(v) => {
+                    if yt_seq.try_get_untracked() == Some(my_seq) {
+                        let _ = videos.try_set(arr_field(&v, &["videos", "items"]).to_vec());
+                    }
+                }
+                Err(e) => errs.push(format!("videos: {e}")),
             }
-            if let Ok(v) = api_get("/api/v1/feeds/rss").await {
-                let _ = rss_feeds.try_set(arr_field(&v, &["feeds", "items"]).to_vec());
+            match api_get("/api/v1/youtube/playlists").await {
+                Ok(v) => {
+                    if yt_seq.try_get_untracked() == Some(my_seq) {
+                        let _ = playlists.try_set(arr_field(&v, &["playlists", "items"]).to_vec());
+                    }
+                }
+                Err(e) => errs.push(format!("playlists: {e}")),
+            }
+            match api_get("/api/v1/youtube/presets").await {
+                Ok(v) => {
+                    if yt_seq.try_get_untracked() == Some(my_seq) {
+                        let _ = presets.try_set(arr_field(&v, &["presets", "items"]).to_vec());
+                    }
+                }
+                Err(e) => errs.push(format!("presets: {e}")),
+            }
+            match api_get("/api/v1/feeds/rss").await {
+                Ok(v) => {
+                    if yt_seq.try_get_untracked() == Some(my_seq) {
+                        let _ = rss_feeds.try_set(arr_field(&v, &["feeds", "items"]).to_vec());
+                    }
+                }
+                Err(e) => errs.push(format!("rss: {e}")),
+            }
+            if yt_seq.try_get_untracked() == Some(my_seq) {
+                let _ = yt_err.try_set(errs.join(" · "));
+                let _ = yt_loading.try_set(false);
             }
         });
     });
@@ -1940,9 +2090,20 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
             return;
         }
         let _tick = app.refresh_tick.get();
+        let my_seq = rss_seq.get_untracked().wrapping_add(1);
+        rss_seq.set(my_seq);
         spawn_local(async move {
-            if let Ok(v) = api_get("/api/v1/feeds/rss/items?status=downloaded").await {
-                let _ = rss_items.try_set(arr_field(&v, &["items"]).to_vec());
+            match api_get("/api/v1/feeds/rss/items?status=downloaded").await {
+                Ok(v) => {
+                    if rss_seq.try_get_untracked() == Some(my_seq) {
+                        let _ = rss_items.try_set(arr_field(&v, &["items"]).to_vec());
+                    }
+                }
+                Err(e) => {
+                    if rss_seq.try_get_untracked() == Some(my_seq) {
+                        let _ = yt_err.try_set(format!("rss items: {e}"));
+                    }
+                }
             }
         });
     });
@@ -1953,23 +2114,29 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
             el(
                 "toolbar-group",
                 vec![
-                    input_sig(
+                    input_aria(
                         "text",
                         "input-sm w-270",
                         "Quick Grab URL (YouTube / feed)...",
+                        "Quick Grab URL",
                         grab_url,
+                        None,
                     ),
-                    select_sig(
-                        "input-sm",
-                        vec![
-                            (String::new(), "Default Quality".to_string()),
-                            ("2160p".to_string(), "2160p (4K)".to_string()),
-                            ("1080p".to_string(), "1080p".to_string()),
-                            ("best".to_string(), "Best Available".to_string()),
-                            ("audio".to_string(), "Audio Only (M4A/MP3)".to_string()),
-                        ],
-                        grab_quality,
-                    ),
+                    view! {
+                        <select
+                            class="input-sm"
+                            aria-label="Quick Grab quality"
+                            prop:value=move || grab_quality.get()
+                            on:change=move |ev| grab_quality.set(event_target_value(&ev))
+                        >
+                            <option value="">"Default Quality"</option>
+                            <option value="2160p">"2160p (4K)"</option>
+                            <option value="1080p">"1080p"</option>
+                            <option value="best">"Best Available"</option>
+                            <option value="audio">"Audio Only (M4A/MP3)"</option>
+                        </select>
+                    }
+                    .into_any(),
                     btn_dyn(
                         || "btn sm primary",
                         move || grab_busy.get(),
@@ -2459,181 +2626,211 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
         });
     };
 
-    let launch_web_flow = move |preopened_popup: Option<web_sys::Window>,
-                                ruri: String,
-                                prev_acct_count: usize| {
-        if web_oauth_busy.get_untracked() {
-            if let Some(w) = preopened_popup {
-                let _ = w.close();
+    let launch_web_flow =
+        move |preopened_popup: Option<web_sys::Window>,
+              ruri: String,
+              prev_acct_count: usize,
+              prev_acct_stamps: std::collections::BTreeMap<String, String>| {
+            if web_oauth_busy.get_untracked() {
+                if let Some(w) = preopened_popup {
+                    let _ = w.close();
+                }
+                return;
             }
-            return;
-        }
-        let expected_origin = window().location().origin().unwrap_or_default();
-        let my_gen = web_oauth_gen.get_untracked().wrapping_add(1);
-        web_oauth_gen.set(my_gen);
-        teardown_oauth_listeners(oauth_handles);
-        web_oauth_busy.set(true);
+            let expected_origin = window().location().origin().unwrap_or_default();
+            let my_gen = web_oauth_gen.get_untracked().wrapping_add(1);
+            web_oauth_gen.set(my_gen);
+            teardown_oauth_listeners(oauth_handles);
+            web_oauth_busy.set(true);
 
-        spawn_local(async move {
-            let res = api_post(
-                "/api/v1/youtube/oauth/start",
-                json!({ "redirect_uri": ruri }),
-            )
-            .await;
-            let _ = web_oauth_busy.try_set(false);
-            if web_oauth_gen.try_get_untracked() != Some(my_gen) {
-                if let Some(w) = preopened_popup {
-                    let _ = w.close();
+            spawn_local(async move {
+                let res = api_post(
+                    "/api/v1/youtube/oauth/start",
+                    json!({ "redirect_uri": ruri }),
+                )
+                .await;
+                let _ = web_oauth_busy.try_set(false);
+                if web_oauth_gen.try_get_untracked() != Some(my_gen) {
+                    if let Some(w) = preopened_popup {
+                        let _ = w.close();
+                    }
+                    return;
                 }
-                return;
-            }
-            let Ok(v) = res else {
-                if let Some(w) = preopened_popup {
-                    let _ = w.close();
+                let Ok(v) = res else {
+                    if let Some(w) = preopened_popup {
+                        let _ = w.close();
+                    }
+                    if let Err(e) = res {
+                        app.toast("danger", e.to_string());
+                    }
+                    return;
+                };
+                let auth_url = s_field(&v, &["auth_url"]).to_string();
+                if !is_safe_google_approval_url(&auth_url) {
+                    if let Some(w) = preopened_popup {
+                        let _ = w.close();
+                    }
+                    app.toast("danger", "Server returned an invalid Google OAuth URL.");
+                    return;
                 }
-                if let Err(e) = res {
-                    app.toast("danger", e.to_string());
-                }
-                return;
-            };
-            let auth_url = s_field(&v, &["auth_url"]).to_string();
-            if !is_safe_google_approval_url(&auth_url) {
-                if let Some(w) = preopened_popup {
-                    let _ = w.close();
-                }
-                app.toast("danger", "Server returned an invalid Google OAuth URL.");
-                return;
-            }
-            let _ = web_oauth_url.try_set(Some(auth_url.clone()));
-            let _ = web_oauth_waiting.try_set(true);
+                let _ = web_oauth_url.try_set(Some(auth_url.clone()));
+                let _ = web_oauth_waiting.try_set(true);
 
-            let done = Rc::new(Cell::new(false));
-            let handle_payload = {
-                let done = done.clone();
-                move |payload: Value| {
-                    if payload.get("type").and_then(Value::as_str) != Some("monarr-youtube-oauth") {
-                        return;
-                    }
-                    if web_oauth_gen.try_get_untracked() != Some(my_gen) {
-                        return;
-                    }
-                    if done.replace(true) {
-                        return;
-                    }
-                    spawn_local(async move {
+                let done = Rc::new(Cell::new(false));
+                let handle_payload = {
+                    let done = done.clone();
+                    move |payload: Value| {
+                        if payload.get("type").and_then(Value::as_str)
+                            != Some("monarr-youtube-oauth")
+                        {
+                            return;
+                        }
                         if web_oauth_gen.try_get_untracked() != Some(my_gen) {
                             return;
                         }
-                        let _ = web_oauth_gen.try_update(|g| *g += 1);
-                        let _ = web_oauth_waiting.try_set(false);
-                        let _ = web_oauth_url.try_set(None);
-                        let _ = show_connect.try_set(false);
-                        teardown_oauth_listeners(oauth_handles);
-
-                        if payload.get("ok").and_then(Value::as_bool) == Some(true) {
-                            let lbl = s_field(&payload, &["label"]);
-                            let msg = if lbl.is_empty() {
-                                "Google account connected — syncing subscriptions...".to_string()
-                            } else {
-                                crate::api::fmt_wrap(
-                                    "Connected ",
-                                    &(lbl),
-                                    " — syncing subscriptions...",
-                                )
-                            };
-                            app.toast("ok", msg);
-                            app.trigger_refresh();
-                            sync_youtube_oauth_subs(app, oauth_sync_busy, yt_banner);
-                        } else {
-                            let err = s_field(&payload, &["error"]);
-                            let msg = if err.is_empty() {
-                                "Google Sign-In failed or was cancelled.".to_string()
-                            } else {
-                                crate::api::fmt_pre("Google Sign-In failed: ", &(err))
-                            };
-                            app.toast("danger", msg.clone());
-                            let _ = yt_banner.try_set(Some(("danger".to_string(), msg)));
+                        if done.replace(true) {
+                            return;
                         }
-                    });
-                }
-            };
+                        spawn_local(async move {
+                            if web_oauth_gen.try_get_untracked() != Some(my_gen) {
+                                return;
+                            }
+                            let _ = web_oauth_gen.try_update(|g| *g += 1);
+                            let _ = web_oauth_waiting.try_set(false);
+                            let _ = web_oauth_url.try_set(None);
+                            let _ = show_connect.try_set(false);
+                            teardown_oauth_listeners(oauth_handles);
 
-            let bc_opt = web_sys::BroadcastChannel::new("monarr-youtube-oauth").ok();
-            let on_bc_opt = bc_opt.as_ref().map(|bc| {
-                let hp = handle_payload.clone();
-                let cb = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
+                            if payload.get("ok").and_then(Value::as_bool) == Some(true) {
+                                let lbl = s_field(&payload, &["label"]);
+                                let msg = if lbl.is_empty() {
+                                    "Google account connected — syncing subscriptions..."
+                                        .to_string()
+                                } else {
+                                    crate::api::fmt_wrap(
+                                        "Connected ",
+                                        &(lbl),
+                                        " — syncing subscriptions...",
+                                    )
+                                };
+                                app.toast("ok", msg);
+                                app.trigger_refresh();
+                                sync_youtube_oauth_subs(app, oauth_sync_busy, yt_banner);
+                            } else {
+                                let err = s_field(&payload, &["error"]);
+                                let msg = if err.is_empty() {
+                                    "Google Sign-In failed or was cancelled.".to_string()
+                                } else {
+                                    crate::api::fmt_pre("Google Sign-In failed: ", &(err))
+                                };
+                                app.toast("danger", msg.clone());
+                                let _ = yt_banner.try_set(Some(("danger".to_string(), msg)));
+                            }
+                        });
+                    }
+                };
+
+                let bc_opt = web_sys::BroadcastChannel::new("monarr-youtube-oauth").ok();
+                let on_bc_opt = bc_opt.as_ref().map(|bc| {
+                    let hp = handle_payload.clone();
+                    let cb = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
+                        move |ev: web_sys::MessageEvent| {
+                            if let Some(val) = parse_js_json(&ev.data()) {
+                                hp(val);
+                            }
+                        },
+                    );
+                    bc.set_onmessage(Some(cb.as_ref().unchecked_ref()));
+                    cb
+                });
+
+                let exp_origin = expected_origin.clone();
+                let hp_win = handle_payload.clone();
+                let on_win_msg = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
                     move |ev: web_sys::MessageEvent| {
+                        if exp_origin.is_empty() || ev.origin() != exp_origin {
+                            return;
+                        }
                         if let Some(val) = parse_js_json(&ev.data()) {
-                            hp(val);
+                            hp_win(val);
                         }
                     },
                 );
-                bc.set_onmessage(Some(cb.as_ref().unchecked_ref()));
-                cb
-            });
-
-            let exp_origin = expected_origin.clone();
-            let hp_win = handle_payload.clone();
-            let on_win_msg = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
-                move |ev: web_sys::MessageEvent| {
-                    if exp_origin.is_empty() || ev.origin() != exp_origin {
-                        return;
-                    }
-                    if let Some(val) = parse_js_json(&ev.data()) {
-                        hp_win(val);
-                    }
-                },
-            );
-            let _ = window()
-                .add_event_listener_with_callback("message", on_win_msg.as_ref().unchecked_ref());
-
-            let _ = oauth_handles.try_update_value(|slot| {
-                *slot = Some(OAuthPopupHandles {
-                    channel: bc_opt,
-                    _on_bc: on_bc_opt,
-                    on_win_msg,
-                });
-            });
-
-            if let Some(win) = preopened_popup {
-                let _ = win.location().set_href(&auth_url);
-                let _ = win.focus();
-            } else {
-                app.toast(
-                    "warn",
-                    "Popup blocked by browser — click 'Open Google Sign-In' below.",
+                let _ = window().add_event_listener_with_callback(
+                    "message",
+                    on_win_msg.as_ref().unchecked_ref(),
                 );
-            }
 
-            let hp_poll = handle_payload;
-            spawn_local(async move {
-                for _ in 0..120 {
-                    sleep_ms(2500).await;
-                    if web_oauth_gen.try_get_untracked() != Some(my_gen) {
-                        break;
-                    }
-                    if let Ok(st_v) = api_get("/api/v1/youtube/status").await {
-                        let accts = st_v
-                            .get("oauth")
-                            .map(|o| arr_field(o, &["accounts"]))
-                            .unwrap_or(&[]);
-                        if accts.len() > prev_acct_count {
-                            let lbl = accts
-                                .first()
-                                .map(|a| s_field(a, &["account_label"]))
-                                .unwrap_or("YouTube Account");
-                            hp_poll(json!({
-                                "type": "monarr-youtube-oauth",
-                                "ok": true,
-                                "label": lbl,
-                            }));
+                let _ = oauth_handles.try_update_value(|slot| {
+                    *slot = Some(OAuthPopupHandles {
+                        channel: bc_opt,
+                        _on_bc: on_bc_opt,
+                        on_win_msg,
+                    });
+                });
+
+                if let Some(win) = preopened_popup {
+                    let _ = win.location().set_href(&auth_url);
+                    let _ = win.focus();
+                } else {
+                    app.toast(
+                        "warn",
+                        "Popup blocked by browser — click 'Open Google Sign-In' below.",
+                    );
+                }
+
+                let hp_poll = handle_payload;
+                spawn_local(async move {
+                    let mut completed = false;
+                    for _ in 0..120 {
+                        sleep_ms(2500).await;
+                        if web_oauth_gen.try_get_untracked() != Some(my_gen) {
+                            completed = true;
                             break;
                         }
+                        if let Ok(st_v) = api_get("/api/v1/youtube/status").await {
+                            let accts = st_v
+                                .get("oauth")
+                                .map(|o| arr_field(o, &["accounts"]))
+                                .unwrap_or(&[]);
+                            let reauthed = accts.iter().any(|a| {
+                                let id = s_field(a, &["id"]);
+                                let stamp = format!(
+                                    "{}|{}",
+                                    s_field(a, &["updated_at"]),
+                                    s_field(a, &["token_expires_at"])
+                                );
+                                prev_acct_stamps
+                                    .get(id)
+                                    .is_some_and(|old| !stamp.is_empty() && old != &stamp)
+                            });
+                            if accts.len() > prev_acct_count || reauthed {
+                                let lbl = accts
+                                    .first()
+                                    .map(|a| s_field(a, &["account_label"]))
+                                    .unwrap_or("YouTube Account");
+                                hp_poll(json!({
+                                    "type": "monarr-youtube-oauth",
+                                    "ok": true,
+                                    "label": lbl,
+                                }));
+                                completed = true;
+                                break;
+                            }
+                        }
                     }
-                }
+                    if !completed && web_oauth_gen.try_get_untracked() == Some(my_gen) {
+                        let _ = web_oauth_gen.try_update(|g| *g += 1);
+                        let _ = web_oauth_waiting.try_set(false);
+                        let _ = web_oauth_url.try_set(None);
+                        teardown_oauth_listeners(oauth_handles);
+                        let msg = "Google Sign-In timed out. Please try again.".to_string();
+                        app.toast("warn", msg.clone());
+                        let _ = yt_banner.try_set(Some(("warn".to_string(), msg)));
+                    }
+                });
             });
-        });
-    };
+        };
 
     let trigger_one_click_signin = move || {
         let st = yt_status.get_untracked();
@@ -2648,8 +2845,22 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
             && rec_flow != "device";
         let popup = open_google_popup_sync();
         if use_web {
-            let prev_count = arr_field(&oa, &["accounts"]).len();
-            launch_web_flow(popup, origin_info.redirect_uri, prev_count);
+            let accts = arr_field(&oa, &["accounts"]);
+            let prev_count = accts.len();
+            let prev_stamps: std::collections::BTreeMap<String, String> = accts
+                .iter()
+                .map(|a| {
+                    (
+                        s_field(a, &["id"]).to_string(),
+                        format!(
+                            "{}|{}",
+                            s_field(a, &["updated_at"]),
+                            s_field(a, &["token_expires_at"])
+                        ),
+                    )
+                })
+                .collect();
+            launch_web_flow(popup, origin_info.redirect_uri, prev_count, prev_stamps);
         } else {
             launch_device_flow(popup);
         }
@@ -2676,6 +2887,8 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                         "needs_reauth" | "error" => "warn",
                         _ => "info",
                     };
+                    let label_del = label.clone();
+                    let handle_del = handle.clone();
                     let mut meta_kids = vec![el(
                         "flex wrap ai-c g-8",
                         vec![
@@ -2685,7 +2898,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                             if handle.is_empty() {
                                 empty()
                             } else {
-                                span_t("field-hint", handle)
+                                span_t("field-hint sensitive-text", handle)
                             },
                         ],
                     )];
@@ -2699,7 +2912,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                         ));
                     }
                     if !last_err.is_empty() {
-                        meta_kids.push(div_t("banner warn", last_err));
+                        meta_kids.push(div_t("banner warn sensitive-text", last_err));
                     }
                     el(
                         "card yt-hero",
@@ -2725,42 +2938,24 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                                     btn("btn sm", "More options", move || {
                                         show_connect.update(|v| *v = !*v);
                                     }),
-                                    btn_dyn(
-                                        || "btn sm danger",
-                                        move || oauth_disconnect_busy.get(),
-                                        move || {
-                                            if oauth_disconnect_busy.get() {
-                                                "Disconnecting...".to_string()
-                                            } else {
-                                                "Disconnect".to_string()
-                                            }
-                                        },
-                                        move || {
-                                            if oauth_disconnect_busy.get_untracked() {
-                                                return;
-                                            }
-                                            let disc_id = aid.clone();
-                                            oauth_disconnect_busy.set(true);
-                                            spawn_local(async move {
-                                                let res = api_post(
-                                                    "/api/v1/youtube/oauth/disconnect",
-                                                    json!({ "account_id": disc_id }),
-                                                )
-                                                .await;
-                                                let _ = oauth_disconnect_busy.try_set(false);
-                                                match res {
-                                                    Ok(_) => {
-                                                        app.toast(
-                                                            "info",
-                                                            "Disconnected Google account",
-                                                        );
-                                                        app.trigger_refresh();
-                                                    }
-                                                    Err(e) => app.toast("danger", e.to_string()),
-                                                }
-                                            });
-                                        },
-                                    ),
+                                    btn("btn sm danger", "Disconnect", move || {
+                                        let sub = if handle_del.is_empty() {
+                                            label_del.clone()
+                                        } else {
+                                            format!("{label_del} ({handle_del})")
+                                        };
+                                        app.danger_confirm.set(Some(DangerConfirmReq {
+                                            title: "Disconnect Google / YouTube Account?".into(),
+                                            subtitle: sub,
+                                            blast_summary: "Revokes stored OAuth tokens and stops scheduled subscription and playlist syncs until reconnected.".into(),
+                                            confirm_label: "Disconnect".into(),
+                                            ack_label: None,
+                                            endpoint: "/api/v1/youtube/oauth/disconnect".into(),
+                                            method: "POST".into(),
+                                            payload: json!({ "account_id": aid.clone() }),
+                                            on_done_msg: "Disconnected Google account".into(),
+                                        }));
+                                    }),
                                 ],
                             ),
                         ],
@@ -3052,7 +3247,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                                                 "field-label",
                                                 "Authorized Redirect URI (Web Application client only)".to_string(),
                                             ),
-                                            div_t("mono trunc fs-12", redir_disp),
+                                            div_t("mono trunc fs-12 sensitive-text", redir_disp),
                                         ],
                                     ),
                                     btn("btn xs", "Copy URI", move || {
@@ -3126,8 +3321,15 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                         el(
                             "two-col",
                             vec![
-                                input_sig("text", "", "Google OAuth Client ID", oauth_cid),
-                                input_sig(
+                                input_aria(
+                                    "text",
+                                    "sensitive-text",
+                                    "Google OAuth Client ID",
+                                    "Google OAuth Client ID",
+                                    oauth_cid,
+                                    None,
+                                ),
+                                input_aria(
                                     "password",
                                     "",
                                     if sec_configured {
@@ -3135,7 +3337,9 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                                     } else {
                                         "Google OAuth Client Secret"
                                     },
+                                    "Google OAuth Client Secret",
                                     oauth_sec,
+                                    None,
                                 ),
                             ],
                         ),
@@ -3233,12 +3437,17 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                             takeout_text,
                             takeout_file_lbl,
                         ),
-                        textarea_sig(
-                            "3",
-                            "mono",
-                            "Paste Google Takeout subscriptions.csv or OPML...",
-                            takeout_text,
-                        ),
+                        view! {
+                            <textarea
+                                rows="3"
+                                class="mono sensitive-text"
+                                aria-label="Paste Google Takeout subscriptions CSV or OPML"
+                                placeholder="Paste Google Takeout subscriptions.csv or OPML..."
+                                prop:value=move || takeout_text.get()
+                                on:input=move |ev| takeout_text.set(event_target_value(&ev))
+                            ></textarea>
+                        }
+                        .into_any(),
                         el(
                             "flex wrap",
                             vec![btn_dyn(
@@ -3304,12 +3513,17 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                             cookies_text,
                             cookies_file_lbl,
                         ),
-                        textarea_sig(
-                            "3",
-                            "mono",
-                            "# Netscape HTTP Cookie File...",
-                            cookies_text,
-                        ),
+                        view! {
+                            <textarea
+                                rows="3"
+                                class="mono sensitive-text"
+                                aria-label="Paste Netscape cookies.txt"
+                                placeholder="# Netscape HTTP Cookie File..."
+                                prop:value=move || cookies_text.get()
+                                on:input=move |ev| cookies_text.set(event_target_value(&ev))
+                            ></textarea>
+                        }
+                        .into_any(),
                         el(
                             "flex wrap g-8",
                             vec![
@@ -3463,7 +3677,14 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                             app.open_find_add("");
                         },
                     ),
-                    input_sig("text", "input-sm", "Channel @handle or URL", add_ch_in),
+                    input_aria(
+                        "text",
+                        "input-sm sensitive-text",
+                        "Channel @handle or URL",
+                        "YouTube channel handle or URL",
+                        add_ch_in,
+                        None,
+                    ),
                     btn_dyn(
                         || "btn sm",
                         move || add_ch_busy.get(),
@@ -3613,7 +3834,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                                 s_field(&p, &["title", "name"]).to_string(),
                             ),
                             div_t(
-                                "field-hint trunc",
+                                "field-hint trunc sensitive-text",
                                 s_field(
                                     &p,
                                     &["playlist_url", "channel_url", "url", "channel_id", "id"],
@@ -3650,7 +3871,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                             el(
                                 "row",
                                 vec![
-                                    strong_t(title),
+                                    strong_cls("sensitive-text", title),
                                     status_badge(
                                         "info",
                                         crate::api::sbuf!(
@@ -3662,7 +3883,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                                 ],
                             ),
                             div_t(
-                                "field-hint trunc",
+                                "field-hint trunc sensitive-text",
                                 crate::api::sbuf!(
                                     "Codec: ",
                                     if vc.is_empty() { "auto" } else { &vc },
@@ -3728,7 +3949,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                             ],
                         ),
                         div_t(
-                            "field-hint trunc",
+                            "field-hint trunc sensitive-text",
                             s_field(&f, &["feed_url", "url", "id"]).to_string(),
                         ),
                     ];
@@ -3809,10 +4030,15 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                         app, &id, &title, "Grab All",
                     );
 
+                    let ch_tip = if app.incognito.get() {
+                        String::new()
+                    } else {
+                        s_field(&ch, &["handle", "channel_url", "url"]).to_string()
+                    };
                     let mut card_kids = vec![
                         el_title(
                             "yt-channel-art",
-                            s_field(&ch, &["handle", "channel_url", "url"]).to_string(),
+                            ch_tip,
                             vec![
                                 channel_image("yt-channel-banner", s_field(&ch, &["fanart_url"])),
                                 el(
@@ -3870,7 +4096,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                         ),
                     ];
                     if !last_err.is_empty() {
-                        card_kids.push(div_t("banner warn", last_err));
+                        card_kids.push(div_t("banner warn sensitive-text", last_err));
                     }
                     card_kids.push(el(
                         "flex wrap ai-c g-6",
@@ -4117,24 +4343,34 @@ Plex TV Show by Date:
                     }),
                 ],
             ),
-            textarea_sig(
-                "8",
-                "mono",
-                "Paste ytdl-sub subscriptions.yaml...",
-                ytdl_yaml_txt,
-            ),
+            view! {
+                <textarea
+                    rows="8"
+                    class="mono sensitive-text"
+                    aria-label="Paste ytdl-sub subscriptions YAML"
+                    placeholder="Paste ytdl-sub subscriptions.yaml..."
+                    prop:value=move || ytdl_yaml_txt.get()
+                    on:input=move |ev| ytdl_yaml_txt.set(event_target_value(&ev))
+                ></textarea>
+            }
+            .into_any(),
             details_box(
                 "subbox",
                 "ptr fs-125 fw-600",
                 text("Optional: config.yaml (custom presets)"),
                 vec![el(
                     "mt-8",
-                    vec![textarea_sig(
-                        "4",
-                        "mono",
-                        "Optional ytdl-sub config.yaml (presets: ...)",
-                        ytdl_cfg_txt,
-                    )],
+                    vec![view! {
+                        <textarea
+                            rows="4"
+                            class="mono sensitive-text"
+                            aria-label="Optional ytdl-sub config YAML"
+                            placeholder="Optional ytdl-sub config.yaml (presets: ...)"
+                            prop:value=move || ytdl_cfg_txt.get()
+                            on:input=move |ev| ytdl_cfg_txt.set(event_target_value(&ev))
+                        ></textarea>
+                    }
+                    .into_any()],
                 )],
             ),
             dyn_v(move || {
@@ -4153,7 +4389,7 @@ Plex TV Show by Date:
                         .map(|c| s_field(c, &["display_name", "channel_id"]).to_string())
                         .collect();
                     kids.push(div_t(
-                        "banner info",
+                        "banner info sensitive-text",
                         crate::api::sbuf!(
                             "Preview: ",
                             chans.len(),
@@ -4206,12 +4442,35 @@ Plex TV Show by Date:
         .into_any()
     });
 
+    let yt_err_banner = dyn_v(move || {
+        let e = yt_err.get();
+        if e.is_empty() {
+            if yt_loading.get() && channels.with(Vec::is_empty) && videos.with(Vec::is_empty) {
+                div_t("field-hint", "Loading YouTube & RSS feeds…".into())
+            } else {
+                empty()
+            }
+        } else {
+            el(
+                "banner warn",
+                vec![
+                    div_t(
+                        "f-1 sensitive-text",
+                        format!("YouTube & Feeds load error: {e}"),
+                    ),
+                    btn("btn sm", "Retry", move || app.trigger_refresh()),
+                ],
+            )
+        }
+    });
+
     el(
         "page-wrap",
         vec![
             toolbar,
             kpis,
             action_banner,
+            yt_err_banner,
             connect_hero,
             active_approval_card,
             connect_panel,
@@ -4242,11 +4501,7 @@ fn render_overlay_studio_body(prev: Value, diff: Value, lib_items: Vec<Value>) -
         let clean_b64 = s_field(&prev, &["clean_image_base64"]).to_string();
         let clean_ct = s_field(&prev, &["clean_content_type"]);
         let clean_url = if !clean_b64.is_empty() {
-            let ct = if clean_ct.is_empty() {
-                "image/jpeg"
-            } else {
-                clean_ct
-            };
+            let ct = safe_img_mime(clean_ct);
             crate::api::sbuf!("data:", ct, ";base64,", clean_b64)
         } else {
             String::new()
@@ -4255,14 +4510,15 @@ fn render_overlay_studio_body(prev: Value, diff: Value, lib_items: Vec<Value>) -
         let ov_b64 = s_field(&prev, &["jpeg_base64"]).to_string();
         let ov_ct = s_field(&prev, &["content_type"]);
         let overlaid_url = if !ov_b64.is_empty() {
-            let ct = if ov_ct.is_empty() {
-                "image/jpeg"
-            } else {
-                ov_ct
-            };
+            let ct = safe_img_mime(ov_ct);
             crate::api::sbuf!("data:", ct, ";base64,", ov_b64)
         } else {
-            s_field(&prev, &["overlaid_url", "preview_url", "rendered_url"]).to_string()
+            let raw = s_field(&prev, &["overlaid_url", "preview_url", "rendered_url"]);
+            if raw.starts_with("https://") || raw.starts_with("http://") || raw.starts_with('/') {
+                raw.to_string()
+            } else {
+                String::new()
+            }
         };
 
         let title_lbl = lib_items
@@ -4606,7 +4862,17 @@ overlays:
                     }),
                 ],
             ),
-            textarea_sig("8", "mono", "Paste collections YAML...", yaml_txt),
+            view! {
+                <textarea
+                    rows="8"
+                    class="mono sensitive-text"
+                    aria-label="Paste collections YAML"
+                    placeholder="Paste collections YAML..."
+                    prop:value=move || yaml_txt.get()
+                    on:input=move |ev| yaml_txt.set(event_target_value(&ev))
+                ></textarea>
+            }
+            .into_any(),
             dyn_v(move || {
                 let mut kids = Vec::new();
                 if let Some(err) = yaml_err.get() {
@@ -4629,7 +4895,11 @@ overlays:
                         .map(|r| {
                             let n = s_field(r, &["name"]).to_string();
                             let rk = s_field(r, &["rule_kind"]).to_string();
-                            let tone = if rk == "overlay" { "badge violet" } else { "badge info" };
+                            let tone = if rk == "overlay" {
+                                "badge violet sensitive-text"
+                            } else {
+                                "badge info sensitive-text"
+                            };
                             span_t(tone, crate::api::sbuf!(n, " (", rk, ")"))
                         })
                         .collect();
@@ -4698,6 +4968,19 @@ mod tests {
         assert_eq!(super::catalog_initial(" École"), 'E');
         assert_eq!(super::catalog_initial("billions"), 'B');
         assert_eq!(super::catalog_initial(""), '#');
+    }
+
+    #[test]
+    fn overlay_thumb_scheme_and_mime_reject_unsafe_inputs() {
+        assert!(super::is_safe_overlay_src("https://example.com/a.png"));
+        assert!(super::is_safe_overlay_src("http://localhost:8080/x.jpg"));
+        assert!(super::is_safe_overlay_src("/api/v1/artwork/1"));
+        assert!(!super::is_safe_overlay_src("javascript:alert(1)"));
+        assert!(!super::is_safe_overlay_src("data:image/svg+xml,<svg/>"));
+        assert!(!super::is_safe_overlay_src("//evil.example/x.png"));
+        assert_eq!(super::safe_img_mime("image/png"), "image/png");
+        assert_eq!(super::safe_img_mime("image/svg+xml"), "image/jpeg");
+        assert_eq!(super::safe_img_mime("image/webp"), "image/webp");
     }
 
     #[test]

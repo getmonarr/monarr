@@ -40,9 +40,23 @@ pub(super) struct Queue {
     pub(super) inspect_tab: RwSignal<String>,
 }
 
-fn cell(row: &TransferRow, id: &'static str) -> AnyView {
+fn cell(row: &TransferRow, id: &'static str, incog: bool) -> AnyView {
     let text = cell_text(row, id);
     let mut title = text.clone();
+    let sensitive_tip = matches!(
+        id,
+        "name"
+            | "tags"
+            | "state"
+            | "tracker"
+            | "tracker_status"
+            | "hash"
+            | "category"
+            | "save_path"
+            | "instance"
+            | "ratio"
+            | "uploaded"
+    );
     let class;
     let content = match id {
         "name" => {
@@ -130,7 +144,12 @@ fn cell(row: &TransferRow, id: &'static str) -> AnyView {
             d::span_t("", text)
         }
     };
-    view! { <td class=class data-col=id title=title>{content}</td> }.into_any()
+    let title_attr = if sensitive_tip && incog {
+        None
+    } else {
+        Some(title)
+    };
+    view! { <td class=class data-col=id title=title_attr>{content}</td> }.into_any()
 }
 
 impl Queue {
@@ -351,9 +370,10 @@ impl Queue {
                         ),
                     ];
                 }
+                let incog = self.app.incognito.get();
                 self.layout
                     .visible
-                    .with(|ids| ids.iter().map(|id| cell(r, id)).collect())
+                    .with(|ids| ids.iter().map(|id| cell(r, id, incog)).collect())
             })
         };
         let control_key = key.clone();

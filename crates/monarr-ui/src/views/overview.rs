@@ -56,24 +56,32 @@ fn open_incident(inc: &Value) -> bool {
 }
 
 #[inline(never)]
-fn load(path: &'static str, done: Box<dyn FnOnce(Option<Value>)>) {
+fn load_res(path: &'static str, done: Box<dyn FnOnce(Result<Value, String>)>) {
     spawn_req_res(
         "GET",
         path.into(),
         None,
-        Box::new(move |result| done(result.ok())),
+        Box::new(move |result| done(result.map_err(|e| e.to_string()))),
     );
+}
+
+#[inline(never)]
+fn load(path: &'static str, done: Box<dyn FnOnce(Option<Value>)>) {
+    load_res(path, Box::new(move |res| done(res.ok())));
 }
 
 #[inline(never)]
 pub fn overview_view() -> AnyView {
     let app = expect_context::<AppState>();
     let transition_status = sig_null();
+    let tx_seq = RwSignal::new(0u64);
     let tx_banner_dismissed =
         RwSignal::new(get_stored("monarr_tx_banner_dismissed").as_deref() == Some("true"));
-    let incidents = RwSignal::new(None::<Vec<Value>>);
+    let incidents = RwSignal::new(None::<Result<Vec<Value>, String>>);
+    let inc_seq = RwSignal::new(0u64);
+    let dismissing = RwSignal::new(std::collections::BTreeSet::<String>::new());
     let dashboard = widgets::Dashboard::new();
-    let transfers = RwSignal::new(None);
+    let transfers = RwSignal::new(None::<Result<(u64, u64, u64, u64), ()>>);
     let reports = expect_context::<RwSignal<Reports>>();
     let readiness = sig_null();
     let attention = sig_null();
@@ -82,22 +90,31 @@ pub fn overview_view() -> AnyView {
 
     effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
+        let t_ep = tx_seq.get_untracked().wrapping_add(1);
+        tx_seq.set(t_ep);
         load(
             "/api/v1/transition/status",
             Box::new(move |v| {
-                let _ = transition_status.try_set(v.unwrap_or_default());
+                if tx_seq.try_get_untracked() == Some(t_ep) {
+                    let _ = transition_status.try_set(v.unwrap_or_default());
+                }
             }),
         );
-        load(
+        let i_ep = inc_seq.get_untracked().wrapping_add(1);
+        inc_seq.set(i_ep);
+        load_res(
             "/api/v1/assistant/incidents",
             Box::new(move |res| {
-                let _ = incidents.try_set(res.map(|v| {
+                if inc_seq.try_get_untracked() != Some(i_ep) {
+                    return;
+                }
+                let _ = incidents.try_set(Some(res.map(|v| {
                     arr_field(&v, &["incidents", "items"])
                         .iter()
                         .filter(|i| open_incident(i))
                         .cloned()
                         .collect()
-                }));
+                })));
             }),
         );
     }));
@@ -132,7 +149,7 @@ pub fn overview_view() -> AnyView {
                     queue_time.set(format!("{:02}:{:02}", now.get_hours(), now.get_minutes()));
                 }
                 attention.set(res.unwrap_or(Value::Bool(false)));
-                let _ = transfers.try_set(counts);
+                let _ = transfers.try_set(Some(counts.ok_or(())));
             }),
         );
     }));
@@ -358,13 +375,23 @@ pub fn overview_view() -> AnyView {
         }
         list.extend(setup);
         let current = incidents.get();
-        if current.is_none() {
-            list.push(div_t(
-                "overview-detail",
-                "Incident reports unavailable.".to_string(),
+        if let Some(Err(ref err)) = current {
+            list.push(el(
+                "banner warn",
+                vec![
+                    div_t(
+                        "f-1",
+                        if err.is_empty() {
+                            "Incident reports unavailable.".to_string()
+                        } else {
+                            format!("Incident reports unavailable: {err}")
+                        },
+                    ),
+                    btn("btn sm", "Retry", move || app.trigger_refresh()),
+                ],
             ));
         }
-        if list.is_empty() && current.is_some_and(|rows| rows.is_empty()) {
+        if list.is_empty() && matches!(current, None | Some(Ok(_))) {
             return empty();
         }
         list.insert(0, h3_t("card-title", "Needs attention".into()));
@@ -396,7 +423,10 @@ pub fn overview_view() -> AnyView {
     let readiness_card = super::readiness::panel(app, false, readiness, Some(fallback_rss.into()));
 
     let incident_rows = dyn_v(move || {
-        let list = incidents.get().unwrap_or_default();
+        let list = match incidents.get() {
+            Some(Ok(rows)) => rows,
+            _ => return empty(),
+        };
         if list.is_empty() {
             return empty();
         }
@@ -443,6 +473,8 @@ pub fn overview_view() -> AnyView {
                     ("btn xs", "Inspect")
                 };
                 let inc_c = inc.clone();
+                let id_btn = id.clone();
+                let id_act = id.clone();
                 el(
                     banner_cls,
                     vec![
@@ -453,15 +485,41 @@ pub fn overview_view() -> AnyView {
                                 btn(btn_cls, btn_lbl, move || {
                                     app.pr_merge_target.set(Some(inc_c.clone()))
                                 }),
-                                btn("btn xs", "Dismiss", move || {
-                                    fire_post(
-                                        app,
-                                        "/api/v1/assistant/incidents/dismiss".to_string(),
-                                        json!({ "id": id }),
-                                        "Incident dismissed",
-                                        true,
-                                    );
-                                }),
+                                btn_busy_lbl(
+                                    "btn xs",
+                                    "Dismiss",
+                                    "Dismissing…",
+                                    Box::new(move || dismissing.with(|s| s.contains(&id_btn))),
+                                    Box::new(move || {
+                                        if dismissing.with_untracked(|s| s.contains(&id_act)) {
+                                            return;
+                                        }
+                                        let key = id_act.clone();
+                                        dismissing.update(|s| {
+                                            s.insert(key.clone());
+                                        });
+                                        spawn_req_res(
+                                            "POST",
+                                            "/api/v1/assistant/incidents/dismiss".to_string(),
+                                            Some(json!({ "id": key.clone() })),
+                                            Box::new(move |res| {
+                                                let _ = dismissing.try_update(|s| {
+                                                    s.remove(&key);
+                                                });
+                                                match res {
+                                                    Ok(_) => {
+                                                        app.toast("ok", "Incident dismissed");
+                                                        app.trigger_refresh();
+                                                    }
+                                                    Err(e) => app.toast(
+                                                        "danger",
+                                                        format!("Dismiss failed: {e}"),
+                                                    ),
+                                                }
+                                            }),
+                                        );
+                                    }),
+                                ),
                             ],
                         ),
                     ],
@@ -505,13 +563,14 @@ pub fn overview_view() -> AnyView {
                     if !app.module_active("bt-external") && !app.module_active("usenet") {
                         return empty();
                     }
-                    let (active, detail) =
-                        transfers.get().map_or_else(unavailable, |(n, a, d, u)| {
-                            (
-                                format!("{a} / {n}"),
-                                format!("↓ {} · ↑ {}", fmt_speed(d), fmt_speed(u)),
-                            )
-                        });
+                    let (active, detail) = match transfers.get() {
+                        None => loading_stat(),
+                        Some(Err(())) => unavailable(),
+                        Some(Ok((n, a, d, u))) => (
+                            format!("{a} / {n}"),
+                            format!("↓ {} · ↑ {}", fmt_speed(d), fmt_speed(u)),
+                        ),
+                    };
                     summary_item(
                         IconKind::Pipeline,
                         widget.label(),
@@ -545,17 +604,27 @@ pub fn overview_view() -> AnyView {
     )
 }
 
+fn loading_stat() -> (String, String) {
+    ("…".into(), "Loading…".into())
+}
+
 fn unavailable() -> (String, String) {
     ("—".into(), "Data unavailable".into())
 }
 
 fn library_card(app: AppState) -> AnyView {
-    let library = RwSignal::new(None);
+    let library = RwSignal::new(None::<Result<(u64, u64, u64), ()>>);
+    let lib_seq = RwSignal::new(0u64);
     effect(Box::new(move || {
         let _ = app.refresh_tick.get();
+        let ep = lib_seq.get_untracked().wrapping_add(1);
+        lib_seq.set(ep);
         load(
             "/api/v1/library?summary=true",
             Box::new(move |res| {
+                if lib_seq.try_get_untracked() != Some(ep) {
+                    return;
+                }
                 let counts = res.and_then(|v| {
                     let total = v.get("total")?.as_u64()?;
                     if total == 0 {
@@ -563,17 +632,19 @@ fn library_card(app: AppState) -> AnyView {
                     }
                     Some((total, v.get("tv")?.as_u64()?, v.get("movies")?.as_u64()?))
                 });
-                let _ = library.try_set(counts);
+                let _ = library.try_set(Some(counts.ok_or(())));
             }),
         );
     }));
     dyn_v(move || {
-        let (titles, detail) = library.get().map_or_else(unavailable, |(n, t, m)| {
-            (
+        let (titles, detail) = match library.get() {
+            None => loading_stat(),
+            Some(Err(())) => unavailable(),
+            Some(Ok((n, t, m))) => (
                 n.to_string(),
                 crate::api::sbuf!(t, " series · ", m, " movies"),
-            )
-        });
+            ),
+        };
         summary_item(
             IconKind::Library,
             Widget::Library.label(),
@@ -643,9 +714,12 @@ fn continue_watching(app: AppState) -> AnyView {
 }
 
 fn now_playing(app: AppState) -> AnyView {
-    let plex_sessions = RwSignal::new(None::<Vec<Value>>);
+    let plex_sessions = RwSignal::new(None::<Result<Vec<Value>, ()>>);
+    let plex_seq = RwSignal::new(0u64);
     effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
+        let ep = plex_seq.get_untracked().wrapping_add(1);
+        plex_seq.set(ep);
         if !app.module_active("plex") {
             plex_sessions.set(None);
             return;
@@ -653,8 +727,13 @@ fn now_playing(app: AppState) -> AnyView {
         load(
             "/api/v1/plex/sessions",
             Box::new(move |res| {
-                let _ = plex_sessions
-                    .try_set(res.map(|v| arr_field(&v, &["sessions", "items"]).to_vec()));
+                if plex_seq.try_get_untracked() != Some(ep) {
+                    return;
+                }
+                let _ = plex_sessions.try_set(Some(
+                    res.map(|v| arr_field(&v, &["sessions", "items"]).to_vec())
+                        .ok_or(()),
+                ));
             }),
         );
     }));
@@ -663,9 +742,11 @@ fn now_playing(app: AppState) -> AnyView {
             return empty();
         }
         let sessions = plex_sessions.get();
-        let (playing, detail) = sessions.as_ref().map_or_else(unavailable, |s| {
-            (s.len().to_string(), "Plex sessions".to_string())
-        });
+        let (playing, detail) = match sessions.as_ref() {
+            None => loading_stat(),
+            Some(Err(())) => unavailable(),
+            Some(Ok(s)) => (s.len().to_string(), "Plex sessions".to_string()),
+        };
         let mut card_kids = vec![
             el(
                 "overview-label",
@@ -677,7 +758,10 @@ fn now_playing(app: AppState) -> AnyView {
                 open_workspace(app, Route::Ops(OpsTab::Plex))
             }),
         ];
-        let active = sessions.unwrap_or_default();
+        let active = match sessions {
+            Some(Ok(rows)) => rows,
+            _ => Vec::new(),
+        };
         if !active.is_empty() {
             let mut list = Vec::with_capacity(active.len());
             for session in active {
