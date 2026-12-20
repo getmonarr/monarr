@@ -761,57 +761,27 @@ impl MonarrRuntime {
         url: &str,
         indexer_id: &str,
     ) -> Result<()> {
-        let parsed = monarr_indexers::validate_indexer_url(url, indexer_id)?;
         let bind_addr = {
             let cfg = self.config.read().await;
             cfg.web.bind_addr.trim().to_string()
         };
-        let (bind_host, bind_port) = if let Ok(sa) = bind_addr.parse::<std::net::SocketAddr>() {
-            (Some(sa.ip()), sa.port())
-        } else if let Some(rest) = bind_addr.strip_prefix('[') {
-            rest.split_once("]:")
-                .and_then(|(h, p)| {
-                    Some((h.parse::<std::net::IpAddr>().ok(), p.parse::<u16>().ok()?))
-                })
-                .unwrap_or((None, 0))
-        } else if let Some((h, p)) = bind_addr.rsplit_once(':') {
-            (
-                h.parse::<std::net::IpAddr>().ok(),
-                p.parse::<u16>().unwrap_or(0),
-            )
-        } else {
-            (None, 0)
-        };
-        if bind_port > 0 && parsed.port_or_known_default() == Some(bind_port) {
-            let target_host = parsed
-                .host_str()
-                .map(|h| {
-                    h.trim_matches(['[', ']'])
-                        .trim_end_matches('.')
-                        .to_ascii_lowercase()
-                })
-                .unwrap_or_default();
-            let target_ip = target_host
-                .parse::<std::net::IpAddr>()
-                .ok()
-                .map(|ip| match ip {
-                    std::net::IpAddr::V6(v6) => {
-                        v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(ip)
-                    }
-                    other => other,
-                });
-            let is_self_host = target_host == "localhost"
-                || target_host.ends_with(".localhost")
-                || target_host == "ip6-localhost"
-                || target_ip.is_some_and(|ip| ip.is_loopback() || ip.is_unspecified())
-                || bind_host.zip(target_ip).is_some_and(|(bh, ti)| bh == ti);
-            if is_self_host {
-                return Err(MonarrError::Policy(format!(
-                    "indexer '{indexer_id}' url blocked: refuses targeting monarr's own web listener port {bind_port}"
-                )));
-            }
-        }
-        Ok(())
+        validate_indexer_target_url_with_lookup(
+            url,
+            indexer_id,
+            &bind_addr,
+            |host, port| async move {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    tokio::net::lookup_host((host.as_str(), port)),
+                )
+                .await
+                {
+                    Ok(Ok(addrs)) => addrs.map(|addr| addr.ip()).collect(),
+                    _ => Vec::new(),
+                }
+            },
+        )
+        .await
     }
 
     #[cfg(feature = "indexers")]
@@ -3764,6 +3734,10 @@ impl MonarrRuntime {
             serde_json::from_value(patch.clone())
                 .map_err(|e| MonarrError::Parse(format!("invalid indexer patch: {e}")))?;
 
+        if let Some(ref url) = parsed.url {
+            self.validate_indexer_target_url(url, id).await?;
+        }
+
         if let Some(k) = extract_cred_from_req(
             &patch,
             if is_avistaz {
@@ -3968,6 +3942,12 @@ impl MonarrRuntime {
         if target_id.is_empty() {
             return Err(MonarrError::Policy("empty indexer selector".into()));
         }
+        if !target_id.eq_ignore_ascii_case("all") {
+            if let Some(snap) = self.indexers.runtime_indexer_snapshot(target_id).await {
+                self.validate_indexer_target_url(&snap.cfg.url, target_id)
+                    .await?;
+            }
+        }
         let download_prefix = "";
         let resp = self
             .indexers
@@ -3995,6 +3975,10 @@ impl MonarrRuntime {
         token: &str,
     ) -> Result<(Vec<u8>, String, String)> {
         self.gate(ModuleId::Indexers)?;
+        if let Some(snap) = self.indexers.runtime_indexer_snapshot(indexer_id).await {
+            self.validate_indexer_target_url(&snap.cfg.url, indexer_id)
+                .await?;
+        }
         let payload = self
             .indexers
             .torznab_service()
@@ -4403,14 +4387,16 @@ impl MonarrRuntime {
                     };
                     let revision = self.indexers.indexer_probe_revision("btn-rpc").await;
                     let snapshot = self.indexers.runtime_indexer_snapshot("btn-rpc").await;
-                    if !snapshot.is_some_and(|s| {
+                    let Some(snapshot) = snapshot.filter(|s| {
                         s.cfg.kind == monarr_core::config::IndexerKind::BtnJsonRpc
                             && s.cfg.api_key.as_ref() == Some(&saved)
-                    }) {
+                    }) else {
                         return Ok(Some(
                             json!({ "ok": false, "error": "The saved key is not active on the BTN indexer." }),
                         ));
-                    }
+                    };
+                    self.validate_indexer_target_url(&snapshot.cfg.url, "btn-rpc")
+                        .await?;
                     match revision {
                         Ok(rev) => self.indexers.test_indexer_if_current("btn-rpc", &rev).await,
                         Err(e) => Err(e),
@@ -5463,6 +5449,284 @@ mod media_feeds_patch_tests {
             .unwrap_err();
         assert!(matches!(alias_err, MonarrError::Policy(_)));
         assert!(rt.registry.is_enabled_sync(ModuleId::MediaFeeds));
+
+        rt.shutdown(std::time::Duration::from_secs(2)).await;
+    }
+}
+
+#[cfg(feature = "indexers")]
+fn normalize_self_check_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        other => other,
+    }
+}
+
+#[cfg(feature = "indexers")]
+fn ip_nonlocal_bind_enabled(ip: std::net::IpAddr) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let path = match ip {
+            std::net::IpAddr::V4(_) => "/proc/sys/net/ipv4/ip_nonlocal_bind",
+            std::net::IpAddr::V6(_) => "/proc/sys/net/ipv6/ip_nonlocal_bind",
+        };
+        return std::fs::read_to_string(path)
+            .ok()
+            .is_some_and(|s| s.trim() == "1");
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ip;
+        false
+    }
+}
+
+#[cfg(feature = "indexers")]
+fn is_local_interface_ip(ip: std::net::IpAddr) -> bool {
+    let ip = normalize_self_check_ip(ip);
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    if !ip_nonlocal_bind_enabled(ip) {
+        return std::net::UdpSocket::bind((ip, 0)).is_ok();
+    }
+    let probe_targets: &[std::net::SocketAddr] = match ip {
+        std::net::IpAddr::V4(_) => &[
+            std::net::SocketAddr::from(([192, 0, 2, 1], 80)),
+            std::net::SocketAddr::from(([10, 255, 255, 1], 80)),
+        ],
+        std::net::IpAddr::V6(_) => &[std::net::SocketAddr::from((
+            [0x2001, 0x0db8, 0, 0, 0, 0, 0, 1],
+            80,
+        ))],
+    };
+    probe_targets.iter().any(|target| {
+        let bind_any = match target {
+            std::net::SocketAddr::V4(_) => std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+            std::net::SocketAddr::V6(_) => std::net::SocketAddr::from(([0u16; 8], 0)),
+        };
+        std::net::UdpSocket::bind(bind_any)
+            .and_then(|sock| {
+                sock.connect(target)?;
+                sock.local_addr()
+            })
+            .is_ok_and(|local| normalize_self_check_ip(local.ip()) == ip)
+    })
+}
+
+#[cfg(feature = "indexers")]
+fn ip_matches_self_listener(
+    target_ip: std::net::IpAddr,
+    bind_host: Option<std::net::IpAddr>,
+) -> bool {
+    let target_ip = normalize_self_check_ip(target_ip);
+    let bind_host = bind_host.map(normalize_self_check_ip);
+    if target_ip.is_loopback() || target_ip.is_unspecified() {
+        return true;
+    }
+    match bind_host {
+        Some(bh) if bh.is_unspecified() => {
+            let family_matches = match bh {
+                std::net::IpAddr::V4(_) => target_ip.is_ipv4(),
+                std::net::IpAddr::V6(_) => true,
+            };
+            family_matches && is_local_interface_ip(target_ip)
+        }
+        Some(bh) => bh == target_ip,
+        None => false,
+    }
+}
+
+#[cfg(feature = "indexers")]
+fn parse_bind_host_port(bind_addr: &str) -> (Option<std::net::IpAddr>, u16) {
+    if let Ok(sa) = bind_addr.parse::<std::net::SocketAddr>() {
+        (Some(sa.ip()), sa.port())
+    } else if let Some(rest) = bind_addr.strip_prefix('[') {
+        rest.split_once("]:")
+            .and_then(|(h, p)| Some((h.parse::<std::net::IpAddr>().ok(), p.parse::<u16>().ok()?)))
+            .unwrap_or((None, 0))
+    } else if let Some((h, p)) = bind_addr.rsplit_once(':') {
+        (
+            h.parse::<std::net::IpAddr>().ok(),
+            p.parse::<u16>().unwrap_or(0),
+        )
+    } else {
+        (None, 0)
+    }
+}
+
+#[cfg(feature = "indexers")]
+async fn validate_indexer_target_url_with_lookup<F, Fut>(
+    url: &str,
+    indexer_id: &str,
+    bind_addr: &str,
+    lookup: F,
+) -> Result<()>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: std::future::Future<Output = Vec<std::net::IpAddr>>,
+{
+    let parsed = monarr_indexers::validate_indexer_url(url, indexer_id)?;
+    let (bind_host, bind_port) = parse_bind_host_port(bind_addr.trim());
+    if bind_port > 0 && parsed.port_or_known_default() == Some(bind_port) {
+        let target_host = parsed
+            .host_str()
+            .map(|h| {
+                h.trim_matches(['[', ']'])
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase()
+            })
+            .unwrap_or_default();
+        let target_ip = target_host
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .map(normalize_self_check_ip);
+        let mut is_self_host = target_host == "localhost"
+            || target_host.ends_with(".localhost")
+            || target_host == "ip6-localhost"
+            || target_ip.is_some_and(|ip| ip_matches_self_listener(ip, bind_host));
+        if !is_self_host && target_ip.is_none() && !target_host.is_empty() {
+            let resolved = lookup(target_host, bind_port).await;
+            is_self_host = resolved
+                .into_iter()
+                .any(|ip| ip_matches_self_listener(ip, bind_host));
+        }
+        if is_self_host {
+            return Err(MonarrError::Policy(format!(
+                "indexer '{indexer_id}' url blocked: refuses targeting monarr's own web listener port {bind_port}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "indexers"))]
+mod indexer_ssrf_tests {
+    use super::*;
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&p).expect("create temp dir");
+            Self(p)
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn patch_runtime_indexer_blocks_self_listener_and_lan_aliases() {
+        let tmp = TempDirGuard::new("monarr-diff01-patch-ssrf");
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = tmp.0.clone();
+        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        cfg.web.bind_addr = "0.0.0.0:49285".into();
+        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
+
+        rt.cp_upsert_native_indexer(json!({
+            "id": "patch-target",
+            "name": "Patch Target",
+            "kind": "torznab",
+            "url": "https://example.invalid/api"
+        }))
+        .await
+        .expect("initial safe indexer upsert should succeed");
+
+        let mut blocked_urls = vec![
+            "http://127.0.0.1:49285/healthz".to_string(),
+            "http://localhost:49285/healthz".to_string(),
+            "http://sub.localhost:49285/healthz".to_string(),
+            "http://[::1]:49285/healthz".to_string(),
+            "http://[::ffff:127.0.0.1]:49285/healthz".to_string(),
+            "http://0.0.0.0:49285/healthz".to_string(),
+        ];
+        // Also verify a real local interface IP when available on this host.
+        let local_lan_ip = std::net::UdpSocket::bind("0.0.0.0:0")
+            .and_then(|sock| {
+                sock.connect("192.0.2.1:80")?;
+                sock.local_addr()
+            })
+            .ok()
+            .map(|sa| sa.ip())
+            .filter(|ip| ip.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified());
+        if let Some(ip) = local_lan_ip {
+            blocked_urls.push(format!("http://{ip}:49285/healthz"));
+        }
+
+        for bad_url in &blocked_urls {
+            let err = rt
+                .cp_patch_runtime_indexer("patch-target", json!({ "url": bad_url }))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Policy(_)),
+                "expected Policy error for patched url {bad_url}, got {err:?}"
+            );
+        }
+
+        let persisted = rt
+            .db
+            .get_native_indexer("patch-target")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.url, "https://example.invalid/api");
+        let snap = rt
+            .indexers
+            .runtime_indexer_snapshot("patch-target")
+            .await
+            .unwrap();
+        assert_eq!(snap.cfg.url, "https://example.invalid/api");
+
+        // DNS alias resolving to loopback or local interface IP on wildcard bind must fail.
+        for resolved in [
+            vec![std::net::IpAddr::from([127, 0, 0, 1])],
+            local_lan_ip.into_iter().collect::<Vec<_>>(),
+        ] {
+            if resolved.is_empty() {
+                continue;
+            }
+            let resolved_clone = resolved.clone();
+            let err = validate_indexer_target_url_with_lookup(
+                "http://lan-alias.internal:49285/api",
+                "patch-target",
+                "0.0.0.0:49285",
+                move |_host, _port| {
+                    let ips = resolved_clone.clone();
+                    async move { ips }
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Policy(_)),
+                "expected Policy error for DNS alias resolving to {resolved:?}, got {err:?}"
+            );
+        }
+
+        // Distinct non-local IP (TEST-NET) or distinct port remains allowed.
+        validate_indexer_target_url_with_lookup(
+            "http://remote-alias.internal:49285/api",
+            "patch-target",
+            "0.0.0.0:49285",
+            |_host, _port| async { vec![std::net::IpAddr::from([192, 0, 2, 1])] },
+        )
+        .await
+        .expect("non-local resolved IP on same port should be allowed");
+
+        rt.cp_patch_runtime_indexer(
+            "patch-target",
+            json!({ "url": "http://127.0.0.1:18805/api" }),
+        )
+        .await
+        .expect("distinct loopback port should remain allowed");
 
         rt.shutdown(std::time::Duration::from_secs(2)).await;
     }

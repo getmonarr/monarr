@@ -910,6 +910,8 @@ impl IndexerClient for TorznabAdapter {
     }
 }
 
+const MAX_TORZNAB_CAPS_XML_DEPTH: usize = 32;
+
 /// Validate that a Torznab/Newznab `?t=caps` response body is well-formed XML
 /// with a `<caps>` or `<rss>` root element (rejects JSON/HTML/arbitrary HTTP 200 bodies).
 fn validate_torznab_caps_xml(indexer_id: &str, xml: &str) -> Result<()> {
@@ -920,7 +922,21 @@ fn validate_torznab_caps_xml(indexer_id: &str, xml: &str) -> Result<()> {
 
     loop {
         match reader.read_event_into(&mut buf) {
+            Ok(XmlEvent::DocType(_)) => {
+                return Err(MonarrError::Indexer {
+                    indexer: indexer_id.to_string(),
+                    message: "DOCTYPE declarations are forbidden in caps XML response".into(),
+                });
+            }
             Ok(XmlEvent::Start(ref e)) => {
+                if stack.len() >= MAX_TORZNAB_CAPS_XML_DEPTH {
+                    return Err(MonarrError::Indexer {
+                        indexer: indexer_id.to_string(),
+                        message: format!(
+                            "caps XML nesting depth exceeds limit ({MAX_TORZNAB_CAPS_XML_DEPTH})"
+                        ),
+                    });
+                }
                 let local = parse_xml_local_name(e.name().as_ref());
                 if stack.is_empty() {
                     if saw_root || !matches!(local.as_str(), "caps" | "rss") {
@@ -934,6 +950,14 @@ fn validate_torznab_caps_xml(indexer_id: &str, xml: &str) -> Result<()> {
                 stack.push(local);
             }
             Ok(XmlEvent::Empty(ref e)) => {
+                if stack.len() >= MAX_TORZNAB_CAPS_XML_DEPTH {
+                    return Err(MonarrError::Indexer {
+                        indexer: indexer_id.to_string(),
+                        message: format!(
+                            "caps XML nesting depth exceeds limit ({MAX_TORZNAB_CAPS_XML_DEPTH})"
+                        ),
+                    });
+                }
                 let local = parse_xml_local_name(e.name().as_ref());
                 if stack.is_empty() {
                     if saw_root || !matches!(local.as_str(), "caps" | "rss") {
@@ -9732,5 +9756,53 @@ search:
                 .expect("valid caps XML must pass");
             assert!(msg.contains("caps ok"), "{msg}");
         }
+    }
+
+    #[test]
+    fn idx16_validate_torznab_caps_xml_rejects_doctype_and_excess_depth() {
+        let doctype_xml = r#"<?xml version="1.0"?><!DOCTYPE caps [<!ENTITY lol "x">]><caps/>"#;
+        let err = validate_torznab_caps_xml("idx-doc", doctype_xml)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("DOCTYPE"),
+            "expected DOCTYPE error, got: {err}"
+        );
+
+        let nested_open: String = std::iter::once("<caps>")
+            .chain(std::iter::repeat_n("<a>", MAX_TORZNAB_CAPS_XML_DEPTH))
+            .collect();
+        let nested_close: String = std::iter::repeat_n("</a>", MAX_TORZNAB_CAPS_XML_DEPTH)
+            .chain(std::iter::once("</caps>"))
+            .collect();
+        let too_deep = format!("{nested_open}{nested_close}");
+        let err = validate_torznab_caps_xml("idx-deep", &too_deep)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("depth"),
+            "expected nesting depth error, got: {err}"
+        );
+
+        let too_deep_empty = format!(
+            "<caps>{}<x/>{}</caps>",
+            "<a>".repeat(MAX_TORZNAB_CAPS_XML_DEPTH - 1),
+            "</a>".repeat(MAX_TORZNAB_CAPS_XML_DEPTH - 1)
+        );
+        let err = validate_torznab_caps_xml("idx-deep-empty", &too_deep_empty)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("depth"),
+            "expected nesting depth error on empty element, got: {err}"
+        );
+
+        let at_limit = format!(
+            "<caps>{}{}</caps>",
+            "<a>".repeat(MAX_TORZNAB_CAPS_XML_DEPTH - 1),
+            "</a>".repeat(MAX_TORZNAB_CAPS_XML_DEPTH - 1)
+        );
+        validate_torznab_caps_xml("idx-limit", &at_limit)
+            .expect("exact depth limit must be accepted");
     }
 }

@@ -1002,15 +1002,16 @@ impl MediaManager {
     pub async fn add_item(&self, req: AddCatalogRequest) -> Result<CatalogItem> {
         let item = self.prepare_item(req)?;
         let candidate = item.clone();
-        if let Some(dup) = self
-            .db
-            .insert_catalog_item_if_absent(&item, Vec::new(), move |existing| {
-                find_duplicate_catalog_item(existing, &candidate)
+        self.db
+            .insert_search_item(&item, Vec::new(), None, move |existing, ext_refs| {
+                if let Some(dup) =
+                    find_duplicate_catalog_item_with_refs(&existing, &ext_refs, &candidate)
+                {
+                    return Err(duplicate_catalog_item_error(&dup));
+                }
+                Ok(None)
             })
-            .await?
-        {
-            return Err(duplicate_catalog_item_error(&dup));
-        }
+            .await?;
         Ok(item)
     }
 
@@ -6540,43 +6541,127 @@ fn duplicate_catalog_item_error(existing: &CatalogItem) -> MonarrError {
     ))
 }
 
-fn find_duplicate_catalog_item(
-    existing: &[CatalogItem],
-    candidate: &CatalogItem,
-) -> Option<CatalogItem> {
-    let cand_ext = candidate
-        .external_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let Some(ext) = cand_ext {
-        return existing
-            .iter()
-            .find(|row| {
-                row.kind == candidate.kind
-                    && row
-                        .external_id
-                        .as_deref()
-                        .map(str::trim)
-                        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
-            })
-            .cloned();
+fn is_numeric_external_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme,
+        "tmdb" | "tvdb" | "tvmaze" | "anilist" | "mal" | "anidb"
+    )
+}
+
+fn push_external_key(keys: &mut Vec<(String, String)>, scheme: &str, value: &str) {
+    let scheme = scheme.trim().to_ascii_lowercase();
+    let value = value.trim().to_ascii_lowercase();
+    if scheme.is_empty() || value.is_empty() {
+        return;
     }
-    let cand_title = canonical_title_key(&candidate.title);
-    if cand_title.is_empty() {
+    if is_numeric_external_scheme(&scheme) && value.parse::<u64>().ok() == Some(0) {
+        return;
+    }
+    let key = (scheme, value);
+    if !keys.contains(&key) {
+        keys.push(key);
+    }
+}
+
+fn parse_external_id_pair(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return None;
     }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("tt") {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(("imdb".to_string(), lower));
+        }
+    }
+    if let Some((scheme, value)) = trimmed.split_once(':') {
+        let norm_scheme = ExternalIdScheme::parse(scheme)
+            .as_str()
+            .to_ascii_lowercase();
+        let norm_val = value.trim().to_ascii_lowercase();
+        if !norm_scheme.is_empty() && !norm_val.is_empty() {
+            return Some((norm_scheme, norm_val));
+        }
+    }
+    Some(("raw".to_string(), lower))
+}
+
+fn collect_item_external_keys(
+    item: &CatalogItem,
+    ext_refs: &[ExternalIdRef],
+) -> Vec<(String, String)> {
+    let mut keys = Vec::new();
+    if let Some(raw) = item.external_id.as_deref() {
+        if let Some((scheme, value)) = parse_external_id_pair(raw) {
+            push_external_key(&mut keys, &scheme, &value);
+        }
+    }
+    for (field, scheme) in [
+        ("tmdb_id", "tmdb"),
+        ("tvdb_id", "tvdb"),
+        ("tvmaze_id", "tvmaze"),
+    ] {
+        if let Some(val) = item.metadata_json.get(field) {
+            if let Some(n) = val.as_u64().filter(|n| *n > 0).or_else(|| {
+                val.as_str()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .filter(|n| *n > 0)
+            }) {
+                push_external_key(&mut keys, scheme, &n.to_string());
+            }
+        }
+    }
+    if let Some(imdb) = item
+        .metadata_json
+        .get("imdb_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let normalized = imdb.strip_prefix("imdb:").unwrap_or(imdb);
+        push_external_key(&mut keys, "imdb", normalized);
+    }
+    for ext in ext_refs {
+        if ext.catalog_item_id == item.id {
+            push_external_key(&mut keys, ext.scheme.as_str(), &ext.value);
+        }
+    }
+    keys
+}
+
+fn find_duplicate_catalog_item_with_refs(
+    existing: &[CatalogItem],
+    ext_refs: &[ExternalIdRef],
+    candidate: &CatalogItem,
+) -> Option<CatalogItem> {
+    let cand_ids = collect_item_external_keys(candidate, ext_refs);
+    let cand_title = canonical_title_key(&candidate.title);
     let cand_year = effective_catalog_year(candidate);
     let cand_root = normalize_path_key(&candidate.root_path);
+
     existing
         .iter()
         .find(|row| {
-            row.kind == candidate.kind
+            if row.kind != candidate.kind {
+                return false;
+            }
+            let row_ids = collect_item_external_keys(row, ext_refs);
+            if !cand_ids.is_empty() && !row_ids.is_empty() {
+                return cand_ids.iter().any(|k| row_ids.contains(k));
+            }
+            !cand_title.is_empty()
                 && canonical_title_key(&row.title) == cand_title
                 && effective_catalog_year(row) == cand_year
                 && normalize_path_key(&row.root_path) == cand_root
         })
         .cloned()
+}
+
+fn find_duplicate_catalog_item(
+    existing: &[CatalogItem],
+    candidate: &CatalogItem,
+) -> Option<CatalogItem> {
+    find_duplicate_catalog_item_with_refs(existing, &[], candidate)
 }
 
 fn find_matching_preferred_index(
@@ -15350,6 +15435,151 @@ mod tests {
             5
         );
         assert_eq!(db.list_catalog_items(Some(MediaKind::Tv)).await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn diff02_add_item_deduplicates_aliases_and_none_some_symmetrically() -> Result<()> {
+        let db = Database::open_in_memory()?;
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone())?;
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let mgr = MediaManager::new(
+            MediaConfig::default(),
+            ImportMode::Hardlink,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+
+        // 1. Cross-scheme alias in external_ids blocks adding the same movie under another scheme.
+        let imdb_item = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Movie,
+                title: "Dune".into(),
+                year: Some(2021),
+                external_id: Some("imdb:tt1160419".into()),
+                quality_profile: None,
+                monitored: true,
+                root_path: Some(PathBuf::from("/movies/Dune (2021)")),
+            })
+            .await?;
+        db.upsert_external_id(&ExternalIdRef {
+            catalog_item_id: imdb_item.id.clone(),
+            scheme: ExternalIdScheme::Tmdb,
+            value: "438631".into(),
+        })
+        .await?;
+        let alias_dup = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Movie,
+                title: "Dune: Part One".into(),
+                year: Some(2021),
+                external_id: Some("tmdb:438631".into()),
+                quality_profile: None,
+                monitored: true,
+                root_path: Some(PathBuf::from("/movies/Dune-Alt")),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(alias_dup, MonarrError::Policy(msg) if msg.starts_with("duplicate catalog item:")),
+            "expected duplicate on external_ids alias"
+        );
+
+        // 2. Adding external_id: None matching existing external_id: Some (same title/year/root).
+        let none_after_some = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Movie,
+                title: "Dune".into(),
+                year: Some(2021),
+                external_id: None,
+                quality_profile: None,
+                monitored: true,
+                root_path: Some(PathBuf::from("/movies/Dune (2021)")),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(none_after_some, MonarrError::Policy(msg) if msg.starts_with("duplicate catalog item:")),
+            "expected duplicate when adding None matching existing Some"
+        );
+
+        // 3. Adding external_id: Some matching existing disk-discovered external_id: None.
+        mgr.add_item(AddCatalogRequest {
+            kind: MediaKind::Movie,
+            title: "Arrival".into(),
+            year: Some(2016),
+            external_id: None,
+            quality_profile: None,
+            monitored: true,
+            root_path: Some(PathBuf::from("/movies/Arrival (2016)")),
+        })
+        .await?;
+        let some_after_none = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Movie,
+                title: "Arrival".into(),
+                year: Some(2016),
+                external_id: Some("tmdb:329865".into()),
+                quality_profile: None,
+                monitored: true,
+                root_path: Some(PathBuf::from("/movies/Arrival (2016)")),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(some_after_none, MonarrError::Policy(msg) if msg.starts_with("duplicate catalog item:")),
+            "expected duplicate when adding Some matching existing None"
+        );
+
+        // 4. Bare IMDb ID matches prefixed imdb: scheme.
+        let bare_imdb_dup = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Movie,
+                title: "Dune Alt".into(),
+                year: Some(2021),
+                external_id: Some("tt1160419".into()),
+                quality_profile: None,
+                monitored: true,
+                root_path: Some(PathBuf::from("/movies/Dune-Imdb")),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(bare_imdb_dup, MonarrError::Policy(msg) if msg.starts_with("duplicate catalog item:")),
+            "expected duplicate for bare tt... matching imdb:tt..."
+        );
+
+        // 5. Same numeric value under distinct schemes (tvdb vs tmdb) is allowed.
+        mgr.add_item(AddCatalogRequest {
+            kind: MediaKind::Tv,
+            title: "Scheme Test".into(),
+            year: Some(2020),
+            external_id: Some("tvdb:12345".into()),
+            quality_profile: None,
+            monitored: true,
+            root_path: Some(PathBuf::from("/tv/Scheme-A")),
+        })
+        .await?;
+        mgr.add_item(AddCatalogRequest {
+            kind: MediaKind::Tv,
+            title: "Scheme Test".into(),
+            year: Some(2020),
+            external_id: Some("tmdb:12345".into()),
+            quality_profile: None,
+            monitored: true,
+            root_path: Some(PathBuf::from("/tv/Scheme-B")),
+        })
+        .await?;
+        assert_eq!(
+            db.list_catalog_items(Some(MediaKind::Movie)).await?.len(),
+            2
+        );
+        assert_eq!(db.list_catalog_items(Some(MediaKind::Tv)).await?.len(), 2);
         Ok(())
     }
 }

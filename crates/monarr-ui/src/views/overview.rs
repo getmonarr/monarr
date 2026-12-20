@@ -373,7 +373,27 @@ pub fn overview_view() -> AnyView {
 
     // Keep the readiness probe alive for the write restrictions banner even
     // when the user removes every optional widget.
-    let readiness_card = super::readiness::panel(app, false, readiness, None);
+    let fallback_rss = RwSignal::new(None::<u64>);
+    effect(Box::new(move || {
+        let rd = readiness.get();
+        if rd
+            .pointer("/memory/rss_bytes")
+            .and_then(Value::as_u64)
+            .is_some()
+            || arr_field(&rd, &["checks"]).is_empty()
+        {
+            let _ = fallback_rss.try_set(None);
+            return;
+        }
+        load(
+            "/api/v1/web/telemetry",
+            Box::new(move |res| {
+                let _ = fallback_rss
+                    .try_set(res.and_then(|v| v.get("process_rss_bytes").and_then(Value::as_u64)));
+            }),
+        );
+    }));
+    let readiness_card = super::readiness::panel(app, false, readiness, Some(fallback_rss.into()));
 
     let incident_rows = dyn_v(move || {
         let list = incidents.get().unwrap_or_default();

@@ -23,6 +23,16 @@ fn completed(check: &Value) -> bool {
         && s_field(check, &["current_handoff"]) == "complete"
 }
 
+fn check_badge(check: &Value, fb_rss: Option<u64>) -> (&'static str, &'static str, bool) {
+    match s_field(check, &["status"]) {
+        "block" if completed(check) => ("ok", "Handoff complete", false),
+        "ok" | "pass" => ("ok", "Pass", false),
+        "block" | "error" | "fail" => ("danger", "Handoff blocked", false),
+        _ if fb_rss.is_some() => ("info", "Info", true),
+        _ => ("warn", "Warning", false),
+    }
+}
+
 fn ownership(report: &Value) -> AnyView {
     let mut rows = vec![div_t("overview-detail", "Holds preserve the current owner while seeding continues. Verify ownership, file selections and a rollback plan before any reassignment.".into())];
     for (key, label) in [
@@ -189,6 +199,15 @@ pub fn panel(
                         "Readiness unavailable. Check your access and retry.".into(),
                     );
                 }
+                let proc_rss = rd.pointer("/memory/rss_bytes").and_then(Value::as_u64);
+                let fallback_val = fallback_rss.and_then(|s| s.get());
+                let fb_for = |c: &Value| {
+                    if s_field(c, &["id"]) == "memory_headroom" && proc_rss.is_none() {
+                        fallback_val
+                    } else {
+                        None
+                    }
+                };
                 let passed = checks
                     .iter()
                     .filter(|c| matches!(s_field(c, &["status"]), "ok" | "pass"))
@@ -199,7 +218,11 @@ pub fn panel(
                     .filter(|c| matches!(s_field(c, &["status"]), "block" | "error" | "fail"))
                     .count()
                     - protected;
-                let warnings = checks.len() - passed - blocks - protected;
+                let infos = checks
+                    .iter()
+                    .filter(|c| check_badge(c, fb_for(c)).0 == "info")
+                    .count();
+                let warnings = checks.len() - passed - blocks - protected - infos;
                 let mut rows = vec![div_t(
                     "field-hint",
                     format!(
@@ -242,23 +265,10 @@ pub fn panel(
                     if system && key != "memory_headroom" {
                         continue;
                     }
-                    let proc_rss = rd.pointer("/memory/rss_bytes").and_then(Value::as_u64);
-                    let fb_rss = if key == "memory_headroom" && proc_rss.is_none() {
-                        fallback_rss.and_then(|s| s.get())
-                    } else {
-                        None
-                    };
-                    let (tone, verdict) = if fb_rss.is_some() {
-                        ("info", "Info")
-                    } else {
-                        match s_field(check, &["status"]) {
-                            "block" if completed(check) => ("ok", "Handoff complete"),
-                            "ok" | "pass" => ("ok", "Pass"),
-                            "block" | "error" | "fail" => ("danger", "Handoff blocked"),
-                            _ => ("warn", "Warning"),
-                        }
-                    };
-                    let detail = if let Some(b) = fb_rss {
+                    let fb_rss = fb_for(check);
+                    let (tone, verdict, use_fb_detail) = check_badge(check, fb_rss);
+                    let detail = if use_fb_detail {
+                        let b = fb_rss.unwrap_or(0);
                         format!(
                             "{} resident via process API. Linux /proc/self/status and cgroup counters are unavailable on this host.",
                             resident(b)
@@ -330,4 +340,44 @@ pub fn panel(
             }),
         ],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_badge;
+    use crate::json_lite::json;
+
+    #[test]
+    fn fallback_rss_never_downgrades_blocking_statuses() {
+        for status in ["block", "error", "fail"] {
+            let check = json!({ "id": "memory_headroom", "status": status });
+            assert_eq!(
+                check_badge(&check, Some(128 * 1_048_576)),
+                ("danger", "Handoff blocked", false),
+                "status {status} must stay blocking even with fallback_rss"
+            );
+        }
+        let completed_handoff = json!({
+            "id": "pending_duties",
+            "status": "block",
+            "current_handoff": "complete"
+        });
+        assert_eq!(
+            check_badge(&completed_handoff, Some(128 * 1_048_576)),
+            ("ok", "Handoff complete", false)
+        );
+        for status in ["ok", "pass"] {
+            let check = json!({ "id": "memory_headroom", "status": status });
+            assert_eq!(
+                check_badge(&check, Some(128 * 1_048_576)),
+                ("ok", "Pass", false)
+            );
+        }
+        let warn = json!({ "id": "memory_headroom", "status": "warn" });
+        assert_eq!(
+            check_badge(&warn, Some(128 * 1_048_576)),
+            ("info", "Info", true)
+        );
+        assert_eq!(check_badge(&warn, None), ("warn", "Warning", false));
+    }
 }

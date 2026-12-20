@@ -23,3 +23,6 @@ tear-protocol = { git = "https://github.com/anomalyco/tear", rev = "0ec1fd441f5b
 [[example]]
 name = "tear_mbt"
 test = true
+
+[lints.rust]
+unsafe_code = "forbid"
