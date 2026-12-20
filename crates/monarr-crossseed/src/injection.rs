@@ -89,6 +89,12 @@ pub(crate) struct CrossSeedReceipt {
     #[serde(default)]
     pub source_owner: Option<CrossSeedSourceOwner>,
     #[serde(default)]
+    pub source_info_hash: Option<String>,
+    #[serde(default)]
+    pub source_category: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
     pub hold_reason: Option<String>,
 }
 
@@ -100,6 +106,7 @@ pub(crate) struct InjectionOutcome {
     pub link_type: CrossSeedLinkType,
     pub partial: bool,
     pub resumed: bool,
+    pub source_info_hash: Option<String>,
 }
 
 fn receipt_key(hash: &str) -> String {
@@ -239,8 +246,13 @@ impl CrossSeedReceipt {
     }
 }
 
-pub(crate) const PENDING_RECEIPT_STAGES: [&str; 4] =
-    ["linking", "submitting", "rechecking", "checking_seen"];
+pub(crate) const PENDING_RECEIPT_STAGES: [&str; 5] = [
+    "linking",
+    "submitting",
+    "rechecking",
+    "checking_seen",
+    "resuming",
+];
 
 pub(crate) fn is_pending_stage(stage: &str) -> bool {
     PENDING_RECEIPT_STAGES.contains(&stage)
@@ -571,6 +583,10 @@ pub(crate) async fn list_receipt_entries(
             },
         )
         .collect())
+}
+
+pub(crate) async fn load_receipt(db: &Database, hash: &str) -> Result<Option<CrossSeedReceipt>> {
+    CrossSeedReceipt::load(db, hash).await
 }
 
 pub(crate) async fn mark_receipt_held(
@@ -1120,6 +1136,137 @@ fn recover_interrupted_links(
     Ok((linked_set, proof))
 }
 
+pub(crate) fn expected_min_verified_bytes_for_v1_partial(
+    meta: &TorrentMetainfo,
+    sources: &[Option<PathBuf>],
+) -> Vec<u64> {
+    let mut min_verified = vec![0u64; meta.files.len()];
+    if meta.files.len() != sources.len() || meta.pieces_v1.is_empty() || meta.piece_length == 0 {
+        return min_verified;
+    }
+    let mut spans = Vec::with_capacity(meta.files.len());
+    let mut cursor = 0u64;
+    for (mf, src_opt) in meta.files.iter().zip(sources.iter()) {
+        let end = cursor.saturating_add(mf.length);
+        spans.push((cursor, end, mf.is_padding, src_opt.is_some()));
+        cursor = end;
+    }
+    for piece_idx in 0..meta.pieces_v1.len() {
+        let p_start = (piece_idx as u64).saturating_mul(meta.piece_length);
+        let p_end = ((piece_idx as u64).saturating_add(1))
+            .saturating_mul(meta.piece_length)
+            .min(meta.total_size);
+        if p_start >= p_end {
+            continue;
+        }
+        let mut touches_skipped_content = false;
+        for &(f_start, f_end, is_padding, present) in &spans {
+            if f_end <= p_start {
+                continue;
+            }
+            if f_start >= p_end {
+                break;
+            }
+            if !is_padding && !present {
+                touches_skipped_content = true;
+                break;
+            }
+        }
+        if touches_skipped_content {
+            continue;
+        }
+        for (i, &(f_start, f_end, is_padding, present)) in spans.iter().enumerate() {
+            if f_end <= p_start {
+                continue;
+            }
+            if f_start >= p_end {
+                break;
+            }
+            if !is_padding && present {
+                let o_start = p_start.max(f_start);
+                let o_end = p_end.min(f_end);
+                min_verified[i] = min_verified[i].saturating_add(o_end - o_start);
+            }
+        }
+    }
+    min_verified
+}
+
+pub(crate) fn check_slots_valid(
+    checked: &TransferInfo,
+    meta: &TorrentMetainfo,
+    receipt: &CrossSeedReceipt,
+    expected: &[(PathBuf, u64)],
+    remote: &Path,
+    link_root: &Path,
+) -> bool {
+    let partial = receipt.partial;
+    let has_padding = meta.files.iter().any(|f| f.is_padding);
+    for (i, (mf, (exp_path, _))) in meta.files.iter().zip(expected).enumerate() {
+        if mf.is_padding || receipt.sources[i].is_none() {
+            let rel = exp_path.strip_prefix(remote).unwrap_or(exp_path);
+            if link_root.join(rel).try_exists().unwrap_or(true) {
+                return false;
+            }
+        }
+    }
+    let min_v1_partial = (partial
+        && meta.protocol_version == TorrentVersion::V1
+        && !meta.pieces_v1.is_empty()
+        && meta.piece_length > 0)
+        .then(|| expected_min_verified_bytes_for_v1_partial(meta, &receipt.sources));
+
+    if checked.files.len() == expected.len() {
+        checked.files.iter().enumerate().all(|(i, f)| {
+            let mf = &meta.files[i];
+            let pad = mf.is_padding;
+            let skip = receipt.sources[i].is_none() && !pad;
+            f.index == i
+                && f.path == expected[i].0
+                && f.size_bytes == expected[i].1
+                && if pad {
+                    f.priority == TransferFilePriority::DoNotDownload
+                        || (f.progress == 1.0 && f.verified_bytes == f.size_bytes)
+                } else if skip {
+                    f.priority == TransferFilePriority::DoNotDownload
+                } else if let Some(ref mins) = min_v1_partial {
+                    let expected_min = mins[i];
+                    if expected_min >= f.size_bytes {
+                        f.priority != TransferFilePriority::DoNotDownload
+                            && f.progress == 1.0
+                            && f.verified_bytes == f.size_bytes
+                    } else {
+                        f.priority != TransferFilePriority::DoNotDownload
+                            && f.verified_bytes >= expected_min
+                            && f.verified_bytes <= f.size_bytes
+                            && (expected_min == 0 || f.progress > 0.0)
+                    }
+                } else {
+                    f.priority != TransferFilePriority::DoNotDownload
+                        && f.progress == 1.0
+                        && f.verified_bytes == f.size_bytes
+                }
+        })
+    } else if has_padding && !partial {
+        let content_expected: Vec<_> = expected
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !meta.files[*i].is_padding)
+            .map(|(_, exp)| exp)
+            .collect();
+        checked.files.len() == content_expected.len()
+            && checked.files.iter().zip(content_expected).all(|(f, exp)| {
+                f.path == exp.0
+                    && f.size_bytes == exp.1
+                    && f.priority != TransferFilePriority::DoNotDownload
+                    && f.progress == 1.0
+                    && f.verified_bytes == f.size_bytes
+            })
+    } else {
+        false
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn poll_and_finalize(
     engine: &CrossSeedEngine,
@@ -1132,10 +1279,101 @@ async fn poll_and_finalize(
     proof: &[Option<FileIdentity>],
 ) -> Result<InjectionOutcome> {
     let partial = receipt.partial;
-    let has_padding = meta.files.iter().any(|f| f.is_padding);
     let policy = engine.recheck_policy();
+    let expected = meta.resolved_file_paths(remote);
     let mut wait_started = tokio::time::Instant::now();
     let mut checking_started = tokio::time::Instant::now();
+    let mut recheck_issued = receipt.stage == "rechecking";
+
+    // Handle crash/restart recovery when receipt was orphaned in `"resuming"`.
+    if receipt.stage == "resuming" {
+        let grace = policy
+            .poll_interval
+            .saturating_mul(4)
+            .clamp(Duration::from_millis(50), Duration::from_millis(500));
+        let poll_step = policy
+            .poll_interval
+            .clamp(Duration::from_millis(20), Duration::from_millis(250));
+        let deadline = tokio::time::Instant::now() + grace;
+        loop {
+            let t = observation(owner, meta, remote, &receipt.marker).await?;
+            if receipt.remote_id.as_ref().is_some_and(|id| t.id != *id)
+                || receipt.target_added_at.is_some_and(|at| t.added_at != at)
+                || t.is_private != meta.is_private
+                || snapshot(linked)? != proof
+            {
+                let _ = owner
+                    .control_transfer(
+                        &t.info_hash,
+                        TransferAction::Pause,
+                        DeletePolicy::TorrentOnly,
+                    )
+                    .await;
+                let msg = "resuming transfer identity or link proof changed";
+                let _ = receipt.mark_held(&engine.db, msg).await;
+                cleanup_staged_torrent_file(receipt.staged_torrent_path.as_ref());
+                return Err(hold(msg));
+            }
+            if t.state == TransferState::Seeding && t.progress == 1.0 && !partial {
+                receipt.advance_stage(&engine.db, "seeding").await?;
+                return Ok(InjectionOutcome {
+                    stage: receipt.stage.clone(),
+                    link_root: link_root.to_path_buf(),
+                    sources: receipt.sources.clone(),
+                    link_type: receipt.link_type,
+                    partial,
+                    resumed: true,
+                    source_info_hash: receipt.source_info_hash.clone(),
+                });
+            }
+            if t.state == TransferState::Paused {
+                if tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(poll_step).await;
+                    continue;
+                }
+                let inspected = owner.inspect_transfer(&t.info_hash).await?.info;
+                if !partial
+                    && inspected.state == TransferState::Paused
+                    && inspected.progress == 1.0
+                    && inspected.amount_left.is_none_or(|n| n == 0)
+                    && inspected.save_path == remote
+                    && inspected.is_private == meta.is_private
+                    && transfer_matches_meta(&inspected, meta)
+                    && inspected.tags.contains(&receipt.marker)
+                    && check_slots_valid(&inspected, meta, receipt, &expected, remote, link_root)
+                    && snapshot(linked)? == proof
+                {
+                    receipt
+                        .advance_stage(&engine.db, "verified_stopped")
+                        .await?;
+                    return Ok(InjectionOutcome {
+                        stage: receipt.stage.clone(),
+                        link_root: link_root.to_path_buf(),
+                        sources: receipt.sources.clone(),
+                        link_type: receipt.link_type,
+                        partial,
+                        resumed: false,
+                        source_info_hash: receipt.source_info_hash.clone(),
+                    });
+                }
+                let msg = "seeding unconfirmed during resuming recovery";
+                let _ = receipt.mark_held(&engine.db, msg).await;
+                cleanup_staged_torrent_file(receipt.staged_torrent_path.as_ref());
+                return Err(hold(msg));
+            }
+            let _ = owner
+                .control_transfer(
+                    &t.info_hash,
+                    TransferAction::Pause,
+                    DeletePolicy::TorrentOnly,
+                )
+                .await;
+            let msg = "resuming transfer entered unexpected state";
+            let _ = receipt.mark_held(&engine.db, msg).await;
+            cleanup_staged_torrent_file(receipt.staged_torrent_path.as_ref());
+            return Err(hold(msg));
+        }
+    }
 
     let row = loop {
         let t = observation(owner, meta, remote, &receipt.marker).await?;
@@ -1175,13 +1413,14 @@ async fn poll_and_finalize(
                 next.poll_attempts = next.poll_attempts.saturating_add(1);
                 receipt.cas_update(&engine.db, next).await?;
                 wait_started = tokio::time::Instant::now();
-                let _ = owner
+                owner
                     .control_transfer(
                         &t.info_hash,
                         TransferAction::Recheck,
                         DeletePolicy::TorrentOnly,
                     )
-                    .await;
+                    .await?;
+                recheck_issued = true;
                 continue;
             }
             ("rechecking", TransferState::Checking)
@@ -1192,6 +1431,35 @@ async fn poll_and_finalize(
                 next.poll_attempts = next.poll_attempts.saturating_add(1);
                 receipt.cas_update(&engine.db, next).await?;
                 checking_started = tokio::time::Instant::now();
+            }
+            ("rechecking", TransferState::Paused) if recheck_issued => {
+                // Fast NVMe/cached torrents can complete `ForceRecheck` before our first poll
+                // observes transient `TransferState::Checking`. Accept only when inspection +
+                // slot check + cryptographic piece verification all pass.
+                if let Ok(detail) = owner.inspect_transfer(&t.info_hash).await {
+                    let cand = detail.info;
+                    let base_ok = cand.state == TransferState::Paused
+                        && cand.save_path == remote
+                        && cand.id == t.id
+                        && cand.added_at == t.added_at
+                        && cand.is_private == meta.is_private
+                        && transfer_matches_meta(&cand, meta)
+                        && cand.tags.contains(&receipt.marker)
+                        && (partial
+                            || (cand.progress == 1.0 && cand.amount_left.is_none_or(|n| n == 0)))
+                        && check_slots_valid(&cand, meta, receipt, &expected, remote, link_root)
+                        && snapshot(linked)? == proof;
+                    if base_ok && verify_proven_pieces(meta, linked, partial).await.is_ok() {
+                        let mut next = receipt.clone();
+                        next.stage = "checking_seen".into();
+                        next.poll_attempts = next.poll_attempts.saturating_add(1);
+                        receipt.cas_update(&engine.db, next).await?;
+                        break t;
+                    }
+                }
+                if wait_started.elapsed() >= policy.max_wait_before_checking {
+                    return Err(hold("no completed recheck observed"));
+                }
             }
             ("checking_seen", TransferState::Checking) => {
                 if checking_started.elapsed() >= policy.max_wait_while_checking {
@@ -1223,7 +1491,6 @@ async fn poll_and_finalize(
     };
 
     let checked = owner.inspect_transfer(&row.info_hash).await?.info;
-    let expected = meta.resolved_file_paths(remote);
     if checked.state != TransferState::Paused
         || checked.save_path != remote
         || checked.id != row.id
@@ -1243,55 +1510,7 @@ async fn poll_and_finalize(
         return Err(hold("recheck left incomplete or mismatched slots"));
     }
 
-    for (i, (mf, (exp_path, _))) in meta.files.iter().zip(&expected).enumerate() {
-        if mf.is_padding || receipt.sources[i].is_none() {
-            let rel = exp_path.strip_prefix(remote).unwrap_or(exp_path);
-            if link_root.join(rel).try_exists().unwrap_or(true) {
-                return Err(hold(
-                    "recheck found unexpected file on disk in skipped or padding slot",
-                ));
-            }
-        }
-    }
-
-    let slots_valid = if checked.files.len() == expected.len() {
-        checked.files.iter().enumerate().all(|(i, f)| {
-            let mf = &meta.files[i];
-            let pad = mf.is_padding;
-            let skip = receipt.sources[i].is_none() && !pad;
-            f.index == i
-                && f.path == expected[i].0
-                && f.size_bytes == expected[i].1
-                && if pad {
-                    f.priority == TransferFilePriority::DoNotDownload
-                        || (f.progress == 1.0 && f.verified_bytes == f.size_bytes)
-                } else if skip {
-                    f.priority == TransferFilePriority::DoNotDownload
-                } else {
-                    f.priority != TransferFilePriority::DoNotDownload
-                        && f.progress == 1.0
-                        && f.verified_bytes == f.size_bytes
-                }
-        })
-    } else if has_padding && !partial {
-        let content_expected: Vec<_> = expected
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !meta.files[*i].is_padding)
-            .map(|(_, exp)| exp)
-            .collect();
-        checked.files.len() == content_expected.len()
-            && checked.files.iter().zip(content_expected).all(|(f, exp)| {
-                f.path == exp.0
-                    && f.size_bytes == exp.1
-                    && f.priority != TransferFilePriority::DoNotDownload
-                    && f.progress == 1.0
-                    && f.verified_bytes == f.size_bytes
-            })
-    } else {
-        false
-    };
-    if !slots_valid {
+    if !check_slots_valid(&checked, meta, receipt, &expected, remote, link_root) {
         return Err(hold("recheck left incomplete or mismatched slots"));
     }
 
@@ -1358,15 +1577,14 @@ async fn poll_and_finalize(
             false
         } else {
             receipt.advance_stage(&engine.db, "resuming").await?;
-            let _ = owner
+            if let Err(err) = owner
                 .control_transfer(
                     &row.info_hash,
                     TransferAction::Resume,
                     DeletePolicy::TorrentOnly,
                 )
-                .await;
-            let active = observation(owner, meta, remote, &receipt.marker).await?;
-            if active.state != TransferState::Seeding || active.progress != 1.0 {
+                .await
+            {
                 let _ = owner
                     .control_transfer(
                         &row.info_hash,
@@ -1374,10 +1592,60 @@ async fn poll_and_finalize(
                         DeletePolicy::TorrentOnly,
                     )
                     .await;
-                return Err(hold("seeding unconfirmed"));
+                if !matches!(err, MonarrError::Network(_)) {
+                    let safe = redact_reason(&err.to_string());
+                    let _ = receipt.mark_held(&engine.db, &safe).await;
+                    cleanup_staged_torrent_file(receipt.staged_torrent_path.as_ref());
+                }
+                return Err(err);
             }
-            receipt.advance_stage(&engine.db, "seeding").await?;
-            true
+            let resume_wait = policy
+                .max_wait_before_checking
+                .clamp(Duration::from_millis(500), Duration::from_secs(10));
+            let poll_step = policy
+                .poll_interval
+                .clamp(Duration::from_millis(20), Duration::from_millis(250));
+            let resume_deadline = tokio::time::Instant::now() + resume_wait;
+            loop {
+                let active = observation(owner, meta, remote, &receipt.marker).await?;
+                if active.id != row.id
+                    || active.added_at != row.added_at
+                    || active.is_private != meta.is_private
+                {
+                    let _ = owner
+                        .control_transfer(
+                            &row.info_hash,
+                            TransferAction::Pause,
+                            DeletePolicy::TorrentOnly,
+                        )
+                        .await;
+                    let msg = "transfer identity changed during resume";
+                    let _ = receipt.mark_held(&engine.db, msg).await;
+                    cleanup_staged_torrent_file(receipt.staged_torrent_path.as_ref());
+                    return Err(hold(msg));
+                }
+                if active.state == TransferState::Seeding && active.progress == 1.0 {
+                    receipt.advance_stage(&engine.db, "seeding").await?;
+                    break true;
+                }
+                if active.state == TransferState::Paused
+                    && tokio::time::Instant::now() < resume_deadline
+                {
+                    tokio::time::sleep(poll_step).await;
+                    continue;
+                }
+                let _ = owner
+                    .control_transfer(
+                        &row.info_hash,
+                        TransferAction::Pause,
+                        DeletePolicy::TorrentOnly,
+                    )
+                    .await;
+                let msg = "seeding unconfirmed";
+                let _ = receipt.mark_held(&engine.db, msg).await;
+                cleanup_staged_torrent_file(receipt.staged_torrent_path.as_ref());
+                return Err(hold(msg));
+            }
         }
     };
 
@@ -1388,6 +1656,7 @@ async fn poll_and_finalize(
         link_type: receipt.link_type,
         partial,
         resumed,
+        source_info_hash: receipt.source_info_hash.clone(),
     })
 }
 
@@ -1486,6 +1755,7 @@ pub(super) async fn inject_with_source_owner(
     let pending_parent = link_root.parent().unwrap_or(link_root);
     let (staged_torrent_path, torrent_sha256) =
         stage_pending_torrent(pending_parent, hash, &marker, torrent_bytes)?;
+    let source_info_hash = source_owner.as_ref().map(|so| so.info_hash.clone());
     let mut receipt = CrossSeedReceipt {
         stage: "linking".into(),
         instance_id: owner.instance_id().into(),
@@ -1511,6 +1781,9 @@ pub(super) async fn inject_with_source_owner(
         is_private: meta.is_private,
         tracker_domain,
         source_owner,
+        source_info_hash,
+        source_category: None,
+        category: req.category.clone(),
         hold_reason: None,
     };
     if let Err(err) = CrossSeedReceipt::reserve_fresh(&engine.db, &receipt).await {
@@ -1673,6 +1946,11 @@ pub(super) async fn reconcile(
     } else {
         receipt.tracker_domain.clone()
     };
+    let category = receipt
+        .category
+        .clone()
+        .filter(|c| !c.trim().is_empty())
+        .unwrap_or(category);
 
     let entry_boundary = match receipt.stage.as_str() {
         "linking" => ReversibleBoundary::Add,
@@ -1776,6 +2054,24 @@ pub(super) async fn reconcile(
         req.auto_tmm = Some(false);
         req.content_layout = Some(TransferContentLayout::Original);
         req.initial_file_priorities = initial_file_priorities;
+
+        let prepared = match engine.transfers.prepare_transfer(&req).await {
+            Ok(p) => p,
+            Err(err) => {
+                matcher::rollback_links(&linked_set.created, &link_root, remove_root_on_rollback);
+                return Err(err);
+            }
+        };
+        if prepared.kind() != receipt.driver
+            || !prepared
+                .instance_id()
+                .eq_ignore_ascii_case(&receipt.instance_id)
+        {
+            matcher::rollback_links(&linked_set.created, &link_root, remove_root_on_rollback);
+            return Err(hold(
+                "prepare_transfer selected a different instance during recovery",
+            ));
+        }
 
         let mut submitting = receipt.clone();
         submitting.stage = "submitting".into();

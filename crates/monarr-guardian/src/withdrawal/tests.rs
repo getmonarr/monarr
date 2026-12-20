@@ -177,7 +177,10 @@ async fn exercise(scenario: Scenario) -> Result<()> {
     g.store()
         .save_kv_timestamps(
             "guardian.unregistered_first_seen",
-            &BTreeMap::from([(hash.clone(), Utc::now() - chrono::Duration::hours(2))]),
+            &BTreeMap::from([(
+                crate::unregistered_first_seen_key("home", &hash),
+                Utc::now() - chrono::Duration::hours(2),
+            )]),
         )
         .await?;
     g.replace_withdrawals().await?;

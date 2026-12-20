@@ -557,6 +557,11 @@ impl GuardianStore {
     }
 
     pub async fn upsert_share_limit_rule(&self, rule: &ShareLimitRuleRecord) -> Result<()> {
+        if rule.delete_hardlinked {
+            return Err(MonarrError::Policy(
+                "delete_hardlinked=true is not supported by Guardian share-limit rules; hardlinked payloads are always preserved via torrent-only removal".into(),
+            ));
+        }
         let r = rule.clone();
         self.db
             .with_conn(move |conn| {
@@ -722,10 +727,30 @@ impl GuardianStore {
                                 nlink_at_scan, state, first_seen_at, staged_at, purge_after, updated_at
                              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                              ON CONFLICT(original_path) DO UPDATE SET
-                                dev = excluded.dev,
-                                ino = excluded.ino,
-                                size_bytes = excluded.size_bytes,
-                                nlink_at_scan = excluded.nlink_at_scan,
+                                dev = CASE
+                                    WHEN guardian_orphan_recycle.state IN ('staged', 'purged') THEN guardian_orphan_recycle.dev
+                                    ELSE excluded.dev
+                                END,
+                                ino = CASE
+                                    WHEN guardian_orphan_recycle.state IN ('staged', 'purged') THEN guardian_orphan_recycle.ino
+                                    ELSE excluded.ino
+                                END,
+                                size_bytes = CASE
+                                    WHEN guardian_orphan_recycle.state IN ('staged', 'purged') THEN guardian_orphan_recycle.size_bytes
+                                    ELSE excluded.size_bytes
+                                END,
+                                nlink_at_scan = CASE
+                                    WHEN guardian_orphan_recycle.state IN ('staged', 'purged') THEN guardian_orphan_recycle.nlink_at_scan
+                                    ELSE excluded.nlink_at_scan
+                                END,
+                                first_seen_at = CASE
+                                    WHEN guardian_orphan_recycle.state IN ('staged', 'purged') THEN guardian_orphan_recycle.first_seen_at
+                                    WHEN guardian_orphan_recycle.state = 'restored'
+                                         OR guardian_orphan_recycle.dev <> excluded.dev
+                                         OR guardian_orphan_recycle.ino <> excluded.ino
+                                    THEN excluded.first_seen_at
+                                    ELSE guardian_orphan_recycle.first_seen_at
+                                END,
                                 state = CASE
                                     WHEN guardian_orphan_recycle.state IN ('staged', 'purged') THEN guardian_orphan_recycle.state
                                     ELSE 'detected'
@@ -2174,5 +2199,18 @@ mod tests {
         assert_eq!(raw_count, 6);
 
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn auto032_upsert_share_limit_rule_rejects_delete_hardlinked_true() {
+        let db = Database::open_in_memory().unwrap();
+        let store = GuardianStore::new(db);
+        let mut rule = nas_tv_nohl_cleanup_preset();
+        rule.delete_hardlinked = true;
+        let err = store.upsert_share_limit_rule(&rule).await.unwrap_err();
+        assert!(
+            matches!(err, MonarrError::Policy(_)) && err.to_string().contains("delete_hardlinked"),
+            "unexpected error: {err}"
+        );
     }
 }

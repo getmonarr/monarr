@@ -277,11 +277,12 @@ impl GuardianEngine {
             return Err(held());
         }
         StorageEngine::catalog_source_identity(&file.path, &self.download_roots)?;
+        let fs_key = crate::unregistered_first_seen_key(&t.instance_id, &t.info_hash);
         let first = self
             .unregistered_first_seen
             .read()
             .map_err(|_| held())?
-            .get(&t.info_hash)
+            .get(&fs_key)
             .copied()
             .ok_or_else(held)?;
         if first < t.added_at
@@ -298,6 +299,7 @@ impl GuardianEngine {
         }
         let mut ctx = TransferSafetyContext::for_guardian(&cfg, &rules, now);
         ctx.instance_id = Some(t.instance_id.clone());
+        ctx.first_seen_unregistered = Some(first);
         ctx.delete_policy = Some(DeletePolicy::TorrentOnly);
         ctx.policy_revision = t.tracker_domain.clone();
         ctx.active_readers.blocks_detach = true;

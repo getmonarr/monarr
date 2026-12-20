@@ -3,15 +3,52 @@ use crate::rss_scan::{
     build_crossseed_queries, run_proactive_search, CrossSeedSearchMode, CrossSeedSearchReport,
     CrossSeedSearchRequest,
 };
-use crate::{CrossSeedEngine, CrossSeedMatchReport};
+use crate::{canonical_tracker_domain, CrossSeedEngine, CrossSeedMatchReport};
+use monarr_core::config::CrossSeedConfig;
 use monarr_core::{
     redact_embedded_urls, IndexerSearchIntent, MonarrError, Result, SecretString,
     DEFAULT_MAX_TORRENT_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
+
+/// Confine a caller-supplied webhook filesystem path strictly within configured `cfg.data_dirs`.
+/// Fails closed (including on dry-run, empty allowlist, non-existent paths, or symlink escapes).
+fn confine_webhook_path(raw: &Path, cfg: &CrossSeedConfig) -> Result<PathBuf> {
+    if !raw.is_absolute()
+        || raw
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(MonarrError::Policy(
+            "webhook path rejected: must be an absolute path without parent traversal".into(),
+        ));
+    }
+    if cfg.data_dirs.is_empty() {
+        return Err(MonarrError::Policy(
+            "webhook path rejected: crossseed.data_dirs is empty (no allowed roots configured)"
+                .into(),
+        ));
+    }
+    let canon_target = std::fs::canonicalize(raw).map_err(|_| {
+        MonarrError::Policy(
+            "webhook path rejected: target path does not exist or is unreadable".into(),
+        )
+    })?;
+    for root in &cfg.data_dirs {
+        let Ok(canon_root) = std::fs::canonicalize(root) else {
+            continue;
+        };
+        if canon_target.starts_with(&canon_root) {
+            return Ok(canon_target);
+        }
+    }
+    Err(MonarrError::Policy(
+        "webhook path rejected: path lies outside configured crossseed.data_dirs".into(),
+    ))
+}
 
 /// Constant-time byte-slice comparison (fixed work over `max(a.len(), b.len())` with zero early return).
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -153,7 +190,7 @@ pub async fn dispatch_webhook(
     payload: CrossSeedWebhookPayload,
 ) -> Result<CrossSeedWebhookResponse> {
     let cfg = engine.config_snapshot().await;
-    let dry_run = payload.dry_run.unwrap_or(cfg.dry_run);
+    let dry_run = cfg.dry_run || payload.dry_run.unwrap_or(cfg.dry_run);
 
     let effective_url = payload
         .download_url
@@ -243,9 +280,10 @@ pub async fn dispatch_webhook(
         .filter(|s| !s.is_empty())
     {
         if let Some(ref p) = payload.path {
-            let path = PathBuf::from(p);
-            if path.exists() {
-                let _ = engine.storage.scan_root(&path, true).await;
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                let confined = confine_webhook_path(Path::new(trimmed), &cfg)?;
+                let _ = engine.storage.scan_root(&confined, true).await;
             }
         }
         let search_rep = run_proactive_search(
@@ -294,7 +332,7 @@ pub async fn dispatch_webhook(
         .filter(|s| !s.is_empty());
 
     if let Some(raw_path) = effective_path {
-        let p = PathBuf::from(raw_path);
+        let p = confine_webhook_path(Path::new(raw_path), &cfg)?;
         let search_rep = run_proactive_search(
             engine,
             CrossSeedSearchRequest {
@@ -330,6 +368,7 @@ pub async fn dispatch_webhook(
             ));
         };
         let queries = build_crossseed_queries(&effective_name, &[], false);
+        let domains = indexer_source.indexer_domains().await;
         let mut reports = Vec::new();
         let mut matched = 0usize;
         let mut injected = 0usize;
@@ -343,6 +382,9 @@ pub async fn dispatch_webhook(
                 if !seen_urls.insert(cand.download_url.clone()) {
                     continue;
                 }
+                let cand_tracker = domains
+                    .get(&cand.indexer_id)
+                    .map(|d| canonical_tracker_domain(d));
                 let pre = should_fetch_candidate(
                     &engine.db,
                     &engine.transfers,
@@ -350,7 +392,7 @@ pub async fn dispatch_webhook(
                     &PreFetchCandidate {
                         info_hash: cand.info_hash.as_deref(),
                         title: &cand.title,
-                        tracker_domain: None,
+                        tracker_domain: cand_tracker.as_deref(),
                         size_bytes: cand.size_bytes,
                     },
                 )
@@ -408,7 +450,7 @@ pub async fn dispatch_announce(
     payload: CrossSeedAnnouncePayload,
 ) -> Result<CrossSeedMatchReport> {
     let cfg = engine.config_snapshot().await;
-    let dry_run = payload.dry_run.unwrap_or(cfg.dry_run);
+    let dry_run = cfg.dry_run || payload.dry_run.unwrap_or(cfg.dry_run);
     let url = payload
         .link
         .as_deref()

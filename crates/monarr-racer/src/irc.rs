@@ -152,6 +152,7 @@ impl SupervisedNetworkSpec {
             announce_bot: row.announce_bots.first().cloned(),
             reconnect_delay_secs: row.reconnect_delay_secs,
             max_reconnect_delay_secs: row.max_reconnect_delay_secs,
+            invite_bot: row.invite_bot.clone(),
             invite_command: invite_cmd,
             ..Default::default()
         };
@@ -184,21 +185,58 @@ impl SupervisedNetworkSpec {
     }
 
     pub fn spec_hash(&self) -> String {
-        let mut h = Sha256::new();
-        h.update(self.network_id.as_bytes());
-        h.update(self.config.name.as_bytes());
-        h.update(self.config.server.as_bytes());
-        h.update(self.config.port.to_le_bytes());
-        h.update([u8::from(self.config.use_tls), u8::from(self.enabled)]);
-        h.update(self.config.nick.as_bytes());
-        h.update(self.definition_id.as_bytes());
-        for c in &self.config.channels {
-            h.update(c.as_bytes());
-            h.update([0]);
+        fn hash_str(h: &mut Sha256, s: &str) {
+            h.update((s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
         }
+        fn hash_opt_str(h: &mut Sha256, opt: Option<&str>) {
+            match opt {
+                Some(s) => {
+                    h.update([1u8]);
+                    hash_str(h, s);
+                }
+                None => h.update([0u8]),
+            }
+        }
+        fn hash_opt_secret(h: &mut Sha256, opt: Option<&SecretString>) {
+            hash_opt_str(h, opt.map(|s| s.expose_secret()));
+        }
+        let mut h = Sha256::new();
+        hash_str(&mut h, &self.network_id);
+        hash_str(&mut h, &self.config.name);
+        hash_str(&mut h, &self.config.server);
+        h.update(self.config.port.to_le_bytes());
+        h.update([
+            u8::from(self.config.use_tls),
+            u8::from(self.enabled),
+            u8::from(self.config.join_on_invite_only),
+            match self.sasl_mechanism {
+                SaslMechanism::None => 0u8,
+                SaslMechanism::Plain => 1u8,
+                SaslMechanism::External => 2u8,
+            },
+        ]);
+        h.update(self.config.max_invites_per_hour.to_le_bytes());
+        h.update(self.config.reconnect_delay_secs.to_le_bytes());
+        h.update(self.config.max_reconnect_delay_secs.to_le_bytes());
+        hash_str(&mut h, &self.config.nick);
+        hash_str(&mut h, &self.definition_id);
+        hash_opt_str(&mut h, self.config.tracker_preset.as_deref());
+        hash_opt_str(&mut h, self.config.sasl_username.as_deref());
+        hash_opt_secret(&mut h, self.config.sasl_password.as_ref());
+        hash_opt_secret(&mut h, self.config.nickserv_password.as_ref());
+        hash_opt_secret(&mut h, self.server_password.as_ref());
+        hash_opt_str(&mut h, self.config.invite_bot.as_deref());
+        hash_opt_secret(&mut h, self.config.invite_command.as_ref());
+        hash_opt_str(&mut h, self.config.announce_bot.as_deref());
+        hash_opt_str(&mut h, self.config.announce_regex.as_deref());
+        h.update((self.config.channels.len() as u64).to_le_bytes());
+        for c in &self.config.channels {
+            hash_str(&mut h, c);
+        }
+        h.update((self.announce_bots.len() as u64).to_le_bytes());
         for b in &self.announce_bots {
-            h.update(b.as_bytes());
-            h.update([0]);
+            hash_str(&mut h, b);
         }
         let d = h.finalize();
         let mut out = String::with_capacity(16);
@@ -256,6 +294,7 @@ struct SupervisedTask {
 /// Dynamic multi-network IRC supervisor supporting zero-restart reconciliation and reconnects.
 pub struct RacerNetworkSupervisor {
     tasks: RwLock<HashMap<String, SupervisedTask>>,
+    reconcile_lock: tokio::sync::Mutex<()>,
     host: Arc<dyn IrcHost>,
     run_cancel: std::sync::RwLock<Option<CancellationToken>>,
 }
@@ -264,6 +303,7 @@ impl RacerNetworkSupervisor {
     pub fn new(host: Arc<dyn IrcHost>, root_cancel: CancellationToken) -> Self {
         Self {
             tasks: RwLock::new(HashMap::new()),
+            reconcile_lock: tokio::sync::Mutex::new(()),
             host,
             run_cancel: std::sync::RwLock::new(Some(root_cancel)),
         }
@@ -272,6 +312,7 @@ impl RacerNetworkSupervisor {
     pub fn new_inactive(host: Arc<dyn IrcHost>) -> Self {
         Self {
             tasks: RwLock::new(HashMap::new()),
+            reconcile_lock: tokio::sync::Mutex::new(()),
             host,
             run_cancel: std::sync::RwLock::new(None),
         }
@@ -302,10 +343,11 @@ impl RacerNetworkSupervisor {
     }
 
     pub async fn reconcile(&self, specs: Vec<SupervisedNetworkSpec>) {
-        let Some(active_cancel) = self.active_run_cancel() else {
+        let _reconcile_guard = self.reconcile_lock.lock().await;
+        if self.active_run_cancel().is_none() {
             self.stop_all().await;
             return;
-        };
+        }
 
         let mut wanted: HashMap<String, SupervisedNetworkSpec> = HashMap::new();
         for s in specs {
@@ -332,31 +374,38 @@ impl RacerNetworkSupervisor {
                     }
                 }
             }
-            for (id, spec) in wanted {
-                if active_cancel.is_cancelled() {
-                    break;
-                }
-                if let std::collections::hash_map::Entry::Vacant(e) = guard.entry(id) {
-                    let cancel = active_cancel.child_token();
-                    let spec_hash = spec.spec_hash();
-                    let host = Arc::clone(&self.host);
-                    let run_spec = spec.clone();
-                    let run_cancel = cancel.clone();
-                    let handle = tokio::spawn(async move {
-                        run_irc_network(run_spec, host, run_cancel).await;
-                    });
-                    e.insert(SupervisedTask {
-                        cancel,
-                        spec_hash,
-                        spec,
-                        handle,
-                    });
-                }
-            }
         }
 
+        // Wait for old tasks to exit and drop their IrcNickGuard before spawning replacements.
         for h in to_await {
             let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        }
+
+        let Some(active_cancel) = self.active_run_cancel() else {
+            return;
+        };
+
+        let mut guard = self.tasks.write().await;
+        for (id, spec) in wanted {
+            if active_cancel.is_cancelled() {
+                break;
+            }
+            if let std::collections::hash_map::Entry::Vacant(e) = guard.entry(id) {
+                let cancel = active_cancel.child_token();
+                let spec_hash = spec.spec_hash();
+                let host = Arc::clone(&self.host);
+                let run_spec = spec.clone();
+                let run_cancel = cancel.clone();
+                let handle = tokio::spawn(async move {
+                    run_irc_network(run_spec, host, run_cancel).await;
+                });
+                e.insert(SupervisedTask {
+                    cancel,
+                    spec_hash,
+                    spec,
+                    handle,
+                });
+            }
         }
     }
 
@@ -451,10 +500,23 @@ pub fn is_blocked_btn_autojoin_channel(chan: &str) -> bool {
     is_blocked_btn_support_channel(chan)
 }
 
-/// Block outbound IRC messages to `#BTN-Announce` and `#BTN-Support`.
-pub fn is_blocked_btn_reply_target(target: &str) -> bool {
+/// Return true if an IRC target/nick/channel is empty or contains `,`, whitespace, or control chars.
+pub fn is_invalid_irc_target(target: &str) -> bool {
     let t = target.trim();
-    t.eq_ignore_ascii_case("#BTN-Announce") || t.eq_ignore_ascii_case("#BTN-Support")
+    t.is_empty()
+        || t.chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == ',')
+}
+
+/// Block outbound IRC messages to `#BTN-Announce`, `#BTN-Support`, `CableGuy`, or `IRCKey`
+/// (including comma-separated multi-target forms).
+pub fn is_blocked_btn_reply_target(target: &str) -> bool {
+    target.split(',').any(|seg| {
+        let t = seg.trim();
+        t.eq_ignore_ascii_case("#BTN-Announce")
+            || t.eq_ignore_ascii_case("#BTN-Support")
+            || is_forbidden_irc_invite_tokens(t, "")
+    })
 }
 
 fn active_irc_nicks() -> &'static Mutex<std::collections::HashSet<(String, String)>> {
@@ -552,6 +614,9 @@ pub fn message_mentions_nick(clean_msg: &str, nick: &str) -> bool {
 
 /// Parse a channel entry which may be `"#channel"` or `"#channel channel_key"`.
 pub fn parse_channel_and_key(raw: &str) -> Option<(String, Option<String>)> {
+    if raw.chars().any(char::is_control) || raw.contains(',') {
+        return None;
+    }
     let mut parts = raw.split_whitespace();
     let chan = parts.next()?.trim();
     if chan.is_empty() {
@@ -561,6 +626,9 @@ pub fn parse_channel_and_key(raw: &str) -> Option<(String, Option<String>)> {
         .next()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    if parts.next().is_some() {
+        return None;
+    }
     Some((chan.to_string(), key))
 }
 
@@ -733,13 +801,11 @@ impl ChannelHistoryRing {
 }
 
 fn has_irc_control_chars(val: &str) -> bool {
-    val.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
+    val.chars().any(char::is_control)
 }
 
 fn sanitize_irc_field(val: &str) -> String {
-    val.chars()
-        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
-        .collect()
+    val.chars().filter(|c| !c.is_control()).collect()
 }
 
 async fn write_irc_line<W: AsyncWrite + Unpin>(
@@ -947,8 +1013,8 @@ impl ChannelJoinState {
     ) -> std::result::Result<(), String> {
         let mut wrote_any = false;
         for chan in &net.channels {
-            if has_irc_control_chars(chan) || chan.trim().is_empty() {
-                warn!(network = %net.name, "refusing to JOIN invalid IRC channel containing control chars");
+            if has_irc_control_chars(chan) || chan.trim().is_empty() || chan.contains(',') {
+                warn!(network = %net.name, "refusing to JOIN invalid IRC channel containing control chars or comma");
                 continue;
             }
             if is_blocked_btn_autojoin_channel(chan) {
@@ -1071,6 +1137,12 @@ async fn connect_and_run_irc(
     })?
     .map_err(|e| format!("tcp connect failed: {e}"))?;
     if net.use_tls {
+        if spec.sasl_mechanism == SaslMechanism::External {
+            return Err(
+                "SASL EXTERNAL over TLS requires a client certificate and private key, which are not configured for this network"
+                    .to_string(),
+            );
+        }
         let roots =
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -1284,6 +1356,7 @@ where
     let mut last_rx = tokio::time::Instant::now();
     let mut ping_sent_at: Option<tokio::time::Instant> = None;
     let mut assembler = MultiLineAssembler::new();
+    let mut pending_flush_at: Option<tokio::time::Instant> = None;
     let mut channel_history = ChannelHistoryRing::default();
 
     loop {
@@ -1353,14 +1426,21 @@ where
                 continue;
             }
             _ = async {
-                if assembler.has_pending() {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                } else {
-                    std::future::pending::<()>().await;
+                match pending_flush_at {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
                 }
             } => {
-                if let Some(parsed) = assembler.flush_stale(Duration::from_secs(5)) {
-                    host.on_announce(&net.name, "#announce", "bot", parsed);
+                pending_flush_at = None;
+                if let Some((chan, sender, parsed)) =
+                    assembler.flush_stale_with_origin(Duration::from_secs(5))
+                {
+                    host.on_announce(&net.name, &chan, &sender, parsed);
+                } else if let Some(rem) = assembler
+                    .pending_deadline()
+                    .map(|d| d.saturating_duration_since(std::time::Instant::now()))
+                {
+                    pending_flush_at = Some(tokio::time::Instant::now() + rem);
                 }
                 continue;
             }
@@ -1384,9 +1464,9 @@ where
                         || out.proof.email_uid == 0
                         || out.proof.thread_id.trim().is_empty()
                         || out.proof.sender_email.trim().is_empty()
-                        || has_irc_control_chars(&out.target)
-                        || out.target.trim().is_empty()
+                        || is_invalid_irc_target(&out.target)
                         || is_blocked_btn_reply_target(&out.target)
+                        || is_forbidden_irc_invite(&out.target, &out.line)
                     {
                         let reason = format!(
                             "blocked unverified outbound IRC PRIVMSG to '{}' (email_uid={})",
@@ -1493,6 +1573,26 @@ where
         let cmd_tok = tokens.get(1).copied();
 
         if sasl_state == SaslState::Requested {
+            if cmd_tok == Some("421")
+                && tokens
+                    .get(3)
+                    .is_some_and(|t| t.trim_start_matches(':').eq_ignore_ascii_case("CAP"))
+            {
+                warn!(network = %net.name, "IRC server returned 421 Unknown command for CAP; falling back without SASL");
+                sasl_state = SaslState::NotUsed;
+                if join_state.welcomed && !net.join_on_invite_only {
+                    if join_state.has_pending_auth {
+                        join_state.pending_join_at =
+                            Some(tokio::time::Instant::now() + IRC_PENDING_AUTH_FALLBACK_DELAY);
+                    } else {
+                        join_state
+                            .send_pending_joins(&mut write_half, net, false)
+                            .await?;
+                        write_half.flush().await.map_err(|e| e.to_string())?;
+                    }
+                }
+                continue;
+            }
             if let Some((subcmd, caps)) = parse_cap_subcommand(&tokens) {
                 if subcmd.eq_ignore_ascii_case("ACK")
                     && caps.iter().any(|c| c.eq_ignore_ascii_case("sasl"))
@@ -1575,14 +1675,16 @@ where
                 let cmd_raw = cmd.expose_secret().trim();
                 let safe_bot = sanitize_irc_field(bot_raw);
                 let safe_cmd = sanitize_irc_field(cmd_raw);
-                if is_forbidden_irc_invite(&safe_bot, &safe_cmd) {
+                if is_forbidden_irc_invite(&safe_bot, &safe_cmd)
+                    || is_forbidden_irc_invite(bot_raw, cmd_raw)
+                {
                     error!(
                         network = %net.name,
                         invite_bot = %safe_bot,
                         "blocked forbidden IRC invite to CableGuy or containing IRCKey"
                     );
-                } else if has_irc_control_chars(bot_raw) {
-                    warn!(network = %net.name, "blocked IRC invite_bot containing control characters");
+                } else if is_invalid_irc_target(bot_raw) {
+                    warn!(network = %net.name, "blocked IRC invite_bot containing invalid characters, whitespace, or comma");
                 } else if !safe_bot.is_empty() && !safe_cmd.is_empty() {
                     join_state.has_pending_auth = true;
                     if host.allow_invite(&net.name, net.max_invites_per_hour) {
@@ -1595,6 +1697,10 @@ where
                 }
             }
             if !net.join_on_invite_only {
+                if sasl_state == SaslState::Requested {
+                    warn!(network = %net.name, "received welcome before CAP reply; falling back to non-SASL registration");
+                    sasl_state = SaslState::NotUsed;
+                }
                 if !matches!(sasl_state, SaslState::NotUsed | SaslState::Completed) {
                     // Defer channel JOIN until SASL 903 + CAP END completes.
                 } else if join_state.has_pending_auth {
@@ -1682,7 +1788,10 @@ where
             if sender.eq_ignore_ascii_case(&net.nick) {
                 let clean_body = strip_irc_formatting(&notice_body).trim().to_string();
                 if !host.was_recently_authorized(&net.name, &target, &clean_body) {
-                    let preview: String = clean_body.chars().take(120).collect();
+                    let preview: String = redact_irc_line(&clean_body, spec)
+                        .chars()
+                        .take(120)
+                        .collect();
                     let reason = format!(
                         "unauthorized self-speech NOTICE observed from '{sender}' to '{target}': {preview}"
                     );
@@ -1709,8 +1818,7 @@ where
         }
 
         if let Some((sender, invited_chan)) = parse_irc_invite(&line) {
-            if has_irc_control_chars(&invited_chan)
-                || invited_chan.trim().is_empty()
+            if is_invalid_irc_target(&invited_chan)
                 || is_blocked_btn_autojoin_channel(&invited_chan)
                 || is_forbidden_irc_invite(&sender, &invited_chan)
             {
@@ -1846,6 +1954,11 @@ where
                 for parsed in assembler.feed_with_definition(net, def, &msg) {
                     host.on_announce(&net.name, &chan, &nick, parsed);
                 }
+                assembler.set_pending_origin_if_unset(&chan, &nick);
+                pending_flush_at = assembler.pending_deadline().map(|d| {
+                    tokio::time::Instant::now()
+                        + d.saturating_duration_since(std::time::Instant::now())
+                });
             }
 
             if !is_ignored_mention_sender(&nick, net, &spec.announce_bots) && !clean.is_empty() {
@@ -1908,5 +2021,325 @@ mod tests {
         assert_eq!(l3, "NOTICE * :eof-line");
 
         assert!(reader.next_line().await.unwrap().is_none());
+    }
+
+    #[test]
+    fn auto016_and_auto018_target_blocks_and_complete_spec_hash() {
+        assert!(is_blocked_btn_autojoin_channel("#safe,#BTN-Support"));
+        assert!(is_blocked_btn_reply_target("#safe,#BTN-Announce"));
+        assert!(is_blocked_btn_reply_target("CableGuy"));
+        assert!(is_invalid_irc_target("#a,#b"));
+        assert!(is_invalid_irc_target("#a #b"));
+        assert!(parse_channel_and_key("#safe,#BTN-Support").is_none());
+        assert!(parse_channel_and_key("#safe key extra").is_none());
+        assert!(parse_channel_and_key("#safe mykey").is_some());
+
+        let base = SupervisedNetworkSpec::from_config(IrcNetworkConfig {
+            name: "n".into(),
+            server: "irc.example.org".into(),
+            port: 6697,
+            use_tls: true,
+            nick: "bot".into(),
+            channels: vec!["#ann".into()],
+            ..Default::default()
+        });
+        let h0 = base.spec_hash();
+
+        let mut s1 = base.clone();
+        s1.config.nickserv_password = Some(SecretString::from("pw1"));
+        assert_ne!(h0, s1.spec_hash());
+
+        let mut s2 = base.clone();
+        s2.config.invite_bot = Some("Drone".into());
+        assert_ne!(h0, s2.spec_hash());
+
+        let mut s3 = base.clone();
+        s3.config.invite_command = Some(SecretString::from("enter #ann u p"));
+        assert_ne!(h0, s3.spec_hash());
+
+        let mut s4 = base.clone();
+        s4.config.announce_regex = Some("^NEW:".into());
+        assert_ne!(h0, s4.spec_hash());
+
+        let mut s5 = base.clone();
+        s5.sasl_mechanism = SaslMechanism::Plain;
+        assert_ne!(h0, s5.spec_hash());
+    }
+
+    struct TestIrcHost {
+        disconnects: Mutex<Vec<String>>,
+        outbound: Mutex<Option<mpsc::UnboundedSender<AuthorizedIrcOutbound>>>,
+        notify: Arc<Notify>,
+    }
+
+    impl TestIrcHost {
+        fn new() -> Self {
+            Self {
+                disconnects: Mutex::new(Vec::new()),
+                outbound: Mutex::new(None),
+                notify: Arc::new(Notify::new()),
+            }
+        }
+    }
+
+    impl IrcHost for TestIrcHost {
+        fn is_kill_switched(&self) -> bool {
+            false
+        }
+        fn is_network_kill_switched(&self, _network: &str) -> bool {
+            false
+        }
+        fn network_kill_switch_reason(&self, _network: &str) -> Option<String> {
+            None
+        }
+        fn disconnect_notify(&self) -> &Arc<Notify> {
+            &self.notify
+        }
+        fn register_outbound_tx(
+            &self,
+            _network: &str,
+            tx: mpsc::UnboundedSender<AuthorizedIrcOutbound>,
+        ) {
+            *self.outbound.lock().unwrap() = Some(tx);
+        }
+        fn unregister_outbound_tx(&self, _network: &str) {
+            *self.outbound.lock().unwrap() = None;
+        }
+        fn was_recently_authorized(&self, _network: &str, _target: &str, _text: &str) -> bool {
+            false
+        }
+        fn record_authorized_send(&self, _network: &str, _out: &AuthorizedIrcOutbound) {}
+        fn trigger_network_disconnect(&self, _network: &str, reason: String) {
+            self.disconnects.lock().unwrap().push(reason);
+        }
+        fn trigger_emergency_disconnect(&self, _network: &str, reason: String) {
+            self.disconnects.lock().unwrap().push(reason);
+        }
+        fn record_channel_line(
+            &self,
+            _network: &str,
+            _channel: &str,
+            _line: ChannelTranscriptLine,
+        ) {
+        }
+        fn allow_invite(&self, _network: &str, _max_per_hour: u32) -> bool {
+            true
+        }
+        fn set_connected(&self, _network: &str, _connected: bool, _error: Option<String>) {}
+        fn set_channel_joined(&self, _network: &str, _channel: &str, _joined: bool) {}
+        fn record_reconnect(&self, _network: &str, _error: Option<String>) {}
+        fn on_announce(&self, _network: &str, _channel: &str, _sender: &str, _p: ParsedAnnounce) {}
+        fn publish_mention(
+            &self,
+            _network: &str,
+            _channel: &str,
+            _sender: &str,
+            _is_dm: bool,
+            _message: String,
+            _context_lines: Vec<String>,
+        ) {
+        }
+        fn emit_connection_changed(
+            &self,
+            _network_id: &str,
+            _network_name: &str,
+            _connected: bool,
+            _reason: Option<String>,
+        ) {
+        }
+        fn clear_network_kill_switch(&self, _network: &str) {}
+    }
+
+    #[tokio::test]
+    async fn auto016_self_notice_redacts_secret_and_auto018_cap_421_joins_and_rejects_tls_sasl_ext()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1) Self-NOTICE must redact IRCKey secret in disconnect error.
+        let (client_s, mut server_s) = tokio::io::duplex(4096);
+        let host: Arc<dyn IrcHost> = Arc::new(TestIrcHost::new());
+        let spec = SupervisedNetworkSpec::from_config(IrcNetworkConfig {
+            name: "test-net".into(),
+            server: "127.0.0.1".into(),
+            port: 6697,
+            use_tls: false,
+            nick: "monarr".into(),
+            channels: vec!["#ann".into()],
+            ..Default::default()
+        });
+        let cancel = CancellationToken::new();
+        let h_c = Arc::clone(&host);
+        let s_c = spec.clone();
+        let c_c = cancel.clone();
+        let io_task = tokio::spawn(async move { handle_irc_io(client_s, &s_c, &h_c, &c_c).await });
+        server_s
+            .write_all(b":monarr!u@h NOTICE #ann :ENTER #btn user IRCKey=TOP_SECRET_VALUE\r\n")
+            .await
+            .unwrap();
+        let err = io_task.await.unwrap().unwrap_err();
+        assert!(
+            !err.contains("TOP_SECRET_VALUE"),
+            "unredacted notice: {err}"
+        );
+        assert!(err.contains("[REDACTED]"), "expected redaction: {err}");
+
+        // 2) CAP 421 fallback followed by 001 sends JOIN.
+        let (client_s2, mut server_s2) = tokio::io::duplex(4096);
+        let host2: Arc<dyn IrcHost> = Arc::new(TestIrcHost::new());
+        let mut spec2 = spec.clone();
+        spec2.sasl_mechanism = SaslMechanism::Plain;
+        spec2.config.sasl_username = Some("monarr".into());
+        spec2.config.sasl_password = Some(SecretString::from("pw"));
+        let cancel2 = CancellationToken::new();
+        let h2_c = Arc::clone(&host2);
+        let s2_c = spec2.clone();
+        let c2_c = cancel2.clone();
+        let io_task2 =
+            tokio::spawn(async move { handle_irc_io(client_s2, &s2_c, &h2_c, &c2_c).await });
+        server_s2
+            .write_all(
+                b":irc.test 421 monarr CAP :Unknown command\r\n:irc.test 001 monarr :Welcome\r\n",
+            )
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; 2048];
+        let mut collected = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !collected.contains("JOIN #ann") && tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), server_s2.read(&mut buf)).await {
+                Ok(Ok(n)) if n > 0 => collected.push_str(&String::from_utf8_lossy(&buf[..n])),
+                _ => break,
+            }
+        }
+        assert!(
+            collected.contains("JOIN #ann"),
+            "expected JOIN #ann after 421 CAP + 001, got: {collected:?}"
+        );
+        cancel2.cancel();
+        let _ = io_task2.await;
+
+        // 3) AuthorizedIrcOutbound rejects CableGuy / comma target.
+        let (client_s3, _server_s3) = tokio::io::duplex(4096);
+        let host3 = Arc::new(TestIrcHost::new());
+        let host3_dyn: Arc<dyn IrcHost> = host3.clone();
+        let cancel3 = CancellationToken::new();
+        let h3_c = Arc::clone(&host3_dyn);
+        let s3_c = spec.clone();
+        let c3_c = cancel3.clone();
+        let io_task3 =
+            tokio::spawn(async move { handle_irc_io(client_s3, &s3_c, &h3_c, &c3_c).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        host3
+            .outbound
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .send(AuthorizedIrcOutbound {
+                target: "#safe,#BTN-Announce".into(),
+                line: "hello".into(),
+                proof: EmailBridgeReplyProof {
+                    email_uid: 1,
+                    thread_id: "t1".into(),
+                    sender_email: "a@b.test".into(),
+                },
+            })
+            .unwrap();
+        let err3 = io_task3.await.unwrap().unwrap_err();
+        assert!(err3.contains("blocked unverified outbound"), "got {err3}");
+
+        // 3b) AuthorizedIrcOutbound rejects CableGuy target and IRCKey payload.
+        for (bad_target, bad_line) in [
+            ("CableGuy", "hello"),
+            ("#safe", "ENTER #btn u IRCKey=SECRET"),
+        ] {
+            let (cs, _ss) = tokio::io::duplex(4096);
+            let h = Arc::new(TestIrcHost::new());
+            let h_dyn: Arc<dyn IrcHost> = h.clone();
+            let s_c = spec.clone();
+            let c = CancellationToken::new();
+            let t = tokio::spawn(async move { handle_irc_io(cs, &s_c, &h_dyn, &c).await });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            h.outbound
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .send(AuthorizedIrcOutbound {
+                    target: bad_target.into(),
+                    line: bad_line.into(),
+                    proof: EmailBridgeReplyProof {
+                        email_uid: 1,
+                        thread_id: "t1".into(),
+                        sender_email: "a@b.test".into(),
+                    },
+                })
+                .unwrap();
+            let e = t.await.unwrap().unwrap_err();
+            assert!(
+                e.contains("blocked unverified outbound"),
+                "expected rejection for ({bad_target}, {bad_line}), got {e}"
+            );
+        }
+
+        // 4) connect_and_run_irc rejects SaslMechanism::External over TLS without client certs.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut ext_tls_spec = spec;
+        ext_tls_spec.config.port = port;
+        ext_tls_spec.config.use_tls = true;
+        ext_tls_spec.sasl_mechanism = SaslMechanism::External;
+        let ext_err = connect_and_run_irc(&ext_tls_spec, &host, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            ext_err.contains("client certificate"),
+            "expected TLS client cert rejection, got {ext_err}"
+        );
+
+        // 5) reconcile awaits old task shutdown before spawning replacement (0 IrcNickGuard collisions).
+        let srv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_port = srv_listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = srv_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(b":srv 001 rnick :Welcome\r\n").await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                });
+            }
+        });
+        let rec_host = Arc::new(TestIrcHost::new());
+        let sup_cancel = CancellationToken::new();
+        let sup = RacerNetworkSupervisor::new(rec_host.clone(), sup_cancel.clone());
+        let mut s_v1 = SupervisedNetworkSpec::from_config(IrcNetworkConfig {
+            name: "rec-net".into(),
+            server: "127.0.0.1".into(),
+            port: srv_port,
+            use_tls: false,
+            nick: "rnick".into(),
+            channels: vec!["#r1".into()],
+            reconnect_delay_secs: 1,
+            max_reconnect_delay_secs: 2,
+            ..Default::default()
+        });
+        s_v1.network_id = "rec-id".into();
+        sup.reconcile(vec![s_v1.clone()]).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let mut s_v2 = s_v1;
+        s_v2.config.nickserv_password = Some(SecretString::from("changed-pw"));
+        sup.reconcile(vec![s_v2]).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let disconnects = rec_host.disconnects.lock().unwrap().clone();
+        assert!(
+            disconnects
+                .iter()
+                .all(|d| !d.contains("nick lock already held")),
+            "unexpected NickGuard collision: {disconnects:?}"
+        );
+        sup.stop_all().await;
+        sup_cancel.cancel();
+        accept_task.abort();
     }
 }

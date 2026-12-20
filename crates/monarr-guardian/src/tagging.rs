@@ -1,5 +1,5 @@
 use crate::share_limits::{
-    self, evaluate_share_limit_for_transfer, has_protected_tag_or_category,
+    self, evaluate_share_limit_for_transfer_with_inodes, has_protected_tag_or_category,
     matches_unregistered_status, resolve_tracker_policy, CleanupDisposition,
 };
 use crate::store::{AutomationRuleRecord, GuardianRuleSet, GuardianStore, ProtectedInodeContext};
@@ -522,7 +522,11 @@ impl TransferAutomation {
             || rules
                 .automation_rules
                 .iter()
-                .any(|r| r.enabled && r.rule_kind.eq_ignore_ascii_case("no_hardlinks"));
+                .any(|r| r.enabled && r.rule_kind.eq_ignore_ascii_case("no_hardlinks"))
+            || rules
+                .share_limit_rules
+                .iter()
+                .any(|r| r.enabled && r.cleanup);
         if needs_nohl_hydration || cfg.exhaustive_client_audit {
             let mut bulk_hydrated_trackers: std::collections::HashSet<(String, String)> =
                 std::collections::HashSet::new();
@@ -618,6 +622,8 @@ impl TransferAutomation {
         }
 
         let inode_ctx = self.store.load_protected_inode_context().await?;
+        let lib_paths: Vec<std::path::PathBuf> = inode_ctx.library_paths.iter().cloned().collect();
+        let lib_inodes: Vec<(u64, u64)> = inode_ctx.library_inodes.iter().copied().collect();
 
         let mut disabled_default_share_limits = false;
         let mut halted_by_fence = false;
@@ -669,7 +675,7 @@ impl TransferAutomation {
                 stalled_threshold_secs,
                 now,
             );
-            let sl_eval = evaluate_share_limit_for_transfer(
+            let sl_eval = evaluate_share_limit_for_transfer_with_inodes(
                 t,
                 &tag_plan.effective_tags,
                 cfg,
@@ -677,6 +683,7 @@ impl TransferAutomation {
                 mutation_policy,
                 dry_run,
                 now,
+                Some(&inode_ctx),
             );
 
             let has_tag_or_cat = !tag_plan.add_tags.is_empty()
@@ -781,7 +788,10 @@ impl TransferAutomation {
                     };
                     let mut ctx =
                         share_limits::TransferSafetyContext::for_guardian(cfg, rules, now);
+                    ctx.instance_id = (!t.instance_id.is_empty()).then(|| t.instance_id.clone());
                     ctx.delete_policy = Some(del_policy);
+                    ctx.library_owned_paths = lib_paths.clone();
+                    ctx.library_owned_inodes = lib_inodes.clone();
                     let (decision, _, _) =
                         share_limits::evaluate_transfer_decision_with_context(t, &ctx, now);
                     match remove_transfer_with_guardian_evidence(
@@ -2707,5 +2717,235 @@ mod tests {
 
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn auto025_hydrates_files_and_protects_library_owned_inodes_for_share_limit_cleanup() {
+        use async_trait::async_trait;
+        use monarr_core::config::ExternalClientsConfig;
+        use monarr_core::TransferFile;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct UnhydratedBackend {
+            listed: std::sync::RwLock<Option<TransferInfo>>,
+            snapshot: TransferInfo,
+            hydrated_files: Vec<monarr_core::TransferFile>,
+            hydrate_called: AtomicBool,
+            removed_delete_files: std::sync::Mutex<Vec<(String, bool)>>,
+            tune_calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl TransferBackend for UnhydratedBackend {
+            fn kind(&self) -> TransferBackendKind {
+                TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                "auto025-qbit"
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(self.listed.read().unwrap().iter().cloned().collect())
+            }
+            async fn hydrate_transfer_details(&self, transfers: &mut [TransferInfo]) -> Result<()> {
+                self.hydrate_called.store(true, Ordering::SeqCst);
+                for t in transfers {
+                    if t.info_hash == self.snapshot.info_hash {
+                        t.files = self.hydrated_files.clone();
+                    }
+                }
+                Ok(())
+            }
+            async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
+                if let Some(cur) = self.listed.read().unwrap().as_ref() {
+                    if info_hash.eq_ignore_ascii_case(&cur.info_hash) {
+                        let mut full = cur.clone();
+                        full.files = self.hydrated_files.clone();
+                        return Ok(Some(full));
+                    }
+                }
+                Ok(None)
+            }
+            async fn add_transfer(
+                &self,
+                _req: monarr_core::AddTransferRequest,
+            ) -> Result<TransferInfo> {
+                unreachable!()
+            }
+            async fn control_transfer(
+                &self,
+                info_hash: &str,
+                action: monarr_core::TransferAction,
+                delete_policy: DeletePolicy,
+            ) -> Result<()> {
+                if action == monarr_core::TransferAction::Remove {
+                    self.removed_delete_files.lock().unwrap().push((
+                        info_hash.to_string(),
+                        delete_policy == DeletePolicy::ForceDelete,
+                    ));
+                    *self.listed.write().unwrap() = None;
+                }
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn tune_transfer(
+                &self,
+                _info_hash: &str,
+                patch: &monarr_core::TransferTuningPatch,
+            ) -> Result<()> {
+                self.tune_calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(cur) = self.listed.write().unwrap().as_mut() {
+                    if let Some(rl) = patch.ratio_limit {
+                        cur.ratio_limit = Some(rl);
+                    }
+                    if let Some(st) = patch.seeding_time_limit_mins {
+                        cur.seeding_time_limit_mins = Some(st);
+                    }
+                    if let Some(ref act) = patch.share_limit_action {
+                        cur.share_limit_action = Some(act.clone());
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let now = Utc::now();
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let lib_file = root.join("lib-owned.mkv");
+        std::fs::write(&lib_file, b"library-payload").unwrap();
+
+        let db = monarr_db::Database::open_in_memory().unwrap();
+        let lib_path_str = lib_file.to_string_lossy().into_owned();
+        let root_str = root.to_string_lossy().into_owned();
+        db.with_conn(move |conn| {
+            conn.execute_batch(&format!(
+                "INSERT INTO catalog_items(id,kind,title,root_path,created_at,updated_at)
+                 VALUES ('mv-25','movie','Owned','{root_str}','now','now');
+                 INSERT INTO media_files(id,catalog_item_id,path,size_bytes,source_info_hash,imported_at)
+                 VALUES ('mf-25','mv-25','{lib_path_str}',15,'auto025-hash','now');"
+            ))
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+
+        let mut listed = sample_transfer(None, 240, now);
+        listed.id = "auto025-hash".into();
+        listed.info_hash = "auto025-hash".into();
+        listed.instance_id = "auto025-qbit".into();
+        listed.is_private = false;
+        listed.ratio = 2.0;
+        listed.save_path = root.clone();
+        listed.files.clear();
+        listed.has_tracker_error = Some(false);
+        listed.has_tracker_warning = Some(false);
+        listed.has_other_announce_error = Some(false);
+        db.upsert_transfer(&listed).await.unwrap();
+
+        let backend = Arc::new(UnhydratedBackend {
+            listed: std::sync::RwLock::new(Some(listed.clone())),
+            snapshot: listed,
+            hydrated_files: vec![TransferFile {
+                path: lib_file.clone(),
+                size_bytes: 15,
+                progress: 1.0,
+                ..Default::default()
+            }],
+            hydrate_called: AtomicBool::new(false),
+            removed_delete_files: std::sync::Mutex::new(Vec::new()),
+            tune_calls: AtomicUsize::new(0),
+        });
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+
+        let mut rules = GuardianRuleSet::default();
+        rules
+            .share_limit_rules
+            .push(crate::store::ShareLimitRuleRecord {
+                id: "sl-25".into(),
+                name: "Cleanup25".into(),
+                priority: 1,
+                enabled: true,
+                include_categories: vec![],
+                exclude_categories: vec![],
+                include_all_tags: vec![],
+                include_any_tags: vec![],
+                exclude_tags: vec![],
+                tracker_domains: vec![],
+                max_ratio: Some(1.0),
+                max_seeding_time_mins: Some(60),
+                max_inactive_time_mins: None,
+                min_seeding_time_mins: 0,
+                limit_upload_speed_kib: None,
+                cleanup: true,
+                delete_hardlinked: false,
+                resume_torrent_after_change: false,
+                add_group_to_tag: false,
+                updated_at: now,
+            });
+
+        let cfg = GuardianConfig {
+            dry_run: false,
+            lock_dry_run: false,
+            tag_nohardlinks_enabled: false,
+            disable_qbt_default_share_limits: false,
+            ..Default::default()
+        };
+        let mut_policy = MutationPolicy {
+            lock_runtime_mutations: false,
+            allow_tv_in_shadow: true,
+            allow_movies_in_shadow: true,
+        };
+        let store = GuardianStore::new(db);
+        let inode_ctx = store.load_protected_inode_context().await.unwrap();
+        let auto = TransferAutomation::new(store, router, EventBus::default());
+        let rep = auto
+            .run_pass(&cfg, &rules, &mut_policy, Some(false))
+            .await
+            .unwrap();
+        assert!(
+            backend.hydrate_called.load(Ordering::SeqCst),
+            "files must be hydrated when share-limit cleanup is enabled even if tag_nohardlinks_enabled=false"
+        );
+        assert_eq!(rep.diffs.len(), 1);
+        assert_eq!(
+            rep.diffs[0].cleanup_action, None,
+            "library-owned nlink==1 file must be protected with zero cleanup removals"
+        );
+        assert!(
+            backend.removed_delete_files.lock().unwrap().is_empty(),
+            "library-owned transfer must not be removed"
+        );
+        assert!(lib_file.exists());
+
+        // Also assert evaluate_share_limit_for_transfer_with_inodes and library_owned directly.
+        let mut full = backend.snapshot.clone();
+        full.files = backend.hydrated_files.clone();
+        let direct = share_limits::evaluate_share_limit_for_transfer_with_inodes(
+            &full,
+            &[],
+            &cfg,
+            &rules,
+            &mut_policy,
+            false,
+            now,
+            Some(&inode_ctx),
+        );
+        assert_eq!(direct.cleanup_disposition, CleanupDisposition::None);
+        assert!(
+            direct
+                .cleanup_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("library") || r.contains("protected")),
+            "unexpected cleanup_reason: {:?}",
+            direct.cleanup_reason
+        );
+        let mut ctx = share_limits::TransferSafetyContext::for_guardian(&cfg, &rules, now);
+        ctx.library_owned_paths = inode_ctx.library_paths.iter().cloned().collect();
+        ctx.library_owned_inodes = inode_ctx.library_inodes.iter().copied().collect();
+        let (decision, _, _) =
+            share_limits::evaluate_transfer_decision_with_context(&full, &ctx, now);
+        assert!(decision.facts.files[0].library_owned);
     }
 }

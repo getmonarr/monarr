@@ -1024,8 +1024,23 @@ pub async fn find_inodes_by_size_range(
     .await
 }
 
+fn escape_like_prefix(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Bounded keyset-like directory/file discovery over `inode_index` for data-based search.
-/// Never holds the SQLite lock across filesystem I/O and caps fetched rows per page.
+/// Filters configured `roots` in SQL before applying `LIMIT`, never holds the SQLite lock
+/// across filesystem I/O, and caps scanned rows per page.
 pub async fn list_data_dirs_from_inodes(
     db: &Database,
     roots: &[PathBuf],
@@ -1033,32 +1048,55 @@ pub async fn list_data_dirs_from_inodes(
     limit: usize,
     offset: usize,
 ) -> Result<Vec<DataSearchTarget>> {
+    use monarr_db::rusqlite::types::Value as SqlValue;
+
     let min_sz = min_size_bytes.min(i64::MAX as u64) as i64;
-    let raw_limit = (limit.clamp(1, 200) * 6) as i64;
-    let raw_offset = (offset * 4) as i64;
+    let target_limit = limit.clamp(1, 200);
     let roots_owned: Vec<PathBuf> = roots.to_vec();
+    let max_scanned_rows: i64 = 5000;
+    let page_size: i64 = 250;
+    let start_offset: i64 = (offset as i64).saturating_mul(4);
 
     db.with_conn(move |conn| {
-        let mut stmt = conn
-            .prepare(
-                "SELECT path, dev, ino, size_bytes, modified_at
-                 FROM inode_index
-                 WHERE size_bytes >= ?1
-                 ORDER BY modified_at DESC
-                 LIMIT ?2 OFFSET ?3",
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![min_sz, raw_limit, raw_offset], |row| {
-                Ok((
-                    PathBuf::from(row.get::<_, String>(0)?),
-                    row.get::<_, i64>(1)?.max(0) as u64,
-                    row.get::<_, i64>(2)?.max(0) as u64,
-                    row.get::<_, i64>(3)?.max(0) as u64,
-                    parse_rfc3339_utc(&row.get::<_, String>(4)?),
-                ))
-            })
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let mut sql = String::from(
+            "SELECT path, dev, ino, size_bytes, modified_at
+             FROM inode_index
+             WHERE size_bytes >= ?1",
+        );
+        let mut base_params: Vec<SqlValue> = vec![SqlValue::Integer(min_sz)];
+        if !roots_owned.is_empty() {
+            sql.push_str(" AND (");
+            for (idx, root) in roots_owned.iter().enumerate() {
+                if idx > 0 {
+                    sql.push_str(" OR ");
+                }
+                let root_str = root.to_string_lossy();
+                let trimmed = root_str.trim_end_matches(['/', '\\']);
+                let sep = if root_str.contains('\\') && !root_str.contains('/') {
+                    '\\'
+                } else {
+                    '/'
+                };
+                let prefix = if trimmed.is_empty() {
+                    format!("{}%", escape_like_prefix(&sep.to_string()))
+                } else {
+                    format!("{}{sep}%", escape_like_prefix(trimmed))
+                };
+                let eq_idx = base_params.len() + 1;
+                let like_idx = base_params.len() + 2;
+                sql.push_str(&format!(
+                    "path = ?{eq_idx} OR path LIKE ?{like_idx} ESCAPE '\\'"
+                ));
+                base_params.push(SqlValue::Text(root_str.into_owned()));
+                base_params.push(SqlValue::Text(prefix));
+            }
+            sql.push(')');
+        }
+        let lim_idx = base_params.len() + 1;
+        let off_idx = base_params.len() + 2;
+        sql.push_str(&format!(
+            " ORDER BY modified_at DESC LIMIT ?{lim_idx} OFFSET ?{off_idx}"
+        ));
 
         struct DirGroup {
             total_size: u64,
@@ -1069,44 +1107,74 @@ pub async fn list_data_dirs_from_inodes(
             ino: u64,
         }
         let mut grouped: BTreeMap<PathBuf, DirGroup> = BTreeMap::new();
-        for r in rows {
-            let (path, dev, ino, size_bytes, modified_at) =
-                r.map_err(|e| MonarrError::Database(e.to_string()))?;
-            if !roots_owned.is_empty() && !roots_owned.iter().any(|root| path.starts_with(root)) {
-                continue;
-            }
-            let parent = path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| path.clone());
-            // Keep parent dir as grouping key unless parent IS one of the configured roots directly.
-            let group_key = if roots_owned.iter().any(|r| r == &parent) {
-                path.clone()
-            } else {
-                parent
-            };
-            grouped
-                .entry(group_key)
-                .and_modify(|entry| {
-                    entry.total_size = entry.total_size.saturating_add(size_bytes);
-                    if modified_at > entry.modified_at {
-                        entry.modified_at = modified_at;
-                    }
-                    entry.count += 1;
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        let mut cursor = start_offset;
+        let mut scanned: i64 = 0;
+        while grouped.len() < target_limit && scanned < max_scanned_rows {
+            let mut page_params = base_params.clone();
+            page_params.push(SqlValue::Integer(page_size));
+            page_params.push(SqlValue::Integer(cursor));
+            let rows = stmt
+                .query_map(monarr_db::rusqlite::params_from_iter(page_params), |row| {
+                    Ok((
+                        PathBuf::from(row.get::<_, String>(0)?),
+                        row.get::<_, i64>(1)?.max(0) as u64,
+                        row.get::<_, i64>(2)?.max(0) as u64,
+                        row.get::<_, i64>(3)?.max(0) as u64,
+                        parse_rfc3339_utc(&row.get::<_, String>(4)?),
+                    ))
                 })
-                .or_insert(DirGroup {
-                    total_size: size_bytes,
-                    modified_at,
-                    count: 1,
-                    first_file: path,
-                    dev,
-                    ino,
-                });
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut fetched = 0i64;
+            for r in rows {
+                fetched += 1;
+                let (path, dev, ino, size_bytes, modified_at) =
+                    r.map_err(|e| MonarrError::Database(e.to_string()))?;
+                if !roots_owned.is_empty() && !roots_owned.iter().any(|root| path.starts_with(root))
+                {
+                    continue;
+                }
+                let parent = path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| path.clone());
+                // Keep parent dir as grouping key unless parent IS one of the configured roots directly.
+                let group_key = if roots_owned.iter().any(|r| r == &parent) {
+                    path.clone()
+                } else {
+                    parent
+                };
+                grouped
+                    .entry(group_key)
+                    .and_modify(|entry| {
+                        entry.total_size = entry.total_size.saturating_add(size_bytes);
+                        if modified_at > entry.modified_at {
+                            entry.modified_at = modified_at;
+                        }
+                        entry.count += 1;
+                    })
+                    .or_insert(DirGroup {
+                        total_size: size_bytes,
+                        modified_at,
+                        count: 1,
+                        first_file: path,
+                        dev,
+                        ino,
+                    });
+            }
+            scanned += fetched;
+            cursor += fetched;
+            if fetched < page_size {
+                break;
+            }
         }
 
-        let mut out = Vec::with_capacity(limit.min(grouped.len()));
+        let mut out = Vec::with_capacity(target_limit.min(grouped.len()));
         for (group_path, g) in grouped {
-            if out.len() >= limit {
+            if out.len() >= target_limit {
                 break;
             }
             let is_dir = g.count > 1 || group_path != g.first_file;
@@ -1130,6 +1198,44 @@ pub async fn list_data_dirs_from_inodes(
                 size_bytes: g.total_size,
                 modified_at: g.modified_at,
             });
+        }
+        Ok(out)
+    })
+    .await
+}
+
+pub(crate) async fn list_data_dir_candidates_for_prefetch(
+    db: &Database,
+    min_size: u64,
+    max_size: u64,
+    limit: usize,
+) -> Result<Vec<(String, u64)>> {
+    let lo = min_size.min(i64::MAX as u64) as i64;
+    let hi = max_size.min(i64::MAX as u64) as i64;
+    let lim = limit.clamp(1, 200) as i64;
+    db.with_conn(move |conn| {
+        let mut stmt = conn
+            .prepare(
+                "SELECT display_name, size_bytes
+                 FROM crossseed_search_state
+                 WHERE subject_kind = 'data_dir'
+                   AND (size_bytes BETWEEN ?1 AND ?2 OR ?3 = 1)
+                 ORDER BY first_seen_at DESC
+                 LIMIT ?4",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let include_all = i64::from(min_size == 0 && max_size == u64::MAX);
+        let rows = stmt
+            .query_map(params![lo, hi, include_all, lim], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?.max(0) as u64,
+                ))
+            })
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
         }
         Ok(out)
     })

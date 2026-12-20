@@ -335,12 +335,14 @@ impl CompiledFilter {
                 tracker_filters.push(trimmed);
             }
         }
-        if !tracker_filters.is_empty()
-            && !tracker_filters
+        if !tracker_filters.is_empty() {
+            let ann_key = crate::irc_resolve::normalize_tracker_key(&announce.tracker);
+            if !tracker_filters
                 .iter()
-                .any(|t| announce.tracker.eq_ignore_ascii_case(t))
-        {
-            return Err("tracker_mismatch");
+                .any(|t| crate::irc_resolve::normalize_tracker_key(t) == ann_key)
+            {
+                return Err("tracker_mismatch");
+            }
         }
 
         // Freeleech & percent
@@ -606,10 +608,10 @@ fn check_list_attr(
         }
     }
     let low_title = title.to_ascii_lowercase();
-    if wanted
-        .iter()
-        .any(|w| !w.trim().is_empty() && low_title.contains(&w.trim().to_ascii_lowercase()))
-    {
+    if wanted.iter().any(|w| {
+        let token = w.trim().to_ascii_lowercase();
+        !token.is_empty() && crate::definitions::contains_delimited_token(&low_title, &token)
+    }) {
         return Ok(());
     }
     Err(err_code)
@@ -721,6 +723,55 @@ impl FilterRateLimiter {
         Ok(())
     }
 
+    pub(crate) fn check_and_record_at(
+        &mut self,
+        filter_id: &str,
+        hourly: Option<u32>,
+        daily: Option<u32>,
+        weekly: Option<u32>,
+        now: DateTime<Utc>,
+    ) -> std::result::Result<(), &'static str> {
+        let week_cutoff = now - ChronoDuration::days(7);
+        let day_cutoff = now - ChronoDuration::days(1);
+        let hour_cutoff = now - ChronoDuration::hours(1);
+
+        let q = self.windows.entry(filter_id.to_string()).or_default();
+        while q.front().is_some_and(|t| *t < week_cutoff) {
+            q.pop_front();
+        }
+        if let Some(h_cap) = hourly {
+            let count = q.iter().filter(|t| **t >= hour_cutoff).count();
+            if count >= h_cap as usize {
+                return Err("rate_limit_hourly");
+            }
+        }
+        if let Some(d_cap) = daily {
+            let count = q.iter().filter(|t| **t >= day_cutoff).count();
+            if count >= d_cap as usize {
+                return Err("rate_limit_daily");
+            }
+        }
+        if let Some(w_cap) = weekly {
+            if q.len() >= w_cap as usize {
+                return Err("rate_limit_weekly");
+            }
+        }
+
+        if q.len() >= MAX_RATE_TIMESTAMPS_PER_FILTER {
+            q.pop_front();
+        }
+        q.push_back(now);
+        Ok(())
+    }
+
+    pub(crate) fn remove_at(&mut self, filter_id: &str, at: DateTime<Utc>) {
+        if let Some(q) = self.windows.get_mut(filter_id) {
+            if let Some(pos) = q.iter().rposition(|t| *t == at) {
+                q.remove(pos);
+            }
+        }
+    }
+
     pub(crate) fn record_at(&mut self, filter_id: &str, at: DateTime<Utc>) {
         let now = Utc::now();
         let week_cutoff = now - ChronoDuration::days(7);
@@ -805,6 +856,21 @@ impl DuplicateAnnounceCache {
         self.insert_if_newer(keys.title, recorded_at);
     }
 
+    pub(crate) fn remove_if_at(&mut self, keys: &AnnounceKeys, recorded_at: DateTime<Utc>) {
+        if let Some(ref hash) = keys.hash {
+            if self.seen.peek(hash).is_some_and(|ts| *ts == recorded_at) {
+                self.seen.remove(hash);
+            }
+        }
+        if self
+            .seen
+            .peek(&keys.title)
+            .is_some_and(|ts| *ts == recorded_at)
+        {
+            self.seen.remove(&keys.title);
+        }
+    }
+
     fn insert_if_newer(&mut self, key: String, recorded_at: DateTime<Utc>) {
         if self
             .seen
@@ -821,6 +887,7 @@ pub(crate) fn dedup_cutoff(now: DateTime<Utc>, window_hours: u32) -> DateTime<Ut
         .unwrap_or(DateTime::<Utc>::MIN_UTC)
 }
 
+#[derive(Debug, Clone)]
 pub(crate) struct AnnounceKeys {
     title: String,
     hash: Option<String>,
@@ -897,4 +964,44 @@ pub fn matches_btn_extended_filter(announce: &IrcAnnounce, filter: &BtnExtendedF
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto020_filter_normalizes_tracker_alias_and_anchors_list_attr_tokens() {
+        let filter = CompiledFilter::compile(AutobrrFilterConfig {
+            name: "btn-avi".into(),
+            enabled: true,
+            trackers: vec!["btn".into()],
+            containers: vec!["avi".into()],
+            ..Default::default()
+        })
+        .unwrap();
+
+        let gravity_mkv = IrcAnnounce {
+            tracker: "landof.tv".into(),
+            title: "Gravity.S01E01.1080p.WEB-DL.H.264-GRP".into(),
+            download_url: "irc://btn/torrent/1".into(),
+            size_bytes: 1_000,
+            is_freeleech: true,
+            metadata: Some(AnnounceMetadata {
+                container: Some("MKV".into()),
+                ..Default::default()
+            }),
+        };
+        assert_eq!(filter.matches(&gravity_mkv), Err("container_mismatch"));
+
+        let avi_btn = IrcAnnounce {
+            tracker: "broadcasthe.net".into(),
+            title: "Show.S01E01.XviD.AVI-GRP".into(),
+            download_url: "irc://btn/torrent/2".into(),
+            size_bytes: 1_000,
+            is_freeleech: true,
+            metadata: None,
+        };
+        assert_eq!(filter.matches(&avi_btn), Ok(()));
+    }
 }

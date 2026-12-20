@@ -47,6 +47,20 @@ fn is_season_pack_transfer(transfer: &TransferInfo) -> bool {
     parsed.is_season_pack
 }
 
+pub(crate) fn is_season_pack_meta(meta: &TorrentMetainfo) -> bool {
+    if !meta.is_single_file && meta.files.len() > 1 {
+        return true;
+    }
+    let lower = meta.name.to_ascii_lowercase();
+    if lower.contains("season")
+        || lower.contains("complete.series")
+        || lower.contains("complete series")
+    {
+        return true;
+    }
+    monarr_scoring::parse_release(&meta.name).is_season_pack
+}
+
 fn has_protected_tag(transfer: &TransferInfo) -> Option<String> {
     const PROTECTED_TAGS: &[&str] = &[
         "keep",
@@ -169,7 +183,7 @@ fn trackers_compatible(pack_tracker: Option<&str>, ep_tracker: Option<&str>) -> 
         pack_tracker.map(str::trim).filter(|s| !s.is_empty()),
         ep_tracker.map(str::trim).filter(|s| !s.is_empty()),
     ) {
-        (Some(p), Some(e)) => p.eq_ignore_ascii_case(e),
+        (Some(p), Some(e)) => crate::same_tracker_domain(p, e),
         _ => true,
     }
 }
@@ -290,7 +304,39 @@ pub async fn execute_season_pack_migration(
     safety_eval: Option<&Arc<dyn TransferSafetyEvaluator>>,
     dry_run: bool,
 ) -> Result<SeasonPackMigrationPlan> {
-    let active = transfers.list_transfers().await?;
+    let mut active = transfers.list_transfers().await?;
+    let pack_tracker = pack_meta.tracker_domain();
+    let pack_hash = pack_meta.info_hash_v1_hex.trim().to_ascii_lowercase();
+    for t in &mut active {
+        let hash_low = t.info_hash.trim().to_ascii_lowercase();
+        if !t.files.is_empty()
+            || hash_low.is_empty()
+            || hash_low == pack_hash
+            || t.progress < 0.9999
+            || !trackers_compatible(pack_tracker.as_deref(), t.tracker_domain.as_deref())
+            || (pack_meta.total_size > 0 && t.total_bytes > pack_meta.total_size)
+        {
+            continue;
+        }
+        if let Ok(Some(full)) = transfers.get_transfer(&t.info_hash).await {
+            if !full.files.is_empty() {
+                *t = full;
+                continue;
+            }
+        }
+        if !t.instance_id.trim().is_empty() {
+            if let Some(backend) = transfers.backend_for_instance(&t.instance_id).await {
+                let mut single = vec![t.clone()];
+                if backend.hydrate_transfer_details(&mut single).await.is_ok() {
+                    if let Some(hydrated) = single.into_iter().next() {
+                        if !hydrated.files.is_empty() {
+                            *t = hydrated;
+                        }
+                    }
+                }
+            }
+        }
+    }
     let now = Utc::now();
     let mut plan = plan_season_pack_migration_with_safety(&active, pack_meta, now, |t, ts| {
         if let Some(eval) = safety_eval {

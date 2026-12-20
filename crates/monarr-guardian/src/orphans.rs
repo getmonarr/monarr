@@ -513,15 +513,62 @@ impl OrphanManager {
         mutation_policy: &MutationPolicy,
         dry_run_override: Option<bool>,
     ) -> bool {
+        let any_kind_allowed = [
+            MediaKind::Tv,
+            MediaKind::Movie,
+            MediaKind::Music,
+            MediaKind::Book,
+            MediaKind::Comic,
+            MediaKind::Manga,
+        ]
+        .into_iter()
+        .any(|kind| mutation_policy.allows_destructive_delete(kind, true));
         if cfg.general_cleanup_locked()
             || mutation_policy.lock_runtime_mutations
-            || !mutation_policy.allows_destructive_delete(MediaKind::Tv, true)
+            || !any_kind_allowed
         {
             return true;
         }
         // Omitted dry_run defaults to preview (`true`) across Guardian unless explicitly applied.
         let _ = cfg.dry_run;
         dry_run_override.unwrap_or(true)
+    }
+
+    pub(crate) fn infer_orphan_media_kind(path: &Path) -> MediaKind {
+        for component in path.components() {
+            let s = component.as_os_str().to_string_lossy().to_ascii_lowercase();
+            if s.contains("movie") || s.contains("radarr") {
+                return MediaKind::Movie;
+            }
+            if s.contains("music") || s.contains("lidarr") {
+                return MediaKind::Music;
+            }
+            if s.contains("book") || s.contains("readarr") || s.contains("audiobook") {
+                return MediaKind::Book;
+            }
+            if s.contains("comic") {
+                return MediaKind::Comic;
+            }
+            if s.contains("manga") {
+                return MediaKind::Manga;
+            }
+        }
+        MediaKind::Tv
+    }
+
+    pub(crate) fn resolve_stage_same_mount_with(
+        recycle_root: &Path,
+        dev_now: u64,
+        dev_of: impl Fn(&Path) -> Option<u64>,
+    ) -> bool {
+        dev_of(recycle_root)
+            .or_else(|| {
+                recycle_root
+                    .ancestors()
+                    .find(|p| !p.as_os_str().is_empty() && p.exists())
+                    .and_then(dev_of)
+            })
+            .is_some_and(|sdev| sdev == dev_now)
     }
 
     async fn fetch_hydrated_transfers_checked(&self) -> Result<(Vec<TransferInfo>, bool)> {
@@ -904,6 +951,24 @@ impl OrphanManager {
                     ));
                     continue;
                 };
+                let grace = ChronoDuration::hours(i64::from(cfg.orphan_grace_hours));
+                if grace > ChronoDuration::zero() && (now - rec.first_seen_at) < grace {
+                    skipped.push(format!(
+                        "{}: within orphan grace window ({}h)",
+                        rec.original_path.display(),
+                        cfg.orphan_grace_hours
+                    ));
+                    continue;
+                }
+                let orphan_kind = Self::infer_orphan_media_kind(&rec.original_path);
+                if !dry_run && !mutation_policy.allows_destructive_delete(orphan_kind, true) {
+                    skipped.push(format!(
+                        "{}: destructive delete disallowed for media kind {:?}",
+                        rec.original_path.display(),
+                        orphan_kind
+                    ));
+                    continue;
+                }
                 if !rec.original_path.exists() {
                     skipped.push(format!("{}: file missing", rec.original_path.display()));
                     continue;
@@ -943,18 +1008,10 @@ impl OrphanManager {
                     .is_some_and(|f| f(&rec.original_path, dev_now, ino_now));
                 let file_id = StorageEngine::inspect_file(&rec.original_path);
                 let own = stat_ownership_and_dev(&rec.original_path);
-                let stage_same_mount = if recycle_root.exists() || !dry_run {
-                    stat_ownership_and_dev(&recycle_root)
-                        .or_else(|| {
-                            recycle_root
-                                .ancestors()
-                                .find(|p| !p.as_os_str().is_empty() && p.exists())
-                                .and_then(stat_ownership_and_dev)
-                        })
-                        .is_some_and(|(sdev, _, _, _)| sdev == dev_now)
-                } else {
-                    true
-                };
+                let stage_same_mount =
+                    Self::resolve_stage_same_mount_with(&recycle_root, dev_now, |p| {
+                        stat_ownership_and_dev(p).map(|(sdev, _, _, _)| sdev)
+                    });
 
                 let facts = SafetyEvidenceFacts {
                     instance_id: Some("orphan".into()),
@@ -2328,6 +2385,194 @@ mod tests {
                 .unwrap()
                 .state,
             "staged"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto027_upsert_orphan_preserves_staged_identity_and_resets_restored_first_seen() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let orig = root.join("dup.mkv");
+        let recycle = root.join(".recycle");
+        std::fs::write(&orig, b"payload-a").unwrap();
+        let id_a = StorageEngine::inspect_file(&orig).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let store = GuardianStore::new(db);
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let mgr = OrphanManager::new(store.clone(), router, vec![root.clone()]);
+        let past = Utc::now() - ChronoDuration::hours(48);
+        store
+            .upsert_orphan_detected_batch(&[OrphanRecycleRecord {
+                id: "orp-a".into(),
+                original_path: orig.clone(),
+                staged_path: None,
+                dev: id_a.dev,
+                ino: id_a.ino,
+                size_bytes: id_a.size_bytes,
+                nlink_at_scan: 1,
+                state: "detected".into(),
+                first_seen_at: past,
+                staged_at: None,
+                purge_after: None,
+                updated_at: past,
+            }])
+            .await
+            .unwrap();
+
+        let cfg = GuardianConfig {
+            orphan_grace_hours: 0,
+            orphan_recycle_dir: Some(recycle.clone()),
+            ..Default::default()
+        };
+        let live_policy = MutationPolicy {
+            lock_runtime_mutations: false,
+            allow_tv_in_shadow: true,
+            allow_movies_in_shadow: true,
+        };
+        let mut active = sample_transfer(vec![], 10);
+        let dummy = root.join("active.mkv");
+        std::fs::write(&dummy, b"0123456789").unwrap();
+        active.files.push(TransferFile {
+            path: dummy,
+            size_bytes: 10,
+            progress: 1.0,
+            ..Default::default()
+        });
+
+        let staged = mgr
+            .stage_orphans_with_transfers_to_recycle(
+                &cfg,
+                &live_policy,
+                std::slice::from_ref(&active),
+                true,
+                Some(&["orp-a".to_string()]),
+                Some(false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(staged.staged.len(), 1);
+
+        // Recreate a new orphan B at the exact same original path and upsert it.
+        std::fs::write(&orig, b"payload-b-longer").unwrap();
+        let id_b = StorageEngine::inspect_file(&orig).unwrap();
+        assert_ne!(id_a.ino, id_b.ino);
+        store
+            .upsert_orphan_detected_batch(&[OrphanRecycleRecord {
+                id: "orp-b".into(),
+                original_path: orig.clone(),
+                staged_path: None,
+                dev: id_b.dev,
+                ino: id_b.ino,
+                size_bytes: id_b.size_bytes,
+                nlink_at_scan: 2,
+                state: "detected".into(),
+                first_seen_at: Utc::now(),
+                staged_at: None,
+                purge_after: None,
+                updated_at: Utc::now(),
+            }])
+            .await
+            .unwrap();
+        let rec_staged = store.get_orphan_recycle("orp-a").await.unwrap().unwrap();
+        assert_eq!(rec_staged.state, "staged");
+        assert_eq!(rec_staged.dev, id_a.dev);
+        assert_eq!(rec_staged.ino, id_a.ino);
+        assert_eq!(rec_staged.size_bytes, id_a.size_bytes);
+        assert_eq!(rec_staged.nlink_at_scan, 1);
+
+        // Remove B so A can be restored via receipt; verify restore succeeds using preserved dev/ino.
+        std::fs::remove_file(&orig).unwrap();
+        let restored = mgr
+            .restore_orphan("orp-a", &cfg, &live_policy)
+            .await
+            .unwrap();
+        assert_eq!(restored.state, "restored");
+
+        // Re-detecting a restored orphan resets first_seen_at so 24h grace prevents immediate re-stage.
+        let redetect_at = Utc::now();
+        store
+            .upsert_orphan_detected_batch(&[OrphanRecycleRecord {
+                id: "orp-a".into(),
+                original_path: orig.clone(),
+                staged_path: None,
+                dev: id_a.dev,
+                ino: id_a.ino,
+                size_bytes: id_a.size_bytes,
+                nlink_at_scan: 1,
+                state: "detected".into(),
+                first_seen_at: redetect_at,
+                staged_at: None,
+                purge_after: None,
+                updated_at: redetect_at,
+            }])
+            .await
+            .unwrap();
+        let rec_redetected = store.get_orphan_recycle("orp-a").await.unwrap().unwrap();
+        assert_eq!(rec_redetected.state, "detected");
+        assert!(
+            (rec_redetected.first_seen_at - redetect_at)
+                .num_seconds()
+                .abs()
+                < 2
+        );
+
+        let grace_cfg = GuardianConfig {
+            orphan_grace_hours: 24,
+            orphan_recycle_dir: Some(recycle),
+            ..Default::default()
+        };
+        let blocked = mgr
+            .stage_orphans_with_transfers_to_recycle(
+                &grace_cfg,
+                &live_policy,
+                std::slice::from_ref(&active),
+                true,
+                Some(&["orp-a".to_string()]),
+                Some(false),
+            )
+            .await
+            .unwrap();
+        assert!(blocked.staged.is_empty());
+        assert!(orig.exists());
+    }
+
+    #[test]
+    fn auto033_dry_run_resolves_nonexistent_cross_mount_and_multi_kind_policy() {
+        let tmp = tempdir().unwrap();
+        let existing_ancestor = tmp.path().canonicalize().unwrap();
+        let nonexistent_recycle = existing_ancestor.join("missing/nested/recycle");
+        assert!(!nonexistent_recycle.exists());
+        assert!(
+            !OrphanManager::resolve_stage_same_mount_with(&nonexistent_recycle, 42, |p| {
+                if p == existing_ancestor {
+                    Some(99)
+                } else {
+                    None
+                }
+            },),
+            "non-existent cross-mount recycle dir must report stage_same_mount = false"
+        );
+        assert!(OrphanManager::resolve_stage_same_mount_with(
+            &nonexistent_recycle,
+            99,
+            |p| if p == existing_ancestor {
+                Some(99)
+            } else {
+                None
+            },
+        ));
+        assert_eq!(
+            OrphanManager::infer_orphan_media_kind(Path::new("/data/movies/Film.mkv")),
+            MediaKind::Movie
+        );
+        assert_eq!(
+            OrphanManager::infer_orphan_media_kind(Path::new("/data/music/Track.flac")),
+            MediaKind::Music
+        );
+        assert_eq!(
+            OrphanManager::infer_orphan_media_kind(Path::new("/data/books/Book.epub")),
+            MediaKind::Book
         );
     }
 }

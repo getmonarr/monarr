@@ -4,7 +4,10 @@ use monarr_core::irc_locator::{
     AnnounceDownloadResolver, BtnTorrentIdResolver, IrcAnnounceLocator, ResolvedDownloadSpec,
     ResolvedTorrentBytes,
 };
-use monarr_core::policy::assert_safe_btn_download_url;
+use monarr_core::policy::{
+    assert_safe_btn_download_url, host_matches_domain, is_immutable_btn_tracker_domain,
+    is_immutable_ptp_tracker_domain,
+};
 use monarr_core::{
     redact_embedded_urls, redact_url_secrets, IndexerSearchIntent, MonarrError, Result,
     SecretString, SecretVault, DEFAULT_MAX_TORRENT_BYTES,
@@ -303,6 +306,7 @@ impl RacerAnnounceResolver {
     }
 
     async fn resolve_btn_via_json_rpc(&self, torrent_id: &str) -> Result<ResolvedDownloadSpec> {
+        let torrent_id = validate_irc_torrent_id(torrent_id)?;
         let api_key = self
             .require_secret(&["btn.api_key"], "BTN JSON-RPC API key")
             .await?;
@@ -395,6 +399,11 @@ impl RacerAnnounceResolver {
         slug: Option<&str>,
     ) -> Result<ResolvedDownloadSpec> {
         let norm = normalize_tracker_key(tracker);
+        let torrent_id = validate_irc_torrent_id(torrent_id)?;
+        let validated_slug = match slug.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => Some(validate_irc_slug(s)?),
+            None => None,
+        };
         match norm.as_str() {
             "btn" => {
                 // (a) Check repeat-snatch ledger first.
@@ -412,6 +421,7 @@ impl RacerAnnounceResolver {
                             ak.expose_secret().trim(),
                             pk.expose_secret().trim()
                         );
+                        assert_safe_btn_download_url(&url)?;
                         return Ok(ResolvedDownloadSpec {
                             indexer_id: Some("btn".to_string()),
                             tracker_key: "btn".to_string(),
@@ -473,7 +483,7 @@ impl RacerAnnounceResolver {
                 let rss_key = self
                     .require_secret(&["bhd.rss_key", "bhd.rsskey"], "BeyondHD RSS Key")
                     .await?;
-                let release_slug = slug.filter(|s| !s.trim().is_empty()).unwrap_or("release");
+                let release_slug = validated_slug.unwrap_or("release");
                 let url = format!(
                     "https://beyond-hd.me/torrent/download/{release_slug}.{torrent_id}.{}",
                     rss_key.expose_secret().trim()
@@ -509,7 +519,7 @@ impl RacerAnnounceResolver {
                         "TorrentLeech RSS Key",
                     )
                     .await?;
-                let release_slug = slug.filter(|s| !s.trim().is_empty()).unwrap_or("release");
+                let release_slug = validated_slug.unwrap_or("release");
                 let url = format!(
                     "https://www.torrentleech.org/rss/download/{torrent_id}/{}/{release_slug}.torrent",
                     rss_key.expose_secret().trim()
@@ -526,7 +536,7 @@ impl RacerAnnounceResolver {
                 let passkey = self
                     .require_secret(&["ipt.passkey", "iptorrents.passkey"], "IPTorrents Passkey")
                     .await?;
-                let release_slug = slug.filter(|s| !s.trim().is_empty()).unwrap_or("release");
+                let release_slug = validated_slug.unwrap_or("release");
                 let url = format!(
                     "https://iptorrents.com/download.php/{torrent_id}/{release_slug}.torrent?torrent_pass={}",
                     passkey.expose_secret().trim()
@@ -615,8 +625,15 @@ impl RacerAnnounceResolver {
                 if let Some(def) = self.definitions.get(other) {
                     if let Some(ref tmpl) = def.def.download_url_template {
                         let rendered = self
-                            .render_download_template(other, tmpl, Some(torrent_id), slug, None)
+                            .render_download_template(
+                                other,
+                                tmpl,
+                                Some(torrent_id),
+                                validated_slug,
+                                None,
+                            )
                             .await?;
+                        assert_safe_btn_download_url(&rendered)?;
                         return Ok(ResolvedDownloadSpec {
                             indexer_id: Some(other.to_string()),
                             tracker_key: other.to_string(),
@@ -644,6 +661,7 @@ impl RacerAnnounceResolver {
                 "BTN requires direct torrent_id or JSON-RPC lookup; raw info_hash download is unsupported without HTML scraping".into(),
             ));
         }
+        let valid_hash = validate_irc_info_hash(info_hash)?;
         if let Some(tmpl_secret) = self
             .read_secret(&format!("{norm}.hash_download_url_template"))
             .await?
@@ -654,9 +672,10 @@ impl RacerAnnounceResolver {
                     tmpl_secret.expose_secret(),
                     None,
                     None,
-                    Some(info_hash),
+                    Some(&valid_hash),
                 )
                 .await?;
+            assert_safe_btn_download_url(&rendered)?;
             return Ok(ResolvedDownloadSpec {
                 indexer_id: Some(norm.clone()),
                 tracker_key: norm,
@@ -669,8 +688,9 @@ impl RacerAnnounceResolver {
             if let Some(ref tmpl) = def.def.download_url_template {
                 if tmpl.contains("{hash}") {
                     let rendered = self
-                        .render_download_template(&norm, tmpl, None, None, Some(info_hash))
+                        .render_download_template(&norm, tmpl, None, None, Some(&valid_hash))
                         .await?;
+                    assert_safe_btn_download_url(&rendered)?;
                     return Ok(ResolvedDownloadSpec {
                         indexer_id: Some(norm.clone()),
                         tracker_key: norm,
@@ -682,7 +702,7 @@ impl RacerAnnounceResolver {
             }
         }
         Err(MonarrError::NotFound(format!(
-            "tracker '{norm}' has no hash download template for info_hash '{info_hash}'"
+            "tracker '{norm}' has no hash download template for info_hash '{valid_hash}'"
         )))
     }
 
@@ -698,15 +718,21 @@ impl RacerAnnounceResolver {
         if out.contains("{id}") {
             let tid =
                 torrent_id.ok_or_else(|| MonarrError::Parse("template requires {id}".into()))?;
+            let tid = validate_irc_torrent_id(tid)?;
             out = out.replace("{id}", tid);
         }
         if out.contains("{slug}") {
-            out = out.replace("{slug}", slug.unwrap_or("release"));
+            let safe_slug = match slug.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(s) => validate_irc_slug(s)?,
+                None => "release",
+            };
+            out = out.replace("{slug}", safe_slug);
         }
         if out.contains("{hash}") {
             let ih =
                 info_hash.ok_or_else(|| MonarrError::Parse("template requires {hash}".into()))?;
-            out = out.replace("{hash}", ih);
+            let valid_ih = validate_irc_info_hash(ih)?;
+            out = out.replace("{hash}", &valid_ih);
         }
         for (placeholder, suffix) in [
             ("{passkey}", "passkey"),
@@ -920,8 +946,79 @@ impl AnnounceDownloadResolver for RacerAnnounceResolver {
     }
 }
 
+fn validate_irc_torrent_id(raw: &str) -> Result<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 20 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(MonarrError::Policy(
+            "invalid IRC torrent_id: expected 1-20 ASCII digits".into(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn validate_irc_slug(raw: &str) -> Result<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(MonarrError::Policy(
+            "invalid IRC slug: expected 1-128 [A-Za-z0-9._-] without path traversal".into(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn validate_irc_info_hash(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 40 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(MonarrError::Policy(
+            "invalid IRC info_hash: expected 40 ASCII hex characters".into(),
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
 pub fn normalize_tracker_key(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
+    let lower = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if is_immutable_btn_tracker_domain(&lower) {
+        return "btn".to_string();
+    }
+    if is_immutable_ptp_tracker_domain(&lower) {
+        return "ptp".to_string();
+    }
+    if host_matches_domain(&lower, "hdbits.org") {
+        return "hdbits".to_string();
+    }
+    if host_matches_domain(&lower, "beyond-hd.me") {
+        return "bhd".to_string();
+    }
+    if host_matches_domain(&lower, "filelist.io") {
+        return "filelist".to_string();
+    }
+    if host_matches_domain(&lower, "torrentleech.org") {
+        return "torrentleech".to_string();
+    }
+    if host_matches_domain(&lower, "iptorrents.com") {
+        return "ipt".to_string();
+    }
+    if host_matches_domain(&lower, "hd-torrents.org") {
+        return "hdt".to_string();
+    }
+    if host_matches_domain(&lower, "redacted.sh") {
+        return "red".to_string();
+    }
+    if host_matches_domain(&lower, "orpheus.network") {
+        return "ops".to_string();
+    }
+    if host_matches_domain(&lower, "animebytes.tv") {
+        return "animebytes".to_string();
+    }
+    match lower.as_str() {
         "broadcasthenet" => "btn".to_string(),
         "passthepopcorn" => "ptp".to_string(),
         "hdb" => "hdbits".to_string(),
@@ -933,6 +1030,25 @@ pub fn normalize_tracker_key(raw: &str) -> String {
         "orpheus" => "ops".to_string(),
         "ab" => "animebytes".to_string(),
         other => other.to_string(),
+    }
+}
+
+/// Map a tracker key or alias (e.g. `"btn"`, `"ptp"`, `"landof.tv"`) to its canonical tracker
+/// domain suitable for `AddTransferRequest.tracker_hint`.
+pub fn canonical_tracker_domain(tracker_key: &str) -> Option<&'static str> {
+    match normalize_tracker_key(tracker_key).as_str() {
+        "btn" => Some("broadcasthe.net"),
+        "ptp" => Some("passthepopcorn.me"),
+        "hdbits" => Some("hdbits.org"),
+        "bhd" => Some("beyond-hd.me"),
+        "filelist" => Some("filelist.io"),
+        "torrentleech" => Some("torrentleech.org"),
+        "ipt" => Some("iptorrents.com"),
+        "hdt" => Some("hd-torrents.org"),
+        "red" => Some("redacted.sh"),
+        "ops" => Some("orpheus.network"),
+        "animebytes" => Some("animebytes.tv"),
+        _ => None,
     }
 }
 
@@ -1210,5 +1326,61 @@ mod tests {
                 "expected Policy error for '{unsafe_btn}', got {err:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn auto006_locator_validation_and_tracker_alias_normalization() {
+        assert_eq!(normalize_tracker_key("broadcasthe.net"), "btn");
+        assert_eq!(normalize_tracker_key("IRC.BROADCASthe.NET."), "btn");
+        assert_eq!(normalize_tracker_key("landof.tv"), "btn");
+        assert_eq!(normalize_tracker_key("tracker.landof.tv:443"), "btn");
+        assert_eq!(normalize_tracker_key("passthepopcorn.me"), "ptp");
+        assert_eq!(normalize_tracker_key("please.passthepopcorn.me"), "ptp");
+        assert_eq!(normalize_tracker_key("hdbits.org"), "hdbits");
+        assert_ne!(normalize_tracker_key("evil-broadcasthe.net"), "btn");
+        assert_eq!(canonical_tracker_domain("btn"), Some("broadcasthe.net"));
+        assert_eq!(
+            canonical_tracker_domain("landof.tv"),
+            Some("broadcasthe.net")
+        );
+        assert_eq!(canonical_tracker_domain("ptp"), Some("passthepopcorn.me"));
+        assert_eq!(canonical_tracker_domain("hdbits"), Some("hdbits.org"));
+
+        let secrets = Arc::new(InMemorySecretProvider::new());
+        secrets.set("btn.authkey", "SECRET_AK");
+        secrets.set("btn.passkey", "SECRET_PK");
+        secrets.set("bhd.rss_key", "SECRET_RSS");
+        let resolver = RacerAnnounceResolver::new(
+            Arc::new(AnnounceSecretCache::new()),
+            HttpClientPool::new().unwrap(),
+        )
+        .with_secret_provider(secrets);
+
+        for bad in [
+            "irc://btn/torrent/123&action=details",
+            "irc://bhd/torrent/123?slug=../../admin",
+            "irc://bhd/torrent/123?slug=.hidden",
+            "irc://hdbits.org/torrent/notdigits",
+            "irc://broadcasthe.net/hash/0123456789abcdef0123456789abcdef01234567",
+            "irc://landof.tv/hash/0123456789abcdef0123456789abcdef01234567",
+            "irc://ptp/hash/not-a-40-hex-hash",
+        ] {
+            let err = resolver
+                .resolve_announced_download_url(bad)
+                .await
+                .expect_err(&format!("expected rejection for '{bad}'"));
+            assert!(
+                matches!(err, MonarrError::Policy(_)),
+                "expected Policy error for '{bad}', got {err:?}"
+            );
+            assert!(!err.to_string().contains("SECRET_"));
+        }
+
+        let valid_btn = resolver
+            .resolve_announced_download_url("irc://landof.tv/torrent/987654")
+            .await
+            .unwrap();
+        assert_eq!(valid_btn.tracker_key, "btn");
+        assert!(assert_safe_btn_download_url(valid_btn.download_url.expose_secret()).is_ok());
     }
 }

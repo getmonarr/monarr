@@ -204,7 +204,7 @@ pub async fn should_fetch_candidate(
             if let Ok(Some(existing)) = transfers.get_transfer(&ih).await {
                 let same_tracker =
                     match (existing.tracker_domain.as_deref(), candidate.tracker_domain) {
-                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                        (Some(a), Some(b)) => crate::same_tracker_domain(a, b),
                         _ => true,
                     };
                 if same_tracker || cfg.separate_client_backend_name.is_none() {
@@ -219,7 +219,7 @@ pub async fn should_fetch_candidate(
             }
             if let Some(tracker) = candidate.tracker_domain {
                 if is_strict_whitelist_tracker_domain(tracker) {
-                    match db.has_been_snatched(tracker, Some(&ih), None).await {
+                    match crate::has_been_snatched_canonical(db, tracker, Some(&ih), None).await {
                         Ok(true) => {
                             return Ok(PreFetchDecision {
                                 should_fetch: false,
@@ -272,11 +272,50 @@ pub async fn should_fetch_candidate(
         });
     }
 
-    // Multi-file season packs have aggregate size_bytes > any single local file inode;
-    // fall back to checking active completed transfers by normalized release title & season.
+    // Multi-file season packs / data_dir releases have aggregate size_bytes > any single local
+    // file inode; check indexed data_dir targets and active completed transfers.
+    if cfg.data_based_search {
+        if let Ok(data_dir_hits) =
+            store::list_data_dir_candidates_for_prefetch(db, min_sz, max_sz, 32).await
+        {
+            if !data_dir_hits.is_empty() {
+                return Ok(PreFetchDecision {
+                    should_fetch: true,
+                    reason: format!(
+                        "pre-fetch hit: {} data_dir size candidate(s)",
+                        data_dir_hits.len()
+                    ),
+                });
+            }
+        }
+    }
+
     let parsed_cand = parse_release(candidate.title);
     let cand_norm = normalize_search_title(&parsed_cand.clean_title);
     if !cand_norm.is_empty() {
+        if cfg.data_based_search {
+            if let Ok(all_dirs) =
+                store::list_data_dir_candidates_for_prefetch(db, 0, u64::MAX, 200).await
+            {
+                for (dir_name, _dir_size) in all_dirs {
+                    let parsed_dir = parse_release(&dir_name);
+                    let dir_norm = normalize_search_title(&parsed_dir.clean_title);
+                    if dir_norm == cand_norm
+                        && (parsed_cand.season.is_none()
+                            || parsed_dir.season.is_none()
+                            || parsed_cand.season == parsed_dir.season)
+                    {
+                        return Ok(PreFetchDecision {
+                            should_fetch: true,
+                            reason: format!(
+                                "pre-fetch hit: release title '{}' matches indexed data_dir '{dir_name}'",
+                                candidate.title
+                            ),
+                        });
+                    }
+                }
+            }
+        }
         if let Ok(active) = transfers.list_transfers().await {
             for t in active {
                 if t.progress < 0.99 {
@@ -313,6 +352,7 @@ pub async fn should_fetch_candidate(
 pub struct MatchedFilePlan {
     pub matched_paths: Vec<Option<PathBuf>>,
     pub alternate_plans: Vec<Vec<Option<PathBuf>>>,
+    pub alternate_provenance: Vec<(Option<String>, Option<PathBuf>)>,
     pub matched_files: usize,
     pub total_files: usize,
     pub matched_bytes: u64,
@@ -506,8 +546,27 @@ pub fn match_torrent_files(
         return Err("no local files matched candidate torrent".into());
     }
 
-    // Build bounded alternate plans when files have multiple same-size candidates.
+    // Build bounded alternate plans when files have multiple same-size candidates,
+    // tracking each winning plan's own provenance (source hash + primary source path).
+    let primary_records: Vec<Option<&InodeRecord>> = per_file_ranked
+        .iter()
+        .map(|ranked| ranked.first())
+        .collect();
+    let compute_provenance = |records: &[Option<&InodeRecord>]| {
+        let mut src_hash: Option<String> = None;
+        let mut prim_path: Option<PathBuf> = None;
+        for rec in records.iter().flatten() {
+            if src_hash.is_none() {
+                src_hash = rec.source_transfer_hash.clone();
+            }
+            if prim_path.is_none() || is_media_extension(&rec.path) {
+                prim_path = Some(rec.path.clone());
+            }
+        }
+        (src_hash, prim_path)
+    };
     let mut alternate_plans = Vec::new();
+    let mut alternate_provenance = Vec::new();
     for (file_idx, ranked) in per_file_ranked.iter().enumerate() {
         if ranked.len() <= 1 {
             continue;
@@ -518,6 +577,9 @@ pub fn match_torrent_files(
             }
             let mut variant = matched_paths.clone();
             variant[file_idx] = Some(alt.path.clone());
+            let mut variant_recs = primary_records.clone();
+            variant_recs[file_idx] = Some(alt);
+            alternate_provenance.push(compute_provenance(&variant_recs));
             alternate_plans.push(variant);
         }
         if alternate_plans.len() >= MAX_ALTERNATE_PLANS {
@@ -528,6 +590,7 @@ pub fn match_torrent_files(
     Ok(MatchedFilePlan {
         matched_paths,
         alternate_plans,
+        alternate_provenance,
         matched_files,
         total_files,
         matched_bytes,
@@ -772,7 +835,9 @@ pub(crate) fn link_matched_files_preserving_existing(
                         dest_id.dev == src_id.dev && dest_id.ino == src_id.ino && dest_id.nlink >= 2
                     }
                     CrossSeedLinkType::Reflink => {
-                        dest_id.dev == src_id.dev && dest_id.ino == src_id.ino
+                        dest_id.dev == src_id.dev
+                            && dest_id.size_bytes == src_id.size_bytes
+                            && dest_id.nlink == 1
                     }
                     CrossSeedLinkType::Symlink => false,
                 };

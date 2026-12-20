@@ -33,16 +33,16 @@ pub use filters::{
 };
 pub use irc::{
     is_announce_sender_allowed, is_blocked_btn_autojoin_channel, is_blocked_btn_reply_target,
-    is_forbidden_irc_invite, jittered_backoff, message_mentions_nick, parse_channel_and_key,
-    parse_ctcp, parse_irc_invite, parse_irc_privmsg, run_irc_network, AuthorizedIrcOutbound,
-    ChannelHistoryRing, ChannelTranscriptLine, EmailBridgeReplyProof, IrcHost, IrcNickGuard,
-    NetworkTelemetry, OutboundAuditEntry, RacerNetworkSupervisor, SaslMechanism,
-    SupervisedNetworkSpec,
+    is_forbidden_irc_invite, is_invalid_irc_target, jittered_backoff, message_mentions_nick,
+    parse_channel_and_key, parse_ctcp, parse_irc_invite, parse_irc_privmsg, run_irc_network,
+    AuthorizedIrcOutbound, ChannelHistoryRing, ChannelTranscriptLine, EmailBridgeReplyProof,
+    IrcHost, IrcNickGuard, NetworkTelemetry, OutboundAuditEntry, RacerNetworkSupervisor,
+    SaslMechanism, SupervisedNetworkSpec,
 };
 pub use irc_resolve::{
-    normalize_tracker_key, AnnounceSecretCache, BtnTorrentIdResolverSlot, InMemorySecretProvider,
-    RacerAnnounceResolver, StagedDownloadSpec, TrackerSecretProvider, VaultSecretProvider,
-    ANNOUNCE_SECRET_CACHE_CAP, ANNOUNCE_SECRET_TTL,
+    canonical_tracker_domain, normalize_tracker_key, AnnounceSecretCache, BtnTorrentIdResolverSlot,
+    InMemorySecretProvider, RacerAnnounceResolver, StagedDownloadSpec, TrackerSecretProvider,
+    VaultSecretProvider, ANNOUNCE_SECRET_CACHE_CAP, ANNOUNCE_SECRET_TTL,
 };
 pub use store::{
     generate_announce_id, is_owned_generated_network_secret_key, validate_action_upsert,
@@ -688,14 +688,11 @@ impl RacerEngine {
             );
         }
         let clean_target = target.trim();
-        if clean_target.is_empty()
-            || clean_target
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
-        {
+        if is_invalid_irc_target(clean_target) {
             return Err("invalid IRC reply target".to_string());
         }
         if is_blocked_btn_reply_target(clean_target)
+            || is_forbidden_irc_invite(clean_target, "")
             || blocked_channels
                 .iter()
                 .any(|b| b.trim().eq_ignore_ascii_case(clean_target))
@@ -709,7 +706,7 @@ impl RacerEngine {
         for raw in lines {
             let cleaned: String = raw
                 .chars()
-                .filter(|c| !matches!(*c, '\r' | '\n' | '\0' | '\x01'))
+                .filter(|c| !c.is_control())
                 .collect::<String>()
                 .trim()
                 .to_string();
@@ -720,6 +717,12 @@ impl RacerEngine {
                 return Err("slash IRC commands are rejected for safety".to_string());
             }
             let capped: String = cleaned.chars().take(380).collect();
+            if is_forbidden_irc_invite(clean_target, &capped) {
+                return Err(
+                    "outbound IRC replies to CableGuy or containing IRCKey are blocked by policy"
+                        .to_string(),
+                );
+            }
             sanitized.push(capped);
         }
         if sanitized.is_empty() {
@@ -927,10 +930,27 @@ impl RacerEngine {
         "dispatch suppressed".to_string()
     }
 
+    fn rollback_admission_budget(
+        &self,
+        recorded_rate_filter: Option<(String, DateTime<Utc>)>,
+        recorded_dedup_keys: Option<(crate::filters::AnnounceKeys, DateTime<Utc>)>,
+    ) {
+        if let Some((filter_id, at)) = recorded_rate_filter {
+            let mut rl = self.rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
+            rl.remove_at(&filter_id, at);
+        }
+        if let Some((keys, at)) = recorded_dedup_keys {
+            let mut cache = self.dup_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.remove_if_at(&keys, at);
+        }
+    }
+
     fn persist_and_publish_implicit_catalog(
         &self,
         row: RacerAnnounceRow,
         delay: Duration,
+        recorded_rate_filter: Option<(String, DateTime<Utc>)>,
+        recorded_dedup_keys: Option<(crate::filters::AnnounceKeys, DateTime<Utc>)>,
         build_event: impl FnOnce() -> MonarrEvent + Send + 'static,
     ) {
         if let Some(store) = self.store.read().unwrap_or_else(|e| e.into_inner()).clone() {
@@ -941,6 +961,7 @@ impl RacerEngine {
                         .insert_announce_and_prune(&row, MAX_RACER_ANNOUNCES_ROWS)
                         .await
                     {
+                        eng.rollback_admission_budget(recorded_rate_filter, recorded_dedup_keys);
                         warn!(
                             announce_id = %row.id,
                             error = %e,
@@ -977,6 +998,7 @@ impl RacerEngine {
                         }
                     };
                     if let Some(reason) = blocked_reason {
+                        eng.rollback_admission_budget(recorded_rate_filter, recorded_dedup_keys);
                         let rejected_summary = vec![ActionExecutionSummary {
                             action_id: "implicit_internal_catalog".to_string(),
                             action_type: "internal_catalog".to_string(),
@@ -999,6 +1021,7 @@ impl RacerEngine {
                     }
                 });
             } else {
+                self.rollback_admission_budget(recorded_rate_filter, recorded_dedup_keys);
                 warn!(
                     announce_id = %row.id,
                     "no tokio runtime available to persist racer_announces row; dropping implicit release announce"
@@ -1011,11 +1034,15 @@ impl RacerEngine {
                     tokio::time::sleep(delay).await;
                     if eng.can_dispatch_live() {
                         eng.events.publish(build_event());
+                    } else {
+                        eng.rollback_admission_budget(recorded_rate_filter, recorded_dedup_keys);
                     }
                 });
             }
         } else if self.can_dispatch_live() {
             self.events.publish(build_event());
+        } else {
+            self.rollback_admission_budget(recorded_rate_filter, recorded_dedup_keys);
         }
     }
 
@@ -1125,7 +1152,7 @@ impl RacerEngine {
         if compiled_filters.is_empty() {
             let row =
                 Self::build_announce_row(&announce_id, origin, &announce, None, "matched", None);
-            self.persist_and_publish_implicit_catalog(row, Duration::ZERO, move || {
+            self.persist_and_publish_implicit_catalog(row, Duration::ZERO, None, None, move || {
                 MonarrEvent::ReleaseAnnounced {
                     source: "racer:catalog".to_string(),
                     tracker: announce.tracker,
@@ -1257,6 +1284,32 @@ impl RacerEngine {
                 return None;
             }
         };
+        if !self.can_dispatch_live() {
+            let reason = self.suppressed_dispatch_reason();
+            drop(dedup);
+            drop(slot);
+            self.persist_announce_async(Self::build_announce_row(
+                &announce_id,
+                origin,
+                &announce,
+                Some((&matched.filter_id, &matched.filter_name)),
+                "rejected",
+                Some(reason),
+            ));
+            return None;
+        }
+        let store_opt = self.store.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if store_opt.is_some() && tokio::runtime::Handle::try_current().is_err() {
+            drop(dedup);
+            drop(slot);
+            warn!(
+                announce_id = %announce_id,
+                "no tokio runtime available to persist racer_announces row; dropping announce before committing rate/dedup"
+            );
+            return None;
+        }
+        let admission_at = Utc::now();
+        let mut recorded_rate_filter: Option<(String, DateTime<Utc>)> = None;
         if let Some(f) = matched_filter_cfg {
             let hourly = f.effective_hourly_limit();
             let daily = f.cfg.max_downloads_per_day;
@@ -1264,7 +1317,7 @@ impl RacerEngine {
             if hourly.is_some() || daily.is_some() || weekly.is_some() {
                 let mut rl = self.rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
                 if let Err(limit_reason) =
-                    rl.check_and_record(&matched.filter_id, hourly, daily, weekly)
+                    rl.check_and_record_at(&matched.filter_id, hourly, daily, weekly, admission_at)
                 {
                     drop(rl);
                     drop(dedup);
@@ -1285,12 +1338,16 @@ impl RacerEngine {
                     ));
                     return None;
                 }
+                recorded_rate_filter = Some((matched.filter_id.clone(), admission_at));
             }
         }
 
-        if let (Some((cache, _)), Some(keys)) = (&mut dedup, keys) {
-            cache.record(keys);
-        }
+        let recorded_dedup_keys = if let (Some((cache, _)), Some(keys)) = (&mut dedup, keys) {
+            cache.record_at(keys.clone(), admission_at);
+            Some((keys, admission_at))
+        } else {
+            None
+        };
         drop(dedup);
 
         if let Some(slot) = slot {
@@ -1329,7 +1386,7 @@ impl RacerEngine {
                 dry_run: false,
             };
 
-            if let Some(store) = self.store.read().unwrap_or_else(|e| e.into_inner()).clone() {
+            if let Some(store) = store_opt {
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     let eng = self.clone();
                     handle.spawn(async move {
@@ -1341,6 +1398,10 @@ impl RacerEngine {
                                 if eng.can_dispatch_live() {
                                     slot.send(job);
                                 } else {
+                                    eng.rollback_admission_budget(
+                                        recorded_rate_filter,
+                                        recorded_dedup_keys,
+                                    );
                                     let reason = eng.suppressed_dispatch_reason();
                                     let rejected_summaries: Vec<ActionExecutionSummary> = row
                                         .action_summary
@@ -1371,6 +1432,10 @@ impl RacerEngine {
                                 }
                             }
                             Err(e) => {
+                                eng.rollback_admission_budget(
+                                    recorded_rate_filter,
+                                    recorded_dedup_keys,
+                                );
                                 warn!(
                                     announce_id = %job.announce_id,
                                     error = %e,
@@ -1380,6 +1445,7 @@ impl RacerEngine {
                         }
                     });
                 } else {
+                    self.rollback_admission_budget(recorded_rate_filter, recorded_dedup_keys);
                     warn!(
                         announce_id = %job.announce_id,
                         "no tokio runtime available to persist racer_announces row; dropping explicit action job"
@@ -1387,6 +1453,8 @@ impl RacerEngine {
                 }
             } else if self.can_dispatch_live() {
                 slot.send(job);
+            } else {
+                self.rollback_admission_budget(recorded_rate_filter, recorded_dedup_keys);
             }
             return Some(matched.into());
         }
@@ -1407,8 +1475,12 @@ impl RacerEngine {
         let target_catalog = matched.target_catalog.clone();
         let legacy_match: FilterMatch = matched.into();
         let delay = Duration::from_secs(legacy_match.delay_secs);
-        self.persist_and_publish_implicit_catalog(row, delay, move || {
-            MonarrEvent::ReleaseAnnounced {
+        self.persist_and_publish_implicit_catalog(
+            row,
+            delay,
+            recorded_rate_filter,
+            recorded_dedup_keys,
+            move || MonarrEvent::ReleaseAnnounced {
                 source,
                 tracker: announce.tracker,
                 title: announce.title,
@@ -1420,8 +1492,8 @@ impl RacerEngine {
                 target_catalog,
                 category_override,
                 at: Utc::now(),
-            }
-        });
+            },
+        );
         Some(legacy_match)
     }
 
@@ -5672,5 +5744,74 @@ mod tests {
 
         cancel.cancel();
         let _ = worker.await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn auto016_send_irc_reply_blocks_commas_cableguy_and_irckey() {
+        let eng = RacerEngine::new(RacerConfig::default(), EventBus::default());
+        let proof = EmailBridgeReplyProof {
+            email_uid: 1,
+            thread_id: "thr-1".into(),
+            sender_email: "op@example.test".into(),
+        };
+        for bad_target in [
+            "#safe,#BTN-Announce",
+            "#safe,#BTN-Support",
+            "CableGuy",
+            "a b",
+        ] {
+            assert!(
+                eng.send_irc_reply("btn", bad_target, vec!["hi".into()], &[], proof.clone())
+                    .is_err(),
+                "expected send_irc_reply to reject target '{bad_target}'"
+            );
+        }
+        assert!(eng
+            .send_irc_reply(
+                "btn",
+                "someone",
+                vec!["ENTER #chan u IRCKey=SECRET".into()],
+                &[],
+                proof
+            )
+            .is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn auto021_kill_switch_before_admission_does_not_burn_rate_or_dedup() {
+        let events = EventBus::default();
+        let eng = RacerEngine::new(
+            RacerConfig {
+                listen_only: false,
+                ..Default::default()
+            },
+            events,
+        );
+        eng.set_autobrr_filters(vec![AutobrrFilterConfig {
+            id: Some("f-ks-rl".into()),
+            name: "KS-RL".into(),
+            enabled: true,
+            trackers: vec!["ptp".into()],
+            dedup_window_hours: Some(12),
+            max_downloads_per_hour: Some(1),
+            ..Default::default()
+        }])
+        .unwrap();
+
+        let ann = IrcAnnounce {
+            tracker: "ptp".into(),
+            title: "KillSwitch.Test.2025.1080p.BluRay".into(),
+            download_url: "irc://ptp/torrent/909".into(),
+            size_bytes: 1_000_000,
+            is_freeleech: true,
+            metadata: None,
+        };
+        eng.trigger_emergency_disconnect("ptp", "test kill-switch");
+        assert!(eng.process_announce(ann.clone()).is_none());
+
+        eng.clear_network_kill_switch_flag("ptp");
+        assert!(eng.is_kill_switched());
+        eng.kill_switched.store(false, Ordering::SeqCst);
+        assert!(eng.process_announce(ann).is_some());
     }
 }

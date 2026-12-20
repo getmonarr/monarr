@@ -47,11 +47,11 @@ use monarr_core::{
     MonarrError, MonarrEvent, Result, TransferBackend, TransferInfo, TransferState,
 };
 use monarr_db::{Database, TrackerAccountStateRecord, TrackerSnatchRecord};
-use monarr_indexers::btn_rpc::{parse_btn_snatch_time, BtnJsonRpcClient};
+use monarr_indexers::btn_rpc::{parse_btn_snatch_time, BtnJsonRpcClient, BtnSnatchlistEntry};
 use monarr_storage::StorageEngine;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
@@ -385,13 +385,137 @@ impl GuardianEngine {
             )
         })?;
 
+        const BTN_SNATCH_PAGE_SIZE: usize = 250;
+        const BTN_SNATCH_MAX_PAGES: usize = 20;
+        const BTN_SNATCH_CURSOR_KEY: &str = "guardian.btn_snatch_cursor";
+
         let info = client
             .user_info_with_intent(monarr_core::IndexerSearchIntent::BacklogHunt)
             .await?;
-        let snatch = client
-            .get_user_snatchlist_with_intent(250, 0, monarr_core::IndexerSearchIntent::BacklogHunt)
+        let first_page = client
+            .get_user_snatchlist_with_intent(
+                BTN_SNATCH_PAGE_SIZE,
+                0,
+                monarr_core::IndexerSearchIntent::BacklogHunt,
+            )
             .await?;
         let now = Utc::now();
+
+        let total_snatches = usize::try_from(first_page.results).unwrap_or(usize::MAX);
+        let mut all_snatches: BTreeMap<String, (String, BtnSnatchlistEntry)> = BTreeMap::new();
+        for (map_key, entry) in first_page.torrents {
+            let tid = entry
+                .torrent_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| map_key.clone());
+            all_snatches.insert(tid, (map_key, entry));
+        }
+
+        let mut pages_fetched = 1usize;
+        let mut active_alerts = Vec::new();
+        let first_len = all_snatches.len();
+        if first_len > 0 && first_len < total_snatches {
+            let mut offset = first_len;
+            let mut persisted_cursor_used = false;
+            if total_snatches > BTN_SNATCH_PAGE_SIZE.saturating_mul(BTN_SNATCH_MAX_PAGES) {
+                let stored_cursor = self
+                    .db
+                    .with_conn(|conn| {
+                        use monarr_db::rusqlite::OptionalExtension;
+                        let raw: Option<String> = conn
+                            .query_row(
+                                "SELECT value_json FROM kv_settings WHERE key = ?1",
+                                [BTN_SNATCH_CURSOR_KEY],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        Ok(raw
+                            .and_then(|s| s.trim().trim_matches('"').parse::<usize>().ok())
+                            .unwrap_or(0))
+                    })
+                    .await
+                    .unwrap_or(0);
+                if stored_cursor > offset && stored_cursor < total_snatches {
+                    offset = stored_cursor;
+                    persisted_cursor_used = true;
+                }
+            }
+
+            while offset < total_snatches && pages_fetched < BTN_SNATCH_MAX_PAGES {
+                match client
+                    .get_user_snatchlist_with_intent(
+                        BTN_SNATCH_PAGE_SIZE,
+                        offset,
+                        monarr_core::IndexerSearchIntent::BacklogHunt,
+                    )
+                    .await
+                {
+                    Ok(page) => {
+                        pages_fetched += 1;
+                        let page_len = page.torrents.len();
+                        if page_len == 0 {
+                            offset = total_snatches;
+                            break;
+                        }
+                        for (map_key, entry) in page.torrents {
+                            let tid = entry
+                                .torrent_id
+                                .map(|id| id.to_string())
+                                .unwrap_or_else(|| map_key.clone());
+                            all_snatches.entry(tid).or_insert((map_key, entry));
+                        }
+                        offset = offset.saturating_add(page_len);
+                        if page_len < BTN_SNATCH_PAGE_SIZE {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            offset,
+                            total = total_snatches,
+                            error = %e,
+                            "BTN snatchlist pagination stopped early; keeping fetched pages"
+                        );
+                        active_alerts.push(format!(
+                            "BTN snatchlist sync incomplete at offset {offset}/{total_snatches}: {e}"
+                        ));
+                        break;
+                    }
+                }
+            }
+
+            let next_cursor = if offset < total_snatches {
+                active_alerts.push(format!(
+                    "BTN snatchlist sync capped at {offset}/{total_snatches} entries (quota guard); continuing on next sync"
+                ));
+                offset
+            } else {
+                0
+            };
+            if persisted_cursor_used || next_cursor > 0 {
+                let cursor_json = next_cursor.to_string();
+                let updated_at = now.to_rfc3339();
+                if let Err(e) = self
+                    .db
+                    .with_conn(move |conn| {
+                        conn.execute(
+                            "INSERT INTO kv_settings (key, value_json, updated_at)
+                             VALUES (?1, ?2, ?3)
+                             ON CONFLICT(key) DO UPDATE SET
+                                value_json = excluded.value_json,
+                                updated_at = excluded.updated_at",
+                            (BTN_SNATCH_CURSOR_KEY, cursor_json, updated_at),
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        Ok(())
+                    })
+                    .await
+                {
+                    warn!(error = %e, "failed to persist guardian.btn_snatch_cursor");
+                }
+            }
+        }
 
         let existing_account = self.db.get_tracker_account_state("broadcasthe.net").await?;
         let last_web_login_at = existing_account.and_then(|a| a.last_web_login_at);
@@ -419,12 +543,82 @@ impl GuardianEngine {
             .await?;
 
         let existing_snatches = self.db.list_tracker_snatches("broadcasthe.net").await?;
-        let tid_to_hash: HashMap<String, String> = existing_snatches
-            .into_iter()
-            .filter_map(|row| row.torrent_id.map(|tid| (tid, row.info_hash)))
-            .collect();
+        let mut tid_to_hash: HashMap<String, String> = HashMap::new();
+        let mut tid_to_known_size: HashMap<String, u64> = HashMap::new();
+        for row in existing_snatches {
+            if let Some(tid) = row.torrent_id {
+                if row.size_bytes > 0 {
+                    let e = tid_to_known_size.entry(tid.clone()).or_insert(0);
+                    *e = (*e).max(row.size_bytes);
+                }
+                let candidate = row.info_hash.trim().to_ascii_lowercase();
+                if is_valid_sha1_hex(&candidate) {
+                    tid_to_hash.insert(tid, candidate);
+                } else {
+                    tid_to_hash.entry(tid).or_insert(candidate);
+                }
+            }
+        }
 
-        let mut active_alerts = Vec::new();
+        let active_transfers = self.transfers.list_transfers().await.ok();
+        let mut title_to_hash: HashMap<String, Option<String>> = HashMap::new();
+        let mut active_by_hash: HashMap<String, TransferInfo> = HashMap::new();
+        let record_title_hash =
+            |map: &mut HashMap<String, Option<String>>, title: &str, hash_low: &str| {
+                let norm = title.trim().to_ascii_lowercase();
+                if norm.is_empty() || !is_valid_sha1_hex(hash_low) {
+                    return;
+                }
+                match map.get_mut(&norm) {
+                    Some(Some(existing)) if existing != hash_low => {
+                        map.insert(norm, None);
+                    }
+                    Some(None) => {}
+                    _ => {
+                        map.insert(norm, Some(hash_low.to_string()));
+                    }
+                }
+            };
+        if let Some(ref transfers) = active_transfers {
+            for t in transfers {
+                if !is_btn_tracker_domain(t.tracker_domain.as_deref()) {
+                    continue;
+                }
+                let h_low = t.info_hash.trim().to_ascii_lowercase();
+                if is_valid_sha1_hex(&h_low) {
+                    record_title_hash(&mut title_to_hash, &t.name, &h_low);
+                    active_by_hash.insert(h_low, t.clone());
+                }
+            }
+        }
+        if let Ok(binding_rows) = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT info_hash, release_title FROM transfer_bindings
+                         WHERE length(trim(info_hash)) = 40",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+                Ok(out)
+            })
+            .await
+        {
+            for (h_raw, title) in binding_rows {
+                let h_low = h_raw.trim().to_ascii_lowercase();
+                if is_valid_sha1_hex(&h_low) {
+                    record_title_hash(&mut title_to_hash, &title, &h_low);
+                }
+            }
+        }
+
         if let Some(inactivity_alert) = check_btn_inactivity_reminder(last_web_login_at, now) {
             active_alerts.push(inactivity_alert);
         }
@@ -438,16 +632,14 @@ impl GuardianEngine {
             ));
         }
 
-        let mut snatch_rows = Vec::with_capacity(snatch.torrents.len());
-        for (map_key, entry) in &snatch.torrents {
-            let tid = entry
-                .torrent_id
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| map_key.clone());
-            let info_hash = tid_to_hash
-                .get(&tid)
-                .cloned()
-                .unwrap_or_else(|| format!("btn-tid-{tid}"));
+        let mut snatch_rows = Vec::with_capacity(all_snatches.len());
+        let mut verified_tids_to_clean: Vec<String> = Vec::new();
+        for (tid, (_map_key, entry)) in &all_snatches {
+            let group_name = entry
+                .torrent_info
+                .as_ref()
+                .map(|t| t.group_name.trim())
+                .unwrap_or("");
             let release_title = match entry.torrent_info.as_ref() {
                 Some(t) if !t.series.trim().is_empty() && !t.group_name.trim().is_empty() => {
                     format!("{} [{}]", t.series.trim(), t.group_name.trim())
@@ -456,26 +648,98 @@ impl GuardianEngine {
                 Some(t) if !t.series.trim().is_empty() => t.series.trim().to_string(),
                 _ => format!("btn-torrent-{tid}"),
             };
+
+            let matched_verified_hash = tid_to_hash
+                .get(tid)
+                .filter(|h| is_valid_sha1_hex(h))
+                .cloned()
+                .or_else(|| {
+                    let title_key = release_title.trim().to_ascii_lowercase();
+                    title_to_hash
+                        .get(&title_key)
+                        .and_then(|v| v.clone())
+                        .or_else(|| {
+                            if is_non_trivial_release_name(group_name) {
+                                title_to_hash
+                                    .get(&group_name.to_ascii_lowercase())
+                                    .and_then(|v| v.clone())
+                            } else {
+                                None
+                            }
+                        })
+                });
+            let (info_hash, origin, has_verified_hash) = match matched_verified_hash {
+                Some(verified) => {
+                    if tid_to_hash
+                        .get(tid)
+                        .is_some_and(|old| !is_valid_sha1_hex(old))
+                    {
+                        verified_tids_to_clean.push(tid.clone());
+                    }
+                    (verified, "btn_snatchlist".to_string(), true)
+                }
+                None => (
+                    tid_to_hash
+                        .get(tid)
+                        .cloned()
+                        .unwrap_or_else(|| format!("btn-tid-{tid}")),
+                    "btn_snatchlist_unverified".to_string(),
+                    false,
+                ),
+            };
+            let active_match = has_verified_hash
+                .then(|| active_by_hash.get(&info_hash))
+                .flatten();
+
             let snatched_at = entry
                 .snatch_time
                 .as_deref()
                 .and_then(parse_btn_snatch_time)
                 .unwrap_or(now);
 
-            let kind = if release_title.to_ascii_lowercase().contains("season") {
+            let kind = if let Some(active) = active_match {
+                infer_btn_torrent_kind(active)
+            } else if !group_name.is_empty()
+                && infer_btn_release_kind_from_title(group_name) == BtnTorrentKind::SeasonPack
+            {
                 BtnTorrentKind::SeasonPack
-            } else {
+            } else if !group_name.is_empty() && has_explicit_single_episode_token(group_name) {
                 BtnTorrentKind::Episode
+            } else {
+                infer_btn_release_kind_from_title(&release_title)
             };
+
+            let known_size = active_match
+                .map(|t| t.total_bytes)
+                .filter(|&s| s > 0)
+                .or_else(|| tid_to_known_size.get(tid).copied().filter(|&s| s > 0))
+                .unwrap_or(0);
+            let progress = if let Some(active) = active_match {
+                if active.total_bytes > 0 {
+                    active.progress.clamp(0.0, 1.0)
+                } else if entry.downloaded > 0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else if known_size > 0 {
+                (entry.downloaded as f64 / known_size as f64).clamp(0.0, 1.0)
+            } else if entry.downloaded > 0 {
+                1.0
+            } else {
+                0.0
+            };
+            let size_bytes = known_size.max(entry.downloaded);
+
             let age_secs = (now - snatched_at).num_seconds();
             let ratio_satisfied = entry.ratio.is_some_and(|r| r >= 1.0)
                 || (entry.downloaded > 0 && entry.uploaded >= entry.downloaded);
-            let seed_satisfied = (entry.seedtime as f64 / 3600.0) >= kind.required_seed_hours();
+            let seed_satisfied = progress >= 0.9999
+                && (entry.seedtime as f64 / 3600.0) >= kind.required_seed_hours();
             let satisfied = ratio_satisfied || seed_satisfied;
             let is_seeding = entry.is_seeding.unwrap_or(0) > 0;
             let hnr_active = !satisfied && !is_seeding && age_secs >= 0;
 
-            let progress = 1.0;
             let eval = evaluate_btn_hnr(
                 kind,
                 progress,
@@ -493,15 +757,15 @@ impl GuardianEngine {
 
             snatch_rows.push(TrackerSnatchRecord {
                 tracker_domain: "broadcasthe.net".into(),
-                torrent_id: Some(tid),
+                torrent_id: Some(tid.clone()),
                 info_hash,
                 release_title,
-                size_bytes: entry.downloaded,
+                size_bytes,
                 release_kind: match kind {
                     BtnTorrentKind::Episode => "episode".into(),
                     BtnTorrentKind::SeasonPack => "season".into(),
                 },
-                origin: "btn_snatchlist".into(),
+                origin,
                 snatched_at,
                 seed_time_secs: entry.seedtime,
                 uploaded_bytes: entry.uploaded,
@@ -519,6 +783,19 @@ impl GuardianEngine {
                         .transaction()
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
                     {
+                        let mut del_synth = tx
+                            .prepare(
+                                "DELETE FROM tracker_snatches
+                                 WHERE tracker_domain = 'broadcasthe.net'
+                                   AND torrent_id = ?1
+                                   AND info_hash = ('btn-tid-' || ?1)",
+                            )
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        for tid in &verified_tids_to_clean {
+                            del_synth
+                                .execute([tid])
+                                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        }
                         let mut stmt = tx
                             .prepare(
                                 "INSERT INTO tracker_snatches (
@@ -531,7 +808,11 @@ impl GuardianEngine {
                                     release_title = CASE WHEN excluded.release_title <> '' THEN excluded.release_title ELSE tracker_snatches.release_title END,
                                     size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE tracker_snatches.size_bytes END,
                                     release_kind = CASE WHEN excluded.release_kind <> 'unknown' THEN excluded.release_kind ELSE tracker_snatches.release_kind END,
-                                    origin = CASE WHEN excluded.origin <> 'unknown' THEN excluded.origin ELSE tracker_snatches.origin END,
+                                    origin = CASE
+                                        WHEN tracker_snatches.origin = 'btn_snatchlist' AND excluded.origin = 'btn_snatchlist_unverified' THEN tracker_snatches.origin
+                                        WHEN excluded.origin <> 'unknown' THEN excluded.origin
+                                        ELSE tracker_snatches.origin
+                                    END,
                                     seed_time_secs = MAX(tracker_snatches.seed_time_secs, excluded.seed_time_secs),
                                     uploaded_bytes = MAX(tracker_snatches.uploaded_bytes, excluded.uploaded_bytes),
                                     downloaded_bytes = MAX(tracker_snatches.downloaded_bytes, excluded.downloaded_bytes),
@@ -565,7 +846,7 @@ impl GuardianEngine {
                 .await?;
         }
 
-        if let Ok(transfers) = self.transfers.list_transfers().await {
+        if let Some(transfers) = active_transfers {
             for t in transfers {
                 if !is_btn_tracker_domain(t.tracker_domain.as_deref()) {
                     continue;
@@ -630,11 +911,12 @@ impl GuardianEngine {
     pub fn classify_transfer(&self, t: &TransferInfo) -> GuardianAuditEntry {
         let cfg = self.config();
         let rules = self.rule_set();
+        let fs_key = unregistered_first_seen_key(&t.instance_id, &t.info_hash);
         let first_seen = self
             .unregistered_first_seen
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&t.info_hash.trim().to_ascii_lowercase())
+            .get(&fs_key)
             .copied();
         share_limits::classify_transfer_with_rules(t, &cfg, &rules, first_seen, Utc::now()).entry
     }
@@ -885,28 +1167,34 @@ impl GuardianEngine {
             .unwrap_or_default();
         if !hydration_degraded {
             let mut first_seen_dirty = false;
-            let mut current_unreg_hashes = HashSet::new();
+            let mut current_unreg_keys = HashSet::new();
             for t in &transfers {
                 let hash_low = t.info_hash.trim().to_ascii_lowercase();
                 if restricted_hashes.contains(&hash_low) {
                     continue;
                 }
+                let fs_key = unregistered_first_seen_key(&t.instance_id, &t.info_hash);
                 let is_unreg = cfg.prune_unregistered
                     && t.tracker_status
                         .as_deref()
                         .is_some_and(|s| share_limits::matches_unregistered_status(s, &cfg));
                 if is_unreg {
-                    current_unreg_hashes.insert(hash_low.clone());
+                    current_unreg_keys.insert(fs_key.clone());
                     if let std::collections::btree_map::Entry::Vacant(e) =
-                        first_seen_map.entry(hash_low)
+                        first_seen_map.entry(fs_key)
                     {
                         e.insert(now);
                         first_seen_dirty = true;
                     }
+                } else if (t.tracker_status.is_some()
+                    || (t.has_tracker_error == Some(false) && t.has_tracker_warning == Some(false)))
+                    && first_seen_map.remove(&fs_key).is_some()
+                {
+                    first_seen_dirty = true;
                 }
             }
             let prev_len = first_seen_map.len();
-            first_seen_map.retain(|h, _| current_unreg_hashes.contains(h));
+            first_seen_map.retain(|k, _| current_unreg_keys.contains(k));
             while first_seen_map.len() > 10_000 {
                 if let Some(oldest) = first_seen_map.keys().next().cloned() {
                     first_seen_map.remove(&oldest);
@@ -951,9 +1239,8 @@ impl GuardianEngine {
                 .into_iter()
                 .filter(|t| !restricted_hashes.contains(&t.info_hash.trim().to_ascii_lowercase()))
                 .map(|t| {
-                    let fs_ts = first_seen_map
-                        .get(&t.info_hash.trim().to_ascii_lowercase())
-                        .copied();
+                    let fs_key = unregistered_first_seen_key(&t.instance_id, &t.info_hash);
+                    let fs_ts = first_seen_map.get(&fs_key).copied();
                     let classified =
                         share_limits::classify_transfer_with_rules(&t, &cfg, &rules, fs_ts, now);
                     (classified.entry, (t, classified.effective_delete_policy))
@@ -965,17 +1252,17 @@ impl GuardianEngine {
         .map_err(|e| MonarrError::Internal(format!("guardian audit blocking task failed: {e}")))?;
 
         // Fleet-wide Unregistered outage protection: if a tracker shows a mass unregistered
-        // wave (>= 5 torrents OR >= 30% across >= 3 torrents on the same domain), suppress
-        // all deletions for that domain as PendingReannounce so temporary tracker DB outages
+        // wave (>= 5 torrents OR >= 30% across >= 3 torrents on the same canonical tracker group),
+        // suppress all deletions for that group as PendingReannounce so temporary tracker DB outages
         // never cause mass client removal or H&Rs.
         let mut domain_totals: HashMap<String, (usize, usize)> = HashMap::new();
         for e in &entries {
             if let Some(ref domain) = e.tracker_domain {
-                let d_low = domain.trim().to_ascii_lowercase();
-                if d_low.is_empty() {
+                let group = canonical_tracker_group(domain);
+                if group.is_empty() {
                     continue;
                 }
-                let counts = domain_totals.entry(d_low).or_insert((0, 0));
+                let counts = domain_totals.entry(group).or_insert((0, 0));
                 counts.0 += 1;
                 if e.classification == GuardianClassification::Unregistered {
                     counts.1 += 1;
@@ -996,11 +1283,11 @@ impl GuardianEngine {
             for e in &mut entries {
                 if e.classification == GuardianClassification::Unregistered {
                     if let Some(ref d) = e.tracker_domain {
-                        let d_low = d.trim().to_ascii_lowercase();
-                        if let Some(&(total, unreg)) = outage_domains.get(&d_low) {
+                        let group = canonical_tracker_group(d);
+                        if let Some(&(total, unreg)) = outage_domains.get(&group) {
                             e.classification = GuardianClassification::PendingReannounce;
                             e.reason = format!(
-                                "tracker-wide outage safeguard for '{d_low}' ({unreg}/{total} unregistered): suppressing deletion — DO NOT stop client ({})",
+                                "tracker-wide outage safeguard for '{group}' ({unreg}/{total} unregistered): suppressing deletion — DO NOT stop client ({})",
                                 e.reason
                             );
                             e.recommended_action = "wait_tracker_outage".to_string();
@@ -1477,24 +1764,21 @@ impl GuardianEngine {
                 ));
                 continue;
             }
-            if entry.classification == GuardianClassification::Unregistered {
-                if unregistered_pruned >= unreg_cap {
-                    skipped.push(format!(
-                        "{}: deferred (max_unregistered_per_pass={} cap reached)",
-                        entry.info_hash, unreg_cap
-                    ));
-                    continue;
-                }
-                unregistered_pruned += 1;
-            }
-
             let effective_policy = policy_override
                 .map(|caller| stricter_delete_policy(rule_policy, caller))
                 .unwrap_or(rule_policy);
 
             let active_reader = self.is_transfer_actively_read(&tr);
+            let fs_key = unregistered_first_seen_key(&tr.instance_id, &tr.info_hash);
+            let fs_ts = self
+                .unregistered_first_seen
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&fs_key)
+                .copied();
             let mut ctx = TransferSafetyContext::for_guardian(&cfg, &rules, now);
             ctx.instance_id = (!tr.instance_id.is_empty()).then(|| tr.instance_id.clone());
+            ctx.first_seen_unregistered = fs_ts;
             ctx.delete_policy = Some(effective_policy);
             ctx.policy_revision = entry.tracker_domain.clone();
             ctx.guardian_healthy = !report.hydration_degraded;
@@ -1575,6 +1859,16 @@ impl GuardianEngine {
                 continue;
             }
 
+            if entry.classification == GuardianClassification::Unregistered {
+                if unregistered_pruned >= unreg_cap {
+                    skipped.push(format!(
+                        "{}: deferred (max_unregistered_per_pass={} cap reached)",
+                        entry.info_hash, unreg_cap
+                    ));
+                    continue;
+                }
+                unregistered_pruned += 1;
+            }
             candidate_decisions.push(decision);
             candidates.push((entry, tr, effective_policy));
         }
@@ -1661,9 +1955,20 @@ impl GuardianEngine {
         };
 
         let is_automated = matches!(auth, monarr_core::RemovalApplyAuth::AutomatedPolicy { .. });
+        unregistered_pruned = 0;
         for ((entry, tr, effective_policy), decision) in
             candidates.into_iter().zip(&candidate_decisions)
         {
+            if !dry_run
+                && entry.classification == GuardianClassification::Unregistered
+                && unregistered_pruned >= unreg_cap
+            {
+                skipped.push(format!(
+                    "{}: deferred (max_unregistered_per_pass={} cap reached)",
+                    entry.info_hash, unreg_cap
+                ));
+                continue;
+            }
             let action = if dry_run { "would_prune" } else { "pruned" };
             let audit = (
                 entry.info_hash.clone(),
@@ -1730,6 +2035,9 @@ impl GuardianEngine {
                     warn!(hash = %entry.info_hash, error = %e, "guardian prune failed");
                     skipped.push(format!("{}: error {e}", entry.info_hash));
                     continue;
+                }
+                if entry.classification == GuardianClassification::Unregistered {
+                    unregistered_pruned += 1;
                 }
                 // Retain the write permit across the durable audit and the absence check.
                 // A missing confirmation must never replay a successful client action.
@@ -1839,6 +2147,10 @@ impl GuardianEngine {
         runner
             .run_pass(&cfg, &rules, &mutation_policy, dry_run_override)
             .await
+    }
+
+    pub(crate) fn review_store(&self) -> monarr_core::ReviewReceiptStore {
+        self.review_store.clone()
     }
 
     pub fn orphan_manager(&self) -> OrphanManager {
@@ -2046,76 +2358,186 @@ pub struct BtnHnrEvaluation {
     pub alerts: Vec<String>,
 }
 
-fn is_btn_tracker_domain(domain: Option<&str>) -> bool {
-    domain.is_some_and(|d| {
-        let dl = d.trim().to_ascii_lowercase();
-        dl == "broadcasthe.net"
-            || dl.ends_with(".broadcasthe.net")
-            || dl == "landof.tv"
-            || dl.ends_with(".landof.tv")
-    })
+/// Canonicalize equivalent tracker domains into a single group key
+/// (mapping `landof.tv`, `*.landof.tv`, and `*.broadcasthe.net` to `"broadcasthe.net"`).
+pub fn canonical_tracker_group(domain: &str) -> String {
+    let trimmed = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if monarr_core::is_immutable_btn_tracker_domain(&trimmed) {
+        "broadcasthe.net".to_string()
+    } else {
+        trimmed
+    }
 }
 
-/// Classify a BTN transfer as `SeasonPack` vs `Episode`, falling back to release-title
-/// heuristics when `t.files` is unhydrated (e.g., fast `list_transfers()` queries).
-pub fn infer_btn_torrent_kind(t: &TransferInfo) -> BtnTorrentKind {
-    if t.files.len() > 3 {
-        return BtnTorrentKind::SeasonPack;
+/// Returns `true` when `host` matches `rule_domain` (subdomain-aware) or both
+/// belong to the same canonical tracker group (e.g. `landof.tv` <-> `broadcasthe.net`).
+pub fn tracker_domains_equivalent(host: &str, rule_domain: &str) -> bool {
+    if monarr_core::host_matches_domain(host, rule_domain) {
+        return true;
     }
-    if !t.files.is_empty() {
-        return BtnTorrentKind::Episode;
-    }
+    let ch = canonical_tracker_group(host);
+    let cr = canonical_tracker_group(rule_domain);
+    !ch.is_empty() && ch == cr
+}
 
-    let lower = t.name.to_ascii_lowercase();
-    let tokens: Vec<&str> = lower
+pub(crate) fn unregistered_first_seen_key(instance_id: &str, info_hash: &str) -> String {
+    format!(
+        "{}|{}",
+        instance_id.trim().to_ascii_lowercase(),
+        info_hash.trim().to_ascii_lowercase()
+    )
+}
+
+fn is_valid_sha1_hex(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_non_trivial_release_name(name: &str) -> bool {
+    name.len() >= 12
+        && name
+            .bytes()
+            .any(|b| matches!(b, b'.' | b' ' | b'-' | b'_' | b'0'..=b'9'))
+}
+
+fn is_btn_tracker_domain(domain: Option<&str>) -> bool {
+    domain.is_some_and(monarr_core::is_immutable_btn_tracker_domain)
+}
+
+fn is_video_file_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mkv"
+                    | "mp4"
+                    | "avi"
+                    | "m4v"
+                    | "ts"
+                    | "m2ts"
+                    | "webm"
+                    | "mov"
+                    | "wmv"
+                    | "mpg"
+                    | "mpeg"
+                    | "flv"
+                    | "ogv"
+                    | "iso"
+                    | "vob"
+            )
+        })
+}
+
+fn tokenize_release_title(title: &str) -> Vec<String> {
+    title
+        .to_ascii_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|tok| !tok.is_empty())
-        .collect();
+        .map(ToOwned::to_owned)
+        .collect()
+}
 
-    let is_digits = |s: &str, max_len: usize| -> bool {
-        !s.is_empty() && s.len() <= max_len && s.bytes().all(|b| b.is_ascii_digit())
-    };
-    let is_episode_token = |tok: &str| -> bool {
-        if let Some(rest) = tok.strip_prefix('s') {
-            if let Some((season, ep)) = rest.split_once('e') {
-                return is_digits(season, 2)
-                    && ep
-                        .split(|c: char| !c.is_ascii_digit())
-                        .next()
-                        .is_some_and(|d| is_digits(d, 3));
-            }
-        }
-        if let Some((season, ep)) = tok.split_once('x') {
-            return is_digits(season, 2) && ep.len() >= 2 && is_digits(ep, 3);
-        }
-        false
-    };
-    let is_season_token =
-        |tok: &str| -> bool { tok.strip_prefix('s').is_some_and(|rest| is_digits(rest, 2)) };
+fn is_btn_digits(s: &str, max_len: usize) -> bool {
+    !s.is_empty() && s.len() <= max_len && s.bytes().all(|b| b.is_ascii_digit())
+}
 
+fn is_btn_episode_token(tok: &str) -> bool {
+    if let Some(rest) = tok.strip_prefix('s') {
+        if let Some((season, ep)) = rest.split_once('e') {
+            return is_btn_digits(season, 2)
+                && ep
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .is_some_and(|d| is_btn_digits(d, 3));
+        }
+    }
+    if let Some((season, ep)) = tok.split_once('x') {
+        return is_btn_digits(season, 2) && ep.len() >= 2 && is_btn_digits(ep, 3);
+    }
+    false
+}
+
+fn is_btn_season_token(tok: &str) -> bool {
+    tok.strip_prefix('s')
+        .is_some_and(|rest| is_btn_digits(rest, 2))
+}
+
+fn has_explicit_single_episode_token(title: &str) -> bool {
+    let tokens = tokenize_release_title(title);
     for (idx, tok) in tokens.iter().enumerate() {
-        if is_episode_token(tok) {
-            return BtnTorrentKind::Episode;
+        if is_btn_episode_token(tok) {
+            return true;
         }
-        if is_season_token(tok)
+        if is_btn_season_token(tok)
             && tokens
                 .get(idx + 1)
-                .is_some_and(|next| next.strip_prefix('e').is_some_and(|d| is_digits(d, 3)))
+                .is_some_and(|next| next.strip_prefix('e').is_some_and(|d| is_btn_digits(d, 3)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Classify a BTN release title as `SeasonPack` vs `Episode` using full
+/// season-pack heuristics (`S01`, `Season 1`, `Series 1`, `Complete`, `Mini-Series`).
+pub fn infer_btn_release_kind_from_title(title: &str) -> BtnTorrentKind {
+    let tokens = tokenize_release_title(title);
+    for (idx, tok) in tokens.iter().enumerate() {
+        if is_btn_episode_token(tok) {
+            return BtnTorrentKind::Episode;
+        }
+        if is_btn_season_token(tok)
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|next| next.strip_prefix('e').is_some_and(|d| is_btn_digits(d, 3)))
         {
             return BtnTorrentKind::Episode;
         }
     }
 
     for (idx, tok) in tokens.iter().enumerate() {
-        if is_season_token(tok) || *tok == "complete" {
+        if is_btn_season_token(tok) || *tok == "complete" || *tok == "miniseries" {
             return BtnTorrentKind::SeasonPack;
         }
-        if *tok == "season" && tokens.get(idx + 1).is_some_and(|next| is_digits(next, 2)) {
+        if (*tok == "season" || *tok == "series")
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|next| is_btn_digits(next, 2))
+        {
+            return BtnTorrentKind::SeasonPack;
+        }
+        if *tok == "mini" && tokens.get(idx + 1).is_some_and(|next| next == "series") {
+            return BtnTorrentKind::SeasonPack;
+        }
+        if *tok == "full" && tokens.get(idx + 1).is_some_and(|next| next == "season") {
             return BtnTorrentKind::SeasonPack;
         }
     }
 
     BtnTorrentKind::Episode
+}
+
+/// Classify a BTN transfer as `SeasonPack` vs `Episode`, failing safe to `SeasonPack`
+/// whenever EITHER title heuristics indicate a season pack OR >= 2 video files are present
+/// (or > 3 files total).
+pub fn infer_btn_torrent_kind(t: &TransferInfo) -> BtnTorrentKind {
+    let video_file_count = t
+        .files
+        .iter()
+        .filter(|f| is_video_file_path(&f.path))
+        .count();
+    let title_kind = infer_btn_release_kind_from_title(&t.name);
+    if t.files.len() > 3 || video_file_count >= 2 || title_kind == BtnTorrentKind::SeasonPack {
+        return BtnTorrentKind::SeasonPack;
+    }
+    if video_file_count == 1 && has_explicit_single_episode_token(&t.name) {
+        return BtnTorrentKind::Episode;
+    }
+    title_kind
 }
 
 const BTN_HNR_WINDOW_HOURS: f64 = 14.0 * 24.0;
@@ -2515,6 +2937,10 @@ mod tests {
         );
         old_unreg.seed_time_secs = 96 * 3600;
         old_unreg.ratio = 2.0;
+        g.unregistered_first_seen.write().unwrap().insert(
+            unregistered_first_seen_key(&old_unreg.instance_id, &old_unreg.info_hash),
+            Utc::now() - chrono::Duration::seconds(3700),
+        );
         let unreg = g.classify_transfer(&old_unreg);
         assert_eq!(unreg.classification, GuardianClassification::Unregistered);
         old_unreg.category = Some("tv.cross-seed".into());
@@ -3981,7 +4407,10 @@ mod tests {
                     ..Default::default()
                 });
             }
-            fs_map.insert(hash, now - chrono::Duration::seconds(4000));
+            fs_map.insert(
+                unregistered_first_seen_key("recording-qbit", &hash),
+                now - chrono::Duration::seconds(4000),
+            );
             transfers.push(t);
         }
         store
@@ -4814,7 +5243,7 @@ mod tests {
         );
         let mut first_seen = std::collections::BTreeMap::new();
         first_seen.insert(
-            t.info_hash.clone(),
+            unregistered_first_seen_key(&t.instance_id, &t.info_hash),
             Utc::now() - chrono::Duration::seconds(4000),
         );
         g.store()
@@ -4911,10 +5340,12 @@ mod tests {
         let mut t1 = sample_transfer(100, 2.0, None);
         t1.id = "hash_a".into();
         t1.info_hash = "hash_a".into();
+        t1.instance_id = "recording-qbit".into();
         t1.name = "Movie.A.2025".into();
         let mut t2 = sample_transfer(100, 2.0, Some("Unregistered torrent"));
         t2.id = "hash_b".into();
         t2.info_hash = "hash_b".into();
+        t2.instance_id = "recording-qbit".into();
         t2.name = "Movie.B.2025".into();
         t2.added_at = Utc::now() - chrono::Duration::hours(2);
         let dir = tempdir().unwrap();
@@ -4950,7 +5381,7 @@ mod tests {
 
         let mut fs_map = std::collections::BTreeMap::new();
         fs_map.insert(
-            "hash_b".to_string(),
+            unregistered_first_seen_key("recording-qbit", "hash_b"),
             Utc::now() - chrono::Duration::seconds(4000),
         );
         g.store()
@@ -5087,11 +5518,11 @@ mod tests {
 
         let mut fs_map = std::collections::BTreeMap::new();
         fs_map.insert(
-            "hash_b".to_string(),
+            unregistered_first_seen_key("recording-qbit", "hash_b"),
             Utc::now() - chrono::Duration::seconds(4000),
         );
         fs_map.insert(
-            "hash_hidden".to_string(),
+            unregistered_first_seen_key("recording-qbit", "hash_hidden"),
             Utc::now() - chrono::Duration::seconds(4000),
         );
         g.store()
@@ -5685,7 +6116,7 @@ mod tests {
         let now = Utc::now();
         let mut fs_map = BTreeMap::new();
         fs_map.insert(
-            "hash_scoped_1".into(),
+            unregistered_first_seen_key("recording-qbit", "hash_scoped_1"),
             now - chrono::Duration::seconds(4000),
         );
 
@@ -6381,5 +6812,359 @@ mod tests {
         assert_eq!(std::fs::read(&lib_ep1).unwrap(), b"ep1-pack-payload");
         assert_eq!(std::fs::read(&lib_ep2).unwrap(), b"ep2-pack-payload");
         Ok(())
+    }
+
+    #[test]
+    fn auto007_hydrated_btn_two_to_three_file_season_pack_stays_hnr_locked() {
+        let mut pack = sample_transfer(30, 0.2, None);
+        pack.tracker_domain = Some("landof.tv".into());
+        pack.name = "Sherlock.S01.1080p.BluRay-GRP".into();
+        pack.files = (1..=3)
+            .map(|ep| TransferFile {
+                path: PathBuf::from(format!("/dl/Sherlock.S01/ep{ep}.mkv")),
+                size_bytes: 1_000_000,
+                progress: 1.0,
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(infer_btn_torrent_kind(&pack), BtnTorrentKind::SeasonPack);
+        let res = share_limits::classify_transfer_with_rules(
+            &pack,
+            &GuardianConfig::default(),
+            &GuardianRuleSet::default(),
+            None,
+            Utc::now(),
+        );
+        assert_eq!(
+            res.entry.classification,
+            GuardianClassification::ProtectedHnR
+        );
+        let safety = share_limits::evaluate_transfer_safety_with_rules(
+            &pack,
+            &GuardianConfig::default(),
+            &GuardianRuleSet::default(),
+            Utc::now(),
+        );
+        assert!(safety.safety.hnr_locked);
+
+        // Single episode with 1 video file + 1 .nfo remains Episode (24h).
+        let mut ep = sample_transfer(30, 0.2, None);
+        ep.tracker_domain = Some("landof.tv".into());
+        ep.name = "Sherlock.S01E01.1080p.BluRay-GRP".into();
+        ep.files = vec![
+            TransferFile {
+                path: PathBuf::from("/dl/ep1.mkv"),
+                size_bytes: 1_000_000,
+                progress: 1.0,
+                ..Default::default()
+            },
+            TransferFile {
+                path: PathBuf::from("/dl/ep1.nfo"),
+                size_bytes: 512,
+                progress: 1.0,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(infer_btn_torrent_kind(&ep), BtnTorrentKind::Episode);
+
+        // Even with single-episode token, >= 2 video files fails safe to SeasonPack.
+        ep.files.push(TransferFile {
+            path: PathBuf::from("/dl/bonus.mkv"),
+            size_bytes: 500_000,
+            progress: 1.0,
+            ..Default::default()
+        });
+        assert_eq!(infer_btn_torrent_kind(&ep), BtnTorrentKind::SeasonPack);
+    }
+
+    #[tokio::test]
+    async fn auto008_sync_btn_paginates_past_250_classifies_s01_reconciles_hash_and_progress() {
+        use axum::{routing::post, Json, Router};
+        use monarr_core::config::IndexerKind;
+        use monarr_core::SecretString;
+        use tokio::net::TcpListener;
+
+        let verified_hash = "0123456789abcdef0123456789abcdef01234567";
+        let verified_title = "Andor.S01.2160p.DSNP.WEB-DL-NTb";
+        let pages_seen = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let pages_ref = pages_seen.clone();
+        let app = Router::new().route(
+            "/",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let pages_ref = pages_ref.clone();
+                async move {
+                    let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    match method {
+                        "userInfo" => Json(serde_json::json!({
+                            "id": body["id"],
+                            "result": {
+                                "UserID": "99",
+                                "Class": "Overlord",
+                                "Bonus": "5000",
+                                "HnR": "1"
+                            },
+                            "error": null
+                        })),
+                        "getUserSnatchlist" => {
+                            let params = body["params"].as_array().cloned().unwrap_or_default();
+                            let limit =
+                                params.get(1).and_then(|v| v.as_u64()).unwrap_or(250) as usize;
+                            let offset =
+                                params.get(2).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                            pages_ref.lock().unwrap().push(offset);
+                            let total = 600usize;
+                            let end = (offset + limit).min(total);
+                            let mut map = serde_json::Map::new();
+                            for i in offset..end {
+                                let tid = format!("{}", 1000 + i);
+                                let (series, group_name, downloaded, seedtime, ratio) = match i {
+                                    0 => {
+                                        ("Sherlock", "S01", 1_000_000_000u64, 30 * 3600u64, "0.20")
+                                    }
+                                    1 => ("Planet Earth", "Series 1", 0u64, 0u64, "0.00"),
+                                    599 => (
+                                        "",
+                                        verified_title,
+                                        2_000_000_000u64,
+                                        150 * 3600u64,
+                                        "1.50",
+                                    ),
+                                    _ => ("Show", "S01E01", 500_000_000u64, 48 * 3600u64, "1.10"),
+                                };
+                                map.insert(
+                                    tid.clone(),
+                                    serde_json::json!({
+                                        "TorrentID": tid,
+                                        "Downloaded": downloaded.to_string(),
+                                        "Uploaded": "0",
+                                        "Ratio": ratio,
+                                        "SeedTime": seedtime.to_string(),
+                                        "IsSeeding": "0",
+                                        "SnatchTime": "2020-01-01 00:00:00",
+                                        "TorrentInfo": {
+                                            "Series": series,
+                                            "GroupName": group_name
+                                        }
+                                    }),
+                                );
+                            }
+                            Json(serde_json::json!({
+                                "id": body["id"],
+                                "result": {
+                                    "results": total.to_string(),
+                                    "torrents": map
+                                },
+                                "error": null
+                            }))
+                        }
+                        _ => Json(
+                            serde_json::json!({ "id": body["id"], "result": null, "error": null }),
+                        ),
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO catalog_items(id,kind,title,root_path,created_at,updated_at)
+                 VALUES ('tv-1','tv','Andor','/media','now','now');
+                 INSERT INTO transfer_bindings(id,info_hash,catalog_item_id,release_title,state,created_at,updated_at)
+                 VALUES ('b-1','0123456789abcdef0123456789abcdef01234567','tv-1','Andor.S01.2160p.DSNP.WEB-DL-NTb','seeding','now','now');
+                 INSERT INTO tracker_snatches(tracker_domain,torrent_id,info_hash,release_title,size_bytes,release_kind,origin,snatched_at,seed_time_secs,uploaded_bytes,downloaded_bytes,hnr_active,satisfied)
+                 VALUES ('broadcasthe.net','1599','btn-tid-1599','Andor.S01.2160p.DSNP.WEB-DL-NTb',2000000000,'season','btn_snatchlist','2020-01-01T00:00:00Z',0,0,0,0,0);",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let g = GuardianEngine::new(
+            GuardianConfig::default(),
+            vec![],
+            db.clone(),
+            router,
+            EventBus::default(),
+        );
+        let cfg = monarr_core::config::IndexerConfig {
+            id: "btn-rpc".into(),
+            name: "BTN".into(),
+            kind: IndexerKind::BtnJsonRpc,
+            url: format!("http://{addr}/"),
+            api_key: Some(SecretString::new("btn_key_0123456789abcdef")),
+            enabled: true,
+            requests_per_minute: 60,
+            burst: 20,
+            max_queries_per_hour: Some(150),
+            interactive_reserve: Some(10),
+            hunt_enabled: true,
+            ignore_env_proxy: Some(true),
+            ..Default::default()
+        };
+        let client = Arc::new(BtnJsonRpcClient::from_config(&cfg).unwrap());
+        g.set_btn_rpc_client(Some(client)).await;
+
+        let report = g.sync_btn_account_state().await.unwrap();
+        assert_eq!(report.synced_snatches, 600);
+        assert_eq!(*pages_seen.lock().unwrap(), vec![0, 250, 500]);
+
+        let snatches = db.list_tracker_snatches("broadcasthe.net").await.unwrap();
+        assert_eq!(snatches.len(), 600);
+
+        // S01 at 30h, ratio 0.2 -> SeasonPack (120h required), unsatisfied, hnr_active, unverified hash marked.
+        let s01 = snatches
+            .iter()
+            .find(|s| s.torrent_id.as_deref() == Some("1000"))
+            .unwrap();
+        assert_eq!(s01.release_kind, "season");
+        assert!(!s01.satisfied);
+        assert!(s01.hnr_active);
+        assert_eq!(s01.origin, "btn_snatchlist_unverified");
+
+        // Series 1 with downloaded == 0 -> SeasonPack, zero false H&R alert for 0-progress exempt download.
+        let series1 = snatches
+            .iter()
+            .find(|s| s.torrent_id.as_deref() == Some("1001"))
+            .unwrap();
+        assert_eq!(series1.release_kind, "season");
+        assert!(!report.active_alerts.iter().any(|a| a.contains("tid 1001")));
+
+        // Page 3 item reconciled to real 40-char hex hash via transfer_bindings; stale btn-tid-1599 deleted.
+        let reconciled = snatches
+            .iter()
+            .find(|s| s.torrent_id.as_deref() == Some("1599"))
+            .unwrap();
+        assert_eq!(reconciled.info_hash, verified_hash);
+        assert_eq!(reconciled.origin, "btn_snatchlist");
+        assert!(snatches.iter().all(|s| s.info_hash != "btn-tid-1599"));
+    }
+
+    #[tokio::test]
+    async fn auto022_outage_grouping_merges_landof_tv_and_broadcasthe_net() {
+        let now = Utc::now();
+        let mut transfers = Vec::new();
+        let mut fs_map = BTreeMap::new();
+        for (i, dom) in ["landof.tv", "tracker.landof.tv", "broadcasthe.net"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut t = sample_transfer(200, 2.0, Some("Unregistered torrent"));
+            t.id = format!("btn-out-{i}");
+            t.info_hash = format!("btn-out-{i}");
+            t.tracker_domain = Some(dom.into());
+            t.added_at = now - chrono::Duration::days(10);
+            fs_map.insert(
+                unregistered_first_seen_key("recording-qbit", &t.info_hash),
+                now - chrono::Duration::hours(2),
+            );
+            transfers.push(t);
+        }
+        let db = Database::open_in_memory().unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let backend = Arc::new(RecordingBackend {
+            transfers: StdRwLock::new(transfers),
+            ..Default::default()
+        });
+        router.register_backend(backend).await;
+        let g = GuardianEngine::new(
+            GuardianConfig::default(),
+            vec![],
+            db,
+            router,
+            EventBus::default(),
+        );
+        g.store()
+            .save_kv_timestamps("guardian.unregistered_first_seen", &fs_map)
+            .await
+            .unwrap();
+        let report = g.audit().await.unwrap();
+        assert_eq!(report.unregistered_count, 0);
+        assert_eq!(report.pending_reannounce_count, 3);
+    }
+
+    #[tokio::test]
+    async fn auto026_prune_unregistered_cap_not_starved_by_held_items() {
+        let dir = tempdir().unwrap();
+        let held_path = dir.path().join("held.mkv");
+        let ok_path = dir.path().join("ok.mkv");
+        std::fs::write(&held_path, b"held").unwrap();
+        std::fs::write(&ok_path, b"ok").unwrap();
+
+        let now = Utc::now();
+        let mut held_tr = sample_transfer(200, 2.0, Some("Unregistered torrent"));
+        held_tr.id = "h-held".into();
+        held_tr.info_hash = "h-held".into();
+        held_tr.save_path = dir.path().to_path_buf();
+        held_tr.files = vec![TransferFile {
+            path: held_path.clone(),
+            size_bytes: 4,
+            progress: 1.0,
+            ..Default::default()
+        }];
+        let mut ok_tr = sample_transfer(200, 2.0, Some("Unregistered torrent"));
+        ok_tr.id = "h-ok".into();
+        ok_tr.info_hash = "h-ok".into();
+        ok_tr.save_path = dir.path().to_path_buf();
+        ok_tr.files = vec![TransferFile {
+            path: ok_path.clone(),
+            size_bytes: 2,
+            progress: 1.0,
+            ..Default::default()
+        }];
+
+        let mut fs_map = BTreeMap::new();
+        fs_map.insert(
+            unregistered_first_seen_key("recording-qbit", "h-held"),
+            now - chrono::Duration::hours(2),
+        );
+        fs_map.insert(
+            unregistered_first_seen_key("recording-qbit", "h-ok"),
+            now - chrono::Duration::hours(2),
+        );
+
+        let db = Database::open_in_memory().unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let backend = Arc::new(RecordingBackend {
+            transfers: StdRwLock::new(vec![held_tr, ok_tr]),
+            ..Default::default()
+        });
+        router.register_backend(backend.clone()).await;
+        let g = GuardianEngine::new(
+            GuardianConfig {
+                dry_run: false,
+                lock_dry_run: false,
+                max_unregistered_per_pass: 1,
+                ..Default::default()
+            },
+            vec![],
+            db,
+            router,
+            EventBus::default(),
+        )
+        .with_active_reader_check(Arc::new(move |t| t.info_hash == "h-held"));
+        g.store()
+            .save_kv_timestamps("guardian.unregistered_first_seen", &fs_map)
+            .await
+            .unwrap();
+
+        let prev = g.prune(Some(true), None).await.unwrap();
+        let res = g
+            .prune_selected_reviewed(
+                Some(false),
+                None,
+                None,
+                Some(&prev.review_digest),
+                Some(&prev.policy_digest),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.pruned, vec!["h-ok".to_string()]);
     }
 }

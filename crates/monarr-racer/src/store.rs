@@ -56,7 +56,14 @@ pub fn generate_announce_id() -> String {
 pub fn is_forbidden_irc_invite_tokens(bot: &str, cmd: &str) -> bool {
     let bot_low = bot.trim().to_ascii_lowercase();
     let cmd_low = cmd.trim().to_ascii_lowercase();
-    bot_low == "cableguy"
+    let bot_forbidden = bot_low.split([',', ' ', '\t']).any(|seg| {
+        let s = seg.trim();
+        s == "cableguy" || s == "irckey" || s == "irc_key"
+    }) || bot_low.contains("cableguy")
+        || bot_low.contains("irckey")
+        || bot_low.contains("irc_key")
+        || bot_low.contains("irc key");
+    bot_forbidden
         || cmd_low.contains("cableguy")
         || cmd_low.contains("irckey")
         || cmd_low.contains("irc_key")
@@ -64,8 +71,10 @@ pub fn is_forbidden_irc_invite_tokens(bot: &str, cmd: &str) -> bool {
 }
 
 pub fn is_blocked_btn_support_channel(chan: &str) -> bool {
-    let base = chan.split_whitespace().next().unwrap_or(chan).trim();
-    base.eq_ignore_ascii_case("#BTN-Support")
+    chan.split(',').any(|seg| {
+        let base = seg.split_whitespace().next().unwrap_or(seg).trim();
+        base.eq_ignore_ascii_case("#BTN-Support")
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +95,8 @@ pub struct RacerNetworkRow {
     pub reconnect_delay_secs: u64,
     pub max_reconnect_delay_secs: u64,
     pub source: String,
+    #[serde(default)]
+    pub invite_bot: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -314,23 +325,29 @@ pub struct SharedReleaseReservation {
 }
 
 pub fn validate_network_upsert(req: &RacerNetworkUpsert) -> Result<()> {
-    let has_ctrl = |s: &str| s.chars().any(|c| matches!(c, '\r' | '\n' | '\0'));
+    let has_ctrl = |s: &str| s.chars().any(char::is_control);
+    let has_irc_bad_token = |s: &str| {
+        s.chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == ',')
+    };
     if req.name.trim().is_empty() || has_ctrl(&req.name) {
         return Err(MonarrError::Parse(
             "network 'name' is required and cannot contain control chars".into(),
         ));
     }
-    if req.server.trim().is_empty() || has_ctrl(&req.server) {
+    if req.server.trim().is_empty() || has_irc_bad_token(req.server.trim()) {
         return Err(MonarrError::Parse(
-            "network 'server' is required and cannot contain control chars".into(),
+            "network 'server' is required and cannot contain control chars, whitespace, or commas"
+                .into(),
         ));
     }
     if req.port == 0 {
         return Err(MonarrError::Parse("network 'port' must be > 0".into()));
     }
-    if req.nick.trim().is_empty() || has_ctrl(&req.nick) {
+    if req.nick.trim().is_empty() || has_irc_bad_token(req.nick.trim()) {
         return Err(MonarrError::Parse(
-            "network 'nick' is required and cannot contain control chars".into(),
+            "network 'nick' is required and cannot contain control chars, whitespace, or commas"
+                .into(),
         ));
     }
     match req.auth_method.trim().to_ascii_lowercase().as_str() {
@@ -342,27 +359,44 @@ pub fn validate_network_upsert(req: &RacerNetworkUpsert) -> Result<()> {
         }
     }
     for chan in &req.channels {
-        if has_ctrl(chan) || chan.trim().is_empty() {
+        let trimmed = chan.trim();
+        if has_ctrl(chan) || trimmed.is_empty() || trimmed.contains(',') {
             return Err(MonarrError::Parse(
-                "channel names cannot be empty or contain control chars".into(),
+                "channel names cannot be empty or contain control chars or commas".into(),
             ));
         }
-        if is_blocked_btn_support_channel(chan) {
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.is_empty() || parts.len() > 2 || parts.iter().any(|p| has_irc_bad_token(p)) {
+            return Err(MonarrError::Parse(
+                "channel entries must be '#channel' or '#channel key' without extra whitespace or commas".into(),
+            ));
+        }
+        if is_blocked_btn_support_channel(trimmed) {
             return Err(MonarrError::Policy(
                 "auto-joining #BTN-Support is prohibited by BTN policy".into(),
             ));
         }
     }
-    if let Some(ref bot) = req
-        .announce_bots
-        .iter()
-        .find(|b| b.eq_ignore_ascii_case("cableguy"))
-    {
-        return Err(MonarrError::Policy(format!(
-            "forbidden IRC bot '{bot}' rejected by policy"
-        )));
+    for bot in &req.announce_bots {
+        let trimmed = bot.trim();
+        if trimmed.is_empty() || has_irc_bad_token(trimmed) {
+            return Err(MonarrError::Parse(
+                "announce_bots entries cannot be empty or contain control chars, whitespace, or commas"
+                    .into(),
+            ));
+        }
+        if is_forbidden_irc_invite_tokens(trimmed, "") {
+            return Err(MonarrError::Policy(format!(
+                "forbidden IRC bot '{bot}' rejected by policy"
+            )));
+        }
     }
-    let inv_bot = req.invite_bot.as_deref().unwrap_or("");
+    let inv_bot = req.invite_bot.as_deref().unwrap_or("").trim();
+    if !inv_bot.is_empty() && has_irc_bad_token(inv_bot) {
+        return Err(MonarrError::Parse(
+            "invite_bot cannot contain control chars, whitespace, or commas".into(),
+        ));
+    }
     let inv_cmd = req
         .invite_command
         .as_ref()
@@ -519,12 +553,13 @@ impl RacerStore {
     pub async fn list_networks(&self) -> Result<Vec<RacerNetworkRow>> {
         self.db
             .with_conn(|conn| {
+                ensure_racer_networks_invite_bot_column(conn)?;
                 let mut stmt = conn
                     .prepare(
                         "SELECT id, name, enabled, definition_id, indexer_id, server, port,
                                 use_tls, nick, auth_method, vault_secret_key, channels_json,
                                 announce_bots_json, reconnect_delay_secs, max_reconnect_delay_secs,
-                                source, updated_at
+                                source, updated_at, invite_bot
                          FROM racer_networks
                          ORDER BY name ASC",
                     )
@@ -545,11 +580,12 @@ impl RacerStore {
         let nid = id.to_string();
         self.db
             .with_conn(move |conn| {
+                ensure_racer_networks_invite_bot_column(conn)?;
                 conn.query_row(
                     "SELECT id, name, enabled, definition_id, indexer_id, server, port,
                             use_tls, nick, auth_method, vault_secret_key, channels_json,
                             announce_bots_json, reconnect_delay_secs, max_reconnect_delay_secs,
-                            source, updated_at
+                            source, updated_at, invite_bot
                      FROM racer_networks WHERE id = ?1",
                     params![nid],
                     map_network_row,
@@ -1644,6 +1680,39 @@ impl RacerStore {
             .await
     }
 
+    pub async fn commit_canonical_reservation(
+        &self,
+        reservation_id: &str,
+        expected_claim_revision: Option<i64>,
+        info_hash: &str,
+    ) -> Result<bool> {
+        let rid = reservation_id.trim().to_string();
+        if rid.is_empty() {
+            return Ok(false);
+        }
+        let norm_hash = normalize_opt_hash(Some(info_hash)).unwrap_or_default();
+        self.db
+            .with_conn(move |conn| {
+                let now = Utc::now().to_rfc3339();
+                let changed = conn
+                    .execute(
+                        "UPDATE release_reservations
+                         SET state = 'accepted',
+                             info_hash = COALESCE(NULLIF(?1, ''), info_hash),
+                             lease_until_ms = 0,
+                             updated_at = ?2
+                         WHERE reservation_id = ?3
+                           AND ended_at IS NULL
+                           AND state IN ('reserved', 'fetching', 'submitting', 'unknown', 'accepted')
+                           AND (?4 IS NULL OR claim_revision = ?4)",
+                        params![norm_hash, now, rid, expected_claim_revision],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(changed == 1)
+            })
+            .await
+    }
+
     pub async fn commit_shared_release_reservation(
         &self,
         reservation_id: &str,
@@ -1881,6 +1950,10 @@ fn prepare_network_upsert_with_vault(
             .max_reconnect_delay_secs
             .max(req.reconnect_delay_secs.max(1)),
         source: req.source.trim().to_string(),
+        invite_bot: req
+            .invite_bot
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         updated_at: Utc::now(),
     };
     let chans_json =
@@ -1895,15 +1968,40 @@ fn prepare_network_upsert_with_vault(
     })
 }
 
+fn ensure_racer_networks_invite_bot_column(conn: &Connection) -> Result<()> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(racer_networks)")
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    let mut has_invite_bot = false;
+    for c in cols {
+        if c.map_err(|e| MonarrError::Database(e.to_string()))?
+            .eq_ignore_ascii_case("invite_bot")
+        {
+            has_invite_bot = true;
+            break;
+        }
+    }
+    drop(stmt);
+    if !has_invite_bot {
+        conn.execute("ALTER TABLE racer_networks ADD COLUMN invite_bot TEXT", [])
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+    }
+    Ok(())
+}
+
 fn exec_network_upsert(conn: &Connection, prepared: &PreparedNetworkUpsert) -> Result<()> {
+    ensure_racer_networks_invite_bot_column(conn)?;
     let r = &prepared.row;
     conn.execute(
         "INSERT INTO racer_networks (
             id, name, enabled, definition_id, indexer_id, server, port,
             use_tls, nick, auth_method, vault_secret_key, channels_json,
             announce_bots_json, reconnect_delay_secs, max_reconnect_delay_secs,
-            source, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+            source, updated_at, invite_bot
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
          ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             enabled = excluded.enabled,
@@ -1920,7 +2018,8 @@ fn exec_network_upsert(conn: &Connection, prepared: &PreparedNetworkUpsert) -> R
             reconnect_delay_secs = excluded.reconnect_delay_secs,
             max_reconnect_delay_secs = excluded.max_reconnect_delay_secs,
             source = excluded.source,
-            updated_at = excluded.updated_at",
+            updated_at = excluded.updated_at,
+            invite_bot = excluded.invite_bot",
         params![
             r.id,
             r.name,
@@ -1939,6 +2038,7 @@ fn exec_network_upsert(conn: &Connection, prepared: &PreparedNetworkUpsert) -> R
             i64::try_from(r.max_reconnect_delay_secs).unwrap_or(600),
             r.source,
             r.updated_at.to_rfc3339(),
+            r.invite_bot,
         ],
     )
     .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -2033,6 +2133,7 @@ fn map_network_row(
         reconnect_delay_secs: u64::try_from(row.get::<_, i64>(13)?).unwrap_or(60),
         max_reconnect_delay_secs: u64::try_from(row.get::<_, i64>(14)?).unwrap_or(600),
         source: row.get(15)?,
+        invite_bot: row.get(17)?,
         updated_at: DateTime::parse_from_rfc3339(&upd_s)
             .map(|d| d.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now()),
@@ -2894,6 +2995,83 @@ mod tests {
                 .await
                 .unwrap(),
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn auto016_and_auto017_reject_comma_targets_and_persist_invite_bot() {
+        let base = RacerNetworkUpsert {
+            name: "PTP".to_string(),
+            enabled: true,
+            server: "irc.passthepopcorn.me".to_string(),
+            port: 6697,
+            use_tls: true,
+            nick: "monarr-ptp".to_string(),
+            auth_method: "none".to_string(),
+            channels: vec!["#ptp-announce".to_string()],
+            announce_bots: vec!["Hummingbird".to_string()],
+            ..Default::default()
+        };
+
+        for bad in [
+            RacerNetworkUpsert {
+                channels: vec!["#safe,#BTN-Support".to_string()],
+                ..base.clone()
+            },
+            RacerNetworkUpsert {
+                channels: vec!["#safe, #other".to_string()],
+                ..base.clone()
+            },
+            RacerNetworkUpsert {
+                nick: "bad,nick".to_string(),
+                ..base.clone()
+            },
+            RacerNetworkUpsert {
+                invite_bot: Some("CableGuy".to_string()),
+                ..base.clone()
+            },
+            RacerNetworkUpsert {
+                invite_bot: Some("Drone,CableGuy".to_string()),
+                ..base.clone()
+            },
+            RacerNetworkUpsert {
+                announce_bots: vec!["CableGuy".to_string()],
+                ..base.clone()
+            },
+        ] {
+            assert!(
+                validate_network_upsert(&bad).is_err(),
+                "expected validate_network_upsert to reject {bad:?}"
+            );
+        }
+
+        // Fresh DB from monarr-db migration 0023 lacks invite_bot column; store migrates safely.
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let vault = Arc::new(monarr_core::SecretVault::from_raw_key([7u8; 32]));
+        let store = RacerStore::with_vault(Arc::clone(&db), vault);
+        let saved = store
+            .upsert_network(RacerNetworkUpsert {
+                invite_bot: Some("Drone".to_string()),
+                invite_command: Some(SecretString::from("enter #ptp-announce user pass")),
+                ..base
+            })
+            .await
+            .unwrap();
+        assert_eq!(saved.invite_bot.as_deref(), Some("Drone"));
+
+        let loaded = store.get_network(&saved.id).await.unwrap().unwrap();
+        assert_eq!(loaded.invite_bot.as_deref(), Some("Drone"));
+
+        let specs = store.load_enabled_network_specs().await.unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].config.invite_bot.as_deref(), Some("Drone"));
+        assert_eq!(
+            specs[0]
+                .config
+                .invite_command
+                .as_ref()
+                .map(|s| s.expose_secret()),
+            Some("enter #ptp-announce user pass")
         );
     }
 }

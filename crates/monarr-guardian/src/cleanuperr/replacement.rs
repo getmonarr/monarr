@@ -204,6 +204,7 @@ impl CleanuperrRunner {
                         &guardian,
                         &ProtectedInodeContext::default(),
                         &mut strikes,
+                        &mut BTreeMap::new(),
                         Utc::now(),
                         false,
                         Some(&HashMap::from([(t.info_hash.to_lowercase(), key)])),

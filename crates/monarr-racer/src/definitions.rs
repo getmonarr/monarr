@@ -475,6 +475,114 @@ fn extract_info_hash(text: &str) -> Option<String> {
         .map(|m| m.as_str().to_ascii_lowercase())
 }
 
+pub(crate) fn contains_delimited_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    let mut from = 0;
+    while from + nlen <= bytes.len() {
+        let Some(rel) = haystack[from..].find(needle) else {
+            break;
+        };
+        let start = from + rel;
+        let end = start + nlen;
+        let left_ok = start == 0
+            || haystack[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let right_ok = end == bytes.len()
+            || haystack[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        from = start + haystack[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn contains_structured_flag(low: &str, token: &str) -> bool {
+    let bytes = low.as_bytes();
+    let nlen = token.len();
+    let mut from = 0;
+    while from + nlen <= bytes.len() {
+        let Some(rel) = low[from..].find(token) else {
+            break;
+        };
+        let start = from + rel;
+        let end = start + nlen;
+        let left_trimmed = low[..start].trim_end();
+        let right_trimmed = low[end..].trim_start();
+        let left_delim = left_trimmed.chars().next_back();
+        let right_delim = right_trimmed.chars().next();
+        let left_ok = matches!(left_delim, Some('[' | '|' | '/' | '(' | ',' | ':'));
+        let right_ok = matches!(right_delim, Some(']' | '|' | '/' | ')' | ',' | ':'));
+        let word_bounded_left = start == 0
+            || low[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let word_bounded_right = end == bytes.len()
+            || low[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if word_bounded_left && word_bounded_right && (left_ok || right_ok) {
+            return true;
+        }
+        from = start + low[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn contains_web_source_token(low: &str) -> bool {
+    if contains_structured_flag(low, "web") {
+        return true;
+    }
+    const PREV_RES_TOKENS: &[&str] = &["2160p", "1080p", "1080i", "720p", "576p", "480p", "sd"];
+    const NEXT_CODEC_TOKENS: &[&str] = &[
+        "h.264", "h264", "x264", "h.265", "h265", "x265", "hevc", "av1", "xvid", "aac", "ddp",
+        "dd5", "ac3", "flac", "mp3", "dts",
+    ];
+    let bytes = low.as_bytes();
+    let nlen = 3;
+    let mut from = 0;
+    while from + nlen <= bytes.len() {
+        let Some(rel) = low[from..].find("web") else {
+            break;
+        };
+        let start = from + rel;
+        let end = start + nlen;
+        let prev = low[..start].chars().next_back();
+        let next = low[end..].chars().next();
+        if matches!(prev, Some('.' | '-' | ' ')) && matches!(next, Some('.' | '-' | ' ')) {
+            let before_tok = low[..start.saturating_sub(1)]
+                .rsplit(['.', '-', ' ', '[', '|', '/'])
+                .next()
+                .unwrap_or("");
+            let after_slice = low[end.saturating_add(1)..].trim_start();
+            let prev_ok = PREV_RES_TOKENS.contains(&before_tok);
+            let next_ok = NEXT_CODEC_TOKENS.iter().any(|tok| {
+                after_slice.starts_with(tok)
+                    && after_slice[tok.len()..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !c.is_ascii_alphanumeric())
+            });
+            if prev_ok || next_ok {
+                return true;
+            }
+        }
+        from = start + 1;
+    }
+    false
+}
+
 pub fn enrich_announce_metadata(meta: &mut AnnounceMetadata, text: &str) {
     let low = text.to_ascii_lowercase();
     if meta.category.is_none() {
@@ -490,25 +598,28 @@ pub fn enrich_announce_metadata(meta: &mut AnnounceMetadata, text: &str) {
             meta.category = Some("Season".to_string());
         }
     }
-    if low.contains("fasttorrent") {
+    if contains_delimited_token(&low, "fasttorrent") {
         meta.fasttorrent = true;
     }
-    if low.contains("foreign") {
+    if contains_structured_flag(&low, "foreign") {
         meta.foreign = true;
     }
-    if low.contains("dual audio") || low.contains("dual-audio") || low.contains("dualaudio") {
+    if contains_delimited_token(&low, "dual audio")
+        || contains_delimited_token(&low, "dual-audio")
+        || contains_delimited_token(&low, "dualaudio")
+    {
         meta.dual_audio = true;
     }
-    if low.contains("internal") {
+    if contains_delimited_token(&low, "internal") {
         meta.internal = true;
         if meta.origin.is_none() {
             meta.origin = Some("INTERNAL".to_string());
         }
     }
     if meta.origin.is_none() {
-        if low.contains(" | scene") || low.contains("[scene]") || low.contains("scene") {
+        if contains_structured_flag(&low, "scene") {
             meta.origin = Some("SCENE".to_string());
-        } else if low.contains(" | p2p") || low.contains("[p2p]") {
+        } else if contains_structured_flag(&low, "p2p") {
             meta.origin = Some("P2P".to_string());
         }
     }
@@ -533,26 +644,31 @@ pub fn enrich_announce_metadata(meta: &mut AnnounceMetadata, text: &str) {
         meta.series = extract_bracket_field(text, "Series");
     }
     for res in ["2160p", "1080p", "1080i", "720p", "576p", "480p"] {
-        if low.contains(res) && meta.resolution.is_none() {
+        if contains_delimited_token(&low, res) && meta.resolution.is_none() {
             meta.resolution = Some(res.to_string());
         }
     }
     for src in [
         "web-dl", "webdl", "webrip", "hdtv", "bluray", "bdrip", "remux", "dvdrip", "web",
     ] {
-        if low.contains(src) && meta.source.is_none() {
+        let matched = if src == "web" {
+            contains_web_source_token(&low)
+        } else {
+            contains_delimited_token(&low, src)
+        };
+        if matched && meta.source.is_none() {
             meta.source = Some(src.to_string());
         }
     }
     for codec in [
         "h.265", "x265", "hevc", "h.264", "x264", "av1", "xvid", "flac", "mp3", "aac",
     ] {
-        if low.contains(codec) && meta.codec.is_none() {
+        if contains_delimited_token(&low, codec) && meta.codec.is_none() {
             meta.codec = Some(codec.to_string());
         }
     }
     for cont in ["mkv", "mp4", "avi", "m2ts", "flac", "mp3"] {
-        if low.contains(cont) && meta.container.is_none() {
+        if contains_delimited_token(&low, cont) && meta.container.is_none() {
             meta.container = Some(cont.to_string());
         }
     }
@@ -1008,6 +1124,8 @@ pub fn shared_definitions() -> &'static DefinitionRegistry {
 struct PendingBlock {
     tracker_label: String,
     tracker_key: String,
+    channel: String,
+    sender: String,
     lines: Vec<String>,
     title: String,
     size_bytes: u64,
@@ -1033,7 +1151,35 @@ impl MultiLineAssembler {
         self.pending.is_some()
     }
 
+    pub fn pending_origin(&self) -> Option<(&str, &str)> {
+        self.pending
+            .as_ref()
+            .map(|p| (p.channel.as_str(), p.sender.as_str()))
+    }
+
+    pub fn pending_deadline(&self) -> Option<Instant> {
+        self.pending.as_ref().map(|p| p.started_at + p.timeout)
+    }
+
+    pub fn set_pending_origin_if_unset(&mut self, channel: &str, sender: &str) {
+        if let Some(ref mut p) = self.pending {
+            if p.channel.is_empty() {
+                p.channel = channel.to_string();
+            }
+            if p.sender.is_empty() {
+                p.sender = sender.to_string();
+            }
+        }
+    }
+
     pub fn flush_stale(&mut self, max_age: Duration) -> Option<ParsedAnnounce> {
+        self.flush_stale_with_origin(max_age).map(|(_, _, p)| p)
+    }
+
+    pub fn flush_stale_with_origin(
+        &mut self,
+        max_age: Duration,
+    ) -> Option<(String, String, ParsedAnnounce)> {
         let is_stale = self
             .pending
             .as_ref()
@@ -1042,19 +1188,33 @@ impl MultiLineAssembler {
             return None;
         }
         self.pending.take().map(|p| {
+            let chan = if p.channel.is_empty() {
+                "#announce".to_string()
+            } else {
+                p.channel
+            };
+            let sender = if p.sender.is_empty() {
+                "bot".to_string()
+            } else {
+                p.sender
+            };
             let download_url = format!("irc://{}/announce", p.tracker_key);
-            ParsedAnnounce {
-                announce: IrcAnnounce {
-                    tracker: p.tracker_label,
-                    title: p.title,
-                    download_url,
-                    size_bytes: p.size_bytes,
-                    is_freeleech: p.tracker_key == "btn",
-                    metadata: Some(p.metadata),
+            (
+                chan,
+                sender,
+                ParsedAnnounce {
+                    announce: IrcAnnounce {
+                        tracker: p.tracker_label,
+                        title: p.title,
+                        download_url,
+                        size_bytes: p.size_bytes,
+                        is_freeleech: p.tracker_key == "btn",
+                        metadata: Some(p.metadata),
+                    },
+                    tracker_key: p.tracker_key,
+                    raw_secret_url: None,
                 },
-                tracker_key: p.tracker_key,
-                raw_secret_url: None,
-            }
+            )
         })
     }
 
@@ -1142,6 +1302,8 @@ impl MultiLineAssembler {
             self.pending = Some(PendingBlock {
                 tracker_label: tracker_label.to_string(),
                 tracker_key: def.def.tracker_key.clone(),
+                channel: String::new(),
+                sender: String::new(),
                 lines: vec![clean.to_string()],
                 title,
                 size_bytes: parse_size_to_bytes(clean),
@@ -1246,6 +1408,8 @@ impl MultiLineAssembler {
                     self.pending = Some(PendingBlock {
                         tracker_label: tracker_label.to_string(),
                         tracker_key: "btn".to_string(),
+                        channel: String::new(),
+                        sender: String::new(),
                         lines: vec![clean.to_string()],
                         title: rel,
                         size_bytes: 0,
@@ -1260,9 +1424,25 @@ impl MultiLineAssembler {
         }
 
         if let Some(mut p) = self.pending.take() {
+            p.lines.push(clean.to_string());
             if line2_re.is_match(clean) {
                 enrich_announce_metadata(&mut p.metadata, clean);
-                self.pending = Some(p);
+                if p.lines.len() >= p.max_lines {
+                    emitted.push(ParsedAnnounce {
+                        announce: IrcAnnounce {
+                            tracker: p.tracker_label,
+                            title: p.title,
+                            download_url: "irc://btn/announce".to_string(),
+                            size_bytes: p.size_bytes,
+                            is_freeleech: true,
+                            metadata: Some(p.metadata),
+                        },
+                        tracker_key: "btn".to_string(),
+                        raw_secret_url: None,
+                    });
+                } else {
+                    self.pending = Some(p);
+                }
                 return emitted;
             }
             if !is_non_release_irc_message(clean)
@@ -1293,7 +1473,22 @@ impl MultiLineAssembler {
             if sz > 0 {
                 p.size_bytes = sz;
             }
-            self.pending = Some(p);
+            if p.lines.len() >= p.max_lines {
+                emitted.push(ParsedAnnounce {
+                    announce: IrcAnnounce {
+                        tracker: p.tracker_label,
+                        title: p.title,
+                        download_url: "irc://btn/announce".to_string(),
+                        size_bytes: p.size_bytes,
+                        is_freeleech: true,
+                        metadata: Some(p.metadata),
+                    },
+                    tracker_key: "btn".to_string(),
+                    raw_secret_url: None,
+                });
+            } else {
+                self.pending = Some(p);
+            }
             return emitted;
         }
 
@@ -1825,5 +2020,68 @@ mod tests {
         assert_eq!(emitted.len(), 1);
         assert!(!assembler.has_pending());
         assert_eq!(emitted[0].announce.download_url, "irc://btn/torrent/987654");
+    }
+
+    #[test]
+    fn auto018_btn_block_tracks_lines_and_flushes_at_max_lines_and_new_line1() {
+        let mut assembler = MultiLineAssembler::new();
+        assert!(assembler
+            .feed_btn_block("BTN", "NOW BROADCASTING! [Show.A.S01E01.1080p.WEB-DL-NTb]")
+            .is_empty());
+        assert!(assembler
+            .feed_btn_block("BTN", "[ Title: Pilot ] [ Series: Show A ]")
+            .is_empty());
+        assert!(assembler.feed_btn_block("BTN", "[ 1.2 GiB ]").is_empty());
+        assert!(assembler.has_pending());
+        assert_eq!(assembler.pending.as_ref().unwrap().lines.len(), 3);
+
+        // New line 1 flushes the incomplete previous block cleanly.
+        let flushed =
+            assembler.feed_btn_block("BTN", "NOW BROADCASTING! [Show.B.S01E02.1080p.WEB-DL-NTb]");
+        assert_eq!(flushed.len(), 1);
+        assert!(flushed[0].announce.title.contains("Show.A"));
+        assert!(assembler.has_pending());
+        assert_eq!(assembler.pending.as_ref().unwrap().lines.len(), 1);
+
+        // 4th non-URL line hits max_lines: 4 and flushes cleanly.
+        assert!(assembler
+            .feed_btn_block("BTN", "[ Title: Ep2 ] [ Series: Show B ]")
+            .is_empty());
+        assert!(assembler.feed_btn_block("BTN", "[ 1.4 GiB ]").is_empty());
+        let capped = assembler.feed_btn_block("BTN", "[ extra line 4 ]");
+        assert_eq!(capped.len(), 1);
+        assert!(capped[0].announce.title.contains("Show.B"));
+        assert!(!assembler.has_pending());
+    }
+
+    #[test]
+    fn auto020_delimited_metadata_extraction_avoids_substring_false_positives() {
+        let mut meta = AnnounceMetadata::default();
+        enrich_announce_metadata(
+            &mut meta,
+            "Gravity.S01E01.1080p.WEB-DL.H.264-GRP | MKV / P2P",
+        );
+        assert_eq!(meta.container.as_deref(), Some("mkv"));
+        assert_eq!(meta.origin.as_deref(), Some("P2P"));
+        assert_eq!(meta.source.as_deref(), Some("web-dl"));
+        assert!(!meta.foreign);
+
+        let mut meta2 = AnnounceMetadata::default();
+        enrich_announce_metadata(
+            &mut meta2,
+            "The.Foreigner.2017.Crime.Scene.1080p.BluRay.x264-GRP",
+        );
+        assert!(!meta2.foreign);
+        assert_eq!(meta2.origin, None);
+        assert_eq!(meta2.source.as_deref(), Some("bluray"));
+        assert_eq!(meta2.container, None);
+
+        let mut meta3 = AnnounceMetadata::default();
+        enrich_announce_metadata(&mut meta3, "Charlottes.Web.2006");
+        assert_eq!(meta3.source, None);
+
+        let mut meta4 = AnnounceMetadata::default();
+        enrich_announce_metadata(&mut meta4, "Show.S01E01.1080p.WEB.H.264-GRP");
+        assert_eq!(meta4.source.as_deref(), Some("web"));
     }
 }

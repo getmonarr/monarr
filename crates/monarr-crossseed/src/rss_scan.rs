@@ -189,8 +189,16 @@ pub(crate) struct Preview {
     source_tracker: Option<String>,
 }
 
+fn policy_fingerprint(cfg: &CrossSeedConfig) -> Option<serde_json::Value> {
+    let mut value = serde_json::to_value(cfg).ok()?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("dry_run");
+    }
+    Some(value)
+}
+
 impl CrossSeedEngine {
-    async fn remember_preview(
+    pub(crate) async fn remember_preview(
         &self,
         bytes: Vec<u8>,
         report: &crate::CrossSeedMatchReport,
@@ -199,7 +207,7 @@ impl CrossSeedEngine {
         target: &CrossSeedSearchStateRow,
     ) {
         const MEMORY_CAP: usize = 8 * 1024 * 1024;
-        let Ok(config) = serde_json::to_value(cfg) else {
+        let Some(config) = policy_fingerprint(cfg) else {
             return;
         };
         if bytes.len() > MEMORY_CAP {
@@ -241,6 +249,33 @@ impl CrossSeedEngine {
         if cfg.dry_run {
             return Err(MonarrError::Policy("Preview-only policy is active".into()));
         }
+        let (preview_config, preview_indexer, preview_source_tracker) = {
+            let previews = self.previews.lock().await;
+            let p = previews
+                .iter()
+                .find(|p| p.summary.id == id && p.summary.expires_at > Utc::now())
+                .ok_or_else(|| {
+                    MonarrError::NotFound("Preview expired, evicted or already used".into())
+                })?;
+            (
+                p.config.clone(),
+                p.indexer.clone(),
+                p.source_tracker.clone(),
+            )
+        };
+        let source = self
+            .indexer_source()
+            .await
+            .ok_or_else(|| MonarrError::Config("Indexer source unavailable".into()))?;
+        let domains = source.indexer_domains().await;
+        if policy_fingerprint(&cfg).as_ref() != Some(&preview_config)
+            || !filter_indexer_ids_for_target(&cfg, preview_source_tracker.as_deref(), &domains)
+                .contains(&preview_indexer)
+        {
+            return Err(MonarrError::Policy(
+                "Search policy changed or source unavailable. Preview again.".into(),
+            ));
+        }
         let preview = {
             let mut previews = self.previews.lock().await;
             let pos = previews
@@ -253,19 +288,6 @@ impl CrossSeedEngine {
                 .remove(pos)
                 .ok_or_else(|| MonarrError::NotFound("Preview is no longer available".into()))?
         };
-        let source = self
-            .indexer_source()
-            .await
-            .ok_or_else(|| MonarrError::Config("Indexer source unavailable".into()))?;
-        let domains = source.indexer_domains().await;
-        if serde_json::to_value(&cfg).ok().as_ref() != Some(&preview.config)
-            || !filter_indexer_ids_for_target(&cfg, preview.source_tracker.as_deref(), &domains)
-                .contains(&preview.indexer)
-        {
-            return Err(MonarrError::Policy(
-                "Search policy changed or source unavailable. Preview again.".into(),
-            ));
-        }
         // Full verification, duplicate, ownership, write and client safeguards run again.
         let result = self
             .try_match_and_inject_with_source(&preview.bytes, false, TriggerSource::Search)
@@ -387,10 +409,7 @@ pub fn build_crossseed_queries(
 }
 
 fn canonical_domain(raw: &str) -> String {
-    raw.trim()
-        .to_ascii_lowercase()
-        .trim_end_matches('.')
-        .to_string()
+    crate::canonical_tracker_domain(raw)
 }
 
 pub fn filter_indexer_ids_for_target(
@@ -464,8 +483,45 @@ pub async fn discover_search_targets(
     let mut covered_paths: Vec<PathBuf> = Vec::new();
     let now = Utc::now();
 
+    let roots = if cfg.data_dirs.is_empty() {
+        data_roots.to_vec()
+    } else {
+        cfg.data_dirs.clone()
+    };
+
     for t in &transfers {
-        covered_paths.push(t.save_path.clone());
+        let local_save_path = if !t.instance_id.trim().is_empty() {
+            engine
+                .transfers
+                .translate_remote_to_local_for_instance(Some(&t.instance_id), &t.save_path)
+                .await
+                .ok()
+        } else {
+            engine
+                .transfers
+                .translate_remote_to_local_for_instance(None, &t.save_path)
+                .await
+                .ok()
+        };
+        if let Some(local_save) = local_save_path {
+            let trimmed_name = t.name.trim();
+            let is_shared_root = roots.iter().any(|r| r == &local_save);
+            if !trimmed_name.is_empty()
+                && !trimmed_name.contains(['/', '\\'])
+                && trimmed_name != "."
+                && trimmed_name != ".."
+            {
+                let content_path =
+                    if local_save.file_name().and_then(|n| n.to_str()) == Some(trimmed_name) {
+                        local_save.clone()
+                    } else {
+                        local_save.join(trimmed_name)
+                    };
+                covered_paths.push(content_path);
+            } else if !is_shared_root {
+                covered_paths.push(local_save);
+            }
+        }
         if t.progress < 0.999 {
             continue;
         }
@@ -501,16 +557,12 @@ pub async fn discover_search_targets(
     }
 
     if cfg.data_based_search {
-        let roots = if cfg.data_dirs.is_empty() {
-            data_roots.to_vec()
-        } else {
-            cfg.data_dirs.clone()
-        };
+        let data_limit = cfg.max_searches_per_cycle.clamp(25, 200);
         let data_targets = store::list_data_dirs_from_inodes(
             &engine.db,
             &roots,
             DATA_SEARCH_MIN_FILE_BYTES,
-            25,
+            data_limit,
             0,
         )
         .await?;
@@ -914,6 +966,17 @@ async fn run_batch(
     Ok(())
 }
 
+fn is_retryable_crossseed_error(err: &MonarrError) -> bool {
+    match err {
+        MonarrError::Network(_) | MonarrError::RateLimited { .. } => true,
+        MonarrError::Policy(msg) => {
+            let low = msg.to_ascii_lowercase();
+            low.contains("already in-flight") || low.contains("timeout")
+        }
+        _ => false,
+    }
+}
+
 /// Passive RSS matcher reading cached items from `CrossSeedIndexerSource::recent_rss_items`
 /// (zero-double-poll against `RssRingCache`), deduplicating via bounded LRU + `crossseed_rss_seen`.
 pub async fn run_rss_sweep(
@@ -981,17 +1044,19 @@ pub async fn run_rss_sweep(
             } else {
                 "no_size_match"
             };
-            {
-                let mut lru = engine.rss_seen_lru.lock().await;
-                lru.insert(dedup_key.clone());
+            if !dry_run {
+                {
+                    let mut lru = engine.rss_seen_lru.lock().await;
+                    lru.insert(dedup_key.clone());
+                }
+                seen_batch.push(CrossSeedRssSeenRow {
+                    dedup_key,
+                    indexer_id: cand.indexer_id,
+                    title: cand.title,
+                    outcome: outcome.to_string(),
+                    seen_at: now,
+                });
             }
-            seen_batch.push(CrossSeedRssSeenRow {
-                dedup_key,
-                indexer_id: cand.indexer_id,
-                title: cand.title,
-                outcome: outcome.to_string(),
-                seen_at: now,
-            });
             continue;
         }
 
@@ -1007,22 +1072,26 @@ pub async fn run_rss_sweep(
         {
             Ok(b) => b,
             Err(e) => {
+                let retryable = is_retryable_crossseed_error(&e);
                 let msg = redact_embedded_urls(&e.to_string());
-                debug!(title = %cand.title, error = %msg, "rss cross-seed fetch failed");
+                debug!(title = %cand.title, error = %msg, retryable, "rss cross-seed fetch failed");
                 report.errors.push(msg);
-                seen_batch.push(CrossSeedRssSeenRow {
-                    dedup_key: dedup_key.clone(),
-                    indexer_id: cand.indexer_id,
-                    title: cand.title,
-                    outcome: "error".to_string(),
-                    seen_at: now,
-                });
-                let mut lru = engine.rss_seen_lru.lock().await;
-                lru.insert(dedup_key);
+                if !dry_run && !retryable {
+                    seen_batch.push(CrossSeedRssSeenRow {
+                        dedup_key: dedup_key.clone(),
+                        indexer_id: cand.indexer_id,
+                        title: cand.title,
+                        outcome: "error".to_string(),
+                        seen_at: now,
+                    });
+                    let mut lru = engine.rss_seen_lru.lock().await;
+                    lru.insert(dedup_key);
+                }
                 continue;
             }
         };
 
+        let mut retryable_err = false;
         let outcome = match engine
             .try_match_and_inject_with_source(&bytes, dry_run, TriggerSource::Rss)
             .await
@@ -1044,25 +1113,28 @@ pub async fn run_rss_sweep(
                 }
             }
             Err(e) => {
+                retryable_err = is_retryable_crossseed_error(&e);
                 report.errors.push(redact_embedded_urls(&e.to_string()));
                 "error"
             }
         };
 
-        {
-            let mut lru = engine.rss_seen_lru.lock().await;
-            lru.insert(dedup_key.clone());
+        if !dry_run && !retryable_err {
+            {
+                let mut lru = engine.rss_seen_lru.lock().await;
+                lru.insert(dedup_key.clone());
+            }
+            seen_batch.push(CrossSeedRssSeenRow {
+                dedup_key,
+                indexer_id: cand.indexer_id,
+                title: cand.title,
+                outcome: outcome.to_string(),
+                seen_at: now,
+            });
         }
-        seen_batch.push(CrossSeedRssSeenRow {
-            dedup_key,
-            indexer_id: cand.indexer_id,
-            title: cand.title,
-            outcome: outcome.to_string(),
-            seen_at: now,
-        });
     }
 
-    if !seen_batch.is_empty() {
+    if !dry_run && !seen_batch.is_empty() {
         let _ = store::record_crossseed_rss_seen_batch(
             &engine.db,
             &seen_batch,

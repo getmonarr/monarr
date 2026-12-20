@@ -1,5 +1,7 @@
-use crate::store::{GuardianRuleSet, ShareLimitRuleRecord, TrackerRuleRecord};
-use crate::{infer_btn_torrent_kind, is_btn_tracker_domain};
+use crate::store::{
+    GuardianRuleSet, ProtectedInodeContext, ShareLimitRuleRecord, TrackerRuleRecord,
+};
+use crate::{infer_btn_torrent_kind, is_btn_tracker_domain, tracker_domains_equivalent};
 use chrono::{DateTime, Utc};
 use monarr_core::config::{GuardianConfig, MutationPolicy};
 use monarr_core::{
@@ -78,9 +80,7 @@ pub fn compute_safety_verdict(nlink: u64, hnr_locked: bool) -> SafetyVerdict {
 }
 
 pub(crate) fn builtin_tracker_defaults(domain: &str) -> Option<(f64, f64, bool)> {
-    if monarr_core::host_matches_domain(domain, "broadcasthe.net")
-        || monarr_core::host_matches_domain(domain, "landof.tv")
-    {
+    if monarr_core::is_immutable_btn_tracker_domain(domain) {
         Some((24.0, 1.0, true))
     } else if monarr_core::host_matches_domain(domain, "passthepopcorn.me") {
         Some((48.0, 1.0, true))
@@ -138,7 +138,7 @@ pub(crate) fn resolve_tracker_policy(
         }
 
         if let Some(cfg_rule) = cfg.tracker_rules.iter().find(|r| {
-            if !monarr_core::host_matches_domain(d, &r.tracker_domain) {
+            if !tracker_domains_equivalent(d, &r.tracker_domain) {
                 return false;
             }
             if r.categories.is_empty() {
@@ -209,7 +209,7 @@ fn find_db_tracker_rule<'a>(
     rules
         .iter()
         .filter(|r| r.enabled)
-        .filter(|r| monarr_core::host_matches_domain(domain_lower, &r.tracker_domain))
+        .filter(|r| tracker_domains_equivalent(domain_lower, &r.tracker_domain))
         .min_by_key(|r| r.priority)
 }
 
@@ -380,6 +380,7 @@ pub struct TransferSafetyContext<'a> {
     pub staging_dir: Option<PathBuf>,
     pub evidence_timestamp: Option<DateTime<Utc>>,
     pub observation_max_age_secs: i64,
+    pub first_seen_unregistered: Option<DateTime<Utc>>,
     pub tracker_rule_verified_override: Option<bool>,
     pub enforce_active_state_guard: bool,
 }
@@ -418,6 +419,7 @@ impl<'a> TransferSafetyContext<'a> {
             staging_dir: cfg.orphan_recycle_dir.clone(),
             evidence_timestamp: Some(now),
             observation_max_age_secs: 300,
+            first_seen_unregistered: None,
             tracker_rule_verified_override: None,
             enforce_active_state_guard: true,
         }
@@ -557,7 +559,14 @@ pub fn evaluate_transfer_decision_with_context(
     }
 
     let links = (shared_hardlinks, max_nlink, missing_files);
-    let classified = classify_transfer_with_links(t, ctx.cfg, ctx.rules, None, now, links);
+    let classified = classify_transfer_with_links(
+        t,
+        ctx.cfg,
+        ctx.rules,
+        ctx.first_seen_unregistered,
+        now,
+        links,
+    );
     let policy = resolve_tracker_policy(t, ctx.cfg, ctx.rules);
     let (hnr_satisfied, remaining_seed_secs) = evaluate_hnr_obligation(t, &policy, now);
     let mount = build_mount_info(t, &observed_files, ctx.staging_dir.as_deref());
@@ -847,13 +856,13 @@ fn classify_transfer_with_links(
         }
     }
 
-    // Preserve the grace window but never let a tracker message override a keep rule.
+    // Preserve the grace window without falling back to `t.added_at` to declare Unregistered,
+    // and never let an older torrent's tracker message override a keep rule (HnR / tag / bonus).
     let mut unregistered = None;
+    let mut unregistered_pending_grace: Option<String> = None;
     if cfg.prune_unregistered {
         if let Some(ref status) = t.tracker_status {
             if matches_unregistered_status(status, cfg) {
-                let reference_ts = first_seen_unregistered.unwrap_or(t.added_at);
-                let age_secs = (now - reference_ts).num_seconds().max(0);
                 let min_btn_grace = if is_btn_tracker_domain(t.tracker_domain.as_deref()) {
                     900
                 } else {
@@ -862,17 +871,36 @@ fn classify_transfer_with_links(
                 let grace_secs = i64::try_from(cfg.unregistered_grace_secs)
                     .unwrap_or(i64::MAX)
                     .max(min_btn_grace);
-                if age_secs < grace_secs {
-                    return make_entry(
-                        GuardianClassification::PendingReannounce,
-                        format!(
-                            "tracker reported '{status}' within {grace_secs}s grace window (elapsed {age_secs}s); waiting for reannounce"
-                        ),
-                        "wait_reannounce",
-                        true,
-                    );
+                match first_seen_unregistered {
+                    None => {
+                        let reason = format!(
+                            "tracker reported '{status}' (first seen not yet recorded); waiting for {grace_secs}s grace window"
+                        );
+                        if (now - t.added_at).num_seconds().max(0) < grace_secs {
+                            return make_entry(
+                                GuardianClassification::PendingReannounce,
+                                reason,
+                                "wait_reannounce",
+                                true,
+                            );
+                        }
+                        unregistered_pending_grace = Some(reason);
+                    }
+                    Some(reference_ts) => {
+                        let age_secs = (now - reference_ts).num_seconds().max(0);
+                        if age_secs < grace_secs {
+                            return make_entry(
+                                GuardianClassification::PendingReannounce,
+                                format!(
+                                    "tracker reported '{status}' within {grace_secs}s grace window (elapsed {age_secs}s); waiting for reannounce"
+                                ),
+                                "wait_reannounce",
+                                true,
+                            );
+                        }
+                        unregistered = Some(status);
+                    }
                 }
-                unregistered = Some(status);
             }
         }
     }
@@ -905,6 +933,15 @@ fn classify_transfer_with_links(
             "tracker rule marks torrent as bonus-point permaseed".into(),
             "keep_bonus",
             false,
+        );
+    }
+
+    if let Some(reason) = unregistered_pending_grace {
+        return make_entry(
+            GuardianClassification::PendingReannounce,
+            reason,
+            "wait_reannounce",
+            true,
         );
     }
 
@@ -1084,7 +1121,7 @@ fn share_limit_rule_matches(
         let dom_ok = t.tracker_domain.as_deref().is_some_and(|td| {
             rule.tracker_domains
                 .iter()
-                .any(|d| monarr_core::host_matches_domain(td, d))
+                .any(|d| tracker_domains_equivalent(td, d))
         });
         if !dom_ok {
             return false;
@@ -1103,6 +1140,29 @@ pub fn evaluate_share_limit_for_transfer(
     mutation_policy: &MutationPolicy,
     dry_run: bool,
     now: DateTime<Utc>,
+) -> ShareLimitEvaluation {
+    evaluate_share_limit_for_transfer_with_inodes(
+        t,
+        effective_tags,
+        cfg,
+        rules,
+        mutation_policy,
+        dry_run,
+        now,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_share_limit_for_transfer_with_inodes(
+    t: &TransferInfo,
+    effective_tags: &[String],
+    cfg: &GuardianConfig,
+    rules: &GuardianRuleSet,
+    mutation_policy: &MutationPolicy,
+    dry_run: bool,
+    now: DateTime<Utc>,
+    inode_ctx: Option<&ProtectedInodeContext>,
 ) -> ShareLimitEvaluation {
     let Some(rule) = match_share_limit_rule(t, effective_tags, &rules.share_limit_rules) else {
         // Even when no share-limit rule matches, neutralize client-delegated
@@ -1168,7 +1228,12 @@ pub fn evaluate_share_limit_for_transfer(
         let mut t_with_eff_tags = t.clone();
         t_with_eff_tags.tags = effective_tags.to_vec();
         let mut ctx = TransferSafetyContext::for_guardian(cfg, rules, now);
+        ctx.instance_id = (!t.instance_id.is_empty()).then(|| t.instance_id.clone());
         ctx.policy_revision = Some(rule.id.clone());
+        if let Some(inodes) = inode_ctx {
+            ctx.library_owned_paths = inodes.library_paths.iter().cloned().collect();
+            ctx.library_owned_inodes = inodes.library_inodes.iter().copied().collect();
+        }
         let (decision, assessment, missing_files) =
             evaluate_transfer_decision_with_context(&t_with_eff_tags, &ctx, now);
 
@@ -1817,6 +1882,108 @@ mod tests {
         assert_eq!(
             eval.cleanup_disposition,
             CleanupDisposition::DeleteTorrentOnly
+        );
+    }
+
+    #[test]
+    fn auto022_landof_tv_matches_broadcasthe_net_db_cfg_and_share_limit_rules() {
+        let now = Utc::now();
+        let cfg = GuardianConfig {
+            tracker_rules: vec![monarr_core::config::TrackerGuardianRule {
+                tracker_domain: "broadcasthe.net".into(),
+                min_seed_hours: 48.0,
+                min_ratio: 1.0,
+                max_seed_days: None,
+                bonus_point_keep: true,
+                delete_policy: Some(DeletePolicy::SafeHardlink),
+                categories: vec![],
+            }],
+            ..Default::default()
+        };
+        let mut t = sample_transfer_with_status(None, 2, now);
+        t.tracker_domain = Some("tracker.landof.tv".into());
+        t.seed_time_secs = 200 * 3600;
+        t.ratio = 2.0;
+
+        // 1. DB rule on broadcasthe.net applies protect_bonus_points + tracker_tag="btn" to landof.tv.
+        let mut db_rules = GuardianRuleSet::default();
+        db_rules.tracker_rules.push(TrackerRuleRecord {
+            id: "btn-db".into(),
+            tracker_domain: "broadcasthe.net".into(),
+            display_name: "BTN".into(),
+            tracker_tag: Some("btn".into()),
+            min_seed_hours: 24.0,
+            min_ratio: 1.0,
+            max_seed_days: None,
+            max_ratio: None,
+            max_inactive_days: None,
+            enforce_hnr: true,
+            protect_bonus_points: true,
+            delete_policy: DeletePolicy::SafeHardlink,
+            priority: 1,
+            enabled: true,
+            updated_at: now,
+        });
+        let db_pol = resolve_tracker_policy(&t, &cfg, &db_rules);
+        assert!(db_pol.protect_bonus_points);
+        assert_eq!(db_pol.tracker_tag.as_deref(), Some("btn"));
+
+        // 2. Config rule on broadcasthe.net also matches landof.tv.
+        let cfg_pol = resolve_tracker_policy(&t, &cfg, &GuardianRuleSet::default());
+        assert!(cfg_pol.protect_bonus_points);
+        assert_eq!(cfg_pol.rule_name.as_deref(), Some("broadcasthe.net"));
+
+        // 3. Share-limit rule scoped to broadcasthe.net matches landof.tv.
+        let sl_rule = ShareLimitRuleRecord {
+            id: "sl-btn".into(),
+            name: "BTN rule".into(),
+            priority: 1,
+            enabled: true,
+            include_categories: vec![],
+            exclude_categories: vec![],
+            include_all_tags: vec![],
+            include_any_tags: vec![],
+            exclude_tags: vec![],
+            tracker_domains: vec!["broadcasthe.net".into()],
+            max_ratio: Some(1.0),
+            max_seeding_time_mins: None,
+            max_inactive_time_mins: None,
+            min_seeding_time_mins: 0,
+            limit_upload_speed_kib: None,
+            cleanup: false,
+            delete_hardlinked: false,
+            resume_torrent_after_change: false,
+            add_group_to_tag: false,
+            updated_at: now,
+        };
+        let sl_slice = [sl_rule];
+        let matched = match_share_limit_rule(&t, &[], &sl_slice);
+        assert!(matched.is_some());
+    }
+
+    #[test]
+    fn auto023_unregistered_without_first_seen_never_falls_back_to_added_at() {
+        let now = Utc::now();
+        let mut t = sample_transfer_with_status(Some("Unregistered torrent"), 24, now);
+        t.tracker_domain = Some("tracker.example".into());
+        t.seed_time_secs = 200 * 3600;
+        t.ratio = 2.0;
+        let cfg = GuardianConfig::default();
+        let rules = GuardianRuleSet::default();
+
+        // No first_seen_unregistered -> PendingReannounce even though added_at is 24h ago.
+        let res = classify_transfer_with_rules(&t, &cfg, &rules, None, now);
+        assert_eq!(
+            res.entry.classification,
+            GuardianClassification::PendingReannounce
+        );
+
+        // With first_seen_unregistered past grace -> Unregistered.
+        let past_grace = now - ChronoDuration::seconds((cfg.unregistered_grace_secs + 60) as i64);
+        let res_past = classify_transfer_with_rules(&t, &cfg, &rules, Some(past_grace), now);
+        assert_eq!(
+            res_past.entry.classification,
+            GuardianClassification::Unregistered
         );
     }
 }

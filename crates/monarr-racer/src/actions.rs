@@ -7,6 +7,9 @@ use crate::store::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use monarr_core::irc_locator::{AnnounceDownloadResolver, IrcAnnounceLocator};
+use monarr_core::policy::{
+    assert_safe_btn_download_url, is_immutable_btn_tracker_domain, is_immutable_ptp_tracker_domain,
+};
 use monarr_core::traits::TransferSubmissionError;
 use monarr_core::{
     redact_embedded_urls, redact_url_secrets, AddTransferRequest, EventBus, MonarrError,
@@ -14,7 +17,10 @@ use monarr_core::{
     TransferSource, TransferTuningPatch, DEFAULT_MAX_TORRENT_BYTES,
 };
 use monarr_db::{Database, TorrentAttempt};
-use monarr_kernel::http::{validate_http_url, HttpClientPool};
+use monarr_kernel::http::{
+    read_bounded_json, send_with_ssrf_redirects_with_policy, validate_http_url_with_policy,
+    HttpClientPool, IpScopePolicy,
+};
 use monarr_metainfo::{bencode::decode_with_raw_info, metainfo::TorrentMetainfo};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -29,12 +35,50 @@ use tracing::warn;
 pub const ACTION_QUEUE_CAP: usize = 256;
 pub const ACTION_CONCURRENCY_MAX: usize = 4;
 pub const MAX_WEBHOOK_PAYLOAD_BYTES: usize = 64 * 1024;
+pub const MAX_EXTERNAL_ARR_RESPONSE_BYTES: usize = 256 * 1024;
 
 pub fn is_strict_whitelist_tracker_key(tracker_key: &str) -> bool {
     matches!(
-        tracker_key.trim().to_ascii_lowercase().as_str(),
-        "btn" | "broadcasthenet" | "ptp" | "passthepopcorn" | "hdbits" | "hdb"
+        crate::irc_resolve::normalize_tracker_key(tracker_key).as_str(),
+        "btn" | "ptp" | "hdbits"
     )
+}
+
+fn ip_scope_policy(allow_private_url: bool) -> IpScopePolicy {
+    if allow_private_url {
+        IpScopePolicy::AllowPrivateButBlockMetadata
+    } else {
+        IpScopePolicy::PublicOnly
+    }
+}
+
+fn resolve_tracker_hint(tracker_key: &str, meta_tracker_domain: Option<&str>) -> Option<String> {
+    if let Some(canonical) = crate::irc_resolve::canonical_tracker_domain(tracker_key) {
+        if let Some(meta_dom) = meta_tracker_domain {
+            let m = meta_dom.trim().trim_end_matches('.').to_ascii_lowercase();
+            let same_family = (is_immutable_btn_tracker_domain(canonical)
+                && is_immutable_btn_tracker_domain(&m))
+                || (is_immutable_ptp_tracker_domain(canonical)
+                    && is_immutable_ptp_tracker_domain(&m));
+            if same_family {
+                return Some(canonical.to_string());
+            }
+        }
+        return Some(canonical.to_string());
+    }
+    let trimmed = tracker_key
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if !trimmed.is_empty()
+        && trimmed.contains('.')
+        && !trimmed.chars().any(|c| c.is_whitespace() || c == '/')
+    {
+        return Some(trimmed);
+    }
+    meta_tracker_domain
+        .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
 }
 
 /// Redact passkeys, authkeys, API keys, and credentialed URLs from all Racer action and IRC
@@ -226,9 +270,12 @@ impl RacerReservationGate for StoreReservationGate {
     }
 
     async fn commit(&self, reservation_id: &str, info_hash: &str) -> Result<()> {
-        self.store
-            .commit_shared_release_reservation(reservation_id, info_hash, Utc::now())
-            .await
+        let (rid, rev) = split_durable_reservation_token(reservation_id);
+        let _ = self
+            .store
+            .commit_canonical_reservation(rid, rev, info_hash)
+            .await?;
+        Ok(())
     }
 
     async fn release(&self, reservation_id: &str, reason: &str) -> Result<()> {
@@ -771,21 +818,38 @@ impl ActionExecutor {
         true
     }
 
-    fn release_hourly_in_memory(&self, action_id: &str, tracker_key: &str, at: DateTime<Utc>) {
-        let norm_tracker = tracker_key.trim().to_ascii_lowercase();
-        let target_ts = at.timestamp();
-        let mut guard = self
-            .hourly_history
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(q) = guard.get_mut(action_id) {
-            if let Some(pos) = q
-                .iter()
-                .rposition(|h| h.tracker_key == norm_tracker && h.at_epoch_secs == target_ts)
-            {
-                q.remove(pos);
-            }
+    async fn post_json_no_redirect(
+        &self,
+        url_raw: &str,
+        allow_private_url: bool,
+        serialized: Vec<u8>,
+        label: &str,
+    ) -> Result<()> {
+        let policy = ip_scope_policy(allow_private_url);
+        let url = validate_http_url_with_policy(url_raw, policy)?;
+        assert_safe_btn_download_url(url.as_str())?;
+        let resp = send_with_ssrf_redirects_with_policy(
+            &self.deps.http,
+            reqwest::Method::POST,
+            url.as_str(),
+            policy,
+            false,
+            0,
+            |req, _is_same_origin| {
+                req.timeout(Duration::from_secs(10))
+                    .header("Content-Type", "application/json")
+                    .body(serialized.clone())
+            },
+        )
+        .await?;
+        assert_safe_btn_download_url(resp.url().as_str())?;
+        if !resp.status().is_success() {
+            return Err(MonarrError::Network(format!(
+                "{label} HTTP {}",
+                resp.status()
+            )));
         }
+        Ok(())
     }
 
     async fn allow_hourly(
@@ -820,19 +884,6 @@ impl ActionExecutor {
             dry_run,
             now,
         ))
-    }
-
-    async fn release_hourly(&self, action_id: &str, tracker_key: &str, at: DateTime<Utc>) {
-        if let Some(ref store) = self.deps.store {
-            if let Err(e) = store
-                .release_action_hourly_hit(action_id, tracker_key, at)
-                .await
-            {
-                warn!(action_id = %action_id, error = %e, "failed releasing persisted action hourly hit");
-            }
-        } else {
-            self.release_hourly_in_memory(action_id, tracker_key, at);
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1075,6 +1126,13 @@ impl ActionExecutor {
                 summaries.push(summary);
                 continue;
             }
+            let mut hourly_guard = HourlySlotGuard::new(
+                self,
+                &action.id,
+                &job.tracker_key,
+                now,
+                !job.dry_run && hourly_budget_configured,
+            );
             // For TransferClient actions with a waiting delay, reserve canonical source identity
             // before sleeping so concurrent producers cannot double-grab and injected blocks hold
             // cleanly when post-wait rechecks execute.
@@ -1114,9 +1172,7 @@ impl ActionExecutor {
                                 )
                                 .await;
                             }
-                            if !job.dry_run && hourly_budget_configured {
-                                self.release_hourly(&action.id, &job.tracker_key, now).await;
-                            }
+                            hourly_guard.release_now().await;
                             let summary = ActionExecutionSummary {
                                 action_id: action.id.clone(),
                                 action_type: action.action_type.clone(),
@@ -1159,9 +1215,7 @@ impl ActionExecutor {
                                     )
                                     .await;
                                 }
-                                if !job.dry_run && hourly_budget_configured {
-                                    self.release_hourly(&action.id, &job.tracker_key, now).await;
-                                }
+                                hourly_guard.release_now().await;
                                 let summary = ActionExecutionSummary {
                                     action_id: action.id.clone(),
                                     action_type: action.action_type.clone(),
@@ -1186,9 +1240,7 @@ impl ActionExecutor {
                                     )
                                     .await;
                                 }
-                                if !job.dry_run && hourly_budget_configured {
-                                    self.release_hourly(&action.id, &job.tracker_key, now).await;
-                                }
+                                hourly_guard.release_now().await;
                                 let summary = ActionExecutionSummary {
                                     action_id: action.id.clone(),
                                     action_type: action.action_type.clone(),
@@ -1216,6 +1268,7 @@ impl ActionExecutor {
                                     )
                                     .await;
                                 }
+                                hourly_guard.release_now().await;
                                 let summary = ActionExecutionSummary {
                                     action_id: action.id.clone(),
                                     action_type: action.action_type.clone(),
@@ -1243,9 +1296,7 @@ impl ActionExecutor {
                             )
                             .await;
                         }
-                        if !job.dry_run && hourly_budget_configured {
-                            self.release_hourly(&action.id, &job.tracker_key, now).await;
-                        }
+                        hourly_guard.release_now().await;
                         let summary = ActionExecutionSummary {
                             action_id: action.id.clone(),
                             action_type: action.action_type.clone(),
@@ -1287,6 +1338,7 @@ impl ActionExecutor {
                         )
                         .await;
                     }
+                    hourly_guard.release_now().await;
                     let summary = ActionExecutionSummary {
                         action_id: action.id.clone(),
                         action_type: action.action_type.clone(),
@@ -1350,6 +1402,7 @@ impl ActionExecutor {
             let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let summary = match last_res {
                 Ok(outcome) => {
+                    hourly_guard.commit();
                     if dedup_claimed {
                         self.finalize_dedup_receipt(
                             &action.id,
@@ -1373,7 +1426,13 @@ impl ActionExecutor {
                     }
                 }
                 Err(fail) => {
+                    let withhold_retry = fail.withhold_retry;
                     let err = fail.error;
+                    if withhold_retry {
+                        hourly_guard.commit();
+                    } else {
+                        hourly_guard.release_now().await;
+                    }
                     if dedup_claimed {
                         self.finalize_dedup_receipt(
                             &action.id,
@@ -1390,9 +1449,6 @@ impl ActionExecutor {
                             if msg.starts_with("duplicate reservation:")
                                 || msg.contains("conflicting active")
                     );
-                    if is_dup_reservation && !job.dry_run && hourly_budget_configured {
-                        self.release_hourly(&action.id, &job.tracker_key, now).await;
-                    }
                     let status = if is_dup_reservation {
                         "duplicate"
                     } else if matches!(err, MonarrError::Policy(_)) {
@@ -1731,42 +1787,46 @@ impl ActionExecutor {
                 };
 
                 // Parse metainfo to resolve & verify exact info_hash / v2_hash before atomic commit.
-                let (resolved_hash, resolved_v2) = match TorrentMetainfo::from_bytes(
-                    &resolved.bytes,
-                ) {
-                    Ok(meta) => {
-                        let parsed_v1 = meta.info_hash_v1_hex.to_ascii_lowercase();
-                        if let Some(ah) = announce_hash {
-                            if !ah.eq_ignore_ascii_case(&parsed_v1) {
-                                release_pre_token(
-                                    active_reservation_id.as_ref(),
-                                    "metainfo info_hash mismatch".into(),
-                                )
-                                .await;
-                                return Err(MonarrError::Policy(format!(
+                let (resolved_hash, resolved_v2, meta_tracker_domain) =
+                    match TorrentMetainfo::from_bytes(&resolved.bytes) {
+                        Ok(meta) => {
+                            let parsed_v1 = meta.info_hash_v1_hex.to_ascii_lowercase();
+                            let tracker_dom = meta.tracker_domain();
+                            if let Some(ah) = announce_hash {
+                                if !ah.eq_ignore_ascii_case(&parsed_v1) {
+                                    release_pre_token(
+                                        active_reservation_id.as_ref(),
+                                        "metainfo info_hash mismatch".into(),
+                                    )
+                                    .await;
+                                    return Err(MonarrError::Policy(format!(
                                     "resolved torrent info_hash {parsed_v1} does not match announced hash {ah}"
                                 ))
                                 .into());
+                                }
+                            }
+                            (parsed_v1, meta.info_hash_v2_hex, tracker_dom)
+                        }
+                        Err(parse_err) => {
+                            if self.deps.runtime_policy.is_none()
+                                && announce_hash.is_some()
+                                && decode_with_raw_info(&resolved.bytes).is_ok()
+                            {
+                                (
+                                    announce_hash.unwrap_or_default().to_ascii_lowercase(),
+                                    None,
+                                    None,
+                                )
+                            } else {
+                                release_pre_token(
+                                    active_reservation_id.as_ref(),
+                                    "invalid fetched torrent metainfo".into(),
+                                )
+                                .await;
+                                return Err(parse_err.into());
                             }
                         }
-                        (parsed_v1, meta.info_hash_v2_hex)
-                    }
-                    Err(parse_err) => {
-                        if self.deps.runtime_policy.is_none()
-                            && announce_hash.is_some()
-                            && decode_with_raw_info(&resolved.bytes).is_ok()
-                        {
-                            (announce_hash.unwrap_or_default().to_ascii_lowercase(), None)
-                        } else {
-                            release_pre_token(
-                                active_reservation_id.as_ref(),
-                                "invalid fetched torrent metainfo".into(),
-                            )
-                            .await;
-                            return Err(parse_err.into());
-                        }
-                    }
-                };
+                    };
 
                 // Post-fetch recheck: listen-only, automation policy, blocklist (with resolved hash!),
                 // live route, reservation validity, and cancellation.
@@ -1836,7 +1896,8 @@ impl ActionExecutor {
                 req.paused = paused;
                 req.skip_hash_check = skip_hash_check;
                 req.preferred_backend = Some(target_driver);
-                req.tracker_hint = Some(job.tracker_key.clone());
+                req.tracker_hint =
+                    resolve_tracker_hint(&job.tracker_key, meta_tracker_domain.as_deref());
                 req.preferred_backend_name = Some(target_instance_id.clone());
                 req.instance_id = Some(target_instance_id.clone());
                 req.ratio_limit = max_ratio;
@@ -2090,11 +2151,20 @@ impl ActionExecutor {
                         transfer_hash: None,
                     });
                 }
+                let policy_req = Self::build_policy_request(
+                    job,
+                    row,
+                    announce_hash.map(ToOwned::to_owned),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                self.precheck_policy_and_store(&policy_req, None).await?;
                 let safe_title = redact_racer_preview_text(&job.announce.title);
                 let has_direct_url = webhook_url.as_deref().is_some_and(|u| !u.trim().is_empty());
                 if channel_ids.is_empty() && has_direct_url {
                     let url_raw = webhook_url.expect("checked non-empty");
-                    let url = validate_http_url(&url_raw, allow_private_url)?;
                     let body = payload_override.unwrap_or_else(|| {
                         json!({
                             "announce_id": job.announce_id,
@@ -2110,24 +2180,8 @@ impl ActionExecutor {
                     if serialized.len() > MAX_WEBHOOK_PAYLOAD_BYTES {
                         return Err(MonarrError::Policy("webhook body > 64 KiB".into()).into());
                     }
-                    let resp = self
-                        .deps
-                        .http
-                        .no_redirect()
-                        .post(url)
-                        .timeout(Duration::from_secs(10))
-                        .header("Content-Type", "application/json")
-                        .body(serialized)
-                        .send()
-                        .await
-                        .map_err(|e| MonarrError::Network(redact_embedded_urls(&e.to_string())))?;
-                    if !resp.status().is_success() {
-                        return Err(MonarrError::Network(format!(
-                            "webhook HTTP {}",
-                            resp.status()
-                        ))
-                        .into());
-                    }
+                    self.post_json_no_redirect(&url_raw, allow_private_url, serialized, "webhook")
+                        .await?;
                     return Ok(ActionRunOutcome {
                         detail: Some("posted direct webhook".to_string()),
                         transfer_hash: None,
@@ -2153,7 +2207,6 @@ impl ActionExecutor {
                     });
                 }
                 if let Some(url_raw) = webhook_url {
-                    let url = validate_http_url(&url_raw, allow_private_url)?;
                     let body = payload_override.unwrap_or_else(|| {
                         json!({
                             "announce_id": job.announce_id,
@@ -2169,24 +2222,8 @@ impl ActionExecutor {
                     if serialized.len() > MAX_WEBHOOK_PAYLOAD_BYTES {
                         return Err(MonarrError::Policy("webhook body > 64 KiB".into()).into());
                     }
-                    let resp = self
-                        .deps
-                        .http
-                        .no_redirect()
-                        .post(url)
-                        .timeout(Duration::from_secs(10))
-                        .header("Content-Type", "application/json")
-                        .body(serialized)
-                        .send()
-                        .await
-                        .map_err(|e| MonarrError::Network(redact_embedded_urls(&e.to_string())))?;
-                    if !resp.status().is_success() {
-                        return Err(MonarrError::Network(format!(
-                            "webhook HTTP {}",
-                            resp.status()
-                        ))
-                        .into());
-                    }
+                    self.post_json_no_redirect(&url_raw, allow_private_url, serialized, "webhook")
+                        .await?;
                     return Ok(ActionRunOutcome {
                         detail: Some("posted direct webhook".to_string()),
                         transfer_hash: None,
@@ -2204,22 +2241,35 @@ impl ActionExecutor {
                 download_client_id,
                 allow_private_url,
             } => {
-                let target_url = validate_http_url(
+                let policy = ip_scope_policy(allow_private_url);
+                let target_url = validate_http_url_with_policy(
                     &format!("{}/api/v3/release/push", base_url.trim_end_matches('/')),
-                    allow_private_url,
+                    policy,
                 )?;
+                assert_safe_btn_download_url(target_url.as_str())?;
                 if job.dry_run {
                     return Ok(ActionRunOutcome {
                         detail: Some(format!("would push to external {app_kind}")),
                         transfer_hash: None,
                     });
                 }
+                let policy_req = Self::build_policy_request(
+                    job,
+                    row,
+                    announce_hash.map(ToOwned::to_owned),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                self.precheck_policy_and_store(&policy_req, None).await?;
                 let resolver = self.deps.resolver.as_ref().ok_or_else(|| {
                     MonarrError::ModuleUnavailable("AnnounceDownloadResolver not wired".into())
                 })?;
                 let spec = resolver
                     .resolve_announced_download_url(&job.announce.download_url)
                     .await?;
+                assert_safe_btn_download_url(spec.download_url.expose_secret())?;
                 let secrets = self.deps.secret_provider.as_ref().ok_or_else(|| {
                     MonarrError::Config(
                         "TrackerSecretProvider not configured for external_arr".into(),
@@ -2245,19 +2295,29 @@ impl ActionExecutor {
                     "downloadClientId": download_client_id,
                     "guid": job.announce_id,
                 });
-                let client = if allow_private_url {
-                    self.deps.http.no_proxy()
-                } else {
-                    self.deps.http.standard()
-                };
-                let resp = client
-                    .post(target_url)
-                    .timeout(Duration::from_secs(10))
-                    .header("X-Api-Key", api_key.expose_secret().trim())
-                    .json(&body)
-                    .send()
-                    .await
-                    .map_err(|e| MonarrError::Network(redact_embedded_urls(&e.to_string())))?;
+                let serialized =
+                    serde_json::to_vec(&body).map_err(|e| MonarrError::Parse(e.to_string()))?;
+                let api_key_hdr = api_key.expose_secret().trim().to_string();
+                let resp = send_with_ssrf_redirects_with_policy(
+                    &self.deps.http,
+                    reqwest::Method::POST,
+                    target_url.as_str(),
+                    policy,
+                    false,
+                    0,
+                    |req, is_same_origin| {
+                        let mut r = req
+                            .timeout(Duration::from_secs(10))
+                            .header("Content-Type", "application/json")
+                            .body(serialized.clone());
+                        if is_same_origin {
+                            r = r.header("X-Api-Key", api_key_hdr.as_str());
+                        }
+                        r
+                    },
+                )
+                .await?;
+                assert_safe_btn_download_url(resp.url().as_str())?;
                 if !resp.status().is_success() {
                     return Err(MonarrError::Network(format!(
                         "external {app_kind} /release/push HTTP {}",
@@ -2265,10 +2325,15 @@ impl ActionExecutor {
                     ))
                     .into());
                 }
-                let parsed: Value = resp
-                    .json()
+                let parsed: Value = read_bounded_json(resp, MAX_EXTERNAL_ARR_RESPONSE_BYTES)
                     .await
-                    .map_err(|e| MonarrError::Parse(format!("external {app_kind} parse: {e}")))?;
+                    .map_err(|e| match e {
+                        MonarrError::Policy(msg) => MonarrError::Policy(redact_embedded_urls(&msg)),
+                        other => MonarrError::Parse(format!(
+                            "external {app_kind} parse: {}",
+                            redact_embedded_urls(&other.to_string())
+                        )),
+                    })?;
                 let approved = parsed
                     .get("approved")
                     .and_then(Value::as_bool)
@@ -2298,6 +2363,18 @@ impl ActionExecutor {
                 allow_private_url,
             } => {
                 let effective_dry_run = dry_run || job.dry_run;
+                if !effective_dry_run {
+                    let policy_req = Self::build_policy_request(
+                        job,
+                        row,
+                        announce_hash.map(ToOwned::to_owned),
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                    self.precheck_policy_and_store(&policy_req, None).await?;
+                }
                 let info_hash = announce_hash.map(ToOwned::to_owned);
                 let safe_download_url = if effective_dry_run
                     && !IrcAnnounceLocator::is_irc_locator(&job.announce.download_url)
@@ -2319,8 +2396,10 @@ impl ActionExecutor {
                     let url_raw = webhook_url.ok_or_else(|| {
                         MonarrError::Parse("cross_seed webhook mode requires webhook_url".into())
                     })?;
-                    let url = validate_http_url(&url_raw, allow_private_url)?;
-                    if job.dry_run {
+                    let policy = ip_scope_policy(allow_private_url);
+                    let url = validate_http_url_with_policy(&url_raw, policy)?;
+                    assert_safe_btn_download_url(url.as_str())?;
+                    if effective_dry_run {
                         return Ok(ActionRunOutcome {
                             detail: Some(format!(
                                 "would dispatch cross-seed webhook to {}",
@@ -2329,27 +2408,33 @@ impl ActionExecutor {
                             transfer_hash: None,
                         });
                     }
-                    let client = if allow_private_url {
-                        self.deps.http.no_proxy()
-                    } else {
-                        self.deps.http.standard()
-                    };
-                    let resp = client
-                        .post(url)
-                        .timeout(Duration::from_secs(10))
-                        .json(&req)
-                        .send()
-                        .await
-                        .map_err(|e| MonarrError::Network(redact_embedded_urls(&e.to_string())))?;
-                    if !resp.status().is_success() {
-                        return Err(MonarrError::Network(format!(
-                            "cross-seed webhook HTTP {}",
-                            resp.status()
-                        ))
-                        .into());
-                    }
+                    let serialized =
+                        serde_json::to_vec(&req).map_err(|e| MonarrError::Parse(e.to_string()))?;
+                    self.post_json_no_redirect(
+                        url.as_str(),
+                        allow_private_url,
+                        serialized,
+                        "cross-seed webhook",
+                    )
+                    .await?;
                     return Ok(ActionRunOutcome {
                         detail: Some("dispatched cross-seed webhook".to_string()),
+                        transfer_hash: None,
+                    });
+                }
+                if effective_dry_run
+                    && (req.download_url.contains("[REDACTED]")
+                        || req
+                            .download_url
+                            .to_ascii_uppercase()
+                            .contains("%5BREDACTED%5D")
+                        || req.download_url != job.announce.download_url)
+                {
+                    return Ok(ActionRunOutcome {
+                        detail: Some(
+                            "would run cross-seed dry-run (skipped fetch for redacted URL)"
+                                .to_string(),
+                        ),
                         transfer_hash: None,
                     });
                 }
@@ -2362,6 +2447,123 @@ impl ActionExecutor {
                     transfer_hash: None,
                 })
             }
+        }
+    }
+}
+
+fn release_hourly_in_memory_map(
+    hourly_history: &Arc<Mutex<HashMap<String, VecDeque<ActionRateHit>>>>,
+    action_id: &str,
+    tracker_key: &str,
+    at: DateTime<Utc>,
+) {
+    let norm_tracker = tracker_key.trim().to_ascii_lowercase();
+    let target_ts = at.timestamp();
+    let mut guard = hourly_history.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(q) = guard.get_mut(action_id) {
+        if let Some(pos) = q
+            .iter()
+            .rposition(|h| h.tracker_key == norm_tracker && h.at_epoch_secs == target_ts)
+        {
+            q.remove(pos);
+        }
+    }
+}
+
+struct HourlySlotGuard {
+    store: Option<Arc<RacerStore>>,
+    hourly_history: Arc<Mutex<HashMap<String, VecDeque<ActionRateHit>>>>,
+    action_id: String,
+    tracker_key: String,
+    at: DateTime<Utc>,
+    active: bool,
+}
+
+impl HourlySlotGuard {
+    fn new(
+        executor: &ActionExecutor,
+        action_id: &str,
+        tracker_key: &str,
+        at: DateTime<Utc>,
+        active: bool,
+    ) -> Self {
+        Self {
+            store: executor.deps.store.clone(),
+            hourly_history: Arc::clone(&executor.hourly_history),
+            action_id: action_id.to_string(),
+            tracker_key: tracker_key.to_string(),
+            at,
+            active,
+        }
+    }
+
+    fn commit(&mut self) {
+        self.active = false;
+    }
+
+    async fn release_now(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if let Some(ref store) = self.store {
+            if let Err(e) = store
+                .release_action_hourly_hit(&self.action_id, &self.tracker_key, self.at)
+                .await
+            {
+                warn!(
+                    action_id = %self.action_id,
+                    error = %e,
+                    "failed releasing persisted action hourly hit"
+                );
+            }
+        } else {
+            release_hourly_in_memory_map(
+                &self.hourly_history,
+                &self.action_id,
+                &self.tracker_key,
+                self.at,
+            );
+        }
+    }
+}
+
+impl Drop for HourlySlotGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if let Some(store) = self.store.take() {
+            let action_id = self.action_id.clone();
+            let tracker_key = self.tracker_key.clone();
+            let at = self.at;
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    if let Err(e) = store
+                        .release_action_hourly_hit(&action_id, &tracker_key, at)
+                        .await
+                    {
+                        warn!(
+                            action_id = %action_id,
+                            error = %e,
+                            "failed releasing persisted action hourly hit on guard drop"
+                        );
+                    }
+                });
+            } else {
+                warn!(
+                    action_id = %action_id,
+                    "cannot release persisted action hourly hit on drop without tokio runtime"
+                );
+            }
+        } else {
+            release_hourly_in_memory_map(
+                &self.hourly_history,
+                &self.action_id,
+                &self.tracker_key,
+                self.at,
+            );
         }
     }
 }
@@ -2579,6 +2781,502 @@ mod tests {
         assert_eq!(summary[0].status, "succeeded");
         assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
         assert_eq!(sink_hits.load(Ordering::SeqCst), 0);
+        srv.abort();
+    }
+
+    struct CaptureBackend {
+        expected_hash: String,
+        captured_req: Arc<Mutex<Option<AddTransferRequest>>>,
+    }
+
+    #[async_trait]
+    impl TransferBackend for CaptureBackend {
+        fn kind(&self) -> TransferBackendKind {
+            TransferBackendKind::Qbittorrent
+        }
+        fn name(&self) -> &str {
+            "qbit-test"
+        }
+        fn instance_id(&self) -> &str {
+            "qbit-test"
+        }
+        async fn health_check(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
+            let tags = req.tags.clone();
+            let category = req.category.clone();
+            *self.captured_req.lock().unwrap() = Some(req);
+            Ok(TransferInfo {
+                id: self.expected_hash.clone(),
+                info_hash: self.expected_hash.clone(),
+                backend: TransferBackendKind::Qbittorrent,
+                instance_id: "qbit-test".into(),
+                tags,
+                category,
+                ..Default::default()
+            })
+        }
+        async fn get_transfer(&self, _info_hash: &str) -> Result<Option<TransferInfo>> {
+            Ok(None)
+        }
+        async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+            Ok(Vec::new())
+        }
+        async fn control_transfer(
+            &self,
+            _info_hash: &str,
+            _action: monarr_core::TransferAction,
+            _delete_policy: monarr_core::DeletePolicy,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct StaticTorrentResolver(Vec<u8>);
+
+    #[async_trait]
+    impl AnnounceDownloadResolver for StaticTorrentResolver {
+        async fn resolve_announced_download_url(
+            &self,
+            _announce_url: &str,
+        ) -> Result<monarr_core::irc_locator::ResolvedDownloadSpec> {
+            Ok(monarr_core::irc_locator::ResolvedDownloadSpec {
+                indexer_id: Some("btn".into()),
+                tracker_key: "btn".into(),
+                download_url: monarr_core::SecretString::new(
+                    "https://broadcasthe.net/torrents.php?action=download&id=1&authkey=ak&torrent_pass=tp",
+                ),
+                extra_headers: Vec::new(),
+                no_proxy: true,
+            })
+        }
+
+        async fn fetch_announced_torrent_bytes(
+            &self,
+            _announce_url: &str,
+            _max_bytes: usize,
+        ) -> Result<monarr_core::irc_locator::ResolvedTorrentBytes> {
+            Ok(monarr_core::irc_locator::ResolvedTorrentBytes {
+                bytes: self.0.clone(),
+                indexer_id: Some("btn".into()),
+                tracker_key: "btn".into(),
+                filename: None,
+            })
+        }
+    }
+
+    struct HtmlBtnResolver;
+
+    #[async_trait]
+    impl AnnounceDownloadResolver for HtmlBtnResolver {
+        async fn resolve_announced_download_url(
+            &self,
+            _announce_url: &str,
+        ) -> Result<monarr_core::irc_locator::ResolvedDownloadSpec> {
+            Ok(monarr_core::irc_locator::ResolvedDownloadSpec {
+                indexer_id: Some("btn".into()),
+                tracker_key: "btn".into(),
+                download_url: monarr_core::SecretString::new("https://broadcasthe.net/browse.php"),
+                extra_headers: Vec::new(),
+                no_proxy: true,
+            })
+        }
+
+        async fn fetch_announced_torrent_bytes(
+            &self,
+            _announce_url: &str,
+            _max_bytes: usize,
+        ) -> Result<monarr_core::irc_locator::ResolvedTorrentBytes> {
+            unreachable!()
+        }
+    }
+
+    struct PanicCrossSeedSink(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl RacerCrossSeedSink for PanicCrossSeedSink {
+        async fn trigger_cross_seed(&self, _req: RacerCrossSeedRequest) -> Result<Value> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    #[tokio::test]
+    async fn auto004_auto030_auto031_canonical_hint_reservation_commit_and_whitelist() {
+        assert!(is_strict_whitelist_tracker_key("landof.tv"));
+        assert!(is_strict_whitelist_tracker_key("broadcasthe.net"));
+        assert!(is_strict_whitelist_tracker_key("passthepopcorn.me"));
+        assert!(is_strict_whitelist_tracker_key("hdbits.org"));
+        assert!(!is_strict_whitelist_tracker_key("evil-landof.tv"));
+        assert!(!is_strict_whitelist_tracker_key("ipt"));
+
+        let btn_torrent = b"d8:announce28:https://landof.tv/a/announce4:infod6:lengthi1024e4:name8:test.mkv12:piece lengthi16384e6:pieces20:012345678901234567897:privatei1eee".to_vec();
+        let meta = TorrentMetainfo::from_bytes(&btn_torrent).unwrap();
+        let expected_hash = meta.info_hash_v1_hex.to_ascii_lowercase();
+
+        let db = Arc::new(monarr_db::Database::open_in_memory().unwrap());
+        let store = Arc::new(RacerStore::new(Arc::clone(&db)));
+        let gate = Arc::new(StoreReservationGate::new(Arc::clone(&store)));
+        let captured = Arc::new(Mutex::new(None));
+        let exec = ActionExecutor::new(ActionExecutionDeps {
+            http: HttpClientPool::new().unwrap(),
+            store: Some(Arc::clone(&store)),
+            resolver: Some(Arc::new(StaticTorrentResolver(btn_torrent))),
+            transfer_backend: Some(Arc::new(CaptureBackend {
+                expected_hash: expected_hash.clone(),
+                captured_req: Arc::clone(&captured),
+            })),
+            reservation_gate: Some(gate),
+            ..Default::default()
+        });
+        let row = RacerActionRow {
+            id: "act-tc-btn".into(),
+            filter_id: "f-btn".into(),
+            name: "Push BTN".into(),
+            action_type: "transfer_client".into(),
+            enabled: true,
+            priority: 0,
+            continue_on_error: false,
+            delay_secs: 0,
+            max_grabs_per_hour: None,
+            retry_max: 0,
+            retry_backoff_secs: 1,
+            config_json: json!({ "category": "tv" }),
+            updated_at: Utc::now(),
+        };
+        let job = ActionJob {
+            announce_id: "ann-btn-1".into(),
+            filter_id: "f-btn".into(),
+            filter_name: "BTN".into(),
+            tracker_key: "btn".into(),
+            announce: IrcAnnounce {
+                tracker: "btn".into(),
+                title: "Show.S01E01.1080p.WEB-DL-NTb".into(),
+                download_url: "irc://btn/torrent/12345".into(),
+                size_bytes: 1024,
+                is_freeleech: true,
+                metadata: None,
+            },
+            actions: vec![row],
+            dry_run: false,
+        };
+
+        let summary = exec.execute_job(job).await;
+        assert_eq!(summary[0].status, "succeeded", "summary={summary:?}");
+        let req = captured.lock().unwrap().take().unwrap();
+        assert_eq!(req.tracker_hint.as_deref(), Some("broadcasthe.net"));
+
+        // AUTO-030: release_reservations updated directly, legacy kv_settings untouched.
+        let (state, stored_hash): (String, Option<String>) = db
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT state, info_hash FROM release_reservations WHERE info_hash = ?1",
+                    [expected_hash],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(state, "accepted");
+        assert!(stored_hash.is_some());
+        assert!(db
+            .get_kv(crate::store::KV_RACER_SHARED_RESERVATIONS)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn auto005_ssrf_redirects_body_cap_and_btn_html_guard_fail_closed() {
+        let redir_target_hits = Arc::new(AtomicUsize::new(0));
+        let redir_target_c = Arc::clone(&redir_target_hits);
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = target_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                redir_target_c.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        // Redirect server (307 -> target_addr) and oversized response server (> 256 KiB).
+        let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let redir_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = redir_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let big_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let big_addr = big_listener.local_addr().unwrap();
+        let big_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = big_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = format!("{{\"pad\":\"{}\"}}", "x".repeat(270 * 1024));
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(body.as_bytes()).await;
+            }
+        });
+
+        let secrets = Arc::new(crate::irc_resolve::InMemorySecretProvider::new());
+        secrets.set("arr.key", "SUPER_API_KEY");
+        let exec = ActionExecutor::new(ActionExecutionDeps {
+            http: HttpClientPool::new().unwrap(),
+            resolver: Some(Arc::new(StaticTorrentResolver(Vec::new()))),
+            secret_provider: Some(secrets.clone()),
+            ..Default::default()
+        });
+        let base_job = |actions| ActionJob {
+            announce_id: "ann-ssrf".into(),
+            filter_id: "f-ssrf".into(),
+            filter_name: "SSRF".into(),
+            tracker_key: "ptp".into(),
+            announce: IrcAnnounce {
+                tracker: "ptp".into(),
+                title: "Movie.2025".into(),
+                download_url: "irc://ptp/torrent/1".into(),
+                size_bytes: 100,
+                is_freeleech: false,
+                metadata: None,
+            },
+            actions,
+            dry_run: false,
+        };
+        let mk_row = |id: &str, action_type: &str, cfg: Value| RacerActionRow {
+            id: id.into(),
+            filter_id: "f-ssrf".into(),
+            name: id.into(),
+            action_type: action_type.into(),
+            enabled: true,
+            priority: 0,
+            continue_on_error: false,
+            delay_secs: 0,
+            max_grabs_per_hour: None,
+            retry_max: 0,
+            retry_backoff_secs: 1,
+            config_json: cfg,
+            updated_at: Utc::now(),
+        };
+
+        // 1) allow_private_url = false rejects loopback across Webhook, ExternalArr, CrossSeed.
+        let wh_priv = exec
+            .execute_job(base_job(vec![mk_row(
+                "wh-priv",
+                "webhook",
+                json!({ "webhook_url": format!("http://{target_addr}/hook"), "allow_private_url": false }),
+            )]))
+            .await;
+        assert_eq!(wh_priv[0].status, "rejected");
+        let arr_priv = exec
+            .execute_job(base_job(vec![mk_row(
+                "arr-priv",
+                "external_arr",
+                json!({ "app_kind": "sonarr", "base_url": format!("http://{target_addr}"), "vault_api_key": "arr.key", "allow_private_url": false }),
+            )]))
+            .await;
+        assert_eq!(arr_priv[0].status, "rejected");
+        let cs_priv = exec
+            .execute_job(base_job(vec![mk_row(
+                "cs-priv",
+                "cross_seed",
+                json!({ "mode": "webhook", "webhook_url": format!("http://{target_addr}/cs"), "allow_private_url": false }),
+            )]))
+            .await;
+        assert_eq!(cs_priv[0].status, "rejected");
+
+        // 2) HTTP 307 redirect fails closed with 0 redirects followed.
+        let arr_redir = exec
+            .execute_job(base_job(vec![mk_row(
+                "arr-redir",
+                "external_arr",
+                json!({ "app_kind": "sonarr", "base_url": format!("http://{redir_addr}"), "vault_api_key": "arr.key", "allow_private_url": true }),
+            )]))
+            .await;
+        assert_eq!(arr_redir[0].status, "rejected");
+        assert_eq!(redir_target_hits.load(Ordering::SeqCst), 0);
+
+        // 3) >256 KiB ExternalArr response fails closed.
+        let arr_big = exec
+            .execute_job(base_job(vec![mk_row(
+                "arr-big",
+                "external_arr",
+                json!({ "app_kind": "sonarr", "base_url": format!("http://{big_addr}"), "vault_api_key": "arr.key", "allow_private_url": true }),
+            )]))
+            .await;
+        assert_eq!(arr_big[0].status, "rejected");
+
+        // 4) BTN HTML URL rejected before ExternalArr POST.
+        let exec_html_btn = ActionExecutor::new(ActionExecutionDeps {
+            http: HttpClientPool::new().unwrap(),
+            resolver: Some(Arc::new(HtmlBtnResolver)),
+            secret_provider: Some(secrets),
+            ..Default::default()
+        });
+        let arr_btn = exec_html_btn
+            .execute_job(base_job(vec![mk_row(
+                "arr-btn",
+                "external_arr",
+                json!({ "app_kind": "sonarr", "base_url": format!("http://{target_addr}"), "vault_api_key": "arr.key", "allow_private_url": true }),
+            )]))
+            .await;
+        assert_eq!(arr_btn[0].status, "rejected");
+        assert_eq!(redir_target_hits.load(Ordering::SeqCst), 0);
+
+        target_srv.abort();
+        redir_srv.abort();
+        big_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn auto019_and_auto021_precheck_effective_dry_run_redacted_skip_and_hourly_guard() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let cs_calls = Arc::new(AtomicUsize::new(0));
+        let db = Arc::new(monarr_db::Database::open_in_memory().unwrap());
+        let store = Arc::new(RacerStore::new(Arc::clone(&db)));
+        store.set_listen_only(true).await.unwrap();
+
+        let exec = ActionExecutor::new(ActionExecutionDeps {
+            http: HttpClientPool::new().unwrap(),
+            store: Some(Arc::clone(&store)),
+            cross_seed_sink: Some(Arc::new(PanicCrossSeedSink(Arc::clone(&cs_calls)))),
+            ..Default::default()
+        });
+        let wh_row = RacerActionRow {
+            id: "act-hourly-1".into(),
+            filter_id: "f-1".into(),
+            name: "WH".into(),
+            action_type: "webhook".into(),
+            enabled: true,
+            priority: 0,
+            continue_on_error: false,
+            delay_secs: 0,
+            max_grabs_per_hour: Some(1),
+            retry_max: 0,
+            retry_backoff_secs: 1,
+            config_json: json!({
+                "webhook_url": format!("http://{addr}/hook"),
+                "allow_private_url": true,
+            }),
+            updated_at: Utc::now(),
+        };
+        let mk_job = |id: &str, url: &str, row: RacerActionRow| ActionJob {
+            announce_id: id.into(),
+            filter_id: "f-1".into(),
+            filter_name: "Movies".into(),
+            tracker_key: "ptp".into(),
+            announce: IrcAnnounce {
+                tracker: "ptp".into(),
+                title: format!("Movie.{id}.1080p"),
+                download_url: url.into(),
+                size_bytes: 1000,
+                is_freeleech: false,
+                metadata: None,
+            },
+            actions: vec![row],
+            dry_run: false,
+        };
+
+        // 1) listen-only blocks webhook AND AUTO-021 releases hourly slot so the next valid call succeeds!
+        let r1 = exec
+            .execute_job(mk_job("1", "irc://ptp/torrent/1", wh_row.clone()))
+            .await;
+        assert_eq!(r1[0].status, "rejected");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        store.set_listen_only(false).await.unwrap();
+        let r2 = exec
+            .execute_job(mk_job("2", "irc://ptp/torrent/2", wh_row))
+            .await;
+        assert_eq!(
+            r2[0].status, "succeeded",
+            "released hourly slot must allow valid announce: {r2:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 2) CrossSeed action-level dry_run: true with job.dry_run: false makes 0 HTTP calls.
+        let cs_wh = RacerActionRow {
+            id: "act-cs-wh".into(),
+            filter_id: "f-1".into(),
+            name: "CS-WH".into(),
+            action_type: "cross_seed".into(),
+            enabled: true,
+            priority: 0,
+            continue_on_error: false,
+            delay_secs: 0,
+            max_grabs_per_hour: None,
+            retry_max: 0,
+            retry_backoff_secs: 1,
+            config_json: json!({
+                "mode": "webhook",
+                "dry_run": true,
+                "webhook_url": format!("http://{addr}/cs"),
+                "allow_private_url": true,
+            }),
+            updated_at: Utc::now(),
+        };
+        let r3 = exec
+            .execute_job(mk_job("3", "irc://ptp/torrent/3", cs_wh))
+            .await;
+        assert_eq!(r3[0].status, "succeeded");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 3) CrossSeed internal dry_run with secret URL does not call sink with [REDACTED] literal.
+        let cs_int = RacerActionRow {
+            id: "act-cs-int".into(),
+            filter_id: "f-1".into(),
+            name: "CS-INT".into(),
+            action_type: "cross_seed".into(),
+            enabled: true,
+            priority: 0,
+            continue_on_error: false,
+            delay_secs: 0,
+            max_grabs_per_hour: None,
+            retry_max: 0,
+            retry_backoff_secs: 1,
+            config_json: json!({ "mode": "internal", "dry_run": true }),
+            updated_at: Utc::now(),
+        };
+        let r4 = exec
+            .execute_job(mk_job(
+                "4",
+                "https://tracker.test/dl?torrent_pass=MY_SECRET",
+                cs_int,
+            ))
+            .await;
+        assert_eq!(r4[0].status, "succeeded");
+        assert_eq!(cs_calls.load(Ordering::SeqCst), 0);
+
         srv.abort();
     }
 }

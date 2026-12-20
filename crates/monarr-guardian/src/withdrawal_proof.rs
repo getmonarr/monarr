@@ -348,7 +348,7 @@ impl Published {
             // and the fresh Guardian duty check. A replacement keeps its
             // own seeding obligations unchanged.
             && (!self.protected || (t.is_private && self.satisfied_domain.as_ref().is_some_and(|d|
-                !d.is_empty() && t.tracker_domain.as_ref().is_some_and(|h| d.eq_ignore_ascii_case(h)))))
+                !d.is_empty() && t.tracker_domain.as_ref().is_some_and(|h| crate::tracker_domains_equivalent(h, d)))))
             && self.instance == t.instance_id
             && self.hash == t.id
             && self
@@ -775,6 +775,22 @@ pub(crate) mod tests {
         fs::write(base.join("library/new.mkv"), "damaged")?;
         assert!(!one.recheck(&db, &t).await?);
         assert!(proof(&db, &t).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auto022_withdrawal_proof_matches_landof_tv_against_broadcasthe_net() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path().canonicalize()?;
+        let db = Database::open_in_memory()?;
+        let mut t = publish(&db, &base, false).await?;
+        update(&db, "UPDATE transfer_bindings SET hnr_protected=1").await?;
+        update(&db,"INSERT INTO tracker_snatches(tracker_domain,info_hash,release_title,size_bytes,release_kind,origin,snatched_at,
+                    seed_time_secs,uploaded_bytes,downloaded_bytes,hnr_active,satisfied)
+                SELECT 'broadcasthe.net',info_hash,release_title,8,'movie','btn_snatchlist','1',100,100,8,0,1 FROM transfer_bindings").await?;
+        t.is_private = true;
+        t.tracker_domain = Some("landof.tv".into());
+        assert!(proof(&db, &t).await?.is_some());
         Ok(())
     }
 }

@@ -206,6 +206,8 @@ pub struct CleanuperrRunner {
     strikes_loaded: Arc<AtomicBool>,
     recent_summaries: Arc<Mutex<VecDeque<CleanuperrExecutionSummary>>>,
     scheduled_write_gate: Arc<RwLock<Option<Arc<dyn monarr_core::ScheduledWriteGate>>>>,
+    review_store: monarr_core::ReviewReceiptStore,
+    review_principal: Arc<RwLock<Option<String>>>,
     hydrate_timeout: Duration,
 }
 
@@ -220,6 +222,7 @@ impl CleanuperrRunner {
     ) -> Self {
         let store = GuardianStore::new(db.clone());
         let initial_gate = guardian.scheduled_write_gate();
+        let review_store = guardian.review_store();
         // The runner reads live Guardian rules, but the owner of this runner
         // must not be retained through its own cleanup slot.
         let guardian = GuardianEngine {
@@ -240,8 +243,23 @@ impl CleanuperrRunner {
             strikes_loaded: Arc::new(AtomicBool::new(false)),
             recent_summaries: Arc::new(Mutex::new(VecDeque::with_capacity(100))),
             scheduled_write_gate: Arc::new(RwLock::new(initial_gate)),
+            review_store,
+            review_principal: Arc::new(RwLock::new(None)),
             hydrate_timeout: Duration::from_secs(30),
         }
+    }
+
+    pub fn with_review_scope(
+        self,
+        store: monarr_core::ReviewReceiptStore,
+        principal: &str,
+    ) -> Self {
+        let mut out = self;
+        out.review_store = store;
+        *out.review_principal
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(monarr_core::normalize_principal(principal));
+        out
     }
 
     pub fn with_scheduled_write_gate(
@@ -318,7 +336,8 @@ impl CleanuperrRunner {
         &self,
         dry_run_override: Option<bool>,
     ) -> Result<CleanuperrExecutionSummary> {
-        self.run_once_reviewed(dry_run_override, None, None).await
+        self.run_once_inner(dry_run_override, None, None, false)
+            .await
     }
 
     pub async fn run_once_reviewed(
@@ -326,6 +345,17 @@ impl CleanuperrRunner {
         dry_run_override: Option<bool>,
         review_digest: Option<&str>,
         policy_digest: Option<&str>,
+    ) -> Result<CleanuperrExecutionSummary> {
+        self.run_once_inner(dry_run_override, review_digest, policy_digest, true)
+            .await
+    }
+
+    async fn run_once_inner(
+        &self,
+        dry_run_override: Option<bool>,
+        review_digest: Option<&str>,
+        policy_digest: Option<&str>,
+        require_review: bool,
     ) -> Result<CleanuperrExecutionSummary> {
         let _pass = self.pass.lock().await;
         let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -418,6 +448,18 @@ impl CleanuperrRunner {
             }
         }
         let now = Utc::now();
+        let mut unreg_first_seen = self
+            .store
+            .load_kv_timestamps("guardian.unregistered_first_seen")
+            .await
+            .unwrap_or_default();
+        let before_unreg = unreg_first_seen.clone();
+        let mut hnr_handled = self
+            .store
+            .load_kv_timestamps("guardian.cleanuperr_hnr_handled")
+            .await
+            .unwrap_or_default();
+        let mut hnr_handled_dirty = false;
         let mut strikes_guard = self.strikes.lock().await;
         if !self.strikes_loaded.load(Ordering::Acquire) {
             match self.store.load_cleanuperr_strikes().await {
@@ -438,6 +480,7 @@ impl CleanuperrRunner {
             &g_cfg,
             &inode_ctx,
             &mut strikes_guard,
+            &mut unreg_first_seen,
             now,
             hydration_degraded,
             Some(&owners),
@@ -451,6 +494,22 @@ impl CleanuperrRunner {
         if let Some(updated_strikes) = strikes_snapshot {
             if let Err(e) = self.store.save_cleanuperr_strikes(&updated_strikes).await {
                 warn!(error = %e, "failed to persist guardian.cleanuperr_strikes");
+            }
+        }
+        if !hydration_degraded && unreg_first_seen != before_unreg {
+            while unreg_first_seen.len() > 10_000 {
+                if let Some(oldest) = unreg_first_seen.keys().next().cloned() {
+                    unreg_first_seen.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            if let Err(e) = self
+                .store
+                .save_kv_timestamps("guardian.unregistered_first_seen", &unreg_first_seen)
+                .await
+            {
+                warn!(error = %e, "failed to persist guardian.unregistered_first_seen");
             }
         }
 
@@ -479,6 +538,8 @@ impl CleanuperrRunner {
             let active_reader = self.guardian.is_transfer_actively_read(t);
             let mut ctx = TransferSafetyContext::for_guardian(&g_cfg, &g_rules, now);
             ctx.instance_id = (!t.instance_id.is_empty()).then(|| t.instance_id.clone());
+            let fs_key = crate::unregistered_first_seen_key(&t.instance_id, &t.info_hash);
+            ctx.first_seen_unregistered = unreg_first_seen.get(&fs_key).copied();
             let owner = owner_attempts.get(&hash_low);
             ctx.attempt_generation = owner.map(|(_, generation)| *generation);
             ctx.delete_policy = Some(DeletePolicy::SafeHardlink);
@@ -512,29 +573,76 @@ impl CleanuperrRunner {
 
         let summary_policy_digest =
             monarr_core::compute_policy_digest(&cleanuperr_policy_rev, None);
-        let summary_review = BatchReviewReceipt::from_decisions(
-            &summary_policy_digest,
-            &candidate_decisions,
-            now,
-            300,
-        );
-        if !effective_dry_run {
-            if let Some(expected_pd) = policy_digest {
-                if expected_pd.trim() != summary_review.policy_digest {
+        let review_principal = self
+            .review_principal
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| monarr_core::normalize_principal("operator"));
+        let summary_review = if require_review {
+            let scope = monarr_core::ReviewScopeKind::CleanuperrRun;
+            if effective_dry_run {
+                let receipt = BatchReviewReceipt::from_decisions_for_principal(
+                    &summary_policy_digest,
+                    &review_principal,
+                    &candidate_decisions,
+                    now,
+                    300,
+                );
+                self.review_store
+                    .issue(scope, &review_principal, receipt, now)
+            } else {
+                let Some(expected_rd) = review_digest.map(str::trim).filter(|s| !s.is_empty())
+                else {
                     return Err(MonarrError::Policy(
-                        "cleanuperr policy_digest mismatch since preview; re-preview required"
+                        "cleanuperr interactive apply requires a single-use review_digest from a prior preview".into(),
+                    ));
+                };
+                self.review_store
+                    .peek_for_apply(scope, &review_principal, expected_rd, now)?;
+                let Some(expected_pd) = policy_digest.map(str::trim).filter(|s| !s.is_empty())
+                else {
+                    return Err(MonarrError::Policy(
+                        "cleanuperr interactive apply requires policy_digest matching the preview"
                             .into(),
                     ));
+                };
+                self.review_store.validate_and_consume(
+                    scope,
+                    &review_principal,
+                    expected_rd,
+                    expected_pd,
+                    &candidate_decisions,
+                    &summary_policy_digest,
+                    now,
+                )?
+            }
+        } else {
+            let receipt = BatchReviewReceipt::from_decisions(
+                &summary_policy_digest,
+                &candidate_decisions,
+                now,
+                300,
+            );
+            if !effective_dry_run {
+                if let Some(expected_pd) = policy_digest {
+                    if expected_pd.trim() != receipt.policy_digest {
+                        return Err(MonarrError::Policy(
+                            "cleanuperr policy_digest mismatch since preview; re-preview required"
+                                .into(),
+                        ));
+                    }
+                }
+                if let Some(expected_rd) = review_digest {
+                    if expected_rd.trim() != receipt.review_digest {
+                        return Err(MonarrError::Policy(
+                            "cleanuperr review_digest mismatch or state changed since preview; re-preview required".into(),
+                        ));
+                    }
                 }
             }
-            if let Some(expected_rd) = review_digest {
-                if expected_rd.trim() != summary_review.review_digest {
-                    return Err(MonarrError::Policy(
-                        "cleanuperr review_digest mismatch or state changed since preview; re-preview required".into(),
-                    ));
-                }
-            }
-        }
+            receipt
+        };
 
         let cap = cfg.max_removals_per_pass.max(1);
         let mut live_actions_taken = 0usize;
@@ -706,7 +814,6 @@ impl CleanuperrRunner {
                 continue;
             }
 
-            live_actions_taken += 1;
             let cat_ctx = self
                 .store
                 .resolve_transfer_catalog_context(&t.info_hash)
@@ -716,6 +823,52 @@ impl CleanuperrRunner {
                 .clone()
                 .unwrap_or_else(|| t.name.clone());
             let resolved_kind = cat_ctx.kind.or(Some(media_kind));
+
+            let hash_low = t.info_hash.trim().to_ascii_lowercase();
+            let hnr_marker_key = owner_attempts
+                .get(&hash_low)
+                .map(|(job_id, generation)| format!("{job_id}:{generation}"));
+            let already_hnr_tagged = t
+                .tags
+                .iter()
+                .any(|tag| tag.eq_ignore_ascii_case("hnr-locked"));
+            let already_hnr_marked = hnr_marker_key
+                .as_deref()
+                .is_some_and(|k| hnr_handled.contains_key(k));
+            if assessment.safety.hnr_locked && (already_hnr_tagged || already_hnr_marked) {
+                skipped_count += 1;
+                let action_taken = "skipped_hnr_already_handled".to_string();
+                if already_hnr_tagged && !already_hnr_marked {
+                    if let Some(ref key) = hnr_marker_key {
+                        hnr_handled.insert(key.clone(), now);
+                        hnr_handled_dirty = true;
+                    }
+                }
+                outcomes.push(CleanuperrActionOutcome {
+                    info_hash: t.info_hash.clone(),
+                    release_title: resolved_title.clone(),
+                    category: t.category.clone(),
+                    verdict: cand.verdict.clone(),
+                    action_taken: action_taken.clone(),
+                    blocklisted: false,
+                    retry_emitted: false,
+                    reason: format!("{}; already tagged/handled as hnr-locked", cand.reason),
+                });
+                audit_rows.push(CleanuperrAuditRecord {
+                    id: next_audit_id(&t.info_hash),
+                    info_hash: t.info_hash.clone(),
+                    release_title: resolved_title,
+                    category: t.category.clone(),
+                    verdict: cand.verdict.clone(),
+                    action_taken,
+                    dry_run: effective_dry_run,
+                    blocklisted: false,
+                    retry_emitted: false,
+                    reason: cand.reason.clone(),
+                    created_at: now,
+                });
+                continue;
+            }
 
             let quarantine = cand.verdict == "malware_file_detected" && cfg.quarantine_malware;
             let stage_held = quarantine && !decision.permissions.stage.is_known_safe();
@@ -935,6 +1088,15 @@ impl CleanuperrRunner {
             if let Some(reference) = &detached {
                 self.db.confirm_torrent_removal(reference).await?;
             }
+            if confirmed {
+                live_actions_taken += 1;
+                if assessment.safety.hnr_locked {
+                    if let Some(key) = hnr_marker_key {
+                        hnr_handled.insert(key, now);
+                        hnr_handled_dirty = true;
+                    }
+                }
+            }
             let retry_emitted = confirmed && cfg.auto_retry_on_remove;
             if confirmed {
                 self.events.publish(MonarrEvent::TransferFailed {
@@ -976,6 +1138,23 @@ impl CleanuperrRunner {
                 reason: cand.reason.clone(),
                 created_at: now,
             });
+        }
+
+        if hnr_handled_dirty {
+            while hnr_handled.len() > 10_000 {
+                if let Some(oldest) = hnr_handled.keys().next().cloned() {
+                    hnr_handled.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            if let Err(e) = self
+                .store
+                .save_kv_timestamps("guardian.cleanuperr_hnr_handled", &hnr_handled)
+                .await
+            {
+                warn!(error = %e, "failed to persist guardian.cleanuperr_hnr_handled");
+            }
         }
 
         if !audit_rows.is_empty() {
@@ -1151,7 +1330,7 @@ fn category_allowed(t: &TransferInfo, cfg: &CleanuperrConfig) -> bool {
 fn normalized_tracker_domain(tr: &TransferInfo) -> Option<String> {
     tr.tracker_domain
         .as_deref()
-        .map(|d| d.trim().to_ascii_lowercase())
+        .map(crate::canonical_tracker_group)
         .filter(|d| !d.is_empty())
 }
 
@@ -1165,8 +1344,18 @@ fn evaluate_cleanuperr_candidates<'a>(
     strikes: &mut StrikeCounter,
     now: DateTime<Utc>,
 ) -> Vec<CleanuperrCandidate<'a>> {
+    let mut unreg_first_seen = BTreeMap::new();
     evaluate_cleanuperr_candidates_with_hydration(
-        transfers, cfg, pcfg, g_cfg, inode_ctx, strikes, now, false, None,
+        transfers,
+        cfg,
+        pcfg,
+        g_cfg,
+        inode_ctx,
+        strikes,
+        &mut unreg_first_seen,
+        now,
+        false,
+        None,
     )
 }
 
@@ -1178,6 +1367,7 @@ fn evaluate_cleanuperr_candidates_with_hydration<'a>(
     g_cfg: &monarr_core::config::GuardianConfig,
     inode_ctx: &ProtectedInodeContext,
     strikes: &mut StrikeCounter,
+    unreg_first_seen: &mut BTreeMap<String, DateTime<Utc>>,
     now: DateTime<Utc>,
     hydration_degraded: bool,
     owners: Option<&HashMap<String, String>>,
@@ -1292,15 +1482,30 @@ fn evaluate_cleanuperr_candidates_with_hydration<'a>(
         if transient_outage || in_outage_domain {
             continue;
         }
+        let fs_key = crate::unregistered_first_seen_key(&tr.instance_id, &tr.info_hash);
         if let Some(ref status) = tr.tracker_status {
-            if matches_unregistered_status(status, g_cfg) && (now - tr.added_at) >= unreg_grace {
-                out.push(CleanuperrCandidate {
-                    transfer: tr,
-                    verdict: "unregistered_tracker".into(),
-                    reason: format!("tracker reported unregistered status '{status}'"),
-                });
+            if matches_unregistered_status(status, g_cfg) {
+                if !hydration_degraded {
+                    unreg_first_seen.entry(fs_key.clone()).or_insert(now);
+                }
+                if unreg_first_seen
+                    .get(&fs_key)
+                    .is_some_and(|&first_seen| (now - first_seen) >= unreg_grace)
+                {
+                    out.push(CleanuperrCandidate {
+                        transfer: tr,
+                        verdict: "unregistered_tracker".into(),
+                        reason: format!("tracker reported unregistered status '{status}'"),
+                    });
+                }
                 continue;
             }
+        }
+        if !hydration_degraded
+            && (tr.tracker_status.is_some()
+                || (tr.has_tracker_error == Some(false) && tr.has_tracker_warning == Some(false)))
+        {
+            unreg_first_seen.remove(&fs_key);
         }
 
         // 4. Queue metadata timeout (`metaDL` or total_bytes == 0).
@@ -1783,17 +1988,24 @@ mod tests {
         let pcfg = CleanuperrPolicyConfig::default();
         let g_cfg = GuardianConfig::default();
         let inode_ctx = ProtectedInodeContext::default();
-        let mut strikes = StrikeCounter::default();
 
         let transfers = [tr];
-        let candidates = evaluate_cleanuperr_candidates(
+        let mut strikes = StrikeCounter::default();
+        let mut unreg_first_seen = BTreeMap::from([(
+            crate::unregistered_first_seen_key(&transfers[0].instance_id, &transfers[0].info_hash),
+            now - ChronoDuration::hours(2),
+        )]);
+        let candidates = evaluate_cleanuperr_candidates_with_hydration(
             &transfers,
             &cfg,
             &pcfg,
             &g_cfg,
             &inode_ctx,
             &mut strikes,
+            &mut unreg_first_seen,
             now,
+            false,
+            None,
         );
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].verdict, "unregistered_tracker");
@@ -1844,14 +2056,26 @@ mod tests {
         let inode_ctx = ProtectedInodeContext::default();
         let mut strikes = StrikeCounter::default();
 
-        let candidates = evaluate_cleanuperr_candidates(
+        let mut unreg_first_seen: BTreeMap<String, DateTime<Utc>> = transfers
+            .iter()
+            .map(|t| {
+                (
+                    crate::unregistered_first_seen_key(&t.instance_id, &t.info_hash),
+                    now - ChronoDuration::hours(2),
+                )
+            })
+            .collect();
+        let candidates = evaluate_cleanuperr_candidates_with_hydration(
             &transfers,
             &cfg,
             &pcfg,
             &g_cfg,
             &inode_ctx,
             &mut strikes,
+            &mut unreg_first_seen,
             now,
+            false,
+            None,
         );
         let outage_unreg: Vec<_> = candidates
             .iter()
@@ -2734,10 +2958,19 @@ mod tests {
         );
         assert_eq!(backend.1.load(Ordering::Relaxed), 0);
 
-        // 3. Active reader holds malware quarantine without remote removal or file move.
-        guardian.set_active_reader_check(Some(Arc::new(|_| true)));
-        let held = runner
+        // 3. Unreviewed interactive live apply fails closed; active reader holds when properly reviewed.
+        assert!(runner
             .run_once_reviewed(Some(false), None, None)
+            .await
+            .is_err());
+        guardian.set_active_reader_check(Some(Arc::new(|_| true)));
+        let preview_held = runner.run_once_reviewed(None, None, None).await.unwrap();
+        let held = runner
+            .run_once_reviewed(
+                Some(false),
+                Some(&preview_held.review_digest),
+                Some(&preview_held.policy_digest),
+            )
             .await
             .unwrap();
         assert_eq!(held.quarantined_count, 0);
@@ -2786,5 +3019,448 @@ mod tests {
             assert_eq!(meta_after.gid(), meta_before.gid());
             assert_eq!(meta_after.mode(), meta_before.mode());
         }
+    }
+
+    #[test]
+    fn auto023_cleanuperr_persists_first_seen_per_instance_and_clears_on_healthy_announce() {
+        let now = Utc::now();
+        let mut tr_a = sample_transfer(
+            "shared_unreg",
+            TransferBackendKind::Qbittorrent,
+            Some("tracker.example"),
+            Some("Unregistered torrent"),
+            24,
+            now,
+        );
+        tr_a.instance_id = "inst-a".into();
+        let mut tr_b = tr_a.clone();
+        tr_b.instance_id = "inst-b".into();
+
+        let cfg = CleanuperrConfig::default();
+        let pcfg = CleanuperrPolicyConfig::default();
+        let g_cfg = GuardianConfig::default();
+        let inode_ctx = ProtectedInodeContext::default();
+        let mut strikes = StrikeCounter::default();
+        let mut unreg_first_seen = BTreeMap::new();
+
+        // Pass 1: 24h-old torrent newly reporting unregistered -> 0 candidates, recorded per instance.
+        let batch1 = [tr_a.clone()];
+        let c1 = evaluate_cleanuperr_candidates_with_hydration(
+            &batch1,
+            &cfg,
+            &pcfg,
+            &g_cfg,
+            &inode_ctx,
+            &mut strikes,
+            &mut unreg_first_seen,
+            now,
+            false,
+            None,
+        );
+        assert!(c1.is_empty());
+        assert!(unreg_first_seen.contains_key("inst-a|shared_unreg"));
+
+        // Past grace on inst-a, inst-b with same hash still gets fresh grace window.
+        let later = now + ChronoDuration::minutes(cfg.unregistered_grace_minutes as i64 + 1);
+        let batch2 = [tr_a.clone(), tr_b];
+        let c2 = evaluate_cleanuperr_candidates_with_hydration(
+            &batch2,
+            &cfg,
+            &pcfg,
+            &g_cfg,
+            &inode_ctx,
+            &mut strikes,
+            &mut unreg_first_seen,
+            later,
+            false,
+            None,
+        );
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c2[0].transfer.instance_id, "inst-a");
+
+        // Healthy announce on inst-a clears marker; next unregistered gets full grace again.
+        let mut healthy_a = tr_a.clone();
+        healthy_a.tracker_status = Some("working".into());
+        healthy_a.has_tracker_error = Some(false);
+        healthy_a.has_tracker_warning = Some(false);
+        let healthy_batch = [healthy_a];
+        let _ = evaluate_cleanuperr_candidates_with_hydration(
+            &healthy_batch,
+            &cfg,
+            &pcfg,
+            &g_cfg,
+            &inode_ctx,
+            &mut strikes,
+            &mut unreg_first_seen,
+            later,
+            false,
+            None,
+        );
+        assert!(!unreg_first_seen.contains_key("inst-a|shared_unreg"));
+
+        let batch3 = [tr_a];
+        let c3 = evaluate_cleanuperr_candidates_with_hydration(
+            &batch3,
+            &cfg,
+            &pcfg,
+            &g_cfg,
+            &inode_ctx,
+            &mut strikes,
+            &mut unreg_first_seen,
+            later + ChronoDuration::minutes(5),
+            false,
+            None,
+        );
+        assert!(c3.is_empty());
+    }
+
+    #[tokio::test]
+    async fn auto024_hnr_locked_emits_single_transfer_failed_without_blocklist() {
+        use async_trait::async_trait;
+        use monarr_core::config::ExternalClientsConfig;
+
+        struct HnrBackend(std::sync::RwLock<Vec<TransferInfo>>);
+        #[async_trait]
+        impl TransferBackend for HnrBackend {
+            fn kind(&self) -> TransferBackendKind {
+                TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                "hnr-qbit"
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(self.0.read().unwrap().clone())
+            }
+            async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
+                Ok(self
+                    .0
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t.info_hash.eq_ignore_ascii_case(info_hash))
+                    .cloned())
+            }
+            async fn add_transfer(
+                &self,
+                _req: monarr_core::AddTransferRequest,
+            ) -> Result<TransferInfo> {
+                unreachable!()
+            }
+            async fn control_transfer(
+                &self,
+                _info_hash: &str,
+                action: monarr_core::TransferAction,
+                _delete_policy: DeletePolicy,
+            ) -> Result<()> {
+                if action == monarr_core::TransferAction::Remove {
+                    panic!("HnR-locked transfer must never be removed");
+                }
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn tune_transfer(
+                &self,
+                info_hash: &str,
+                patch: &TransferTuningPatch,
+            ) -> Result<()> {
+                if let Some(tr) = self
+                    .0
+                    .write()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|t| t.info_hash.eq_ignore_ascii_case(info_hash))
+                {
+                    for add in &patch.add_tags {
+                        if !tr.tags.iter().any(|t| t.eq_ignore_ascii_case(add)) {
+                            tr.tags.push(add.clone());
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let now = Utc::now();
+        let mut hnr = sample_transfer(
+            "h-hnr-24",
+            TransferBackendKind::Qbittorrent,
+            Some("broadcasthe.net"),
+            None,
+            4,
+            now,
+        );
+        hnr.instance_id = "hnr-qbit".into();
+        hnr.is_private = true;
+        hnr.state = TransferState::Downloading;
+        hnr.progress = 0.5;
+        hnr.ratio = 0.1;
+        hnr.seed_time_secs = 3600;
+        hnr.client_state = Some("stalledDL".into());
+        hnr.category = Some("tv-sonarr".into());
+        hnr.tags = vec!["monarr-job-24".into()];
+
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_transfer(&hnr).await.unwrap();
+        db.with_conn(|c| {
+            c.execute_batch(
+                "INSERT INTO catalog_items(id,kind,title,root_path,created_at,updated_at)
+                 VALUES ('tv-24','tv','Show','/tv','now','now');
+                 INSERT INTO torrent_attempts(job_id,driver,instance_id,info_hash,target_json,remote_id,created_at,accepted_at,generation,ended_at)
+                 VALUES ('job-24','qbittorrent','hnr-qbit','h-hnr-24','{}','h-hnr-24','now','now',1,NULL);
+                 INSERT INTO transfer_bindings(id,info_hash,catalog_item_id,attempt_id,release_title,created_at,updated_at)
+                 VALUES ('b-24','h-hnr-24','tv-24','job-24','Show.S01E01','now','now');",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+
+        let backend = Arc::new(HnrBackend(std::sync::RwLock::new(vec![hnr])));
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+        let g = GuardianEngine::new(
+            GuardianConfig {
+                dry_run: false,
+                lock_dry_run: false,
+                ..Default::default()
+            },
+            vec![],
+            db.clone(),
+            router.clone(),
+            events.clone(),
+        );
+        let runner = CleanuperrRunner::new(
+            g,
+            db,
+            router,
+            events,
+            CleanuperrConfig {
+                enabled: true,
+                dry_run: false,
+                blocklist_on_remove: false,
+                auto_retry_on_remove: true,
+                allowed_categories: vec!["tv-sonarr".into()],
+                max_removals_per_pass: 5,
+                ..Default::default()
+            },
+            MutationPolicy {
+                lock_runtime_mutations: false,
+                allow_tv_in_shadow: true,
+                allow_movies_in_shadow: true,
+            },
+        );
+        runner.update_policy_config(CleanuperrPolicyConfig {
+            stalled_max_strikes: 1,
+            ..Default::default()
+        });
+
+        let p1 = runner.run_once(Some(false)).await.unwrap();
+        assert_eq!(p1.hnr_locked_count, 1);
+        let mut pass1_events = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(
+                ev,
+                MonarrEvent::TransferFailed {
+                    auto_retry: true,
+                    ..
+                }
+            ) {
+                pass1_events += 1;
+            }
+        }
+        assert_eq!(pass1_events, 1);
+
+        // Pass 2 with tag still present -> 0 TransferFailed events.
+        let p2 = runner.run_once(Some(false)).await.unwrap();
+        assert_eq!(p2.outcomes[0].action_taken, "skipped_hnr_already_handled");
+        let mut pass2_events = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, MonarrEvent::TransferFailed { .. }) {
+                pass2_events += 1;
+            }
+        }
+        assert_eq!(pass2_events, 0);
+
+        // Pass 3 even after stripping hnr-locked tag -> durable per-(job_id, generation) marker still suppresses storm.
+        backend.0.write().unwrap()[0]
+            .tags
+            .retain(|t| !t.eq_ignore_ascii_case("hnr-locked"));
+        let p3 = runner.run_once(Some(false)).await.unwrap();
+        assert_eq!(p3.outcomes[0].action_taken, "skipped_hnr_already_handled");
+        while let Ok(ev) = rx.try_recv() {
+            assert!(!matches!(ev, MonarrEvent::TransferFailed { .. }));
+        }
+    }
+
+    #[tokio::test]
+    async fn auto026_cleanuperr_reviewed_requires_receipt_and_skips_do_not_starve_budget() {
+        use async_trait::async_trait;
+        use monarr_core::config::ExternalClientsConfig;
+
+        struct BudgetBackend(std::sync::RwLock<Vec<TransferInfo>>);
+        #[async_trait]
+        impl TransferBackend for BudgetBackend {
+            fn kind(&self) -> TransferBackendKind {
+                TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                "budget-qbit"
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(self.0.read().unwrap().clone())
+            }
+            async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
+                Ok(self
+                    .0
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t.info_hash.eq_ignore_ascii_case(info_hash))
+                    .cloned())
+            }
+            async fn add_transfer(
+                &self,
+                _req: monarr_core::AddTransferRequest,
+            ) -> Result<TransferInfo> {
+                unreachable!()
+            }
+            async fn control_transfer(
+                &self,
+                info_hash: &str,
+                action: monarr_core::TransferAction,
+                _delete_policy: DeletePolicy,
+            ) -> Result<()> {
+                if action == monarr_core::TransferAction::Remove {
+                    self.0
+                        .write()
+                        .unwrap()
+                        .retain(|t| !t.info_hash.eq_ignore_ascii_case(info_hash));
+                }
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let held_file = root.join("held.exe");
+        let ok_file = root.join("ok.exe");
+        std::fs::write(&held_file, b"held-mal").unwrap();
+        std::fs::write(&ok_file, b"ok-mal").unwrap();
+
+        let now = Utc::now();
+        let make_mal = |hash: &str, job_id: &str, path: &Path| {
+            let mut tr =
+                sample_transfer(hash, TransferBackendKind::Qbittorrent, None, None, 1, now);
+            tr.instance_id = "budget-qbit".into();
+            tr.is_private = false;
+            tr.category = Some("tv-sonarr".into());
+            tr.tags = vec![format!("monarr-{job_id}")];
+            tr.save_path = root.clone();
+            tr.files = vec![monarr_core::TransferFile {
+                path: path.to_path_buf(),
+                size_bytes: 8,
+                progress: 1.0,
+                ..Default::default()
+            }];
+            tr
+        };
+        let held_tr = make_mal("h-held-mal", "j1", &held_file);
+        let ok_tr = make_mal("h-ok-mal", "j2", &ok_file);
+
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_transfer(&held_tr).await.unwrap();
+        db.upsert_transfer(&ok_tr).await.unwrap();
+        db.with_conn(|c| {
+            c.execute_batch(
+                "INSERT INTO catalog_items(id,kind,title,root_path,created_at,updated_at)
+                 VALUES ('tv-b','tv','Show','/tv','now','now');
+                 INSERT INTO torrent_attempts(job_id,driver,instance_id,info_hash,target_json,remote_id,created_at,accepted_at,generation,ended_at)
+                 VALUES ('j1','qbittorrent','budget-qbit','h-held-mal','{}','h-held-mal','now','now',1,NULL),
+                        ('j2','qbittorrent','budget-qbit','h-ok-mal','{}','h-ok-mal','now','now',1,NULL);
+                 INSERT INTO transfer_bindings(id,info_hash,catalog_item_id,attempt_id,release_title,created_at,updated_at)
+                 VALUES ('b1','h-held-mal','tv-b','j1','Held.Mal','now','now'),
+                        ('b2','h-ok-mal','tv-b','j2','Ok.Mal','now','now');",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let backend = Arc::new(BudgetBackend(std::sync::RwLock::new(vec![held_tr, ok_tr])));
+        router.register_backend(backend).await;
+        let events = EventBus::default();
+        let g = GuardianEngine::new(
+            GuardianConfig {
+                dry_run: false,
+                lock_dry_run: false,
+                ..Default::default()
+            },
+            vec![],
+            db.clone(),
+            router.clone(),
+            events.clone(),
+        )
+        .with_active_reader_check(Arc::new(|t| t.info_hash == "h-held-mal"));
+        let runner = CleanuperrRunner::new(
+            g,
+            db,
+            router,
+            events,
+            CleanuperrConfig {
+                enabled: true,
+                dry_run: true,
+                quarantine_malware: false,
+                blocklist_on_remove: false,
+                auto_retry_on_remove: false,
+                allowed_categories: vec!["tv-sonarr".into()],
+                max_removals_per_pass: 1,
+                ..Default::default()
+            },
+            MutationPolicy {
+                lock_runtime_mutations: false,
+                allow_tv_in_shadow: true,
+                allow_movies_in_shadow: true,
+            },
+        );
+
+        // Missing review_digest rejected.
+        assert!(runner
+            .run_once_reviewed(Some(false), None, None)
+            .await
+            .is_err());
+
+        // Preview -> apply executes h-ok-mal despite h-held-mal sitting ahead with max_removals_per_pass = 1.
+        let preview = runner.run_once_reviewed(None, None, None).await.unwrap();
+        let applied = runner
+            .run_once_reviewed(
+                Some(false),
+                Some(&preview.review_digest),
+                Some(&preview.policy_digest),
+            )
+            .await
+            .unwrap();
+        assert_eq!(applied.removed_count, 1);
+        assert!(applied
+            .outcomes
+            .iter()
+            .any(|o| o.info_hash == "h-ok-mal" && o.action_taken == "removed"));
+
+        // Replaying the consumed receipt is rejected.
+        assert!(runner
+            .run_once_reviewed(
+                Some(false),
+                Some(&preview.review_digest),
+                Some(&preview.policy_digest),
+            )
+            .await
+            .is_err());
     }
 }
