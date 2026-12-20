@@ -39,6 +39,52 @@ pub enum IrcAnnounceLocator {
 
 pub type IrcDownloadLocator = IrcAnnounceLocator;
 
+const MAX_TRACKER_HOST_LEN: usize = 128;
+const MAX_TORRENT_ID_LEN: usize = 20;
+const MAX_SLUG_LEN: usize = 128;
+const MAX_ANNOUNCE_ID_LEN: usize = 128;
+
+/// Validate an IRC locator tracker host (`^[a-z0-9.-]{1,128}$`, no `..`, no leading/trailing `.`/`-`).
+pub fn is_valid_irc_tracker_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= MAX_TRACKER_HOST_LEN
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.starts_with('-')
+        && !host.ends_with('-')
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+}
+
+/// Validate a numeric IRC torrent ID (`^[0-9]{1,20}$`).
+pub fn is_valid_irc_torrent_id(val: &str) -> bool {
+    !val.is_empty() && val.len() <= MAX_TORRENT_ID_LEN && val.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Validate a hex BitTorrent info-hash (`40` SHA-1 v1 or `64` SHA-256 v2 ASCII hex chars).
+pub fn is_valid_irc_info_hash(val: &str) -> bool {
+    matches!(val.len(), 40 | 64) && val.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validate an IRC release slug (`^[A-Za-z0-9._-]{1,128}$`, rejecting `..`, leading `.`, and
+/// all URL/query/path/LIKE-percent delimiters).
+pub fn is_valid_irc_slug(val: &str) -> bool {
+    !val.is_empty()
+        && val.len() <= MAX_SLUG_LEN
+        && !val.starts_with('.')
+        && !val.contains("..")
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Validate a staged announce identifier (`^[A-Za-z0-9._-]{1,128}$`, no `..`, no leading `.`).
+pub fn is_valid_irc_announce_id(val: &str) -> bool {
+    is_valid_irc_slug(val) && val.len() <= MAX_ANNOUNCE_ID_LEN
+}
+
 impl IrcAnnounceLocator {
     pub fn is_irc_locator(raw: &str) -> bool {
         raw.trim().starts_with("irc://")
@@ -53,11 +99,20 @@ impl IrcAnnounceLocator {
 
     pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
-        if !trimmed.starts_with("irc://") {
+        if !trimmed.starts_with("irc://")
+            || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || trimmed.contains('\\')
+            || trimmed.contains('%')
+            || trimmed.contains("..")
+        {
             return None;
         }
         let parsed = Url::parse(trimmed).ok()?;
-        if parsed.scheme() != "irc" || !parsed.username().is_empty() || parsed.password().is_some()
+        if parsed.scheme() != "irc"
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.port().is_some()
+            || parsed.fragment().is_some()
         {
             return None;
         }
@@ -68,7 +123,7 @@ impl IrcAnnounceLocator {
             }
         }
         let host = parsed.host_str()?.trim().to_ascii_lowercase();
-        if host.is_empty() {
+        if !is_valid_irc_tracker_host(&host) {
             return None;
         }
         let segments: Vec<&str> = parsed
@@ -78,7 +133,10 @@ impl IrcAnnounceLocator {
 
         if host == "staged" {
             let announce_id = segments.first()?.trim();
-            if announce_id.is_empty() || segments.len() != 1 {
+            if segments.len() != 1
+                || parsed.query().is_some()
+                || !is_valid_irc_announce_id(announce_id)
+            {
                 return None;
             }
             return Some(Self::Staged {
@@ -96,21 +154,35 @@ impl IrcAnnounceLocator {
         }
         match kind {
             "torrent" => {
-                let slug = parsed
-                    .query_pairs()
-                    .find(|(k, _)| k == "slug")
-                    .map(|(_, v)| v.trim().to_string())
-                    .filter(|s| !s.is_empty());
+                if !is_valid_irc_torrent_id(val) {
+                    return None;
+                }
+                let mut slug: Option<String> = None;
+                for (k, v) in parsed.query_pairs() {
+                    if k != "slug" || slug.is_some() {
+                        return None;
+                    }
+                    let trimmed_slug = v.trim();
+                    if !is_valid_irc_slug(trimmed_slug) {
+                        return None;
+                    }
+                    slug = Some(trimmed_slug.to_string());
+                }
                 Some(Self::TorrentId {
                     tracker: host,
                     torrent_id: val.to_string(),
                     slug,
                 })
             }
-            "hash" => Some(Self::InfoHash {
-                tracker: host,
-                info_hash: val.to_ascii_lowercase(),
-            }),
+            "hash" => {
+                if parsed.query().is_some() || !is_valid_irc_info_hash(val) {
+                    return None;
+                }
+                Some(Self::InfoHash {
+                    tracker: host,
+                    info_hash: val.to_ascii_lowercase(),
+                })
+            }
             _ => None,
         }
     }
@@ -218,8 +290,22 @@ mod tests {
             "irc://bhd/torrent/12345?slug=My.Release.2026"
         );
 
-        let hashed = IrcAnnounceLocator::parse("irc://ptp/hash/AABBCCDD").unwrap();
-        assert_eq!(hashed.to_uri(), "irc://ptp/hash/aabbccdd");
+        let hashed =
+            IrcAnnounceLocator::parse("irc://ptp/hash/0123456789ABCDEF0123456789abcdef01234567")
+                .unwrap();
+        assert_eq!(
+            hashed.to_uri(),
+            "irc://ptp/hash/0123456789abcdef0123456789abcdef01234567"
+        );
+
+        let hashed_v2 = IrcAnnounceLocator::parse(
+            "irc://ptp/hash/0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+        )
+        .unwrap();
+        assert_eq!(
+            hashed_v2.to_uri(),
+            "irc://ptp/hash/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
 
         let staged = IrcAnnounceLocator::parse("irc://staged/ann-123").unwrap();
         assert_eq!(staged.to_uri(), "irc://staged/ann-123");
@@ -230,5 +316,35 @@ mod tests {
         assert!(IrcAnnounceLocator::parse("irc://btn/torrent/1?passkey=secret").is_none());
         assert!(IrcAnnounceLocator::parse("irc://user:pass@btn/torrent/1").is_none());
         assert!(IrcAnnounceLocator::parse("https://btn.example/1").is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_info_hashes_torrent_ids_and_slugs() {
+        for bad in [
+            "irc://btn/hash/%",
+            "irc://btn/hash/AABBCCDD",
+            "irc://btn/hash/0123456789abcdef0123456789abcdef0123456%",
+            "irc://btn/hash/0123456789abcdef0123456789abcdef0123456_",
+            "irc://btn/hash/zzzz456789abcdef0123456789abcdef01234567",
+            "irc://btn/hash/0123456789abcdef0123456789abcdef01234567?extra=1",
+            "irc://btn/torrent/123&action=details",
+            "irc://btn/torrent/abc",
+            "irc://btn/torrent/123456789012345678901",
+            "irc://bhd/torrent/123?slug=../../admin",
+            "irc://bhd/torrent/123?slug=foo%2fbar",
+            "irc://bhd/torrent/123?slug=foo&action=details",
+            "irc://bhd/torrent/123?slug=.hidden",
+            "irc://bhd/torrent/123?slug=a&slug=b",
+            "irc://bhd/torrent/123?other=1",
+            "irc://staged/../escape",
+            "irc://staged/ann-1?foo=bar",
+            "irc://btn:8080/torrent/1",
+            "irc://btn/torrent/1#frag",
+        ] {
+            assert!(
+                IrcAnnounceLocator::parse(bad).is_none(),
+                "expected invalid locator rejection for '{bad}'"
+            );
+        }
     }
 }

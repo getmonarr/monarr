@@ -49,7 +49,7 @@ pub fn canonical_passkey_slot(host: &str) -> (String, String) {
             "BTN Tracker Passkey",
         ),
         (&["passthepopcorn.me"], "ptp.passkey", "PTP Tracker Passkey"),
-        (&["hdbits.org"], "hdb.passkey", "HDBits Tracker Passkey"),
+        (&["hdbits.org"], "hdbits.passkey", "HDBits Tracker Passkey"),
         (
             &["beyond-hd.me"],
             "bhd.passkey",
@@ -91,7 +91,11 @@ pub fn canonical_passkey_slot(host: &str) -> (String, String) {
             "ipt.passkey",
             "IPTorrents Tracker Passkey",
         ),
-        (&["filelist.io"], "fl.passkey", "FileList Tracker Passkey"),
+        (
+            &["filelist.io"],
+            "filelist.passkey",
+            "FileList Tracker Passkey",
+        ),
         (
             &["anthelion.me"],
             "ant.passkey",

@@ -170,9 +170,12 @@ impl<'de> Deserialize<'de> for SecretString {
     }
 }
 
-/// Redact passkeys, API keys, auth tokens, and userinfo from tracker/indexer/proxy URLs
-/// (including `http://`, `https://`, `udp://`, `socks5://`, `socks5h://`, and percent-encoded
+/// Redact passkeys, API keys, auth tokens, Telegram bot tokens, and userinfo from
+/// tracker/indexer/proxy/streaming URLs (including `http://`, `https://`, `udp://`, `socks5://`,
+/// `socks5h://`, `rtsp(s)://`, `rtmp(s)://`, `nntp(s)://`, `ws(s)://`, and percent-encoded
 /// `magnet:?` tracker URLs) before emitting them in logs, error messages, or API/MCP responses.
+/// For unparseable non-URL inputs this fails closed to `"[REDACTED_URL]"`; callers sanitizing
+/// diagnostic prose should use [`redact_text_secrets`] or [`redact_embedded_urls`].
 pub fn redact_url_secrets(raw_url: &str) -> String {
     redact_url_secrets_inner(raw_url, 0)
 }
@@ -356,8 +359,12 @@ fn redact_url_secrets_inner(raw_url: &str, depth: u8) -> String {
             idx += 1;
         }
 
-        // 2. Generic >=20-char token path segment redaction.
+        // 2. Generic >=20-char token path segment and Telegram `bot<id>:<token>` redaction.
         for seg in &mut redacted_segments {
+            if is_telegram_bot_segment(seg) {
+                *seg = "bot[REDACTED]".to_string();
+                continue;
+            }
             if seg != "REDACTED"
                 && !seg.starts_with("REDACTED.")
                 && seg.len() >= 20
@@ -384,15 +391,57 @@ fn redact_url_secrets_inner(raw_url: &str, depth: u8) -> String {
     out
 }
 
+const REDACTABLE_URL_SCHEMES: &[&str] = &[
+    "http://",
+    "https://",
+    "udp://",
+    "socks5://",
+    "socks5h://",
+    "rtsp://",
+    "rtsps://",
+    "rtmp://",
+    "rtmps://",
+    "nntp://",
+    "nntps://",
+    "ws://",
+    "wss://",
+];
+
+const SLASHLESS_URL_PREFIXES: &[&str] = &[
+    "socks5h:", "socks5:", "https:", "http:", "rtsps:", "rtsp:", "rtmps:", "rtmp:", "nntps:",
+    "nntp:", "wss:", "ws:", "udp:",
+];
+
+fn starts_with_redactable_url_scheme(lower: &str) -> bool {
+    REDACTABLE_URL_SCHEMES.iter().any(|s| lower.starts_with(s)) || lower.starts_with("magnet:?")
+}
+
+fn contains_redactable_url_scheme(lower: &str) -> bool {
+    REDACTABLE_URL_SCHEMES.iter().any(|s| lower.contains(s)) || lower.contains("magnet:?")
+}
+
+fn is_telegram_bot_segment(seg: &str) -> bool {
+    if seg.len() < 19 || !seg[..3].eq_ignore_ascii_case("bot") {
+        return false;
+    }
+    let Some((digits, tok)) = seg[3..].split_once(':') else {
+        return false;
+    };
+    digits.len() >= 5
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && tok.len() >= 10
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 fn find_url_start(text: &str) -> Option<(usize, bool)> {
     let bytes = text.as_bytes();
     for i in 0..bytes.len() {
         let rem = &bytes[i..];
-        if (rem.len() >= 7 && rem[..7].eq_ignore_ascii_case(b"http://"))
-            || (rem.len() >= 8 && rem[..8].eq_ignore_ascii_case(b"https://"))
-            || (rem.len() >= 6 && rem[..6].eq_ignore_ascii_case(b"udp://"))
-            || (rem.len() >= 9 && rem[..9].eq_ignore_ascii_case(b"socks5://"))
-            || (rem.len() >= 10 && rem[..10].eq_ignore_ascii_case(b"socks5h://"))
+        if REDACTABLE_URL_SCHEMES
+            .iter()
+            .any(|s| rem.len() >= s.len() && rem[..s.len()].eq_ignore_ascii_case(s.as_bytes()))
         {
             return Some((i, false));
         }
@@ -400,19 +449,10 @@ fn find_url_start(text: &str) -> Option<(usize, bool)> {
             return Some((i, true));
         }
         if i == 0 || !bytes[i - 1].is_ascii_alphanumeric() {
-            let prefix_len = if rem.len() >= 8 && rem[..8].eq_ignore_ascii_case(b"socks5h:") {
-                Some(8)
-            } else if rem.len() >= 7 && rem[..7].eq_ignore_ascii_case(b"socks5:") {
-                Some(7)
-            } else if rem.len() >= 6 && rem[..6].eq_ignore_ascii_case(b"https:") {
-                Some(6)
-            } else if rem.len() >= 5 && rem[..5].eq_ignore_ascii_case(b"http:") {
-                Some(5)
-            } else if rem.len() >= 4 && rem[..4].eq_ignore_ascii_case(b"udp:") {
-                Some(4)
-            } else {
-                None
-            };
+            let prefix_len = SLASHLESS_URL_PREFIXES
+                .iter()
+                .find(|p| rem.len() >= p.len() && rem[..p.len()].eq_ignore_ascii_case(p.as_bytes()))
+                .map(|p| p.len());
             if let Some(plen) = prefix_len {
                 if let Some(&next) = rem.get(plen) {
                     if !next.is_ascii_whitespace()
@@ -429,6 +469,7 @@ fn find_url_start(text: &str) -> Option<(usize, bool)> {
                             || span_lower.contains("secret=")
                             || span_lower.contains("authkey=")
                             || span_lower.contains("apikey=")
+                            || span_lower.contains("api_key=")
                         {
                             return Some((i, false));
                         }
@@ -467,9 +508,9 @@ fn find_embedded_url_end(after: &str, is_magnet: bool) -> usize {
     after.len()
 }
 
-/// Redact `http://`, `https://`, `udp://`, `socks5://`, `socks5h://`, and `magnet:?` URL spans
-/// embedded inside prose error messages or logs, keeping HTTP status codes, hostnames, and
-/// diagnostic error text intact.
+/// Redact embedded URLs across all supported schemes (`http`, `https`, `udp`, `socks5(h)`,
+/// `rtsp(s)`, `rtmp(s)`, `nntp(s)`, `ws(s)`, `magnet:?`) inside prose error messages or logs,
+/// keeping HTTP status codes, hostnames, and diagnostic error text intact.
 pub fn redact_embedded_urls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -483,6 +524,222 @@ pub fn redact_embedded_urls(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+fn is_secret_text_kv_key(key: &str) -> bool {
+    let kl = key.to_ascii_lowercase();
+    matches!(
+        kl.as_str(),
+        "api_key"
+            | "apikey"
+            | "api_user"
+            | "apiuser"
+            | "password"
+            | "token"
+            | "secret"
+            | "client_secret"
+            | "passkey"
+            | "authkey"
+            | "torrent_pass"
+            | "irckey"
+            | "irc_key"
+            | "rsskey"
+            | "rss_key"
+            | "cableguy"
+            | "session_key"
+            | "auth"
+    ) || kl.contains("api_key")
+        || kl.contains("apikey")
+        || kl.contains("passkey")
+        || kl.contains("authkey")
+        || kl.contains("torrent_pass")
+        || kl.contains("rsskey")
+        || kl.contains("rss_key")
+        || kl.contains("irckey")
+        || kl.contains("irc_key")
+        || kl.contains("apiuser")
+        || kl.contains("api_user")
+        || kl.contains("client_secret")
+        || kl.ends_with("_password")
+        || kl.ends_with("_token")
+        || kl.ends_with("_secret")
+}
+
+fn redact_telegram_bot_tokens(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut copy_from = 0usize;
+    while i + 3 < bytes.len() {
+        let at_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if at_boundary && bytes[i..i + 3].eq_ignore_ascii_case(b"bot") {
+            let mut j = i + 3;
+            let digits_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j - digits_start >= 5 && bytes.get(j) == Some(&b':') {
+                let tok_start = j + 1;
+                let mut k = tok_start;
+                while k < bytes.len()
+                    && (bytes[k].is_ascii_alphanumeric() || matches!(bytes[k], b'_' | b'-'))
+                {
+                    k += 1;
+                }
+                if k - tok_start >= 10 {
+                    out.push_str(&text[copy_from..i]);
+                    out.push_str("bot[REDACTED]");
+                    i = k;
+                    copy_from = k;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    if copy_from == 0 {
+        return text.to_string();
+    }
+    out.push_str(&text[copy_from..]);
+    out
+}
+
+fn redact_http_auth_headers(text: &str) -> String {
+    const HEADERS: &[&str] = &[
+        "proxy-authorization:",
+        "authorization:",
+        "set-cookie:",
+        "cookie:",
+        "x-api-key:",
+        "x-plex-token:",
+        "x-emby-token:",
+        "x-mediabrowser-token:",
+    ];
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut copy_from = 0usize;
+    while i < bytes.len() {
+        let at_boundary = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'-');
+        if at_boundary {
+            let rem = &bytes[i..];
+            if let Some(hdr) = HEADERS
+                .iter()
+                .find(|h| rem.len() >= h.len() && rem[..h.len()].eq_ignore_ascii_case(h.as_bytes()))
+            {
+                let header_end = i + hdr.len();
+                let mut val_start = header_end;
+                while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                    val_start += 1;
+                }
+                let mut val_end = val_start;
+                while val_end < bytes.len()
+                    && !matches!(bytes[val_end], b'\r' | b'\n' | b'"' | b'\'')
+                {
+                    val_end += 1;
+                }
+                let val_slice = &text[val_start..val_end];
+                if !val_slice.trim().is_empty() && val_slice.trim() != "[REDACTED]" {
+                    out.push_str(&text[copy_from..val_start]);
+                    out.push_str("[REDACTED]");
+                    i = val_end;
+                    copy_from = val_end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    if copy_from == 0 {
+        return text.to_string();
+    }
+    out.push_str(&text[copy_from..]);
+    out
+}
+
+fn redact_raw_secret_kv_pairs(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut copy_from = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let at_boundary =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let key_start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if at_boundary && bytes.get(i) == Some(&b'=') {
+                let key = &text[key_start..i];
+                if is_secret_text_kv_key(key) {
+                    let val_start = i + 1;
+                    let mut val_end = val_start;
+                    while val_end < bytes.len() {
+                        let b = bytes[val_end];
+                        if b.is_ascii_whitespace()
+                            || matches!(b, b'&' | b';' | b',' | b'\'' | b'"' | b')' | b']' | b'>')
+                        {
+                            break;
+                        }
+                        val_end += 1;
+                    }
+                    let val = &text[val_start..val_end];
+                    if !val.is_empty() && val != "REDACTED" && val != "[REDACTED]" {
+                        out.push_str(&text[copy_from..val_start]);
+                        out.push_str("REDACTED");
+                        copy_from = val_end;
+                    }
+                    i = val_end;
+                    continue;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if copy_from == 0 {
+        return text.to_string();
+    }
+    out.push_str(&text[copy_from..]);
+    out
+}
+
+fn has_redactable_text_secret(lower: &str) -> bool {
+    contains_redactable_url_scheme(lower)
+        || lower.contains("bot")
+        || lower.contains("authorization:")
+        || lower.contains("cookie:")
+        || lower.contains("x-api-key:")
+        || lower.contains("x-plex-token:")
+        || lower.contains("x-emby-token:")
+        || lower.contains("x-mediabrowser-token:")
+        || lower.contains("api_key=")
+        || lower.contains("apikey=")
+        || lower.contains("api_user=")
+        || lower.contains("apiuser=")
+        || lower.contains("password=")
+        || lower.contains("token=")
+        || lower.contains("secret=")
+        || lower.contains("passkey=")
+        || lower.contains("authkey=")
+        || lower.contains("torrent_pass=")
+        || lower.contains("rsskey=")
+        || lower.contains("rss_key=")
+        || lower.contains("irckey=")
+        || lower.contains("irc_key=")
+}
+
+/// Redact embedded URLs (all supported schemes), HTTP auth headers (`Authorization`,
+/// `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `X-Plex-Token`,
+/// `X-Emby-Token`, `X-MediaBrowser-Token`), Telegram `bot<id>:<token>` tokens, and raw
+/// `key=value` secrets (`api_key=`, `password=`, `token=`, `secret=`, `passkey=`, etc.)
+/// inside arbitrary prose strings while preserving surrounding diagnostics.
+pub fn redact_text_secrets(text: &str) -> String {
+    let urls = redact_embedded_urls(text);
+    let headers = redact_http_auth_headers(&urls);
+    let bots = redact_telegram_bot_tokens(&headers);
+    redact_raw_secret_kv_pairs(&bots)
 }
 
 fn is_dial_spec_object(map: &serde_json::Map<String, serde_json::Value>) -> bool {
@@ -575,6 +832,19 @@ pub fn redact_json_secrets(val: &mut serde_json::Value) {
                 let is_exempt_dial_key = dial_spec && kl == "key";
                 let is_secret_key = !is_exempt_dial_key
                     && (SECRET_KEYS.iter().any(|sk| kl == *sk)
+                        || matches!(
+                            kl.as_str(),
+                            "authorization"
+                                | "proxy-authorization"
+                                | "cookie"
+                                | "set-cookie"
+                                | "x-api-key"
+                                | "x-plex-token"
+                                | "x-emby-token"
+                                | "x-mediabrowser-token"
+                        )
+                        || kl.contains("api_key")
+                        || kl.contains("apikey")
                         || kl.contains("passkey")
                         || kl.contains("authkey")
                         || kl.contains("torrent_pass")
@@ -614,34 +884,15 @@ pub fn redact_json_secrets(val: &mut serde_json::Value) {
         }
         serde_json::Value::String(s) => {
             let lower = s.to_ascii_lowercase();
-            if (lower.starts_with("http://")
-                || lower.starts_with("https://")
-                || lower.starts_with("udp://")
-                || lower.starts_with("socks5://")
-                || lower.starts_with("socks5h://")
-                || lower.starts_with("magnet:?"))
-                && !s.chars().any(char::is_whitespace)
-            {
-                *s = redact_url_secrets(s);
-            } else if lower.contains("http://")
-                || lower.contains("https://")
-                || lower.contains("udp://")
-                || lower.contains("socks5://")
-                || lower.contains("socks5h://")
-                || lower.contains("magnet:?")
-            {
-                *s = redact_embedded_urls(s);
-            } else if lower.contains("passkey=")
-                || lower.contains("authkey=")
-                || lower.contains("torrent_pass=")
-                || lower.contains("apikey=")
-                || lower.contains("rsskey=")
-                || lower.contains("rss_key=")
-                || lower.contains("apiuser=")
-                || lower.contains("api_user=")
-                || lower.contains("client_secret=")
-            {
-                *s = redact_url_secrets(s);
+            if starts_with_redactable_url_scheme(&lower) && !s.chars().any(char::is_whitespace) {
+                let redacted = redact_url_secrets(s);
+                // Preserve origin-only URLs (e.g. `http://127.0.0.1:9091`) verbatim when
+                // redaction made no security change other than WHATWG's canonical trailing `/`.
+                if redacted != *s && redacted.strip_suffix('/') != Some(s.as_str()) {
+                    *s = redacted;
+                }
+            } else if has_redactable_text_secret(&lower) {
+                *s = redact_text_secrets(s);
             }
         }
         _ => {}
@@ -693,12 +944,12 @@ pub fn redact_audit_detail(text: &str) -> String {
         }
         match found {
             Some((idx, consumed, serialized)) => {
-                out.push_str(&redact_embedded_urls(&rest[..idx]));
+                out.push_str(&redact_text_secrets(&rest[..idx]));
                 out.push_str(&serialized);
                 rest = &rest[idx + consumed..];
             }
             None => {
-                out.push_str(&redact_embedded_urls(rest));
+                out.push_str(&redact_text_secrets(rest));
                 break;
             }
         }
@@ -1144,5 +1395,50 @@ mod tests {
             SecretString::new("alpha-12")
         );
         assert_ne!(SecretString::new(""), SecretString::new("x"));
+    }
+
+    #[test]
+    fn redacts_prefixed_api_keys_auth_headers_raw_kv_non_http_schemes_and_telegram_tokens() {
+        let audit = redact_audit_detail(
+            r#"config_patch:{"media":{"tmdb_api_key":"TMDB_SEC"},"web":{"torznab_api_key":"TZ_SEC"},"headers":{"Authorization":"Bearer AUTH_TOK","X-Api-Key":"HDR_KEY","Cookie":"sid=COOKIE_VAL","X-Plex-Token":"PLEX_TOK"}}"#,
+        );
+        for leaked in [
+            "TMDB_SEC",
+            "TZ_SEC",
+            "AUTH_TOK",
+            "HDR_KEY",
+            "COOKIE_VAL",
+            "PLEX_TOK",
+        ] {
+            assert!(
+                !audit.contains(leaked),
+                "expected '{leaked}' redacted in audit detail: {audit}"
+            );
+        }
+
+        let prose = redact_text_secrets(
+            "api_key=RAW_API password=RAW_PW token=RAW_TOK secret=RAW_SEC Authorization: Bearer HDR_BEARER\nX-Api-Key: RAW_XKEY\nrtsp://u1:p1@cam.local/live rtmp://u2:p2@ingest.local/app nntp://u3:p3@news.example:563 wss://u4:p4@ws.example/feed https://api.telegram.org/bot123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw/sendMessage",
+        );
+        for leaked in [
+            "RAW_API",
+            "RAW_PW",
+            "RAW_TOK",
+            "RAW_SEC",
+            "HDR_BEARER",
+            "RAW_XKEY",
+            "p1@",
+            "p2@",
+            "p3@",
+            "p4@",
+            "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw",
+        ] {
+            assert!(
+                !prose.contains(leaked),
+                "expected '{leaked}' redacted in prose: {prose}"
+            );
+        }
+        assert!(prose.contains("bot[REDACTED]"));
+        assert_eq!(redact_text_secrets(&prose), prose);
+        assert_eq!(redact_url_secrets("non-url prose"), "[REDACTED_URL]");
     }
 }

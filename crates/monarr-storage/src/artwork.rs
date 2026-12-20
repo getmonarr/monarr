@@ -126,8 +126,9 @@ pub fn validate_allowed_upstream_artwork_url(
 }
 
 /// Inspect a local media directory for standard poster/fanart sidecar images.
+/// Refuses symlinks (for both `dir` and sidecar candidates) and non-regular files (FIFOs/devices).
 pub fn detect_sidecar_artwork(dir: &Path, kind: &str) -> Option<PathBuf> {
-    if !dir.is_dir() {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
         return None;
     }
     let stems: &[&str] = match kind.trim().to_ascii_lowercase().as_str() {
@@ -138,7 +139,7 @@ pub fn detect_sidecar_artwork(dir: &Path, kind: &str) -> Option<PathBuf> {
     for stem in stems {
         for ext in exts {
             let candidate = dir.join(format!("{stem}.{ext}"));
-            if candidate.is_file() {
+            if std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file()) {
                 return Some(candidate);
             }
         }
@@ -146,19 +147,60 @@ pub fn detect_sidecar_artwork(dir: &Path, kind: &str) -> Option<PathBuf> {
     None
 }
 
-/// Bounded read + magic-byte validation for a local artwork sidecar file.
+/// Bounded, non-blocking, symlink-rejecting read + magic-byte validation for a local artwork sidecar file.
 pub fn read_sidecar_bytes(path: &Path) -> Result<(Vec<u8>, String)> {
-    let meta = std::fs::metadata(path).map_err(|e| {
+    use std::io::Read as _;
+    let link_meta = std::fs::symlink_metadata(path).map_err(|e| {
         MonarrError::NotFound(format!("sidecar '{}' unreadable: {e}", path.display()))
     })?;
-    if meta.len() as usize > MAX_ARTWORK_BYTES {
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return Err(MonarrError::Policy(format!(
+            "refusing non-regular or symlink sidecar '{}'",
+            path.display()
+        )));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+        );
+    }
+    let file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+            return MonarrError::Policy(format!("refusing symlink sidecar '{}'", path.display()));
+        }
+        MonarrError::NotFound(format!("sidecar '{}' unreadable: {e}", path.display()))
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        MonarrError::NotFound(format!("sidecar '{}' unreadable: {e}", path.display()))
+    })?;
+    if !meta.is_file() {
+        return Err(MonarrError::Policy(format!(
+            "refusing non-regular sidecar '{}'",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_ARTWORK_BYTES as u64 {
         return Err(MonarrError::Parse(format!(
             "sidecar '{}' exceeds {} byte artwork cap",
             path.display(),
             MAX_ARTWORK_BYTES
         )));
     }
-    let bytes = std::fs::read(path)?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_ARTWORK_BYTES));
+    file.take(MAX_ARTWORK_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_ARTWORK_BYTES {
+        return Err(MonarrError::Parse(format!(
+            "sidecar '{}' exceeds {} byte artwork cap",
+            path.display(),
+            MAX_ARTWORK_BYTES
+        )));
+    }
     let ct = validate_image_magic(&bytes).ok_or_else(|| {
         MonarrError::Parse(format!(
             "sidecar '{}' is not a valid JPEG/PNG/WebP image",
@@ -168,13 +210,29 @@ pub fn read_sidecar_bytes(path: &Path) -> Result<(Vec<u8>, String)> {
     Ok((bytes, ct.to_string()))
 }
 
+struct SidecarTempGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for SidecarTempGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Atomically persist an opt-in artwork sidecar inside a local media folder.
+/// Refuses symlinked directories/targets, creates the temp file with `create_new` + `O_NOFOLLOW`,
+/// calls `sync_all()`, and cleans up the temp file if publication fails.
 pub fn write_sidecar_atomic(
     dir: &Path,
     kind: &str,
     bytes: &[u8],
     _content_type: &str,
 ) -> Result<PathBuf> {
+    use std::io::Write as _;
     let ct = validate_image_magic(bytes)
         .ok_or_else(|| MonarrError::Parse("refusing to write non-image sidecar bytes".into()))?;
     let ext = match ct {
@@ -186,11 +244,48 @@ pub fn write_sidecar_atomic(
         "fanart" | "backdrop" => "fanart",
         _ => "poster",
     };
-    std::fs::create_dir_all(dir)?;
+    if let Ok(dir_meta) = std::fs::symlink_metadata(dir) {
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err(MonarrError::Policy(format!(
+                "refusing non-directory or symlink sidecar folder '{}'",
+                dir.display()
+            )));
+        }
+    } else {
+        std::fs::create_dir_all(dir)?;
+    }
     let target = dir.join(format!("{stem}.{ext}"));
+    if let Ok(target_meta) = std::fs::symlink_metadata(&target) {
+        if target_meta.file_type().is_symlink() || !target_meta.is_file() {
+            return Err(MonarrError::Policy(format!(
+                "refusing to overwrite symlink or non-regular sidecar '{}'",
+                target.display()
+            )));
+        }
+    }
     let tmp = dir.join(format!(".tmp-{stem}-{}.{ext}", uuid::Uuid::new_v4()));
-    std::fs::write(&tmp, bytes)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o644)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let mut file = opts.open(&tmp)?;
+    let mut guard = SidecarTempGuard {
+        path: tmp.clone(),
+        armed: true,
+    };
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
     std::fs::rename(&tmp, &target)?;
+    guard.armed = false;
+    #[cfg(unix)]
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
     Ok(target)
 }
 
@@ -931,5 +1026,40 @@ mod tests {
             None
         )
         .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_helpers_reject_symlinks_and_fifos() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let real_img = outside.path().join("secret.jpg");
+        let jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9";
+        std::fs::write(&real_img, jpeg).unwrap();
+
+        let sym_poster = dir.path().join("poster.jpg");
+        std::os::unix::fs::symlink(&real_img, &sym_poster).unwrap();
+        assert!(detect_sidecar_artwork(dir.path(), "poster").is_none());
+        assert!(matches!(
+            read_sidecar_bytes(&sym_poster),
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(matches!(
+            write_sidecar_atomic(dir.path(), "poster", jpeg, "image/jpeg"),
+            Err(MonarrError::Policy(_))
+        ));
+        std::fs::remove_file(&sym_poster).unwrap();
+
+        let fifo_path = dir.path().join("poster.jpg");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+        assert!(detect_sidecar_artwork(dir.path(), "poster").is_none());
+        assert!(matches!(
+            read_sidecar_bytes(&fifo_path),
+            Err(MonarrError::Policy(_))
+        ));
     }
 }

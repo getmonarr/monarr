@@ -231,11 +231,19 @@ impl HttpClientPool {
         Self::try_shared().expect("default reqwest::Client pool")
     }
 
-    /// Shared `no_proxy()` client with connect-time link-local/cloud-metadata SSRF blocking
-    /// (preserves redirects for callers fetching GitHub/upstream release feeds; every redirect
-    /// hop passes through `SsrfValidatingResolver` because ambient proxies are disabled).
+    /// Public-only SSRF-validating client with `Policy::none()` and `no_proxy()`
+    /// (decoupled from `no_proxy()`, which permits private LAN targets and redirects).
+    /// Callers requiring LAN/loopback access must explicitly opt into `no_redirect_private()`
+    /// / `no_redirect_lan_safe()` or `no_proxy()`, and callers requiring validated redirects
+    /// must use [`send_with_ssrf_redirects_with_policy`].
     pub fn standard(&self) -> &Client {
-        &self.no_proxy
+        &self.no_redirect_ssrf
+    }
+
+    /// Explicit alias for the public-only, non-redirecting client (`IpScopePolicy::PublicOnly`,
+    /// `Policy::none()`, `no_proxy()`).
+    pub fn public_no_redirect(&self) -> &Client {
+        &self.no_redirect_ssrf
     }
 
     /// Shared `no_proxy()` client with connect-time link-local/cloud-metadata SSRF blocking.
@@ -328,12 +336,22 @@ where
             current_url.port_or_known_default(),
         ) == initial_origin;
 
-        let req = configure(
+        let mut built_req = configure(
             client.request(current_method.clone(), current_url.clone()),
             is_same_origin,
-        );
-        let resp = req
-            .send()
+        )
+        .build()
+        .map_err(|e| MonarrError::Network(redact_error(&e)))?;
+        if !is_same_origin {
+            let headers = built_req.headers_mut();
+            headers.remove(reqwest::header::AUTHORIZATION);
+            headers.remove(reqwest::header::PROXY_AUTHORIZATION);
+            headers.remove(reqwest::header::COOKIE);
+            headers.remove("x-api-key");
+            headers.remove("x-plex-token");
+        }
+        let resp = client
+            .execute(built_req)
             .await
             .map_err(|e| MonarrError::Network(redact_error(&e)))?;
 
@@ -595,6 +613,9 @@ mod tests {
     fn http_pool_and_ssrf_guard_work() {
         let pool = HttpClientPool::new().unwrap();
         let _ = pool.standard();
+        let _ = pool.public_no_redirect();
+        assert!(std::ptr::eq(pool.standard(), pool.no_redirect_ssrf()));
+        assert!(!std::ptr::eq(pool.standard(), pool.no_proxy()));
         let _ = pool.no_proxy();
         let _ = pool.no_redirect();
         let _ = pool.streaming();
@@ -721,6 +742,40 @@ mod tests {
             "expected SSRF resolver block for localhost, got: {err_host:?}"
         );
 
+        // standard() must enforce PublicOnly on hostnames (unlike no_proxy() which allows localhost).
+        let err_std_localhost = pool
+            .standard()
+            .get("http://localhost:9/")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            error_chain_contains(&err_std_localhost, "ssrf blocked"),
+            "expected standard() to block localhost under PublicOnly, got: {err_std_localhost:?}"
+        );
+
+        // standard() must NOT auto-follow redirects (Policy::none()). Note: Hyper skips DNS
+        // resolution for IP literals, so direct IP-literal SSRF requires
+        // validate_http_url_with_policy / send_with_ssrf_redirects_with_policy.
+        let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let redir_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = redir_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/nope\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let redir_resp = pool
+            .standard()
+            .get(format!("http://{redir_addr}/start"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(redir_resp.status(), reqwest::StatusCode::FOUND);
+        let _ = redir_srv.await;
+
         // Resolver directly blocks loopback and IPv4-mapped IPv6 literals under PublicOnly.
         for blocked in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
             let res = resolve_host_with_lookup(
@@ -745,6 +800,7 @@ mod tests {
         // at connect time without dialing out.
         for client in [
             pool.standard(),
+            pool.public_no_redirect(),
             pool.no_proxy(),
             pool.no_redirect(),
             pool.streaming_lan_safe(),
@@ -988,22 +1044,33 @@ mod tests {
             IpScopePolicy::AllowPrivateButBlockMetadata,
             false,
             5,
-            |rb, is_same_origin| {
-                if is_same_origin {
-                    rb.header("x-api-key", "super-secret-key")
-                } else {
-                    rb
-                }
+            |rb, _is_same_origin| {
+                // Intentionally attach all sensitive headers unconditionally to verify
+                // send_with_ssrf_redirects_with_policy strips them on cross-origin redirects.
+                rb.header("Authorization", "Bearer bearer-secret")
+                    .header("Proxy-Authorization", "Basic proxy-secret")
+                    .header("Cookie", "sid=cookie-secret")
+                    .header("X-Api-Key", "super-secret-key")
+                    .header("X-Plex-Token", "plex-secret-token")
             },
         )
         .await
         .unwrap();
         assert_eq!(resp.text().await.unwrap(), "trap");
         let trap_req = trap_srv.await.unwrap();
-        assert!(
-            !trap_req.to_ascii_lowercase().contains("super-secret-key"),
-            "cross-origin redirect leaked credential header: {trap_req}"
-        );
+        let trap_low = trap_req.to_ascii_lowercase();
+        for leaked in [
+            "bearer-secret",
+            "proxy-secret",
+            "cookie-secret",
+            "super-secret-key",
+            "plex-secret-token",
+        ] {
+            assert!(
+                !trap_low.contains(leaked),
+                "cross-origin redirect leaked credential '{leaked}': {trap_req}"
+            );
+        }
 
         let imds_redir = send_with_ssrf_redirects_with_policy(
             &pool,

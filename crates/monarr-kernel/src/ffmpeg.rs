@@ -102,65 +102,327 @@ pub fn normalize_audio_codec(codec: &str) -> &'static str {
 /// Allowed FFmpeg input protocols for live network ingestion (explicitly excluding
 /// `file`, `concat`, `subfile`, and other local-filesystem protocols).
 pub const LIVE_NETWORK_PROTOCOL_WHITELIST: &str = "http,https,tcp,tls,crypto";
+/// Allowed FFmpeg input protocol for stdin pipe ingestion (`pipe:0`, `-`).
+pub const LIVE_PIPE_PROTOCOL_WHITELIST: &str = "pipe";
+/// Allowed FFmpeg input protocols for validated `/dev/fd/0` or `fd:0` descriptor ingestion.
+pub const LIVE_FD_PROTOCOL_WHITELIST: &str = "file,pipe";
 
-const FORBIDDEN_FFMPEG_VALUE_FLAGS: &[&str] = &[
-    "-i",
-    "-protocol_whitelist",
-    "-protocol_blacklist",
-    "-f",
-    "-filter_complex_script",
-    "-filter_script",
-    "-progress",
-    "-passlogfile",
-    "-vstats_file",
-    "-sdp_file",
-    "-dump_attachment",
-    "-attach",
-    "-fpre",
-    "-vpre",
-    "-apre",
-    "-spre",
-    "-safe",
-    "-allowed_extensions",
-    "-allowed_segment_extensions",
-    "-headers",
-    "-cookies",
-    "-user_agent",
-    "-http_proxy",
-    "-referer",
-    "-ca_file",
-    "-cert_file",
-    "-key_file",
-    "-decryption_key",
-    "-hls_segment_filename",
-    "-hls_key_info_file",
-    "-hls_enc_key",
-    "-hls_base_url",
-    "-var_stream_map",
-    "-master_pl_name",
-    "-tee",
-    "-init_hw_device",
-    "-vaapi_device",
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FfmpegArgKind {
+    Bool,
+    Bitrate,
+    Int { min: i64, max: i64 },
+    Fps,
+    Codec,
+    Preset,
+    Tune,
+    Profile,
+    PixFmt,
+    Fflags,
+    Flags,
+    Movflags,
+    MpegtsFlags,
+    FpsMode,
+    Vsync,
+    AvoidNegativeTs,
+    Strict,
+    CopyTb,
+    Level,
+    VideoFilter,
+    AudioFilter,
+}
+
+const ALLOWED_FFMPEG_FLAGS: &[(&str, FfmpegArgKind)] = &[
+    // Zero-arity boolean flags (never consume the next token).
+    ("-an", FfmpegArgKind::Bool),
+    ("-vn", FfmpegArgKind::Bool),
+    ("-sn", FfmpegArgKind::Bool),
+    ("-dn", FfmpegArgKind::Bool),
+    ("-copyts", FfmpegArgKind::Bool),
+    ("-start_at_zero", FfmpegArgKind::Bool),
+    ("-shortest", FfmpegArgKind::Bool),
+    ("-re", FfmpegArgKind::Bool),
+    ("-ignore_unknown", FfmpegArgKind::Bool),
+    ("-fix_sub_duration", FfmpegArgKind::Bool),
+    ("-nobuffer", FfmpegArgKind::Bool),
+    // One-arity value flags with strict per-flag grammars.
+    ("-b", FfmpegArgKind::Bitrate),
+    ("-b:v", FfmpegArgKind::Bitrate),
+    ("-b:a", FfmpegArgKind::Bitrate),
+    ("-vb", FfmpegArgKind::Bitrate),
+    ("-ab", FfmpegArgKind::Bitrate),
+    ("-maxrate", FfmpegArgKind::Bitrate),
+    ("-maxrate:v", FfmpegArgKind::Bitrate),
+    ("-maxrate:a", FfmpegArgKind::Bitrate),
+    ("-minrate", FfmpegArgKind::Bitrate),
+    ("-minrate:v", FfmpegArgKind::Bitrate),
+    ("-minrate:a", FfmpegArgKind::Bitrate),
+    ("-bufsize", FfmpegArgKind::Bitrate),
+    ("-bufsize:v", FfmpegArgKind::Bitrate),
+    ("-bufsize:a", FfmpegArgKind::Bitrate),
+    ("-probesize", FfmpegArgKind::Bitrate),
+    (
+        "-analyzeduration",
+        FfmpegArgKind::Int {
+            min: 0,
+            max: 60_000_000,
+        },
+    ),
+    ("-crf", FfmpegArgKind::Int { min: 0, max: 63 }),
+    ("-qp", FfmpegArgKind::Int { min: 0, max: 63 }),
+    ("-q", FfmpegArgKind::Int { min: 0, max: 63 }),
+    ("-q:v", FfmpegArgKind::Int { min: 0, max: 63 }),
+    ("-q:a", FfmpegArgKind::Int { min: 0, max: 63 }),
+    ("-qscale", FfmpegArgKind::Int { min: 0, max: 63 }),
+    ("-qscale:v", FfmpegArgKind::Int { min: 0, max: 63 }),
+    ("-qscale:a", FfmpegArgKind::Int { min: 0, max: 63 }),
+    ("-qmin", FfmpegArgKind::Int { min: 0, max: 69 }),
+    ("-qmax", FfmpegArgKind::Int { min: 0, max: 69 }),
+    (
+        "-g",
+        FfmpegArgKind::Int {
+            min: 0,
+            max: 10_000,
+        },
+    ),
+    (
+        "-keyint_min",
+        FfmpegArgKind::Int {
+            min: 0,
+            max: 10_000,
+        },
+    ),
+    ("-sc_threshold", FfmpegArgKind::Int { min: 0, max: 1_000 }),
+    ("-refs", FfmpegArgKind::Int { min: 0, max: 16 }),
+    ("-bf", FfmpegArgKind::Int { min: 0, max: 16 }),
+    ("-r", FfmpegArgKind::Fps),
+    ("-fps_mode", FfmpegArgKind::FpsMode),
+    ("-vsync", FfmpegArgKind::Vsync),
+    (
+        "-async",
+        FfmpegArgKind::Int {
+            min: -1,
+            max: 10_000,
+        },
+    ),
+    ("-ac", FfmpegArgKind::Int { min: 1, max: 16 }),
+    (
+        "-ar",
+        FfmpegArgKind::Int {
+            min: 8_000,
+            max: 384_000,
+        },
+    ),
+    ("-threads", FfmpegArgKind::Int { min: 0, max: 16 }),
+    (
+        "-thread_queue_size",
+        FfmpegArgKind::Int { min: 1, max: 8_192 },
+    ),
+    ("-avoid_negative_ts", FfmpegArgKind::AvoidNegativeTs),
+    (
+        "-max_muxing_queue_size",
+        FfmpegArgKind::Int { min: 1, max: 9_999 },
+    ),
+    (
+        "-max_delay",
+        FfmpegArgKind::Int {
+            min: -1,
+            max: 10_000_000,
+        },
+    ),
+    ("-strict", FfmpegArgKind::Strict),
+    ("-copytb", FfmpegArgKind::CopyTb),
+    ("-level", FfmpegArgKind::Level),
+    ("-level:v", FfmpegArgKind::Level),
+    ("-c", FfmpegArgKind::Codec),
+    ("-c:v", FfmpegArgKind::Codec),
+    ("-c:a", FfmpegArgKind::Codec),
+    ("-codec", FfmpegArgKind::Codec),
+    ("-codec:v", FfmpegArgKind::Codec),
+    ("-codec:a", FfmpegArgKind::Codec),
+    ("-vcodec", FfmpegArgKind::Codec),
+    ("-acodec", FfmpegArgKind::Codec),
+    ("-preset", FfmpegArgKind::Preset),
+    ("-tune", FfmpegArgKind::Tune),
+    ("-profile", FfmpegArgKind::Profile),
+    ("-profile:v", FfmpegArgKind::Profile),
+    ("-profile:a", FfmpegArgKind::Profile),
+    ("-pix_fmt", FfmpegArgKind::PixFmt),
+    ("-fflags", FfmpegArgKind::Fflags),
+    ("-flags", FfmpegArgKind::Flags),
+    ("-movflags", FfmpegArgKind::Movflags),
+    ("-mpegts_flags", FfmpegArgKind::MpegtsFlags),
+    ("-vf", FfmpegArgKind::VideoFilter),
+    ("-filter:v", FfmpegArgKind::VideoFilter),
+    ("-af", FfmpegArgKind::AudioFilter),
+    ("-filter:a", FfmpegArgKind::AudioFilter),
 ];
 
-const FORBIDDEN_FFMPEG_STANDALONE_FLAGS: &[&str] = &["-y", "-n", "-report", "-stdin"];
-
-const FORBIDDEN_FFMPEG_SCHEMES: &[&str] = &[
-    "file:", "concat:", "concatf:", "subfile:", "pipe:", "fd:", "cache:", "tee:", "data:", "ftp:",
-    "sftp:", "gopher:", "smb:", "mmsh:",
+const ALLOWED_VIDEO_FILTERS: &[&str] = &[
+    "scale",
+    "scale_vaapi",
+    "scale_qsv",
+    "scale_cuda",
+    "hwupload",
+    "format",
+    "yadif",
+    "bwdif",
+    "fps",
+    "setpts",
+    "setsar",
+    "setdar",
+    "crop",
+    "pad",
+    "transpose",
+    "hflip",
+    "vflip",
+    "realtime",
+    "eq",
+    "hqdn3d",
+    "unsharp",
+    "colorspace",
 ];
 
-const FORBIDDEN_FILTER_TOKENS: &[&str] = &[
-    "movie=",
-    "amovie=",
-    "sendcmd=",
-    "asendcmd=",
-    "textfile=",
-    "fontfile=",
-    "filename=",
-    "subtitles=",
-    "ass=",
-    "lut3d=",
+const ALLOWED_AUDIO_FILTERS: &[&str] = &[
+    "aresample",
+    "asetpts",
+    "volume",
+    "acompressor",
+    "alimiter",
+    "loudnorm",
+    "pan",
+    "channelmap",
+    "aformat",
+    "arealtime",
+    "dynaudnorm",
+    "highpass",
+    "lowpass",
+    "equalizer",
+    "atempo",
+];
+
+const ALLOWED_CODECS: &[&str] = &[
+    "copy",
+    "libx264",
+    "libx265",
+    "h264_vaapi",
+    "h264_qsv",
+    "h264_nvenc",
+    "h264_videotoolbox",
+    "hevc_vaapi",
+    "hevc_qsv",
+    "hevc_nvenc",
+    "hevc_videotoolbox",
+    "aac",
+    "ac3",
+    "eac3",
+    "libopus",
+    "opus",
+    "libmp3lame",
+    "mp3",
+    "flac",
+];
+
+const ALLOWED_PRESETS: &[&str] = &[
+    "ultrafast",
+    "superfast",
+    "veryfast",
+    "faster",
+    "fast",
+    "medium",
+    "slow",
+    "slower",
+    "veryslow",
+    "placebo",
+    "p1",
+    "p2",
+    "p3",
+    "p4",
+    "p5",
+    "p6",
+    "p7",
+    "ll",
+    "llhp",
+    "llhq",
+    "hq",
+    "hp",
+    "bd",
+    "default",
+];
+
+const ALLOWED_TUNES: &[&str] = &[
+    "film",
+    "animation",
+    "grain",
+    "stillimage",
+    "fastdecode",
+    "zerolatency",
+    "psnr",
+    "ssim",
+    "hq",
+    "ll",
+    "ull",
+    "lossless",
+];
+
+const ALLOWED_PROFILES: &[&str] = &[
+    "baseline",
+    "main",
+    "high",
+    "high10",
+    "high422",
+    "high444",
+    "main10",
+    "constrained_baseline",
+    "aac_low",
+    "aac_he",
+    "aac_he_v2",
+];
+
+const ALLOWED_PIX_FMTS: &[&str] = &[
+    "yuv420p",
+    "yuv422p",
+    "yuv444p",
+    "yuv420p10le",
+    "nv12",
+    "p010le",
+    "vaapi",
+    "qsv",
+    "cuda",
+];
+
+const ALLOWED_FFLAGS: &[&str] = &[
+    "genpts",
+    "nofillin",
+    "igndts",
+    "ignidx",
+    "discardcorrupt",
+    "nobuffer",
+    "fastseek",
+    "sortdts",
+    "flush_packets",
+    "bitexact",
+];
+
+const ALLOWED_FLAGS: &[&str] = &["low_delay", "global_header", "unaligned", "bitexact"];
+
+const ALLOWED_MOVFLAGS: &[&str] = &[
+    "frag_keyframe",
+    "empty_moov",
+    "default_base_moof",
+    "faststart",
+    "omit_tfhd_offset",
+    "isml",
+    "separate_moof",
+    "negative_cts_offsets",
+    "cmaf",
+];
+
+const ALLOWED_MPEGTS_FLAGS: &[&str] = &[
+    "resend_headers",
+    "pat_pmt_at_frames",
+    "initial_discontinuity",
+    "latm",
 ];
 
 const REDACTED_FFMPEG_VALUE_FLAGS: &[&str] = &[
@@ -171,156 +433,388 @@ const REDACTED_FFMPEG_VALUE_FLAGS: &[&str] = &[
     "-hls_enc_key",
 ];
 
-fn normalize_ffmpeg_flag_base(flag: &str) -> (&str, bool) {
-    let (lhs, has_eq) = match flag.split_once('=') {
-        Some((k, _)) => (k, true),
-        None => (flag, false),
-    };
-    let base = lhs.split_once(':').map_or(lhs, |(b, _)| b);
-    (base, has_eq)
+fn lookup_allowed_flag(lower_flag: &str) -> Option<FfmpegArgKind> {
+    ALLOWED_FFMPEG_FLAGS
+        .iter()
+        .find(|(name, _)| *name == lower_flag)
+        .map(|(_, kind)| *kind)
 }
 
-fn is_forbidden_ffmpeg_value_flag(lower_flag: &str) -> (bool, bool) {
-    if lower_flag.starts_with("-/") {
-        return (true, !lower_flag.contains('='));
-    }
-    let (base, has_eq) = normalize_ffmpeg_flag_base(lower_flag);
-    let matched = FORBIDDEN_FFMPEG_VALUE_FLAGS.contains(&base);
-    (matched, matched && !has_eq)
+fn has_control_chars(arg: &str) -> bool {
+    arg.is_empty() || arg.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
-fn has_forbidden_ffmpeg_value_content(arg: &str) -> bool {
-    if arg.is_empty() || arg.contains('\0') || arg.contains('\r') || arg.contains('\n') {
-        return true;
+fn is_valid_bitrate(val: &str) -> bool {
+    let stripped = val
+        .strip_suffix(['k', 'K', 'm', 'M', 'g', 'G'])
+        .unwrap_or(val);
+    if stripped.is_empty() || stripped.len() > 16 {
+        return false;
     }
-    let lower = arg.to_ascii_lowercase();
-    if FORBIDDEN_FFMPEG_SCHEMES.iter().any(|s| lower.contains(s)) {
-        return true;
+    let mut seen_dot = false;
+    let mut digits = 0usize;
+    for b in stripped.bytes() {
+        if b.is_ascii_digit() {
+            digits += 1;
+        } else if b == b'.' && !seen_dot {
+            seen_dot = true;
+        } else {
+            return false;
+        }
     }
-    if FORBIDDEN_FILTER_TOKENS.iter().any(|t| lower.contains(t)) {
-        return true;
-    }
-    false
+    digits > 0
 }
 
-fn looks_like_filesystem_path(arg: &str) -> bool {
-    arg.starts_with('/')
-        || arg.starts_with("./")
-        || arg.starts_with("../")
-        || arg.starts_with('~')
-        || arg.contains("..")
-        || arg.contains('\\')
+fn is_valid_fps(val: &str) -> bool {
+    if val.is_empty() || val.len() > 20 {
+        return false;
+    }
+    if let Some((num, den)) = val.split_once('/') {
+        return !num.is_empty()
+            && !den.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+            && den.bytes().all(|b| b.is_ascii_digit())
+            && den.parse::<u64>().is_ok_and(|d| d > 0);
+    }
+    let mut seen_dot = false;
+    let mut digits = 0usize;
+    for b in val.bytes() {
+        if b.is_ascii_digit() {
+            digits += 1;
+        } else if b == b'.' && !seen_dot {
+            seen_dot = true;
+        } else {
+            return false;
+        }
+    }
+    digits > 0 && val.parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.0)
 }
 
-/// Validate caller-supplied `extra_args` appended to live FFmpeg command templates.
-/// Rejects flags that inject additional inputs/outputs, override protocol whitelists or muxer
-/// formats, load scripts/options from disk (`-/...`, `-filter_complex_script`, etc.), pass
-/// unsafe URL schemes (`file:`, `concat:`, `subfile:`, `pipe:`), or supply filesystem paths.
+fn is_valid_flag_set(val: &str, allowed: &[&str]) -> bool {
+    if val.is_empty() || val.len() > 256 {
+        return false;
+    }
+    let mut count = 0usize;
+    let mut rest = val;
+    while !rest.is_empty() {
+        let trimmed = rest.strip_prefix(['+', '-']).unwrap_or(rest);
+        let next_sep = trimmed.find(['+', '-']).unwrap_or(trimmed.len());
+        let token = &trimmed[..next_sep];
+        if token.is_empty() || !allowed.contains(&token.to_ascii_lowercase().as_str()) {
+            return false;
+        }
+        count += 1;
+        rest = &trimmed[next_sep..];
+    }
+    count > 0
+}
+
+fn is_safe_filter_option_key(key: &str) -> bool {
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return false;
+    }
+    let kl = key.to_ascii_lowercase();
+    ![
+        "file", "path", "dir", "url", "cmd", "command", "result", "log", "output", "input",
+        "script", "movie", "source", "font", "text", "psfile",
+    ]
+    .iter()
+    .any(|bad| kl.contains(bad))
+}
+
+fn is_safe_filter_option_atom(atom: &str) -> bool {
+    if atom.is_empty() || atom.len() > 96 {
+        return false;
+    }
+    if atom.contains("..")
+        || atom.contains("//")
+        || atom.contains('\\')
+        || atom.starts_with('/')
+        || atom.starts_with('~')
+    {
+        return false;
+    }
+    let bytes = atom.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'/' {
+            // Allow rational numbers (e.g. 30000/1001) only when strictly flanked by ASCII digits.
+            let prev_digit = i > 0 && bytes[i - 1].is_ascii_digit();
+            let next_digit = i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit();
+            if !(prev_digit && next_digit) {
+                return false;
+            }
+            continue;
+        }
+        if !(b.is_ascii_alphanumeric()
+            || matches!(b, b'_' | b'.' | b'-' | b'+' | b'*' | b'|' | b'(' | b')'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_filtergraph(val: &str, allowed_filters: &[&str]) -> bool {
+    if val.is_empty() || val.len() > 512 || has_control_chars(val) {
+        return false;
+    }
+    if val.contains(';')
+        || val.contains('\'')
+        || val.contains('"')
+        || val.contains('`')
+        || val.contains('$')
+        || val.contains('\\')
+        || val.contains('[')
+        || val.contains(']')
+        || val.contains("://")
+    {
+        return false;
+    }
+    let stages: Vec<&str> = val.split(',').collect();
+    if stages.is_empty() || stages.len() > 12 {
+        return false;
+    }
+    for stage in stages {
+        let stage = stage.trim();
+        if stage.is_empty() {
+            return false;
+        }
+        let (name, args_opt) = match stage.split_once('=') {
+            Some((n, a)) => (n, Some(a)),
+            None => (stage, None),
+        };
+        if name.is_empty()
+            || name
+                .bytes()
+                .any(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
+            || !allowed_filters.contains(&name.to_ascii_lowercase().as_str())
+        {
+            return false;
+        }
+        if let Some(args) = args_opt {
+            if args.is_empty() || args.contains(' ') || args.contains('\t') {
+                return false;
+            }
+            for opt in args.split(':') {
+                if opt.is_empty() {
+                    return false;
+                }
+                if let Some((k, v)) = opt.split_once('=') {
+                    if !is_safe_filter_option_key(k) || !is_safe_filter_option_atom(v) {
+                        return false;
+                    }
+                } else if !is_safe_filter_option_atom(opt) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn is_valid_flag_value(kind: FfmpegArgKind, val: &str) -> bool {
+    if has_control_chars(val) {
+        return false;
+    }
+    match kind {
+        FfmpegArgKind::Bool => false,
+        FfmpegArgKind::Bitrate => is_valid_bitrate(val),
+        FfmpegArgKind::Int { min, max } => {
+            val.parse::<i64>().is_ok_and(|n| (min..=max).contains(&n))
+        }
+        FfmpegArgKind::Fps => is_valid_fps(val),
+        FfmpegArgKind::Codec => ALLOWED_CODECS.contains(&val.to_ascii_lowercase().as_str()),
+        FfmpegArgKind::Preset => ALLOWED_PRESETS.contains(&val.to_ascii_lowercase().as_str()),
+        FfmpegArgKind::Tune => ALLOWED_TUNES.contains(&val.to_ascii_lowercase().as_str()),
+        FfmpegArgKind::Profile => ALLOWED_PROFILES.contains(&val.to_ascii_lowercase().as_str()),
+        FfmpegArgKind::PixFmt => ALLOWED_PIX_FMTS.contains(&val.to_ascii_lowercase().as_str()),
+        FfmpegArgKind::Fflags => is_valid_flag_set(val, ALLOWED_FFLAGS),
+        FfmpegArgKind::Flags => is_valid_flag_set(val, ALLOWED_FLAGS),
+        FfmpegArgKind::Movflags => is_valid_flag_set(val, ALLOWED_MOVFLAGS),
+        FfmpegArgKind::MpegtsFlags => is_valid_flag_set(val, ALLOWED_MPEGTS_FLAGS),
+        FfmpegArgKind::FpsMode => matches!(
+            val.to_ascii_lowercase().as_str(),
+            "passthrough" | "cfr" | "vfr" | "drop" | "auto"
+        ),
+        FfmpegArgKind::Vsync => matches!(
+            val.to_ascii_lowercase().as_str(),
+            "0" | "1" | "2" | "-1" | "auto" | "passthrough" | "cfr" | "vfr" | "drop"
+        ),
+        FfmpegArgKind::AvoidNegativeTs => matches!(
+            val.to_ascii_lowercase().as_str(),
+            "make_zero" | "make_non_negative" | "auto" | "disabled" | "1" | "0" | "-1"
+        ),
+        FfmpegArgKind::Strict => matches!(
+            val.to_ascii_lowercase().as_str(),
+            "-2" | "-1"
+                | "0"
+                | "1"
+                | "2"
+                | "experimental"
+                | "unofficial"
+                | "normal"
+                | "strict"
+                | "very"
+        ),
+        FfmpegArgKind::CopyTb => matches!(val, "-1" | "0" | "1"),
+        FfmpegArgKind::Level => {
+            !val.is_empty()
+                && val.len() <= 8
+                && val.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                && val.bytes().any(|b| b.is_ascii_digit())
+        }
+        FfmpegArgKind::VideoFilter => is_valid_filtergraph(val, ALLOWED_VIDEO_FILTERS),
+        FfmpegArgKind::AudioFilter => is_valid_filtergraph(val, ALLOWED_AUDIO_FILTERS),
+    }
+}
+
+/// Validate caller-supplied `extra_args` appended to live FFmpeg command templates using a
+/// strict flag+arity allowlist and per-flag value grammar. Rejects unknown flags, zero-arity
+/// flag smuggling of positional output targets (e.g. `["-vn", "pwn.ts"]`), unallowlisted
+/// filters/options, URLs, filesystem paths, and control characters.
 pub fn validate_ffmpeg_extra_args(extra_args: &[String]) -> Result<()> {
-    let mut expecting_value = false;
+    let mut expecting: Option<(&str, FfmpegArgKind)> = None;
     for raw in extra_args {
-        if has_forbidden_ffmpeg_value_content(raw) {
+        if has_control_chars(raw) {
             return Err(MonarrError::Policy(
-                "forbidden control character, protocol, or filter file token in ffmpeg extra_args"
-                    .into(),
+                "forbidden empty or control-character token in ffmpeg extra_args".into(),
             ));
         }
-        let lower = raw.to_ascii_lowercase();
-        if lower.starts_with('-') && lower.len() > 1 && !lower.as_bytes()[1].is_ascii_digit() {
-            let (is_forb_val, _) = is_forbidden_ffmpeg_value_flag(&lower);
-            let (base, _) = normalize_ffmpeg_flag_base(&lower);
-            if is_forb_val || FORBIDDEN_FFMPEG_STANDALONE_FLAGS.contains(&base) {
+        if let Some((flag_name, kind)) = expecting.take() {
+            if !is_valid_flag_value(kind, raw) {
                 return Err(MonarrError::Policy(format!(
-                    "forbidden ffmpeg flag '{base}' in extra_args"
+                    "invalid value for allowlisted ffmpeg flag '{flag_name}' in extra_args"
                 )));
             }
-            if let Some((_, rhs)) = raw.split_once('=') {
-                if looks_like_filesystem_path(rhs) {
-                    return Err(MonarrError::Policy(
-                        "filesystem path value forbidden in ffmpeg extra_args".into(),
-                    ));
-                }
-                expecting_value = false;
-            } else {
-                expecting_value = true;
-            }
-        } else {
-            if !expecting_value {
-                return Err(MonarrError::Policy(
-                    "unexpected positional argument in ffmpeg extra_args".into(),
-                ));
-            }
-            if looks_like_filesystem_path(raw) {
-                return Err(MonarrError::Policy(
-                    "filesystem path value forbidden in ffmpeg extra_args".into(),
-                ));
-            }
-            expecting_value = false;
+            continue;
         }
+        if !raw.starts_with('-') {
+            return Err(MonarrError::Policy(
+                "unexpected positional argument in ffmpeg extra_args".into(),
+            ));
+        }
+        let (flag_part, inline_val) = match raw.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (raw.as_str(), None),
+        };
+        let lower_flag = flag_part.to_ascii_lowercase();
+        let Some(kind) = lookup_allowed_flag(&lower_flag) else {
+            return Err(MonarrError::Policy(format!(
+                "unallowlisted ffmpeg flag '{lower_flag}' in extra_args"
+            )));
+        };
+        match (kind, inline_val) {
+            (FfmpegArgKind::Bool, None) => {}
+            (FfmpegArgKind::Bool, Some(_)) => {
+                return Err(MonarrError::Policy(format!(
+                    "boolean ffmpeg flag '{lower_flag}' does not accept a value in extra_args"
+                )));
+            }
+            (k, Some(val)) => {
+                if !is_valid_flag_value(k, val) {
+                    return Err(MonarrError::Policy(format!(
+                        "invalid inline value for allowlisted ffmpeg flag '{lower_flag}' in extra_args"
+                    )));
+                }
+            }
+            (k, None) => {
+                expecting = Some((flag_part, k));
+            }
+        }
+    }
+    if let Some((flag_name, _)) = expecting {
+        return Err(MonarrError::Policy(format!(
+            "allowlisted ffmpeg flag '{flag_name}' is missing its value in extra_args"
+        )));
     }
     Ok(())
 }
 
 fn sanitize_ffmpeg_extra_args(extra_args: &[String]) -> Vec<String> {
     let mut safe = Vec::with_capacity(extra_args.len());
-    let mut skip_next = false;
-    let mut prev_was_flag = false;
+    let mut expecting: Option<FfmpegArgKind> = None;
     for raw in extra_args {
-        if skip_next {
-            skip_next = false;
-            prev_was_flag = false;
-            continue;
-        }
-        if has_forbidden_ffmpeg_value_content(raw) {
-            tracing::warn!("dropped unsafe ffmpeg extra_arg token (protocol/filter/control)");
-            prev_was_flag = false;
-            continue;
-        }
-        let lower = raw.to_ascii_lowercase();
-        if lower.starts_with('-') && lower.len() > 1 && !lower.as_bytes()[1].is_ascii_digit() {
-            let (is_forb_val, takes_next) = is_forbidden_ffmpeg_value_flag(&lower);
-            let (base, _) = normalize_ffmpeg_flag_base(&lower);
-            if is_forb_val {
-                tracing::warn!(flag = base, "dropped forbidden ffmpeg flag in extra_args");
-                skip_next = takes_next;
-                prev_was_flag = false;
-                continue;
-            }
-            if FORBIDDEN_FFMPEG_STANDALONE_FLAGS.contains(&base) {
-                tracing::warn!(flag = base, "dropped forbidden ffmpeg flag in extra_args");
-                prev_was_flag = false;
-                continue;
-            }
-            if let Some((_, rhs)) = raw.split_once('=') {
-                if looks_like_filesystem_path(rhs) {
-                    tracing::warn!(flag = base, "dropped ffmpeg extra_arg with filesystem path");
-                    prev_was_flag = false;
-                    continue;
-                }
-                safe.push(raw.clone());
-                prev_was_flag = false;
-            } else {
-                safe.push(raw.clone());
-                prev_was_flag = true;
-            }
-        } else if prev_was_flag && !looks_like_filesystem_path(raw) {
-            safe.push(raw.clone());
-            prev_was_flag = false;
-        } else {
-            if prev_was_flag {
-                // Pop the orphaned flag whose path-like value was dropped.
+        if has_control_chars(raw) {
+            if expecting.take().is_some() {
                 safe.pop();
             }
-            tracing::warn!("dropped positional or path-like token in ffmpeg extra_args");
-            prev_was_flag = false;
+            tracing::warn!("dropped unsafe empty/control token in ffmpeg extra_args");
+            continue;
         }
+        if let Some(kind) = expecting.take() {
+            if is_valid_flag_value(kind, raw) {
+                safe.push(raw.clone());
+            } else {
+                safe.pop();
+                tracing::warn!("dropped invalid value for allowlisted ffmpeg flag in extra_args");
+            }
+            continue;
+        }
+        if !raw.starts_with('-') {
+            tracing::warn!("dropped positional token in ffmpeg extra_args");
+            continue;
+        }
+        let (flag_part, inline_val) = match raw.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (raw.as_str(), None),
+        };
+        let lower_flag = flag_part.to_ascii_lowercase();
+        let Some(kind) = lookup_allowed_flag(&lower_flag) else {
+            tracing::warn!(flag = %lower_flag, "dropped unallowlisted ffmpeg flag in extra_args");
+            continue;
+        };
+        match (kind, inline_val) {
+            (FfmpegArgKind::Bool, None) => {
+                safe.push(raw.clone());
+            }
+            (FfmpegArgKind::Bool, Some(_)) => {
+                tracing::warn!(flag = %lower_flag, "dropped boolean ffmpeg flag with value in extra_args");
+            }
+            (k, Some(val)) => {
+                if is_valid_flag_value(k, val) {
+                    safe.push(raw.clone());
+                } else {
+                    tracing::warn!(flag = %lower_flag, "dropped invalid inline value in extra_args");
+                }
+            }
+            (k, None) => {
+                safe.push(raw.clone());
+                expecting = Some(k);
+            }
+        }
+    }
+    if expecting.is_some() {
+        safe.pop();
     }
     safe
 }
 
+fn is_valid_pipe_or_fd_target(lower: &str) -> bool {
+    lower == "-"
+        || lower == "/dev/fd/0"
+        || lower == "pipe:"
+        || lower
+            .strip_prefix("pipe:")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        || lower
+            .strip_prefix("fd:")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn is_pipe_input(input: &str) -> bool {
     let lower = input.trim().to_ascii_lowercase();
-    lower == "-" || lower.starts_with("pipe:")
+    is_valid_pipe_or_fd_target(&lower)
+}
+
+fn live_input_protocol_whitelist(input: &str) -> &'static str {
+    let lower = input.trim().to_ascii_lowercase();
+    if lower == "/dev/fd/0" || lower.starts_with("fd:") {
+        LIVE_FD_PROTOCOL_WHITELIST
+    } else if is_valid_pipe_or_fd_target(&lower) {
+        LIVE_PIPE_PROTOCOL_WHITELIST
+    } else {
+        LIVE_NETWORK_PROTOCOL_WHITELIST
+    }
 }
 
 fn push_live_input_args(
@@ -329,11 +823,9 @@ fn push_live_input_args(
     user_agent: Option<&str>,
     with_reconnect: bool,
 ) {
+    let whitelist = live_input_protocol_whitelist(input);
+    args.extend(["-protocol_whitelist".into(), whitelist.into()]);
     if !is_pipe_input(input) {
-        args.extend([
-            "-protocol_whitelist".into(),
-            LIVE_NETWORK_PROTOCOL_WHITELIST.into(),
-        ]);
         if let Some(ua) = user_agent.map(str::trim).filter(|s| !s.is_empty()) {
             args.extend(["-user_agent".into(), ua.to_string()]);
         }
@@ -720,10 +1212,25 @@ mod tests {
             }
         }
 
-        // Local stdin pipe input omits network protocol whitelist and HTTP reconnect options.
+        // Local stdin pipe input restricts protocol whitelist to `pipe` and omits HTTP reconnect options.
         let pipe_remux = build_live_remux_args("pipe:0", Some("Agent/1.0"), &[]);
-        assert!(!pipe_remux.iter().any(|a| a == "-protocol_whitelist"));
+        assert!(pipe_remux
+            .windows(2)
+            .any(|w| w == ["-protocol_whitelist", LIVE_PIPE_PROTOCOL_WHITELIST]));
         assert!(!pipe_remux.iter().any(|a| a == "-reconnect"));
+        assert!(!pipe_remux.iter().any(|a| a == "-user_agent"));
+
+        // `/dev/fd/0` and `fd:0` playout inputs allow `file,pipe` instead of network-only protocols.
+        for fd_input in ["/dev/fd/0", "fd:0"] {
+            let fd_args = build_live_fmp4_args(fd_input, "remux", HwAccelMode::None);
+            assert!(
+                fd_args
+                    .windows(2)
+                    .any(|w| w == ["-protocol_whitelist", LIVE_FD_PROTOCOL_WHITELIST]),
+                "expected file,pipe whitelist for {fd_input}: {fd_args:?}"
+            );
+            assert!(!fd_args.iter().any(|a| a == "-reconnect"));
+        }
     }
 
     #[test]
@@ -758,6 +1265,22 @@ mod tests {
             vec!["-safe".into(), "0".into()],
             vec!["/tmp/overwrite.ts".into()],
             vec!["-metadata".into(), "title=file:/etc/passwd".into()],
+            vec!["-vn".into(), "pwn.ts".into()],
+            vec!["-an".into(), "http://169.254.169.254/x".into()],
+            vec!["-sn".into(), "out.mkv".into()],
+            vec!["-vf".into(), "movie = /etc/passwd".into()],
+            vec!["-vf".into(), "drawtext=textfile = /etc/passwd".into()],
+            vec!["-vf".into(), "metadata=mode=print:file=out.txt".into()],
+            vec!["-vf".into(), "frei0r=filter=foo".into()],
+            vec!["-vf".into(), "ladspa=f=bar".into()],
+            vec!["-vf".into(), "curves=psfile=x.acv".into()],
+            vec!["-vf".into(), "vidstabdetect=result=x.trf".into()],
+            vec!["-tls_verify".into(), "0".into()],
+            vec!["-vstats".into()],
+            vec!["-pass".into(), "1".into()],
+            vec!["-https_proxy".into(), "http://evil:8080".into()],
+            vec!["-lavfi".into(), "nullsrc".into()],
+            vec!["-b:v".into()],
         ] {
             assert!(
                 validate_ffmpeg_extra_args(&bad).is_err(),
@@ -768,11 +1291,29 @@ mod tests {
                 !sanitized.iter().any(|a| a.contains("passwd")
                     || a.contains("evil.txt")
                     || a.contains("overwrite.ts")
-                    || a == "-protocol_whitelist"
+                    || a.contains("pwn.ts")
+                    || a.contains("out.mkv")
+                    || a.contains("169.254.169.254")
+                    || a.contains("out.txt")
+                    || a.contains("frei0r")
+                    || a.contains("ladspa")
+                    || a.contains("psfile")
+                    || a.contains("vidstabdetect")
                     || a == "-filter_complex_script"
                     || a == "-headers"
-                    || a == "-safe"),
+                    || a == "-safe"
+                    || a == "-tls_verify"
+                    || a == "-vstats"
+                    || a == "-pass"
+                    || a == "-https_proxy"
+                    || a == "-lavfi"),
                 "unsafe token leaked into sanitized argv for {bad:?}: {sanitized:?}"
+            );
+            assert!(
+                sanitized
+                    .windows(2)
+                    .any(|w| w == ["-protocol_whitelist", LIVE_PIPE_PROTOCOL_WHITELIST]),
+                "pipe whitelist missing in sanitized argv: {sanitized:?}"
             );
         }
 
@@ -810,7 +1351,9 @@ mod tests {
         let pipe_remux = build_live_fmp4_args("pipe:0", "remux", HwAccelMode::None);
         assert!(pipe_remux.windows(2).any(|w| w == ["-c:v", "copy"]));
         assert!(pipe_remux.windows(2).any(|w| w == ["-f", "mp4"]));
-        assert!(!pipe_remux.iter().any(|a| a == "-protocol_whitelist"));
+        assert!(pipe_remux
+            .windows(2)
+            .any(|w| w == ["-protocol_whitelist", LIVE_PIPE_PROTOCOL_WHITELIST]));
 
         let net_trans = build_live_fmp4_args(
             "https://example.test/vod.mkv",

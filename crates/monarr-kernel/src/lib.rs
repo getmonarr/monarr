@@ -14,7 +14,8 @@ pub use ffmpeg::{
     hwaccel_h264_encoder, hwaccel_input_args, is_valid_hls_segment_name, normalize_audio_codec,
     parse_hwaccel_override, redact_ffmpeg_argv, try_build_live_remux_args,
     try_build_live_transcode_hls_args, try_build_live_transcode_ts_args,
-    validate_ffmpeg_extra_args, validate_hls_segment_name, LIVE_NETWORK_PROTOCOL_WHITELIST,
+    validate_ffmpeg_extra_args, validate_hls_segment_name, LIVE_FD_PROTOCOL_WHITELIST,
+    LIVE_NETWORK_PROTOCOL_WHITELIST, LIVE_PIPE_PROTOCOL_WHITELIST,
 };
 #[allow(deprecated)]
 pub use http::send_with_ssrf_redirects;

@@ -1206,7 +1206,8 @@ impl StorageEngine {
     }
 
     fn normalize_abs_no_traversal(path: &Path, role: &str) -> Result<PathBuf> {
-        if path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0) {
+        let raw_bytes = path.as_os_str().as_encoded_bytes();
+        if raw_bytes.is_empty() || raw_bytes.iter().any(|&b| b < 0x20 || b == 0x7f) {
             return Err(MonarrError::Storage(format!(
                 "invalid {role} path '{}'",
                 path.display()
@@ -2034,7 +2035,7 @@ impl StorageEngine {
                     "unverified Usenet recovery source".into(),
                 ));
             }
-            let hash = hash.to_owned();
+            let hash = hash.to_ascii_lowercase();
             let source = source.to_string_lossy().into_owned();
             let dest = dest.to_string_lossy().into_owned();
             let eligible: bool = self
@@ -2045,9 +2046,9 @@ impl StorageEngine {
                        SELECT 1 FROM transfer_bindings b
                        LEFT JOIN media_files f ON f.path=?2
                        LEFT JOIN media_file_details d ON d.media_file_id=f.id
-                       WHERE b.info_hash=?1 AND b.state='ready_to_import' AND b.blocklisted=0
+                       WHERE lower(b.info_hash)=?1 AND b.state='ready_to_import' AND b.blocklisted=0
                        AND (f.id IS NULL OR (f.catalog_item_id=b.catalog_item_id
-                            AND f.source_info_hash=b.info_hash AND f.superseded=0
+                            AND lower(f.source_info_hash)=lower(b.info_hash) AND f.superseded=0
                             AND (d.original_file_path IS NULL OR d.original_file_path=?3))))",
                         [hash, dest, source],
                         |row| row.get(0),
@@ -2213,16 +2214,53 @@ impl StorageEngine {
                             }
                             moved = true;
                         }
-                        Err(_) => {
+                        Err(e) if e.kind() == ErrorKind::CrossesDevices => {
+                            let src_meta = fs::symlink_metadata(&src_owned)?;
+                            if !src_meta.is_file() {
+                                return Err(MonarrError::Storage(format!(
+                                    "move source '{}' is not a regular file",
+                                    src_owned.display()
+                                )));
+                            }
+                            let original = Self::identity_from_metadata(&src_meta);
+                            if let Ok(dst_meta) = fs::symlink_metadata(&dst_owned) {
+                                if dst_meta.is_file()
+                                    && Self::identity_from_metadata(&dst_meta) == original
+                                {
+                                    return Err(MonarrError::Storage(format!(
+                                        "refusing cross-device move fallback: source '{}' and dest '{}' refer to the same file",
+                                        src_owned.display(),
+                                        dst_owned.display()
+                                    )));
+                                }
+                            }
                             let guard = Self::copy_to_new_temp_and_sync(
                                 &src_owned,
                                 &tmp_dest,
                                 strict_roots,
                             )?;
+                            let live_before = fs::symlink_metadata(&src_owned)?;
+                            if !live_before.is_file()
+                                || Self::identity_from_metadata(&live_before) != original
+                            {
+                                return Err(MonarrError::Storage(
+                                    "move source changed during cross-device copy".into(),
+                                ));
+                            }
                             publish(guard)?;
+                            let live_after = fs::symlink_metadata(&src_owned)?;
+                            if !live_after.is_file()
+                                || Self::identity_from_metadata(&live_after) != original
+                            {
+                                return Err(MonarrError::Storage(
+                                    "move source changed before unlink; leaving new source intact"
+                                        .into(),
+                                ));
+                            }
                             fs::remove_file(&src_owned)?;
                             moved = true;
                         }
+                        Err(e) => return Err(e.into()),
                     },
                     ImportMode::Reflink => {
                         let guard = Self::reflink_to_new_temp_and_sync(
@@ -3097,33 +3135,115 @@ impl StorageEngine {
     }
 
     /// Strictly link `source` -> `dest` using the requested `CrossSeedLinkType` (fail-closed, zero silent copy fallback).
+    /// Rejects empty/NUL/control-char paths, `..` traversal, symlink/non-regular sources for
+    /// hardlink/reflink modes, and a symlinked destination or immediate parent directory.
+    /// Callers with configured roots should prefer [`Self::link_file_strict_under_roots`] so
+    /// every component below the canonical root is checked with `O_NOFOLLOW`.
     pub fn link_file_strict(
         source: &Path,
         dest: &Path,
         link_type: CrossSeedLinkType,
     ) -> Result<()> {
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
+        let src_clean = Self::normalize_abs_no_traversal(source, "link source")?;
+        let dst_clean = Self::normalize_abs_no_traversal(dest, "link dest")?;
+        if matches!(
+            link_type,
+            CrossSeedLinkType::HardlinkStrict | CrossSeedLinkType::Reflink
+        ) {
+            let src_meta = fs::symlink_metadata(&src_clean)?;
+            if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+                return Err(MonarrError::Storage(format!(
+                    "strict link source '{}' must be a regular non-symlink file",
+                    source.display()
+                )));
+            }
         }
+        if let Ok(dst_meta) = fs::symlink_metadata(&dst_clean) {
+            if dst_meta.file_type().is_symlink() {
+                return Err(MonarrError::Storage(format!(
+                    "symlink escape blocked at destination '{}'",
+                    dest.display()
+                )));
+            }
+        }
+        if let Some(parent) = dst_clean.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Ok(p_meta) = fs::symlink_metadata(parent) {
+                    if p_meta.file_type().is_symlink() {
+                        return Err(MonarrError::Storage(format!(
+                            "symlink escape blocked at destination parent '{}'",
+                            parent.display()
+                        )));
+                    }
+                }
+                fs::create_dir_all(parent)?;
+            }
+        }
+        Self::link_file_strict_raw(&src_clean, &dst_clean, source, dest, link_type)
+    }
+
+    /// Strictly link `source` -> `dest` while confining both paths inside `policy` roots
+    /// and creating missing destination directories via `O_NOFOLLOW` traversal below the root.
+    pub fn link_file_strict_under_roots(
+        source: &Path,
+        dest: &Path,
+        link_type: CrossSeedLinkType,
+        policy: ImportRootPolicy<'_>,
+    ) -> Result<()> {
+        let _ = Self::validate_path_under_roots(source, policy.allowed_source_roots, "source")?;
+        let v_dst = Self::validate_path_under_roots(dest, policy.allowed_dest_roots, "dest")?;
+        let src_clean = Self::normalize_abs_no_traversal(source, "link source")?;
+        let dst_clean = Self::normalize_abs_no_traversal(dest, "link dest")?;
+        if matches!(
+            link_type,
+            CrossSeedLinkType::HardlinkStrict | CrossSeedLinkType::Reflink
+        ) {
+            let src_meta = fs::symlink_metadata(&src_clean)?;
+            if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+                return Err(MonarrError::Storage(format!(
+                    "strict link source '{}' must be a regular non-symlink file",
+                    source.display()
+                )));
+            }
+        }
+        Self::create_dest_parent_under_root(&v_dst)?;
+        Self::link_file_strict_raw(&src_clean, &dst_clean, source, dest, link_type)?;
+        if policy.sync_parent_dir {
+            if let Some(parent) = dst_clean.parent() {
+                Self::sync_parent_dir(parent)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn link_file_strict_raw(
+        src_clean: &Path,
+        dst_clean: &Path,
+        source: &Path,
+        dest: &Path,
+        link_type: CrossSeedLinkType,
+    ) -> Result<()> {
         match link_type {
-            CrossSeedLinkType::HardlinkStrict => fs::hard_link(source, dest).map_err(|e| {
+            CrossSeedLinkType::HardlinkStrict => fs::hard_link(src_clean, dst_clean).map_err(|e| {
                 MonarrError::Storage(format!(
                     "strict hardlink '{}' -> '{}' failed: {e}",
                     source.display(),
                     dest.display()
                 ))
             }),
-            CrossSeedLinkType::Reflink => reflink_copy::reflink(source, dest).map_err(|e| {
-                MonarrError::Storage(format!(
-                    "strict reflink '{}' -> '{}' failed: {e}",
-                    source.display(),
-                    dest.display()
-                ))
-            }),
+            CrossSeedLinkType::Reflink => {
+                reflink_copy::reflink(src_clean, dst_clean).map_err(|e| {
+                    MonarrError::Storage(format!(
+                        "strict reflink '{}' -> '{}' failed: {e}",
+                        source.display(),
+                        dest.display()
+                    ))
+                })
+            }
             CrossSeedLinkType::Symlink => {
                 #[cfg(unix)]
                 {
-                    std::os::unix::fs::symlink(source, dest).map_err(|e| {
+                    std::os::unix::fs::symlink(src_clean, dst_clean).map_err(|e| {
                         MonarrError::Storage(format!(
                             "strict symlink '{}' -> '{}' failed: {e}",
                             source.display(),
@@ -5125,5 +5245,106 @@ mod tests {
         );
         assert_eq!(rows3[10].4, 34);
         assert_eq!(rows3[900].2, new_ino as i64);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn link_file_strict_and_move_enforce_confinement_and_exdev_only() {
+        let dir = tempdir().unwrap();
+        let src_root = dir.path().join("src");
+        let dst_root = dir.path().join("dst");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&dst_root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let real_src = src_root.join("movie.mkv");
+        fs::write(&real_src, b"payload").unwrap();
+
+        // Reject control chars and `..` traversal in link_file_strict.
+        assert!(StorageEngine::link_file_strict(
+            &src_root.join("bad\nname.mkv"),
+            &dst_root.join("out.mkv"),
+            CrossSeedLinkType::HardlinkStrict,
+        )
+        .is_err());
+        assert!(StorageEngine::link_file_strict(
+            &src_root.join("../outside/x.mkv"),
+            &dst_root.join("out.mkv"),
+            CrossSeedLinkType::HardlinkStrict,
+        )
+        .is_err());
+
+        // Reject symlink source for HardlinkStrict.
+        let sym_src = src_root.join("sym.mkv");
+        std::os::unix::fs::symlink(&real_src, &sym_src).unwrap();
+        assert!(StorageEngine::link_file_strict(
+            &sym_src,
+            &dst_root.join("from_sym.mkv"),
+            CrossSeedLinkType::HardlinkStrict,
+        )
+        .is_err());
+
+        // Reject symlink ancestor in dest.
+        let sym_dir = dst_root.join("escape");
+        std::os::unix::fs::symlink(&outside, &sym_dir).unwrap();
+        assert!(StorageEngine::link_file_strict(
+            &real_src,
+            &sym_dir.join("out.mkv"),
+            CrossSeedLinkType::HardlinkStrict,
+        )
+        .is_err());
+
+        // link_file_strict_under_roots succeeds within roots and rejects escapes.
+        let good_dst = dst_root.join("Movie/movie.mkv");
+        StorageEngine::link_file_strict_under_roots(
+            &real_src,
+            &good_dst,
+            CrossSeedLinkType::HardlinkStrict,
+            ImportRootPolicy {
+                allowed_source_roots: &[src_root.clone()],
+                allowed_dest_roots: &[dst_root.clone()],
+                sync_parent_dir: false,
+            },
+        )
+        .unwrap();
+        assert!(good_dst.exists());
+        assert!(StorageEngine::link_file_strict_under_roots(
+            &real_src,
+            &sym_dir.join("nested/escape.mkv"),
+            CrossSeedLinkType::HardlinkStrict,
+            ImportRootPolicy {
+                allowed_source_roots: &[src_root.clone()],
+                allowed_dest_roots: &[dst_root.clone()],
+                sync_parent_dir: false,
+            },
+        )
+        .is_err());
+        assert!(StorageEngine::link_file_strict_under_roots(
+            &real_src,
+            &outside.join("escape.mkv"),
+            CrossSeedLinkType::HardlinkStrict,
+            ImportRootPolicy {
+                allowed_source_roots: &[src_root.clone()],
+                allowed_dest_roots: &[dst_root.clone()],
+                sync_parent_dir: false,
+            },
+        )
+        .is_err());
+
+        // CDS-22: non-EXDEV ImportMode::Move failure (renaming a file onto a non-empty dir)
+        // must fail WITHOUT deleting the source file.
+        let db = monarr_db::Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db);
+        let dest_dir = dst_root.join("occupied_dir");
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::write(dest_dir.join("keep"), b"x").unwrap();
+        let move_src = src_root.join("keep_me.mkv");
+        fs::write(&move_src, b"keep-data").unwrap();
+        assert!(storage
+            .import_file(&move_src, &dest_dir, ImportMode::Move, None)
+            .await
+            .is_err());
+        assert_eq!(fs::read(&move_src).unwrap(), b"keep-data");
     }
 }

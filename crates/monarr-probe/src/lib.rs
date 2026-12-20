@@ -26,6 +26,38 @@ pub use middle_frame::{
     verify_audio_middle_frame, MiddleFrameCodec, MiddleFrameError, MiddleFrameProof,
 };
 
+const SAFE_CHILD_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "LANG",
+    "TMPDIR",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+];
+
+const SAFE_FFPROBE_FORMAT_WHITELIST: &str = "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,asf,mpeg,mpegts,mpegps,flv,ogg,flac,mp3,wav,aac,ac3,eac3,dts,truehd,aiff,ape,wv,tta,mxf,rm,ogv";
+
+/// Build a `tokio::process::Command` for external media tools with the daemon environment
+/// cleared and only minimal non-secret runtime variables forwarded (`LC_ALL=C`, plus `PATH`,
+/// `LANG`, `TMPDIR`, and dynamic-loader library paths when set).
+pub(crate) fn sanitized_command(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.env_clear();
+    cmd.env("LC_ALL", "C");
+    for key in SAFE_CHILD_ENV_KEYS {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd
+}
+
+/// Explicitly terminate and reap a child process on timeout, pipe-limit overflow, or read error.
+pub(crate) async fn kill_and_reap(child: &mut tokio::process::Child) {
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
 fn regular_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -140,7 +172,7 @@ impl Mp4Timing {
     }
 
     async fn detect(bin: &Path) -> Option<Self> {
-        let mut child = Command::new(bin)
+        let mut child = sanitized_command(bin)
             .arg("-version")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -148,9 +180,14 @@ impl Mp4Timing {
             .kill_on_drop(true)
             .spawn()
             .ok()?;
-        let stdout = bounded_read(child.stdout.take()?, "version", 32 * 1024)
-            .await
-            .ok()?;
+        let Some(stdout_pipe) = child.stdout.take() else {
+            kill_and_reap(&mut child).await;
+            return None;
+        };
+        let Ok(stdout) = bounded_read(stdout_pipe, "version", 32 * 1024).await else {
+            kill_and_reap(&mut child).await;
+            return None;
+        };
         if !child.wait().await.ok()?.success() {
             return None;
         }
@@ -293,17 +330,34 @@ async fn bounded_read(
     Ok(bytes)
 }
 
-/// Drain both pipes concurrently under a single deadline. Dropping the future
-/// on cancellation or an output limit kills the child. An absolute input path
-/// also prevents a leading dash or URL-like filename becoming an option.
+/// Drain both pipes concurrently under a single deadline, using a cleared minimal child
+/// environment (`sanitized_command`), pre-spawn non-symlink regular-file verification
+/// (rejecting FIFOs/devices/symlinks immediately), `-format_whitelist` (excluding `hls`,
+/// `dash`, `concat`, `image2`, etc.), and explicit kill+reap on timeout or output overflow.
 pub async fn ffprobe(bin: &Path, path: &Path, profile: Profile) -> Result<Output, ProbeError> {
+    let checked = regular_file_nofollow(path)?.ok_or_else(|| {
+        ProbeError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing symlink media path",
+        ))
+    })?;
+    drop(checked);
     let timeout_secs = match profile {
         Profile::Metadata => 10,
         Profile::Integrity => 15,
         Profile::Transcode => 30,
     };
-    let mut cmd = Command::new(bin);
-    cmd.args(["-v", "error", "-protocol_whitelist", "file", "-of", "json"]);
+    let mut cmd = sanitized_command(bin);
+    cmd.args([
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        SAFE_FFPROBE_FORMAT_WHITELIST,
+        "-of",
+        "json",
+    ]);
     match profile {
         Profile::Metadata | Profile::Integrity => cmd.args(["-show_format", "-show_streams"]),
         Profile::Transcode => cmd.args([
@@ -319,27 +373,43 @@ pub async fn ffprobe(bin: &Path, path: &Path, profile: Profile) -> Result<Output
         .kill_on_drop(true)
         .spawn()
         .map_err(ProbeError::Launch)?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("missing stdout"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| io::Error::other("missing stderr"))?;
-    tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+    let stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            kill_and_reap(&mut child).await;
+            return Err(io::Error::other("missing stdout").into());
+        }
+    };
+    let stderr = match child.stderr.take() {
+        Some(s) => s,
+        None => {
+            kill_and_reap(&mut child).await;
+            return Err(io::Error::other("missing stderr").into());
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
         let (stdout, stderr) = tokio::try_join!(
             bounded_read(stdout, "stdout", 512 * 1024),
             bounded_read(stderr, "stderr", 64 * 1024)
         )?;
-        Ok(Output {
+        Ok::<_, ProbeError>(Output {
             status: child.wait().await?,
             stdout,
             stderr,
         })
     })
-    .await
-    .map_err(|_| ProbeError::Timeout(timeout_secs))?
+    .await;
+    match result {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(err)) => {
+            kill_and_reap(&mut child).await;
+            Err(err)
+        }
+        Err(_) => {
+            kill_and_reap(&mut child).await;
+            Err(ProbeError::Timeout(timeout_secs))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -388,6 +458,94 @@ mod tests {
             bounded_read(&b"1234"[..], "stderr", 3).await,
             Err(ProbeError::Limit("stderr", 3))
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ffprobe_clears_monarr_secrets_and_rejects_symlinks_and_fifos() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Re-exec this single test with sentinel secrets in the parent env without unsafe set_var.
+        if std::env::var_os("MONARR_VAULT_KEY").is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let status = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "tests::ffprobe_clears_monarr_secrets_and_rejects_symlinks_and_fifos",
+                ])
+                .env("MONARR_VAULT_KEY", "probe-secret-sentinel")
+                .env("MONARR_AUTH_TOKEN", "auth-secret-sentinel")
+                .status()
+                .unwrap();
+            assert!(status.success(), "child env-isolation test failed");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("sample.mp3");
+        std::fs::write(&media, b"fake").unwrap();
+
+        let stub = dir.path().join("stub_ffprobe");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\necho \"$*\" > \"$0.args\"\nenv > \"$0.env\"\nprintf '{\"format\":{\"format_name\":\"mp3\",\"duration\":\"1.0\"},\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"mp3\",\"duration\":\"1.0\"}]}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let out = ffprobe(&stub, &media, Profile::Metadata).await.unwrap();
+        assert!(out.status.success());
+        let env_dump = std::fs::read_to_string(stub.with_extension("env")).unwrap();
+        assert!(
+            !env_dump.contains("MONARR_VAULT_KEY")
+                && !env_dump.contains("probe-secret-sentinel")
+                && !env_dump.contains("MONARR_AUTH_TOKEN")
+                && !env_dump.contains("auth-secret-sentinel"),
+            "secret leaked into ffprobe child env: {env_dump}"
+        );
+        let args_dump = std::fs::read_to_string(stub.with_extension("args")).unwrap();
+        assert!(args_dump.contains("-format_whitelist"));
+        assert!(!args_dump.contains("hls") && !args_dump.contains("concat"));
+
+        // Reject symlink media path pre-spawn.
+        let sym = dir.path().join("link.mp3");
+        std::os::unix::fs::symlink(&media, &sym).unwrap();
+        assert!(matches!(
+            ffprobe(&stub, &sym, Profile::Metadata).await,
+            Err(ProbeError::Io(ref e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+
+        // Reject FIFO media path immediately without blocking.
+        let fifo = dir.path().join("pipe.mp3");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+        assert!(matches!(
+            ffprobe(&stub, &fifo, Profile::Metadata).await,
+            Err(ProbeError::Io(ref e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+
+        // Verify audio_part::inspect_audio_part also strips MONARR_VAULT_KEY from both tools.
+        let ffmpeg_stub = dir.path().join("stub_ffmpeg");
+        std::fs::write(
+            &ffmpeg_stub,
+            "#!/bin/sh\nenv > \"$0.env\"\nhead -c 16000 /dev/zero\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ffmpeg_stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = audio_part::inspect_audio_part(&stub, &ffmpeg_stub, &media)
+            .await
+            .unwrap();
+        let ff_env = std::fs::read_to_string(ffmpeg_stub.with_extension("env")).unwrap();
+        assert!(
+            !ff_env.contains("MONARR_VAULT_KEY")
+                && !ff_env.contains("probe-secret-sentinel")
+                && !ff_env.contains("MONARR_AUTH_TOKEN")
+                && !ff_env.contains("auth-secret-sentinel"),
+            "secret leaked into ffmpeg child env: {ff_env}"
+        );
     }
 }
 

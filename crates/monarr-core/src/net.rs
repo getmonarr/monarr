@@ -125,50 +125,17 @@ pub fn is_non_public_ip(ip: IpAddr) -> bool {
                 return is_non_public_v4(v4);
             }
             let seg = v6.segments();
-            let is_ula = (seg[0] & 0xfe00) == 0xfc00;
-            let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
-            let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
-            let is_discard = seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0;
-            let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
+            // Default-deny outside global unicast 2000::/3 (covers ::, ::1, fc00::/7 ULA,
+            // fe80::/10 link-local, fec0::/10 site-local, fe00::/9, 4000::/3, ff00::/8 multicast,
+            // 64:ff9b::/96 & 64:ff9b:1::/48 NAT64, 100::/64 discard, ::/96, ::ffff:0:0/96).
+            let in_global_unicast = (seg[0] & 0xe000) == 0x2000;
+            let is_doc_3849 = seg[0] == 0x2001 && seg[1] == 0x0db8;
+            // RFC 9637 documentation prefix 3fff::/20
+            let is_doc_9637 = seg[0] == 0x3fff && (seg[1] & 0xf000) == 0;
             // IETF protocol assignments / Teredo 2001::/23
             let is_ietf_or_teredo = seg[0] == 0x2001 && (seg[1] & 0xfe00) == 0;
             let is_6to4 = seg[0] == 0x2002;
-            // NAT64 well-known 64:ff9b::/96 (RFC 6052) & local-use 64:ff9b:1::/48 (RFC 8215)
-            let is_nat64_wk = seg[0] == 0x0064
-                && seg[1] == 0xff9b
-                && seg[2] == 0
-                && seg[3] == 0
-                && seg[4] == 0
-                && seg[5] == 0;
-            let is_nat64_local = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001;
-            // Deprecated IPv4-compatible ::/96 (RFC 4291)
-            let is_ipv4_compat = seg[0] == 0
-                && seg[1] == 0
-                && seg[2] == 0
-                && seg[3] == 0
-                && seg[4] == 0
-                && seg[5] == 0;
-            // IPv4-translated ::ffff:0:0/96 (RFC 2765)
-            let is_ipv4_translated = seg[0] == 0
-                && seg[1] == 0
-                && seg[2] == 0
-                && seg[3] == 0
-                && seg[4] == 0xffff
-                && seg[5] == 0;
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || is_ula
-                || is_link_local
-                || is_site_local
-                || is_discard
-                || is_doc
-                || is_ietf_or_teredo
-                || is_6to4
-                || is_nat64_wk
-                || is_nat64_local
-                || is_ipv4_compat
-                || is_ipv4_translated
+            !in_global_unicast || is_doc_3849 || is_doc_9637 || is_ietf_or_teredo || is_6to4
         }
     }
 }
@@ -518,5 +485,33 @@ mod tests {
         );
         // Trailing empty comma cannot bypass hop index.
         assert_eq!(parse_xff_right_to_left(["203.0.113.5, "], 1), None);
+    }
+
+    #[test]
+    fn ipv6_non_public_uses_global_unicast_allowlist_and_blocks_rfc9637() {
+        for blocked in [
+            "3fff::1",
+            "3fff:fff::1",
+            "4000::1",
+            "fe00::1",
+            "fc00::1",
+            "fe80::1",
+            "64:ff9b::1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(
+                is_non_public_ip(ip),
+                "expected '{blocked}' to be non-public"
+            );
+            assert!(
+                is_ip_blocked(ip, IpScopePolicy::PublicOnly),
+                "expected '{blocked}' blocked under PublicOnly"
+            );
+        }
+        for public in ["2606:4700:4700::1111", "2001:4860:4860::8888"] {
+            let ip: IpAddr = public.parse().unwrap();
+            assert!(!is_non_public_ip(ip), "expected '{public}' to be public");
+        }
+        assert!(!is_globally_routable_v6("3fff::1".parse().unwrap()));
     }
 }

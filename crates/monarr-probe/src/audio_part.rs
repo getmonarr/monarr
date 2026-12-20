@@ -5,7 +5,6 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
 
 const FFPROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const FFMPEG_MIN_TIMEOUT_SECS: u64 = 30;
@@ -456,7 +455,7 @@ fn verify_decoded_bytes(probe: &ParsedProbe, decoded_bytes: u64) -> io::Result<u
 }
 
 async fn run_ffprobe(ffprobe_bin: &Path, source: &Path) -> io::Result<Value> {
-    let mut cmd = Command::new(ffprobe_bin);
+    let mut cmd = crate::sanitized_command(ffprobe_bin);
     cmd.args([
         "-v",
         "error",
@@ -479,16 +478,22 @@ async fn run_ffprobe(ffprobe_bin: &Path, source: &Path) -> io::Result<Value> {
     let mut child = cmd
         .spawn()
         .map_err(|_| invalid_input("failed to launch ffprobe"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| invalid_data("missing ffprobe stdout"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| invalid_data("missing ffprobe stderr"))?;
+    let stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            crate::kill_and_reap(&mut child).await;
+            return Err(invalid_data("missing ffprobe stdout"));
+        }
+    };
+    let stderr = match child.stderr.take() {
+        Some(s) => s,
+        None => {
+            crate::kill_and_reap(&mut child).await;
+            return Err(invalid_data("missing ffprobe stderr"));
+        }
+    };
 
-    let (stdout_bytes, status) = tokio::time::timeout(FFPROBE_TIMEOUT, async {
+    let result = tokio::time::timeout(FFPROBE_TIMEOUT, async {
         let (stdout_bytes, ()) = tokio::try_join!(
             bounded_read(stdout, MAX_FFPROBE_STDOUT),
             bounded_drain(stderr, MAX_STDERR),
@@ -499,8 +504,18 @@ async fn run_ffprobe(ffprobe_bin: &Path, source: &Path) -> io::Result<Value> {
             .map_err(|_| invalid_data("ffprobe wait failed"))?;
         Ok::<_, io::Error>((stdout_bytes, status))
     })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ffprobe timed out"))??;
+    .await;
+    let (stdout_bytes, status) = match result {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
+            crate::kill_and_reap(&mut child).await;
+            return Err(err);
+        }
+        Err(_) => {
+            crate::kill_and_reap(&mut child).await;
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "ffprobe timed out"));
+        }
+    };
 
     if !status.success() {
         return Err(invalid_data("ffprobe exited with error"));
@@ -520,7 +535,7 @@ async fn run_ffmpeg_decode(
         ((probe.duration_sec + CODEC_TOLERANCE_SEC) * DECODE_BYTES_PER_SEC as f64).ceil() as u64;
     let max_bytes = max_bytes.saturating_add(2);
 
-    let mut cmd = Command::new(ffmpeg_bin);
+    let mut cmd = crate::sanitized_command(ffmpeg_bin);
     cmd.args([
         "-nostdin",
         "-v",
@@ -544,16 +559,22 @@ async fn run_ffmpeg_decode(
     let mut child = cmd
         .spawn()
         .map_err(|_| invalid_input("failed to launch ffmpeg"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| invalid_data("missing ffmpeg stdout"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| invalid_data("missing ffmpeg stderr"))?;
+    let stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            crate::kill_and_reap(&mut child).await;
+            return Err(invalid_data("missing ffmpeg stdout"));
+        }
+    };
+    let stderr = match child.stderr.take() {
+        Some(s) => s,
+        None => {
+            crate::kill_and_reap(&mut child).await;
+            return Err(invalid_data("missing ffmpeg stderr"));
+        }
+    };
 
-    let (decoded_bytes, status) = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+    let result = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
         let (decoded_bytes, ()) = tokio::try_join!(
             count_pcm_stream(stdout, max_bytes),
             bounded_drain(stderr, MAX_STDERR),
@@ -564,13 +585,39 @@ async fn run_ffmpeg_decode(
             .map_err(|_| invalid_data("ffmpeg wait failed"))?;
         Ok::<_, io::Error>((decoded_bytes, status))
     })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ffmpeg decode timed out"))??;
+    .await;
+    let (decoded_bytes, status) = match result {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
+            crate::kill_and_reap(&mut child).await;
+            return Err(err);
+        }
+        Err(_) => {
+            crate::kill_and_reap(&mut child).await;
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ffmpeg decode timed out",
+            ));
+        }
+    };
 
     if !status.success() {
         return Err(invalid_data("ffmpeg decode exited with error"));
     }
     Ok(decoded_bytes)
+}
+
+fn file_identity_snapshot(
+    meta: &std::fs::Metadata,
+) -> (u64, u64, u64, Option<std::time::SystemTime>) {
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0u64, 0u64);
+    (dev, ino, meta.len(), meta.modified().ok())
 }
 
 /// Validate an MP3 or AAC M4B audio part via FFprobe metadata and full FFmpeg decode.
@@ -582,18 +629,29 @@ pub async fn inspect_audio_part(
     if !source.is_absolute() {
         return Err(invalid_input("audio part source must be an absolute path"));
     }
-    let meta = tokio::fs::symlink_metadata(source)
+    let meta_before = tokio::fs::symlink_metadata(source)
         .await
         .map_err(|_| invalid_input("audio part source is not accessible"))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if meta_before.file_type().is_symlink() || !meta_before.is_file() {
         return Err(invalid_input("audio part source must be a regular file"));
     }
+    let before_id = file_identity_snapshot(&meta_before);
 
     let report = run_ffprobe(ffprobe_bin, source).await?;
     let probe = parse_ffprobe_report(&report)?;
     verify_source_extension(source, probe.container)?;
     let decoded_bytes = run_ffmpeg_decode(ffmpeg_bin, source, &probe).await?;
     let duration_ms = verify_decoded_bytes(&probe, decoded_bytes)?;
+
+    let meta_after = tokio::fs::symlink_metadata(source)
+        .await
+        .map_err(|_| invalid_data("audio part source disappeared during inspection"))?;
+    if meta_after.file_type().is_symlink()
+        || !meta_after.is_file()
+        || file_identity_snapshot(&meta_after) != before_id
+    {
+        return Err(invalid_data("audio part source changed during inspection"));
+    }
 
     Ok(AudioPartProof {
         track: probe.track,

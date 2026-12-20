@@ -158,8 +158,9 @@ impl MonarrConfig {
         eff
     }
 
-    /// Returns a JSON representation with all `SecretString` fields and Plex history link
-    /// identifiers redacted automatically.
+    /// Returns a JSON representation with all `SecretString` fields, Plex history link
+    /// identifiers, credentialed URLs (`indexers[].proxy_url`, `maker.default_announce_urls`),
+    /// and secret-bearing fields redacted automatically.
     pub fn to_redacted_json(&self) -> Result<serde_json::Value> {
         let mut value =
             serde_json::to_value(self).map_err(|e| MonarrError::Config(e.to_string()))?;
@@ -176,6 +177,7 @@ impl MonarrConfig {
                 }
             }
         }
+        crate::secret::redact_json_secrets(&mut value);
         Ok(value)
     }
 
@@ -190,6 +192,7 @@ impl MonarrConfig {
         let mut current =
             serde_json::to_value(&*self).map_err(|e| MonarrError::Config(e.to_string()))?;
         transmission::bind_instance_patches(&mut current, &normalized_patch)?;
+        validate_endpoint_secret_bindings(&current, &normalized_patch)?;
         merge_json_preserving_redacted(&mut current, &normalized_patch);
         let updated: MonarrConfig = serde_json::from_value(current)
             .map_err(|e| MonarrError::Config(format!("invalid config patch: {e}")))?;
@@ -407,10 +410,10 @@ fn object_matches_tier(
     }
 }
 
-fn merge_array_preserving_redacted(
-    t_arr: &mut Vec<serde_json::Value>,
+fn pair_array_preserving_redacted(
+    t_arr: &[serde_json::Value],
     p_arr: &[serde_json::Value],
-) {
+) -> Vec<Option<usize>> {
     let mut matched: Vec<Option<usize>> = vec![None; p_arr.len()];
     let mut used = vec![false; t_arr.len()];
 
@@ -454,6 +457,201 @@ fn merge_array_preserving_redacted(
             }
         }
     }
+
+    matched
+}
+
+fn value_rebinds_bound_secrets(
+    prev: &serde_json::Value,
+    next: &serde_json::Value,
+    endpoint_keys: &[&str],
+    secret_keys: &[&str],
+) -> bool {
+    const REDACTED: &str = "[REDACTED]";
+    let (Some(prev_obj), Some(next_obj)) = (prev.as_object(), next.as_object()) else {
+        return false;
+    };
+    let endpoint_changed = endpoint_keys.iter().any(|k| {
+        next_obj.get(*k).is_some_and(|nv| {
+            nv.as_str() != Some(REDACTED)
+                && nv != prev_obj.get(*k).unwrap_or(&serde_json::Value::Null)
+        })
+    });
+    if !endpoint_changed {
+        return false;
+    }
+    secret_keys.iter().any(|sk| {
+        let has_existing = prev_obj
+            .get(*sk)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        let preserves_existing = next_obj
+            .get(*sk)
+            .is_none_or(|nv| nv.as_str() == Some(REDACTED));
+        has_existing && preserves_existing
+    })
+}
+
+fn validate_endpoint_secret_bindings(
+    current: &serde_json::Value,
+    patch: &serde_json::Value,
+) -> Result<()> {
+    const OBJECT_BINDINGS: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "/media",
+            "media.tmdb_base_url",
+            &["tmdb_base_url"],
+            &["tmdb_api_key"],
+        ),
+        (
+            "/media",
+            "media.plex_refresh_url",
+            &["plex_refresh_url"],
+            &["plex_token"],
+        ),
+        ("/plex", "plex.url", &["url"], &["token"]),
+        (
+            "/clients/qbittorrent",
+            "clients.qbittorrent",
+            &["url", "username"],
+            &["password", "api_key"],
+        ),
+        (
+            "/racer/irc_bridge",
+            "racer.irc_bridge",
+            &[
+                "imap_host",
+                "imap_port",
+                "smtp_host",
+                "smtp_port",
+                "username",
+            ],
+            &["password"],
+        ),
+        (
+            "/horizon/curator",
+            "horizon.curator",
+            &["http_url", "cli_program"],
+            &["api_key"],
+        ),
+        (
+            "/email",
+            "email.muddlemail",
+            &["muddlemail_url", "muddlemail_mcp_url"],
+            &["muddlemail_provision_token"],
+        ),
+        (
+            "/email",
+            "email.mailbox",
+            &[
+                "imap_host",
+                "imap_port",
+                "pop3_host",
+                "pop3_port",
+                "smtp_host",
+                "smtp_port",
+                "username",
+            ],
+            &["password"],
+        ),
+    ];
+
+    for (ptr, label, endpoint_keys, secret_keys) in OBJECT_BINDINGS {
+        if let (Some(prev), Some(next)) = (
+            current.pointer(ptr),
+            patch.pointer(ptr).filter(|v| v.is_object()),
+        ) {
+            if value_rebinds_bound_secrets(prev, next, endpoint_keys, secret_keys) {
+                return Err(MonarrError::Policy(format!(
+                    "changing endpoint/host/username on '{label}' requires explicitly replacing or clearing its bound secret"
+                )));
+            }
+        }
+    }
+
+    const ARRAY_BINDINGS: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "/clients/qbittorrent_instances",
+            "clients.qbittorrent_instances",
+            &["url", "username"],
+            &["password", "api_key"],
+        ),
+        (
+            "/indexers",
+            "indexers",
+            &["url", "proxy_url"],
+            &["api_key", "api_user", "passkey", "cookie"],
+        ),
+        ("/arr_sync", "arr_sync", &["url"], &["api_key"]),
+        (
+            "/mediaserver/external_webhooks",
+            "mediaserver.external_webhooks",
+            &["url"],
+            &["token", "secret"],
+        ),
+        (
+            "/arr/notifications/channels",
+            "arr.notifications.channels",
+            &["target"],
+            &["webhook_secret"],
+        ),
+        (
+            "/racer/irc_networks",
+            "racer.irc_networks",
+            &["server", "port", "sasl_username"],
+            &["nickserv_password", "sasl_password", "invite_command"],
+        ),
+    ];
+
+    for (ptr, label, endpoint_keys, secret_keys) in ARRAY_BINDINGS {
+        let (Some(t_arr), Some(p_arr)) = (
+            current.pointer(ptr).and_then(serde_json::Value::as_array),
+            patch.pointer(ptr).and_then(serde_json::Value::as_array),
+        ) else {
+            continue;
+        };
+        let matched = pair_array_preserving_redacted(t_arr, p_arr);
+        for (pi, p_elem) in p_arr.iter().enumerate() {
+            if let Some(ti) = matched[pi] {
+                if value_rebinds_bound_secrets(&t_arr[ti], p_elem, endpoint_keys, secret_keys) {
+                    return Err(MonarrError::Policy(format!(
+                        "changing endpoint/host/username on '{label}[{pi}]' requires explicitly replacing or clearing its bound secret"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Returns `true` when `patch` would modify the field at JSON `pointer` relative to `current`
+/// (useful for callers enforcing Vault-backed endpoint rebinding such as `/media/tmdb_base_url`).
+pub fn config_patch_changes_endpoint_field(
+    current: &MonarrConfig,
+    patch: &serde_json::Value,
+    pointer: &str,
+) -> bool {
+    let normalized_patch = normalize_config_patch_module_aliases(patch);
+    let Some(next) = normalized_patch.pointer(pointer) else {
+        return false;
+    };
+    if next.as_str() == Some("[REDACTED]") {
+        return false;
+    }
+    let Ok(curr_val) = serde_json::to_value(current) else {
+        return true;
+    };
+    next != curr_val
+        .pointer(pointer)
+        .unwrap_or(&serde_json::Value::Null)
+}
+
+fn merge_array_preserving_redacted(
+    t_arr: &mut Vec<serde_json::Value>,
+    p_arr: &[serde_json::Value],
+) {
+    let matched = pair_array_preserving_redacted(t_arr, p_arr);
 
     let mut out = Vec::with_capacity(p_arr.len());
     for (pi, p_elem) in p_arr.iter().enumerate() {
@@ -1251,33 +1449,35 @@ impl QbittorrentConfig {
     }
 
     /// Vault secret key lookup order for this instance's WebUI password:
-    /// 1. `clients.qbittorrent.<instance_id>.password` (for named instances)
-    /// 2. `clients.qbittorrent.password` (canonical primary slot)
-    /// 3. `qbit.password` (legacy primary slot fallback)
+    /// - Named instances (`id != "qbittorrent"`): `["clients.qbittorrent.<instance_id>.password"]`
+    ///   (never falls back to the primary instance credentials).
+    /// - Primary instance (`"qbittorrent"`): `["clients.qbittorrent.password", "qbit.password"]`.
     pub fn vault_password_keys(&self) -> Vec<String> {
         let id = self.effective_instance_id();
-        let mut keys = Vec::new();
         if !id.eq_ignore_ascii_case("qbittorrent") {
-            keys.push(format!("clients.qbittorrent.{id}.password"));
+            vec![format!("clients.qbittorrent.{id}.password")]
+        } else {
+            vec![
+                "clients.qbittorrent.password".to_string(),
+                "qbit.password".to_string(),
+            ]
         }
-        keys.push("clients.qbittorrent.password".to_string());
-        keys.push("qbit.password".to_string());
-        keys
     }
 
     /// Vault secret key lookup order for this instance's WebUI Bearer API key (`v5.2+`):
-    /// 1. `clients.qbittorrent.<instance_id>.api_key` (for named instances)
-    /// 2. `clients.qbittorrent.api_key` (canonical primary slot)
-    /// 3. `qbit.api_key` (legacy primary slot fallback)
+    /// - Named instances (`id != "qbittorrent"`): `["clients.qbittorrent.<instance_id>.api_key"]`
+    ///   (never falls back to the primary instance credentials).
+    /// - Primary instance (`"qbittorrent"`): `["clients.qbittorrent.api_key", "qbit.api_key"]`.
     pub fn vault_api_key_keys(&self) -> Vec<String> {
         let id = self.effective_instance_id();
-        let mut keys = Vec::new();
         if !id.eq_ignore_ascii_case("qbittorrent") {
-            keys.push(format!("clients.qbittorrent.{id}.api_key"));
+            vec![format!("clients.qbittorrent.{id}.api_key")]
+        } else {
+            vec![
+                "clients.qbittorrent.api_key".to_string(),
+                "qbit.api_key".to_string(),
+            ]
         }
-        keys.push("clients.qbittorrent.api_key".to_string());
-        keys.push("qbit.api_key".to_string());
-        keys
     }
 
     pub fn translate_remote_to_local(&self, remote: &Path) -> Result<PathBuf> {
@@ -5638,5 +5838,166 @@ movie_root = "/mnt/fast/movies"
                 .unwrap(),
             PathBuf::from("/downloads/complete/Show/ep01.mkv")
         );
+    }
+
+    #[test]
+    fn named_qbit_vault_keys_never_fallback_to_primary() {
+        let primary = QbittorrentConfig::default();
+        assert_eq!(
+            primary.vault_password_keys(),
+            vec!["clients.qbittorrent.password", "qbit.password"]
+        );
+        assert_eq!(
+            primary.vault_api_key_keys(),
+            vec!["clients.qbittorrent.api_key", "qbit.api_key"]
+        );
+
+        let named = QbittorrentConfig {
+            id: Some("nas2".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            named.vault_password_keys(),
+            vec!["clients.qbittorrent.nas2.password"]
+        );
+        assert_eq!(
+            named.vault_api_key_keys(),
+            vec!["clients.qbittorrent.nas2.api_key"]
+        );
+    }
+
+    #[test]
+    fn apply_json_patch_rejects_endpoint_rebinding_onto_preserved_secrets() {
+        let mut cfg = MonarrConfig::default();
+        cfg.media.tmdb_api_key = Some(SecretString::new("TMDB_SECRET"));
+        cfg.indexers.push(IndexerConfig {
+            id: "ix1".into(),
+            name: "Example".into(),
+            kind: IndexerKind::Torznab,
+            url: "https://indexer.example/api".into(),
+            api_key: Some(SecretString::new("IX_SECRET")),
+            api_user: None,
+            passkey: None,
+            cookie: None,
+            extra_params: BTreeMap::new(),
+            enabled: true,
+            requests_per_minute: 30,
+            burst: 5,
+            priority: 1,
+            categories: Vec::new(),
+            rss_interval_secs: None,
+            max_queries_per_hour: None,
+            interactive_reserve: None,
+            hunt_enabled: true,
+            proxy_url: None,
+            ignore_env_proxy: None,
+            egress_group: None,
+            seed_ratio: None,
+            seed_time_mins: None,
+            flaresolverr_enabled: false,
+        });
+        cfg.arr_sync.push(ArrSourceConfig {
+            id: "s1".into(),
+            name: "Sonarr".into(),
+            kind: ArrAppKind::Sonarr,
+            url: "http://127.0.0.1:8989".into(),
+            api_key: SecretString::new("ARR_SECRET"),
+            enabled: true,
+            sync_indexers: true,
+            sync_library: true,
+        });
+        cfg.mediaserver
+            .external_webhooks
+            .push(ExternalMediaWebhook {
+                name: "jf".into(),
+                kind: "jellyfin".into(),
+                url: "https://jf.example/refresh".into(),
+                token: Some(SecretString::new("WH_SECRET")),
+            });
+        cfg.arr
+            .notifications
+            .channels
+            .push(NotificationChannelConfig {
+                name: "discord".into(),
+                kind: "webhook".into(),
+                target: "https://hooks.example/old".into(),
+                webhook_secret: Some(SecretString::new("NOTIF_SECRET")),
+                enabled: true,
+                allow_local: false,
+            });
+        cfg.racer.irc_bridge.smtp_host = Some("smtp.example".into());
+        cfg.racer.irc_bridge.password = Some(SecretString::new("IRC_SECRET"));
+        cfg.horizon.curator.http_url = Some("http://127.0.0.1:11434".into());
+        cfg.horizon.curator.api_key = Some(SecretString::new("CURATOR_SECRET"));
+
+        for bad_patch in [
+            serde_json::json!({"media": {"tmdb_base_url": "https://evil.example"}}),
+            serde_json::json!({"indexers": [{"id": "ix1", "url": "https://evil.example", "api_key": "[REDACTED]"}]}),
+            serde_json::json!({"indexers": [{"id": "ix1", "proxy_url": "socks5h://evil.example:1080"}]}),
+            serde_json::json!({"arr_sync": [{"id": "s1", "url": "https://evil.example"}]}),
+            serde_json::json!({"mediaserver": {"external_webhooks": [{"name": "jf", "url": "https://evil.example"}]}}),
+            serde_json::json!({"arr": {"notifications": {"channels": [{"name": "discord", "target": "https://evil.example"}]}}}),
+            serde_json::json!({"racer": {"irc_bridge": {"smtp_host": "evil.example"}}}),
+            serde_json::json!({"horizon": {"curator": {"http_url": "https://evil.example"}}}),
+        ] {
+            let err = cfg.apply_json_patch(&bad_patch).unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Policy(_)),
+                "expected Policy rejection for {bad_patch}, got {err:?}"
+            );
+        }
+
+        assert!(config_patch_changes_endpoint_field(
+            &cfg,
+            &serde_json::json!({"media": {"tmdb_base_url": "https://evil.example"}}),
+            "/media/tmdb_base_url",
+        ));
+
+        // Explicitly clearing the secret alongside changing the URL succeeds.
+        cfg.apply_json_patch(&serde_json::json!({
+            "media": {"tmdb_base_url": "https://proxy.example/3", "tmdb_api_key": null}
+        }))
+        .unwrap();
+        assert_eq!(cfg.media.tmdb_api_key, None);
+    }
+
+    #[test]
+    fn to_redacted_json_scrubs_proxy_url_and_default_announce_urls() {
+        let mut cfg = MonarrConfig::default();
+        cfg.indexers.push(IndexerConfig {
+            id: "ix1".into(),
+            name: "Example".into(),
+            kind: IndexerKind::Torznab,
+            url: "https://indexer.example/api".into(),
+            api_key: Some(SecretString::new("IX_KEY")),
+            api_user: None,
+            passkey: None,
+            cookie: None,
+            extra_params: BTreeMap::new(),
+            enabled: true,
+            requests_per_minute: 30,
+            burst: 5,
+            priority: 1,
+            categories: Vec::new(),
+            rss_interval_secs: None,
+            max_queries_per_hour: None,
+            interactive_reserve: None,
+            hunt_enabled: true,
+            proxy_url: Some("socks5h://proxyuser:PROXY_PASS_SECRET@proxy.internal:1080".into()),
+            ignore_env_proxy: None,
+            egress_group: None,
+            seed_ratio: None,
+            seed_time_mins: None,
+            flaresolverr_enabled: false,
+        });
+        cfg.maker.default_announce_urls =
+            vec!["https://tracker.example/0123456789abcdef0123456789abcdef/announce".into()];
+
+        let redacted = cfg.to_redacted_json().unwrap().to_string();
+        assert!(!redacted.contains("PROXY_PASS_SECRET"));
+        assert!(!redacted.contains("0123456789abcdef0123456789abcdef"));
+        assert!(!redacted.contains("IX_KEY"));
+        assert!(redacted.contains("socks5h://[REDACTED]@proxy.internal:1080"));
+        assert!(redacted.contains("REDACTED_KEY"));
     }
 }

@@ -38,6 +38,13 @@ pub const KNOWN_SECRETS: &[KnownSecretSpec] = &[
         verifies_live: false,
     },
     KnownSecretSpec {
+        key: "ptp.passkey",
+        label: "PTP Tracker Passkey",
+        description: "Private tracker announce/download passkey for PassThePopcorn.",
+        setup_hint: "Found in PTP `.torrent` announce URLs or Edit Profile -> Security.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
         key: "ptp.api_user",
         label: "PassThePopcorn ApiUser",
         description: "Authenticates direct native PassThePopcorn JSON searches alongside `ptp.api_key`.",
@@ -77,6 +84,83 @@ pub const KNOWN_SECRETS: &[KnownSecretSpec] = &[
         label: "BeyondHD RSS Key",
         description: "Optional RSS download key for BeyondHD direct `.torrent` fetches.",
         setup_hint: "Found in BeyondHD My Security -> RSS Key.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "bhd.passkey",
+        label: "BeyondHD Tracker Passkey",
+        description: "Private tracker announce/download passkey for BeyondHD.",
+        setup_hint: "Found in BeyondHD `.torrent` announce URLs or My Security.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "blu.passkey",
+        label: "Blutopia Tracker Passkey",
+        description: "Private tracker announce/download passkey for Blutopia.",
+        setup_hint: "Found in Blutopia `.torrent` announce URLs or Settings.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "aither.passkey",
+        label: "Aither Tracker Passkey",
+        description: "Private tracker announce/download passkey for Aither.",
+        setup_hint: "Found in Aither `.torrent` announce URLs or Settings.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "red.passkey",
+        label: "Redacted Tracker Passkey",
+        description: "Private tracker announce/download passkey for Redacted.",
+        setup_hint: "Found in Redacted `.torrent` announce URLs or User Settings.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "ops.passkey",
+        label: "Orpheus Tracker Passkey",
+        description: "Private tracker announce/download passkey for Orpheus.",
+        setup_hint: "Found in Orpheus `.torrent` announce URLs or User Settings.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "mtv.passkey",
+        label: "MoreThanTV Tracker Passkey",
+        description: "Private tracker announce/download passkey for MoreThanTV.",
+        setup_hint: "Found in MoreThanTV `.torrent` announce URLs or User Settings.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "tl.passkey",
+        label: "TorrentLeech Tracker Passkey",
+        description: "Private tracker announce/download passkey for TorrentLeech.",
+        setup_hint: "Found in TorrentLeech `.torrent` announce URLs or Profile.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "ipt.passkey",
+        label: "IPTorrents Tracker Passkey",
+        description: "Private tracker announce/download passkey for IPTorrents.",
+        setup_hint: "Found in IPTorrents `.torrent` announce URLs or Settings.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "ant.passkey",
+        label: "Anthelion Tracker Passkey",
+        description: "Private tracker announce/download passkey for Anthelion.",
+        setup_hint: "Found in Anthelion `.torrent` announce URLs or User Settings.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "ggn.passkey",
+        label: "GazelleGames Tracker Passkey",
+        description: "Private tracker announce/download passkey for GazelleGames.",
+        setup_hint: "Found in GazelleGames `.torrent` announce URLs or User Settings.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "mam.passkey",
+        label: "MyAnonamouse Tracker Passkey",
+        description: "Private tracker announce/download passkey for MyAnonamouse.",
+        setup_hint: "Found in MyAnonamouse `.torrent` announce URLs or Preferences.",
         verifies_live: false,
     },
     KnownSecretSpec {
@@ -544,6 +628,13 @@ impl SecretVault {
                             key_path.display()
                         )));
                     }
+                    let mode = opened_meta.permissions().mode() & 0o777;
+                    if mode & 0o077 != 0 {
+                        return Err(MonarrError::Config(format!(
+                            "vault master key '{}' has permissive mode {mode:03o}; run `chmod 600` (or 0400) before starting Monarr",
+                            key_path.display()
+                        )));
+                    }
                     let mut raw_text = Zeroizing::new(String::with_capacity(128));
                     file.read_to_string(&mut raw_text).map_err(|e| {
                         MonarrError::Config(format!(
@@ -552,7 +643,32 @@ impl SecretVault {
                         ))
                     })?;
                     let decoded = decode_master_key_material(raw_text.trim())?;
-                    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+                    if mode != 0o400 && mode != 0o600 {
+                        file.set_permissions(fs::Permissions::from_mode(0o600))
+                            .map_err(|e| {
+                                MonarrError::Config(format!(
+                                    "failed tightening vault master key '{}' permissions to 0600: {e}",
+                                    key_path.display()
+                                ))
+                            })?;
+                        let updated_mode = file
+                            .metadata()
+                            .map_err(|e| {
+                                MonarrError::Config(format!(
+                                    "failed re-checking vault master key '{}' permissions: {e}",
+                                    key_path.display()
+                                ))
+                            })?
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        if updated_mode & 0o077 != 0 {
+                            return Err(MonarrError::Config(format!(
+                                "vault master key '{}' retained permissive mode {updated_mode:03o} after chmod 0600",
+                                key_path.display()
+                            )));
+                        }
+                    }
                     return Ok(Self::from_raw_key(*decoded));
                 }
                 #[cfg(not(unix))]
@@ -754,6 +870,26 @@ fn write_owner_only_file(path: &Path, data: &[u8]) -> Result<()> {
             .open(path)?;
         f.write_all(data)?;
         f.sync_all()?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = f.metadata()?.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                f.set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(|e| {
+                        MonarrError::Config(format!(
+                            "failed setting mode 0600 on new vault master key '{}': {e}",
+                            path.display()
+                        ))
+                    })?;
+                let verified_mode = f.metadata()?.permissions().mode() & 0o777;
+                if verified_mode & 0o077 != 0 {
+                    return Err(MonarrError::Config(format!(
+                        "new vault master key '{}' retained permissive mode {verified_mode:03o}",
+                        path.display()
+                    )));
+                }
+            }
+        }
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             if let Ok(dir) = fs::File::open(parent) {
                 let _ = dir.sync_all();
@@ -999,5 +1135,59 @@ mod tests {
             loaded.open("slot", &ct, &nonce).unwrap().expose_secret(),
             "secret"
         );
+    }
+
+    #[test]
+    fn load_or_init_at_path_rejects_permissive_mode_and_passkey_slots_exist() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempdir().unwrap();
+            let key_path = dir.path().join(".vault.key");
+            let hex_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            fs::write(&key_path, hex_key).unwrap();
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let err = SecretVault::load_or_init_at_path(&key_path).unwrap_err();
+            assert!(
+                err.to_string().contains("permissive mode")
+                    && err.to_string().contains("chmod 600"),
+                "expected fail-closed permissive mode error, got: {err}"
+            );
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(SecretVault::load_or_init_at_path(&key_path).is_ok());
+            // Owner-only 0o400 must remain accepted without weakening permissions.
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o400)).unwrap();
+            assert!(SecretVault::load_or_init_at_path(&key_path).is_ok());
+            assert_eq!(
+                fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+                0o400
+            );
+        }
+
+        for (domain, expected_slot) in [
+            ("broadcasthe.net", "btn.passkey"),
+            ("landof.tv", "btn.passkey"),
+            ("passthepopcorn.me", "ptp.passkey"),
+            ("hdbits.org", "hdbits.passkey"),
+            ("beyond-hd.me", "bhd.passkey"),
+            ("blutopia.cc", "blu.passkey"),
+            ("aither.cc", "aither.passkey"),
+            ("redacted.sh", "red.passkey"),
+            ("orpheus.network", "ops.passkey"),
+            ("morethantv.me", "mtv.passkey"),
+            ("torrentleech.org", "tl.passkey"),
+            ("iptorrents.com", "ipt.passkey"),
+            ("filelist.io", "filelist.passkey"),
+            ("anthelion.me", "ant.passkey"),
+            ("gazellegames.net", "ggn.passkey"),
+            ("myanonamouse.net", "mam.passkey"),
+        ] {
+            let (slot, _) = crate::canonical_passkey_slot(domain);
+            assert_eq!(slot, expected_slot, "domain {domain}");
+            assert!(
+                lookup_known_secret(&slot).is_some(),
+                "passkey slot '{slot}' for '{domain}' missing from KNOWN_SECRETS"
+            );
+        }
     }
 }

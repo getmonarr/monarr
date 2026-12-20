@@ -35,8 +35,9 @@ pub use geoip::{
     GeoResolverInfo, MmdbMetadata, MmdbReader,
 };
 pub use irc_locator::{
-    AnnounceDownloadResolver, BtnTorrentIdResolver, IrcAnnounceLocator, IrcDownloadLocator,
-    ResolvedTorrentBytes,
+    is_valid_irc_announce_id, is_valid_irc_info_hash, is_valid_irc_slug, is_valid_irc_torrent_id,
+    is_valid_irc_tracker_host, AnnounceDownloadResolver, BtnTorrentIdResolver, IrcAnnounceLocator,
+    IrcDownloadLocator, ResolvedTorrentBytes,
 };
 pub use mediainfo::{mediainfo_fingerprint, MediaAudioTrack, MediaInfoSummary, MediaSubtitleTrack};
 pub use net::{
@@ -59,7 +60,10 @@ pub use policy::{
 pub use qbit::*;
 pub use queue_control::*;
 pub use reader_proof::{ReaderValidationProof, VerifiedReaderPage};
-pub use secret::{redact_audit_detail, redact_embedded_urls, redact_url_secrets, SecretString};
+pub use secret::{
+    redact_audit_detail, redact_embedded_urls, redact_json_secrets, redact_text_secrets,
+    redact_url_secrets, SecretString,
+};
 pub use traits::{
     ArrCatalogDomain, ByteVerificationAdmission, ByteVerifyPermit, IndexerClient,
     LifecycleCoordinator, Module, PolicySyncProvider, PostImportProcessor, ResolvedDownloadSpec,
