@@ -35,8 +35,8 @@ fn matches_tracker_key(m: &ManagedIndexer, tracker: &str) -> bool {
         .unwrap_or_default()
         .to_ascii_lowercase();
     match key.as_str() {
-        "btn" | "broadcasthenet" | "broadcasthe.net" => {
-            m.cfg.kind == IndexerKind::BtnJsonRpc || url_l.contains("broadcasthe.net")
+        "btn" | "broadcasthenet" | "broadcasthe.net" | "landof.tv" => {
+            m.cfg.kind == IndexerKind::BtnJsonRpc || crate::is_btn_domain(&m.cfg.url)
         }
         "ptp" | "passthepopcorn" | "passthepopcorn.me" => {
             m.cfg.kind == IndexerKind::Ptp || url_l.contains("passthepopcorn.me")
@@ -55,10 +55,13 @@ fn matches_tracker_key(m: &ManagedIndexer, tracker: &str) -> bool {
                 || url_l.contains(&key)
                 || m.cfg.name.to_ascii_lowercase().contains(&key)
         }
-        "red" | "redacted" => {
+        "red" | "redacted" | "redacted.sh" | "redacted.ch" => {
+            let id_l = m.cfg.id.to_ascii_lowercase();
             url_l.contains("redacted.sh")
                 || url_l.contains("redacted.ch")
-                || m.cfg.id.to_ascii_lowercase().contains("red")
+                || id_l
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|tok| matches!(tok, "red" | "redacted"))
         }
         "ops" | "orpheus" => url_l.contains("orpheus.network"),
         "ggn" | "gazellegames" => url_l.contains("gazellegames.net"),
@@ -90,6 +93,12 @@ impl AnnounceDownloadResolver for IndexerHub {
                 torrent_id,
                 slug: _,
             } => {
+                let tid = torrent_id.trim();
+                if tid.is_empty() || !tid.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(MonarrError::Policy(format!(
+                        "invalid IRC torrent_id for tracker '{tracker}'"
+                    )));
+                }
                 let (indexer_id, client, no_proxy, gate, revision): (
                     String,
                     Arc<dyn IndexerClient>,
@@ -141,29 +150,55 @@ impl AnnounceDownloadResolver for IndexerHub {
                 })
             }
             IrcAnnounceLocator::InfoHash { tracker, info_hash } => {
+                let trimmed_hash = info_hash.trim();
+                let valid_hex_len = matches!(trimmed_hash.len(), 40 | 64)
+                    && trimmed_hash.bytes().all(|b| b.is_ascii_hexdigit());
+                if !valid_hex_len {
+                    return Err(MonarrError::Policy(format!(
+                        "invalid IRC info_hash for tracker '{tracker}' (expected 40 or 64 hex chars)"
+                    )));
+                }
+                let norm_hash = trimmed_hash.to_ascii_lowercase();
                 if matches!(
                     tracker.as_str(),
-                    "btn" | "broadcasthenet" | "broadcasthe.net"
-                ) {
-                    if let Some(btn) = self.btn_rpc_client() {
-                        let filter = BtnSearchFilter {
-                            hash: Some(serde_json::Value::String(info_hash.clone())),
-                            ..Default::default()
-                        };
-                        let resp = btn
-                            .get_torrents(&filter, 1, 0, IndexerSearchIntent::RacerAnnounce)
-                            .await?;
-                        if let Some((_, t)) = resp.torrents.into_iter().next() {
-                            return Ok(ResolvedDownloadSpec {
-                                indexer_id: Some(btn.id().to_string()),
-                                tracker_key: tracker,
-                                download_url: t.download_url,
-                                extra_headers: Vec::new(),
-                                no_proxy: true,
-                            });
-                        }
+                    "btn" | "broadcasthenet" | "broadcasthe.net" | "landof.tv"
+                ) || crate::is_btn_domain(&tracker)
+                {
+                    let Some(sha1_hash) = crate::btn_rpc::validate_sha1_infohash(&norm_hash) else {
+                        return Err(MonarrError::Policy(
+                            "BTN info_hash must be a valid 40-char SHA-1 hex string".into(),
+                        ));
+                    };
+                    let btn = self.btn_rpc_client().ok_or_else(|| {
+                        MonarrError::NotFound(
+                            "no enabled BTN JSON-RPC client registered for IRC hash lookup".into(),
+                        )
+                    })?;
+                    let filter = BtnSearchFilter {
+                        hash: Some(serde_json::Value::String(sha1_hash.clone())),
+                        ..Default::default()
+                    };
+                    let resp = btn
+                        .get_torrents(&filter, 1, 0, IndexerSearchIntent::RacerAnnounce)
+                        .await?;
+                    if let Some((_, t)) = resp.torrents.into_iter().next() {
+                        crate::btn_rpc::assert_safe_btn_download_url(
+                            t.download_url.expose_secret(),
+                        )?;
+                        return Ok(ResolvedDownloadSpec {
+                            indexer_id: Some(btn.id().to_string()),
+                            tracker_key: tracker,
+                            download_url: t.download_url,
+                            extra_headers: Vec::new(),
+                            no_proxy: true,
+                        });
                     }
+                    // Never fall through to a second BTN text search for a missing hash (avoids 2x quota burn).
+                    return Err(MonarrError::NotFound(format!(
+                        "no BTN torrent found for info_hash '{sha1_hash}'"
+                    )));
                 }
+                let info_hash = norm_hash;
 
                 let (indexer_id, client, no_proxy, gate): (
                     String,
@@ -257,6 +292,12 @@ impl AnnounceDownloadResolver for IndexerHub {
                                 crate::PERMANENT_AUTH_BACKOFF_SECS,
                             );
                             (Some(until), tr)
+                        } else if let MonarrError::RateLimited { retry_after_ms } = &e {
+                            let secs = ((*retry_after_ms).div_ceil(1000) as i64).max(1);
+                            let (until, tr) = gate
+                                .breaker
+                                .record_permanent_failure_transition(msg.clone(), secs);
+                            (Some(until), tr)
                         } else {
                             gate.breaker.record_failure_transition(msg.clone())
                         };
@@ -339,5 +380,110 @@ impl AnnounceDownloadResolver for IndexerHub {
             tracker_key: spec.tracker_key,
             filename: payload.filename,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::IndexerMeta;
+    use monarr_core::config::IndexerConfig;
+    use monarr_core::EventBus;
+    use monarr_db::Database;
+
+    #[test]
+    fn idx18_red_tracker_key_does_not_match_substring_ids() {
+        let http = reqwest::Client::new();
+        let clock: Arc<dyn crate::IndexerClock> = Arc::new(crate::SystemIndexerClock);
+        let m = IndexerHub::build_managed_indexer(
+            &http,
+            &http,
+            IndexerConfig {
+                id: "featured-torznab".into(),
+                name: "Featured Torznab".into(),
+                kind: IndexerKind::Torznab,
+                url: "https://featured.example/api".into(),
+                enabled: true,
+                ..Default::default()
+            },
+            IndexerMeta {
+                source_app: "config".into(),
+                protocol: "torrent".into(),
+                privacy: None,
+                implementation: None,
+                preset_id: None,
+                categories_count: 0,
+                stats: None,
+                searchable: true,
+                supported_id_schemes: Vec::new(),
+            },
+            None,
+            &clock,
+        );
+        assert!(!matches_tracker_key(&m, "red"));
+    }
+
+    #[tokio::test]
+    async fn idx04_btn_hash_rejects_wildcards_and_does_not_burn_double_quota() {
+        let rpc_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rpc_clone = Arc::clone(&rpc_calls);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(move || {
+                rpc_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async {
+                    axum::Json(serde_json::json!({
+                        "result": { "results": 0, "torrents": {} },
+                        "error": null,
+                        "id": "1"
+                    }))
+                }
+            }),
+        );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let hub = IndexerHub::from_configs(
+            &[IndexerConfig {
+                id: "btn".into(),
+                name: "BTN".into(),
+                kind: IndexerKind::BtnJsonRpc,
+                url: base,
+                api_key: Some(SecretString::new("btn_secret_key")),
+                enabled: true,
+                requests_per_minute: 60,
+                burst: 10,
+                max_queries_per_hour: Some(150),
+                interactive_reserve: Some(30),
+                ..Default::default()
+            }],
+            db,
+            EventBus::default(),
+        )
+        .unwrap();
+
+        assert!(hub
+            .resolve_announced_download_url("irc://btn/hash/%")
+            .await
+            .is_err());
+        assert_eq!(rpc_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let missing_hash = "a".repeat(40);
+        let err = hub
+            .resolve_announced_download_url(&format!("irc://landof.tv/hash/{missing_hash}"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MonarrError::NotFound(_)), "got: {err:?}");
+        assert_eq!(
+            rpc_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "missing BTN hash must burn at most 1 RPC call"
+        );
+
+        srv.abort();
     }
 }

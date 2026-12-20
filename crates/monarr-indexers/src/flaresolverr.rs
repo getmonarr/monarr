@@ -100,10 +100,11 @@ pub fn is_flaresolverr_forbidden(kind: IndexerKind, url: &str, name: &str) -> bo
     }
     let u = url.to_ascii_lowercase();
     let n = name.to_ascii_lowercase();
-    u.contains("broadcasthe.net")
+    crate::is_btn_domain(url)
+        || crate::is_btn_name_word(name)
+        || u.contains("broadcasthe.net")
         || u.contains("landof.tv")
         || u.contains("passthepopcorn.me")
-        || n.contains("broadcasthenet")
         || n.contains("passthepopcorn")
 }
 
@@ -215,7 +216,7 @@ impl FlareSolverrClient {
     fn lock_for_domain(&self, domain: &str) -> Arc<AsyncMutex<()>> {
         let mut guard = self.domain_locks.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= 64 && !guard.contains_key(domain) {
-            guard.clear();
+            guard.retain(|_, lock| Arc::strong_count(lock) > 1);
         }
         Arc::clone(
             guard
@@ -273,13 +274,22 @@ impl FlareSolverrClient {
         // Allow private LAN/Docker host for configured FlareSolverr sidecar, reject non-HTTP schemes and metadata.
         let _ =
             validate_http_url_with_policy(endpoint, IpScopePolicy::AllowPrivateButBlockMetadata)?;
-        let parsed_target = Url::parse(target_url).map_err(|e| MonarrError::Indexer {
-            indexer: cfg.id.clone(),
-            message: format!(
-                "invalid FlareSolverr target url '{}': {e}",
-                redact_url_secrets(target_url)
-            ),
-        })?;
+        let parsed_target = validate_http_url_with_policy(target_url, IpScopePolicy::PublicOnly)
+            .map_err(|e| match e {
+                MonarrError::Policy(msg) => MonarrError::Policy(format!(
+                    "FlareSolverr target url blocked '{}': {}",
+                    redact_url_secrets(target_url),
+                    monarr_core::redact_embedded_urls(&msg)
+                )),
+                other => MonarrError::Indexer {
+                    indexer: cfg.id.clone(),
+                    message: format!(
+                        "invalid FlareSolverr target url '{}': {}",
+                        redact_url_secrets(target_url),
+                        monarr_core::redact_embedded_urls(&other.to_string())
+                    ),
+                },
+            })?;
         // A browser sidecar is a separate credential boundary. Never send
         // it proxy credentials or reuse a clearance across egress routes.
         let configured = cfg
@@ -709,6 +719,68 @@ mod tests {
         assert_eq!(
             router.resolve_proxy_for_indexer(&private, &["public".into()]),
             Some("http://specific.internal:3128")
+        );
+    }
+
+    #[tokio::test]
+    async fn idx06_flaresolverr_blocks_btn_name_and_ssrf_targets() {
+        assert!(is_flaresolverr_forbidden(
+            IndexerKind::Torznab,
+            "https://proxy.local",
+            "BTN"
+        ));
+        assert!(is_flaresolverr_forbidden(
+            IndexerKind::Torznab,
+            "https://landof.tv/api",
+            "Generic"
+        ));
+        assert!(is_flaresolverr_forbidden(
+            IndexerKind::Torznab,
+            "https://proxy.local",
+            "my-btn-proxy"
+        ));
+        assert!(!is_flaresolverr_forbidden(
+            IndexerKind::Torznab,
+            "https://obtain.example",
+            "ObtainTracker"
+        ));
+
+        let fs = FlareSolverrClient::new(
+            IndexersProxyConfig {
+                flaresolverr_url: Some("http://127.0.0.1:8191/v1".into()),
+                ..Default::default()
+            },
+            Client::new(),
+        );
+        let cfg = IndexerConfig {
+            id: "pub".into(),
+            name: "Public".into(),
+            kind: IndexerKind::Torznab,
+            url: "https://example.org".into(),
+            flaresolverr_enabled: true,
+            ..Default::default()
+        };
+        assert!(fs
+            .solve_get(&cfg, "file:///etc/passwd", None)
+            .await
+            .is_err());
+        assert!(fs
+            .solve_get(&cfg, "http://169.254.169.254/latest/meta-data", None)
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn idx17_lock_for_domain_preserves_active_locks_on_eviction() {
+        let fs = FlareSolverrClient::new(IndexersProxyConfig::default(), Client::new());
+        let held = fs.lock_for_domain("domain-0.example");
+        for i in 1..=70 {
+            let _ = fs.lock_for_domain(&format!("domain-{i}.example"));
+        }
+        let re_acquired = fs.lock_for_domain("domain-0.example");
+        assert!(
+            Arc::ptr_eq(&held, &re_acquired),
+            "active domain lock must not be evicted while held"
         );
     }
 }

@@ -206,7 +206,7 @@ pub fn validate_btn_upload_preflight(
         }
 
         let mut file_count = 0usize;
-        for entry_res in WalkDir::new(input_path).min_depth(1) {
+        for entry_res in WalkDir::new(input_path).follow_links(false).min_depth(1) {
             let entry = entry_res.map_err(|e| {
                 MonarrError::Storage(format!(
                     "failed walking input directory '{}': {e}",
@@ -217,6 +217,20 @@ pub fn validate_btn_upload_preflight(
                 .path()
                 .strip_prefix(input_path)
                 .unwrap_or(entry.path());
+            if entry.file_type().is_symlink() {
+                return Err(MonarrError::Policy(format!(
+                    "symlink '{}' is forbidden in BTN upload input directory '{}'",
+                    rel.display(),
+                    input_path.display()
+                )));
+            }
+            if !entry.file_type().is_dir() && !entry.file_type().is_file() {
+                return Err(MonarrError::Policy(format!(
+                    "unsupported non-regular entry '{}' in BTN upload input directory '{}'",
+                    rel.display(),
+                    input_path.display()
+                )));
+            }
             let parts: Vec<String> = rel
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy().to_string())
@@ -321,76 +335,7 @@ pub fn auto_piece_length(total_bytes: u64) -> u64 {
 }
 
 pub fn build_torrent(opts: &MakeTorrentOptions) -> Result<BuiltTorrent> {
-    if !opts.input_path.exists() {
-        return Err(MonarrError::NotFound(format!(
-            "input path '{}' does not exist",
-            opts.input_path.display()
-        )));
-    }
-
-    let name = opts
-        .input_path
-        .file_name()
-        .ok_or_else(|| MonarrError::Storage("input path has no filename".into()))?
-        .to_string_lossy()
-        .to_string();
-
-    let is_dir = opts.input_path.is_dir();
-    let mut files: Vec<(PathBuf, Vec<String>, u64)> = Vec::new();
-    if is_dir {
-        for entry_res in WalkDir::new(&opts.input_path).sort_by_file_name() {
-            let entry = entry_res.map_err(|e| {
-                MonarrError::Storage(format!(
-                    "failed walking input directory '{}': {e}",
-                    opts.input_path.display()
-                ))
-            })?;
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let rel = entry
-                .path()
-                .strip_prefix(&opts.input_path)
-                .map_err(|e| MonarrError::Storage(e.to_string()))?;
-            let components: Vec<String> = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().to_string())
-                .collect();
-            let len = entry
-                .metadata()
-                .map_err(|e| MonarrError::Storage(e.to_string()))?
-                .len();
-            if i64::try_from(len).is_err() {
-                return Err(MonarrError::Storage(format!(
-                    "file '{}' length {} exceeds bencode i64 maximum",
-                    entry.path().display(),
-                    len
-                )));
-            }
-            files.push((entry.path().to_path_buf(), components, len));
-        }
-        if files.is_empty() {
-            return Err(MonarrError::Storage("directory contains no files".into()));
-        }
-        files.sort_by(|a, b| a.1.cmp(&b.1));
-    } else {
-        let len = std::fs::metadata(&opts.input_path)?.len();
-        if i64::try_from(len).is_err() {
-            return Err(MonarrError::Storage(format!(
-                "file '{}' length {} exceeds bencode i64 maximum",
-                opts.input_path.display(),
-                len
-            )));
-        }
-        files.push((opts.input_path.clone(), vec![name.clone()], len));
-    }
-
-    let mut total_bytes: u64 = 0;
-    for (_, _, len) in &files {
-        total_bytes = total_bytes
-            .checked_add(*len)
-            .ok_or_else(|| MonarrError::Storage("total torrent size overflows u64".into()))?;
-    }
+    let (name, is_dir, files, total_bytes) = collect_input_files(&opts.input_path)?;
     let piece_length = opts
         .piece_length
         .unwrap_or_else(|| auto_piece_length(total_bytes));
@@ -595,13 +540,30 @@ fn collect_input_files(input_path: &Path) -> Result<CollectedInputs> {
     let is_dir = input_path.is_dir();
     let mut files: Vec<(PathBuf, Vec<String>, u64)> = Vec::new();
     if is_dir {
-        for entry_res in WalkDir::new(input_path).sort_by_file_name() {
+        for entry_res in WalkDir::new(input_path)
+            .follow_links(false)
+            .sort_by_file_name()
+        {
             let entry = entry_res.map_err(|e| {
                 MonarrError::Storage(format!(
                     "failed walking input directory '{}': {e}",
                     input_path.display()
                 ))
             })?;
+            if entry.depth() > 0 && entry.file_type().is_symlink() {
+                return Err(MonarrError::Policy(format!(
+                    "symlink '{}' is not allowed inside input directory '{}'",
+                    entry.path().display(),
+                    input_path.display()
+                )));
+            }
+            if entry.depth() > 0 && !entry.file_type().is_dir() && !entry.file_type().is_file() {
+                return Err(MonarrError::Policy(format!(
+                    "unsupported non-regular entry '{}' inside input directory '{}'",
+                    entry.path().display(),
+                    input_path.display()
+                )));
+            }
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -1300,13 +1262,51 @@ fn compute_info_content_edits(
     }
     if let Some(ref new_name) = opts.set_name {
         let desired = new_name.as_bytes().to_vec();
-        let current = info_map
+        let current_name = info_map
             .get(b"name".as_slice())
-            .and_then(BencodeValue::as_bytes)
-            .map(ToOwned::to_owned);
-        if Some(&desired) != current.as_ref() {
-            updated.insert(b"name".to_vec(), BencodeValue::Bytes(desired));
-            changed.push("name".to_string());
+            .and_then(BencodeValue::as_bytes);
+        let current_utf8 = info_map
+            .get(b"name.utf-8".as_slice())
+            .and_then(BencodeValue::as_bytes);
+        let effective_current = current_utf8.or(current_name).map(ToOwned::to_owned);
+        let name_differs = current_name != Some(desired.as_slice());
+        let utf8_differs = current_utf8.is_some_and(|b| b != desired.as_slice());
+        if name_differs || utf8_differs {
+            updated.insert(b"name".to_vec(), BencodeValue::Bytes(desired.clone()));
+            if name_differs {
+                changed.push("name".to_string());
+            }
+            if utf8_differs {
+                updated.remove(b"name.utf-8".as_slice());
+                changed.push("name.utf-8".to_string());
+            }
+            // Keep BEP-52 single-file `info["file tree"]` root key synchronized with `name`.
+            if !info_map.contains_key(b"files".as_slice()) {
+                if let Some(BencodeValue::Dict(ref mut tree)) =
+                    updated.get_mut(b"file tree".as_slice())
+                {
+                    if tree.len() == 1 {
+                        let single_key = tree.keys().next().cloned();
+                        if let Some(old_key) = single_key {
+                            let is_root_leaf = tree
+                                .get(&old_key)
+                                .and_then(BencodeValue::as_dict)
+                                .is_some_and(|node| {
+                                    node.len() == 1 && node.contains_key(b"".as_slice())
+                                });
+                            if is_root_leaf
+                                && effective_current.as_deref() == Some(old_key.as_slice())
+                                && old_key != desired
+                            {
+                                if let Some(leaf_val) = tree.remove(&old_key) {
+                                    tree.insert(desired, leaf_val);
+                                    changed.push("file tree".to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     if let Some(entropy_opt) = opts.set_entropy {
@@ -2546,6 +2546,254 @@ mod tests {
                     .and_then(|d| d.get(b"url-list".as_slice()))
                     .and_then(BencodeValue::as_bytes),
                 Some(b"https://mirror.example/pack/".as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn mkr01_set_name_renames_single_file_v2_file_tree_and_clears_name_utf8() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("Original.Movie.2026.mkv");
+        std::fs::write(&src, vec![0x6Au8; 40_000]).unwrap();
+
+        let inject_name_utf8 = |raw: &[u8], utf8_name: &str| {
+            let (mut root, _) = decode_with_raw_info(raw).unwrap();
+            if let BencodeValue::Dict(ref mut root_map) = root {
+                if let Some(BencodeValue::Dict(ref mut info_map)) =
+                    root_map.get_mut(b"info".as_slice())
+                {
+                    info_map.insert(
+                        b"name.utf-8".to_vec(),
+                        BencodeValue::Bytes(utf8_name.as_bytes().to_vec()),
+                    );
+                }
+            }
+            root.encode()
+        };
+
+        for version in [TorrentVersion::V2, TorrentVersion::Hybrid] {
+            let built = build_torrent_v2(&MakeTorrentV2Options {
+                base: MakeTorrentOptions {
+                    input_path: src.clone(),
+                    announce_urls: vec!["https://private.tracker/announce".into()],
+                    private: true,
+                    piece_length: Some(16_384),
+                    source_tag: Some("RENAME".into()),
+                    entropy: Some(12_345),
+                    randomize_entropy: false,
+                    comment: None,
+                    created_by: "Monarr/0.1.0".into(),
+                },
+                protocol_version: version,
+                allow_bep52_experimental: true,
+                verify_after_build: true,
+            })
+            .unwrap();
+            let with_utf8 = inject_name_utf8(&built.bytes, "Original.Movie.2026.mkv");
+
+            let edit_blocked = TorrentAnnounceEditOptions {
+                set_name: Some("Renamed.Movie.2026.mkv".into()),
+                allow_infohash_change: false,
+                ..Default::default()
+            };
+            let diff = inspect_torrent_edit_diff(&with_utf8, &edit_blocked).unwrap();
+            assert!(diff.blocked_by_announce_only_policy);
+            assert!(diff.changed_info_keys.contains(&"name".to_string()));
+            assert!(diff.changed_info_keys.contains(&"name.utf-8".to_string()));
+            assert!(diff.changed_info_keys.contains(&"file tree".to_string()));
+            assert!(edit_torrent_announce(&with_utf8, &edit_blocked).is_err());
+
+            let edit_ok = TorrentAnnounceEditOptions {
+                set_name: Some("Renamed.Movie.2026.mkv".into()),
+                allow_infohash_change: true,
+                ..Default::default()
+            };
+            let edited = edit_torrent_announce(&with_utf8, &edit_ok).unwrap();
+            assert_eq!(edited.metainfo.protocol_version, version);
+            assert!(edited.metainfo.is_single_file);
+            assert_eq!(edited.metainfo.name, "Renamed.Movie.2026.mkv");
+            assert_eq!(
+                edited.metainfo.files[0].relative_path,
+                PathBuf::from("Renamed.Movie.2026.mkv")
+            );
+            assert_eq!(
+                edited.metainfo.files[0].pieces_root,
+                built.metainfo.files[0].pieces_root
+            );
+            let (root, _) = decode_with_raw_info(&edited.bytes).unwrap();
+            let info = root.dict_get("info").unwrap();
+            assert!(info.dict_get("name.utf-8").is_none());
+            let (v2_ok, v2_total) = edited
+                .metainfo
+                .verify_v2_merkle_against_paths(&[src.clone()])
+                .unwrap();
+            assert_eq!((v2_ok, v2_total), (3, 3));
+        }
+
+        // Stale name.utf-8 alone (when info.name already equals set_name) must be removed.
+        let v1 = build_torrent(&MakeTorrentOptions {
+            input_path: src,
+            announce_urls: vec![],
+            private: true,
+            piece_length: Some(16_384),
+            source_tag: None,
+            entropy: Some(1),
+            randomize_entropy: false,
+            comment: None,
+            created_by: "Monarr/0.1.0".into(),
+        })
+        .unwrap();
+        let stale = inject_name_utf8(&v1.bytes, "Stale.Name.mkv");
+        let cleaned = edit_torrent_announce(
+            &stale,
+            &TorrentAnnounceEditOptions {
+                set_name: Some("Original.Movie.2026.mkv".into()),
+                allow_infohash_change: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cleaned.metainfo.name, "Original.Movie.2026.mkv");
+        assert_eq!(cleaned.changed_info_keys, vec!["name.utf-8".to_string()]);
+        let (root, _) = decode_with_raw_info(&cleaned.bytes).unwrap();
+        assert!(root
+            .dict_get("info")
+            .unwrap()
+            .dict_get("name.utf-8")
+            .is_none());
+    }
+
+    #[test]
+    fn mkr01_zero_byte_hybrid_builds_consistently() {
+        let dir = tempdir().unwrap();
+        let empty_file = dir.path().join("empty.bin");
+        std::fs::write(&empty_file, b"").unwrap();
+
+        let single = build_torrent_v2(&MakeTorrentV2Options {
+            base: MakeTorrentOptions {
+                input_path: empty_file,
+                announce_urls: vec!["https://private.tracker/announce".into()],
+                private: true,
+                piece_length: Some(16_384),
+                source_tag: None,
+                entropy: Some(9),
+                randomize_entropy: false,
+                comment: None,
+                created_by: "Monarr/0.1.0".into(),
+            },
+            protocol_version: TorrentVersion::Hybrid,
+            allow_bep52_experimental: true,
+            verify_after_build: true,
+        })
+        .unwrap();
+        assert_eq!(single.metainfo.protocol_version, TorrentVersion::Hybrid);
+        assert!(single.metainfo.is_single_file);
+        assert_eq!(single.metainfo.total_size, 0);
+        assert!(single.metainfo.info_hash_v2.is_some());
+
+        let empty_pack = dir.path().join("Empty.Pack");
+        std::fs::create_dir_all(&empty_pack).unwrap();
+        std::fs::write(empty_pack.join("zero.flag"), b"").unwrap();
+        let multi = build_torrent_v2(&MakeTorrentV2Options {
+            base: MakeTorrentOptions {
+                input_path: empty_pack,
+                announce_urls: vec!["https://private.tracker/announce".into()],
+                private: true,
+                piece_length: Some(16_384),
+                source_tag: None,
+                entropy: Some(10),
+                randomize_entropy: false,
+                comment: None,
+                created_by: "Monarr/0.1.0".into(),
+            },
+            protocol_version: TorrentVersion::Hybrid,
+            allow_bep52_experimental: true,
+            verify_after_build: true,
+        })
+        .unwrap();
+        assert_eq!(multi.metainfo.protocol_version, TorrentVersion::Hybrid);
+        assert!(!multi.metainfo.is_single_file);
+        assert_eq!(multi.metainfo.total_size, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mkr01_walkdir_fails_closed_on_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let outside = dir.path().join("outside.nfo");
+        std::fs::write(&outside, b"forbidden nfo").unwrap();
+        let outside_dir = dir.path().join("outside_dir");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("secret.mkv"), b"vid").unwrap();
+
+        for (link_name, target) in [
+            ("bad.nfo", outside.as_path()),
+            ("dangling.mkv", Path::new("/nonexistent/monarr-dangling")),
+            ("linked_dir", outside_dir.as_path()),
+        ] {
+            let pack = dir
+                .path()
+                .join(format!("Show.S01.1080p.WEB-DL-{link_name}"));
+            std::fs::create_dir_all(&pack).unwrap();
+            std::fs::write(pack.join("ep1.mkv"), b"video").unwrap();
+            symlink(target, pack.join(link_name)).unwrap();
+
+            let preflight_err =
+                validate_btn_upload_preflight(&pack, "Show.S01.1080p.WEB-DL-Grp", true)
+                    .unwrap_err();
+            assert!(
+                matches!(preflight_err, MonarrError::Policy(_))
+                    && preflight_err.to_string().contains("symlink"),
+                "expected symlink Policy error in preflight for {link_name}, got {preflight_err}"
+            );
+
+            let collect_err = collect_input_files(&pack).unwrap_err();
+            assert!(
+                matches!(collect_err, MonarrError::Policy(_))
+                    && collect_err.to_string().contains("symlink"),
+                "expected symlink Policy error in collect_input_files for {link_name}, got {collect_err}"
+            );
+
+            let build_err = build_torrent(&MakeTorrentOptions {
+                input_path: pack.clone(),
+                announce_urls: vec![],
+                private: true,
+                piece_length: Some(16_384),
+                source_tag: None,
+                entropy: None,
+                randomize_entropy: false,
+                comment: None,
+                created_by: "Monarr/0.1.0".into(),
+            })
+            .unwrap_err();
+            assert!(
+                matches!(build_err, MonarrError::Policy(_))
+                    && build_err.to_string().contains("symlink"),
+                "expected symlink Policy error in build_torrent for {link_name}, got {build_err}"
+            );
+
+            let v2_err = build_torrent_v2(&MakeTorrentV2Options {
+                base: MakeTorrentOptions {
+                    input_path: pack,
+                    announce_urls: vec![],
+                    private: true,
+                    piece_length: Some(16_384),
+                    source_tag: None,
+                    entropy: None,
+                    randomize_entropy: false,
+                    comment: None,
+                    created_by: "Monarr/0.1.0".into(),
+                },
+                protocol_version: TorrentVersion::V2,
+                allow_bep52_experimental: true,
+                verify_after_build: true,
+            })
+            .unwrap_err();
+            assert!(
+                matches!(v2_err, MonarrError::Policy(_)) && v2_err.to_string().contains("symlink"),
+                "expected symlink Policy error in build_torrent_v2 for {link_name}, got {v2_err}"
             );
         }
     }

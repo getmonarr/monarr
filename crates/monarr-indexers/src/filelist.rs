@@ -87,11 +87,19 @@ impl FileListAdapter {
             .map(|s| s.trim_end_matches('/'))
             .unwrap_or(FILELIST_DEFAULT_BASE_URL);
 
-        let mut parsed =
-            url::Url::parse(&format!("{base}/api.php")).map_err(|e| MonarrError::Indexer {
-                indexer: "filelist".to_string(),
-                message: format!("invalid FileList url: {e}"),
-            })?;
+        let validated = crate::validate_indexer_url_for_kind(
+            base,
+            "filelist",
+            monarr_core::config::IndexerKind::FileList,
+        )?;
+        let mut parsed = url::Url::parse(&format!(
+            "{}/api.php",
+            validated.as_str().trim_end_matches('/')
+        ))
+        .map_err(|e| MonarrError::Indexer {
+            indexer: "filelist".to_string(),
+            message: format!("invalid FileList url: {e}"),
+        })?;
         {
             let mut qp = parsed.query_pairs_mut();
             qp.append_pair("username", user);
@@ -99,23 +107,26 @@ impl FileListAdapter {
             qp.append_pair("action", "latest-torrents");
         }
 
-        let resp = http
-            .get(parsed.as_str())
-            .send()
+        let resp = crate::gate::send_req_gated(http.get(parsed.as_str()), None)
             .await
-            .map_err(|e| MonarrError::Indexer {
-                indexer: "filelist".to_string(),
-                message: scrub_secrets(
-                    &format!("FileList verification request failed: {e}"),
-                    &[user, key],
-                ),
+            .map_err(|e| match e {
+                crate::gate::GateSendError::Rejected(_) => e.into_monarr_error("filelist"),
+                crate::gate::GateSendError::Transport(msg) => MonarrError::Indexer {
+                    indexer: "filelist".to_string(),
+                    message: scrub_secrets(
+                        &format!("FileList verification request failed: {msg}"),
+                        &[user, key],
+                    ),
+                },
             })?;
 
         if !resp.status().is_success() {
-            return Err(MonarrError::Indexer {
-                indexer: "filelist".to_string(),
-                message: format!("FileList verification failed with HTTP {}", resp.status()),
-            });
+            return Err(crate::http_status_error(
+                "filelist",
+                resp.status(),
+                resp.headers(),
+                "FileList verification failed with ",
+            ));
         }
 
         let json: Value =
@@ -256,7 +267,9 @@ impl FileListAdapter {
         passkey: &str,
         query: &SearchQuery,
     ) -> Result<String> {
-        let base = self.base_url();
+        let base_url =
+            crate::validate_indexer_url_for_kind(self.base_url(), &self.cfg.id, self.cfg.kind)?;
+        let base = base_url.as_str().trim_end_matches('/');
         let mut parsed =
             url::Url::parse(&format!("{base}/api.php")).map_err(|e| MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
@@ -333,10 +346,12 @@ impl IndexerClient for FileListAdapter {
             })?;
 
         if !resp.status().is_success() {
-            return Err(MonarrError::Indexer {
-                indexer: self.cfg.id.clone(),
-                message: format!("FileList search failed with HTTP {}", resp.status()),
-            });
+            return Err(crate::http_status_error(
+                &self.cfg.id,
+                resp.status(),
+                resp.headers(),
+                "FileList search failed with ",
+            ));
         }
 
         let json: Value =
@@ -352,12 +367,62 @@ impl IndexerClient for FileListAdapter {
 
     async fn test_connection(&self) -> Result<String> {
         let (username, passkey) = self.credentials()?;
-        let summary =
-            Self::verify_credentials(&self.http, username, passkey, Some(self.base_url())).await?;
-        let count = summary
-            .get("sample_count")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
+        let validated =
+            crate::validate_indexer_url_for_kind(self.base_url(), &self.cfg.id, self.cfg.kind)?;
+        let mut parsed = url::Url::parse(&format!(
+            "{}/api.php",
+            validated.as_str().trim_end_matches('/')
+        ))
+        .map_err(|e| MonarrError::Indexer {
+            indexer: self.cfg.id.clone(),
+            message: format!("invalid FileList url: {e}"),
+        })?;
+        {
+            let mut qp = parsed.query_pairs_mut();
+            qp.append_pair("username", username);
+            qp.append_pair("passkey", passkey);
+            qp.append_pair("action", "latest-torrents");
+        }
+        let resp = crate::gate::send_req_gated(
+            self.http.get(parsed.as_str()),
+            self.cfg.proxy_url.as_deref(),
+        )
+        .await
+        .map_err(|e| match e {
+            crate::gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
+            crate::gate::GateSendError::Transport(msg) => MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: scrub_secrets(
+                    &format!("FileList verification request failed: {msg}"),
+                    &[username, passkey],
+                ),
+            },
+        })?;
+        if !resp.status().is_success() {
+            return Err(crate::http_status_error(
+                &self.cfg.id,
+                resp.status(),
+                resp.headers(),
+                "FileList verification failed with ",
+            ));
+        }
+        let json: Value =
+            monarr_kernel::http::read_bounded_json(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+                .await
+                .map_err(|e| MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: scrub_secrets(
+                        &format!("FileList verification JSON parse failed: {e}"),
+                        &[username, passkey],
+                    ),
+                })?;
+        if let Some(err_msg) = json.get("error").and_then(|v| v.as_str()) {
+            return Err(MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: scrub_secrets(&format!("FileList error: {err_msg}"), &[username, passkey]),
+            });
+        }
+        let count = json.as_array().map_or(0, Vec::len);
         Ok(format!("FileList OK ({count} latest torrents)"))
     }
 

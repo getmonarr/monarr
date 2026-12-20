@@ -8,14 +8,16 @@ use monarr_core::{
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 const PTP_DEFAULT_BASE_URL: &str = "https://passthepopcorn.me";
+const PTP_AUTH_CACHE_TTL: Duration = Duration::from_secs(45 * 60);
 
 pub struct PtpAdapter {
     cfg: IndexerConfig,
     http: Client,
-    auth_cache: RwLock<Option<(SecretString, SecretString)>>,
+    auth_cache: RwLock<Option<(SecretString, SecretString, Instant)>>,
 }
 
 impl PtpAdapter {
@@ -39,16 +41,21 @@ impl PtpAdapter {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         if let (Some(ak), Some(pk)) = (auth_key, pass_key) {
-            *self.auth_cache.write().await = Some((SecretString::new(ak), SecretString::new(pk)));
+            *self.auth_cache.write().await =
+                Some((SecretString::new(ak), SecretString::new(pk), Instant::now()));
         }
     }
 
     async fn ensure_auth_keys(&self) -> Result<(SecretString, SecretString)> {
-        if let Some(cached) = self.auth_cache.read().await.clone() {
-            return Ok(cached);
+        if let Some((ak, pk, cached_at)) = self.auth_cache.read().await.clone() {
+            if cached_at.elapsed() < PTP_AUTH_CACHE_TTL {
+                return Ok((ak, pk));
+            }
         }
         let (api_user, api_key) = self.credentials()?;
-        let base = self.base_url();
+        let base_url =
+            crate::validate_indexer_url_for_kind(self.base_url(), &self.cfg.id, self.cfg.kind)?;
+        let base = base_url.as_str().trim_end_matches('/');
         let url = format!("{base}/torrents.php?action=advanced&json=noredirect&page=1");
         let resp = crate::gate::send_req_gated(
             self.http
@@ -69,6 +76,20 @@ impl PtpAdapter {
             },
         })?;
         if !resp.status().is_success() {
+            if matches!(
+                resp.status(),
+                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+            ) {
+                *self.auth_cache.write().await = None;
+            }
+            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(crate::http_status_error(
+                    &self.cfg.id,
+                    resp.status(),
+                    resp.headers(),
+                    "PTP authkey refresh failed with ",
+                ));
+            }
             return Err(MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
                 message: format!("PTP authkey refresh failed with HTTP {}", resp.status()),
@@ -86,6 +107,7 @@ impl PtpAdapter {
             .read()
             .await
             .clone()
+            .map(|(ak, pk, _)| (ak, pk))
             .ok_or_else(|| MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
                 message: "PTP response missing AuthKey/PassKey".to_string(),
@@ -158,23 +180,34 @@ impl PtpAdapter {
             .filter(|s| !s.is_empty())
             .map(|s| s.trim_end_matches('/'))
             .unwrap_or(PTP_DEFAULT_BASE_URL);
-        let url = format!("{base}/torrents.php?action=advanced&json=noredirect&page=1");
+        let validated = crate::validate_indexer_url_for_kind(
+            base,
+            "ptp",
+            monarr_core::config::IndexerKind::Ptp,
+        )?;
+        let url = format!(
+            "{}/torrents.php?action=advanced&json=noredirect&page=1",
+            validated.as_str().trim_end_matches('/')
+        );
 
-        let resp = http
-            .get(&url)
-            .header("ApiUser", user)
-            .header("ApiKey", key)
-            .send()
-            .await
-            .map_err(|e| MonarrError::Indexer {
+        let resp = crate::gate::send_req_gated(
+            http.get(&url).header("ApiUser", user).header("ApiKey", key),
+            None,
+        )
+        .await
+        .map_err(|e| match e {
+            crate::gate::GateSendError::Rejected(_) => e.into_monarr_error("ptp"),
+            crate::gate::GateSendError::Transport(msg) => MonarrError::Indexer {
                 indexer: "ptp".to_string(),
                 message: scrub_secrets(
-                    &format!("PTP verification request failed: {e}"),
+                    &format!("PTP verification request failed: {msg}"),
                     &[user, key],
                 ),
-            })?;
+            },
+        })?;
 
         let status = resp.status();
+        let headers = resp.headers().clone();
         let body = crate::read_bounded_text(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
             .await
             .map_err(|e| MonarrError::Indexer {
@@ -185,6 +218,14 @@ impl PtpAdapter {
                 ),
             })?;
         if !status.is_success() {
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(crate::http_status_error(
+                    "ptp",
+                    status,
+                    &headers,
+                    "PTP verification failed with ",
+                ));
+            }
             let detail = sanitize_error_snippet(&body, &[user, key]);
             let suffix = if detail.is_empty() {
                 String::new()
@@ -329,26 +370,28 @@ impl PtpAdapter {
                 }
 
                 let freeleech_type = str_field(t, "FreeleechType");
-                let is_freeleech = freeleech_type
+                let fl_lower = freeleech_type
                     .as_deref()
-                    .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"));
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let (is_freeleech, download_volume_factor, upload_volume_factor) =
+                    match fl_lower.as_str() {
+                        "freeleech" => (true, 0.0, 1.0),
+                        "neutral leech" => (true, 0.0, 0.0),
+                        "half leech" => (false, 0.5, 1.0),
+                        _ => (false, 1.0, 1.0),
+                    };
                 if let Some(ref fl) = freeleech_type {
+                    if !fl_lower.is_empty() && fl_lower != "none" {
+                        extra.insert("freeleech_type".to_string(), fl.clone());
+                    }
                     if is_freeleech {
                         extra.insert(candidate_extra::FREELEECH.to_string(), "true".to_string());
-                        extra.insert("freeleech_type".to_string(), fl.clone());
                     }
                 }
                 if let Some(remaster) = str_field(t, "RemasterTitle") {
                     extra.insert(candidate_extra::EDITION.to_string(), remaster);
                 }
-                let upload_volume_factor = if freeleech_type
-                    .as_deref()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("neutral leech"))
-                {
-                    0.0
-                } else {
-                    1.0
-                };
 
                 if let Some(q) = quality {
                     extra.insert("quality".to_string(), q);
@@ -396,7 +439,7 @@ impl PtpAdapter {
                     seeders,
                     leechers,
                     is_freeleech,
-                    download_volume_factor: if is_freeleech { 0.0 } else { 1.0 },
+                    download_volume_factor,
                     upload_volume_factor,
                     published_at,
                     categories: vec![2000],
@@ -413,7 +456,9 @@ impl PtpAdapter {
     }
 
     fn build_search_url(&self, query: &SearchQuery) -> Result<String> {
-        let base = self.base_url();
+        let base_url =
+            crate::validate_indexer_url_for_kind(self.base_url(), &self.cfg.id, self.cfg.kind)?;
+        let base = base_url.as_str().trim_end_matches('/');
         let mut parsed =
             url::Url::parse(&format!("{base}/torrents.php")).map_err(|e| MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
@@ -490,6 +535,7 @@ impl IndexerClient for PtpAdapter {
         })?;
 
         let status = resp.status();
+        let headers = resp.headers().clone();
         let body = crate::read_bounded_text(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
             .await
             .map_err(|e| MonarrError::Indexer {
@@ -500,6 +546,20 @@ impl IndexerClient for PtpAdapter {
                 ),
             })?;
         if !status.is_success() {
+            if matches!(
+                status,
+                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+            ) {
+                *self.auth_cache.write().await = None;
+            }
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(crate::http_status_error(
+                    &self.cfg.id,
+                    status,
+                    &headers,
+                    "PTP search failed with ",
+                ));
+            }
             let detail = sanitize_error_snippet(&body, &[api_user, api_key]);
             let suffix = if detail.is_empty() {
                 String::new()
@@ -530,12 +590,86 @@ impl IndexerClient for PtpAdapter {
 
     async fn test_connection(&self) -> Result<String> {
         let (api_user, api_key) = self.credentials()?;
-        let summary =
-            Self::verify_credentials(&self.http, api_user, api_key, Some(self.base_url())).await?;
-        let count = summary
-            .get("movies_count")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
+        let base_url =
+            crate::validate_indexer_url_for_kind(self.base_url(), &self.cfg.id, self.cfg.kind)?;
+        let url = format!(
+            "{}/torrents.php?action=advanced&json=noredirect&page=1",
+            base_url.as_str().trim_end_matches('/')
+        );
+        let resp = crate::gate::send_req_gated(
+            self.http
+                .get(&url)
+                .header("ApiUser", api_user)
+                .header("ApiKey", api_key),
+            self.cfg.proxy_url.as_deref(),
+        )
+        .await
+        .map_err(|e| match e {
+            crate::gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
+            crate::gate::GateSendError::Transport(msg) => MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: scrub_secrets(
+                    &format!("PTP verification request failed: {msg}"),
+                    &[api_user, api_key],
+                ),
+            },
+        })?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = crate::read_bounded_text(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+            .await
+            .map_err(|e| MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: scrub_secrets(
+                    &format!("PTP verification body read failed: {e}"),
+                    &[api_user, api_key],
+                ),
+            })?;
+        if !status.is_success() {
+            if matches!(
+                status,
+                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+            ) {
+                *self.auth_cache.write().await = None;
+            }
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(crate::http_status_error(
+                    &self.cfg.id,
+                    status,
+                    &headers,
+                    "PTP verification failed with ",
+                ));
+            }
+            let detail = sanitize_error_snippet(&body, &[api_user, api_key]);
+            let suffix = if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            };
+            return Err(MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: format!("PTP verification failed with HTTP {status}{suffix}"),
+            });
+        }
+        let json: Value = serde_json::from_str(&body).map_err(|_| MonarrError::Indexer {
+            indexer: self.cfg.id.clone(),
+            message:
+                "PTP verification failed: expected JSON response (invalid credentials or blocked)"
+                    .to_string(),
+        })?;
+        let has_auth_key = json
+            .get("AuthKey")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        let movies = json.get("Movies").and_then(|v| v.as_array());
+        if !has_auth_key && movies.is_none() {
+            return Err(MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: "PTP verification failed: response missing AuthKey and Movies".to_string(),
+            });
+        }
+        self.cache_auth_keys_from_json(&json).await;
+        let count = movies.map_or(0, Vec::len);
         Ok(format!("PTP OK ({count} movies on page 1)"))
     }
 
@@ -1064,5 +1198,37 @@ mod tests {
             search_err.contains("identical ApiUser and ApiKey"),
             "unexpected search error: {search_err}"
         );
+    }
+
+    #[test]
+    fn idx12_ptp_half_leech_is_not_freeleech() {
+        let payload = serde_json::json!({
+            "AuthKey": "ak",
+            "PassKey": "pk",
+            "Movies": [{
+                "Title": "Example Movie",
+                "Year": "2024",
+                "ImdbId": "1234567",
+                "Torrents": [
+                    { "Id": 1, "ReleaseName": "Half", "Size": 1000, "FreeleechType": "Half Leech" },
+                    { "Id": 2, "ReleaseName": "Free", "Size": 1000, "FreeleechType": "Freeleech" },
+                    { "Id": 3, "ReleaseName": "Neut", "Size": 1000, "FreeleechType": "Neutral Leech" }
+                ]
+            }]
+        });
+        let items = PtpAdapter::parse_ptp_json("ptp", "PTP", "https://passthepopcorn.me", &payload);
+        assert_eq!(items.len(), 3);
+        let half = items.iter().find(|c| c.id == "1").unwrap();
+        assert!(!half.is_freeleech);
+        assert_eq!(half.download_volume_factor, 0.5);
+        assert_eq!(half.upload_volume_factor, 1.0);
+        let free = items.iter().find(|c| c.id == "2").unwrap();
+        assert!(free.is_freeleech);
+        assert_eq!(free.download_volume_factor, 0.0);
+        assert_eq!(free.upload_volume_factor, 1.0);
+        let neut = items.iter().find(|c| c.id == "3").unwrap();
+        assert!(neut.is_freeleech);
+        assert_eq!(neut.download_volume_factor, 0.0);
+        assert_eq!(neut.upload_volume_factor, 0.0);
     }
 }

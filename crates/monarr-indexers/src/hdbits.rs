@@ -86,31 +86,38 @@ impl HdbitsAdapter {
             .filter(|s| !s.is_empty())
             .map(|s| s.trim_end_matches('/'))
             .unwrap_or(HDBITS_DEFAULT_BASE_URL);
-        let url = format!("{base}/api/torrents");
+        let validated = crate::validate_indexer_url_for_kind(
+            base,
+            "hdbits",
+            monarr_core::config::IndexerKind::Hdbits,
+        )?;
+        let url = format!("{}/api/torrents", validated.as_str().trim_end_matches('/'));
         let payload = serde_json::json!({
             "username": user,
             "passkey": key,
             "limit": 1
         });
 
-        let resp =
-            http.post(&url)
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|e| MonarrError::Indexer {
+        let resp = crate::gate::send_req_gated(http.post(&url).json(&payload), None)
+            .await
+            .map_err(|e| match e {
+                crate::gate::GateSendError::Rejected(_) => e.into_monarr_error("hdbits"),
+                crate::gate::GateSendError::Transport(msg) => MonarrError::Indexer {
                     indexer: "hdbits".to_string(),
                     message: scrub_secrets(
-                        &format!("HDBits verification request failed: {e}"),
+                        &format!("HDBits verification request failed: {msg}"),
                         &[user, key],
                     ),
-                })?;
+                },
+            })?;
 
         if !resp.status().is_success() {
-            return Err(MonarrError::Indexer {
-                indexer: "hdbits".to_string(),
-                message: format!("HDBits verification failed with HTTP {}", resp.status()),
-            });
+            return Err(crate::http_status_error(
+                "hdbits",
+                resp.status(),
+                resp.headers(),
+                "HDBits verification failed with ",
+            ));
         }
 
         let json: Value =
@@ -333,7 +340,9 @@ impl IndexerClient for HdbitsAdapter {
 
     async fn search(&self, query: &SearchQuery) -> Result<Vec<ReleaseCandidate>> {
         let (username, passkey) = self.credentials()?;
-        let base = self.base_url();
+        let base_url =
+            crate::validate_indexer_url_for_kind(self.base_url(), &self.cfg.id, self.cfg.kind)?;
+        let base = base_url.as_str().trim_end_matches('/');
         let url = format!("{base}/api/torrents");
         let payload = self.build_request_body(username, passkey, query);
 
@@ -357,10 +366,12 @@ impl IndexerClient for HdbitsAdapter {
         })?;
 
         if !resp.status().is_success() {
-            return Err(MonarrError::Indexer {
-                indexer: self.cfg.id.clone(),
-                message: format!("HDBits search failed with HTTP {}", resp.status()),
-            });
+            return Err(crate::http_status_error(
+                &self.cfg.id,
+                resp.status(),
+                resp.headers(),
+                "HDBits search failed with ",
+            ));
         }
 
         let json: Value =
@@ -379,12 +390,65 @@ impl IndexerClient for HdbitsAdapter {
 
     async fn test_connection(&self) -> Result<String> {
         let (username, passkey) = self.credentials()?;
-        let summary =
-            Self::verify_credentials(&self.http, username, passkey, Some(self.base_url())).await?;
-        let count = summary
-            .get("sample_count")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
+        let validated =
+            crate::validate_indexer_url_for_kind(self.base_url(), &self.cfg.id, self.cfg.kind)?;
+        let url = format!("{}/api/torrents", validated.as_str().trim_end_matches('/'));
+        let payload = serde_json::json!({
+            "username": username,
+            "passkey": passkey,
+            "limit": 1
+        });
+        let resp = crate::gate::send_req_gated(
+            self.http.post(&url).json(&payload),
+            self.cfg.proxy_url.as_deref(),
+        )
+        .await
+        .map_err(|e| match e {
+            crate::gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
+            crate::gate::GateSendError::Transport(msg) => MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: scrub_secrets(
+                    &format!("HDBits verification request failed: {msg}"),
+                    &[username, passkey],
+                ),
+            },
+        })?;
+        if !resp.status().is_success() {
+            return Err(crate::http_status_error(
+                &self.cfg.id,
+                resp.status(),
+                resp.headers(),
+                "HDBits verification failed with ",
+            ));
+        }
+        let json: Value =
+            monarr_kernel::http::read_bounded_json(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+                .await
+                .map_err(|e| MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: scrub_secrets(
+                        &format!("HDBits verification JSON parse failed: {e}"),
+                        &[username, passkey],
+                    ),
+                })?;
+        let status = json.get("status").and_then(|v| v.as_i64()).unwrap_or(-1);
+        if status != 0 {
+            let msg = json
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("authentication or API error");
+            return Err(MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: scrub_secrets(
+                    &format!("HDBits verification failed (status {status}): {msg}"),
+                    &[username, passkey],
+                ),
+            });
+        }
+        let count = json
+            .get("data")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
         Ok(format!("HDBits OK ({count} sample torrents)"))
     }
 

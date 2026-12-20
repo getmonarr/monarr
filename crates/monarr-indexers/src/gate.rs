@@ -472,7 +472,10 @@ impl ProviderArbiter {
             if cancel.is_cancelled() {
                 return Err(GateRejection::Cancelled);
             }
-            let notified = {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if inner.in_flight < inner.max_in_flight {
                     if let Some((best_idx, _)) = inner
@@ -491,10 +494,9 @@ impl ProviderArbiter {
                         }
                     }
                 }
-                self.notify.notified()
-            };
+            }
             tokio::select! {
-                _ = notified => {}
+                _ = &mut notified => {}
                 _ = cancel.cancelled() => {
                     return Err(GateRejection::Cancelled);
                 }
@@ -626,17 +628,17 @@ impl ProviderGateCore {
             )));
         }
 
-        if enforce_quota {
-            if let Err(msg) = self.quota.try_acquire(intent).await {
-                return Err(GateRejection::QuotaExceeded(msg));
-            }
-        }
-
         if let Err(wait) = self.bucket.try_acquire() {
             return Err(GateRejection::RateLimited(format!(
                 "rate limited (retry in {}ms)",
                 wait.as_millis()
             )));
+        }
+
+        if enforce_quota {
+            if let Err(msg) = self.quota.try_acquire(intent).await {
+                return Err(GateRejection::QuotaExceeded(msg));
+            }
         }
 
         Ok(permit)
@@ -816,5 +818,38 @@ pub(crate) fn tracker_quota_scope(cfg: &IndexerConfig, implementation: Option<&s
         }
     } else {
         format!("tracker:{canonical_host}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn idx02_provider_arbiter_no_lost_wakeup_under_contention() {
+        let arbiter = Arc::new(ProviderArbiter::new(1));
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let arb = Arc::clone(&arbiter);
+            handles.push(tokio::spawn(async move {
+                let cancel = CancellationToken::new();
+                for _ in 0..200 {
+                    let permit = arb
+                        .acquire(IndexerSearchIntent::Interactive, &cancel)
+                        .await
+                        .unwrap();
+                    tokio::task::yield_now().await;
+                    drop(permit);
+                    tokio::task::yield_now().await;
+                }
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for h in handles {
+                h.await.unwrap();
+            }
+        })
+        .await
+        .expect("ProviderArbiter deadlocked with lost wakeup");
     }
 }

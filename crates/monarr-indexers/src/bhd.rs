@@ -93,21 +93,26 @@ impl BeyondHdAdapter {
             secrets.push(r);
         }
 
-        let resp = http
-            .post(&url)
-            .json(&Value::Object(payload))
-            .send()
+        let resp = crate::gate::send_req_gated(http.post(&url).json(&Value::Object(payload)), None)
             .await
-            .map_err(|e| MonarrError::Indexer {
-                indexer: "beyond_hd".to_string(),
-                message: scrub_secrets(&format!("BeyondHD verification failed: {e}"), &secrets),
+            .map_err(|e| match e {
+                crate::gate::GateSendError::Rejected(_) => e.into_monarr_error("beyond_hd"),
+                crate::gate::GateSendError::Transport(msg) => MonarrError::Indexer {
+                    indexer: "beyond_hd".to_string(),
+                    message: scrub_secrets(
+                        &format!("BeyondHD verification failed: {msg}"),
+                        &secrets,
+                    ),
+                },
             })?;
 
         if !resp.status().is_success() {
-            return Err(MonarrError::Indexer {
-                indexer: "beyond_hd".to_string(),
-                message: format!("BeyondHD verification failed with HTTP {}", resp.status()),
-            });
+            return Err(crate::http_status_error(
+                "beyond_hd",
+                resp.status(),
+                resp.headers(),
+                "BeyondHD verification failed with ",
+            ));
         }
 
         let json: Value =
@@ -321,7 +326,9 @@ impl IndexerClient for BeyondHdAdapter {
 
     async fn search(&self, query: &SearchQuery) -> Result<Vec<ReleaseCandidate>> {
         let (api_key, rss_key) = self.credentials()?;
-        let base = self.base_url();
+        let base_url =
+            crate::validate_indexer_url_for_kind(self.base_url(), &self.cfg.id, self.cfg.kind)?;
+        let base = base_url.as_str().trim_end_matches('/');
         let url = format!("{base}/api/torrents/{api_key}");
         let payload = self.build_request_body(rss_key, query);
 
@@ -344,10 +351,12 @@ impl IndexerClient for BeyondHdAdapter {
         })?;
 
         if !resp.status().is_success() {
-            return Err(MonarrError::Indexer {
-                indexer: self.cfg.id.clone(),
-                message: format!("BeyondHD search failed with HTTP {}", resp.status()),
-            });
+            return Err(crate::http_status_error(
+                &self.cfg.id,
+                resp.status(),
+                resp.headers(),
+                "BeyondHD search failed with ",
+            ));
         }
 
         let json: Value =
@@ -363,12 +372,71 @@ impl IndexerClient for BeyondHdAdapter {
 
     async fn test_connection(&self) -> Result<String> {
         let (api_key, rss_key) = self.credentials()?;
-        let summary =
-            Self::verify_credentials(&self.http, api_key, rss_key, Some(self.base_url())).await?;
-        let count = summary
-            .get("results_count")
-            .and_then(|v| v.as_u64())
+        let validated =
+            crate::validate_indexer_url_for_kind(self.base_url(), &self.cfg.id, self.cfg.kind)?;
+        let url = format!(
+            "{}/api/torrents/{}",
+            validated.as_str().trim_end_matches('/'),
+            api_key
+        );
+        let mut payload = serde_json::Map::new();
+        payload.insert("action".to_string(), Value::String("search".to_string()));
+        if let Some(r) = rss_key {
+            payload.insert("rsskey".to_string(), Value::String(r.to_string()));
+        }
+        let mut secrets = vec![api_key];
+        if let Some(r) = rss_key {
+            secrets.push(r);
+        }
+        let resp = crate::gate::send_req_gated(
+            self.http.post(&url).json(&Value::Object(payload)),
+            self.cfg.proxy_url.as_deref(),
+        )
+        .await
+        .map_err(|e| match e {
+            crate::gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
+            crate::gate::GateSendError::Transport(msg) => MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: scrub_secrets(&format!("BeyondHD verification failed: {msg}"), &secrets),
+            },
+        })?;
+        if !resp.status().is_success() {
+            return Err(crate::http_status_error(
+                &self.cfg.id,
+                resp.status(),
+                resp.headers(),
+                "BeyondHD verification failed with ",
+            ));
+        }
+        let json: Value =
+            monarr_kernel::http::read_bounded_json(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+                .await
+                .map_err(|e| MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: scrub_secrets(&format!("BeyondHD JSON parse failed: {e}"), &secrets),
+                })?;
+        let status_code = json
+            .get("status_code")
+            .and_then(|v| v.as_i64())
             .unwrap_or(0);
+        if status_code != 1 {
+            let msg = json
+                .get("status_message")
+                .or_else(|| json.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("authentication or API error");
+            return Err(MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: scrub_secrets(
+                    &format!("BeyondHD verification failed (status_code {status_code}): {msg}"),
+                    &secrets,
+                ),
+            });
+        }
+        let count = json
+            .get("results")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
         Ok(format!("BeyondHD OK ({count} sample results)"))
     }
 

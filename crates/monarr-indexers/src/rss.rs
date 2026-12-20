@@ -99,16 +99,28 @@ impl IndexerClient for TorrentRssAdapter {
                 self.cfg.id
             )));
         }
-        let resp = crate::gate::send_req_gated(self.http.get(url), self.cfg.proxy_url.as_deref())
-            .await
-            .map_err(|e| match e {
-                crate::gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
-                crate::gate::GateSendError::Transport(msg) => MonarrError::Indexer {
-                    indexer: self.cfg.id.clone(),
-                    message: format!("request failed ({}): {msg}", redact_url_secrets(url)),
-                },
-            })?;
+        let validated = crate::validate_indexer_url_for_kind(url, &self.cfg.id, self.cfg.kind)?;
+        let resp = crate::gate::send_req_gated(
+            self.http.get(validated.as_str()),
+            self.cfg.proxy_url.as_deref(),
+        )
+        .await
+        .map_err(|e| match e {
+            crate::gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
+            crate::gate::GateSendError::Transport(msg) => MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: format!("request failed ({}): {msg}", redact_url_secrets(url)),
+            },
+        })?;
         if !resp.status().is_success() {
+            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(crate::http_status_error(
+                    &self.cfg.id,
+                    resp.status(),
+                    resp.headers(),
+                    "",
+                ));
+            }
             return Err(MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
                 message: format!("HTTP {} from {}", resp.status(), redact_url_secrets(url)),
@@ -148,16 +160,28 @@ impl IndexerClient for TorrentRssAdapter {
                 self.cfg.id
             )));
         }
-        let resp = crate::gate::send_req_gated(self.http.get(url), self.cfg.proxy_url.as_deref())
-            .await
-            .map_err(|e| match e {
-                crate::gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
-                crate::gate::GateSendError::Transport(msg) => MonarrError::Indexer {
-                    indexer: self.cfg.id.clone(),
-                    message: format!("request failed ({}): {msg}", redact_url_secrets(url)),
-                },
-            })?;
+        let validated = crate::validate_indexer_url_for_kind(url, &self.cfg.id, self.cfg.kind)?;
+        let resp = crate::gate::send_req_gated(
+            self.http.get(validated.as_str()),
+            self.cfg.proxy_url.as_deref(),
+        )
+        .await
+        .map_err(|e| match e {
+            crate::gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
+            crate::gate::GateSendError::Transport(msg) => MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: format!("request failed ({}): {msg}", redact_url_secrets(url)),
+            },
+        })?;
         if !resp.status().is_success() {
+            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(crate::http_status_error(
+                    &self.cfg.id,
+                    resp.status(),
+                    resp.headers(),
+                    "",
+                ));
+            }
             return Err(MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
                 message: format!("HTTP {} from {}", resp.status(), redact_url_secrets(url)),
@@ -265,6 +289,7 @@ impl IndexerClient for NyaaAdapter {
 
     async fn search(&self, query: &SearchQuery) -> Result<Vec<ReleaseCandidate>> {
         let url = self.build_search_url(query)?;
+        let _ = crate::validate_indexer_url_for_kind(&url, &self.cfg.id, self.cfg.kind)?;
         let resp = crate::gate::send_req_gated(self.http.get(&url), self.cfg.proxy_url.as_deref())
             .await
             .map_err(|e| match e {
@@ -275,6 +300,14 @@ impl IndexerClient for NyaaAdapter {
                 },
             })?;
         if !resp.status().is_success() {
+            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(crate::http_status_error(
+                    &self.cfg.id,
+                    resp.status(),
+                    resp.headers(),
+                    "",
+                ));
+            }
             return Err(MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
                 message: format!("HTTP {} from {}", resp.status(), redact_url_secrets(&url)),

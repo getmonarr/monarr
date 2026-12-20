@@ -566,14 +566,11 @@ pub fn parse_cardigann_yaml(yaml_str: &str) -> Result<CardigannDefinition> {
     let def: CardigannDefinition = serde_yaml_ng::from_value(raw_val)
         .map_err(|e| MonarrError::Config(format!("invalid Cardigann schema: {e}")))?;
 
-    let id_l = def.id.trim().to_ascii_lowercase();
-    let name_l = def.name.trim().to_ascii_lowercase();
-    let targets_btn = id_l == "btn"
-        || id_l == "broadcasthenet"
-        || name_l.contains("broadcasthenet")
+    let targets_btn = crate::is_btn_name_word(&def.id)
+        || crate::is_btn_name_word(&def.name)
         || def.links.iter().chain(def.legacylinks.iter()).any(|l| {
             let ll = l.to_ascii_lowercase();
-            ll.contains("broadcasthe.net") || ll.contains("landof.tv")
+            crate::is_btn_domain(l) || ll.contains("broadcasthe.net") || ll.contains("landof.tv")
         });
     if targets_btn {
         return Err(MonarrError::Policy(
@@ -963,15 +960,10 @@ pub fn render_template(tmpl: &str, ctx: &TemplateContext) -> String {
         rest = &after_open[end + 2..];
 
         if let Some(cond_var) = expr.strip_prefix("if ") {
-            let Some(end_idx) = rest.find("{{ end }}") else {
+            let Some((then_part, else_part, rest_after)) = split_nested_if_block(rest) else {
                 continue;
             };
-            let block = &rest[..end_idx];
-            rest = &rest[end_idx + "{{ end }}".len()..];
-            let (then_part, else_part) = match block.split_once("{{ else }}") {
-                Some((t, e)) => (t, e),
-                None => (block, ""),
-            };
+            rest = rest_after;
             let truthy = !ctx.lookup_var(cond_var.trim()).is_empty();
             out.push_str(&render_template(
                 if truthy { then_part } else { else_part },
@@ -989,6 +981,74 @@ pub fn render_template(tmpl: &str, ctx: &TemplateContext) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Split the body after `{{ if ... }}` into `(then_part, else_part, remaining)`
+/// while honoring arbitrarily nested `{{ if ... }} ... {{ else }} ... {{ end }}` blocks.
+fn split_nested_if_block(input: &str) -> Option<(&str, &str, &str)> {
+    let mut depth: usize = 1;
+    let mut else_pos: Option<(usize, usize)> = None;
+    let mut scan = 0usize;
+    while let Some(rel_open) = input[scan..].find("{{") {
+        let open = scan + rel_open;
+        let after_open = open + 2;
+        let rel_close = input[after_open..].find("}}")?;
+        let close = after_open + rel_close;
+        let tag = input[after_open..close].trim();
+        let next = close + 2;
+        if tag.starts_with("if ") {
+            depth += 1;
+        } else if tag == "end" {
+            depth -= 1;
+            if depth == 0 {
+                let (then_part, else_part) = match else_pos {
+                    Some((es, ee)) => (&input[..es], &input[ee..open]),
+                    None => (&input[..open], ""),
+                };
+                return Some((then_part, else_part, &input[next..]));
+            }
+        } else if tag == "else" && depth == 1 && else_pos.is_none() {
+            else_pos = Some((open, next));
+        }
+        scan = next;
+    }
+    None
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex_val = |b: u8| -> Option<u8> {
+                    match b {
+                        b'0'..=b'9' => Some(b - b'0'),
+                        b'a'..=b'f' => Some(b - b'a' + 10),
+                        b'A'..=b'F' => Some(b - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 // ---- Field Filters ----
@@ -1038,16 +1098,7 @@ pub fn apply_filters(input: &str, filters: &[CardigannFilter], ctx: &TemplateCon
             "lowercase" | "tolower" => val = val.to_ascii_lowercase(),
             "uppercase" | "toupper" => val = val.to_ascii_uppercase(),
             "urldecode" => {
-                val = url::form_urlencoded::parse(val.as_bytes())
-                    .map(|(k, v)| {
-                        if v.is_empty() {
-                            k.into_owned()
-                        } else {
-                            format!("{k}={v}")
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("&");
+                val = percent_decode_lossy(&val);
             }
             "urlencode" => {
                 val = url::form_urlencoded::byte_serialize(val.as_bytes()).collect();
@@ -1245,12 +1296,29 @@ pub fn parse_cardigann_date(raw: &str, custom_fmt: Option<&str>) -> Option<DateT
 
 // ---- Lightweight Pure-Rust HTML DOM & CSS Selector Engine ----
 
+const MAX_DOM_DEPTH: usize = 128;
+const MAX_DOM_NODES: usize = 100_000;
+
 #[derive(Debug, Clone)]
 struct HtmlNode {
     tag: String,
     attrs: BTreeMap<String, String>,
     text: String,
     children: Vec<HtmlNode>,
+}
+
+impl Drop for HtmlNode {
+    fn drop(&mut self) {
+        if self.children.is_empty() {
+            return;
+        }
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            if !node.children.is_empty() {
+                stack.append(&mut node.children);
+            }
+        }
+    }
 }
 
 impl HtmlNode {
@@ -1271,14 +1339,17 @@ impl HtmlNode {
     }
 
     fn collect_text(&self, buf: &mut String) {
-        if !self.text.is_empty() {
-            if !buf.is_empty() && !buf.ends_with(' ') {
-                buf.push(' ');
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            if !node.text.is_empty() {
+                if !buf.is_empty() && !buf.ends_with(' ') {
+                    buf.push(' ');
+                }
+                buf.push_str(node.text.trim());
             }
-            buf.push_str(self.text.trim());
-        }
-        for child in &self.children {
-            child.collect_text(buf);
+            for child in node.children.iter().rev() {
+                stack.push(child);
+            }
         }
     }
 }
@@ -1369,13 +1440,14 @@ fn parse_html_attrs(raw: &str) -> (BTreeMap<String, String>, bool) {
     (attrs, self_closing)
 }
 
-fn parse_html_tree(html: &str) -> HtmlNode {
+fn parse_html_tree_checked(html: &str, indexer_id: &str) -> Result<HtmlNode> {
     let mut stack = vec![HtmlNode {
         tag: "root".to_string(),
         attrs: BTreeMap::new(),
         text: String::new(),
         children: Vec::new(),
     }];
+    let mut node_count: usize = 1;
 
     let mut rest = html;
     while let Some(lt) = rest.find('<') {
@@ -1437,6 +1509,12 @@ fn parse_html_tree(html: &str) -> HtmlNode {
             if tag.is_empty() {
                 continue;
             }
+            if node_count >= MAX_DOM_NODES {
+                return Err(MonarrError::Indexer {
+                    indexer: indexer_id.to_string(),
+                    message: format!("HTML DOM node count exceeds limit ({MAX_DOM_NODES})"),
+                });
+            }
             let (attrs, self_closing) = parse_html_attrs(&trimmed[split_idx..]);
             let node = HtmlNode {
                 tag: tag.clone(),
@@ -1444,11 +1522,18 @@ fn parse_html_tree(html: &str) -> HtmlNode {
                 text: String::new(),
                 children: Vec::new(),
             };
+            node_count += 1;
             if self_closing || is_void_html_tag(&tag) {
                 if let Some(parent) = stack.last_mut() {
                     parent.children.push(node);
                 }
             } else {
+                if stack.len() >= MAX_DOM_DEPTH {
+                    return Err(MonarrError::Indexer {
+                        indexer: indexer_id.to_string(),
+                        message: format!("HTML DOM nesting depth exceeds limit ({MAX_DOM_DEPTH})"),
+                    });
+                }
                 stack.push(node);
             }
         }
@@ -1469,7 +1554,17 @@ fn parse_html_tree(html: &str) -> HtmlNode {
             parent.children.push(finished);
         }
     }
-    stack.pop().unwrap_or_else(|| HtmlNode {
+    Ok(stack.pop().unwrap_or_else(|| HtmlNode {
+        tag: "root".to_string(),
+        attrs: BTreeMap::new(),
+        text: String::new(),
+        children: Vec::new(),
+    }))
+}
+
+#[allow(dead_code)]
+fn parse_html_tree(html: &str) -> HtmlNode {
+    parse_html_tree_checked(html, "cardigann").unwrap_or_else(|_| HtmlNode {
         tag: "root".to_string(),
         attrs: BTreeMap::new(),
         text: String::new(),
@@ -1683,11 +1778,138 @@ enum Combinator {
     Child,
 }
 
+fn split_selector_respecting_quotes(raw: &str, delim: char) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote.is_some() {
+            cur.push(ch);
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            cur.push(ch);
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            '(' => {
+                paren_depth += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            '[' => {
+                bracket_depth += 1;
+                cur.push(ch);
+            }
+            ']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            c if c == delim && paren_depth == 0 && bracket_depth == 0 => {
+                let t = cur.trim().to_string();
+                if !t.is_empty() {
+                    parts.push(t);
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let t = cur.trim().to_string();
+    if !t.is_empty() {
+        parts.push(t);
+    }
+    parts
+}
+
 fn parse_selector_chain(raw: &str) -> Vec<(Option<Combinator>, SimpleSelector)> {
-    let normalized = raw.replace('>', " > ");
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote.is_some() {
+            cur.push(ch);
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            cur.push(ch);
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            '(' => {
+                paren_depth += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            '[' => {
+                bracket_depth += 1;
+                cur.push(ch);
+            }
+            ']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            '>' if paren_depth == 0 && bracket_depth == 0 => {
+                if !cur.trim().is_empty() {
+                    tokens.push(cur.trim().to_string());
+                    cur.clear();
+                }
+                tokens.push(">".to_string());
+            }
+            c if c.is_whitespace() && paren_depth == 0 && bracket_depth == 0 => {
+                if !cur.trim().is_empty() {
+                    tokens.push(cur.trim().to_string());
+                    cur.clear();
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        tokens.push(cur.trim().to_string());
+    }
+
     let mut chain = Vec::new();
     let mut next_comb: Option<Combinator> = None;
-    for tok in normalized.split_whitespace() {
+    for tok in tokens {
         if tok == ">" {
             next_comb = Some(Combinator::Child);
             continue;
@@ -1697,7 +1919,7 @@ fn parse_selector_chain(raw: &str) -> Vec<(Option<Combinator>, SimpleSelector)> 
         } else {
             Some(next_comb.unwrap_or(Combinator::Descendant))
         };
-        chain.push((comb, parse_simple_selector(tok)));
+        chain.push((comb, parse_simple_selector(&tok)));
         next_comb = None;
     }
     chain
@@ -1705,7 +1927,7 @@ fn parse_selector_chain(raw: &str) -> Vec<(Option<Combinator>, SimpleSelector)> 
 
 fn select_nodes<'a>(root: &'a HtmlNode, selector: &str) -> Vec<&'a HtmlNode> {
     let mut out = Vec::new();
-    for part in selector.split(',') {
+    for part in split_selector_respecting_quotes(selector, ',') {
         let part = part.trim();
         if part.is_empty() {
             continue;
@@ -1741,12 +1963,17 @@ fn collect_descendant_matches<'a>(
     sel: &SimpleSelector,
     out: &mut Vec<&'a HtmlNode>,
 ) {
-    let count = node.children.len();
-    for (ci, child) in node.children.iter().enumerate() {
-        if matches_simple(child, sel, ci, count) {
-            out.push(child);
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        let count = cur.children.len();
+        for (ci, child) in cur.children.iter().enumerate() {
+            if matches_simple(child, sel, ci, count) {
+                out.push(child);
+            }
         }
-        collect_descendant_matches(child, sel, out);
+        for child in cur.children.iter().rev() {
+            stack.push(child);
+        }
     }
 }
 
@@ -1872,7 +2099,7 @@ fn extract_json_field(row: &Value, spec: &CardigannFieldSpec, ctx: &TemplateCont
 
 // ---- XML Row Extractor ----
 
-fn parse_xml_nodes(xml: &str) -> Vec<HtmlNode> {
+fn parse_xml_nodes_checked(xml: &str, indexer_id: &str) -> Result<Vec<HtmlNode>> {
     let mut reader = XmlReader::from_str(xml);
     let mut buf = Vec::new();
     let mut stack = vec![HtmlNode {
@@ -1881,10 +2108,29 @@ fn parse_xml_nodes(xml: &str) -> Vec<HtmlNode> {
         text: String::new(),
         children: Vec::new(),
     }];
+    let mut node_count: usize = 1;
 
     loop {
         match reader.read_event_into(&mut buf) {
+            Ok(XmlEvent::DocType(_)) => {
+                return Err(MonarrError::Indexer {
+                    indexer: indexer_id.to_string(),
+                    message: "DOCTYPE declarations are forbidden in Cardigann XML response".into(),
+                });
+            }
             Ok(XmlEvent::Start(ref e)) => {
+                if node_count >= MAX_DOM_NODES {
+                    return Err(MonarrError::Indexer {
+                        indexer: indexer_id.to_string(),
+                        message: format!("XML DOM node count exceeds limit ({MAX_DOM_NODES})"),
+                    });
+                }
+                if stack.len() >= MAX_DOM_DEPTH {
+                    return Err(MonarrError::Indexer {
+                        indexer: indexer_id.to_string(),
+                        message: format!("XML DOM nesting depth exceeds limit ({MAX_DOM_DEPTH})"),
+                    });
+                }
                 let name = String::from_utf8_lossy(e.name().as_ref())
                     .rsplit(':')
                     .next()
@@ -1896,6 +2142,7 @@ fn parse_xml_nodes(xml: &str) -> Vec<HtmlNode> {
                     let v = String::from_utf8_lossy(attr.value.as_ref()).to_string();
                     attrs.insert(k, v);
                 }
+                node_count += 1;
                 stack.push(HtmlNode {
                     tag: name,
                     attrs,
@@ -1904,6 +2151,12 @@ fn parse_xml_nodes(xml: &str) -> Vec<HtmlNode> {
                 });
             }
             Ok(XmlEvent::Empty(ref e)) => {
+                if node_count >= MAX_DOM_NODES {
+                    return Err(MonarrError::Indexer {
+                        indexer: indexer_id.to_string(),
+                        message: format!("XML DOM node count exceeds limit ({MAX_DOM_NODES})"),
+                    });
+                }
                 let name = String::from_utf8_lossy(e.name().as_ref())
                     .rsplit(':')
                     .next()
@@ -1915,6 +2168,7 @@ fn parse_xml_nodes(xml: &str) -> Vec<HtmlNode> {
                     let v = String::from_utf8_lossy(attr.value.as_ref()).to_string();
                     attrs.insert(k, v);
                 }
+                node_count += 1;
                 if let Some(parent) = stack.last_mut() {
                     parent.children.push(HtmlNode {
                         tag: name,
@@ -1954,11 +2208,16 @@ fn parse_xml_nodes(xml: &str) -> Vec<HtmlNode> {
         }
         buf.clear();
     }
-    stack
+    Ok(stack
         .into_iter()
         .next()
-        .map(|r| r.children)
-        .unwrap_or_default()
+        .map(|mut r| std::mem::take(&mut r.children))
+        .unwrap_or_default())
+}
+
+#[allow(dead_code)]
+fn parse_xml_nodes(xml: &str) -> Vec<HtmlNode> {
+    parse_xml_nodes_checked(xml, "cardigann").unwrap_or_default()
 }
 
 // ---- Cardigann Execution & Adapter ----
@@ -2051,13 +2310,13 @@ pub fn execute_cardigann_response(
         }
         CardigannResponseFormat::Html | CardigannResponseFormat::Xml => {
             let root = if format == CardigannResponseFormat::Html {
-                parse_html_tree(body)
+                parse_html_tree_checked(body, indexer_id)?
             } else {
                 HtmlNode {
                     tag: "root".to_string(),
                     attrs: BTreeMap::new(),
                     text: String::new(),
-                    children: parse_xml_nodes(body),
+                    children: parse_xml_nodes_checked(body, indexer_id)?,
                 }
             };
             let rows = select_nodes(&root, &def.search.rows.selector);
@@ -2223,18 +2482,72 @@ impl CardigannAdapter {
     }
 
     fn check_origin(&self, url: &str) -> Result<()> {
-        let invalid =
-            || MonarrError::Policy("Cardigann endpoint outside the configured origin".into());
-        let base =
-            crate::validate_indexer_url(self.base_url(), &self.cfg.id).map_err(|_| invalid())?;
-        let endpoint = crate::validate_indexer_url(url, &self.cfg.id).map_err(|_| invalid())?;
+        let base = crate::validate_indexer_url_for_kind(
+            self.base_url(),
+            &self.cfg.id,
+            monarr_core::config::IndexerKind::Torznab,
+        )
+        .map_err(|e| match e {
+            MonarrError::Policy(_) => e,
+            _ => MonarrError::Policy("Cardigann endpoint outside the configured origin".into()),
+        })?;
+        let endpoint = crate::validate_indexer_url_for_kind(
+            url,
+            &self.cfg.id,
+            monarr_core::config::IndexerKind::Torznab,
+        )
+        .map_err(|e| match e {
+            MonarrError::Policy(_) => e,
+            _ => MonarrError::Policy("Cardigann endpoint outside the configured origin".into()),
+        })?;
         if base.origin() != endpoint.origin()
             || !endpoint.username().is_empty()
             || endpoint.password().is_some()
         {
-            return Err(invalid());
+            return Err(MonarrError::Policy(
+                "Cardigann endpoint outside the configured origin".into(),
+            ));
         }
         Ok(())
+    }
+
+    fn matching_login_error(&self, body: &str, ctx: &TemplateContext) -> Option<String> {
+        let login = self.def.login.as_ref()?;
+        if login.error.is_empty() {
+            return None;
+        }
+        let doc = parse_html_tree_checked(body, &self.cfg.id).ok()?;
+        for err_spec in &login.error {
+            let Some(ref sel) = err_spec.selector else {
+                continue;
+            };
+            let matches = select_nodes(&doc, sel);
+            if let Some(node) = matches.first() {
+                let msg = err_spec
+                    .message
+                    .as_ref()
+                    .map(|m| extract_html_field(node, m, ctx))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| node.text_content());
+                let safe = crate::redact_cfg_secrets(
+                    if msg.trim().is_empty() {
+                        "Cardigann login error selector matched"
+                    } else {
+                        msg.trim()
+                    },
+                    &self.cfg,
+                );
+                return Some(safe);
+            }
+        }
+        None
+    }
+
+    async fn clear_session_cookie(&self) {
+        *self
+            .session_cookie
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     async fn ensure_login(&self, ctx: &TemplateContext) -> Result<()> {
@@ -2294,14 +2607,17 @@ impl CardigannAdapter {
                     message: "Cardigann login request failed".into(),
                 },
             })?;
-        if !resp.status().is_success() && !resp.status().is_redirection() {
-            return Err(MonarrError::Indexer {
-                indexer: self.cfg.id.clone(),
-                message: format!("Cardigann login HTTP {}", resp.status()),
-            });
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        if !status.is_success() && !status.is_redirection() {
+            return Err(crate::http_status_error(
+                &self.cfg.id,
+                status,
+                &headers,
+                "Cardigann login ",
+            ));
         }
-        let cookies: Vec<String> = resp
-            .headers()
+        let cookies: Vec<String> = headers
             .get_all(reqwest::header::SET_COOKIE)
             .iter()
             .filter_map(|v| v.to_str().ok())
@@ -2310,11 +2626,73 @@ impl CardigannAdapter {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .collect();
-        if !cookies.is_empty() {
+        let login_body = crate::read_bounded_text(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+            .await
+            .unwrap_or_default();
+        if let Some(err_msg) = self.matching_login_error(&login_body, ctx) {
+            return Err(MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: format!("Cardigann login failed: {err_msg}"),
+            });
+        }
+        let cookie_header = (!cookies.is_empty()).then(|| cookies.join("; "));
+        if let Some(ref test_spec) = login.test {
+            let test_body = if let Some(ref test_path) = test_spec.path {
+                let test_url = format!("{base}/{}", test_path.trim_start_matches('/'));
+                self.check_origin(&test_url)?;
+                let mut treq = self.http.get(&test_url);
+                if let Some(ref ck) = cookie_header {
+                    treq = treq.header("Cookie", ck.as_str());
+                }
+                let tresp = crate::gate::send_req_gated(treq, self.cfg.proxy_url.as_deref())
+                    .await
+                    .map_err(|e| match e {
+                        crate::gate::GateSendError::Rejected(_) => {
+                            e.into_monarr_error(&self.cfg.id)
+                        }
+                        crate::gate::GateSendError::Transport(_) => MonarrError::Indexer {
+                            indexer: self.cfg.id.clone(),
+                            message: "Cardigann login test request failed".into(),
+                        },
+                    })?;
+                if !tresp.status().is_success() {
+                    return Err(crate::http_status_error(
+                        &self.cfg.id,
+                        tresp.status(),
+                        tresp.headers(),
+                        "Cardigann login test ",
+                    ));
+                }
+                crate::read_bounded_text(tresp, crate::MAX_INDEXER_RESPONSE_BYTES)
+                    .await
+                    .map_err(|e| MonarrError::Indexer {
+                        indexer: self.cfg.id.clone(),
+                        message: crate::redact_cfg_secrets(&e.to_string(), &self.cfg),
+                    })?
+            } else {
+                login_body
+            };
+            if let Some(ref sel) = test_spec.selector {
+                let doc = parse_html_tree_checked(&test_body, &self.cfg.id)?;
+                if select_nodes(&doc, sel).is_empty() {
+                    return Err(MonarrError::Indexer {
+                        indexer: self.cfg.id.clone(),
+                        message: "Cardigann login test selector did not match".into(),
+                    });
+                }
+            }
+        }
+        if let Some(ck) = cookie_header {
             *self
                 .session_cookie
                 .write()
-                .unwrap_or_else(|e| e.into_inner()) = Some(SecretString::new(cookies.join("; ")));
+                .unwrap_or_else(|e| e.into_inner()) = Some(SecretString::new(ck));
+        } else if !login.error.is_empty() {
+            // Explicit login.error rules without a Set-Cookie means no session was established.
+            return Err(MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: "Cardigann login returned no session cookie".into(),
+            });
         }
         Ok(())
     }
@@ -2369,6 +2747,9 @@ impl IndexerClient for CardigannAdapter {
     }
 
     fn download_auth_headers(&self) -> Vec<(String, SecretString)> {
+        if self.check_origin(self.base_url()).is_err() {
+            return Vec::new();
+        }
         let mut headers = Vec::new();
         if let Some(cookie) = self
             .session_cookie
@@ -2379,7 +2760,7 @@ impl IndexerClient for CardigannAdapter {
             headers.push(("Cookie".to_string(), cookie));
         }
         if let Some(dl) = &self.def.download {
-            let ctx = TemplateContext::default();
+            let ctx = TemplateContext::from_query(&self.def, &self.cfg, &SearchQuery::default());
             for (k, vals) in &dl.headers {
                 for v in vals {
                     headers.push((k.clone(), SecretString::new(render_template(v, &ctx))));
@@ -2459,7 +2840,9 @@ impl IndexerClient for CardigannAdapter {
         let mut seen_items: std::collections::HashSet<(String, String, String, String, u64)> =
             std::collections::HashSet::new();
 
-        for page in 0..MAX_CARDIGANN_PAGES {
+        let mut reauthed_once = false;
+        let mut page = 0usize;
+        while page < MAX_CARDIGANN_PAGES {
             crate::gate::check_cancelled()?;
             if !visited_urls.insert(url.clone()) {
                 break;
@@ -2507,14 +2890,41 @@ impl IndexerClient for CardigannAdapter {
                     });
                 }
             };
-            if !resp.status().is_success() {
-                return Err(MonarrError::Indexer {
-                    indexer: self.cfg.id.clone(),
-                    message: format!("Cardigann search HTTP {}", resp.status()),
-                });
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                && !reauthed_once
+                && self.def.login.is_some()
+                && page == 0
+            {
+                reauthed_once = true;
+                self.clear_session_cookie().await;
+                visited_urls.remove(&url);
+                continue;
             }
-            let ct = resp
-                .headers()
+            if !status.is_success() {
+                if status.is_redirection()
+                    && !reauthed_once
+                    && self.def.login.is_some()
+                    && page == 0
+                    && headers
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|loc| loc.to_ascii_lowercase().contains("login"))
+                {
+                    reauthed_once = true;
+                    self.clear_session_cookie().await;
+                    visited_urls.remove(&url);
+                    continue;
+                }
+                return Err(crate::http_status_error(
+                    &self.cfg.id,
+                    status,
+                    &headers,
+                    "Cardigann search ",
+                ));
+            }
+            let ct = headers
                 .get(reqwest::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .map(ToString::to_string);
@@ -2522,8 +2932,20 @@ impl IndexerClient for CardigannAdapter {
                 .await
                 .map_err(|e| MonarrError::Indexer {
                     indexer: self.cfg.id.clone(),
-                    message: e.to_string(),
+                    message: crate::redact_cfg_secrets(&e.to_string(), &self.cfg),
                 })?;
+
+            if page == 0 && !reauthed_once && self.def.login.is_some() {
+                let fmt_hint = Self::detect_response_format(path_spec, ct.as_deref(), &body);
+                if fmt_hint == CardigannResponseFormat::Html
+                    && self.matching_login_error(&body, &ctx).is_some()
+                {
+                    reauthed_once = true;
+                    self.clear_session_cookie().await;
+                    visited_urls.remove(&url);
+                    continue;
+                }
+            }
 
             if !seen_bodies.insert(body.clone()) && page > 0 {
                 break;
@@ -2566,6 +2988,7 @@ impl IndexerClient for CardigannAdapter {
                 Some(next) if !visited_urls.contains(&next) => url = next,
                 _ => break,
             }
+            page += 1;
         }
 
         Ok(all_results)
@@ -2990,5 +3413,149 @@ search:
         let huge_pat = "a".repeat(MAX_CARDIGANN_REGEX_PATTERN_BYTES + 1);
         assert!(compile_bounded_cardigann_regex(&huge_pat).is_none());
         assert!(cardigann_regex_cache_len() <= MAX_CARDIGANN_REGEX_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn idx03_deeply_nested_html_and_xml_fail_safely_without_stack_overflow() {
+        let deep_html = "<div>".repeat(100_000);
+        let started = std::time::Instant::now();
+        assert!(parse_html_tree_checked(&deep_html, "evil-html").is_err());
+        let _ = parse_html_tree(&deep_html);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        let deep_xml = format!("{}{}", "<a>".repeat(10_000), "</a>".repeat(10_000));
+        let started_xml = std::time::Instant::now();
+        assert!(parse_xml_nodes_checked(&deep_xml, "evil-xml").is_err());
+        let _ = parse_xml_nodes(&deep_xml);
+        assert!(started_xml.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn idx19_selector_contains_spaces_urldecode_and_nested_if() {
+        let doc = parse_html_tree(r#"<div class="row"><span>Foo Bar</span><span>Baz</span></div>"#);
+        let hits = select_nodes(&doc, r#"div.row > span:contains("Foo Bar")"#);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].text_content(), "Foo Bar");
+
+        let filters = vec![CardigannFilter {
+            name: "urldecode".into(),
+            args: None,
+        }];
+        let decoded = apply_filters("a=1%202&b=&c=3%2F4", &filters, &TemplateContext::default());
+        assert_eq!(decoded, "a=1 2&b=&c=3/4");
+
+        let mut ctx = TemplateContext::default();
+        ctx.config.insert("a".into(), "1".into());
+        ctx.config.insert("b".into(), "".into());
+        let rendered = render_template(
+            "{{ if .Config.a }}{{ if .Config.b }}inner-then{{ else }}inner-else{{ end }}{{ else }}outer-else{{ end }}",
+            &ctx,
+        );
+        assert_eq!(rendered, "inner-else");
+    }
+
+    #[tokio::test]
+    async fn idx13_download_auth_headers_login_error_and_reauth() {
+        let yaml = r#"
+id: card-login-err
+name: Card Login Err
+links:
+  - https://example.org/
+login:
+  path: login.php
+  method: post
+  inputs:
+    username: "{{ .Config.username }}"
+  error:
+    - selector: div.login-error
+      message:
+        selector: div.login-error
+download:
+  headers:
+    X-Key:
+      - "{{ .Config.apikey }}"
+search:
+  paths:
+    - path: search
+  rows:
+    selector: div.item
+  fields:
+    title:
+      selector: a.title
+    download:
+      selector: a.dl
+      attribute: href
+"#;
+        let def = parse_cardigann_yaml(yaml).unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let login_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lh = Arc::clone(&login_hits);
+        let sh = Arc::clone(&hits);
+        let app = Router::new()
+            .route(
+                "/login.php",
+                post(move || {
+                    let c = lh.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async move {
+                        if c == 0 {
+                            (StatusCode::OK, [("set-cookie", "s=bad")], r#"<div class="login-error">Invalid password</div>"#)
+                        } else {
+                            (StatusCode::OK, [("set-cookie", "s=good")], "ok")
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/search",
+                get(move |headers: HeaderMap| {
+                    let sc = sh.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async move {
+                        let ck = headers
+                            .get("cookie")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if sc == 0 || !ck.contains("s=good") {
+                            (StatusCode::UNAUTHORIZED, "expired")
+                        } else {
+                            (StatusCode::OK, r#"<div class="item"><a class="title">Item1</a><a class="dl" href="/dl/1">dl</a></div>"#)
+                        }
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = IndexerConfig {
+            id: "card-login-err".into(),
+            name: "Card Login Err".into(),
+            url: base,
+            api_key: Some(SecretString::new("my-api-key-123")),
+            api_user: Some(SecretString::new("alice")),
+            ..Default::default()
+        };
+        let adapter =
+            CardigannAdapter::new(cfg, def, Client::builder().no_proxy().build().unwrap());
+        let dl_headers = adapter.download_auth_headers();
+        assert!(dl_headers
+            .iter()
+            .any(|(k, v)| k == "X-Key" && v.expose_secret() == "my-api-key-123"));
+
+        // Attempt 1 hits login.error selector -> fails closed!
+        let err = adapter.search(&SearchQuery::default()).await.unwrap_err();
+        assert!(err.to_string().contains("Invalid password"), "got: {err}");
+
+        // Set expired cookie; search gets 401, clears cookie, re-logins once, succeeds!
+        *adapter
+            .session_cookie
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(SecretString::new("s=stale"));
+        let items = adapter.search(&SearchQuery::default()).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(login_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        srv.abort();
     }
 }

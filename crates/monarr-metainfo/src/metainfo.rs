@@ -370,6 +370,11 @@ impl TorrentMetainfo {
 
         let meta_version = info.dict_get("meta version").and_then(BencodeValue::as_int);
         let has_v2 = meta_version == Some(2) || info.dict_get("file tree").is_some();
+        if has_v2 && info.dict_get("file tree").is_none() {
+            return Err(MonarrError::Parse(
+                "BEP-52 torrent info missing 'file tree'".into(),
+            ));
+        }
         let info_hash_v2: Option<[u8; 32]> = if has_v2 {
             Some(Sha256::digest(raw_info).into())
         } else {
@@ -403,7 +408,11 @@ impl TorrentMetainfo {
         }
 
         let mut pieces_v1 = Vec::new();
-        if let Some(raw_pieces) = info.dict_get("pieces").and_then(BencodeValue::as_bytes) {
+        let has_pieces_key = info.dict_get("pieces").is_some();
+        if let Some(pieces_val) = info.dict_get("pieces") {
+            let raw_pieces = pieces_val.as_bytes().ok_or_else(|| {
+                MonarrError::Parse("torrent 'pieces' must be a byte string".into())
+            })?;
             if raw_pieces.len() % 20 != 0 {
                 return Err(MonarrError::Parse(
                     "torrent 'pieces' length is not a multiple of 20".into(),
@@ -423,10 +432,12 @@ impl TorrentMetainfo {
             }
         }
 
-        let protocol_version = match (has_v2, !pieces_v1.is_empty()) {
+        let has_v1_files = info.dict_get("files").is_some();
+        let has_v1_length = info.dict_get("length").is_some();
+        let protocol_version = match (has_v2, has_v1_files || has_v1_length || has_pieces_key) {
             (true, true) => TorrentVersion::Hybrid,
             (true, false) => TorrentVersion::V2,
-            _ => TorrentVersion::V1,
+            (false, _) => TorrentVersion::V1,
         };
 
         if protocol_version == TorrentVersion::V2 {
@@ -441,19 +452,21 @@ impl TorrentMetainfo {
             parse_v2_file_tree(file_tree, Path::new(""), 0, &mut v2_files)?;
         }
 
-        let (mut files, is_single_file) = if let Some(list) =
-            info.dict_get("files").and_then(BencodeValue::as_list)
-        {
+        let (files, is_single_file) = if let Some(files_val) = info.dict_get("files") {
+            let list = files_val
+                .as_list()
+                .ok_or_else(|| MonarrError::Parse("torrent 'files' must be a list".into()))?;
             if list.len() > MAX_TORRENT_FILES {
                 return Err(MonarrError::Parse(format!(
                     "torrent file count {} exceeds maximum of {MAX_TORRENT_FILES}",
                     list.len()
                 )));
             }
-            let v2_roots: HashMap<&Path, [u8; 32]> = v2_files
+            let v2_map: HashMap<&Path, (u64, Option<[u8; 32]>)> = v2_files
                 .iter()
-                .filter_map(|vf| vf.pieces_root.map(|r| (vf.relative_path.as_path(), r)))
+                .map(|vf| (vf.relative_path.as_path(), (vf.length, vf.pieces_root)))
                 .collect();
+            let mut matched_v2 = 0usize;
             let mut out = Vec::with_capacity(list.len());
             for entry in list {
                 let length = entry
@@ -484,7 +497,35 @@ impl TorrentMetainfo {
                     validate_path_component(seg, "file path")?;
                     rel.push(seg);
                 }
-                let pieces_root = v2_roots.get(rel.as_path()).copied();
+                let pieces_root = if has_v2 {
+                    if is_padding {
+                        if v2_map.contains_key(rel.as_path()) {
+                            return Err(MonarrError::Policy(format!(
+                                "hybrid torrent BEP-47 padding path '{}' collides with BEP-52 file tree",
+                                rel.display()
+                            )));
+                        }
+                        None
+                    } else {
+                        let (v2_len, v2_root) =
+                            v2_map.get(rel.as_path()).copied().ok_or_else(|| {
+                                MonarrError::Policy(format!(
+                                    "hybrid torrent V1 file '{}' missing from BEP-52 file tree",
+                                    rel.display()
+                                ))
+                            })?;
+                        if v2_len != length {
+                            return Err(MonarrError::Policy(format!(
+                                "hybrid torrent file length mismatch for '{}': V1={length}, V2={v2_len}",
+                                rel.display()
+                            )));
+                        }
+                        matched_v2 += 1;
+                        v2_root
+                    }
+                } else {
+                    None
+                };
                 out.push(MetainfoFile {
                     relative_path: rel,
                     length,
@@ -492,27 +533,65 @@ impl TorrentMetainfo {
                     is_padding,
                 });
             }
+            validate_unique_content_paths(&out)?;
+            if has_v2 && matched_v2 != v2_map.len() {
+                return Err(MonarrError::Policy(
+                    "hybrid torrent BEP-52 file tree contains extra entries missing from V1 'files'"
+                        .into(),
+                ));
+            }
             (out, false)
-        } else if !v2_files.is_empty() {
-            let single = v2_files.len() == 1
-                && v2_files[0].relative_path.components().count() == 1
-                && v2_files[0].relative_path.to_string_lossy() == name;
-            (v2_files, single)
-        } else {
-            let length = info
-                .dict_get("length")
-                .and_then(BencodeValue::as_int)
+        } else if let Some(length_val) = info.dict_get("length") {
+            let length = length_val
+                .as_int()
                 .and_then(|v| u64::try_from(v).ok())
                 .ok_or_else(|| MonarrError::Parse("single-file torrent missing 'length'".into()))?;
+            let pieces_root = if has_v2 {
+                if v2_files.len() != 1
+                    || v2_files[0].relative_path.components().count() != 1
+                    || v2_files[0].relative_path.as_os_str() != name.as_str()
+                {
+                    return Err(MonarrError::Policy(
+                        "hybrid single-file torrent BEP-52 file tree does not match V1 'name'"
+                            .into(),
+                    ));
+                }
+                if v2_files[0].length != length {
+                    return Err(MonarrError::Policy(format!(
+                        "hybrid single-file torrent length mismatch: V1={length}, V2={}",
+                        v2_files[0].length
+                    )));
+                }
+                v2_files[0].pieces_root
+            } else {
+                None
+            };
             (
                 vec![MetainfoFile {
                     relative_path: PathBuf::from(&name),
                     length,
-                    pieces_root: None,
+                    pieces_root,
                     is_padding: false,
                 }],
                 true,
             )
+        } else if !has_v2 {
+            return Err(MonarrError::Parse(
+                "single-file torrent missing 'length'".into(),
+            ));
+        } else if protocol_version == TorrentVersion::Hybrid {
+            return Err(MonarrError::Parse(
+                "hybrid torrent missing V1 'files' or 'length'".into(),
+            ));
+        } else if v2_files.is_empty() {
+            return Err(MonarrError::Parse(
+                "BEP-52 torrent 'file tree' contains no files".into(),
+            ));
+        } else {
+            let single = v2_files.len() == 1
+                && v2_files[0].relative_path.components().count() == 1
+                && v2_files[0].relative_path.to_string_lossy() == name;
+            (v2_files, single)
         };
 
         if files.len() > MAX_TORRENT_FILES {
@@ -530,7 +609,10 @@ impl TorrentMetainfo {
                 .ok_or_else(|| MonarrError::Parse("torrent total size overflows u64".into()))?;
         }
 
-        if !pieces_v1.is_empty() {
+        if protocol_version != TorrentVersion::V2 {
+            if !has_pieces_key {
+                return Err(MonarrError::Parse("torrent info missing 'pieces'".into()));
+            }
             let expected_v1 = total_size.div_ceil(piece_length);
             if pieces_v1.len() as u64 != expected_v1 {
                 return Err(MonarrError::Parse(format!(
@@ -544,7 +626,8 @@ impl TorrentMetainfo {
                     pieces_v1.len()
                 )));
             }
-        } else if protocol_version == TorrentVersion::V2 {
+        }
+        if has_v2 {
             let mut v2_pieces: u64 = 0;
             for f in &files {
                 if !f.is_padding && f.length > 0 {
@@ -557,6 +640,15 @@ impl TorrentMetainfo {
                             "torrent piece count exceeds maximum of {MAX_TORRENT_PIECES}"
                         )));
                     }
+                }
+            }
+            for f in &files {
+                if !f.is_padding && f.length > 0 && f.pieces_root.is_none() {
+                    return Err(MonarrError::Parse(format!(
+                        "BEP-52 file '{}' with length {} missing 'pieces root' in info['file tree']",
+                        f.relative_path.display(),
+                        f.length
+                    )));
                 }
             }
         }
@@ -600,13 +692,6 @@ impl TorrentMetainfo {
                     }
                 }
                 piece_layers.insert(key_root, hashes);
-            }
-        }
-
-        // Attach pieces_root for single-file v2 if file tree had it
-        if is_single_file && files.len() == 1 && files[0].pieces_root.is_none() {
-            if let Some(root_entry) = piece_layers.keys().next().copied() {
-                files[0].pieces_root = Some(root_entry);
             }
         }
 
@@ -796,7 +881,14 @@ impl TorrentMetainfo {
                     let stem = Path::new(&self.name)
                         .file_stem()
                         .and_then(|s| s.to_str())
-                        .filter(|s| !s.is_empty() && *s != self.name)
+                        .map(str::trim)
+                        .filter(|s| {
+                            !s.is_empty()
+                                && *s != self.name
+                                && !s.starts_with('.')
+                                && !s.ends_with('.')
+                                && validate_path_component(s, "subfolder_stem").is_ok()
+                        })
                         .unwrap_or(&self.name);
                     save_root.join(stem)
                 }
@@ -873,6 +965,11 @@ impl TorrentMetainfo {
         }
         let total = self.pieces_v1.len();
         if total == 0 {
+            if self.total_size > 0 {
+                return Err(MonarrError::Parse(
+                    "torrent has non-zero total_size but empty v1 'pieces'".into(),
+                ));
+            }
             return Ok((0, 0));
         }
 
@@ -1839,5 +1936,412 @@ mod tests {
         forbidden.insert(b"info".to_vec(), None);
         let err = rewrite_torrent_preserving_raw_info(&original, &forbidden).unwrap_err();
         assert!(matches!(err, MonarrError::Policy(_)));
+    }
+
+    #[test]
+    fn meta01_subfolder_layout_prevents_traversal_and_dot_stems() {
+        let save_root = Path::new("/data/dl");
+        for risky_name in [
+            "...mkv",
+            "..mkv",
+            ".. .mkv",
+            ". .mkv",
+            ".hidden.mkv",
+            "foo..mkv",
+        ] {
+            let raw = encode_single_file_torrent(risky_name.as_bytes());
+            let meta = TorrentMetainfo::from_bytes(&raw).unwrap();
+            let resolved =
+                meta.resolved_file_paths_with_layout(save_root, TransferContentLayout::Subfolder);
+            assert_eq!(resolved.len(), 1, "expected 1 path for {risky_name:?}");
+            let (path, _) = &resolved[0];
+            assert!(
+                path.starts_with(save_root) && path != save_root,
+                "path {} escaped save_root for {risky_name:?}",
+                path.display()
+            );
+            assert!(
+                !path
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir | Component::CurDir)),
+                "path {} contains traversal component for {risky_name:?}",
+                path.display()
+            );
+            let rel = path.strip_prefix(save_root).unwrap();
+            let mut comps = rel.components();
+            let folder = comps.next().unwrap().as_os_str().to_str().unwrap();
+            assert_eq!(
+                folder, risky_name,
+                "unsafe stem must fall back to validated torrent name for {risky_name:?}"
+            );
+        }
+
+        // Positive control: normal single-file torrent still uses its stem as subfolder.
+        let raw_ok = encode_single_file_torrent(b"Movie.2026.mkv");
+        let meta_ok = TorrentMetainfo::from_bytes(&raw_ok).unwrap();
+        assert_eq!(
+            meta_ok.resolved_file_paths_with_layout(save_root, TransferContentLayout::Subfolder),
+            vec![(save_root.join("Movie.2026").join("Movie.2026.mkv"), 1024)]
+        );
+    }
+
+    #[test]
+    fn meta02_rejects_empty_v1_pieces_hybrid_mismatch_and_missing_v2_pieces_root() {
+        let make_v2_leaf = |len: i64, pr: Option<[u8; 32]>| {
+            let mut leaf = BTreeMap::new();
+            leaf.insert(b"length".to_vec(), BencodeValue::Int(len));
+            if let Some(root) = pr {
+                leaf.insert(b"pieces root".to_vec(), BencodeValue::Bytes(root.to_vec()));
+            }
+            let mut node = BTreeMap::new();
+            node.insert(b"".to_vec(), BencodeValue::Dict(leaf));
+            BencodeValue::Dict(node)
+        };
+        let make_v1_file = |parts: &[&[u8]], len: i64, attr: Option<&str>| {
+            let mut fd = BTreeMap::new();
+            fd.insert(b"length".to_vec(), BencodeValue::Int(len));
+            fd.insert(
+                b"path".to_vec(),
+                BencodeValue::List(
+                    parts
+                        .iter()
+                        .map(|p| BencodeValue::Bytes(p.to_vec()))
+                        .collect(),
+                ),
+            );
+            if let Some(a) = attr {
+                fd.insert(b"attr".to_vec(), BencodeValue::Bytes(a.as_bytes().to_vec()));
+            }
+            BencodeValue::Dict(fd)
+        };
+
+        // (a) V1 torrent with total_size > 0 and empty / missing / non-bytes `pieces` rejected.
+        for pieces_opt in [
+            Some(BencodeValue::Bytes(Vec::new())),
+            None,
+            Some(BencodeValue::Int(0)),
+        ] {
+            let mut info = BTreeMap::new();
+            info.insert(b"name".to_vec(), BencodeValue::Bytes(b"empty.bin".to_vec()));
+            info.insert(b"length".to_vec(), BencodeValue::Int(100));
+            info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+            if let Some(p) = pieces_opt {
+                info.insert(b"pieces".to_vec(), p);
+            }
+            let root = BTreeMap::from([(b"info".to_vec(), BencodeValue::Dict(info))]);
+            assert!(TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode()).is_err());
+        }
+
+        // Directly-constructed V1 struct with total_size > 0 and empty pieces_v1 must not return Ok((0, 0)).
+        let forged = TorrentMetainfo {
+            info_hash_v1: [0u8; 20],
+            info_hash_v1_hex: "00".repeat(20),
+            info_hash_v2_hex: None,
+            protocol_version: TorrentVersion::V1,
+            info_hash_v2: None,
+            piece_layers: BTreeMap::new(),
+            name: "forged.bin".to_string(),
+            piece_length: 16384,
+            pieces_v1: Vec::new(),
+            files: vec![MetainfoFile {
+                relative_path: PathBuf::from("forged.bin"),
+                length: 100,
+                pieces_root: None,
+                is_padding: false,
+            }],
+            total_size: 100,
+            is_single_file: true,
+            is_private: true,
+            announce: None,
+            announce_list: Vec::new(),
+            url_list: Vec::new(),
+            source: None,
+            comment: None,
+            created_by: None,
+        };
+        assert!(forged
+            .verify_pieces_against_paths(&[PathBuf::from("/nonexistent")])
+            .is_err());
+
+        let pr_a = [0x11u8; 32];
+        let pr_b = [0x22u8; 32];
+
+        // (b1) Hybrid multi-file length mismatch rejected.
+        {
+            let info = BTreeMap::from([
+                (b"name".to_vec(), BencodeValue::Bytes(b"Hyb".to_vec())),
+                (b"meta version".to_vec(), BencodeValue::Int(2)),
+                (b"piece length".to_vec(), BencodeValue::Int(16384)),
+                (b"pieces".to_vec(), BencodeValue::Bytes(vec![0u8; 20])),
+                (
+                    b"files".to_vec(),
+                    BencodeValue::List(vec![make_v1_file(&[b"a.bin"], 100, None)]),
+                ),
+                (
+                    b"file tree".to_vec(),
+                    BencodeValue::Dict(BTreeMap::from([(
+                        b"a.bin".to_vec(),
+                        make_v2_leaf(101, Some(pr_a)),
+                    )])),
+                ),
+            ]);
+            let root = BTreeMap::from([(b"info".to_vec(), BencodeValue::Dict(info))]);
+            assert!(TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode()).is_err());
+        }
+
+        // (b2) Hybrid extra entry in V2 file tree rejected.
+        {
+            let info = BTreeMap::from([
+                (b"name".to_vec(), BencodeValue::Bytes(b"Hyb".to_vec())),
+                (b"meta version".to_vec(), BencodeValue::Int(2)),
+                (b"piece length".to_vec(), BencodeValue::Int(16384)),
+                (b"pieces".to_vec(), BencodeValue::Bytes(vec![0u8; 20])),
+                (
+                    b"files".to_vec(),
+                    BencodeValue::List(vec![make_v1_file(&[b"a.bin"], 100, None)]),
+                ),
+                (
+                    b"file tree".to_vec(),
+                    BencodeValue::Dict(BTreeMap::from([
+                        (b"a.bin".to_vec(), make_v2_leaf(100, Some(pr_a))),
+                        (b"extra.bin".to_vec(), make_v2_leaf(50, Some(pr_b))),
+                    ])),
+                ),
+            ]);
+            let root = BTreeMap::from([(b"info".to_vec(), BencodeValue::Dict(info))]);
+            assert!(TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode()).is_err());
+        }
+
+        // (b3) Hybrid V1 file missing from V2 file tree rejected.
+        {
+            let info = BTreeMap::from([
+                (b"name".to_vec(), BencodeValue::Bytes(b"Hyb".to_vec())),
+                (b"meta version".to_vec(), BencodeValue::Int(2)),
+                (b"piece length".to_vec(), BencodeValue::Int(16384)),
+                (b"pieces".to_vec(), BencodeValue::Bytes(vec![0u8; 20])),
+                (
+                    b"files".to_vec(),
+                    BencodeValue::List(vec![
+                        make_v1_file(&[b"a.bin"], 100, None),
+                        make_v1_file(&[b"b.bin"], 50, None),
+                    ]),
+                ),
+                (
+                    b"file tree".to_vec(),
+                    BencodeValue::Dict(BTreeMap::from([(
+                        b"a.bin".to_vec(),
+                        make_v2_leaf(100, Some(pr_a)),
+                    )])),
+                ),
+            ]);
+            let root = BTreeMap::from([(b"info".to_vec(), BencodeValue::Dict(info))]);
+            assert!(TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode()).is_err());
+        }
+
+        // (b4) Hybrid BEP-47 padding path colliding with V2 file tree rejected.
+        {
+            let pad_tree = BTreeMap::from([(b"16284".to_vec(), make_v2_leaf(16284, Some(pr_b)))]);
+            let info = BTreeMap::from([
+                (b"name".to_vec(), BencodeValue::Bytes(b"Hyb".to_vec())),
+                (b"meta version".to_vec(), BencodeValue::Int(2)),
+                (b"piece length".to_vec(), BencodeValue::Int(16384)),
+                (b"pieces".to_vec(), BencodeValue::Bytes(vec![0u8; 20])),
+                (
+                    b"files".to_vec(),
+                    BencodeValue::List(vec![
+                        make_v1_file(&[b"a.bin"], 100, None),
+                        make_v1_file(&[b".pad", b"16284"], 16284, Some("p")),
+                    ]),
+                ),
+                (
+                    b"file tree".to_vec(),
+                    BencodeValue::Dict(BTreeMap::from([
+                        (b"a.bin".to_vec(), make_v2_leaf(100, Some(pr_a))),
+                        (b".pad".to_vec(), BencodeValue::Dict(pad_tree)),
+                    ])),
+                ),
+            ]);
+            let root = BTreeMap::from([(b"info".to_vec(), BencodeValue::Dict(info))]);
+            assert!(TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode()).is_err());
+        }
+
+        // (b5) Hybrid with `files` + `file tree` + empty `pieces` rejected (not downgraded to V2).
+        {
+            let info = BTreeMap::from([
+                (b"name".to_vec(), BencodeValue::Bytes(b"Hyb".to_vec())),
+                (b"meta version".to_vec(), BencodeValue::Int(2)),
+                (b"piece length".to_vec(), BencodeValue::Int(16384)),
+                (b"pieces".to_vec(), BencodeValue::Bytes(Vec::new())),
+                (
+                    b"files".to_vec(),
+                    BencodeValue::List(vec![make_v1_file(&[b"a.bin"], 100, None)]),
+                ),
+                (
+                    b"file tree".to_vec(),
+                    BencodeValue::Dict(BTreeMap::from([(
+                        b"a.bin".to_vec(),
+                        make_v2_leaf(100, Some(pr_a)),
+                    )])),
+                ),
+            ]);
+            let root = BTreeMap::from([(b"info".to_vec(), BencodeValue::Dict(info))]);
+            assert!(TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode()).is_err());
+        }
+
+        // (b6) Hybrid single-file length mismatch and name mismatch rejected.
+        for (v2_name, v2_len) in [(b"a.bin".as_slice(), 101i64), (b"other.bin", 100i64)] {
+            let info = BTreeMap::from([
+                (b"name".to_vec(), BencodeValue::Bytes(b"a.bin".to_vec())),
+                (b"length".to_vec(), BencodeValue::Int(100)),
+                (b"meta version".to_vec(), BencodeValue::Int(2)),
+                (b"piece length".to_vec(), BencodeValue::Int(16384)),
+                (b"pieces".to_vec(), BencodeValue::Bytes(vec![0u8; 20])),
+                (
+                    b"file tree".to_vec(),
+                    BencodeValue::Dict(BTreeMap::from([(
+                        v2_name.to_vec(),
+                        make_v2_leaf(v2_len, Some(pr_a)),
+                    )])),
+                ),
+            ]);
+            let root = BTreeMap::from([(b"info".to_vec(), BencodeValue::Dict(info))]);
+            assert!(TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode()).is_err());
+        }
+
+        // (b7) Valid Hybrid with BEP-47 padding omitted from `file tree` succeeds.
+        {
+            let info = BTreeMap::from([
+                (b"name".to_vec(), BencodeValue::Bytes(b"HybOk".to_vec())),
+                (b"meta version".to_vec(), BencodeValue::Int(2)),
+                (b"piece length".to_vec(), BencodeValue::Int(16384)),
+                (b"pieces".to_vec(), BencodeValue::Bytes(vec![0u8; 20])),
+                (
+                    b"files".to_vec(),
+                    BencodeValue::List(vec![
+                        make_v1_file(&[b"a.bin"], 100, None),
+                        make_v1_file(&[b".pad", b"16284"], 16284, Some("p")),
+                    ]),
+                ),
+                (
+                    b"file tree".to_vec(),
+                    BencodeValue::Dict(BTreeMap::from([(
+                        b"a.bin".to_vec(),
+                        make_v2_leaf(100, Some(pr_a)),
+                    )])),
+                ),
+            ]);
+            let root = BTreeMap::from([(b"info".to_vec(), BencodeValue::Dict(info))]);
+            let parsed = TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+            assert_eq!(parsed.protocol_version, TorrentVersion::Hybrid);
+            assert_eq!(parsed.files.len(), 2);
+            assert_eq!(parsed.files[0].pieces_root, Some(pr_a));
+            assert!(parsed.files[1].is_padding);
+        }
+
+        // (c) V2 torrent omitting `pieces root` inside `info["file tree"]` rejected even if
+        //     top-level `piece layers` carries a valid Merkle root.
+        {
+            let data = vec![0x44u8; 32 * 1024];
+            let p0 = compute_piece_merkle_root(&data[..16384], 16384);
+            let p1 = compute_piece_merkle_root(&data[16384..], 16384);
+            let root_hash = compute_file_merkle_root(&[p0, p1], 16384);
+            let mut layer_bytes = Vec::with_capacity(64);
+            layer_bytes.extend_from_slice(&p0);
+            layer_bytes.extend_from_slice(&p1);
+
+            let info = BTreeMap::from([
+                (b"name".to_vec(), BencodeValue::Bytes(b"v2.bin".to_vec())),
+                (b"meta version".to_vec(), BencodeValue::Int(2)),
+                (b"piece length".to_vec(), BencodeValue::Int(16384)),
+                (
+                    b"file tree".to_vec(),
+                    BencodeValue::Dict(BTreeMap::from([(
+                        b"v2.bin".to_vec(),
+                        make_v2_leaf(data.len() as i64, None),
+                    )])),
+                ),
+            ]);
+            let root = BTreeMap::from([
+                (b"info".to_vec(), BencodeValue::Dict(info)),
+                (
+                    b"piece layers".to_vec(),
+                    BencodeValue::Dict(BTreeMap::from([(
+                        root_hash.to_vec(),
+                        BencodeValue::Bytes(layer_bytes),
+                    )])),
+                ),
+            ]);
+            assert!(TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode()).is_err());
+        }
+
+        // (c2) Multi-file V2 missing `pieces root` on non-empty file rejected; missing `file tree` rejected.
+        {
+            let info = BTreeMap::from([
+                (b"name".to_vec(), BencodeValue::Bytes(b"v2m".to_vec())),
+                (b"meta version".to_vec(), BencodeValue::Int(2)),
+                (b"piece length".to_vec(), BencodeValue::Int(16384)),
+                (
+                    b"file tree".to_vec(),
+                    BencodeValue::Dict(BTreeMap::from([
+                        (b"a.bin".to_vec(), make_v2_leaf(100, Some(pr_a))),
+                        (b"b.bin".to_vec(), make_v2_leaf(100, None)),
+                    ])),
+                ),
+            ]);
+            let root = BTreeMap::from([(b"info".to_vec(), BencodeValue::Dict(info))]);
+            assert!(TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode()).is_err());
+
+            let no_tree = BTreeMap::from([
+                (b"name".to_vec(), BencodeValue::Bytes(b"v2notree".to_vec())),
+                (b"meta version".to_vec(), BencodeValue::Int(2)),
+                (b"piece length".to_vec(), BencodeValue::Int(16384)),
+            ]);
+            let root2 = BTreeMap::from([(b"info".to_vec(), BencodeValue::Dict(no_tree))]);
+            assert!(TorrentMetainfo::from_bytes(&BencodeValue::Dict(root2).encode()).is_err());
+        }
+
+        // (c3) Pure V2 0-byte file without `pieces root` remains valid.
+        {
+            let info = BTreeMap::from([
+                (b"name".to_vec(), BencodeValue::Bytes(b"empty.bin".to_vec())),
+                (b"meta version".to_vec(), BencodeValue::Int(2)),
+                (b"piece length".to_vec(), BencodeValue::Int(16384)),
+                (
+                    b"file tree".to_vec(),
+                    BencodeValue::Dict(BTreeMap::from([(
+                        b"empty.bin".to_vec(),
+                        make_v2_leaf(0, None),
+                    )])),
+                ),
+            ]);
+            let root = BTreeMap::from([(b"info".to_vec(), BencodeValue::Dict(info))]);
+            let parsed = TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+            assert_eq!(parsed.protocol_version, TorrentVersion::V2);
+            assert_eq!(parsed.total_size, 0);
+        }
+
+        // (d) 0-byte Hybrid single-file torrent stays classified as Hybrid.
+        {
+            let info = BTreeMap::from([
+                (b"name".to_vec(), BencodeValue::Bytes(b"empty.bin".to_vec())),
+                (b"length".to_vec(), BencodeValue::Int(0)),
+                (b"meta version".to_vec(), BencodeValue::Int(2)),
+                (b"piece length".to_vec(), BencodeValue::Int(16384)),
+                (b"pieces".to_vec(), BencodeValue::Bytes(Vec::new())),
+                (
+                    b"file tree".to_vec(),
+                    BencodeValue::Dict(BTreeMap::from([(
+                        b"empty.bin".to_vec(),
+                        make_v2_leaf(0, None),
+                    )])),
+                ),
+            ]);
+            let root = BTreeMap::from([(b"info".to_vec(), BencodeValue::Dict(info))]);
+            let parsed = TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+            assert_eq!(parsed.protocol_version, TorrentVersion::Hybrid);
+            assert!(parsed.is_single_file);
+            assert_eq!(parsed.total_size, 0);
+            assert_ne!(parsed.info_hash_v1, parsed.truncated_v2_hash().unwrap());
+        }
     }
 }

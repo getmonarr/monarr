@@ -129,6 +129,154 @@ fn redact_cfg_secrets(raw: &str, cfg: &IndexerConfig) -> String {
     out
 }
 
+/// Normalize a tracker URL or bare host to a lowercase, trailing-dot-free ASCII host
+/// using WHATWG percent-decoding and UTS #46 IDNA normalization, even for non-special
+/// schemes such as `udp://`. Fails closed (`None`) on malformed percent-encoding or
+/// opaque colon-prefixed non-host forms like `https:landof.tv`.
+pub fn normalize_tracker_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let candidate_host = if let Some((_, rest)) = trimmed.split_once("://") {
+        let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        if host_port.is_empty() {
+            return None;
+        }
+        host_port
+    } else if trimmed.starts_with('[') {
+        trimmed
+            .split(['/', '\\', '?', '#'])
+            .next()
+            .unwrap_or_default()
+    } else if let Some((head, tail)) = trimmed.split_once(':') {
+        let before_delim = trimmed
+            .split(['/', '\\', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        let is_bare_host_port = !head.is_empty()
+            && !tail.contains(':')
+            && tail
+                .split(['/', '\\', '?', '#'])
+                .next()
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        if before_delim.parse::<IpAddr>().is_ok() || is_bare_host_port {
+            before_delim
+        } else {
+            return None;
+        }
+    } else {
+        trimmed
+            .split(['/', '\\', '?', '#'])
+            .next()
+            .unwrap_or_default()
+    };
+    if candidate_host.is_empty() {
+        return None;
+    }
+    let probe = if candidate_host
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_ipv6())
+    {
+        format!("http://[{candidate_host}]/")
+    } else {
+        format!("http://{candidate_host}/")
+    };
+    let parsed = url::Url::parse(&probe).ok()?;
+    let host = parsed.host_str()?;
+    // Reject leftover raw '%' (e.g. double-encoded or malformed sequences) so callers fail closed.
+    if host.contains('%') {
+        return None;
+    }
+    let clean = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    (!clean.is_empty()).then_some(clean)
+}
+
+/// Returns `true` if `host_or_url` resolves to `broadcasthe.net`, `*.broadcasthe.net`,
+/// `landof.tv`, or `*.landof.tv` (after percent-decoding and IDNA normalization).
+pub fn is_btn_domain(host_or_url: &str) -> bool {
+    let Some(host) = normalize_tracker_host(host_or_url) else {
+        return false;
+    };
+    host == "broadcasthe.net"
+        || host.ends_with(".broadcasthe.net")
+        || host == "landof.tv"
+        || host.ends_with(".landof.tv")
+}
+
+/// Returns `true` when `name` refers to BTN via a word-bounded `"btn"` token or `"broadcasthenet"`.
+pub(crate) fn is_btn_name_word(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let alnum: String = lower
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if alnum.contains("broadcasthenet") {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == "btn")
+}
+
+const MAX_RETRY_AFTER_MS: u64 = 3_600_000;
+const DEFAULT_HTTP_429_RETRY_AFTER_MS: u64 = 120_000;
+
+/// Parse an HTTP `Retry-After` header (delta-seconds or IMF-fixdate RFC 2822) into milliseconds.
+pub(crate) fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.bytes().all(|b| b.is_ascii_digit()) {
+        let secs = raw.parse::<u64>().ok()?;
+        return Some(secs.saturating_mul(1000).min(MAX_RETRY_AFTER_MS));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+        let delta_ms = (dt.with_timezone(&Utc) - Utc::now()).num_milliseconds();
+        return Some(delta_ms.max(0).min(MAX_RETRY_AFTER_MS as i64) as u64);
+    }
+    None
+}
+
+/// Build an error for a non-2xx upstream HTTP response, preserving HTTP 429 `Retry-After`.
+pub(crate) fn http_status_error(
+    indexer_id: &str,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    context: &str,
+) -> MonarrError {
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let retry_after_ms =
+            parse_retry_after_ms(headers).unwrap_or(DEFAULT_HTTP_429_RETRY_AFTER_MS);
+        return MonarrError::RateLimited { retry_after_ms };
+    }
+    MonarrError::Indexer {
+        indexer: indexer_id.to_string(),
+        message: format!("{context}HTTP {status}"),
+    }
+}
+
+/// Merge two `Cookie` header values with `"; "` so duplicates are never emitted.
+pub(crate) fn merge_cookie_headers(existing: &str, extra: &str) -> String {
+    let a = existing.trim().trim_end_matches(';').trim();
+    let b = extra.trim().trim_start_matches(';').trim();
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => a.to_string(),
+        (true, false) => b.to_string(),
+        (false, false) => format!("{a}; {b}"),
+    }
+}
+
 pub fn validate_indexer_url(raw: &str, indexer_id: &str) -> Result<url::Url> {
     validate_http_url_with_policy(raw, IpScopePolicy::AllowPrivateButBlockMetadata).map_err(|e| {
         match e {
@@ -146,6 +294,64 @@ pub fn validate_indexer_url(raw: &str, indexer_id: &str) -> Result<url::Url> {
             other => MonarrError::Config(format!("invalid indexer '{indexer_id}' url: {other}")),
         }
     })
+}
+
+/// Fail-closed BTN-aware indexer URL validator shared across hub registration, adapter
+/// construction, probes, and request paths.
+///
+/// - Rejects ALL `broadcasthe.net` / `*.broadcasthe.net` / `landof.tv` / `*.landof.tv` hosts
+///   on every non-`BtnJsonRpc` kind (zero HTML crawl hard red line).
+/// - Pins `BtnJsonRpc` strictly to `https://api.broadcasthe.net/` (plus exact loopback IP
+///   literals `127.0.0.1` / `[::1]` with root path and no query/fragment/userinfo for
+///   workspace mock-server tests).
+pub fn validate_indexer_url_for_kind(
+    raw: &str,
+    indexer_id: &str,
+    kind: IndexerKind,
+) -> Result<url::Url> {
+    let trimmed = raw.trim();
+    if kind == IndexerKind::BtnJsonRpc && trimmed.is_empty() {
+        return url::Url::parse("https://api.broadcasthe.net/")
+            .map_err(|e| MonarrError::Internal(format!("invalid default BTN URL: {e}")));
+    }
+    let parsed = validate_indexer_url(trimmed, indexer_id)?;
+    let Some(norm_host) = normalize_tracker_host(parsed.as_str()) else {
+        return Err(MonarrError::Policy(format!(
+            "indexer '{indexer_id}' url host failed canonical normalization"
+        )));
+    };
+    let raw_is_btn = is_btn_domain(trimmed)
+        || parsed.host_str().is_some_and(is_btn_domain)
+        || is_btn_domain(&norm_host);
+    if kind == IndexerKind::BtnJsonRpc {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(MonarrError::Policy(format!(
+                "BTN JSON-RPC indexer '{indexer_id}' must not include URL userinfo"
+            )));
+        }
+        let has_clean_root = matches!(parsed.path(), "" | "/")
+            && parsed.query().is_none()
+            && parsed.fragment().is_none();
+        let is_canonical_btn_api = parsed.scheme() == "https"
+            && norm_host == "api.broadcasthe.net"
+            && parsed.port().is_none_or(|p| p == 443)
+            && has_clean_root;
+        let is_loopback_ip = matches!(parsed.scheme(), "http" | "https")
+            && norm_host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+            && has_clean_root;
+        if !is_canonical_btn_api && !is_loopback_ip {
+            return Err(MonarrError::Policy(format!(
+                "BTN JSON-RPC indexer '{indexer_id}' must target https://api.broadcasthe.net/"
+            )));
+        }
+        return Ok(parsed);
+    }
+    if raw_is_btn {
+        return Err(MonarrError::Policy(format!(
+            "indexer '{indexer_id}' cannot target BTN domain on non-BtnJsonRpc adapter (JSON-RPC only)"
+        )));
+    }
+    Ok(parsed)
 }
 
 pub fn validate_proxy_url(raw: &str) -> std::result::Result<url::Url, String> {
@@ -242,7 +448,7 @@ impl TorznabAdapter {
         query: &SearchQuery,
         offset: Option<usize>,
     ) -> Result<String> {
-        let mut parsed = validate_indexer_url(&self.cfg.url, &self.cfg.id)?;
+        let mut parsed = validate_indexer_url_for_kind(&self.cfg.url, &self.cfg.id, self.cfg.kind)?;
 
         let t_param = if query.kind == Some(MediaKind::Tv)
             || query.tvdb_id.is_some()
@@ -255,12 +461,39 @@ impl TorznabAdapter {
             || query.imdb_id.is_some()
         {
             "movie"
+        } else if query.kind == Some(MediaKind::Music) {
+            "music"
+        } else if query.kind == Some(MediaKind::Book) {
+            "book"
         } else {
             "search"
         };
 
+        let existing_pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| {
+                !matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "t" | "apikey"
+                        | "q"
+                        | "imdbid"
+                        | "tmdbid"
+                        | "tvdbid"
+                        | "season"
+                        | "ep"
+                        | "cat"
+                        | "limit"
+                        | "offset"
+                )
+            })
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
         {
             let mut qp = parsed.query_pairs_mut();
+            qp.clear();
+            for (k, v) in existing_pairs {
+                qp.append_pair(&k, &v);
+            }
             qp.append_pair("t", t_param);
             if let Some(key) = &self.cfg.api_key {
                 if !key.is_empty() {
@@ -765,7 +998,12 @@ impl TorznabAdapter {
                         *cur_size = sz;
                     }
                 }
-                "infohash" => *cur_info_hash = Some(k_val.to_ascii_lowercase()),
+                "infohash" => {
+                    let trimmed = k_val.trim();
+                    if !trimmed.is_empty() {
+                        *cur_info_hash = Some(trimmed.to_ascii_lowercase());
+                    }
+                }
                 "imdb" | "imdbid" => {
                     let trimmed = k_val.trim();
                     let digits = trimmed.trim_start_matches("tt");
@@ -797,17 +1035,31 @@ impl TorznabAdapter {
                 }
                 "" => {}
                 "tag" => {
-                    if let Some(existing) = cur_extra.get_mut("tag") {
-                        if !k_val.is_empty() {
-                            existing.push(',');
-                            existing.push_str(&k_val);
+                    let val = k_val.trim();
+                    if !val.is_empty() && val.len() <= 4096 {
+                        if let Some(existing) = cur_extra.get_mut("tag") {
+                            if !existing.split(',').any(|t| t == val)
+                                && existing.len() + 1 + val.len() <= 4096
+                            {
+                                existing.push(',');
+                                existing.push_str(val);
+                            }
+                        } else if cur_extra.len() < 64 {
+                            cur_extra.insert("tag".into(), val.to_string());
                         }
-                    } else if !k_val.is_empty() {
-                        cur_extra.insert("tag".into(), k_val);
                     }
                 }
                 other => {
-                    cur_extra.insert(other.to_string(), k_val);
+                    let key = other.trim();
+                    let val = k_val.trim();
+                    if !key.is_empty()
+                        && key.len() <= 64
+                        && !val.is_empty()
+                        && val.len() <= 4096
+                        && cur_extra.len() < 64
+                    {
+                        cur_extra.insert(key.to_string(), val.to_string());
+                    }
                 }
             }
         }
@@ -841,6 +1093,14 @@ impl IndexerClient for TorznabAdapter {
                 },
             })?;
         if !resp.status().is_success() {
+            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(http_status_error(
+                    &self.cfg.id,
+                    resp.status(),
+                    resp.headers(),
+                    "",
+                ));
+            }
             return Err(MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
                 message: format!("HTTP {} from {}", resp.status(), redact_url_secrets(&url)),
@@ -867,30 +1127,39 @@ impl IndexerClient for TorznabAdapter {
     }
 
     async fn test_connection(&self) -> Result<String> {
-        let mut parsed = validate_indexer_url(&self.cfg.url, &self.cfg.id)?;
+        let mut parsed = validate_indexer_url_for_kind(&self.cfg.url, &self.cfg.id, self.cfg.kind)?;
+        let existing_pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| !matches!(k.to_ascii_lowercase().as_str(), "t" | "apikey"))
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
         {
             let mut qp = parsed.query_pairs_mut();
+            qp.clear();
+            for (k, v) in existing_pairs {
+                qp.append_pair(&k, &v);
+            }
             qp.append_pair("t", "caps");
             if let Some(key) = &self.cfg.api_key {
-                qp.append_pair("apikey", key.expose_secret());
+                let secret = key.expose_secret().trim();
+                if !secret.is_empty() {
+                    qp.append_pair("apikey", secret);
+                }
             }
         }
         let url = parsed.to_string();
-        let resp = proxy_ipv6::send(self.http.get(&url), self.cfg.proxy_url.as_deref())
+        let resp = gate::send_req_gated(self.http.get(&url), self.cfg.proxy_url.as_deref())
             .await
-            .map_err(|e| MonarrError::Indexer {
-                indexer: self.cfg.id.clone(),
-                message: format!(
-                    "caps check failed: {}",
-                    redact_cfg_secrets(&e.to_string(), &self.cfg)
-                ),
+            .map_err(|e| match e {
+                gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
+                gate::GateSendError::Transport(msg) => MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: format!("caps check failed: {}", redact_cfg_secrets(&msg, &self.cfg)),
+                },
             })?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(MonarrError::Indexer {
-                indexer: self.cfg.id.clone(),
-                message: format!("HTTP {status}"),
-            });
+            return Err(http_status_error(&self.cfg.id, status, resp.headers(), ""));
         }
         let body = crate::read_bounded_text(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
             .await
@@ -1237,7 +1506,7 @@ async fn probe_capabilities(cfg: &IndexerConfig, target: TorznabCapabilityTarget
         });
     }
 
-    let mut parsed = validate_indexer_url(&cfg.url, &cfg.id)?;
+    let mut parsed = validate_indexer_url_for_kind(&cfg.url, &cfg.id, cfg.kind)?;
     {
         let mut qp = parsed.query_pairs_mut();
         qp.append_pair("t", "caps");
@@ -1283,6 +1552,9 @@ async fn probe_capabilities(cfg: &IndexerConfig, target: TorznabCapabilityTarget
         })?;
         let status = resp.status();
         if !status.is_success() {
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(http_status_error(&cfg.id, status, resp.headers(), ""));
+            }
             return Err(MonarrError::Indexer {
                 indexer: cfg.id.clone(),
                 message: format!("HTTP {} from {}", status.as_u16(), redact_url_secrets(&url)),
@@ -1404,7 +1676,8 @@ impl Unit3dAdapter {
             let info_hash = attrs
                 .get("info_hash")
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_ascii_lowercase());
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
 
             let cat_name = attrs.get("category").and_then(|v| v.as_str());
             let cat_id = attrs.get("category_id").and_then(|v| v.as_u64());
@@ -1506,11 +1779,12 @@ impl IndexerClient for Unit3dAdapter {
     }
 
     async fn search(&self, query: &SearchQuery) -> Result<Vec<ReleaseCandidate>> {
-        let base = self.cfg.url.trim_end_matches('/');
+        let base_url = validate_indexer_url_for_kind(&self.cfg.url, &self.cfg.id, self.cfg.kind)?;
+        let base = base_url.as_str().trim_end_matches('/');
         let mut parsed = url::Url::parse(&format!("{base}/api/torrents/filter")).map_err(|e| {
             MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
-                message: e.to_string(),
+                message: redact_cfg_secrets(&e.to_string(), &self.cfg),
             }
         })?;
         let has_ext_id =
@@ -1577,17 +1851,19 @@ impl IndexerClient for Unit3dAdapter {
                 },
             })?;
         if !resp.status().is_success() {
-            return Err(MonarrError::Indexer {
-                indexer: self.cfg.id.clone(),
-                message: format!("HTTP {}", resp.status()),
-            });
+            return Err(http_status_error(
+                &self.cfg.id,
+                resp.status(),
+                resp.headers(),
+                "",
+            ));
         }
         let json: serde_json::Value =
             monarr_kernel::http::read_bounded_json(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
                 .await
                 .map_err(|e| MonarrError::Indexer {
                     indexer: self.cfg.id.clone(),
-                    message: e.to_string(),
+                    message: redact_cfg_secrets(&e.to_string(), &self.cfg),
                 })?;
         Ok(Self::parse_unit3d_json_with_extra(
             &self.cfg.id,
@@ -1814,11 +2090,12 @@ impl IndexerClient for GazelleAdapter {
     }
 
     async fn search(&self, query: &SearchQuery) -> Result<Vec<ReleaseCandidate>> {
-        let base = self.cfg.url.trim_end_matches('/');
+        let base_url = validate_indexer_url_for_kind(&self.cfg.url, &self.cfg.id, self.cfg.kind)?;
+        let base = base_url.as_str().trim_end_matches('/');
         let mut parsed =
             url::Url::parse(&format!("{base}/ajax.php")).map_err(|e| MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
-                message: e.to_string(),
+                message: redact_cfg_secrets(&e.to_string(), &self.cfg),
             })?;
         {
             let mut qp = parsed.query_pairs_mut();
@@ -1849,22 +2126,34 @@ impl IndexerClient for GazelleAdapter {
                 gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
                 gate::GateSendError::Transport(msg) => MonarrError::Indexer {
                     indexer: self.cfg.id.clone(),
-                    message: format!("request failed: {msg}"),
+                    message: format!("request failed: {}", redact_cfg_secrets(&msg, &self.cfg)),
                 },
             })?;
         if !resp.status().is_success() {
-            return Err(MonarrError::Indexer {
-                indexer: self.cfg.id.clone(),
-                message: format!("HTTP {}", resp.status()),
-            });
+            return Err(http_status_error(
+                &self.cfg.id,
+                resp.status(),
+                resp.headers(),
+                "",
+            ));
         }
         let json: serde_json::Value =
             monarr_kernel::http::read_bounded_json(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
                 .await
                 .map_err(|e| MonarrError::Indexer {
                     indexer: self.cfg.id.clone(),
-                    message: e.to_string(),
+                    message: redact_cfg_secrets(&e.to_string(), &self.cfg),
                 })?;
+        if json.get("status").and_then(|v| v.as_str()) != Some("success") {
+            let err_msg = json
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Gazelle API returned non-success status");
+            return Err(MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: format!("Gazelle error: {}", redact_cfg_secrets(err_msg, &self.cfg)),
+            });
+        }
         Ok(Self::parse_gazelle_json_with_categories(
             &self.cfg.id,
             &self.cfg.name,
@@ -1875,7 +2164,8 @@ impl IndexerClient for GazelleAdapter {
     }
 
     async fn test_connection(&self) -> Result<String> {
-        let base = self.cfg.url.trim_end_matches('/');
+        let base_url = validate_indexer_url_for_kind(&self.cfg.url, &self.cfg.id, self.cfg.kind)?;
+        let base = base_url.as_str().trim_end_matches('/');
         let url = format!("{base}/ajax.php?action=index");
         let mut req = self.http.get(&url);
         if let Some(key) = &self.cfg.api_key {
@@ -1884,14 +2174,41 @@ impl IndexerClient for GazelleAdapter {
         if let Some(cookie) = &self.cfg.cookie {
             req = req.header("Cookie", cookie.expose_secret());
         }
-        let resp = req.send().await.map_err(|e| MonarrError::Indexer {
-            indexer: self.cfg.id.clone(),
-            message: e.to_string(),
-        })?;
+        let resp = gate::send_req_gated(req, self.cfg.proxy_url.as_deref())
+            .await
+            .map_err(|e| match e {
+                gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
+                gate::GateSendError::Transport(msg) => MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: format!("request failed: {}", redact_cfg_secrets(&msg, &self.cfg)),
+                },
+            })?;
         if !resp.status().is_success() {
+            return Err(http_status_error(
+                &self.cfg.id,
+                resp.status(),
+                resp.headers(),
+                "",
+            ));
+        }
+        let json: serde_json::Value =
+            monarr_kernel::http::read_bounded_json(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
+                .await
+                .map_err(|e| MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: format!(
+                        "Gazelle index returned invalid JSON: {}",
+                        redact_cfg_secrets(&e.to_string(), &self.cfg)
+                    ),
+                })?;
+        if json.get("status").and_then(|v| v.as_str()) != Some("success") {
+            let err_msg = json
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Gazelle API returned non-success status");
             return Err(MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
-                message: format!("HTTP {}", resp.status()),
+                message: format!("Gazelle error: {}", redact_cfg_secrets(err_msg, &self.cfg)),
             });
         }
         Ok("gazelle index ok".to_string())
@@ -1911,16 +2228,10 @@ fn hourly_quota_view(budget: &PersistentHourlyQuotaBudget) -> telemetry::HourlyQ
 }
 
 fn is_btn_indexer_config(cfg: &IndexerConfig, meta_impl: Option<&str>) -> bool {
-    let url_low = cfg.url.to_ascii_lowercase();
-    let name_low = cfg.name.to_ascii_lowercase();
-    let impl_low = meta_impl.map(str::to_ascii_lowercase).unwrap_or_default();
     cfg.kind == IndexerKind::BtnJsonRpc
-        || name_low.contains("broadcasthenet")
-        || name_low.contains("btn")
-        || impl_low.contains("broadcasthenet")
-        || impl_low.contains("btn")
-        || url_low.contains("broadcasthe.net")
-        || url_low.contains("landof.tv")
+        || is_btn_name_word(&cfg.name)
+        || meta_impl.is_some_and(is_btn_name_word)
+        || is_btn_domain(&cfg.url)
 }
 
 /// Private providers never inherit a shared route. A per-provider proxy
@@ -2393,6 +2704,7 @@ impl IndexerHub {
     }
 
     fn validate_definition(cfg: &IndexerConfig) -> Result<()> {
+        let is_cardigann = cfg.extra_params.contains_key("cardigann_yaml");
         if let Some(yaml) = cfg.extra_params.get("cardigann_yaml") {
             cardigann::parse_cardigann_yaml(yaml).map_err(|_| {
                 MonarrError::Config(format!(
@@ -2400,6 +2712,11 @@ impl IndexerHub {
                     cfg.id
                 ))
             })?;
+        }
+        if is_cardigann && !cfg.url.trim().is_empty() {
+            validate_indexer_url_for_kind(&cfg.url, &cfg.id, IndexerKind::Torznab)?;
+        } else if cfg.kind == IndexerKind::BtnJsonRpc || !cfg.url.trim().is_empty() {
+            validate_indexer_url_for_kind(&cfg.url, &cfg.id, cfg.kind)?;
         }
         Ok(())
     }
@@ -2920,91 +3237,105 @@ impl IndexerHub {
         let mut btn_rpc: Option<Arc<btn_rpc::BtnJsonRpcClient>> = None;
         let mut client_enforces_quota = false;
         let mut filter_language = None;
-        let client: Arc<dyn IndexerClient> =
-            if cfg.proxy_url.as_ref().is_some_and(|p| !p.trim().is_empty())
-                && custom_proxy_http.is_none()
-            {
-                Arc::new(UnavailableProvider(
+        let url_policy_err: Option<&'static str> = if definition.is_some()
+            && !cfg.url.trim().is_empty()
+            && validate_indexer_url_for_kind(&cfg.url, &cfg.id, IndexerKind::Torznab).is_err()
+        {
+            Some("Cardigann indexer URL blocked by policy (BTN requires JSON-RPC only)")
+        } else if definition.is_none()
+            && (cfg.kind == IndexerKind::BtnJsonRpc || !cfg.url.trim().is_empty())
+            && validate_indexer_url_for_kind(&cfg.url, &cfg.id, cfg.kind).is_err()
+        {
+            Some("indexer URL blocked by BTN/endpoint policy")
+        } else {
+            None
+        };
+        let client: Arc<dyn IndexerClient> = if let Some(msg) = url_policy_err {
+            Arc::new(PolicyUnavailableProvider(cfg.id.clone(), msg))
+        } else if cfg.proxy_url.as_ref().is_some_and(|p| !p.trim().is_empty())
+            && custom_proxy_http.is_none()
+        {
+            Arc::new(UnavailableProvider(
+                cfg.id.clone(),
+                "required indexer proxy is unavailable",
+            ))
+        } else if let Some(definition) = definition {
+            match definition {
+                Ok(def) => {
+                    filter_language = def.language.clone();
+                    Arc::new(cardigann::CardigannAdapter::new(
+                        cfg.clone(),
+                        def,
+                        active_http.clone(),
+                    ))
+                }
+                Err(_) => Arc::new(UnavailableProvider(
                     cfg.id.clone(),
-                    "required indexer proxy is unavailable",
-                ))
-            } else if let Some(definition) = definition {
-                match definition {
-                    Ok(def) => {
-                        filter_language = def.language.clone();
-                        Arc::new(cardigann::CardigannAdapter::new(
-                            cfg.clone(),
-                            def,
+                    "invalid Cardigann definition",
+                )),
+            }
+        } else {
+            // An explicit provider language is local metadata. Do not
+            // infer it from the release language or the provider URL.
+            filter_language = cfg.extra_params.get("indexer_language").cloned();
+            match cfg.kind {
+                IndexerKind::Torznab | IndexerKind::Newznab => {
+                    Arc::new(TorznabAdapter::new(cfg.clone(), active_http.clone()))
+                }
+                IndexerKind::Unit3d => {
+                    Arc::new(Unit3dAdapter::new(cfg.clone(), active_http.clone()))
+                }
+                IndexerKind::Gazelle => {
+                    Arc::new(GazelleAdapter::new(cfg.clone(), active_http.clone()))
+                }
+                IndexerKind::BtnJsonRpc => {
+                    let gate_core = Arc::new(gate::ProviderGateCore {
+                        indexer_id: cfg.id.clone(),
+                        bucket: bucket.clone(),
+                        breaker: breaker.clone(),
+                        quota: Arc::clone(&quota),
+                        arbiter: Arc::clone(&arbiter),
+                        client_enforces_quota: true,
+                        clock: Arc::clone(clock),
+                    });
+                    let c = Arc::new(
+                        btn_rpc::BtnJsonRpcClient::from_parts_with_budget(
+                            &cfg,
                             active_http.clone(),
-                        ))
-                    }
-                    Err(_) => Arc::new(UnavailableProvider(
-                        cfg.id.clone(),
-                        "invalid Cardigann definition",
-                    )),
+                            Arc::clone(&quota),
+                        )
+                        .with_gate(gate_core),
+                    );
+                    btn_rpc = Some(Arc::clone(&c));
+                    client_enforces_quota = true;
+                    c
                 }
-            } else {
-                // An explicit provider language is local metadata. Do not
-                // infer it from the release language or the provider URL.
-                filter_language = cfg.extra_params.get("indexer_language").cloned();
-                match cfg.kind {
-                    IndexerKind::Torznab | IndexerKind::Newznab => {
-                        Arc::new(TorznabAdapter::new(cfg.clone(), active_http.clone()))
-                    }
-                    IndexerKind::Unit3d => {
-                        Arc::new(Unit3dAdapter::new(cfg.clone(), active_http.clone()))
-                    }
-                    IndexerKind::Gazelle => {
-                        Arc::new(GazelleAdapter::new(cfg.clone(), active_http.clone()))
-                    }
-                    IndexerKind::BtnJsonRpc => {
-                        let gate_core = Arc::new(gate::ProviderGateCore {
-                            indexer_id: cfg.id.clone(),
-                            bucket: bucket.clone(),
-                            breaker: breaker.clone(),
-                            quota: Arc::clone(&quota),
-                            arbiter: Arc::clone(&arbiter),
-                            client_enforces_quota: true,
-                            clock: Arc::clone(clock),
-                        });
-                        let c = Arc::new(
-                            btn_rpc::BtnJsonRpcClient::from_parts_with_budget(
-                                &cfg,
-                                active_http.clone(),
-                                Arc::clone(&quota),
-                            )
-                            .with_gate(gate_core),
-                        );
-                        btn_rpc = Some(Arc::clone(&c));
-                        client_enforces_quota = true;
-                        c
-                    }
-                    IndexerKind::Ptp => {
-                        Arc::new(ptp::PtpAdapter::new(cfg.clone(), active_http.clone()))
-                    }
-                    IndexerKind::Hdbits => {
-                        Arc::new(hdbits::HdbitsAdapter::new(cfg.clone(), active_http.clone()))
-                    }
-                    IndexerKind::BeyondHd => {
-                        Arc::new(bhd::BeyondHdAdapter::new(cfg.clone(), active_http.clone()))
-                    }
-                    IndexerKind::FileList => Arc::new(filelist::FileListAdapter::new(
-                        cfg.clone(),
-                        active_http.clone(),
-                    )),
-                    IndexerKind::Avistaz => Arc::new(avistaz::AvistazAdapter::new(
-                        cfg.clone(),
-                        active_http.clone(),
-                    )),
-                    IndexerKind::TorrentRss => Arc::new(rss::TorrentRssAdapter::new(
-                        cfg.clone(),
-                        active_http.clone(),
-                    )),
-                    IndexerKind::Nyaa => {
-                        Arc::new(rss::NyaaAdapter::new(cfg.clone(), active_http.clone()))
-                    }
+                IndexerKind::Ptp => {
+                    Arc::new(ptp::PtpAdapter::new(cfg.clone(), active_http.clone()))
                 }
-            };
+                IndexerKind::Hdbits => {
+                    Arc::new(hdbits::HdbitsAdapter::new(cfg.clone(), active_http.clone()))
+                }
+                IndexerKind::BeyondHd => {
+                    Arc::new(bhd::BeyondHdAdapter::new(cfg.clone(), active_http.clone()))
+                }
+                IndexerKind::FileList => Arc::new(filelist::FileListAdapter::new(
+                    cfg.clone(),
+                    active_http.clone(),
+                )),
+                IndexerKind::Avistaz => Arc::new(avistaz::AvistazAdapter::new(
+                    cfg.clone(),
+                    active_http.clone(),
+                )),
+                IndexerKind::TorrentRss => Arc::new(rss::TorrentRssAdapter::new(
+                    cfg.clone(),
+                    active_http.clone(),
+                )),
+                IndexerKind::Nyaa => {
+                    Arc::new(rss::NyaaAdapter::new(cfg.clone(), active_http.clone()))
+                }
+            }
+        };
         let supported_kinds = infer_supported_kinds(&cfg.categories);
         let supported_id_schemes = if meta.supported_id_schemes.is_empty() {
             match cfg.kind {
@@ -3825,7 +4156,12 @@ impl IndexerHub {
             }
         }
         if let Some(url) = patch.url {
-            validate_indexer_url(&url, id)?;
+            let check_kind = if entry.cfg.extra_params.contains_key("cardigann_yaml") {
+                IndexerKind::Torznab
+            } else {
+                entry.cfg.kind
+            };
+            validate_indexer_url_for_kind(&url, id, check_kind)?;
             entry.cfg.url = url;
         }
         if let Some(priority) = patch.priority {
@@ -4236,7 +4572,17 @@ impl IndexerHub {
     }
 
     async fn run_indexer_probe(&self, id: &str, expected: Option<&str>) -> Result<String> {
-        let (client, gate_core, latency, observations, searchable, url, proxy_url) = {
+        let (
+            client,
+            gate_core,
+            latency,
+            observations,
+            searchable,
+            url,
+            kind,
+            is_cardigann,
+            proxy_url,
+        ) = {
             let guard = self.indexers.read().await;
             let revision = self.routing_revision();
             let target = if let Some(expected) = expected {
@@ -4259,6 +4605,8 @@ impl IndexerHub {
                 target.filter_observations.clone(),
                 target.searchable,
                 target.cfg.url.clone(),
+                target.cfg.kind,
+                target.cfg.extra_params.contains_key("cardigann_yaml"),
                 target.cfg.proxy_url.clone(),
             )
         };
@@ -4269,7 +4617,12 @@ impl IndexerHub {
                     .to_string(),
             });
         }
-        validate_indexer_url(&url, id)?;
+        let check_kind = if is_cardigann {
+            IndexerKind::Torznab
+        } else {
+            kind
+        };
+        validate_indexer_url_for_kind(&url, id, check_kind)?;
         if let Some(ref purl) = proxy_url {
             let trimmed = purl.trim();
             if !trimmed.is_empty() {
@@ -4281,24 +4634,26 @@ impl IndexerHub {
         }
         let breaker = gate_core.breaker.clone();
         let started = Instant::now();
-        let res = if gate_core.client_enforces_quota {
-            // BTN gates its own userInfo call. A local rejection is not a failed
-            // request and must leave the original cause and cooldown intact.
-            let gate = gate::ActiveSendGate::new(
-                gate_core,
-                IndexerSearchIntent::Interactive,
-                CancellationToken::new(),
-            );
-            let result = gate::ACTIVE_SEND_GATE
-                .scope(gate.clone(), client.test_connection())
-                .await;
-            if gate.take_rejection().is_some() {
-                return result;
-            }
-            result
-        } else {
-            client.test_connection().await
+        let gate = gate::ActiveSendGate::new(
+            gate_core,
+            IndexerSearchIntent::Interactive,
+            CancellationToken::new(),
+        );
+        let timed = tokio::time::timeout(
+            Duration::from_secs(15),
+            gate::ACTIVE_SEND_GATE.scope(gate.clone(), client.test_connection()),
+        )
+        .await;
+        let res = match timed {
+            Ok(inner) => inner,
+            Err(_) => Err(MonarrError::Indexer {
+                indexer: id.to_string(),
+                message: "indexer probe timed out after 15s".to_string(),
+            }),
         };
+        if gate.take_rejection().is_some() {
+            return res;
+        }
         observations.record_probe(res.is_ok());
         let elapsed_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
         latency.record(elapsed_ms);
@@ -4333,6 +4688,13 @@ impl IndexerHub {
                                 msg.clone(),
                                 PERMANENT_AUTH_BACKOFF_SECS,
                             )
+                            .0,
+                    )
+                } else if let MonarrError::RateLimited { retry_after_ms } = e {
+                    let secs = ((*retry_after_ms).div_ceil(1000) as i64).max(1);
+                    Some(
+                        breaker
+                            .record_permanent_failure_transition(msg.clone(), secs)
                             .0,
                     )
                 } else {
@@ -4418,6 +4780,8 @@ impl IndexerHub {
             observations: torznab::FilterObservations,
             id: String,
             url: String,
+            kind: IndexerKind,
+            is_cardigann: bool,
             proxy_url: Option<String>,
             client: Arc<dyn IndexerClient>,
             btn_rpc: Option<Arc<btn_rpc::BtnJsonRpcClient>>,
@@ -4485,6 +4849,8 @@ impl IndexerHub {
                     observations: m.filter_observations.clone(),
                     id: m.cfg.id.clone(),
                     url: m.cfg.url.clone(),
+                    kind: m.cfg.kind,
+                    is_cardigann: m.cfg.extra_params.contains_key("cardigann_yaml"),
                     proxy_url: m.cfg.proxy_url.clone(),
                     client: Arc::clone(&m.client),
                     btn_rpc: m.btn_rpc.clone(),
@@ -4500,6 +4866,11 @@ impl IndexerHub {
             let id = target.id;
             let observations = target.observations;
             let target_url = target.url;
+            let target_kind = if target.is_cardigann {
+                IndexerKind::Torznab
+            } else {
+                target.kind
+            };
             let target_proxy = target.proxy_url;
             let client = target.client;
             let btn_rpc = target.btn_rpc;
@@ -4514,7 +4885,7 @@ impl IndexerHub {
             let q = target.query;
 
             tasks.push(async move {
-                if let Err(e) = validate_indexer_url(&target_url, &id) {
+                if let Err(e) = validate_indexer_url_for_kind(&target_url, &id, target_kind) {
                     return (id, IndexerTaskOutcome::Failed(e.to_string()));
                 }
                 if let Some(ref purl) = target_proxy {
@@ -4663,7 +5034,14 @@ impl IndexerHub {
                         }
                         let msg = monarr_core::redact_embedded_urls(&e.to_string());
                         let lower = msg.to_ascii_lowercase();
-                        let is_rate = lower.contains("429")
+                        let explicit_retry_secs = match &e {
+                            MonarrError::RateLimited { retry_after_ms } => {
+                                Some(((*retry_after_ms).div_ceil(1000) as i64).max(1))
+                            }
+                            _ => None,
+                        };
+                        let is_rate = explicit_retry_secs.is_some()
+                            || lower.contains("429")
                             || lower.contains("rate limit")
                             || lower.contains("rate/call limit");
                         let (backoff, became_unhealthy) = if is_permanent_auth_error(&msg) {
@@ -4674,13 +5052,15 @@ impl IndexerHub {
                                 );
                             (Some(until), transitioned)
                         } else if is_rate {
-                            let (fails, _, _) = breaker.snapshot();
-                            let secs = telemetry::compute_adaptive_backoff_secs(
-                                fails.saturating_add(1),
-                                false,
-                                true,
-                            )
-                            .unwrap_or(120);
+                            let secs = explicit_retry_secs.unwrap_or_else(|| {
+                                let (fails, _, _) = breaker.snapshot();
+                                telemetry::compute_adaptive_backoff_secs(
+                                    fails.saturating_add(1),
+                                    false,
+                                    true,
+                                )
+                                .unwrap_or(120)
+                            });
                             let (until, transitioned) =
                                 breaker.record_permanent_failure_transition(msg.clone(), secs);
                             (Some(until), transitioned)
@@ -4872,6 +5252,26 @@ impl IndexerClient for UnavailableProvider {
     }
     async fn test_connection(&self) -> Result<String> {
         Err(MonarrError::Config(self.1.into()))
+    }
+}
+
+struct PolicyUnavailableProvider(String, &'static str);
+#[async_trait]
+impl IndexerClient for PolicyUnavailableProvider {
+    fn id(&self) -> &str {
+        &self.0
+    }
+    fn name(&self) -> &str {
+        &self.0
+    }
+    fn kind_label(&self) -> &'static str {
+        "unavailable"
+    }
+    async fn search(&self, _: &SearchQuery) -> Result<Vec<ReleaseCandidate>> {
+        Err(MonarrError::Policy(self.1.into()))
+    }
+    async fn test_connection(&self) -> Result<String> {
+        Err(MonarrError::Policy(self.1.into()))
     }
 }
 
@@ -6668,6 +7068,7 @@ mod tests {
             get(|Query(params): Query<HashMap<String, String>>| async move {
                 assert_eq!(params.get("filter_cat[1]").map(String::as_str), Some("1"));
                 Json(serde_json::json!({
+                    "status": "success",
                     "response": {
                         "results": [{
                             "groupName": "Discovery",
@@ -6796,6 +7197,7 @@ mod tests {
                         }
                         c.fetch_add(1, Ordering::Relaxed);
                         let json = serde_json::json!({
+                            "status": "success",
                             "response": {
                                 "results": [{
                                     "groupName": "Random Access Memories",
@@ -7317,7 +7719,7 @@ mod tests {
         let btn = IndexerConfig {
             id: "btn-rpc".into(),
             kind: IndexerKind::BtnJsonRpc,
-            url: "https://example.test/".into(),
+            url: "https://api.broadcasthe.net/".into(),
             categories: vec![5000],
             requests_per_minute: 2,
             burst: 2,
@@ -7382,7 +7784,7 @@ mod tests {
         let btn = IndexerConfig {
             id: "btn-rpc".into(),
             kind: IndexerKind::BtnJsonRpc,
-            url: "https://example.test/".into(),
+            url: "https://api.broadcasthe.net/".into(),
             categories: vec![5040],
             burst: 1,
             ..Default::default()
@@ -8512,7 +8914,7 @@ mod tests {
             api_key: Some(SecretString::new("stale-bad-key")),
             enabled: true,
             requests_per_minute: 60,
-            burst: 2,
+            burst: 3,
             max_queries_per_hour: Some(10),
             interactive_reserve: Some(2),
             ..Default::default()
@@ -8590,8 +8992,10 @@ mod tests {
         // Hourly quota usage is preserved across rotation.
         assert_eq!(hub.remaining_hourly_quota("tz-auth").await, Some(9));
 
-        // Revalidation succeeds immediately; second immediate search hits preserved burst=2 token bucket!
+        // Revalidation (now gated) consumes 1 token & 1 quota; next search consumes the 3rd token;
+        // subsequent immediate search hits preserved token bucket!
         assert!(hub.test_indexer("tz-auth").await.is_ok());
+        assert_eq!(hub.remaining_hourly_quota("tz-auth").await, Some(8));
         let reval = hub
             .search(&SearchQuery {
                 indexer_ids: vec!["tz-auth".into()],
@@ -8600,7 +9004,7 @@ mod tests {
             })
             .await;
         assert_eq!(reval.results.len(), 1);
-        assert_eq!(hub.remaining_hourly_quota("tz-auth").await, Some(8));
+        assert_eq!(hub.remaining_hourly_quota("tz-auth").await, Some(7));
 
         let rate_limited_after_rotate = hub
             .search(&SearchQuery {
@@ -9545,7 +9949,7 @@ search:
 
         let app = Router::new()
             .route(
-                "/rpc",
+                "/",
                 post(move |Json(body): Json<serde_json::Value>| {
                     let rpc_c = Arc::clone(&rpc_r);
                     let bl_c = Arc::clone(&backlog_r);
@@ -9606,7 +10010,7 @@ search:
             id: "btn-irc-w07".into(),
             name: "BTN".into(),
             kind: IndexerKind::BtnJsonRpc,
-            url: format!("{base}/rpc"),
+            url: format!("{base}/"),
             api_key: Some(SecretString::new("btn_key_w07_secret")),
             enabled: true,
             requests_per_minute: 600,
@@ -9804,5 +10208,188 @@ search:
         );
         validate_torznab_caps_xml("idx-limit", &at_limit)
             .expect("exact depth limit must be accepted");
+    }
+
+    #[test]
+    fn idx01_btn_domain_normalization_and_non_btn_adapter_blocking() {
+        assert!(is_btn_domain("https://broadcasthe.net/torrents.php"));
+        assert!(is_btn_domain("https://sub.landof.tv/"));
+        assert!(is_btn_domain("udp://landof%2etv:6969/announce"));
+        assert!(is_btn_domain(
+            "udp://\u{ff4c}\u{ff41}\u{ff4e}\u{ff44}\u{ff4f}\u{ff46}.\u{ff54}\u{ff56}:6969/announce"
+        ));
+        assert_eq!(normalize_tracker_host("https:landof.tv"), None);
+
+        for kind in [
+            IndexerKind::Torznab,
+            IndexerKind::TorrentRss,
+            IndexerKind::Gazelle,
+            IndexerKind::Unit3d,
+            IndexerKind::Nyaa,
+        ] {
+            for url in [
+                "https://broadcasthe.net",
+                "https://landof.tv",
+                "https://api.broadcasthe.net/",
+                "https://\u{ff4c}\u{ff41}\u{ff4e}\u{ff44}\u{ff4f}\u{ff46}.\u{ff54}\u{ff56}/",
+                "https:landof.tv",
+            ] {
+                let err = validate_indexer_url_for_kind(url, "evil", kind).unwrap_err();
+                assert!(
+                    matches!(err, MonarrError::Policy(_)),
+                    "expected Policy for kind={kind:?} url={url}, got {err:?}"
+                );
+            }
+        }
+
+        // BtnJsonRpc pinned strictly to https://api.broadcasthe.net/ (plus loopback IP).
+        assert!(validate_indexer_url_for_kind(
+            "https://api.broadcasthe.net/",
+            "btn",
+            IndexerKind::BtnJsonRpc
+        )
+        .is_ok());
+        assert!(validate_indexer_url_for_kind(
+            "http://127.0.0.1:8080/",
+            "btn",
+            IndexerKind::BtnJsonRpc
+        )
+        .is_ok());
+        for bad in [
+            "https://broadcasthe.net/torrents.php",
+            "http://api.broadcasthe.net/",
+            "https://api.broadcasthe.net/torrents.php",
+            "https://landof.tv/",
+            "https://example.org/",
+        ] {
+            assert!(
+                validate_indexer_url_for_kind(bad, "btn", IndexerKind::BtnJsonRpc).is_err(),
+                "expected BtnJsonRpc rejection for {bad}"
+            );
+        }
+
+        // Benign Cardigann YAML paired with BTN cfg.url must fail closed.
+        let mut bad_card_cfg = IndexerConfig {
+            id: "card-btn".into(),
+            name: "Benign".into(),
+            kind: IndexerKind::Torznab,
+            url: "https://broadcasthe.net".into(),
+            ..Default::default()
+        };
+        bad_card_cfg.extra_params.insert(
+            "cardigann_yaml".into(),
+            "id: benign\nname: Benign\nlinks:\n  - https://example.org/\nsearch:\n  rows:\n    selector: tr\n".into(),
+        );
+        let db = Database::open_in_memory().unwrap();
+        assert!(matches!(
+            IndexerHub::from_configs(&[bad_card_cfg], db, EventBus::default()),
+            Err(MonarrError::Policy(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn idx07_gazelle_rejects_html_and_error_json_with_redaction() {
+        let app = axum::Router::new()
+            .route(
+                "/html/ajax.php",
+                axum::routing::get(|| async { "<html>login page</html>" }),
+            )
+            .route(
+                "/err/ajax.php",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "status": "failure",
+                        "error": "bad key secret_k_99"
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let html_cfg = IndexerConfig {
+            id: "gaz-html".into(),
+            name: "GazHTML".into(),
+            kind: IndexerKind::Gazelle,
+            url: format!("{base}/html"),
+            api_key: Some(SecretString::new("secret_k_99")),
+            ..Default::default()
+        };
+        let gaz_html = GazelleAdapter::new(html_cfg, Client::new());
+        assert!(gaz_html.test_connection().await.is_err());
+
+        let err_cfg = IndexerConfig {
+            id: "gaz-err".into(),
+            name: "GazErr".into(),
+            kind: IndexerKind::Gazelle,
+            url: format!("{base}/err"),
+            api_key: Some(SecretString::new("secret_k_99")),
+            ..Default::default()
+        };
+        let gaz_err = GazelleAdapter::new(err_cfg, Client::new());
+        let e1 = gaz_err.test_connection().await.unwrap_err().to_string();
+        let e2 = gaz_err
+            .search(&SearchQuery::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!e1.contains("secret_k_99"), "leaked secret: {e1}");
+        assert!(!e2.contains("secret_k_99"), "leaked secret: {e2}");
+
+        srv.abort();
+    }
+
+    #[test]
+    fn idx16_torznab_music_book_dedup_empty_infohash_and_doctype() {
+        let adapter = TorznabAdapter::new(
+            IndexerConfig {
+                id: "tz".into(),
+                name: "TZ".into(),
+                kind: IndexerKind::Torznab,
+                url: "https://tz.example/api?t=search&apikey=oldkey".into(),
+                api_key: Some(SecretString::new("newkey")),
+                ..Default::default()
+            },
+            Client::new(),
+        );
+        let music_url = adapter
+            .build_search_url(&SearchQuery {
+                kind: Some(MediaKind::Music),
+                text: Some("album".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let parsed = url::Url::parse(&music_url).unwrap();
+        let ts: Vec<_> = parsed
+            .query_pairs()
+            .filter(|(k, _)| k == "t")
+            .map(|(_, v)| v.into_owned())
+            .collect();
+        let keys: Vec<_> = parsed
+            .query_pairs()
+            .filter(|(k, _)| k == "apikey")
+            .map(|(_, v)| v.into_owned())
+            .collect();
+        assert_eq!(ts, vec!["music"]);
+        assert_eq!(keys, vec!["newkey"]);
+
+        let book_url = adapter
+            .build_search_url(&SearchQuery {
+                kind: Some(MediaKind::Book),
+                text: Some("novel".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(book_url.contains("t=book"));
+
+        let xml = r#"<rss><channel><item><title>T</title><link>https://tz.example/1</link><torznab:attr name="infohash" value="   "/></item></channel></rss>"#;
+        let items = TorznabAdapter::parse_torznab_xml("tz", "TZ", "torrent", xml).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].info_hash, None);
+
+        let doctype_xml = r#"<!DOCTYPE caps SYSTEM "http://evil"><caps/>"#;
+        assert!(validate_torznab_caps_xml("tz", doctype_xml).is_err());
     }
 }

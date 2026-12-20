@@ -157,6 +157,7 @@ fn is_btn_target(resolved_is_btn: bool, url: &Url) -> bool {
         return true;
     }
     url.host_str().is_some_and(is_immutable_btn_tracker_domain)
+        || crate::is_btn_domain(url.as_str())
 }
 
 async fn enforce_btn_hop_guards(
@@ -199,10 +200,18 @@ async fn enforce_btn_hop_guards(
 }
 
 fn extract_btn_torrent_id(url: &Url) -> Option<u64> {
-    url.query_pairs()
-        .find(|(k, _)| k.eq_ignore_ascii_case("id"))
-        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
-        .filter(|&id| id > 0)
+    let mut torrent_id = None;
+    let mut fallback_id = None;
+    for (k, v) in url.query_pairs() {
+        if k.eq_ignore_ascii_case("torrentid") {
+            if let Some(id) = v.trim().parse::<u64>().ok().filter(|&id| id > 0) {
+                torrent_id = Some(id);
+            }
+        } else if k.eq_ignore_ascii_case("id") && fallback_id.is_none() {
+            fallback_id = v.trim().parse::<u64>().ok().filter(|&id| id > 0);
+        }
+    }
+    torrent_id.or(fallback_id)
 }
 
 fn parse_content_disposition_filename(header_val: Option<&str>) -> Option<String> {
@@ -250,9 +259,10 @@ pub fn validate_torrent_or_nzb_payload(
             "tracker returned HTML/Cloudflare interstitial instead of torrent payload".into(),
         );
     }
-    if bytes.first() == Some(&b'd')
-        && bytes.get(1).is_some_and(u8::is_ascii_digit)
-        && bytes.last() == Some(&b'e')
+    let trimmed = bytes.trim_ascii_end();
+    if trimmed.first() == Some(&b'd')
+        && trimmed.get(1).is_some_and(u8::is_ascii_digit)
+        && trimmed.last() == Some(&b'e')
     {
         return Ok(());
     }
@@ -618,8 +628,7 @@ impl IndexerHub {
                 cfg: m.cfg.clone(),
                 proxy_http: m.proxy_http.clone(),
                 auth_headers: m.client.download_auth_headers(),
-                is_btn: m.cfg.kind == IndexerKind::BtnJsonRpc
-                    || m.cfg.url.to_ascii_lowercase().contains("broadcasthe.net"),
+                is_btn: m.cfg.kind == IndexerKind::BtnJsonRpc || crate::is_btn_domain(&m.cfg.url),
                 bucket: m.bucket.clone(),
                 breaker: m.breaker.clone(),
                 quota: Arc::clone(&m.quota),
@@ -694,6 +703,7 @@ impl IndexerHub {
             };
 
         let mut solved_cf_once = false;
+        let mut upstream_429_retry_ms: Option<u64> = None;
         let cancel_token = tokio_util::sync::CancellationToken::new();
 
         let fetch_result: Result<DownloadedReleasePayload> = 'attempt: loop {
@@ -728,29 +738,52 @@ impl IndexerHub {
                             .as_ref()
                             .map(|m| m.auth_headers.as_slice())
                             .unwrap_or_default();
+                        let mut merged_cookie = String::new();
                         for (k, v) in auth.iter().chain(req.extra_headers) {
-                            if !k.eq_ignore_ascii_case("proxy-authorization") {
+                            if k.eq_ignore_ascii_case("proxy-authorization") {
+                                continue;
+                            }
+                            if k.eq_ignore_ascii_case("cookie") {
+                                merged_cookie =
+                                    crate::merge_cookie_headers(&merged_cookie, v.expose_secret());
+                            } else {
                                 builder = builder.header(k.as_str(), v.expose_secret());
                             }
                         }
                         if let Some((ref cf_cookie, ref cf_ua)) = cf_override {
-                            builder = builder
-                                .header("Cookie", cf_cookie.expose_secret())
-                                .header("User-Agent", cf_ua.as_str());
+                            merged_cookie = crate::merge_cookie_headers(
+                                &merged_cookie,
+                                cf_cookie.expose_secret(),
+                            );
+                            builder = builder.header("User-Agent", cf_ua.as_str());
+                        }
+                        if !merged_cookie.is_empty() {
+                            builder = builder.header("Cookie", merged_cookie);
                         }
                     }
 
                     // This is a direct HTTP send, including for adapters that
                     // account for their own RPCs. A redirect is another request.
                     let _arbiter_permit = if let Some(m) = &resolved {
-                        let permit =
-                            m.arbiter
-                                .acquire(req.intent, &cancel_token)
-                                .await
-                                .map_err(|rej| MonarrError::Indexer {
+                        let permit = match tokio::time::timeout(
+                            timeout,
+                            m.arbiter.acquire(req.intent, &cancel_token),
+                        )
+                        .await
+                        {
+                            Ok(Ok(permit)) => permit,
+                            Ok(Err(rej)) => {
+                                break 'attempt Err(MonarrError::Indexer {
                                     indexer: m.id.clone(),
                                     message: rej.message(),
-                                })?;
+                                });
+                            }
+                            Err(_) => {
+                                break 'attempt Err(MonarrError::RateLimited {
+                                    retry_after_ms: 5_000,
+                                });
+                            }
+                        };
                         if let Err(until) = m.breaker.check_ready() {
                             break 'attempt Err(MonarrError::Indexer {
                                 indexer: m.id.clone(),
@@ -782,14 +815,14 @@ impl IndexerHub {
                         .await?;
                     self.db.ensure_indexer_revision(revision).await?;
                     if let Some(m) = &resolved {
-                        if m.quota.try_acquire(req.intent).await.is_err() {
-                            break 'attempt Err(MonarrError::RateLimited {
-                                retry_after_ms: 60_000,
-                            });
-                        }
                         if m.bucket.try_acquire().is_err() {
                             break 'attempt Err(MonarrError::RateLimited {
                                 retry_after_ms: 5_000,
+                            });
+                        }
+                        if m.quota.try_acquire(req.intent).await.is_err() {
+                            break 'attempt Err(MonarrError::RateLimited {
+                                retry_after_ms: 60_000,
                             });
                         }
                     }
@@ -926,6 +959,13 @@ impl IndexerHub {
                     }
                 }
 
+                if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    let retry_after_ms =
+                        crate::parse_retry_after_ms(&headers_clone).unwrap_or(120_000);
+                    upstream_429_retry_ms = Some(retry_after_ms);
+                    break 'attempt Err(MonarrError::RateLimited { retry_after_ms });
+                }
+
                 break 'attempt Err(MonarrError::Indexer {
                     indexer: resolved
                         .as_ref()
@@ -997,9 +1037,17 @@ impl IndexerHub {
                             msg.clone(),
                             PERMANENT_AUTH_BACKOFF_SECS,
                         );
+                    } else if let Some(retry_after_ms) = upstream_429_retry_ms {
+                        let secs = (retry_after_ms.div_ceil(1000) as i64).max(1);
+                        let _ = m
+                            .breaker
+                            .record_permanent_failure_transition(msg.clone(), secs);
+                    } else if msg.contains("HTTP 429") {
+                        let _ = m
+                            .breaker
+                            .record_permanent_failure_transition(msg.clone(), 120);
                     } else if matches!(e, MonarrError::Network(_))
                         || msg.contains("HTTP 5")
-                        || msg.contains("HTTP 429")
                         || msg.contains("timed out")
                     {
                         m.breaker.record_failure(msg.clone());
@@ -1987,6 +2035,163 @@ mod tests {
 
         owner_srv.abort();
         sibling_srv.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn idx05_extract_btn_torrent_id_prefers_torrentid_and_recognizes_landof() {
+        let u =
+            Url::parse("https://broadcasthe.net/torrents.php?id=100&action=download&torrentid=999")
+                .unwrap();
+        assert_eq!(extract_btn_torrent_id(&u), Some(999));
+
+        let landof = Url::parse("https://landof.tv/torrents.php?action=download&id=42").unwrap();
+        assert!(is_btn_target(false, &landof));
+    }
+
+    #[test]
+    fn idx11_validate_torrent_accepts_trailing_whitespace() {
+        let body = b"d8:announce15:https://a.test/e\r\n";
+        assert!(validate_torrent_or_nzb_payload(body, None, "https://a.test/1.torrent").is_ok());
+    }
+
+    #[tokio::test]
+    async fn idx08_http_429_retry_after_trips_breaker_immediately() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let app = Router::new().route(
+            "/dl/1.torrent",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header("retry-after", "120")
+                    .body(Body::from("slow down"))
+                    .unwrap()
+            }),
+        );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = Database::open_in_memory()?;
+        let hub = IndexerHub::from_configs(
+            &[IndexerConfig {
+                id: "rate-dl".into(),
+                name: "RateDL".into(),
+                kind: IndexerKind::Torznab,
+                url: base.clone(),
+                enabled: true,
+                requests_per_minute: 60,
+                burst: 5,
+                ..Default::default()
+            }],
+            db,
+            EventBus::default(),
+        )?;
+
+        let err = hub
+            .download_release_payload(TorrentDownloadRequest {
+                indexer_id: Some("rate-dl"),
+                url: &format!("{base}/dl/1.torrent"),
+                max_bytes: 64 * 1024,
+                intent: IndexerSearchIntent::Interactive,
+                extra_headers: &[],
+                timeout_override: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                MonarrError::RateLimited {
+                    retry_after_ms: 120_000
+                }
+            ),
+            "expected RateLimited(120_000), got: {err:?}"
+        );
+
+        let breaker_open = {
+            let guard = hub.indexers.read().await;
+            let m = guard.iter().find(|m| m.cfg.id == "rate-dl").unwrap();
+            let (_, open_until, _) = m.breaker.snapshot();
+            open_until.expect("breaker must trip on first 429")
+        };
+        assert!(
+            (breaker_open - chrono::Utc::now()).num_seconds() >= 115,
+            "expected breaker cooldown >= 115s, got {breaker_open}"
+        );
+
+        srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idx15_merges_cookies_and_checks_bucket_before_quota() -> Result<()> {
+        let seen_cookies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = Arc::clone(&seen_cookies);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let app = Router::new().route(
+            "/dl/1.torrent",
+            get(move |headers: axum::http::HeaderMap| {
+                let sc = Arc::clone(&seen_clone);
+                async move {
+                    let vals: Vec<String> = headers
+                        .get_all(header::COOKIE)
+                        .iter()
+                        .filter_map(|v| v.to_str().ok())
+                        .map(ToString::to_string)
+                        .collect();
+                    *sc.lock().unwrap() = vals;
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::from(&b"d8:announce15:https://a.test/e"[..]))
+                        .unwrap()
+                }
+            }),
+        );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = Database::open_in_memory()?;
+        let hub = IndexerHub::from_configs(
+            &[IndexerConfig {
+                id: "ck-idx".into(),
+                name: "CookieIdx".into(),
+                kind: IndexerKind::Gazelle,
+                url: base.clone(),
+                cookie: Some(SecretString::new("sid=1")),
+                enabled: true,
+                requests_per_minute: 60,
+                burst: 5,
+                max_queries_per_hour: Some(5),
+                interactive_reserve: Some(1),
+                ..Default::default()
+            }],
+            db,
+            EventBus::default(),
+        )?;
+
+        hub.download_release_payload(TorrentDownloadRequest {
+            indexer_id: Some("ck-idx"),
+            url: &format!("{base}/dl/1.torrent"),
+            max_bytes: 64 * 1024,
+            intent: IndexerSearchIntent::Interactive,
+            extra_headers: &[("Cookie".to_string(), SecretString::new("cf=2"))],
+            timeout_override: None,
+        })
+        .await?;
+
+        let vals = seen_cookies.lock().unwrap().clone();
+        assert_eq!(
+            vals.len(),
+            1,
+            "expected single merged Cookie header: {vals:?}"
+        );
+        assert!(vals[0].contains("sid=1") && vals[0].contains("cf=2"));
+
+        srv.abort();
         Ok(())
     }
 }

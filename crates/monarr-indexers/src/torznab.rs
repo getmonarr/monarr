@@ -770,15 +770,16 @@ fn render_scoped_rss(
             &cand.protocol,
             scope,
         );
+        let encoded_id: String =
+            url::form_urlencoded::byte_serialize(cand.indexer_id.as_bytes()).collect();
+        let encoded_tok: String = url::form_urlencoded::byte_serialize(token.as_bytes()).collect();
         let dl_url = match apikey_param.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(key) => format!(
-                "{prefix}/torznab/{}/download?token={token}&apikey={key}",
-                cand.indexer_id
-            ),
-            None => format!(
-                "{prefix}/torznab/{}/download?token={token}",
-                cand.indexer_id
-            ),
+            Some(key) => {
+                let encoded_key: String =
+                    url::form_urlencoded::byte_serialize(key.as_bytes()).collect();
+                format!("{prefix}/torznab/{encoded_id}/download?token={encoded_tok}&apikey={encoded_key}")
+            }
+            None => format!("{prefix}/torznab/{encoded_id}/download?token={encoded_tok}"),
         };
         let mime = release_mime(nzb_protocol(&cand.protocol));
 
@@ -2603,5 +2604,51 @@ mod tests {
 
         server.abort();
         Ok(())
+    }
+
+    #[test]
+    fn idx14_torznab_download_url_encodes_indexer_id_and_apikey() {
+        let tokens = TorznabDownloadTokenCache::new();
+        let cands = vec![ReleaseCandidate {
+            id: "1".into(),
+            indexer_id: "idx&evil\"id".into(),
+            indexer_name: "Evil".into(),
+            title: "Test.Release.1080p".into(),
+            download_url: "https://example.org/dl/1.torrent".into(),
+            info_hash: None,
+            size_bytes: 1234,
+            seeders: Some(5),
+            leechers: Some(1),
+            is_freeleech: false,
+            download_volume_factor: 1.0,
+            upload_volume_factor: 1.0,
+            published_at: None,
+            categories: vec![5000],
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            protocol: "torrent".into(),
+            extra: BTreeMap::new(),
+        }];
+        let xml = render_scoped_rss(
+            "test",
+            &cands,
+            0,
+            1,
+            &tokens,
+            "http://127.0.0.1:9000",
+            Some("k&x=\"y\""),
+            &HashMap::new(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            xml.contains("idx%26evil%22id"),
+            "xml missing encoded id: {xml}"
+        );
+        assert!(
+            xml.contains("k%26x%3D%22y%22"),
+            "xml missing encoded key: {xml}"
+        );
     }
 }

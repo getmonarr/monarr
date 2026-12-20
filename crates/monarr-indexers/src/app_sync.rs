@@ -489,7 +489,9 @@ impl ProwlarrCompatService {
                                 fields.push(ProwlarrFieldResource {
                                     name: ek.clone(),
                                     label: Some(ek.clone()),
-                                    value: Some(Value::String(ev.clone())),
+                                    value: Some(Value::String(monarr_core::redact_embedded_urls(
+                                        ev,
+                                    ))),
                                     field_type: Some("textbox".to_string()),
                                 });
                             }
@@ -681,20 +683,23 @@ impl ProwlarrCompatService {
             Some("book") => Some(MediaKind::Book),
             _ => None,
         };
+        let offset = q.offset.unwrap_or(0);
+        let limit = q.limit.unwrap_or(100).min(250);
+        let fetch_limit = q
+            .limit
+            .map(|l| l.saturating_add(offset).min(250 + offset).min(1000));
         let query = SearchQuery {
             text: q.query.clone(),
             kind,
             categories: q.categories.clone(),
             indexer_ids: q.indexer_ids.clone(),
-            limit: q.limit,
+            limit: fetch_limit,
             ..Default::default()
         };
         let report = self
             .hub
             .search_with_intent(&query, IndexerSearchIntent::Interactive)
             .await;
-        let offset = q.offset.unwrap_or(0);
-        let limit = q.limit.unwrap_or(100).min(250);
         report
             .results
             .into_iter()
@@ -1254,6 +1259,8 @@ impl IndexerHub {
                 monarr_core::config::IndexerKind::Newznab
                     | monarr_core::config::IndexerKind::Torznab
                     | monarr_core::config::IndexerKind::Unit3d
+                    | monarr_core::config::IndexerKind::Nyaa
+                    | monarr_core::config::IndexerKind::TorrentRss
             )
         {
             cfg.proxy_url = routes
@@ -4171,6 +4178,110 @@ mod tests {
         assert_eq!(res["writes"], serde_json::json!(0));
         assert_eq!(res["revision"], serde_json::json!(app_rev));
         assert_ne!(res["revision"], serde_json::json!(global_rev));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idx09_idx10_idx14_proxy_public_pagination_and_redaction() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let app = axum::Router::new().route(
+            "/api",
+            axum::routing::get(|| async {
+                let mut items = String::new();
+                for i in 0..25 {
+                    items.push_str(&format!(
+                        "<item><title>Rel.{i:02}.1080p</title><link>https://tz.test/dl/{i}</link><enclosure url=\"https://tz.test/dl/{i}\" length=\"1000\" type=\"application/x-bittorrent\"/></item>"
+                    ));
+                }
+                format!(r#"<?xml version="1.0"?><rss version="2.0"><channel>{items}</channel></rss>"#)
+            }),
+        );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = monarr_db::Database::open_in_memory()?;
+        let mut tz_cfg = IndexerConfig {
+            id: "tz-page".into(),
+            name: "TZ Page".into(),
+            kind: monarr_core::config::IndexerKind::Torznab,
+            url: format!("{base}/api"),
+            enabled: true,
+            requests_per_minute: 60,
+            burst: 5,
+            ..Default::default()
+        };
+        tz_cfg.extra_params.insert(
+            "notes".into(),
+            "see https://tracker.test/dl?torrent_pass=TOPSECRET123".into(),
+        );
+        let hub = IndexerHub::from_configs(&[tz_cfg], db, monarr_core::EventBus::default())?;
+        let svc = hub.prowlarr_compat_service();
+
+        // IDX-10: offset=10, limit=10 returns page 2 (10 items, not 0).
+        let page2 = svc
+            .search(&ProwlarrSearchQuery {
+                query: Some("Rel".into()),
+                limit: Some(10),
+                offset: Some(10),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(page2.len(), 10, "page 2 must have 10 items");
+
+        // IDX-14: extra_params URL secret redacted in list_indexers.
+        let list = svc.list_indexers().await;
+        let dumped = serde_json::to_string(&list).unwrap();
+        assert!(!dumped.contains("TOPSECRET123"), "secret leaked: {dumped}");
+
+        // IDX-09: tag-based proxy applies to public Nyaa and TorrentRss.
+        let mut routes = ResourceProjection::default();
+        routes.tags.insert(1, "public-proxy".into());
+        routes
+            .proxies
+            .upsert_rule(crate::flaresolverr::IndexerProxyRule {
+                id: "1".into(),
+                name: "PubProxy".into(),
+                proxy_url: "http://127.0.0.1:3128".into(),
+                tags: vec!["public-proxy".into()],
+                enabled: true,
+            });
+        for kind in [
+            monarr_core::config::IndexerKind::Nyaa,
+            monarr_core::config::IndexerKind::TorrentRss,
+        ] {
+            let mut m = IndexerHub::build_managed_indexer(
+                &hub.http,
+                &hub.http_no_proxy,
+                IndexerConfig {
+                    id: format!("pub-{kind:?}"),
+                    name: format!("Pub {kind:?}"),
+                    kind,
+                    url: "https://public.example/rss".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                crate::IndexerMeta {
+                    source_app: "config".into(),
+                    protocol: "torrent".into(),
+                    privacy: Some("public".into()),
+                    implementation: None,
+                    preset_id: None,
+                    categories_count: 0,
+                    stats: None,
+                    searchable: true,
+                    supported_id_schemes: Vec::new(),
+                },
+                None,
+                &hub.clock,
+            );
+            routes.assignments.insert(m.cfg.id.clone(), vec![1]);
+            hub.apply_effective_proxy(&mut m, &routes);
+            assert_eq!(m.cfg.proxy_url.as_deref(), Some("http://127.0.0.1:3128"));
+        }
+
+        srv.abort();
         Ok(())
     }
 }

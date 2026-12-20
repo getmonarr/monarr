@@ -968,6 +968,11 @@ pub struct BtnJsonRpcClient {
 
 impl BtnJsonRpcClient {
     pub fn from_config(cfg: &IndexerConfig) -> Result<Self> {
+        let _ = crate::validate_indexer_url_for_kind(
+            &cfg.url,
+            &cfg.id,
+            monarr_core::config::IndexerKind::BtnJsonRpc,
+        )?;
         let http = build_no_proxy_http_client(&cfg.id)?;
         Ok(Self::from_parts(cfg, http))
     }
@@ -1072,6 +1077,12 @@ impl BtnJsonRpcClient {
                 self.indexer_id
             ))));
         }
+        crate::validate_indexer_url_for_kind(
+            &self.endpoint,
+            &self.indexer_id,
+            monarr_core::config::IndexerKind::BtnJsonRpc,
+        )
+        .map_err(BtnRpcCallError::Other)?;
 
         let active_gate = crate::gate::ACTIVE_SEND_GATE.try_with(Clone::clone).ok();
         let cancel = active_gate
@@ -1144,20 +1155,25 @@ impl BtnJsonRpcClient {
             .send()
             .await
             .map_err(|e| {
+                let err_no_url = e.without_url();
                 BtnRpcCallError::Other(MonarrError::Indexer {
                     indexer: self.indexer_id.clone(),
                     message: format!(
-                        "BTN JSON-RPC request failed ({}): {e}",
-                        redact_url_secrets(&self.endpoint)
+                        "BTN JSON-RPC request failed ({}): {}",
+                        redact_url_secrets(&self.endpoint),
+                        monarr_core::redact_embedded_urls(&err_no_url.to_string())
                     ),
                 })
             })?;
 
         if !resp.status().is_success() {
-            return Err(BtnRpcCallError::Other(MonarrError::Indexer {
-                indexer: self.indexer_id.clone(),
-                message: format!("BTN JSON-RPC HTTP {}", resp.status()),
-            }));
+            let err = crate::http_status_error(
+                &self.indexer_id,
+                resp.status(),
+                resp.headers(),
+                "BTN JSON-RPC ",
+            );
+            return Err(BtnRpcCallError::Other(err));
         }
 
         let body_bytes =
@@ -1262,7 +1278,42 @@ impl BtnJsonRpcClient {
         offset: usize,
         intent: IndexerSearchIntent,
     ) -> Result<BtnGetTorrentsResult> {
-        let filter_val = serde_json::to_value(filter)
+        let mut sanitized_filter = filter.clone();
+        if let Some(hash_val) = sanitized_filter.hash.take() {
+            sanitized_filter.hash = Some(match hash_val {
+                serde_json::Value::String(s) => {
+                    let valid = validate_sha1_infohash(&s).ok_or_else(|| {
+                        MonarrError::Policy(
+                            "invalid BTN info_hash filter (expected 40 hex chars)".into(),
+                        )
+                    })?;
+                    serde_json::Value::String(valid)
+                }
+                serde_json::Value::Array(items) => {
+                    let mut clean = Vec::with_capacity(items.len());
+                    for item in items {
+                        let Some(raw) = item.as_str() else {
+                            return Err(MonarrError::Policy(
+                                "invalid BTN info_hash filter entry (expected string)".into(),
+                            ));
+                        };
+                        let valid = validate_sha1_infohash(raw).ok_or_else(|| {
+                            MonarrError::Policy(
+                                "invalid BTN info_hash filter entry (expected 40 hex chars)".into(),
+                            )
+                        })?;
+                        clean.push(serde_json::Value::String(valid));
+                    }
+                    serde_json::Value::Array(clean)
+                }
+                _ => {
+                    return Err(MonarrError::Policy(
+                        "invalid BTN info_hash filter type".into(),
+                    ));
+                }
+            });
+        }
+        let filter_val = serde_json::to_value(&sanitized_filter)
             .map_err(|e| MonarrError::Internal(format!("BTN filter serialize failed: {e}")))?;
         let raw = self
             .call_raw(

@@ -14,11 +14,13 @@ use tokio::sync::RwLock;
 
 const AVISTAZ_DEFAULT_BASE_URL: &str = "https://avistaz.to";
 const TOKEN_TTL: Duration = Duration::from_secs(45 * 60);
+const MIN_TOKEN_TTL: Duration = Duration::from_secs(60);
+const MAX_TOKEN_TTL: Duration = Duration::from_secs(60 * 60);
 
 pub struct AvistazAdapter {
     cfg: IndexerConfig,
     http: Client,
-    token_cache: RwLock<Option<(String, Instant)>>,
+    token_cache: RwLock<Option<(SecretString, Instant, Duration)>>,
 }
 
 impl AvistazAdapter {
@@ -110,8 +112,17 @@ impl AvistazAdapter {
         username: &str,
         password: &str,
         pid: &str,
-    ) -> Result<String> {
-        let auth_url = format!("{}/api/v1/jackett/auth", base_url.trim_end_matches('/'));
+        proxy_url: Option<&str>,
+    ) -> Result<(SecretString, Duration)> {
+        let validated = crate::validate_indexer_url_for_kind(
+            base_url,
+            indexer_id,
+            monarr_core::config::IndexerKind::Avistaz,
+        )?;
+        let auth_url = format!(
+            "{}/api/v1/jackett/auth",
+            validated.as_str().trim_end_matches('/')
+        );
         let secrets = [username, password, pid];
         let resp = crate::gate::send_req_gated(
             http.post(&auth_url).form(&[
@@ -119,7 +130,7 @@ impl AvistazAdapter {
                 ("password", password),
                 ("pid", pid),
             ]),
-            None,
+            proxy_url,
         )
         .await
         .map_err(|e| match e {
@@ -131,10 +142,12 @@ impl AvistazAdapter {
         })?;
 
         if !resp.status().is_success() {
-            return Err(MonarrError::Indexer {
-                indexer: indexer_id.to_string(),
-                message: format!("AvistaZ auth failed with HTTP {}", resp.status()),
-            });
+            return Err(crate::http_status_error(
+                indexer_id,
+                resp.status(),
+                resp.headers(),
+                "AvistaZ auth failed with ",
+            ));
         }
 
         let json: Value =
@@ -159,14 +172,37 @@ impl AvistazAdapter {
                 message: "AvistaZ auth response missing token".to_string(),
             })?;
 
-        Ok(token.to_string())
+        let ttl = json
+            .get("expiry")
+            .or_else(|| json.get("expires_in"))
+            .and_then(|v| {
+                if let Some(secs) = parse_val_u64(v) {
+                    // Distinguish Unix epoch timestamp vs delta seconds.
+                    let now_secs = Utc::now().timestamp().max(0) as u64;
+                    let delta = if secs > now_secs {
+                        secs.saturating_sub(now_secs)
+                    } else {
+                        secs
+                    };
+                    Some(Duration::from_secs(delta))
+                } else {
+                    v.as_str().and_then(parse_avistaz_time).map(|dt| {
+                        let delta = (dt - Utc::now()).num_seconds().max(0) as u64;
+                        Duration::from_secs(delta)
+                    })
+                }
+            })
+            .map(|d| d.clamp(MIN_TOKEN_TTL, MAX_TOKEN_TTL))
+            .unwrap_or(TOKEN_TTL);
+
+        Ok((SecretString::new(token), ttl))
     }
 
-    async fn get_bearer_token(&self, force_refresh: bool) -> Result<String> {
+    async fn get_bearer_token(&self, force_refresh: bool) -> Result<SecretString> {
         if !force_refresh {
             let guard = self.token_cache.read().await;
-            if let Some((ref tok, cached_at)) = *guard {
-                if cached_at.elapsed() < TOKEN_TTL {
+            if let Some((ref tok, cached_at, ttl)) = *guard {
+                if cached_at.elapsed() < ttl {
                     return Ok(tok.clone());
                 }
             }
@@ -175,23 +211,24 @@ impl AvistazAdapter {
         let (username, password, pid) = self.credentials()?;
         let mut guard = self.token_cache.write().await;
         if !force_refresh {
-            if let Some((ref tok, cached_at)) = *guard {
-                if cached_at.elapsed() < TOKEN_TTL {
+            if let Some((ref tok, cached_at, ttl)) = *guard {
+                if cached_at.elapsed() < ttl {
                     return Ok(tok.clone());
                 }
             }
         }
 
-        let token = Self::exchange_token(
+        let (token, ttl) = Self::exchange_token(
             &self.http,
             self.base_url(),
             &self.cfg.id,
             username,
             password,
             pid,
+            self.cfg.proxy_url.as_deref(),
         )
         .await?;
-        *guard = Some((token.clone(), Instant::now()));
+        *guard = Some((token.clone(), Instant::now(), ttl));
         Ok(token)
     }
 
@@ -215,7 +252,7 @@ impl AvistazAdapter {
             .filter(|s| !s.is_empty())
             .map(|s| s.trim_end_matches('/'))
             .unwrap_or(AVISTAZ_DEFAULT_BASE_URL);
-        let _token = Self::exchange_token(http, base, "avistaz", user, pass, p).await?;
+        let _token = Self::exchange_token(http, base, "avistaz", user, pass, p, None).await?;
         Ok(serde_json::json!({
             "ok": true,
             "authenticated": true,
@@ -387,13 +424,14 @@ impl IndexerClient for AvistazAdapter {
     }
 
     async fn search(&self, query: &SearchQuery) -> Result<Vec<ReleaseCandidate>> {
+        let _ = crate::validate_indexer_url_for_kind(self.base_url(), &self.cfg.id, self.cfg.kind)?;
         let url = self.build_search_url(query)?;
         let (username, password, pid) = self.credentials()?;
         let secrets = [username, password, pid];
 
         let mut token = self.get_bearer_token(false).await?;
         let mut resp = crate::gate::send_req_gated(
-            self.http.get(&url).bearer_auth(&token),
+            self.http.get(&url).bearer_auth(token.expose_secret()),
             self.cfg.proxy_url.as_deref(),
         )
         .await
@@ -403,7 +441,7 @@ impl IndexerClient for AvistazAdapter {
                 indexer: self.cfg.id.clone(),
                 message: scrub_secrets(
                     &format!("AvistaZ search request failed: {msg}"),
-                    &[&token, username, password, pid],
+                    &[token.expose_secret(), username, password, pid],
                 ),
             },
         })?;
@@ -411,7 +449,7 @@ impl IndexerClient for AvistazAdapter {
         if resp.status() == StatusCode::UNAUTHORIZED {
             token = self.get_bearer_token(true).await?;
             resp = crate::gate::send_req_gated(
-                self.http.get(&url).bearer_auth(&token),
+                self.http.get(&url).bearer_auth(token.expose_secret()),
                 self.cfg.proxy_url.as_deref(),
             )
             .await
@@ -421,17 +459,19 @@ impl IndexerClient for AvistazAdapter {
                     indexer: self.cfg.id.clone(),
                     message: scrub_secrets(
                         &format!("AvistaZ retry request failed: {msg}"),
-                        &[&token, username, password, pid],
+                        &[token.expose_secret(), username, password, pid],
                     ),
                 },
             })?;
         }
 
         if !resp.status().is_success() {
-            return Err(MonarrError::Indexer {
-                indexer: self.cfg.id.clone(),
-                message: format!("AvistaZ search failed with HTTP {}", resp.status()),
-            });
+            return Err(crate::http_status_error(
+                &self.cfg.id,
+                resp.status(),
+                resp.headers(),
+                "AvistaZ search failed with ",
+            ));
         }
 
         let json: Value =
@@ -441,6 +481,24 @@ impl IndexerClient for AvistazAdapter {
                     indexer: self.cfg.id.clone(),
                     message: scrub_secrets(&format!("AvistaZ JSON parse failed: {e}"), &secrets),
                 })?;
+
+        if let Some(err_msg) = json
+            .get("error")
+            .or_else(|| json.get("message"))
+            .and_then(|v| v.as_str())
+            .filter(|_| !json.get("data").is_some_and(Value::is_array))
+        {
+            return Err(MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: scrub_secrets(&format!("AvistaZ API error: {err_msg}"), &secrets),
+            });
+        }
+        if !json.get("data").is_some_and(Value::is_array) {
+            return Err(MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: "AvistaZ search response missing 'data' array".to_string(),
+            });
+        }
 
         Ok(Self::parse_avistaz_json(
             &self.cfg.id,
@@ -682,5 +740,52 @@ mod tests {
         .to_string();
         assert!(!err.contains("bad_avz_pass"));
         assert!(!err.contains("bad_avz_pid"));
+    }
+
+    #[tokio::test]
+    async fn idx07_idx20_avistaz_errors_on_api_failure_and_honors_expiry_and_secret() {
+        let app = Router::new()
+            .route(
+                "/api/v1/jackett/auth",
+                post(|| async {
+                    axum::Json(serde_json::json!({
+                        "token": "secret-avz-tok",
+                        "expires_in": 120
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/jackett/torrents",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "error": "rate limited by avistaz"
+                    }))
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = IndexerConfig {
+            id: "avz-err".into(),
+            name: "AvistaZ".into(),
+            kind: IndexerKind::Avistaz,
+            url: base,
+            api_user: Some(SecretString::new("user1")),
+            passkey: Some(SecretString::new("pass1")),
+            ..Default::default()
+        };
+        cfg.extra_params.insert("pid".into(), "pid1".into());
+        let adapter = AvistazAdapter::new(cfg, test_http());
+        let err = adapter.search(&SearchQuery::default()).await.unwrap_err();
+        assert!(err.to_string().contains("rate limited"), "got: {err}");
+        let cached = adapter.token_cache.read().await;
+        let (tok, _, ttl) = cached.as_ref().unwrap();
+        assert_eq!(tok.expose_secret(), "secret-avz-tok");
+        assert_eq!(ttl.as_secs(), 120);
+
+        srv.abort();
     }
 }
