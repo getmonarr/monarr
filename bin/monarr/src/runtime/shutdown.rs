@@ -48,7 +48,9 @@ impl MonarrRuntime {
         name: &'static str,
         handle: tokio::task::JoinHandle<()>,
     ) {
-        self.core_tasks.lock().await.push((name, handle));
+        let mut guard = self.core_tasks.lock().await;
+        guard.retain(|(_, h)| !h.is_finished());
+        guard.push((name, handle));
     }
 
     /// Bounded graceful shutdown guaranteed to complete within `budget` (clamped `<= 16s` so
@@ -80,7 +82,8 @@ impl MonarrRuntime {
         let mut core_tasks_aborted = 0usize;
         for (name, mut handle) in tasks {
             if handle.is_finished() {
-                let _ = handle.await;
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_millis(500), &mut handle).await;
                 core_tasks_drained += 1;
                 continue;
             }
@@ -98,7 +101,8 @@ impl MonarrRuntime {
                 } else {
                     core_tasks_drained += 1;
                 }
-                let _ = handle.await;
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_millis(500), &mut handle).await;
             } else {
                 core_tasks_drained += 1;
             }
@@ -128,12 +132,21 @@ impl MonarrRuntime {
         let wal_checkpoint =
             match tokio::time::timeout(ckpt_budget, self.db.checkpoint_truncate()).await {
                 Ok(Ok((busy, log, checkpointed))) => {
-                    tracing::info!(
+                    if busy == 0 && checkpointed >= log {
+                        tracing::info!(
+                            busy,
+                            log,
+                            checkpointed,
+                            "SQLite WAL truncated on graceful shutdown"
+                        );
+                    } else {
+                        warn!(
                         busy,
                         log,
                         checkpointed,
-                        "SQLite WAL truncated on graceful shutdown"
+                        "SQLite WAL checkpoint incomplete on shutdown (active reader/writer busy)"
                     );
+                    }
                     Some((busy, log, checkpointed))
                 }
                 Ok(Err(e)) => {

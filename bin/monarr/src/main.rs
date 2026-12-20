@@ -511,7 +511,7 @@ enum TransitionCommands {
         /// Comma-separated or repeated domains (tv,movies,subtitles,indexers,racer,crossseed,requests,retention,transfers,compat_shims,plex)
         #[arg(long = "domain")]
         domains: Vec<String>,
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         compat_shims: bool,
         #[arg(long)]
         migrate_transfers: bool,
@@ -615,10 +615,12 @@ enum CollectionsCommands {
         #[arg(long)]
         apply: bool,
     },
-    /// Restore original posters and reset Kometa overlay state
+    /// Restore original posters and reset Kometa overlay state (dry-run by default; pass --apply)
     OverlaysReset {
         #[arg(long)]
         item_id: Option<String>,
+        #[arg(long)]
+        apply: bool,
     },
 }
 
@@ -706,12 +708,14 @@ enum QbitCommands {
         #[arg(long)]
         torrenting_port: Option<u16>,
     },
-    /// Send a single graceful SIGTERM to a managed qbittorrent-nox PID (never sends a 2nd SIGTERM)
+    /// Send a single graceful SIGTERM to a managed qbittorrent-nox PID (never sends a 2nd SIGTERM; dry-run unless --apply)
     Stop {
         #[arg(long, default_value = "qbittorrent")]
         instance: String,
         #[arg(long)]
         profile_dir: Option<PathBuf>,
+        #[arg(long)]
+        apply: bool,
         #[arg(long)]
         dry_run: bool,
     },
@@ -756,12 +760,14 @@ enum QbitCommands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Restore <binary>.prev atomically over <binary>
+    /// Restore <binary>.prev atomically over <binary> (dry-run unless --apply)
     Rollback {
         #[arg(long, default_value = "qbittorrent")]
         instance: String,
         #[arg(long)]
         binary: Option<PathBuf>,
+        #[arg(long)]
+        apply: bool,
         #[arg(long)]
         dry_run: bool,
     },
@@ -1354,6 +1360,19 @@ async fn async_main(cli: Cli) -> Result<()> {
         } => {
             #[cfg(feature = "maker")]
             {
+                let maker_cfg = MonarrConfig::load_or_default(&cli.config)
+                    .map(|c| c.maker)
+                    .unwrap_or_default();
+                let default_created_by = if maker_cfg.created_by.trim().is_empty() {
+                    format!("Monarr/{}", env!("CARGO_PKG_VERSION"))
+                } else {
+                    maker_cfg.created_by.trim().to_string()
+                };
+                let is_private = if public {
+                    false
+                } else {
+                    maker_cfg.default_private
+                };
                 let is_btn = source
                     .as_deref()
                     .map(|s| s.eq_ignore_ascii_case("BTN"))
@@ -1362,23 +1381,23 @@ async fn async_main(cli: Cli) -> Result<()> {
                         u.to_ascii_lowercase().contains("landof.tv")
                             || u.to_ascii_lowercase().contains("broadcasthe.net")
                     });
-                let mut opts = if is_btn && !public {
+                let mut opts = if is_btn && is_private {
                     monarr_maker::MakeTorrentOptions::btn_preset(
                         input.clone(),
                         announce,
-                        format!("Monarr/{}", env!("CARGO_PKG_VERSION")),
+                        default_created_by,
                     )
                 } else {
                     monarr_maker::MakeTorrentOptions {
                         input_path: input.clone(),
                         announce_urls: announce,
-                        private: !public,
+                        private: is_private,
                         piece_length,
                         source_tag: source,
                         entropy: None,
                         randomize_entropy,
                         comment: comment.clone(),
-                        created_by: format!("Monarr/{}", env!("CARGO_PKG_VERSION")),
+                        created_by: default_created_by,
                     }
                 };
                 if piece_length.is_some() {
@@ -1560,6 +1579,10 @@ async fn async_main(cli: Cli) -> Result<()> {
                 obj.insert("quick_check".into(), serde_json::json!(quick_check));
             }
             println!("{}", serde_json::to_string_pretty(&status)?);
+            let _ = rt.shutdown(Duration::from_secs(3)).await;
+            if !db_healthy {
+                anyhow::bail!("database health check failed: {quick_check:?}");
+            }
             Ok(())
         }
         Commands::Status => {
@@ -1869,28 +1892,33 @@ async fn async_main(cli: Cli) -> Result<()> {
         } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
             let rt = MonarrRuntime::build(cfg).await?;
-            let has_mutation = tracker.is_some() || remove.is_some() || default.is_some();
-            let res = if has_mutation {
-                let mut patch = serde_json::Map::new();
-                if let Some(t) = tracker {
-                    patch.insert("tracker".to_string(), serde_json::Value::String(t));
-                }
-                if let Some(b) = backend {
-                    patch.insert("backend".to_string(), serde_json::Value::String(b));
-                }
-                if let Some(r) = remove {
-                    patch.insert("remove_tracker".to_string(), serde_json::Value::String(r));
-                }
-                if let Some(d) = default {
-                    patch.insert("default_backend".to_string(), serde_json::Value::String(d));
-                }
-                rt.update_transfer_route(serde_json::Value::Object(patch))
-                    .await?
-            } else {
-                rt.transfer_routing_status().await?
-            };
-            println!("{}", serde_json::to_string_pretty(&res)?);
-            Ok(())
+            let out: Result<()> = async {
+                let has_mutation = tracker.is_some() || remove.is_some() || default.is_some();
+                let res = if has_mutation {
+                    let mut patch = serde_json::Map::new();
+                    if let Some(t) = tracker {
+                        patch.insert("tracker".to_string(), serde_json::Value::String(t));
+                    }
+                    if let Some(b) = backend {
+                        patch.insert("backend".to_string(), serde_json::Value::String(b));
+                    }
+                    if let Some(r) = remove {
+                        patch.insert("remove_tracker".to_string(), serde_json::Value::String(r));
+                    }
+                    if let Some(d) = default {
+                        patch.insert("default_backend".to_string(), serde_json::Value::String(d));
+                    }
+                    rt.update_transfer_route(serde_json::Value::Object(patch))
+                        .await?
+                } else {
+                    rt.transfer_routing_status().await?
+                };
+                println!("{}", serde_json::to_string_pretty(&res)?);
+                Ok(())
+            }
+            .await;
+            let _ = rt.shutdown(Duration::from_secs(5)).await;
+            out
         }
         Commands::BtMigrate {
             from,
@@ -1906,22 +1934,27 @@ async fn async_main(cli: Cli) -> Result<()> {
         } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
             let rt = MonarrRuntime::build(cfg).await?;
-            let req = serde_json::json!({
-                "source_backend": from,
-                "target_backend": to,
-                "source_instance_id": source_instance_id,
-                "target_instance_id": target_instance_id,
-                "start_paused": true,
-                "tracker_filter": tracker,
-                "info_hashes": hashes,
-                "dry_run": !execute,
-                "remove_source": remove_source,
-                "skip_hash_check": skip_hash_check,
-                "flip_tracker_route": flip_route,
-            });
-            let res = rt.migrate_transfers(req).await?;
-            println!("{}", serde_json::to_string_pretty(&res)?);
-            Ok(())
+            let out: Result<()> = async {
+                let req = serde_json::json!({
+                    "source_backend": from,
+                    "target_backend": to,
+                    "source_instance_id": source_instance_id,
+                    "target_instance_id": target_instance_id,
+                    "start_paused": true,
+                    "tracker_filter": tracker,
+                    "info_hashes": hashes,
+                    "dry_run": !execute,
+                    "remove_source": remove_source,
+                    "skip_hash_check": skip_hash_check,
+                    "flip_tracker_route": flip_route,
+                });
+                let res = rt.migrate_transfers(req).await?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+                Ok(())
+            }
+            .await;
+            let _ = rt.shutdown(Duration::from_secs(5)).await;
+            out
         }
         #[cfg(feature = "mcp")]
         Commands::McpRemote {
@@ -1939,12 +1972,22 @@ async fn async_main(cli: Cli) -> Result<()> {
                     return Ok(());
                 }
                 let rt = MonarrRuntime::build(cfg).await?;
-                let mcp_cfg = rt.config.read().await.mcp.clone();
-                rt.registry.require_enabled(monarr_core::ModuleId::Mcp)?;
-                let db = rt.db.clone();
-                let server = monarr_mcp::McpServer::with_config_and_db(rt, mcp_cfg, db);
-                server.serve_stdio().await?;
-                Ok(())
+                let out: Result<()> = async {
+                    let mcp_cfg = rt.config.read().await.mcp.clone();
+                    rt.registry.require_enabled(monarr_core::ModuleId::Mcp)?;
+                    let db = rt.db.clone();
+                    let server = monarr_mcp::McpServer::with_config_and_db(
+                        std::sync::Arc::clone(&rt)
+                            as std::sync::Arc<dyn monarr_kernel::ControlPlane>,
+                        mcp_cfg,
+                        db,
+                    );
+                    server.serve_stdio().await?;
+                    Ok(())
+                }
+                .await;
+                let _ = rt.shutdown(Duration::from_secs(5)).await;
+                out
             }
             #[cfg(not(feature = "mcp"))]
             {
@@ -1953,15 +1996,21 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
         Commands::Serve { bind } => {
             let mut cfg = MonarrConfig::load_or_default(&cli.config)?;
-            if let Some(b) = bind {
-                cfg.web.bind_addr = b;
+            let bind_override = bind.or_else(|| {
+                std::env::var("MONARR_BIND")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+            if let Some(ref b) = bind_override {
+                cfg.web.bind_addr = b.clone();
             }
             let shutdown_timeout =
                 Duration::from_secs(cfg.general.shutdown_timeout_secs.clamp(3, 16));
             init_logging(&cfg.general.log_level, cfg.general.log_json, false);
             crate::auto_triage::install_panic_capture_hook();
 
-            let rt = MonarrRuntime::build_for_serve(cfg).await?;
+            let rt = MonarrRuntime::build_for_serve_with_bind(cfg, bind_override).await?;
             rt.registry.start_enabled().await;
             #[cfg(unix)]
             if let Err(error) = local_status::start(&rt).await {
@@ -2021,152 +2070,167 @@ async fn async_main(cli: Cli) -> Result<()> {
         Commands::Horizon { action } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
             let rt = MonarrRuntime::build(cfg).await?;
-            let out = match action {
-                HorizonCommands::Status => rt.horizon_status().await?,
-                HorizonCommands::Recent {
-                    kind,
-                    genre,
-                    network,
-                    sort,
-                    limit,
-                } => {
-                    rt.horizon_recent(serde_json::json!({
-                        "kind": kind,
-                        "genre": genre,
-                        "network": network,
-                        "sort": sort,
-                        "limit": limit,
-                    }))
-                    .await?
-                }
-                HorizonCommands::Premieres {
-                    month,
-                    kind,
-                    milestone,
-                    sort,
-                    q,
-                } => {
-                    rt.horizon_premieres(serde_json::json!({
-                        "month": month,
-                        "kind": kind,
-                        "milestone": milestone,
-                        "sort": sort,
-                        "q": q,
-                    }))
-                    .await?
-                }
-                HorizonCommands::Sync { sources } => {
-                    let filter = if sources.is_empty() {
-                        None
-                    } else {
-                        Some(sources)
-                    };
-                    rt.horizon_sync(filter).await?
-                }
-                HorizonCommands::Next {
-                    kind,
-                    milestone,
-                    in_library,
-                    days,
-                    q,
-                    limit,
-                } => {
-                    rt.horizon_next(serde_json::json!({
-                        "kind": kind,
-                        "milestone": milestone,
-                        "in_library": in_library,
-                        "days": days,
-                        "q": q,
-                        "limit": limit,
-                    }))
-                    .await?
-                }
-                HorizonCommands::Conflicts { status, limit } => {
-                    rt.horizon_conflicts(Some(&status), limit).await?
-                }
-                HorizonCommands::Curate {
-                    apply,
-                    backend,
-                    limit,
-                } => rt.horizon_curate(!apply, limit, backend).await?,
-                HorizonCommands::Resolve {
-                    conflict_id,
-                    decision,
-                    observation_id,
-                    source_title_id,
-                    target_title_id,
-                    reason,
-                } => {
-                    rt.horizon_resolve_conflict(
-                        &conflict_id,
-                        serde_json::json!({
-                            "decision": decision,
-                            "chosen_observation_id": observation_id,
-                            "source_title_id": source_title_id,
-                            "target_title_id": target_title_id,
-                            "reasoning": reason,
-                        }),
-                    )
-                    .await?
-                }
-            };
-            println!("{}", serde_json::to_string_pretty(&out)?);
+            let out: Result<serde_json::Value> = async {
+                let val = match action {
+                    HorizonCommands::Status => rt.horizon_status().await?,
+                    HorizonCommands::Recent {
+                        kind,
+                        genre,
+                        network,
+                        sort,
+                        limit,
+                    } => {
+                        rt.horizon_recent(serde_json::json!({
+                            "kind": kind,
+                            "genre": genre,
+                            "network": network,
+                            "sort": sort,
+                            "limit": limit,
+                        }))
+                        .await?
+                    }
+                    HorizonCommands::Premieres {
+                        month,
+                        kind,
+                        milestone,
+                        sort,
+                        q,
+                    } => {
+                        rt.horizon_premieres(serde_json::json!({
+                            "month": month,
+                            "kind": kind,
+                            "milestone": milestone,
+                            "sort": sort,
+                            "q": q,
+                        }))
+                        .await?
+                    }
+                    HorizonCommands::Sync { sources } => {
+                        let filter = if sources.is_empty() {
+                            None
+                        } else {
+                            Some(sources)
+                        };
+                        rt.horizon_sync(filter).await?
+                    }
+                    HorizonCommands::Next {
+                        kind,
+                        milestone,
+                        in_library,
+                        days,
+                        q,
+                        limit,
+                    } => {
+                        rt.horizon_next(serde_json::json!({
+                            "kind": kind,
+                            "milestone": milestone,
+                            "in_library": in_library,
+                            "days": days,
+                            "q": q,
+                            "limit": limit,
+                        }))
+                        .await?
+                    }
+                    HorizonCommands::Conflicts { status, limit } => {
+                        rt.horizon_conflicts(Some(&status), limit).await?
+                    }
+                    HorizonCommands::Curate {
+                        apply,
+                        backend,
+                        limit,
+                    } => rt.horizon_curate(!apply, limit, backend).await?,
+                    HorizonCommands::Resolve {
+                        conflict_id,
+                        decision,
+                        observation_id,
+                        source_title_id,
+                        target_title_id,
+                        reason,
+                    } => {
+                        rt.horizon_resolve_conflict(
+                            &conflict_id,
+                            serde_json::json!({
+                                "decision": decision,
+                                "chosen_observation_id": observation_id,
+                                "source_title_id": source_title_id,
+                                "target_title_id": target_title_id,
+                                "reasoning": reason,
+                            }),
+                        )
+                        .await?
+                    }
+                };
+                Ok(val)
+            }
+            .await;
+            let _ = rt.shutdown(Duration::from_secs(5)).await;
+            println!("{}", serde_json::to_string_pretty(&out?)?);
             Ok(())
         }
         Commands::Plex { action } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
             let rt = MonarrRuntime::build(cfg).await?;
-            let out = match action {
-                PlexCommands::Status => rt.plex_status().await?,
-                PlexCommands::Sections => {
-                    let st = rt.plex_status().await?;
-                    st.get("sections")
-                        .cloned()
-                        .unwrap_or_else(|| serde_json::json!([]))
-                }
-                PlexCommands::Drift => rt.plex_drift().await?,
-                PlexCommands::Scan {
-                    path,
-                    section,
-                    apply,
-                } => {
-                    rt.plex_scan(serde_json::json!({
-                        "path": path,
-                        "section_key": section,
-                        "dry_run": !apply,
-                    }))
-                    .await?
-                }
-            };
-            println!("{}", serde_json::to_string_pretty(&out)?);
+            let out: Result<serde_json::Value> = async {
+                let val = match action {
+                    PlexCommands::Status => rt.plex_status().await?,
+                    PlexCommands::Sections => {
+                        let st = rt.plex_status().await?;
+                        st.get("sections")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!([]))
+                    }
+                    PlexCommands::Drift => rt.plex_drift().await?,
+                    PlexCommands::Scan {
+                        path,
+                        section,
+                        apply,
+                    } => {
+                        rt.plex_scan(serde_json::json!({
+                            "path": path,
+                            "section_key": section,
+                            "dry_run": !apply,
+                        }))
+                        .await?
+                    }
+                };
+                Ok(val)
+            }
+            .await;
+            let _ = rt.shutdown(Duration::from_secs(5)).await;
+            println!("{}", serde_json::to_string_pretty(&out?)?);
             Ok(())
         }
         Commands::Metadata { action } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
             let rt = MonarrRuntime::build(cfg).await?;
-            let out = match action {
-                MetadataCommands::Status => rt.metadata_status().await?,
-                MetadataCommands::Lookup { kind, query, year } => {
-                    rt.metadata_lookup(&kind, &query, year).await?
-                }
-                MetadataCommands::Refresh {
-                    item_id,
-                    kind,
-                    all,
-                    force,
-                    limit,
-                } => {
-                    rt.metadata_refresh(serde_json::json!({
-                        "item_id": item_id,
-                        "kind": kind,
-                        "missing_only": !all,
-                        "force": force,
-                        "limit": limit,
-                    }))
-                    .await?
-                }
-            };
-            println!("{}", serde_json::to_string_pretty(&out)?);
+            let out: Result<serde_json::Value> = async {
+                let val = match action {
+                    MetadataCommands::Status => rt.metadata_status().await?,
+                    MetadataCommands::Lookup { kind, query, year } => {
+                        rt.metadata_lookup(&kind, &query, year).await?
+                    }
+                    MetadataCommands::Refresh {
+                        item_id,
+                        kind,
+                        all,
+                        force,
+                        limit,
+                    } => {
+                        rt.metadata_refresh(serde_json::json!({
+                            "item_id": item_id,
+                            "kind": kind,
+                            "missing_only": !all,
+                            "force": force,
+                            "limit": limit,
+                        }))
+                        .await?
+                    }
+                };
+                Ok(val)
+            }
+            .await;
+            let _ = rt.shutdown(Duration::from_secs(5)).await;
+            println!("{}", serde_json::to_string_pretty(&out?)?);
             Ok(())
         }
         Commands::Secrets { action } => {
@@ -2182,7 +2246,8 @@ async fn async_main(cli: Cli) -> Result<()> {
             } else {
                 MonarrRuntime::build(cfg).await?
             };
-            match action {
+            let out: Result<()> = async {
+                match action {
                 SecretsCommands::List => {
                     let res = rt.secrets_list().await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
@@ -2275,8 +2340,12 @@ async fn async_main(cli: Cli) -> Result<()> {
                     let res = rt.secrets_extract_passkey(payload).await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
+                }
+                Ok(())
             }
-            Ok(())
+            .await;
+            let _ = rt.shutdown(Duration::from_secs(5)).await;
+            out
         }
         Commands::CrossSeedBtnHashes {
             hashes,
@@ -2287,15 +2356,20 @@ async fn async_main(cli: Cli) -> Result<()> {
             {
                 let cfg = MonarrConfig::load_or_default(&cli.config)?;
                 let rt = MonarrRuntime::build(cfg).await?;
-                let report = if !hashes.is_empty() {
-                    rt.crossseed.lookup_btn_hashes(&hashes).await?
-                } else {
-                    rt.crossseed
-                        .scan_local_transfers_against_btn(tracker.as_deref(), limit)
-                        .await?
-                };
-                println!("{}", serde_json::to_string_pretty(&report)?);
-                Ok(())
+                let out: Result<()> = async {
+                    let report = if !hashes.is_empty() {
+                        rt.crossseed.lookup_btn_hashes(&hashes).await?
+                    } else {
+                        rt.crossseed
+                            .scan_local_transfers_against_btn(tracker.as_deref(), limit)
+                            .await?
+                    };
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    Ok(())
+                }
+                .await;
+                let _ = rt.shutdown(Duration::from_secs(5)).await;
+                out
             }
             #[cfg(not(feature = "crossseed"))]
             {
@@ -2382,7 +2456,8 @@ async fn async_main(cli: Cli) -> Result<()> {
         Commands::Transition { action } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
             let rt = MonarrRuntime::build(cfg).await?;
-            let out = match action {
+            let out: Result<serde_json::Value> = async {
+                let val = match action {
                 TransitionCommands::Status => rt.transition_status().await?,
                 TransitionCommands::Discover {
                     roots,
@@ -2527,73 +2602,83 @@ async fn async_main(cli: Cli) -> Result<()> {
                         "next_step": "Review parity scorecard above, then run `monarr transition cutover` (dry-run) or `--apply` when ready."
                     })
                 }
-            };
-            println!("{}", serde_json::to_string_pretty(&out)?);
+                };
+                Ok(val)
+            }
+            .await;
+            let _ = rt.shutdown(Duration::from_secs(5)).await;
+            println!("{}", serde_json::to_string_pretty(&out?)?);
             Ok(())
         }
         Commands::Feeds { action } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
             let rt = MonarrRuntime::build(cfg).await?;
-            let out = match action {
-                FeedsCommands::ImportYtdlSub {
-                    file,
-                    tvdl,
-                    scan_existing,
-                    archive_dir,
-                    apply,
-                } => {
-                    let config_yaml = tokio::fs::read_to_string(&file).await?;
-                    let subscriptions_yaml = match tvdl {
-                        Some(p) => tokio::fs::read_to_string(&p).await?,
-                        None => String::new(),
-                    };
-                    rt.youtube_import_ytdl_sub(serde_json::json!({
-                        "config_yaml": config_yaml,
-                        "subscriptions_yaml": subscriptions_yaml,
-                        "scan_existing_root": scan_existing,
-                        "archive_dir": archive_dir,
-                        "dry_run": !apply,
-                    }))
-                    .await?
-                }
-                FeedsCommands::Presets => rt.youtube_list_presets().await?,
-                FeedsCommands::Rss {
-                    feed_id,
-                    poll,
-                    action,
-                } => match action {
-                    Some(RssFeedCommands::Add {
-                        url,
-                        title,
-                        preset_id,
-                        dry_run,
-                    }) => {
-                        rt.rss_add_feed(serde_json::json!({
-                            "feed_url": url,
-                            "title": title,
-                            "preset_id": preset_id,
-                            "dry_run": dry_run,
+            let out: Result<serde_json::Value> = async {
+                let val = match action {
+                    FeedsCommands::ImportYtdlSub {
+                        file,
+                        tvdl,
+                        scan_existing,
+                        archive_dir,
+                        apply,
+                    } => {
+                        let config_yaml = tokio::fs::read_to_string(&file).await?;
+                        let subscriptions_yaml = match tvdl {
+                            Some(p) => tokio::fs::read_to_string(&p).await?,
+                            None => String::new(),
+                        };
+                        rt.youtube_import_ytdl_sub(serde_json::json!({
+                            "config_yaml": config_yaml,
+                            "subscriptions_yaml": subscriptions_yaml,
+                            "scan_existing_root": scan_existing,
+                            "archive_dir": archive_dir,
+                            "dry_run": !apply,
                         }))
                         .await?
                     }
-                    None => {
-                        if let Some(id) = poll {
-                            rt.rss_poll_feed(&id).await?
-                        } else if let Some(id) = feed_id {
-                            rt.rss_list_items(&id, None).await?
-                        } else {
-                            rt.rss_list_feeds().await?
+                    FeedsCommands::Presets => rt.youtube_list_presets().await?,
+                    FeedsCommands::Rss {
+                        feed_id,
+                        poll,
+                        action,
+                    } => match action {
+                        Some(RssFeedCommands::Add {
+                            url,
+                            title,
+                            preset_id,
+                            dry_run,
+                        }) => {
+                            rt.rss_add_feed(serde_json::json!({
+                                "feed_url": url,
+                                "title": title,
+                                "preset_id": preset_id,
+                                "dry_run": dry_run,
+                            }))
+                            .await?
                         }
-                    }
-                },
-            };
-            println!("{}", serde_json::to_string_pretty(&out)?);
+                        None => {
+                            if let Some(id) = poll {
+                                rt.rss_poll_feed(&id).await?
+                            } else if let Some(id) = feed_id {
+                                rt.rss_list_items(&id, None).await?
+                            } else {
+                                rt.rss_list_feeds().await?
+                            }
+                        }
+                    },
+                };
+                Ok(val)
+            }
+            .await;
+            let _ = rt.shutdown(Duration::from_secs(5)).await;
+            println!("{}", serde_json::to_string_pretty(&out?)?);
             Ok(())
         }
         Commands::Collections { action } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
             let rt = MonarrRuntime::build(cfg).await?;
-            let out = match action {
+            let out: Result<serde_json::Value> = async {
+                let val = match action {
                 CollectionsCommands::ImportYaml { file, apply } => {
                     let yaml = tokio::fs::read_to_string(&file).await?;
                     rt.kometa_import_yaml(&yaml, !apply).await?
@@ -2621,52 +2706,84 @@ async fn async_main(cli: Cli) -> Result<()> {
                     }))
                     .await?
                 }
-                CollectionsCommands::OverlaysReset { item_id } => {
-                    rt.kometa_overlay_reset(item_id.as_deref()).await?
+                CollectionsCommands::OverlaysReset { item_id, apply } => {
+                    if !apply {
+                        serde_json::json!({
+                            "ok": true,
+                            "dry_run": true,
+                            "item_id": item_id,
+                            "message": "Preview only: pass --apply to restore original posters and reset Kometa overlay state"
+                        })
+                    } else {
+                        rt.kometa_overlay_reset(item_id.as_deref()).await?
+                    }
                 }
-            };
-            println!("{}", serde_json::to_string_pretty(&out)?);
+                };
+                Ok(val)
+            }
+            .await;
+            let _ = rt.shutdown(Duration::from_secs(5)).await;
+            println!("{}", serde_json::to_string_pretty(&out?)?);
             Ok(())
         }
         Commands::Policy { action } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
             let rt = MonarrRuntime::build(cfg).await?;
-            let out = match action {
-                PolicyCommands::ImportYaml { file, apply } => {
-                    let yaml = tokio::fs::read_to_string(&file).await?;
-                    rt.import_recyclarr_yaml(&yaml, !apply).await?
+            let out: Result<serde_json::Value> = async {
+                match action {
+                    PolicyCommands::ImportYaml { file, apply } => {
+                        let yaml = tokio::fs::read_to_string(&file).await?;
+                        rt.import_recyclarr_yaml(&yaml, !apply).await
+                    }
                 }
-            };
-            println!("{}", serde_json::to_string_pretty(&out)?);
+                .map_err(Into::into)
+            }
+            .await;
+            let _ = rt.shutdown(Duration::from_secs(5)).await;
+            println!("{}", serde_json::to_string_pretty(&out?)?);
             Ok(())
         }
         Commands::CrossSeed { action } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
             let rt = MonarrRuntime::build(cfg).await?;
-            let out = match action {
-                CrossSeedCommands::Search {
-                    apply,
-                    limit,
-                    tracker,
-                } => {
-                    rt.crossseed_search_scan(serde_json::json!({
-                        "dry_run": !apply,
-                        "limit": limit,
-                        "tracker": tracker,
-                    }))
-                    .await?
+            let out: Result<serde_json::Value> = async {
+                match action {
+                    CrossSeedCommands::Search {
+                        apply,
+                        limit,
+                        tracker,
+                    } => {
+                        rt.crossseed_search_scan(serde_json::json!({
+                            "dry_run": !apply,
+                            "limit": limit,
+                            "tracker": tracker,
+                        }))
+                        .await
+                    }
                 }
-            };
-            println!("{}", serde_json::to_string_pretty(&out)?);
+                .map_err(Into::into)
+            }
+            .await;
+            let _ = rt.shutdown(Duration::from_secs(5)).await;
+            println!("{}", serde_json::to_string_pretty(&out?)?);
             Ok(())
         }
         Commands::Guardian { action } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            if matches!(action, GuardianCommands::Audit) {
+                if let Some(result) =
+                    local_status::query(&cfg, local_status::Query::GuardianAudit).await?
+                {
+                    println!("{}", serde_json::to_string_pretty(&result)?);
+                    return Ok(());
+                }
+            }
             let rt = MonarrRuntime::build(cfg).await?;
             let out = match action {
-                GuardianCommands::Audit => rt.guardian_audit().await?,
+                GuardianCommands::Audit => rt.guardian_audit().await,
             };
-            println!("{}", serde_json::to_string_pretty(&out)?);
+            let _ = rt.shutdown(Duration::from_secs(5)).await;
+            println!("{}", serde_json::to_string_pretty(&out?)?);
             Ok(())
         }
         Commands::QbitHook {
@@ -3619,10 +3736,14 @@ async fn shutdown_signal() {
 
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed installing SIGTERM handler; awaiting Ctrl-C only");
+                std::future::pending::<()>().await;
+            }
         }
     };
 
@@ -3912,7 +4033,7 @@ async fn run_qbit_cli(
                 &artifact.url,
                 monarr_kernel::IpScopePolicy::PublicOnly,
             )?;
-            let client = monarr_kernel::HttpClientPool::try_shared()?.standard();
+            let client = monarr_kernel::HttpClientPool::try_shared()?.public_no_redirect();
             let install = qbit_supervisor::download_and_verify_binary(
                 client,
                 &artifact.url,
@@ -3953,11 +4074,13 @@ async fn run_qbit_cli(
         QbitCommands::Stop {
             instance,
             profile_dir,
+            apply,
             dry_run,
         } => {
             let r = resolve_cli_qbit(config_path, &instance, profile_dir, None, None)?;
             let tracker = qbit_supervisor::SingleSigtermTracker::new();
-            if dry_run {
+            let effective_dry_run = dry_run || !apply;
+            if effective_dry_run {
                 let st = qbit_supervisor::inspect_managed_status(
                     &r.canonical_id,
                     Some(&r.binary_path),
@@ -4102,7 +4225,7 @@ async fn run_qbit_cli(
                 &artifact.url,
                 monarr_kernel::IpScopePolicy::PublicOnly,
             )?;
-            let client = monarr_kernel::HttpClientPool::try_shared()?.standard();
+            let client = monarr_kernel::HttpClientPool::try_shared()?.public_no_redirect();
             let install = qbit_supervisor::download_and_verify_binary(
                 client,
                 &artifact.url,
@@ -4123,11 +4246,13 @@ async fn run_qbit_cli(
         QbitCommands::Rollback {
             instance,
             binary,
+            apply,
             dry_run,
         } => {
             let r = resolve_cli_qbit(config_path, &instance, None, binary, None)?;
             let prev = qbit_supervisor::rollback_path_for(&r.binary_path);
-            if dry_run {
+            let effective_dry_run = dry_run || !apply;
+            if effective_dry_run {
                 return Ok(serde_json::json!({
                     "ok": prev.is_file(),
                     "dry_run": true,
@@ -5133,6 +5258,45 @@ mod tests {
             "--extract-page"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn rc19_cli_flags_and_dry_run_defaults() {
+        use crate::{CollectionsCommands, TransitionCommands};
+        let cut =
+            Cli::try_parse_from(["monarr", "transition", "cutover", "--compat-shims", "false"])
+                .expect("cutover --compat-shims false must parse");
+        assert!(matches!(
+            cut.command,
+            Commands::Transition {
+                action: TransitionCommands::Cutover {
+                    compat_shims: false,
+                    ..
+                }
+            }
+        ));
+        let reset = Cli::try_parse_from(["monarr", "collections", "overlays-reset"])
+            .expect("overlays-reset parses");
+        assert!(matches!(
+            reset.command,
+            Commands::Collections {
+                action: CollectionsCommands::OverlaysReset { apply: false, .. }
+            }
+        ));
+        let stop = Cli::try_parse_from(["monarr", "qbit", "stop"]).expect("qbit stop parses");
+        assert!(matches!(
+            stop.command,
+            Commands::Qbit {
+                action: QbitCommands::Stop { apply: false, .. }
+            }
+        ));
+        let rb = Cli::try_parse_from(["monarr", "qbit", "rollback"]).expect("qbit rollback parses");
+        assert!(matches!(
+            rb.command,
+            Commands::Qbit {
+                action: QbitCommands::Rollback { apply: false, .. }
+            }
+        ));
     }
 
     #[cfg(feature = "media-books")]

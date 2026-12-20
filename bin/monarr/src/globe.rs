@@ -16,6 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
@@ -80,6 +81,7 @@ pub struct GlobeService {
     atlas_download_lock: tokio::sync::Mutex<()>,
     auto_home: Mutex<Option<GlobeHomeAnchor>>,
     last_wan_probe: Mutex<Option<Instant>>,
+    wan_detect_in_flight: AtomicBool,
 }
 
 pub fn parse_backend_filter(raw: Option<&str>) -> Option<TransferBackendKind> {
@@ -216,7 +218,8 @@ impl GlobeService {
 
         let mut key_bytes = [0u8; 32];
         let rng = SystemRandom::new();
-        let _ = rng.fill(&mut key_bytes);
+        rng.fill(&mut key_bytes)
+            .expect("CSPRNG failed initializing globe token key");
         let token_key = hmac::Key::new(hmac::HMAC_SHA256, &key_bytes);
 
         Arc::new(Self {
@@ -228,6 +231,7 @@ impl GlobeService {
             atlas_download_lock: tokio::sync::Mutex::new(()),
             auto_home: Mutex::new(None),
             last_wan_probe: Mutex::new(None),
+            wan_detect_in_flight: AtomicBool::new(false),
         })
     }
 
@@ -275,6 +279,25 @@ impl GlobeService {
         if !enabled {
             return None;
         }
+        if self
+            .wan_detect_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return if force {
+                None
+            } else {
+                self.auto_home.lock().ok().and_then(|g| g.clone())
+            };
+        }
+        struct InFlightGuard<'a>(&'a AtomicBool);
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _in_flight = InFlightGuard(&self.wan_detect_in_flight);
+
         if !force {
             if let Some(existing) = self.auto_home.lock().ok().and_then(|g| g.clone()) {
                 return Some(existing);

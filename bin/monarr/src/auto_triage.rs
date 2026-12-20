@@ -529,11 +529,17 @@ pub fn spawn_auto_triage_watcher(
             .no_redirect_lan_safe()
             .clone();
 
+        let mut log_closed = false;
+        let mut in_flight = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                maybe_log = log_rx.recv() => {
-                    let Some(captured) = maybe_log else { continue; };
+                Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {},
+                maybe_log = log_rx.recv(), if !log_closed => {
+                    let Some(captured) = maybe_log else {
+                        log_closed = true;
+                        continue;
+                    };
                     let fp = stable_log_error_fingerprint(&captured.target, &captured.message);
                     events.publish(MonarrEvent::SiteErrorCaptured {
                         fingerprint: fp,
@@ -572,7 +578,7 @@ pub fn spawn_auto_triage_watcher(
                             .map(ToOwned::to_owned)
                         {
                             let client = http.clone();
-                            tokio::spawn(async move {
+                            in_flight.spawn(async move {
                                 let url = format!(
                                     "{}/v1/incidents/resolve",
                                     base_url.trim_end_matches('/')
@@ -635,7 +641,7 @@ pub fn spawn_auto_triage_watcher(
                     let client = http.clone();
                     let auto_repair = web_cfg.assistant_auto_repair;
                     let cooldown_secs = web_cfg.assistant_triage_cooldown_secs;
-                    tokio::spawn(async move {
+                    in_flight.spawn(async move {
                         let modules = control_clone.list_modules().await;
                         let recent_events = events_clone.recent(15);
                         let mut payload = json!({
@@ -676,6 +682,16 @@ pub fn spawn_auto_triage_watcher(
                         }
                     });
                 }
+            }
+        }
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !in_flight.is_empty() {
+            if tokio::time::timeout_at(drain_deadline, in_flight.join_next())
+                .await
+                .is_err()
+            {
+                in_flight.abort_all();
+                break;
             }
         }
     })
@@ -767,6 +783,7 @@ fn append_rotated_jsonl(path: &Path, line: &str, max_bytes: u64) -> std::io::Res
 /// `INFO` summary every 5 minutes so multi-day burn-ins have durable resource & fault history.
 pub fn spawn_burnin_telemetry_heartbeat(
     data_dir: PathBuf,
+    db_path: PathBuf,
     events: EventBus,
     control: Arc<dyn ControlPlane>,
     cancel: CancellationToken,
@@ -774,9 +791,12 @@ pub fn spawn_burnin_telemetry_heartbeat(
     tokio::spawn(async move {
         let started = Instant::now();
         let telemetry_path = data_dir.join("telemetry").join("burnin-telemetry.jsonl");
-        let db_path = data_dir.join("monarr.db");
-        let wal_path = data_dir.join("monarr.db-wal");
-        let shm_path = data_dir.join("monarr.db-shm");
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_path = PathBuf::from(wal_os);
+        let mut shm_os = db_path.as_os_str().to_os_string();
+        shm_os.push("-shm");
+        let shm_path = PathBuf::from(shm_os);
         let git_sha = option_env!("MONARR_GIT_SHA").unwrap_or("unknown");
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

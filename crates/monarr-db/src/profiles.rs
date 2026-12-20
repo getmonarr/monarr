@@ -730,7 +730,7 @@ impl Database {
         &self,
         limit: usize,
     ) -> Result<Vec<ReleaseTimingMetric>> {
-        let cap = limit.max(1) as i64;
+        let cap = i64::try_from(limit.clamp(1, 10_000)).unwrap_or(10_000);
         self.with_conn(move |conn| {
             let mut stmt = conn
                 .prepare(
@@ -782,6 +782,8 @@ impl Database {
 
     pub async fn upsert_scene_mapping(&self, row: &SceneMappingRow) -> Result<()> {
         let r = row.clone();
+        let tvdb_i64 = i64::try_from(r.tvdb_id)
+            .map_err(|_| MonarrError::Parse("scene mapping tvdb_id exceeds i64::MAX".into()))?;
         self.with_conn(move |conn| {
             conn.execute(
                 "INSERT INTO scene_mappings (
@@ -798,7 +800,7 @@ impl Database {
                    updated_at = excluded.updated_at",
                 params![
                     r.id,
-                    i64::try_from(r.tvdb_id).unwrap_or(0),
+                    tvdb_i64,
                     r.title,
                     r.parse_term,
                     r.search_term,
@@ -815,8 +817,15 @@ impl Database {
     }
 
     pub async fn list_scene_mappings(&self, tvdb_id: Option<u64>) -> Result<Vec<SceneMappingRow>> {
+        let filter_tvdb = tvdb_id
+            .map(|tid| {
+                i64::try_from(tid).map_err(|_| {
+                    MonarrError::Parse("scene mapping tvdb_id exceeds i64::MAX".into())
+                })
+            })
+            .transpose()?;
         self.with_conn(move |conn| {
-            let sql = if tvdb_id.is_some() {
+            let sql = if filter_tvdb.is_some() {
                 "SELECT id, tvdb_id, title, parse_term, search_term, season_number, scene_season_number, scene_origin, updated_at
                  FROM scene_mappings WHERE tvdb_id = ?1 ORDER BY title ASC"
             } else {
@@ -843,9 +852,9 @@ impl Database {
                 })
             };
             let mut out = Vec::new();
-            if let Some(tid) = tvdb_id {
+            if let Some(tid) = filter_tvdb {
                 let rows = stmt
-                    .query_map(params![i64::try_from(tid).unwrap_or(0)], mapper)
+                    .query_map(params![tid], mapper)
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                 for r in rows {
                     out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
@@ -878,9 +887,11 @@ impl Database {
                    updated_at = excluded.updated_at",
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let tmdb_i64 = i64::try_from(r.tmdb_id)
+            .map_err(|_| MonarrError::Parse("movie collection tmdb_id exceeds i64::MAX".into()))?;
         stmt.execute(params![
             r.id,
-            i64::try_from(r.tmdb_id).unwrap_or(0),
+            tmdb_i64,
             r.title,
             i64::from(r.monitored),
             r.quality_profile,
@@ -1283,7 +1294,7 @@ impl Database {
         let filter = item_id.map(ToOwned::to_owned);
         self.with_conn_map(
             move |conn| {
-                let lim = limit.map(|l| i64::try_from(l.max(1)).unwrap_or(i64::MAX));
+                let lim = limit.map(|l| i64::try_from(l.clamp(1, 10_000)).unwrap_or(10_000));
                 let sql = if filter.is_some() {
                     "SELECT b.id, b.catalog_item_id, b.node_ids_json, b.source_title, b.info_hash,
                             b.protocol, b.indexer, b.quality_json, b.languages_json, b.message, b.created_at
@@ -1504,15 +1515,20 @@ impl Database {
             let Some(cur_lbl) = existing_by_id else {
                 return Ok(None);
             };
-            let conflicting: Option<String> = tx
-                .query_row(
-                    "SELECT id FROM tags WHERE LOWER(label) = LOWER(?1) AND id != ?2 LIMIT 1",
-                    params![lbl, tid],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            if let Some(other_id) = conflicting {
+            let conflicting: Vec<String> = {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "SELECT id FROM tags WHERE LOWER(label) = LOWER(?1) AND id != ?2",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let out = stmt
+                    .query_map(params![lbl, tid], |r| r.get::<_, String>(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                out
+            };
+            for other_id in conflicting {
                 tx.execute(
                     "INSERT OR IGNORE INTO catalog_tags (catalog_item_id, tag_id)
                      SELECT catalog_item_id, ?1 FROM catalog_tags WHERE tag_id = ?2",
@@ -2655,5 +2671,43 @@ mod tests {
         assert_eq!(hist.len(), 3);
         assert_eq!(hist[0]["policy_revision"], "rev-5");
         assert_eq!(hist[2]["policy_revision"], "rev-3");
+    }
+
+    #[tokio::test]
+    async fn rename_tag_merges_all_case_duplicates_and_rejects_u64_overflow() {
+        let db = Database::open_in_memory().unwrap();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO tags (id, label) VALUES ('t-a', '4K'), ('t-b', '4k'), ('t-c', 'hdr');",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        let renamed = db.rename_tag("t-c", "4k").await.unwrap().unwrap();
+        assert_eq!(renamed.label, "4k");
+        let tags = db.list_tags().await.unwrap();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].id, "t-c");
+
+        let bad_scene = SceneMappingRow {
+            id: "sm-ovf".into(),
+            tvdb_id: u64::MAX,
+            title: "Overflow".into(),
+            parse_term: "overflow".into(),
+            search_term: "overflow".into(),
+            season_number: None,
+            scene_season_number: None,
+            scene_origin: Some("test".into()),
+            updated_at: Utc::now(),
+        };
+        assert!(matches!(
+            db.upsert_scene_mapping(&bad_scene).await,
+            Err(MonarrError::Parse(_))
+        ));
+        assert!(matches!(
+            db.list_scene_mappings(Some(u64::MAX)).await,
+            Err(MonarrError::Parse(_))
+        ));
     }
 }

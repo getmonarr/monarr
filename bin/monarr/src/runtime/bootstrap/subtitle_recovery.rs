@@ -39,8 +39,14 @@ fn decode(name: &str, bytes: &[u8]) -> Result<Vec<Selection>> {
 
 fn private(file: &File, dir: bool) -> Result<()> {
     let m = file.metadata().map_err(|_| rejected())?;
+    let egid = rustix::process::getegid().as_raw();
+    // Permit root-owned 0700/0600 or 0750/0640 readable by our effective GID;
+    // still forbid world access and any non-root write bits on a RDONLY mount.
+    let mode_ok = (m.mode() & 0o007 == 0)
+        && (m.mode() & 0o020 == 0)
+        && ((m.mode() & 0o050 == 0) || m.gid() == egid);
     if m.uid() != 0
-        || m.mode() & 0o077 != 0
+        || !mode_ok
         || !(if dir {
             m.is_dir()
         } else {
@@ -97,7 +103,12 @@ async fn admit(
     index: usize,
     total: usize,
 ) -> Result<bool> {
-    let _transition = rt.try_acquire_transition_read_gate(ACTION)?;
+    if rt.config.read().await.general.lock_runtime_mutations {
+        return Ok(false);
+    }
+    let Ok(_transition) = rt.try_acquire_transition_read_gate(ACTION) else {
+        return Ok(false);
+    };
     let Some(item) = rt.db.get_catalog_item(&selected.catalog_item_id).await? else {
         return Ok(true);
     };
@@ -113,15 +124,19 @@ async fn admit(
     }) {
         return Ok(false);
     }
-    rt.ensure_mutations_allowed_for_kind(item.kind, ACTION)
-        .await?;
+    match rt
+        .ensure_mutations_allowed_for_kind(item.kind, ACTION)
+        .await
+    {
+        Ok(()) => {}
+        Err(MonarrError::Policy(_)) => return Ok(false),
+        Err(err) => return Err(err),
+    }
     #[cfg(feature = "plex")]
     if rt.plex.should_defer_maintenance().is_some() {
         return Ok(false);
     }
-    if rt.db.with_conn(|c| intake_busy(c)).await?
-        || rt.config.read().await.general.lock_runtime_mutations
-    {
+    if rt.db.with_conn(|c| intake_busy(c)).await? {
         return Ok(false);
     }
     let states = list_subtitle_provider_states(&rt.db).await?;
@@ -196,11 +211,35 @@ async fn admit(
                 })
         })
     });
+    let (library_root, ffprobe_bin) = {
+        let full = rt.config.read().await;
+        let root = match item.kind {
+            MediaKind::Tv => Some(full.media.tv_root.clone()),
+            MediaKind::Movie => Some(full.media.movie_root.clone()),
+            _ => None,
+        }
+        .filter(|p| !p.as_os_str().is_empty() && item.root_path.starts_with(p))
+        .or_else(|| {
+            full.storage
+                .media_roots
+                .iter()
+                .find(|p| item.root_path.starts_with(p))
+                .cloned()
+        })
+        .or_else(|| full.storage.media_roots.first().cloned())
+        .unwrap_or_else(|| item.root_path.clone());
+        let ffprobe = if full.media.ffprobe_bin.trim().is_empty() {
+            std::path::PathBuf::from("ffprobe")
+        } else {
+            std::path::PathBuf::from(full.media.ffprobe_bin.trim())
+        };
+        (root, ffprobe)
+    };
     let report = refresh_trusted_guarded(
         &rt.db,
         std::slice::from_ref(selected),
-        Path::new("/data/Library"),
-        Path::new("/usr/bin/ffprobe"),
+        &library_root,
+        &ffprobe_bin,
         &policy,
         permitted,
     )

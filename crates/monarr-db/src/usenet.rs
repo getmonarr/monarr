@@ -386,10 +386,14 @@ impl Database {
         {
             return Err(monarr_core::movie_owner::denied());
         }
-        let b = binding.clone();
+        let mut b = binding.clone();
+        b.info_hash = b.info_hash.trim().to_ascii_lowercase();
         let instance = instance.to_owned();
         let scope = self.request_scope.clone();
         let repair = crate::TorrentRepairClaim::current();
+        if let Some(ref claim) = repair {
+            claim.check_withdrawal_current_off_lock().await?;
+        }
         let session = self.provision_session;
         self.with_conn(move |conn| {
             let tx = conn
@@ -403,7 +407,7 @@ impl Database {
             }
             let now = b.created_at.to_rfc3339();
             let existing: Option<(String, String, bool)> = tx.query_row(
-                "SELECT catalog_item_id,node_ids_json,blocklisted FROM transfer_bindings WHERE info_hash=?1 LIMIT 1",
+                "SELECT catalog_item_id,node_ids_json,blocklisted FROM transfer_bindings WHERE lower(info_hash)=?1 LIMIT 1",
                 [&b.info_hash], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))
             ).optional().map_err(db_err)?;
             if let Some((item, nodes, blocked)) = existing {
@@ -411,8 +415,8 @@ impl Database {
                     return Err(MonarrError::Policy("NZB is blocklisted or already bound to different targets".into()));
                 }
                 let retry = tx.execute(
-                    "DELETE FROM transfer_bindings WHERE info_hash=?1 AND state='failed' AND blocklisted=0
-                     AND EXISTS(SELECT 1 FROM usenet_jobs WHERE info_hash=?1 AND (removed=1 OR checkpoint IS NULL))",
+                    "DELETE FROM transfer_bindings WHERE lower(info_hash)=?1 AND state='failed' AND blocklisted=0
+                     AND EXISTS(SELECT 1 FROM usenet_jobs WHERE lower(info_hash)=?1 AND (removed=1 OR checkpoint IS NULL))",
                     [&b.info_hash],
                 ).map_err(db_err)?;
                 if retry == 0 {
@@ -935,7 +939,7 @@ impl Database {
         marker: &str,
         reason: &'static str,
     ) -> Result<()> {
-        let hash = info.info_hash.to_ascii_lowercase();
+        let hash = info.info_hash.trim().to_ascii_lowercase();
         let instance = info.instance_id.clone();
         let generation = info.added_at.to_rfc3339();
         let marker = marker.to_owned();
@@ -1171,7 +1175,7 @@ impl Database {
                 Some("submission_unknown" | "submission_sending")
             )
             && (info.state != TransferState::Error || state == "failed");
-        let hash = info.info_hash.to_ascii_lowercase();
+        let hash = info.info_hash.trim().to_ascii_lowercase();
         let instance = info.instance_id.clone();
         let generation = info.added_at.to_rfc3339();
         let category = info.category.clone();
@@ -1184,7 +1188,7 @@ impl Database {
             // An item may enter quarantine after binding, during client preflight.
             if reserved_binding_id.is_some() || native_retry {
                 let mut stmt = tx.prepare(
-                    "SELECT catalog_item_id FROM transfer_bindings WHERE info_hash=?1",
+                    "SELECT catalog_item_id FROM transfer_bindings WHERE lower(info_hash)=?1",
                 ).map_err(db_err)?;
                 let items = stmt.query_map([&hash], |r| r.get::<_, String>(0)).map_err(db_err)?;
                 for item in items {
@@ -1194,7 +1198,7 @@ impl Database {
             if native_retry {
                 let blocklisted: bool = tx
                     .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM transfer_bindings WHERE info_hash=?1 AND blocklisted=1)",
+                        "SELECT EXISTS(SELECT 1 FROM transfer_bindings WHERE lower(info_hash)=?1 AND blocklisted=1)",
                         params![hash],
                         |row| row.get(0),
                     )
@@ -1209,13 +1213,13 @@ impl Database {
             if let Some(owner) = &reservation {
                 let allowed: bool = tx.query_row(
                     "SELECT CASE WHEN ?2 IS NULL THEN
-                        NOT EXISTS(SELECT 1 FROM transfer_bindings WHERE info_hash=?1)
+                        NOT EXISTS(SELECT 1 FROM transfer_bindings WHERE lower(info_hash)=?1)
                      ELSE EXISTS(SELECT 1 FROM transfer_bindings b
-                         JOIN usenet_jobs j ON j.info_hash=b.info_hash
-                         WHERE b.info_hash=?1 AND b.id=?2 AND b.state='snatched'
+                         JOIN usenet_jobs j ON lower(j.info_hash)=lower(b.info_hash)
+                         WHERE lower(b.info_hash)=?1 AND b.id=?2 AND b.state='snatched'
                          AND b.blocklisted=0 AND j.instance_id=?3 AND j.checkpoint IS NULL
                          AND NOT EXISTS(SELECT 1 FROM transfer_bindings other
-                             WHERE other.info_hash=?1 AND other.id<>?2)) END",
+                             WHERE lower(other.info_hash)=?1 AND other.id<>?2)) END",
                     params![hash,owner.binding_id,instance], |row| row.get(0),
                 ).map_err(db_err)?;
                 if !allowed { return Ok(false); }
@@ -1367,13 +1371,13 @@ impl Database {
 
     /// Hash-only controls are unsafe once another generation has owned this key.
     pub async fn external_usenet_requires_generation(&self, info: &TransferInfo) -> Result<bool> {
-        let hash = info.info_hash.clone();
+        let hash = info.info_hash.trim().to_ascii_lowercase();
         let instance = info.instance_id.clone();
         let generation = info.added_at.to_rfc3339();
         self.with_conn(move |conn| {
             conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM external_usenet_submissions
-                   WHERE instance_id=?1 AND info_hash=?2 AND generation<>'' AND generation<>?3)",
+                   WHERE instance_id=?1 AND lower(info_hash)=?2 AND generation<>'' AND generation<>?3)",
                 params![instance, hash, generation],
                 |row| row.get(0),
             )

@@ -619,6 +619,8 @@ pub struct MonarrRuntime {
     pub(crate) transition_mutation_gate: Arc<RwLock<()>>,
     // Keep module changes and their overlay writes in the same order.
     module_change: tokio::sync::Mutex<()>,
+    // Serialize config patches so self.config.write() is never held across async SQLite I/O.
+    pub(crate) config_patch_lock: tokio::sync::Mutex<()>,
     artwork_enrichment_cache: Arc<ArtworkEnrichmentCache>,
     globe_inputs_cache: Arc<GlobeInputsCache>,
     #[cfg(feature = "media-subtitles")]

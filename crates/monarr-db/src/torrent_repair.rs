@@ -179,6 +179,17 @@ impl TorrentRepairClaim {
         REPAIR.try_with(Clone::clone).ok()
     }
 
+    pub(crate) async fn check_withdrawal_current_off_lock(&self) -> Result<()> {
+        let Some(source) = self.withdrawal.as_ref() else {
+            return Ok(());
+        };
+        let revision = source.revision.clone();
+        let file = source.file.clone();
+        tokio::task::spawn_blocking(move || revision.check_current(&file))
+            .await
+            .map_err(|e| MonarrError::Internal(e.to_string()))?
+    }
+
     pub(crate) fn consume_tx(&self, tx: &Transaction<'_>, binding: &TransferBinding) -> Result<()> {
         if let Some(source) = &self.withdrawal {
             // The normal reservation checks have already excluded conflicts.
@@ -201,7 +212,6 @@ impl TorrentRepairClaim {
             {
                 return Err(MonarrError::Policy("withdrawn seed identity or target changed".into()));
             }
-            source.revision.check_current(&source.file)?;
         }
         if self.item_id != binding.catalog_item_id
             || self.failed_hash.eq_ignore_ascii_case(&binding.info_hash)
@@ -313,6 +323,7 @@ impl Database {
         reason: &str,
         targets: Vec<Option<String>>,
     ) -> Result<TorrentRepairPlan> {
+        let hash = hash.trim().to_ascii_lowercase();
         let mut plan = TorrentRepairPlan::default();
         if targets.is_empty() {
             return Ok(plan);
@@ -332,11 +343,11 @@ impl Database {
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM catalog_items WHERE id=?1 AND kind=?2 AND monitored<>0
                           AND status NOT IN ('retired','unmonitored'))
-                    AND NOT EXISTS(SELECT 1 FROM transfer_bindings WHERE info_hash=?3 AND attempt_id=?4
+                    AND NOT EXISTS(SELECT 1 FROM transfer_bindings WHERE lower(info_hash)=?3 AND attempt_id=?4
                           AND (catalog_item_id<>?1 OR state='held'))
                     AND NOT EXISTS(SELECT 1 FROM torrent_repair_intents WHERE catalog_item_id=?1
-                          AND failed_info_hash=?3 AND state IN ('pending','dispatched'))",
-                params![item_id, kind.as_str(), hash, owner],
+                          AND lower(failed_info_hash)=?3 AND state IN ('pending','dispatched'))",
+                params![item_id, kind.as_str(), &hash, owner],
                 |r| r.get(0),
             )
             .map_err(db_err)?;
@@ -356,8 +367,14 @@ impl Database {
                     continue;
                 }
             }
-            let Some((admitted, used)) =
-                Self::reserve_failed_search_in_tx(tx, item_id, target.as_deref(), None, hash, now)?
+            let Some((admitted, used)) = Self::reserve_failed_search_in_tx(
+                tx,
+                item_id,
+                target.as_deref(),
+                None,
+                &hash,
+                now,
+            )?
             else {
                 continue;
             };
@@ -381,12 +398,12 @@ impl Database {
              canonical_release_key,reason,state,claim_revision,created_at,updated_at)
              SELECT ?1,b.id,NULLIF(b.attempt_id,''),?2,?3,?4,'hash:'||?4,?5,'pending',0,?6,?6
              FROM (SELECT 1) LEFT JOIN transfer_bindings b
-               ON b.catalog_item_id=?2 AND b.info_hash=?4 AND b.attempt_id=?7",
+               ON b.catalog_item_id=?2 AND lower(b.info_hash)=?4 AND b.attempt_id=?7",
             params![
                 id,
                 item_id,
                 serde_json::to_string(&nodes).map_err(db_err)?,
-                hash,
+                &hash,
                 reason,
                 now.to_rfc3339(),
                 owner
@@ -395,8 +412,8 @@ impl Database {
         .map_err(db_err)?;
         tx.execute(
             "UPDATE release_blocklist SET repair_intent_id=?1
-             WHERE active=1 AND scope_kind='catalog_binding' AND catalog_item_id=?2 AND info_hash=?3",
-            params![id,item_id,hash]
+             WHERE active=1 AND scope_kind='catalog_binding' AND catalog_item_id=?2 AND lower(info_hash)=?3",
+            params![id,item_id,&hash]
         ).map_err(db_err)?;
         plan.id = Some(id);
         Ok(plan)

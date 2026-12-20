@@ -1784,7 +1784,11 @@ async fn parity_fixes_racer_probe_feeds_worker_and_crossseed_auth() {
 #[tokio::test]
 async fn parity_fixes_bazarr_seerr_and_kometa_originals() {
     let tmp = TempDirGuard::new("monarr-parity-c");
-    let rt = build_test_runtime(&tmp.0).await;
+    let mut cfg = test_monarr_config(&tmp.0);
+    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
+    cfg.storage.media_roots.push(tmp.0.join("movies"));
+    cfg.plex.machine_id = Some("srv-1".to_string());
+    let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
     for id in [
         ModuleId::MediaSubtitles,
         ModuleId::Requests,
@@ -1962,8 +1966,7 @@ async fn parity_fixes_bazarr_seerr_and_kometa_originals() {
         }
     });
     let pin_login = rt
-        .seerr_authenticate_local(
-            "__plex_pin__",
+        .seerr_authenticate_plex_pin(
             &json!({
                 "pin_id": 42,
                 "code": "WXYZ",
@@ -2895,7 +2898,9 @@ async fn graceful_shutdown_drains_core_tasks_and_truncates_wal_without_shm() {
     cfg.modules.racer = false;
     cfg.modules.retention = true;
 
-    let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
+    let rt = MonarrRuntime::build_for_serve(cfg)
+        .await
+        .expect("build runtime");
     rt.registry.start_enabled().await;
 
     // 1. Core non-module background tasks are captured and tracked for graceful drain.

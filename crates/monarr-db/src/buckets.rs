@@ -208,6 +208,11 @@ impl Database {
         &self,
         input: &NewLibraryBucketInput,
     ) -> Result<LibraryBucketRow> {
+        validate_bucket_fields(
+            Some(&input.name),
+            Some(&input.color),
+            input.default_root_path.as_deref(),
+        )?;
         let input = input.clone();
         let now = Utc::now().to_rfc3339();
         let raw = self
@@ -237,8 +242,10 @@ impl Database {
                             [],
                             |r| r.get(0),
                         )
-                        .unwrap_or(0);
-                    max_order + 10
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    max_order.checked_add(10).ok_or_else(|| {
+                        MonarrError::Database("library bucket sort_order overflow".into())
+                    })?
                 } else {
                     input.sort_order
                 };
@@ -279,6 +286,11 @@ impl Database {
         id: &str,
         patch: &LibraryBucketPatch,
     ) -> Result<Option<LibraryBucketRow>> {
+        validate_bucket_fields(
+            patch.name.as_deref(),
+            patch.color.as_deref(),
+            patch.default_root_path.as_ref().and_then(|o| o.as_deref()),
+        )?;
         let id = id.to_string();
         let patch = patch.clone();
         self.with_conn_map(
@@ -592,5 +604,57 @@ mod tests {
         assert_eq!(ch_after.bucket_id, None);
         let feed_after = db.get_rss_feed(&feed.id).await.unwrap().unwrap();
         assert_eq!(feed_after.bucket_id, None);
+    }
+
+    #[tokio::test]
+    async fn create_and_update_bucket_validate_fields() {
+        let db = Database::open_in_memory().unwrap();
+        let bad = NewLibraryBucketInput {
+            id: "bad".into(),
+            name: "   ".into(),
+            color: "sky".into(),
+            icon: "folder".into(),
+            default_root_path: None,
+            default_quality_profile: None,
+            sort_order: 0,
+        };
+        assert!(matches!(
+            db.create_library_bucket(&bad).await,
+            Err(MonarrError::Parse(_))
+        ));
+        let ok = db
+            .create_library_bucket(&NewLibraryBucketInput {
+                id: "valid".into(),
+                name: "Valid".into(),
+                color: "sky".into(),
+                icon: "folder".into(),
+                default_root_path: Some("/movies".into()),
+                default_quality_profile: None,
+                sort_order: 0,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            db.update_library_bucket(
+                &ok.id,
+                &LibraryBucketPatch {
+                    color: Some("neon".into()),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(MonarrError::Parse(_))
+        ));
+        assert!(matches!(
+            db.update_library_bucket(
+                &ok.id,
+                &LibraryBucketPatch {
+                    default_root_path: Some(Some("../escape".into())),
+                    ..Default::default()
+                },
+            )
+            .await,
+            Err(MonarrError::Parse(_))
+        ));
     }
 }

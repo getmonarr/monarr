@@ -706,7 +706,8 @@ impl Database {
         validate_bundle_file_and_event(file, event, &parsed)?;
 
         // Compute/verify disk SHA-256 outside any SQLite write lock.
-        let (digest_bytes, sha_hex, stat_token) = compute_file_revision_off_lock(file).await?;
+        let (digest_bytes, sha_hex, stat_token) =
+            compute_file_revision_off_lock(file, self.byte_verify_admission_arc()).await?;
         if sha_hex != parsed.sha256 {
             return Err(MonarrError::Policy(
                 "rss publication sha256 mismatch".into(),
@@ -890,7 +891,8 @@ impl Database {
         }
 
         // Compute/verify disk SHA-256 outside any SQLite write lock.
-        let (digest_bytes, sha_hex, stat_token) = compute_file_revision_off_lock(file).await?;
+        let (digest_bytes, sha_hex, stat_token) =
+            compute_file_revision_off_lock(file, self.byte_verify_admission_arc()).await?;
         if sha_hex != parsed.sha256 {
             return Err(MonarrError::Policy(
                 "youtube publication sha256 mismatch".into(),
@@ -1046,14 +1048,23 @@ impl Database {
         &self,
         key_prefix: &str,
     ) -> Result<Vec<(String, Value)>> {
-        let prefix_pattern = format!("{}%", key_prefix.trim());
+        let escaped = key_prefix
+            .trim()
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let prefix_pattern = format!("{escaped}%");
         self.with_conn(move |conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT key, value_json FROM kv_settings
-                     WHERE key LIKE ?1
-                       AND (COALESCE(json_extract(value_json, '$.committed'), 0) = 0
-                            OR COALESCE(json_extract(value_json, '$.retire'), 0) = 1)
+                     WHERE key LIKE ?1 ESCAPE '\\'
+                       AND CASE
+                               WHEN json_valid(value_json) = 1 THEN
+                                   COALESCE(json_extract(value_json, '$.committed'), 0) = 0
+                                   OR COALESCE(json_extract(value_json, '$.retire'), 0) = 1
+                               ELSE 0
+                           END
                      ORDER BY key ASC LIMIT 128",
                 )
                 .map_err(db_error)?;
@@ -1845,16 +1856,41 @@ fn save_recipient_ledger_tx(
 
 async fn compute_file_revision_off_lock(
     file: &MediaFileEntry,
+    admission: std::sync::Arc<dyn monarr_core::ByteVerificationAdmission>,
 ) -> Result<(Vec<u8>, String, String)> {
+    let _permit = admission.acquire_byte_verify(false).await?;
     let path = file.path.clone();
     let expected_size = file.size_bytes;
+    #[cfg(unix)]
+    let (expected_dev, expected_ino) = (file.dev, file.ino);
     tokio::task::spawn_blocking(move || {
         use std::io::Read as _;
-        let meta = std::fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != expected_size {
+        #[cfg(unix)]
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        let pre_meta = std::fs::symlink_metadata(&path)?;
+        if pre_meta.file_type().is_symlink()
+            || !pre_meta.is_file()
+            || pre_meta.len() != expected_size
+        {
             return Err(MonarrError::Policy("media revision unavailable".into()));
         }
-        let mut reader = std::fs::File::open(&path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        opts.custom_flags(
+            rustix::fs::OFlags::NOFOLLOW.bits() as i32 | rustix::fs::OFlags::NONBLOCK.bits() as i32,
+        );
+        let mut reader = opts.open(&path)?;
+        let open_meta = reader.metadata()?;
+        if !open_meta.is_file() || open_meta.len() != expected_size {
+            return Err(MonarrError::Policy("media revision unavailable".into()));
+        }
+        #[cfg(unix)]
+        if open_meta.dev() != expected_dev || open_meta.ino() != expected_ino {
+            return Err(MonarrError::Policy(
+                "media revision identity mismatch".into(),
+            ));
+        }
         let mut ctx = Sha256Context::new(&SHA256);
         let mut buf = [0u8; 64 * 1024];
         loop {
@@ -1864,10 +1900,28 @@ async fn compute_file_revision_off_lock(
             }
             ctx.update(&buf[..n]);
         }
+        let post_meta = reader.metadata()?;
+        if !post_meta.is_file() || post_meta.len() != expected_size {
+            return Err(MonarrError::Policy(
+                "media revision changed while hashing".into(),
+            ));
+        }
+        #[cfg(unix)]
+        if post_meta.dev() != open_meta.dev()
+            || post_meta.ino() != open_meta.ino()
+            || post_meta.ctime() != open_meta.ctime()
+            || post_meta.ctime_nsec() != open_meta.ctime_nsec()
+            || post_meta.mtime() != open_meta.mtime()
+            || post_meta.mtime_nsec() != open_meta.mtime_nsec()
+        {
+            return Err(MonarrError::Policy(
+                "media revision changed while hashing".into(),
+            ));
+        }
         let sum = ctx.finish();
         let bytes = sum.as_ref().to_vec();
         let hex = hex_lower(&bytes);
-        let stat_token = format_stat_token(&meta);
+        let stat_token = format_stat_token(&post_meta);
         Ok((bytes, hex, stat_token))
     })
     .await
@@ -1943,18 +1997,24 @@ fn insert_media_file_and_revision_tx(
             && ex_path == path_s
             && ex_sha.as_deref() == Some(digest_bytes)
         {
-            conn.execute(
-                "UPDATE media_files
-                 SET superseded = 0, size_bytes = ?2, dev = ?3, ino = ?4
-                 WHERE id = ?1",
-                params![
-                    file.id,
-                    file.size_bytes as i64,
-                    file.dev as i64,
-                    file.ino as i64
-                ],
-            )
-            .map_err(db_error)?;
+            let changed = conn
+                .execute(
+                    "UPDATE media_files
+                     SET superseded = 0, size_bytes = ?2, dev = ?3, ino = ?4
+                     WHERE id = ?1 AND superseded IN (0, 1)",
+                    params![
+                        file.id,
+                        file.size_bytes as i64,
+                        file.dev as i64,
+                        file.ino as i64
+                    ],
+                )
+                .map_err(db_error)?;
+            if changed != 1 {
+                return Err(MonarrError::Policy(
+                    "media file is held on identity hold and cannot be reactivated".into(),
+                ));
+            }
         } else {
             return Err(MonarrError::Policy(
                 "preexisting or foreign media file at destination".into(),

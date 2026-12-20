@@ -1167,10 +1167,10 @@ fn exec_horizon_link_catalog_items(
     let mut cat_stmt = conn
         .prepare(
             "SELECT id, kind, title, year, external_id,
-                    json_extract(metadata_json, '$.imdb_id'),
-                    json_extract(metadata_json, '$.tmdb_id'),
-                    json_extract(metadata_json, '$.tvdb_id'),
-                    json_extract(metadata_json, '$.tvmaze_id'),
+                    CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.imdb_id') END,
+                    CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.tmdb_id') END,
+                    CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.tvdb_id') END,
+                    CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.tvmaze_id') END,
                     metadata_json
              FROM catalog_items
              WHERE kind IN ('tv', 'movie')",
@@ -1373,7 +1373,21 @@ fn exec_horizon_link_catalog_items(
         for (title_id, cat_id, existing_meta) in &matched {
             if let Some(milestones) = milestones_by_title.get(title_id) {
                 if !milestones.is_empty() {
-                    let meta: Value = serde_json::from_str(existing_meta).unwrap_or(Value::Null);
+                    let meta: Value = if existing_meta.trim().is_empty() {
+                        Value::Object(Default::default())
+                    } else {
+                        match serde_json::from_str(existing_meta) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                tracing::warn!(
+                                    catalog_item_id = %cat_id,
+                                    error = %err,
+                                    "skipping horizon metadata write on corrupt catalog metadata_json"
+                                );
+                                continue;
+                            }
+                        }
+                    };
                     let mut meta_obj = meta.as_object().cloned().unwrap_or_default();
                     meta_obj.insert(
                         "horizon".to_string(),
@@ -1793,11 +1807,17 @@ impl Database {
         }
         if let Some(from) = q.from_utc {
             sql_params.push(rusqlite::types::Value::Text(from.to_rfc3339()));
-            clauses.push(format!("e.release_time_utc >= ?{}", sql_params.len()));
+            clauses.push(format!(
+                "julianday(e.release_time_utc) >= julianday(?{})",
+                sql_params.len()
+            ));
         }
         if let Some(to) = q.to_utc {
             sql_params.push(rusqlite::types::Value::Text(to.to_rfc3339()));
-            clauses.push(format!("e.release_time_utc <= ?{}", sql_params.len()));
+            clauses.push(format!(
+                "julianday(e.release_time_utc) <= julianday(?{})",
+                sql_params.len()
+            ));
         }
         if let Some(ref search) = q.q {
             let s = search.trim().to_ascii_lowercase();
@@ -1869,7 +1889,9 @@ impl Database {
                 let mut data_params = sql_params;
                 data_params.push(rusqlite::types::Value::Integer(limit as i64));
                 let lim_idx = data_params.len();
-                data_params.push(rusqlite::types::Value::Integer(q.offset as i64));
+                data_params.push(rusqlite::types::Value::Integer(
+                    i64::try_from(q.offset).unwrap_or(i64::MAX),
+                ));
                 let off_idx = data_params.len();
 
                 let data_sql = format!(
@@ -1884,7 +1906,7 @@ impl Database {
                      FROM horizon_events e
                      JOIN horizon_titles t ON t.id = e.title_id
                      WHERE {where_sql}
-                     ORDER BY e.release_time_utc ASC, t.heat_score DESC, t.title ASC
+                     ORDER BY julianday(e.release_time_utc) ASC, t.heat_score DESC, t.title ASC
                      LIMIT ?{lim_idx} OFFSET ?{off_idx}"
                 );
 
@@ -2093,7 +2115,9 @@ impl Database {
                 let mut data_params = sql_params;
                 data_params.push(rusqlite::types::Value::Integer(limit as i64));
                 let lim_idx = data_params.len();
-                data_params.push(rusqlite::types::Value::Integer(q.offset as i64));
+                data_params.push(rusqlite::types::Value::Integer(
+                    i64::try_from(q.offset).unwrap_or(i64::MAX),
+                ));
                 let off_idx = data_params.len();
 
                 let data_sql = format!(
@@ -2259,8 +2283,8 @@ impl Database {
 
         let mut clauses = vec![
             "t.curation_state != 'ignored'".to_string(),
-            "e.release_time_utc >= ?1".to_string(),
-            "e.release_time_utc < ?2".to_string(),
+            "julianday(e.release_time_utc) >= julianday(?1)".to_string(),
+            "julianday(e.release_time_utc) < julianday(?2)".to_string(),
             "(e.kind = 'movie' OR e.premiere_kind IN ('new_series', 'returning_season') OR e.episode = 1)".to_string(),
         ];
         let mut sql_params: Vec<rusqlite::types::Value> = vec![
@@ -3041,6 +3065,9 @@ impl Database {
         source_title_id: &str,
         target_title_id: &str,
     ) -> Result<()> {
+        if source_title_id == target_title_id {
+            return Ok(());
+        }
         let src = source_title_id.to_string();
         let dst = target_title_id.to_string();
         self.with_conn(move |conn| {
@@ -3146,12 +3173,12 @@ impl Database {
                      ORDER BY
                        CASE WHEN EXISTS (
                            SELECT 1 FROM horizon_events e
-                           WHERE e.title_id = t.id AND e.release_time_utc >= ?1
+                           WHERE e.title_id = t.id AND julianday(e.release_time_utc) >= julianday(?1)
                        ) THEN 0 ELSE 1 END ASC,
                        CASE WHEN t.kind = 'movie' THEN 0 ELSE 1 END ASC,
                        CASE WHEN EXISTS (
                            SELECT 1 FROM horizon_events e
-                           WHERE e.title_id = t.id AND e.release_time_utc >= ?1
+                           WHERE e.title_id = t.id AND julianday(e.release_time_utc) >= julianday(?1)
                              AND (e.premiere_kind IN ('new_series', 'returning_season') OR e.episode = 1)
                        ) THEN 0 ELSE 1 END ASC,
                        CASE WHEN t.poster_url IS NULL OR t.poster_url = '' THEN 0 ELSE 1 END ASC,
@@ -3365,5 +3392,81 @@ mod tests {
             .unwrap();
         assert_eq!(movies.len(), 1);
         assert_eq!(movies[0].title_id, "movie:m1");
+    }
+
+    #[tokio::test]
+    async fn horizon_self_merge_preserves_title_and_events_and_clamps_offset() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        db.horizon_upsert_title(&HorizonTitleRow {
+            id: "tv:self".into(),
+            kind: "tv".into(),
+            title: "Self Merge".into(),
+            normalized_title: "self merge".into(),
+            year: Some(2026),
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            tvmaze_id: None,
+            network: None,
+            genre: None,
+            overview: None,
+            poster_url: None,
+            backdrop_url: None,
+            popularity_users: 0,
+            heat_score: 0,
+            heat_signals: serde_json::json!({}),
+            show_type: None,
+            language: None,
+            rating: None,
+            series_status: None,
+            is_streaming: false,
+            air_schedule: None,
+            is_new_series: false,
+            first_seen_at: now,
+            source_added_at: None,
+            status: "upcoming".into(),
+            curation_state: "active".into(),
+            catalog_item_id: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO horizon_events (
+                    id, title_id, kind, milestone, release_time_utc, has_exact_time,
+                    primary_source, source_count, confidence, updated_at
+                 ) VALUES ('ev-self', 'tv:self', 'tv', 'premiere', '2026-06-01T00:00:00Z', 1, 'test', 1, 1.0, '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        db.horizon_merge_titles("tv:self", "tv:self").await.unwrap();
+        let ev_count: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM horizon_events WHERE title_id = 'tv:self'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(ev_count, 1);
+
+        let (rows, _) = db
+            .horizon_list_next_events(HorizonNextQuery {
+                offset: usize::MAX,
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(rows.is_empty());
     }
 }

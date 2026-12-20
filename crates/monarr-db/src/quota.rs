@@ -281,6 +281,7 @@ impl PersistentHourlyQuotaBudget {
         wall_now: i64,
     ) -> std::result::Result<u32, String> {
         if let Some(ref db) = self.db {
+            let _persist_guard = self.persist_lock.lock().await;
             let loaded = db.get_kv(&self.kv_key()).await.map_err(|err| {
                 format!("failed reading hourly quota for '{}': {err}", self.scope_id)
             })?;

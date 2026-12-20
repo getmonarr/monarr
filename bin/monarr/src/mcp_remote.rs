@@ -107,6 +107,11 @@ async fn forward(
         return Ok(Value::Null);
     }
     ensure!(response.status().is_success(), "MCP transport failure");
+    let is_sse = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         ensure!(
@@ -115,7 +120,11 @@ async fn forward(
         );
         body.extend_from_slice(&chunk);
     }
-    let mut out: Value = serde_json::from_slice(&body)?;
+    let mut out: Value = if is_sse {
+        parse_sse_jsonrpc_reply(&body, &msg["id"])?
+    } else {
+        serde_json::from_slice(&body)?
+    };
     ensure!(
         out["jsonrpc"] == "2.0" && out["id"] == msg["id"],
         "MCP reply mismatch"
@@ -157,6 +166,35 @@ async fn forward(
     Ok(out)
 }
 
+fn parse_sse_jsonrpc_reply(body: &[u8], expected_id: &Value) -> Result<Value> {
+    let text = std::str::from_utf8(body)?;
+    let mut data_lines: Vec<&str> = Vec::new();
+    let mut last_parsed: Option<Value> = None;
+    for raw_line in text.lines().chain(std::iter::once("")) {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            if !data_lines.is_empty() {
+                let payload = data_lines.join("\n");
+                data_lines.clear();
+                if payload.trim().is_empty() || payload.trim() == "[DONE]" {
+                    continue;
+                }
+                if let Ok(val) = serde_json::from_str::<Value>(&payload) {
+                    if val.get("id") == Some(expected_id) {
+                        return Ok(val);
+                    }
+                    last_parsed = Some(val);
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+        }
+    }
+    last_parsed.ok_or_else(|| anyhow::anyhow!("SSE stream contained no JSON-RPC payload"))
+}
+
 pub(super) async fn serve(config: &Path, secret: &Path, endpoint: Url, legacy: bool) -> Result<()> {
     check_endpoint(&endpoint, legacy)?;
     let client = Client::builder()
@@ -173,7 +211,19 @@ pub(super) async fn serve(config: &Path, secret: &Path, endpoint: Url, legacy: b
             StdioLine::Eof => break,
             StdioLine::TooLarge => anyhow::bail!("oversize MCP request"),
             StdioLine::Line(line) if line.iter().all(u8::is_ascii_whitespace) => continue,
-            StdioLine::Line(line) => serde_json::from_slice(&line)?,
+            StdioLine::Line(line) => match serde_json::from_slice(&line) {
+                Ok(val) => val,
+                Err(_) => {
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32700, "message": "Parse error" }
+                    });
+                    output.write_all(format!("{reply}\n").as_bytes()).await?;
+                    output.flush().await?;
+                    continue;
+                }
+            },
         };
         let cfg = MonarrConfig::load_from_path(config)?.mcp;
         ensure!(
@@ -221,5 +271,13 @@ mod tests {
             assert!(check_endpoint(&url, true).is_err());
             assert!(check_endpoint(&url, false).is_err());
         }
+    }
+
+    #[test]
+    fn parses_sse_jsonrpc_reply_matching_id() {
+        let sse = b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":false}}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}\n\n";
+        let out = parse_sse_jsonrpc_reply(sse, &json!(2)).expect("parse sse");
+        assert_eq!(out["id"], json!(2));
+        assert_eq!(out["result"]["ok"], json!(true));
     }
 }

@@ -191,6 +191,28 @@ fn apply_sql_migration_tx(
     })
 }
 
+fn sqlite_immutable_readonly_uri(path: &Path) -> Option<String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let raw = abs.to_str()?;
+    let mut encoded = String::with_capacity(raw.len() + 28);
+    encoded.push_str("file:");
+    for ch in raw.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3f"),
+            '#' => encoded.push_str("%23"),
+            ' ' => encoded.push_str("%20"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    Some(encoded)
+}
+
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with_options(path, DatabaseOpenOptions::default())
@@ -205,8 +227,23 @@ impl Database {
         if opts.read_only {
             let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
                 | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            let conn = Connection::open_with_flags(path, flags)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut wal_os = path.as_os_str().to_os_string();
+            wal_os.push("-wal");
+            let has_nonempty_wal = std::fs::metadata(Path::new(&wal_os))
+                .map(|m| m.len() > 0)
+                .unwrap_or(false);
+            let conn = if !has_nonempty_wal {
+                if let Some(uri) = sqlite_immutable_readonly_uri(path) {
+                    Connection::open_with_flags(&uri, flags | rusqlite::OpenFlags::SQLITE_OPEN_URI)
+                        .map_err(|e| MonarrError::Database(e.to_string()))?
+                } else {
+                    Connection::open_with_flags(path, flags)
+                        .map_err(|e| MonarrError::Database(e.to_string()))?
+                }
+            } else {
+                Connection::open_with_flags(path, flags)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?
+            };
             return Self::configure_and_migrate(conn, true, opts);
         }
         if let Some(parent) = path.parent() {
@@ -327,6 +364,7 @@ impl Database {
             conn.execute_batch(
                 "PRAGMA query_only = ON;
                  PRAGMA busy_timeout = 5000;
+                 PRAGMA locking_mode = EXCLUSIVE;
                  PRAGMA temp_store = MEMORY;
                  PRAGMA cache_size = -12000;
                  PRAGMA mmap_size = 0;",
@@ -370,6 +408,22 @@ impl Database {
             }
 
             Self::run_migrations_on_conn(&mut conn)?;
+            conn.execute_batch(
+                "INSERT INTO kv_settings (key, value_json, updated_at)
+                 VALUES (
+                     'claim_revision_clock:v1',
+                     CAST(MAX(
+                         COALESCE((SELECT MAX(claim_revision) FROM torrent_attempts), 0),
+                         COALESCE((SELECT MAX(claim_revision) FROM release_reservations), 0),
+                         COALESCE((SELECT MAX(claim_revision) FROM release_blocklist), 0)
+                     ) AS TEXT),
+                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                 )
+                 ON CONFLICT(key) DO UPDATE SET
+                     value_json = CAST(MAX(CAST(kv_settings.value_json AS INTEGER), CAST(excluded.value_json AS INTEGER)) AS TEXT),
+                     updated_at = excluded.updated_at;",
+            )
+            .map_err(|e| MonarrError::Database(format!("claim_revision_clock sync failed: {e}")))?;
             let _ = conn.execute_batch(
                 "PRAGMA analysis_limit = 0; PRAGMA optimize(0x10002); ANALYZE postprocess_jobs;",
             );
@@ -592,6 +646,9 @@ impl Database {
             Ok(())
         })?;
 
+        if max_version < 20 {
+            return Ok(());
+        }
         apply_migration_tx(conn, 20, "migration 0020", |tx| {
             tx.execute_batch(MIGRATION_0020)
                 .map_err(|e| MonarrError::Database(format!("migration 0020 failed: {e}")))?;
@@ -622,6 +679,9 @@ impl Database {
             Ok(())
         })?;
 
+        if max_version < 21 {
+            return Ok(());
+        }
         apply_migration_tx(conn, 21, "migration 0021", |tx| {
             let pp_cols = existing_table_columns(tx, "postprocess_jobs")?;
             if !pp_cols.contains("lease_owner") {
@@ -693,6 +753,9 @@ impl Database {
             Ok(())
         })?;
 
+        if max_version < 22 {
+            return Ok(());
+        }
         apply_migration_tx(conn, 22, "migration 0022", |tx| {
             tx.execute_batch(MIGRATION_0022)
                 .map_err(|e| MonarrError::Database(format!("migration 0022 failed: {e}")))?;
@@ -786,8 +849,14 @@ impl Database {
             Ok(())
         })?;
 
+        if max_version < 23 {
+            return Ok(());
+        }
         apply_sql_migration_tx(conn, 23, "migration 0023", MIGRATION_0023)?;
 
+        if max_version < 24 {
+            return Ok(());
+        }
         apply_migration_tx(conn, 24, "migration 0024", |tx| {
             ensure_table_columns(
                 tx,
@@ -841,6 +910,9 @@ impl Database {
             Ok(())
         })?;
 
+        if max_version < 25 {
+            return Ok(());
+        }
         apply_migration_tx(conn, 25, "migration 0025", |tx| {
             tx.execute_batch(MIGRATION_0025)
                 .map_err(|e| MonarrError::Database(format!("migration 0025 failed: {e}")))?;
@@ -862,6 +934,9 @@ impl Database {
             Ok(())
         })?;
 
+        if max_version < 26 {
+            return Ok(());
+        }
         apply_migration_tx(conn, 26, "migration 0026", |tx| {
             tx.execute_batch(MIGRATION_0026)
                 .map_err(|e| MonarrError::Database(format!("migration 0026 failed: {e}")))?;
@@ -967,8 +1042,14 @@ impl Database {
             Ok(())
         })?;
 
+        if max_version < 27 {
+            return Ok(());
+        }
         apply_sql_migration_tx(conn, 27, "migration 0027", MIGRATION_0027)?;
 
+        if max_version < 28 {
+            return Ok(());
+        }
         apply_migration_tx(conn, 28, "migration 0028", |tx| {
             tx.execute_batch(MIGRATION_0028)
                 .map_err(|e| MonarrError::Database(format!("migration 0028 failed: {e}")))?;
@@ -1014,6 +1095,9 @@ impl Database {
             Ok(())
         })?;
 
+        if max_version < 29 {
+            return Ok(());
+        }
         apply_migration_tx(conn, 29, "migration 0029", |tx| {
             tx.execute_batch(MIGRATION_0029)
                 .map_err(|e| MonarrError::Database(format!("migration 0029 failed: {e}")))?;

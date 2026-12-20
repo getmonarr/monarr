@@ -191,7 +191,7 @@ impl MonarrRuntime {
         if is_new {
             let db = self.db.clone();
             let expected_folder = std::path::PathBuf::from(projected_path);
-            tokio::spawn(async move {
+            let handle = tokio::spawn(async move {
                 let outcome = monarr_arr::domains::music::catalog_api::rescan_artist_folder(
                     &db,
                     &internal_id,
@@ -226,6 +226,7 @@ impl MonarrRuntime {
                     }
                 }
             });
+            self.register_core_task("lidarr_rescan", handle).await;
         }
 
         Ok(resource)

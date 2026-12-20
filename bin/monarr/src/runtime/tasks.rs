@@ -52,8 +52,10 @@ impl MonarrRuntime {
                 tokio::spawn(Arc::clone(self).incident_worker()),
             ));
         }
+        let heartbeat_db_path = cfg.resolved_db_path();
         let heartbeat_handle = crate::auto_triage::spawn_burnin_telemetry_heartbeat(
             heartbeat_data_dir,
+            heartbeat_db_path,
             heartbeat_events,
             Arc::clone(&runtime) as Arc<dyn ControlPlane>,
             runtime.core_cancel.child_token(),
@@ -71,7 +73,6 @@ impl MonarrRuntime {
             let maint_tel = runtime.telemetry_db.clone();
             let maint_cfg = Arc::clone(&runtime.config);
             let last_watch_prune = Arc::new(std::sync::atomic::AtomicI64::new(0));
-            let retain_days = cfg.globe.history_hourly_retention_days.max(1) as i64;
             let maint_cadence = if runtime.memory_budget.constrained_256m {
                 std::time::Duration::from_secs(4 * 3600)
             } else {
@@ -94,15 +95,24 @@ impl MonarrRuntime {
                     let last_watch_prune = Arc::clone(&last_watch_prune);
                     async move {
                         let _ = maint_tel.flush().await;
+                        let retain_days = maint_cfg
+                            .read()
+                            .await
+                            .globe
+                            .history_hourly_retention_days
+                            .max(1) as i64;
                         if let Err(err) = maint_tel.prune_older_than(retain_days).await {
                             warn!(error = %err, "periodic telemetry_db prune failed");
                         }
                         let now = chrono::Utc::now();
                         let last_ts = last_watch_prune.load(std::sync::atomic::Ordering::Relaxed);
                         if last_ts == 0 || (now.timestamp() - last_ts) >= 24 * 3600 {
-                            let watch_retain_days = {
+                            let (watch_retain_days, job_retain_days) = {
                                 let c = maint_cfg.read().await;
-                                i64::from(c.arr.telemetry.retain_days.max(1))
+                                (
+                                    i64::from(c.arr.telemetry.retain_days.max(1)),
+                                    i64::from(c.arr.postprocess.job_retention_days.max(1)),
+                                )
                             };
                             let cutoff = now - chrono::Duration::days(watch_retain_days);
                             match maint_db.prune_watch_events_older_than(cutoff).await {
@@ -115,6 +125,23 @@ impl MonarrRuntime {
                                 Err(err) => {
                                     warn!(error = %err, "periodic watch_events prune failed");
                                 }
+                            }
+                            let job_cutoff =
+                                (now - chrono::Duration::days(job_retain_days)).to_rfc3339();
+                            if let Err(err) = maint_db
+                                .with_conn(move |conn| {
+                                    conn.execute(
+                                        "DELETE FROM postprocess_jobs
+                                         WHERE status IN ('succeeded', 'dead_letter', 'cancelled')
+                                           AND julianday(updated_at) < julianday(?1)",
+                                        monarr_db::rusqlite::params![&job_cutoff],
+                                    )
+                                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                                    Ok(())
+                                })
+                                .await
+                            {
+                                warn!(error = %err, "periodic postprocess_jobs prune failed");
                             }
                         }
                         if let Err(err) = maint_db
@@ -196,6 +223,7 @@ impl MonarrRuntime {
                     if ids.len() == 16 {
                         import_wake.notify_one();
                     }
+                    let mut had_defer_err = false;
                     for id in &ids {
                         #[cfg(feature = "notifications")]
                         if email_registry.is_enabled_sync(ModuleId::Notifications) {
@@ -205,12 +233,13 @@ impl MonarrRuntime {
                         if send_import_email(&email_db, id, &email).await.is_err() {
                             warn!("import email deferred or awaiting confirmation");
                             if email_db.defer_import_effect(id).await.is_err() {
+                                had_defer_err = true;
                                 break;
                             }
                         }
                     }
                     let _ = email_db.reconcilable_import_effects().await;
-                    if ids.is_empty() {
+                    if ids.is_empty() || had_defer_err {
                         tokio::select! {
                             _ = import_wake.notified() => {},
                             _ = poll.tick() => {},
@@ -219,9 +248,11 @@ impl MonarrRuntime {
                 }
             };
             tokio::pin!(fallback_imports);
+            let mut in_flight_emails = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
                     _ = email_cancel.cancelled() => break,
+                    Some(_) = in_flight_emails.join_next(), if !in_flight_emails.is_empty() => {},
                     _ = &mut fallback_imports => break,
                     recv = rx.recv() => {
                         match recv {
@@ -281,7 +312,7 @@ impl MonarrRuntime {
                                                 .find(|n| n.name.eq_ignore_ascii_case(&network))
                                                 .map(|n| n.nick.clone())
                                                 .unwrap_or_else(|| "testusr".into());
-                                            tokio::spawn(async move {
+                                            in_flight_emails.spawn(async move {
                                                 let thread_id: String =
                                                     uuid::Uuid::new_v4().simple().to_string()[..8]
                                                         .to_string();
@@ -395,7 +426,7 @@ impl MonarrRuntime {
                                 let Some(rendered) = crate::email_template::render_event_notification(&ev, None) else {
                                     continue;
                                 };
-                                tokio::spawn(async move {
+                                in_flight_emails.spawn(async move {
                                     if let Err(err) = crate::email::send_smtp_email_html(
                                         &email_cfg,
                                         None,
@@ -446,7 +477,7 @@ impl MonarrRuntime {
                                 }
                                 alert_gate.persist_to_db(&email_db, now).await;
                                 let db_clone = email_db.clone();
-                                tokio::spawn(async move {
+                                in_flight_emails.spawn(async move {
                                     let ctx = load_email_event_context(&db_clone, &ev).await;
                                     let Some(rendered) = crate::email_template::render_event_notification(
                                         &ev,
@@ -474,6 +505,16 @@ impl MonarrRuntime {
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
                     }
+                }
+            }
+            let drain_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !in_flight_emails.is_empty() {
+                if tokio::time::timeout_at(drain_deadline, in_flight_emails.join_next())
+                    .await
+                    .is_err()
+                {
+                    in_flight_emails.abort_all();
+                    break;
                 }
             }
         });
@@ -542,8 +583,6 @@ impl MonarrRuntime {
                                                 if seen_uids.contains(&msg.uid) {
                                                     continue;
                                                 }
-                                                seen_uids.push(msg.uid);
-                                                seen_dirty = true;
 
                                                 let sender_email = msg
                                                     .from
@@ -560,6 +599,8 @@ impl MonarrRuntime {
                                                         bcfg.require_dkim_or_spf_pass,
                                                     );
                                                 if !sender_ok || !auth_ok {
+                                                    seen_uids.push(msg.uid);
+                                                    seen_dirty = true;
                                                     let mut guard = poll_tel
                                                         .lock()
                                                         .unwrap_or_else(|e| e.into_inner());
@@ -576,6 +617,8 @@ impl MonarrRuntime {
                                                 if let Some(auto_reason) =
                                                     crate::email::is_automated_or_bounce_email(&msg)
                                                 {
+                                                    seen_uids.push(msg.uid);
+                                                    seen_dirty = true;
                                                     let mut guard = poll_tel
                                                         .lock()
                                                         .unwrap_or_else(|e| e.into_inner());
@@ -593,6 +636,8 @@ impl MonarrRuntime {
                                                     msg.references.as_deref(),
                                                     &msg.subject,
                                                 ) else {
+                                                    seen_uids.push(msg.uid);
+                                                    seen_dirty = true;
                                                     let mut guard = poll_tel
                                                         .lock()
                                                         .unwrap_or_else(|e| e.into_inner());
@@ -607,6 +652,8 @@ impl MonarrRuntime {
                                                     )
                                                     .await
                                                 else {
+                                                    seen_uids.push(msg.uid);
+                                                    seen_dirty = true;
                                                     let mut guard = poll_tel
                                                         .lock()
                                                         .unwrap_or_else(|e| e.into_inner());
@@ -621,6 +668,8 @@ impl MonarrRuntime {
                                                         bcfg.max_reply_lines,
                                                     );
                                                 if reply_lines.is_empty() {
+                                                    seen_uids.push(msg.uid);
+                                                    seen_dirty = true;
                                                     continue;
                                                 }
 
@@ -640,6 +689,8 @@ impl MonarrRuntime {
                                                     reply_proof,
                                                 ) {
                                                     Ok(_cnt) => {
+                                                        seen_uids.push(msg.uid);
+                                                        seen_dirty = true;
                                                         let mut guard = poll_tel
                                                             .lock()
                                                             .unwrap_or_else(|e| e.into_inner());
@@ -649,12 +700,28 @@ impl MonarrRuntime {
                                                         );
                                                     }
                                                     Err(err) => {
+                                                        let err_l = err.to_ascii_lowercase();
+                                                        let permanent = err_l.contains("blocked")
+                                                            || err_l.contains("forbidden")
+                                                            || err_l.contains("not permitted")
+                                                            || err_l.contains("without verified")
+                                                            || err_l.contains("invalid target");
+                                                        if permanent {
+                                                            seen_uids.push(msg.uid);
+                                                            seen_dirty = true;
+                                                        }
                                                         let mut guard = poll_tel
                                                             .lock()
                                                             .unwrap_or_else(|e| e.into_inner());
                                                         guard.replies_rejected += 1;
                                                         guard.last_error = Some(err.clone());
-                                                        warn!(error = %err, thread_id = %tid, "failed to relay email reply to IRC");
+                                                        warn!(
+                                                            error = %err,
+                                                            uid = msg.uid,
+                                                            thread_id = %tid,
+                                                            retryable = !permanent,
+                                                            "failed to relay email reply to IRC"
+                                                        );
                                                     }
                                                 }
                                             }
@@ -711,13 +778,14 @@ impl MonarrRuntime {
             let stream_flag = Arc::clone(&stream_defer_flag);
             let mut rx = defer_events.subscribe();
             let d_cfg = Arc::clone(&runtime.config);
+            let d_plex = runtime.plex.clone();
             let defer_cancel = runtime.core_cancel.child_token();
             let defer_handle = tokio::spawn(async move {
                 loop {
                     tokio::select! {
                         _ = defer_cancel.cancelled() => break,
-                        Ok(ev) = rx.recv() => {
-                            if let monarr_core::MonarrEvent::PlexSessionUpdated { active_count, .. } = ev {
+                        res = rx.recv() => match res {
+                            Ok(monarr_core::MonarrEvent::PlexSessionUpdated { active_count, .. }) => {
                                 let defer_enabled = d_cfg
                                     .read()
                                     .await
@@ -728,6 +796,21 @@ impl MonarrRuntime {
                                     std::sync::atomic::Ordering::SeqCst,
                                 );
                             }
+                            Ok(_) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                warn!(skipped, "stream_deferral event receiver lagged; resyncing stream state");
+                                let defer_enabled = d_cfg
+                                    .read()
+                                    .await
+                                    .effective_plex_config()
+                                    .defer_maintenance_during_streams;
+                                let active = d_plex.should_defer_maintenance().is_some();
+                                stream_flag.store(
+                                    defer_enabled && active,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                );
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
                     }
                 }

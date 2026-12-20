@@ -590,19 +590,45 @@ pub struct IrcBridgeThread {
 }
 
 pub async fn save_irc_bridge_thread(db: &Database, thread: IrcBridgeThread) -> Result<()> {
-    let mut threads: Vec<IrcBridgeThread> = match db.get_kv(IRC_BRIDGE_THREADS_KV_KEY).await? {
-        Some(v) => serde_json::from_value(v).unwrap_or_default(),
-        None => Vec::new(),
-    };
-    threads.retain(|t| !t.thread_id.eq_ignore_ascii_case(&thread.thread_id));
-    threads.push(thread);
-    if threads.len() > 200 {
-        let drop_cnt = threads.len() - 200;
-        threads.drain(0..drop_cnt);
-    }
-    let val = serde_json::to_value(threads)
-        .map_err(|e| MonarrError::Parse(format!("failed to serialize bridge threads: {e}")))?;
-    db.set_kv(IRC_BRIDGE_THREADS_KV_KEY, &val).await
+    let key = IRC_BRIDGE_THREADS_KV_KEY.to_string();
+    db.with_conn(move |conn| {
+        let tx = conn
+            .transaction_with_behavior(monarr_db::rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let existing: Option<String> = {
+            use monarr_db::rusqlite::OptionalExtension;
+            tx.query_row(
+                "SELECT value_json FROM kv_settings WHERE key = ?1",
+                monarr_db::rusqlite::params![&key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))?
+        };
+        let mut threads: Vec<IrcBridgeThread> = existing
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        threads.retain(|t| !t.thread_id.eq_ignore_ascii_case(&thread.thread_id));
+        threads.push(thread);
+        if threads.len() > 200 {
+            let drop_cnt = threads.len() - 200;
+            threads.drain(0..drop_cnt);
+        }
+        let val_json = serde_json::to_string(&threads)
+            .map_err(|e| MonarrError::Parse(format!("failed to serialize bridge threads: {e}")))?;
+        let now = chrono::Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO kv_settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            monarr_db::rusqlite::params![&key, &val_json, &now],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(())
+    })
+    .await
 }
 
 pub async fn lookup_irc_bridge_thread(
@@ -4246,5 +4272,40 @@ mod tests {
             .expect("LAN IMAP host should be permitted");
         assert_eq!(lan.len(), 1);
         assert_eq!(lan[0].port(), 993);
+    }
+
+    #[tokio::test]
+    async fn rc14_save_irc_bridge_thread_is_atomic_under_concurrency() {
+        let dir = std::env::temp_dir().join(format!("monarr-irc-atomic-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir.join("monarr.db")).unwrap();
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..10 {
+            let db_c = db.clone();
+            set.spawn(async move {
+                save_irc_bridge_thread(
+                    &db_c,
+                    IrcBridgeThread {
+                        thread_id: format!("thr-{i}"),
+                        network: "test".into(),
+                        target: "#chan".into(),
+                        is_dm: false,
+                        original_sender: "nick".into(),
+                        created_at: chrono::Utc::now().to_rfc3339(),
+                    },
+                )
+                .await
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            res.unwrap().unwrap();
+        }
+        for i in 0..10 {
+            assert!(lookup_irc_bridge_thread(&db, &format!("thr-{i}"))
+                .await
+                .unwrap()
+                .is_some());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

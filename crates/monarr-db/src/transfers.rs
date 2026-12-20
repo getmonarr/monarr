@@ -289,7 +289,7 @@ impl Database {
                 }
             }
             tx.execute(
-                "DELETE FROM guardian_audit_log WHERE created_at < ?1",
+                "DELETE FROM guardian_audit_log WHERE julianday(created_at) < julianday(?1)",
                 params![cutoff_str],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -818,23 +818,18 @@ impl Database {
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             if updated > 0 {
                 for (id, item_id, title) in &rows {
-                    let _ = tx.execute(
+                    tx.execute(
                         "DELETE FROM kv_settings WHERE key = ?1",
                         params![Database::transfer_hold_key(id)],
-                    );
-                    let rev: i64 = tx
-                        .query_row(
-                            "SELECT 1 + coalesce(max(claim_revision), 0) FROM release_blocklist",
-                            [],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(1);
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rev = crate::torrent_attempts::next_attempt_revision_tx(&tx)?;
                     let (scope_kind, scope_key) = if !scope.is_empty() {
                         ("attempt_scoped", format!("{scope}:{ih}"))
                     } else {
                         ("catalog_binding", format!("{item_id}:{ih}"))
                     };
-                    let _ = tx.execute(
+                    tx.execute(
                         "INSERT INTO release_blocklist(
                              id, scope_kind, scope_key, info_hash, canonical_release_key,
                              release_title, catalog_item_id, attempt_id, reason, disposition,
@@ -855,7 +850,8 @@ impl Database {
                             rev,
                             &now
                         ],
-                    );
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
                 }
             }
             tx.commit()
@@ -1752,7 +1748,7 @@ impl Database {
             ));
         }
         let ih = raw_hash.to_ascii_lowercase();
-        if raw_hash != ih && raw_hash.trim() != raw_hash {
+        if raw_hash.bytes().any(|b| b.is_ascii_whitespace()) {
             return Err(MonarrError::Policy("invalid blocklist info_hash".into()));
         }
         let reason_norm = {
@@ -1902,13 +1898,7 @@ impl Database {
 
             let now = Utc::now().to_rfc3339();
             if newly_inserted || mark_bindings {
-                let rev: i64 = tx
-                    .query_row(
-                        "SELECT 1 + coalesce(max(claim_revision), 0) FROM release_blocklist",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .map_err(err)?;
+                let rev = crate::torrent_attempts::next_attempt_revision_tx(&tx)?;
                 let scope_key = format!("{item_id}:{ih}");
                 let ck = format!("hash:{ih}");
                 if record_grab_history {
@@ -1984,10 +1974,11 @@ impl Database {
                         .map_err(err)?;
                     if changed == 1 {
                         updated_bindings += 1;
-                        let _ = tx.execute(
+                        tx.execute(
                             "DELETE FROM kv_settings WHERE key = ?1",
                             params![Database::transfer_hold_key(&id)],
-                        );
+                        )
+                        .map_err(err)?;
                     }
                 }
             }
@@ -2664,8 +2655,8 @@ fn build_transfer_file_binding(r: RawTransferFileBindingTuple) -> TransferFileBi
         catalog_item_id: r.4,
         catalog_node_id: r.5,
         media_file_id: r.6,
-        dev: r.7.map(|v| v.max(0) as u64),
-        ino: r.8.map(|v| v.max(0) as u64),
+        dev: r.7.map(|v| v as u64),
+        ino: r.8.map(|v| v as u64),
         match_source: BindingMatchSource::from_str_lossy(&r.9),
         confidence: r.10 as f32,
         imported_at: parse_rfc3339_opt_utc(r.11.as_deref()),
@@ -4305,13 +4296,7 @@ fn commit_blocklist_decision_tx(
         }
     }
 
-    let rev: i64 = tx
-        .query_row(
-            "SELECT 1 + coalesce(max(claim_revision), 0) FROM release_blocklist",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(err)?;
+    let rev = crate::torrent_attempts::next_attempt_revision_tx(&tx)?;
     let now = Utc::now().to_rfc3339();
 
     let mut updated_count = 0usize;
@@ -4326,10 +4311,11 @@ fn commit_blocklist_decision_tx(
             .map_err(err)?;
         if changed == 1 {
             updated_count += 1;
-            let _ = tx.execute(
+            tx.execute(
                 "DELETE FROM kv_settings WHERE key = ?1",
                 params![Database::transfer_hold_key(&b.0)],
-            );
+            )
+            .map_err(err)?;
         }
     }
 
@@ -4397,14 +4383,14 @@ fn commit_blocklist_decision_tx(
                     && !crate::CatalogCoverage::pending_overlap(&tx, item_id, &node_ids)?
                 {
                     let targets_opt = (!node_ids.is_empty()).then_some(node_ids.as_slice());
-                    if let Ok(Some((true, _))) = Database::reserve_failed_search_in_tx(
+                    if let Some((true, _)) = Database::reserve_failed_search_in_tx(
                         &tx,
                         item_id,
                         first_node.as_deref(),
                         targets_opt,
                         &resolved_ih,
                         Utc::now(),
-                    ) {
+                    )? {
                         let rid = Uuid::new_v4().to_string();
                         let inserted = tx
                             .execute(

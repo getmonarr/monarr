@@ -772,15 +772,6 @@ impl Database {
                 .await?;
             total += written;
         }
-        if total >= 50 {
-            let _ = self
-                .with_conn(|conn| {
-                    let _ =
-                        conn.execute_batch("PRAGMA analysis_limit = 0; ANALYZE postprocess_jobs;");
-                    Ok(())
-                })
-                .await;
-        }
         Ok(total)
     }
 
@@ -915,30 +906,93 @@ impl Database {
     pub async fn upsert_media_request(&self, req: &MediaRequestRecord) -> Result<()> {
         req.kind.ensure_public_catalog()?;
         let r = req.clone();
-        self.with_conn(move |conn| {
-            conn.execute(
-                "INSERT INTO media_requests (
-                    id, kind, title, external_id, requested_by, status,
-                    catalog_item_id, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(id) DO UPDATE SET
-                   status = excluded.status,
-                   catalog_item_id = excluded.catalog_item_id,
-                   updated_at = excluded.updated_at
-                 WHERE NOT monarr_restricted_kind(media_requests.kind)",
-                params![
-                    r.id,
-                    r.kind.as_str(),
-                    r.title,
-                    r.external_id,
-                    r.requested_by,
-                    r.status,
-                    r.catalog_item_id,
-                    r.created_at.to_rfc3339(),
-                    r.updated_at.to_rfc3339(),
-                ],
-            )
+        let seasons_req_json = r
+            .season_numbers
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
             .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let seasons_avail_json = serde_json::to_string(&r.seasons_available)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let tmdb_id = r
+            .tmdb_id
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| MonarrError::Parse("media_request tmdb_id exceeds i64::MAX".into()))?;
+        let tvdb_id = r
+            .tvdb_id
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| MonarrError::Parse("media_request tvdb_id exceeds i64::MAX".into()))?;
+        let year = r.year.map(i64::from);
+        self.with_conn(move |conn| {
+            let changed = conn
+                .execute(
+                    "INSERT INTO media_requests (
+                        id, kind, title, external_id, requested_by, status,
+                        catalog_item_id, created_at, updated_at,
+                        tmdb_id, tvdb_id, season_numbers_json, quality_profile, root_path, note,
+                        user_id, is_4k, approved_by, declined_reason, media_status,
+                        seasons_available_json, plex_rating_key, poster_url, year
+                     ) VALUES (
+                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                        ?10, ?11, ?12, ?13, ?14, ?15,
+                        ?16, ?17, ?18, ?19, ?20,
+                        ?21, ?22, ?23, ?24
+                     )
+                     ON CONFLICT(id) DO UPDATE SET
+                       status = excluded.status,
+                       catalog_item_id = excluded.catalog_item_id,
+                       updated_at = excluded.updated_at,
+                       tmdb_id = excluded.tmdb_id,
+                       tvdb_id = excluded.tvdb_id,
+                       season_numbers_json = excluded.season_numbers_json,
+                       quality_profile = excluded.quality_profile,
+                       root_path = excluded.root_path,
+                       note = excluded.note,
+                       user_id = excluded.user_id,
+                       is_4k = excluded.is_4k,
+                       approved_by = excluded.approved_by,
+                       declined_reason = excluded.declined_reason,
+                       media_status = excluded.media_status,
+                       seasons_available_json = excluded.seasons_available_json,
+                       plex_rating_key = excluded.plex_rating_key,
+                       poster_url = excluded.poster_url,
+                       year = excluded.year
+                     WHERE NOT monarr_restricted_kind(media_requests.kind)",
+                    params![
+                        r.id,
+                        r.kind.as_str(),
+                        r.title,
+                        r.external_id,
+                        r.requested_by,
+                        r.status,
+                        r.catalog_item_id,
+                        r.created_at.to_rfc3339(),
+                        r.updated_at.to_rfc3339(),
+                        tmdb_id,
+                        tvdb_id,
+                        seasons_req_json,
+                        r.quality_profile,
+                        r.root_path,
+                        r.note,
+                        r.user_id,
+                        i64::from(r.is_4k),
+                        r.approved_by,
+                        r.declined_reason,
+                        r.media_status,
+                        seasons_avail_json,
+                        r.plex_rating_key,
+                        r.poster_url,
+                        year,
+                    ],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            if changed != 1 {
+                return Err(MonarrError::Policy(
+                    "media request target is restricted or unavailable".into(),
+                ));
+            }
             Ok(())
         })
         .await
@@ -947,48 +1001,13 @@ impl Database {
     pub async fn list_media_requests(&self) -> Result<Vec<MediaRequestRecord>> {
         self.with_conn(|conn| {
             let mut stmt = conn
-                .prepare(
-                    "SELECT id, kind, title, external_id, requested_by, status,
-                            catalog_item_id, created_at, updated_at
-                     FROM media_requests WHERE NOT monarr_restricted_kind(kind) ORDER BY created_at DESC",
-                )
+                .prepare(&format!(
+                    "SELECT {MEDIA_REQUEST_FULL_COLS}
+                     FROM media_requests WHERE NOT monarr_restricted_kind(kind) ORDER BY created_at DESC"
+                ))
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             let rows = stmt
-                .query_map([], |row| {
-                    let kind_s: String = row.get(1)?;
-                    let created_s: String = row.get(7)?;
-                    let updated_s: String = row.get(8)?;
-                    Ok(MediaRequestRecord {
-                        id: row.get(0)?,
-                        kind: MediaKind::parse(&kind_s).unwrap_or(MediaKind::Movie),
-                        title: row.get(2)?,
-                        external_id: row.get(3)?,
-                        requested_by: row.get(4)?,
-                        status: row.get(5)?,
-                        catalog_item_id: row.get(6)?,
-                        created_at: DateTime::parse_from_rfc3339(&created_s)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                        updated_at: DateTime::parse_from_rfc3339(&updated_s)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                        user_id: None,
-                        tmdb_id: None,
-                        tvdb_id: None,
-                        season_numbers: None,
-                        seasons_available: Vec::new(),
-                        quality_profile: None,
-                        root_path: None,
-                        is_4k: false,
-                        note: None,
-                        approved_by: None,
-                        declined_reason: None,
-                        media_status: "pending".to_string(),
-                        plex_rating_key: None,
-                        poster_url: None,
-                        year: None,
-                    })
-                })
+                .query_map([], map_media_request_row)
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             let mut out = Vec::new();
             for r in rows {
@@ -1477,7 +1496,7 @@ impl Database {
         self.with_conn(move |conn| {
             let n = conn
                 .execute(
-                    "DELETE FROM watch_events WHERE watched_at < ?1",
+                    "DELETE FROM watch_events WHERE julianday(watched_at) < julianday(?1)",
                     params![cutoff_s],
                 )
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -1621,7 +1640,8 @@ impl Database {
             }
 
             let chosen: i64 = if let Some(pref) = preferred_id.filter(|&p| p > 0) {
-                let p_i64 = i64::try_from(pref).unwrap_or(i64::MAX);
+                let p_i64 = i64::try_from(pref)
+                    .map_err(|_| MonarrError::Parse("compat_id exceeds i64::MAX".into()))?;
                 let taken: Option<String> = tx
                     .query_row(
                         "SELECT internal_id FROM compat_id_map
@@ -1634,22 +1654,31 @@ impl Database {
                 if taken.is_none() {
                     p_i64
                 } else {
-                    tx.query_row(
-                        "SELECT COALESCE(MAX(compat_id), 0) + 1 FROM compat_id_map
+                    let cur_max: Option<i64> = tx
+                        .query_row(
+                            "SELECT MAX(compat_id) FROM compat_id_map
+                             WHERE domain = ?1 AND entity_kind = ?2",
+                            params![dom, ek],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    cur_max.unwrap_or(0).checked_add(1).ok_or_else(|| {
+                        MonarrError::Database("compat_id sequence exhausted".into())
+                    })?
+                }
+            } else {
+                let cur_max: Option<i64> = tx
+                    .query_row(
+                        "SELECT MAX(compat_id) FROM compat_id_map
                          WHERE domain = ?1 AND entity_kind = ?2",
                         params![dom, ek],
                         |r| r.get(0),
                     )
-                    .map_err(|e| MonarrError::Database(e.to_string()))?
-                }
-            } else {
-                tx.query_row(
-                    "SELECT COALESCE(MAX(compat_id), 0) + 1 FROM compat_id_map
-                     WHERE domain = ?1 AND entity_kind = ?2",
-                    params![dom, ek],
-                    |r| r.get(0),
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                cur_max
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or_else(|| MonarrError::Database("compat_id sequence exhausted".into()))?
             };
 
             tx.execute(
@@ -1723,15 +1752,21 @@ impl Database {
                             continue;
                         }
                         let chosen = if let Some(pref) = preferred_id.filter(|&p| p > 0) {
-                            let p_i64 = i64::try_from(pref).unwrap_or(i64::MAX);
+                            let p_i64 = i64::try_from(pref).map_err(|_| {
+                                MonarrError::Parse("compat_id exceeds i64::MAX".into())
+                            })?;
                             if !taken.contains(&p_i64) {
                                 p_i64
                             } else {
-                                max_id += 1;
+                                max_id = max_id.checked_add(1).ok_or_else(|| {
+                                    MonarrError::Database("compat_id sequence exhausted".into())
+                                })?;
                                 max_id
                             }
                         } else {
-                            max_id += 1;
+                            max_id = max_id.checked_add(1).ok_or_else(|| {
+                                MonarrError::Database("compat_id sequence exhausted".into())
+                            })?;
                             max_id
                         };
                         if chosen > max_id {
@@ -1795,7 +1830,9 @@ impl Database {
     ) -> Result<Option<String>> {
         let dom = domain.to_string();
         let ek = entity_kind.to_string();
-        let cid = i64::try_from(compat_id).unwrap_or(i64::MAX);
+        let Ok(cid) = i64::try_from(compat_id) else {
+            return Ok(None);
+        };
         self.with_conn(move |conn| {
             conn.query_row(
                 "SELECT internal_id FROM compat_id_map
@@ -1892,22 +1929,45 @@ impl Database {
         )
         .map_err(|e| MonarrError::Database(e.to_string()))?;
         let id = tx.last_insert_rowid();
-        let trim_sql = if preserve_active_on_trim {
-            "DELETE FROM arr_commands
-             WHERE domain = ?1
-               AND ended_at IS NOT NULL
-               AND lower(trim(status)) NOT IN ('queued', 'started', 'in-progress', 'in_progress', 'inprogress', 'running')
-               AND id NOT IN (
-                   SELECT id FROM arr_commands WHERE domain = ?1 ORDER BY id DESC LIMIT 200
-               )"
-        } else {
-            "DELETE FROM arr_commands
-             WHERE domain = ?1 AND id NOT IN (
-                 SELECT id FROM arr_commands WHERE domain = ?1 ORDER BY id DESC LIMIT 200
-             )"
+        let deleted_ids: Vec<i64> = {
+            let trim_sql = if preserve_active_on_trim {
+                "DELETE FROM arr_commands
+                 WHERE domain = ?1
+                   AND ended_at IS NOT NULL
+                   AND lower(trim(status)) NOT IN ('queued', 'started', 'in-progress', 'in_progress', 'inprogress', 'running')
+                   AND id NOT IN (
+                       SELECT id FROM arr_commands WHERE domain = ?1 ORDER BY id DESC LIMIT 200
+                   )
+                 RETURNING id"
+            } else {
+                "DELETE FROM arr_commands
+                 WHERE domain = ?1 AND id NOT IN (
+                     SELECT id FROM arr_commands WHERE domain = ?1 ORDER BY id DESC LIMIT 200
+                 )
+                 RETURNING id"
+            };
+            let mut stmt = tx
+                .prepare_cached(trim_sql)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let ids = stmt
+                .query_map(params![domain], |r| r.get::<_, i64>(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            ids
         };
-        tx.execute(trim_sql, params![domain])
+        if domain.eq_ignore_ascii_case("lidarr") && !deleted_ids.is_empty() {
+            let ids_json = serde_json::to_string(&deleted_ids)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            tx.execute(
+                "DELETE FROM kv_settings
+                 WHERE key GLOB 'lidarr.rescan.v1:*'
+                   AND json_valid(value_json)
+                   AND json_extract(value_json, '$.command_id') IN (SELECT value FROM json_each(?1))",
+                params![ids_json],
+            )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
+        }
         Ok(id.max(0) as u64)
     }
 
@@ -1928,7 +1988,7 @@ impl Database {
             let tx = conn
                 .transaction()
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let id = Self::insert_arr_command_in_tx(&tx, &dom, &nm, &body_str, &now_s, false)?;
+            let id = Self::insert_arr_command_in_tx(&tx, &dom, &nm, &body_str, &now_s, true)?;
             tx.commit()
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             Ok(ArrCommandRow {
@@ -2076,7 +2136,9 @@ impl Database {
         message: Option<&str>,
         result_json: &serde_json::Value,
     ) -> Result<Option<ArrCommandRow>> {
-        let cid = i64::try_from(id).unwrap_or(i64::MAX);
+        let Ok(cid) = i64::try_from(id) else {
+            return Ok(None);
+        };
         let st = status.trim().to_string();
         let st_lower = st.to_ascii_lowercase();
         let nonterminal = is_nonterminal_arr_command_status(&st_lower);
@@ -2118,7 +2180,9 @@ impl Database {
 
     pub async fn get_arr_command(&self, domain: &str, id: u64) -> Result<Option<ArrCommandRow>> {
         let dom = domain.to_string();
-        let cid = i64::try_from(id).unwrap_or(i64::MAX);
+        let Ok(cid) = i64::try_from(id) else {
+            return Ok(None);
+        };
         self.with_conn(move |conn| {
             conn.query_row(
                 "SELECT id, domain, name, status, result, message, body_json, result_json, queued_at, started_at, ended_at
@@ -2162,9 +2226,10 @@ impl Database {
         let req_id = id.to_string();
         self.with_conn(move |conn| {
             conn.query_row(
-                "SELECT id, kind, title, external_id, requested_by, status,
-                        catalog_item_id, created_at, updated_at
-                 FROM media_requests WHERE id = ?1 AND NOT monarr_restricted_kind(kind)",
+                &format!(
+                    "SELECT {MEDIA_REQUEST_FULL_COLS}
+                     FROM media_requests WHERE id = ?1 AND NOT monarr_restricted_kind(kind)"
+                ),
                 params![req_id],
                 map_media_request_row,
             )
@@ -2199,7 +2264,7 @@ impl Database {
             let count: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM media_requests
-                     WHERE requested_by = ?1 AND created_at >= ?2 AND status != 'declined' AND NOT monarr_restricted_kind(kind)",
+                     WHERE requested_by = ?1 AND julianday(created_at) >= julianday(?2) AND status != 'declined' AND NOT monarr_restricted_kind(kind)",
                     params![u, since_s],
                     |row| row.get(0),
                 )
@@ -2226,11 +2291,13 @@ impl Database {
             if let Some(ext_id) = ext.as_deref() {
                 if let Some(found) = conn
                     .query_row(
-                        "SELECT id, kind, title, external_id, requested_by, status,
-                                catalog_item_id, created_at, updated_at
-                         FROM media_requests
-                         WHERE kind = ?1 AND external_id = ?2 AND status IN ('pending', 'approved')
-                         ORDER BY created_at DESC LIMIT 1",
+                        &format!(
+                            "SELECT {MEDIA_REQUEST_FULL_COLS}
+                             FROM media_requests
+                             WHERE kind = ?1 AND external_id = ?2 AND status IN ('pending', 'approved')
+                               AND NOT monarr_restricted_kind(kind)
+                             ORDER BY julianday(created_at) DESC LIMIT 1"
+                        ),
                         params![kind_s, ext_id],
                         map_media_request_row,
                     )
@@ -2241,11 +2308,13 @@ impl Database {
                 }
             }
             conn.query_row(
-                "SELECT id, kind, title, external_id, requested_by, status,
-                        catalog_item_id, created_at, updated_at
-                 FROM media_requests
-                 WHERE kind = ?1 AND lower(trim(title)) = lower(?2) AND status IN ('pending', 'approved')
-                 ORDER BY created_at DESC LIMIT 1",
+                &format!(
+                    "SELECT {MEDIA_REQUEST_FULL_COLS}
+                     FROM media_requests
+                     WHERE kind = ?1 AND lower(trim(title)) = lower(?2) AND status IN ('pending', 'approved')
+                       AND NOT monarr_restricted_kind(kind)
+                     ORDER BY julianday(created_at) DESC LIMIT 1"
+                ),
                 params![kind_s, title_trimmed],
                 map_media_request_row,
             )
@@ -2831,10 +2900,23 @@ fn lidarr_rescan_idempotency_kv_key(raw_key: &str) -> Result<String> {
     Ok(hex)
 }
 
+const MEDIA_REQUEST_FULL_COLS: &str =
+    "id, kind, title, external_id, requested_by, status, catalog_item_id, created_at, updated_at,
+     tmdb_id, tvdb_id, season_numbers_json, quality_profile, root_path, note,
+     user_id, is_4k, approved_by, declined_reason, media_status,
+     seasons_available_json, plex_rating_key, poster_url, year";
+
 fn map_media_request_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaRequestRecord> {
     let kind_s: String = row.get(1)?;
     let created_s: String = row.get(7)?;
     let updated_s: String = row.get(8)?;
+    let seasons_req_s: Option<String> = row.get(11)?;
+    let seasons_avail_s: String = row
+        .get::<_, Option<String>>(20)?
+        .unwrap_or_else(|| "[]".to_string());
+    let season_numbers: Option<Vec<i32>> =
+        seasons_req_s.and_then(|s| serde_json::from_str(&s).ok());
+    let seasons_available: Vec<i32> = serde_json::from_str(&seasons_avail_s).unwrap_or_default();
     Ok(MediaRequestRecord {
         id: row.get(0)?,
         kind: MediaKind::parse(&kind_s).unwrap_or(MediaKind::Movie),
@@ -2849,21 +2931,29 @@ fn map_media_request_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaReque
         updated_at: DateTime::parse_from_rfc3339(&updated_s)
             .map(|d| d.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now()),
-        user_id: None,
-        tmdb_id: None,
-        tvdb_id: None,
-        season_numbers: None,
-        seasons_available: Vec::new(),
-        quality_profile: None,
-        root_path: None,
-        is_4k: false,
-        note: None,
-        approved_by: None,
-        declined_reason: None,
-        media_status: "pending".to_string(),
-        plex_rating_key: None,
-        poster_url: None,
-        year: None,
+        tmdb_id: row
+            .get::<_, Option<i64>>(9)?
+            .and_then(|v| u64::try_from(v).ok()),
+        tvdb_id: row
+            .get::<_, Option<i64>>(10)?
+            .and_then(|v| u64::try_from(v).ok()),
+        season_numbers,
+        seasons_available,
+        quality_profile: row.get(12)?,
+        root_path: row.get(13)?,
+        note: row.get(14)?,
+        user_id: row.get(15)?,
+        is_4k: row.get::<_, i64>(16).unwrap_or(0) != 0,
+        approved_by: row.get(17)?,
+        declined_reason: row.get(18)?,
+        media_status: row
+            .get::<_, Option<String>>(19)?
+            .unwrap_or_else(|| "pending".to_string()),
+        plex_rating_key: row.get(21)?,
+        poster_url: row.get(22)?,
+        year: row
+            .get::<_, Option<i64>>(23)?
+            .and_then(|v| u16::try_from(v).ok()),
     })
 }
 
@@ -3666,16 +3756,14 @@ mod tests {
 
     #[tokio::test]
     async fn failed_search_window_unless_pending_respects_overlap_disjoint_and_budget() {
-        use monarr_core::{
-            CatalogItem, TransferBackendKind, TransferBinding, TransferBindingState,
-        };
+        use monarr_core::{TransferBackendKind, TransferBinding, TransferBindingState};
         use std::path::PathBuf;
 
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&dir.path().join("monarr.db")).unwrap();
         let now = Utc::now();
 
-        db.upsert_catalog_item(&CatalogItem {
+        db.upsert_catalog_item(&monarr_core::CatalogItem {
             id: "album-1".into(),
             kind: MediaKind::Music,
             title: "Album 1".into(),
@@ -5094,5 +5182,145 @@ mod tests {
         let (replayed, replay_inserted) = db.record_playback_stop_once(&replay).await.unwrap();
         assert!(!replay_inserted);
         assert_eq!(replayed.watched_at, t0);
+    }
+
+    #[tokio::test]
+    async fn media_request_round_trips_all_seerr_columns_and_compat_id_rejects_overflow() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let req = MediaRequestRecord {
+            id: "req-full-1".into(),
+            kind: MediaKind::Tv,
+            title: "Severance".into(),
+            external_id: Some("tmdb:95396".into()),
+            requested_by: "alice".into(),
+            status: "approved".into(),
+            catalog_item_id: None,
+            created_at: now,
+            updated_at: now,
+            user_id: Some("usr-1".into()),
+            tmdb_id: Some(95396),
+            tvdb_id: Some(371980),
+            season_numbers: Some(vec![1, 2]),
+            seasons_available: vec![1],
+            quality_profile: Some("HD-1080p".into()),
+            root_path: Some("/tv".into()),
+            is_4k: true,
+            note: Some("please".into()),
+            approved_by: Some("admin".into()),
+            declined_reason: None,
+            media_status: "partially_available".into(),
+            plex_rating_key: Some("rk-9".into()),
+            poster_url: Some("https://img.invalid/p.jpg".into()),
+            year: Some(2022),
+        };
+        db.upsert_media_request(&req).await.unwrap();
+        let fetched = db.get_media_request("req-full-1").await.unwrap().unwrap();
+        assert_eq!(fetched.user_id.as_deref(), Some("usr-1"));
+        assert_eq!(fetched.tmdb_id, Some(95396));
+        assert_eq!(fetched.tvdb_id, Some(371980));
+        assert_eq!(fetched.season_numbers, Some(vec![1, 2]));
+        assert_eq!(fetched.seasons_available, vec![1]);
+        assert!(fetched.is_4k);
+        assert_eq!(fetched.media_status, "partially_available");
+        assert_eq!(fetched.plex_rating_key.as_deref(), Some("rk-9"));
+        assert_eq!(fetched.year, Some(2022));
+
+        let listed = db.list_media_requests().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].tmdb_id, Some(95396));
+
+        assert!(matches!(
+            db.get_or_assign_compat_id("sonarr", "item", "s-ovf", Some(u64::MAX))
+                .await,
+            Err(MonarrError::Parse(_))
+        ));
+        assert_eq!(
+            db.get_or_assign_compat_id("sonarr", "item", "s-ok", None)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.resolve_compat_id("sonarr", "item", u64::MAX)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn insert_arr_command_preserves_active_and_cleans_trimmed_lidarr_kv() {
+        let db = Database::open_in_memory().unwrap();
+        let (active_id, _) = db.claim_lidarr_rescan(1, "artist-1", None).await.unwrap();
+        let (term_id, _) = db
+            .claim_lidarr_rescan(2, "artist-2", Some("trim-key-1"))
+            .await
+            .unwrap();
+        db.finish_arr_command(
+            term_id,
+            "completed",
+            "successful",
+            None,
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        let kv_key = lidarr_rescan_idempotency_kv_key("trim-key-1").unwrap();
+        assert!(db.get_kv(&kv_key).await.unwrap().is_some());
+
+        for i in 0..205 {
+            db.insert_arr_command("lidarr", "RefreshArtist", &serde_json::json!({ "i": i }))
+                .await
+                .unwrap();
+        }
+        assert!(db
+            .get_arr_command("lidarr", active_id)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(db
+            .get_arr_command("lidarr", term_id)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db.get_kv(&kv_key).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn prune_watch_events_uses_julianday_across_rfc3339_formats() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        db.upsert_catalog_item(&monarr_core::CatalogItem {
+            id: "mv-jd".into(),
+            kind: MediaKind::Movie,
+            title: "Clock".into(),
+            year: Some(2026),
+            external_id: None,
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: std::path::PathBuf::from("/movies"),
+            status: "available".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO watch_events (id, catalog_item_id, media_file_id, profile_name, position_secs, duration_secs, completed, watched_at)
+                 VALUES ('we-1', 'mv-jd', 'mf-1', 'default', 10.0, 100.0, 0, '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let cutoff = DateTime::parse_from_rfc3339("2026-01-01T00:00:00.500+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(db.prune_watch_events_older_than(cutoff).await.unwrap(), 1);
     }
 }

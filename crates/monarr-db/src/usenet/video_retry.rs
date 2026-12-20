@@ -64,7 +64,7 @@ fn load_single_failed_binding(conn: &Connection, hash: &str) -> Result<Option<Tr
     let hnr_protected = r.9 != 0;
     let blocklisted = r.10 != 0;
     let attempt_id = r.15;
-    if r.1 != hash
+    if !r.1.eq_ignore_ascii_case(hash)
         || !attempt_id.is_empty()
         || state != TransferBindingState::Failed
         || hnr_protected

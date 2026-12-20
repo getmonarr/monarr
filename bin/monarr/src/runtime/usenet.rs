@@ -415,11 +415,14 @@ impl MonarrRuntime {
         let snap = engine
             .replace_recurring_schedule(rules, base_speed, now, expected)
             .await?;
-        let _ = self
+        if let Err(err) = self
             .cp_patch_config(json!({
                 "usenet": { "speed_limit_bytes_per_second": snap.base_speed_limit_bps }
             }))
-            .await;
+            .await
+        {
+            tracing::warn!(error = %err, "failed persisting usenet speed limit to runtime config overlay");
+        }
         {
             let mut cfg = self.config.write().await;
             cfg.usenet.speed_limit_bytes_per_second = snap.base_speed_limit_bps;
@@ -455,11 +458,14 @@ impl MonarrRuntime {
         } else {
             snap.timed_pause_until
         };
-        let _ = self
+        if let Err(err) = self
             .cp_patch_config(json!({
                 "usenet": { "pause_until": pause_until.map(|t| t.to_rfc3339()) }
             }))
-            .await;
+            .await
+        {
+            tracing::warn!(error = %err, "failed persisting usenet pause state to runtime config overlay");
+        }
         {
             let mut cfg = self.config.write().await;
             cfg.usenet.pause_until = pause_until;
@@ -483,11 +489,14 @@ impl MonarrRuntime {
         let engine = self.usenet.native_queue()?;
         let now = chrono::Utc::now();
         let snap = engine.set_base_speed_limit(bytes_per_second, now).await?;
-        let _ = self
+        if let Err(err) = self
             .cp_patch_config(json!({
                 "usenet": { "speed_limit_bytes_per_second": snap.base_speed_limit_bps }
             }))
-            .await;
+            .await
+        {
+            tracing::warn!(error = %err, "failed persisting usenet speed limit to runtime config overlay");
+        }
         {
             let mut cfg = self.config.write().await;
             cfg.usenet.speed_limit_bytes_per_second = snap.base_speed_limit_bps;

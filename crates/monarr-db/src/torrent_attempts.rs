@@ -15,12 +15,14 @@ fn db_err(err: impl std::fmt::Display) -> MonarrError {
 
 const PRE_SUBMIT_RESERVATION_LEASE_MS: i64 = 90_000;
 
-fn next_attempt_revision_tx(tx: &Transaction<'_>) -> Result<i64> {
+pub(crate) fn next_attempt_revision_tx(tx: &Transaction<'_>) -> Result<i64> {
     tx.query_row(
-        "SELECT 1 + max(
-             coalesce((SELECT max(claim_revision) FROM torrent_attempts), 0),
-             coalesce((SELECT max(claim_revision) FROM release_reservations), 0)
-         )",
+        "INSERT INTO kv_settings (key, value_json, updated_at)
+         VALUES ('claim_revision_clock:v1', '1', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+         ON CONFLICT(key) DO UPDATE SET
+             value_json = CAST(CAST(value_json AS INTEGER) + 1 AS TEXT),
+             updated_at = excluded.updated_at
+         RETURNING CAST(value_json AS INTEGER)",
         [],
         |r| r.get(0),
     )
@@ -238,7 +240,14 @@ pub(crate) fn canonical_locator_key(
                 .collect();
             format!("?{}", joined.join("&"))
         };
-        return Some(format!("url:{scheme}://{host}{port_str}{path}{qs}"));
+        let canonical = format!("{scheme}://{host}{port_str}{path}{qs}");
+        let digest = ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes());
+        let mut hex = String::with_capacity(64);
+        for byte in digest.as_ref() {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        return Some(format!("urlsha256:{hex}"));
     }
     None
 }
@@ -1328,6 +1337,9 @@ impl Database {
             .map(str::to_ascii_lowercase);
         let binding = binding.cloned();
         let repair = crate::TorrentRepairClaim::current();
+        if let Some(ref claim) = repair {
+            claim.check_withdrawal_current_off_lock().await?;
+        }
         let owner = monarr_core::movie_owner::current()?;
         let permit = monarr_core::movie_owner::permitted(&id);
         Box::pin(self.with_conn(move |conn| {
@@ -1897,7 +1909,7 @@ impl Database {
             }
             tx.execute(
                 "UPDATE release_reservations
-                 SET state='accepted',ended_at=?2,lease_until_ms=0,claim_revision=?3,updated_at=?2
+                 SET state='accepted',lease_until_ms=0,claim_revision=?3,updated_at=?2
                  WHERE attempt_job_id=?1 AND ended_at IS NULL",
                 params![&id,&now,new_rev],
             ).map_err(db_err)?;
@@ -3002,6 +3014,131 @@ mod ownership_tests {
             &mk_binding("ep2-alt", &ep2_alt_h, "show", vec!["ep-2"]),
         )
         .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn accept_torrent_fenced_keeps_reservation_open_until_removal_and_hashes_fallback_url(
+    ) -> Result<()> {
+        let key = canonical_locator_key(
+            None,
+            Some("https://t.invalid/dl/123/SECRET_PK.torrent?rsskey=RSS_SEC"),
+        )
+        .expect("fallback locator key");
+        assert!(key.starts_with("urlsha256:"));
+        assert!(!key.contains("SECRET_PK"));
+        assert!(!key.contains("RSS_SEC"));
+
+        let db = Database::open_in_memory()?;
+        let now = Utc::now();
+        let hash = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+        db.upsert_catalog_item(&monarr_core::CatalogItem {
+            id: "mv-cds07".into(),
+            kind: monarr_core::MediaKind::Movie,
+            title: "Reservation Test".into(),
+            year: Some(2026),
+            external_id: None,
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: std::path::PathBuf::from("/movies"),
+            status: "missing".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await?;
+        let (res_id, res_rev, _, _) = db
+            .reserve_canonical_release(
+                "catalog",
+                Some("ar"),
+                Some("https://alpharatio.cc/torrents.php?id=123"),
+                "Reservation.Test.2026.1080p",
+                None,
+                Some("mv-cds07:"),
+                false,
+                Some("mv-cds07"),
+            )
+            .await?;
+        let binding = TransferBinding {
+            id: "job-cds07".into(),
+            info_hash: hash.into(),
+            catalog_item_id: "mv-cds07".into(),
+            node_ids: Vec::new(),
+            indexer_id: Some("ar".into()),
+            release_title: "Reservation.Test.2026.1080p".into(),
+            grab_score: Some(10),
+            grab_cf_score: 0,
+            grab_explanation: serde_json::json!({}),
+            state: monarr_core::TransferBindingState::Snatched,
+            hnr_protected: false,
+            blocklisted: false,
+            blocklist_reason: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let (attempt, _) = db
+            .reconcile_and_reserve_torrent_attempt(
+                Some(&res_id),
+                Some(res_rev),
+                "catalog",
+                TransferBackendKind::Qbittorrent,
+                "qbit-1",
+                None,
+                hash,
+                None,
+                Some("ar"),
+                Some("https://alpharatio.cc/torrents.php?id=123"),
+                Some("Reservation.Test.2026.1080p"),
+                Some(&binding),
+                false,
+            )
+            .await?;
+        let info = TransferInfo {
+            info_hash: hash.into(),
+            name: "Reservation.Test.2026.1080p".into(),
+            backend: TransferBackendKind::Qbittorrent,
+            instance_id: "qbit-1".into(),
+            id: "remote-1".into(),
+            state: monarr_core::TransferState::Downloading,
+            save_path: std::path::PathBuf::from("/downloads"),
+            total_bytes: 1000,
+            added_at: now,
+            tags: vec![attempt.marker()],
+            ..Default::default()
+        };
+        db.accept_torrent_fenced(&attempt.job_id, &info, None)
+            .await?;
+
+        // Re-reserving active source_locator_key MUST fail with conflict.
+        assert!(db
+            .reserve_canonical_release(
+                "catalog",
+                Some("ar"),
+                Some("https://alpharatio.cc/torrents.php?id=123"),
+                "Reservation.Test.2026.1080p.Alt",
+                None,
+                Some("mv-cds07:"),
+                false,
+                Some("mv-cds07"),
+            )
+            .await
+            .is_err());
+
+        // confirm_torrent_removal must transition reservation out of 'accepted' and set ended_at.
+        let reference = attempt.reference()?;
+        db.confirm_torrent_removal(&reference).await?;
+        let (state, ended_at): (String, Option<String>) = db
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT state, ended_at FROM release_reservations WHERE attempt_job_id = ?1",
+                    [&attempt.job_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(db_err)
+            })
+            .await?;
+        assert_eq!(state, "released");
+        assert!(ended_at.is_some());
         Ok(())
     }
 }

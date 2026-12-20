@@ -3133,7 +3133,7 @@ impl MonarrRuntime {
 
         // Force re-hydration of submitted secrets & sync all live subsystems without holding config lock
         let cfg_snap = if !submitted_keys.is_empty() {
-            let mut cfg = self.config.write().await;
+            let mut cfg = self.config.read().await.clone();
             rehydrate_vault_secrets_with_keys_and_base(
                 &self.db,
                 &self.vault,
@@ -3142,7 +3142,9 @@ impl MonarrRuntime {
                 Some(&self.base_config.usenet.servers),
             )
             .await;
-            cfg.clone()
+            let mut write_cfg = self.config.write().await;
+            *write_cfg = cfg.clone();
+            cfg
         } else {
             self.config.read().await.clone()
         };
@@ -3302,7 +3304,7 @@ impl MonarrRuntime {
         // 2. Apply shadow_config_patch (read_only / dry_run / listen_only) & hydrate secrets from vault
 
         let cfg_snap = {
-            let mut cfg = self.config.write().await;
+            let mut cfg = self.config.read().await.clone();
             cfg.apply_json_patch(&effective_shadow_patch)?;
             rehydrate_vault_secrets_with_keys_and_base(
                 &self.db,
@@ -3312,7 +3314,9 @@ impl MonarrRuntime {
                 Some(&self.base_config.usenet.servers),
             )
             .await;
-            cfg.clone()
+            let mut write_cfg = self.config.write().await;
+            *write_cfg = cfg.clone();
+            cfg
         };
         self.sync_live_subsystems_from_config(&cfg_snap).await?;
         self.persist_overlay_patch(&effective_shadow_patch).await?;
@@ -3944,9 +3948,10 @@ impl MonarrRuntime {
             prev_module_targets,
             final_cfg,
         ) = {
-            let mut cfg = self.config.write().await;
+            let _patch_guard = self.config_patch_lock.lock().await;
+            let prev_cfg = self.config.read().await.clone();
             let latest = self.db.get_latest_transition_session().await?;
-            if cfg.general.lock_runtime_mutations
+            if prev_cfg.general.lock_runtime_mutations
                 || latest.as_ref().is_none_or(|row| {
                     row.id != sess.id
                         || row.updated_at != sess.updated_at
@@ -3974,7 +3979,6 @@ impl MonarrRuntime {
                     "Transition changed during preflight".into(),
                 ));
             }
-            let prev_cfg = cfg.clone();
             let prev_overlay = self.db.get_kv("runtime:config_overlay").await?;
             let prev_tracker_routes_kv = self.db.get_kv("clients:tracker_routes").await?;
             let prev_default_backend_kv = self.db.get_kv("clients:default_backend").await?;
@@ -3984,10 +3988,13 @@ impl MonarrRuntime {
                 .iter()
                 .map(|&m| (m, self.registry.is_enabled_sync(m)))
                 .collect();
-            let mut next = cfg.clone();
+            let mut next = prev_cfg.clone();
             next.apply_json_patch(effective_patch)?;
             self.persist_overlay_patch(effective_patch).await?;
-            *cfg = next.clone();
+            {
+                let mut cfg = self.config.write().await;
+                *cfg = next.clone();
+            }
             (
                 prev_cfg,
                 prev_overlay,

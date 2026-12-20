@@ -196,20 +196,26 @@ impl DbActor {
         let (high_tx, mut high_rx) = mpsc::channel::<DbJob>(DB_ACTOR_HIGH_CAPACITY);
         let (normal_tx, mut normal_rx) = mpsc::channel::<DbJob>(DB_ACTOR_NORMAL_CAPACITY);
 
+        const MAX_CONSECUTIVE_HIGH_JOBS: u32 = 8;
+
         let join = std::thread::Builder::new()
             .name("monarr-db-actor".to_string())
             .stack_size(DB_ACTOR_STACK_BYTES)
             .spawn(move || {
                 let mut high_open = true;
                 let mut normal_open = true;
+                let mut high_streak: u32 = 0;
 
                 loop {
-                    let next = if high_open {
-                        match high_rx.try_recv() {
+                    let prefer_normal = high_streak >= MAX_CONSECUTIVE_HIGH_JOBS && normal_open;
+                    let mut from_high = false;
+
+                    let next = if prefer_normal {
+                        match normal_rx.try_recv() {
                             Ok(job) => Some(job),
                             Err(TryRecvError::Empty) => None,
                             Err(TryRecvError::Disconnected) => {
-                                high_open = false;
+                                normal_open = false;
                                 None
                             }
                         }
@@ -219,7 +225,23 @@ impl DbActor {
 
                     let next = match next {
                         Some(job) => Some(job),
-                        None if normal_open => match normal_rx.try_recv() {
+                        None if high_open => match high_rx.try_recv() {
+                            Ok(job) => {
+                                from_high = true;
+                                Some(job)
+                            }
+                            Err(TryRecvError::Empty) => None,
+                            Err(TryRecvError::Disconnected) => {
+                                high_open = false;
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+
+                    let next = match next {
+                        Some(job) => Some(job),
+                        None if normal_open && !prefer_normal => match normal_rx.try_recv() {
                             Ok(job) => Some(job),
                             Err(TryRecvError::Empty) => None,
                             Err(TryRecvError::Disconnected) => {
@@ -231,18 +253,31 @@ impl DbActor {
                     };
 
                     let job = match next {
-                        Some(job) => job,
+                        Some(job) => {
+                            if from_high {
+                                high_streak = high_streak.saturating_add(1);
+                            } else {
+                                high_streak = 0;
+                            }
+                            job
+                        }
                         None => match (high_open, normal_open) {
                             (false, false) => break,
                             (true, false) => match rt.block_on(high_rx.recv()) {
-                                Some(job) => job,
+                                Some(job) => {
+                                    high_streak = high_streak.saturating_add(1);
+                                    job
+                                }
                                 None => {
                                     high_open = false;
                                     continue;
                                 }
                             },
                             (false, true) => match rt.block_on(normal_rx.recv()) {
-                                Some(job) => job,
+                                Some(job) => {
+                                    high_streak = 0;
+                                    job
+                                }
                                 None => {
                                     normal_open = false;
                                     continue;
@@ -253,19 +288,36 @@ impl DbActor {
                                     High(Option<DbJob>),
                                     Normal(Option<DbJob>),
                                 }
-                                match rt.block_on(async {
-                                    tokio::select! {
-                                        biased;
-                                        msg = high_rx.recv() => Wake::High(msg),
-                                        msg = normal_rx.recv() => Wake::Normal(msg),
+                                let wake = if prefer_normal {
+                                    rt.block_on(async {
+                                        tokio::select! {
+                                            biased;
+                                            msg = normal_rx.recv() => Wake::Normal(msg),
+                                            msg = high_rx.recv() => Wake::High(msg),
+                                        }
+                                    })
+                                } else {
+                                    rt.block_on(async {
+                                        tokio::select! {
+                                            biased;
+                                            msg = high_rx.recv() => Wake::High(msg),
+                                            msg = normal_rx.recv() => Wake::Normal(msg),
+                                        }
+                                    })
+                                };
+                                match wake {
+                                    Wake::High(Some(job)) => {
+                                        high_streak = high_streak.saturating_add(1);
+                                        job
                                     }
-                                }) {
-                                    Wake::High(Some(job)) => job,
                                     Wake::High(None) => {
                                         high_open = false;
                                         continue;
                                     }
-                                    Wake::Normal(Some(job)) => job,
+                                    Wake::Normal(Some(job)) => {
+                                        high_streak = 0;
+                                        job
+                                    }
                                     Wake::Normal(None) => {
                                         normal_open = false;
                                         continue;
@@ -644,175 +696,11 @@ impl Database {
         .await
     }
 
-    /// Fetch raw protected-inode tuples in bounded keyset chunks using covering indexes so each
-    /// mutex hold stays brief and `HashSet`s are built after releasing the database lock.
+    /// Snapshot-consistent fetch of raw protected-inode tuples.
+    /// Delegates to `load_protected_inode_snapshot` so callers such as Guardian
+    /// orphan staging never observe a torn multi-chunk view across concurrent imports.
     pub async fn load_protected_inode_raw(&self) -> Result<ProtectedInodeRaw> {
-        const CROSSSEED_CHUNK: i64 = 500;
-        const MEDIA_FILE_CHUNK: i64 = 1_000;
-        const INODE_GROUP_CHUNK: i64 = 1_000;
-
-        let mut raw = ProtectedInodeRaw::default();
-        let mut cs_cursor: i64 = 0;
-        loop {
-            let cur = cs_cursor;
-            let (batch, last_rowid) = self
-                .with_conn(move |conn| {
-                    let mut stmt = conn
-                        .prepare_cached(
-                            "SELECT rowid, source_info_hash, candidate_info_hash, link_path, source_path
-                             FROM crossseed_records
-                             WHERE rowid > ?1
-                             ORDER BY rowid ASC
-                             LIMIT ?2",
-                        )
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    let rows = collect_rows(&mut stmt, params![cur, CROSSSEED_CHUNK], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            (
-                                r.get::<_, String>(1)?,
-                                r.get::<_, String>(2)?,
-                                r.get::<_, String>(3)?,
-                                r.get::<_, Option<String>>(4)?,
-                            ),
-                        ))
-                    })?;
-                    let last = rows.last().map(|(rid, _)| *rid);
-                    let items: Vec<_> = rows.into_iter().map(|(_, item)| item).collect();
-                    Ok((items, last))
-                })
-                .await?;
-            let batch_len = batch.len();
-            raw.crossseed_rows.extend(batch);
-            if let Some(last) = last_rowid {
-                cs_cursor = last;
-            }
-            if batch_len < CROSSSEED_CHUNK as usize {
-                break;
-            }
-        }
-
-        let mut mf_cursor: Option<String> = None;
-        loop {
-            let cursor = mf_cursor.clone();
-            let batch = self
-                .with_conn(move |conn| {
-                    let mut stmt = if cursor.is_some() {
-                        conn.prepare_cached(
-                            "SELECT path, dev, ino FROM media_files
-                             WHERE superseded = 0 AND path > ?1
-                             ORDER BY path ASC LIMIT ?2",
-                        )
-                    } else {
-                        conn.prepare_cached(
-                            "SELECT path, dev, ino FROM media_files
-                             WHERE superseded = 0
-                             ORDER BY path ASC LIMIT ?1",
-                        )
-                    }
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    if let Some(last_path) = cursor {
-                        collect_rows(&mut stmt, params![last_path, MEDIA_FILE_CHUNK], |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, i64>(1)?,
-                                r.get::<_, i64>(2)?,
-                            ))
-                        })
-                    } else {
-                        collect_rows(&mut stmt, params![MEDIA_FILE_CHUNK], |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, i64>(1)?,
-                                r.get::<_, i64>(2)?,
-                            ))
-                        })
-                    }
-                })
-                .await?;
-            let batch_len = batch.len();
-            if let Some(last) = batch.last() {
-                mf_cursor = Some(last.0.clone());
-            }
-            raw.media_files.extend(batch);
-            if batch_len < MEDIA_FILE_CHUNK as usize {
-                break;
-            }
-        }
-
-        let mut inode_cursor: Option<(i64, i64)> = None;
-        loop {
-            let cursor = inode_cursor;
-            let (batch_len, last_key, chunk_count, chunk_shared) = self
-                .with_conn_map(
-                    move |conn| {
-                        let mut stmt = if cursor.is_some() {
-                            conn.prepare_cached(
-                                "SELECT dev, ino, COUNT(*), MAX(nlink)
-                                 FROM inode_index
-                                 WHERE (dev, ino) > (?1, ?2)
-                                 GROUP BY dev, ino
-                                 ORDER BY dev ASC, ino ASC
-                                 LIMIT ?3",
-                            )
-                        } else {
-                            conn.prepare_cached(
-                                "SELECT dev, ino, COUNT(*), MAX(nlink)
-                                 FROM inode_index
-                                 GROUP BY dev, ino
-                                 ORDER BY dev ASC, ino ASC
-                                 LIMIT ?1",
-                            )
-                        }
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                        if let Some((dev, ino)) = cursor {
-                            collect_rows(&mut stmt, params![dev, ino, INODE_GROUP_CHUNK], |r| {
-                                Ok((
-                                    r.get::<_, i64>(0)?,
-                                    r.get::<_, i64>(1)?,
-                                    r.get::<_, i64>(2)?,
-                                    r.get::<_, i64>(3)?,
-                                ))
-                            })
-                        } else {
-                            collect_rows(&mut stmt, params![INODE_GROUP_CHUNK], |r| {
-                                Ok((
-                                    r.get::<_, i64>(0)?,
-                                    r.get::<_, i64>(1)?,
-                                    r.get::<_, i64>(2)?,
-                                    r.get::<_, i64>(3)?,
-                                ))
-                            })
-                        }
-                    },
-                    |rows| {
-                        let batch_len = rows.len();
-                        let last_key = rows.last().map(|(dev, ino, _, _)| (*dev, *ino));
-                        let mut chunk_count = 0u64;
-                        let mut shared = Vec::new();
-                        for (dev, ino, cnt, max_nlink) in rows {
-                            chunk_count += cnt.max(0) as u64;
-                            if max_nlink > 1 || cnt > 1 {
-                                shared.push((dev, ino));
-                            }
-                        }
-                        Ok((batch_len, last_key, chunk_count, shared))
-                    },
-                )
-                .await?;
-            raw.inode_count += chunk_count;
-            raw.shared_inodes.extend(chunk_shared);
-            inode_cursor = last_key;
-            if batch_len < INODE_GROUP_CHUNK as usize {
-                break;
-            }
-        }
-
-        self.with_conn(move |conn| {
-            Self::append_crossseed_receipts(conn, &mut raw)?;
-            Ok(raw)
-        })
-        .await
+        self.load_protected_inode_snapshot().await
     }
 
     pub async fn journal_mode(&self) -> Result<String> {
@@ -915,6 +803,13 @@ impl Database {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
 
+        if parent.to_str().is_none() {
+            return Err(MonarrError::Database(format!(
+                "backup destination parent '{}' is not valid UTF-8",
+                parent.display()
+            )));
+        }
+
         if !tokio::fs::try_exists(parent).await.unwrap_or(false) {
             let mut builder = tokio::fs::DirBuilder::new();
             builder.recursive(true);
@@ -932,11 +827,16 @@ impl Database {
         }
 
         struct StagingDirGuard {
-            path: Option<PathBuf>,
+            path: std::sync::Mutex<Option<PathBuf>>,
+        }
+        impl StagingDirGuard {
+            fn disarm(&self) -> Option<PathBuf> {
+                self.path.lock().unwrap_or_else(|e| e.into_inner()).take()
+            }
         }
         impl Drop for StagingDirGuard {
             fn drop(&mut self) {
-                if let Some(p) = self.path.take() {
+                if let Some(p) = self.disarm() {
                     let _ = std::fs::remove_dir_all(p);
                 }
             }
@@ -957,13 +857,28 @@ impl Database {
                     .await?;
             }
         }
-        let mut guard = StagingDirGuard {
-            path: Some(staging_dir.clone()),
-        };
+        let guard = Arc::new(StagingDirGuard {
+            path: std::sync::Mutex::new(Some(staging_dir.clone())),
+        });
 
         let tmp_path = staging_dir.join("snapshot.db");
-        let tmp_str = tmp_path.to_string_lossy().into_owned();
-        self.with_conn(move |conn| vacuum_fn(conn, tmp_str)).await?;
+        let tmp_str = tmp_path
+            .to_str()
+            .ok_or_else(|| {
+                MonarrError::Database(format!(
+                    "backup staging path '{}' is not valid UTF-8",
+                    tmp_path.display()
+                ))
+            })?
+            .to_owned();
+        // Hold a clone inside the actor closure so cancelling the awaiting future
+        // cannot delete staging_dir while SQLite is still writing VACUUM INTO.
+        let actor_guard = Arc::clone(&guard);
+        self.with_conn(move |conn| {
+            let _keep_stage_alive = actor_guard;
+            vacuum_fn(conn, tmp_str)
+        })
+        .await?;
 
         #[cfg(unix)]
         {
@@ -999,7 +914,7 @@ impl Database {
             }
         }
 
-        if let Some(p) = guard.path.take() {
+        if let Some(p) = guard.disarm() {
             let _ = tokio::fs::remove_dir_all(p).await;
         }
         Ok(())

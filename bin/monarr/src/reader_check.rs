@@ -300,14 +300,39 @@ fn spawn_isolated_worker(
     extract_page: Option<u32>,
 ) -> Result<serde_json::Value> {
     let exe = std::env::current_exe().map_err(|_| anyhow!("failed locating current executable"))?;
-    let mut cmd = Command::new(exe);
+    let writable = extract_page.is_some();
+    let use_sandbox = {
+        #[cfg(target_os = "linux")]
+        {
+            Path::new("/usr/bin/bwrap").is_file()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Path::new("/usr/bin/sandbox-exec").is_file()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            false
+        }
+    };
+    let mut cmd = if use_sandbox {
+        monarr_archive::confinement::confined_std_command(&exe, scratch_dir, writable)
+            .map_err(|_| anyhow!("failed initializing sandbox for reader-worker"))?
+    } else {
+        Command::new(exe)
+    };
+    monarr_archive::confinement::helper_environment(&mut cmd);
     cmd.arg("reader-worker").arg("--kind").arg(kind.as_str());
     if let Some(page_index) = extract_page {
         cmd.arg("--extract-page").arg(page_index.to_string());
     }
+    #[cfg(not(target_os = "linux"))]
+    cmd.current_dir(scratch_dir);
+    #[cfg(target_os = "linux")]
+    if !use_sandbox {
+        cmd.current_dir(scratch_dir);
+    }
     let mut child = cmd
-        .current_dir(scratch_dir)
-        .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

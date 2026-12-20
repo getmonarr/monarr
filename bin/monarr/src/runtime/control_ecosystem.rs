@@ -244,6 +244,7 @@ impl MonarrRuntime {
         time_budget_ms: Option<u64>,
     ) -> Result<Value> {
         self.gate(ModuleId::Integrity)?;
+        self.ensure_mutations_allowed("run_integrity_check").await?;
         #[cfg(feature = "plex")]
         if let Some(reason) = self.plex.should_defer_maintenance() {
             return Ok(json!({
@@ -274,6 +275,7 @@ impl MonarrRuntime {
         include_sha256: bool,
     ) -> Result<Value> {
         self.gate(ModuleId::Integrity)?;
+        self.ensure_mutations_allowed("run_integrity_check").await?;
         #[cfg(feature = "plex")]
         if let Some(reason) = self.plex.should_defer_maintenance() {
             return Ok(json!({
@@ -2809,31 +2811,38 @@ impl MonarrRuntime {
                 #[cfg(not(feature = "notifications"))]
                 let _ = &channel_ids;
                 if let Some(ref raw_url) = webhook_url {
-                    let parsed =
-                        monarr_kernel::http::validate_http_url(raw_url, allow_private_url)?;
-                    let client = if allow_private_url {
-                        self.http_pool.no_proxy()
+                    let policy = if allow_private_url {
+                        monarr_kernel::IpScopePolicy::AllowPrivateButBlockMetadata
                     } else {
-                        self.http_pool.standard()
+                        monarr_kernel::IpScopePolicy::PublicOnly
                     };
                     let probe_post = req
                         .get("probe_method")
                         .and_then(Value::as_str)
                         .is_some_and(|m| m.eq_ignore_ascii_case("post"));
-                    let resp = if probe_post {
-                        client
-                            .post(parsed)
-                            .json(&json!({ "monarr_probe": true, "action_id": row.id, "dry_run": true }))
-                            .timeout(std::time::Duration::from_secs(6))
-                            .send()
-                            .await
+                    let method = if probe_post {
+                        reqwest::Method::POST
                     } else {
-                        client
-                            .head(parsed)
-                            .timeout(std::time::Duration::from_secs(6))
-                            .send()
-                            .await
-                    }
+                        reqwest::Method::HEAD
+                    };
+                    let action_id = row.id.clone();
+                    let resp = monarr_kernel::http::send_with_ssrf_redirects_with_policy(
+                        &self.http_pool,
+                        method,
+                        raw_url,
+                        policy,
+                        false,
+                        5,
+                        move |b, same_origin| {
+                            let b = b.timeout(std::time::Duration::from_secs(6));
+                            if probe_post && same_origin {
+                                b.json(&json!({ "monarr_probe": true, "action_id": action_id, "dry_run": true }))
+                            } else {
+                                b
+                            }
+                        },
+                    )
+                    .await
                     .map_err(|e| MonarrError::Network(format!("webhook probe failed: {e}")))?;
                     let status = resp.status().as_u16();
                     let reachable = resp.status().is_success() || status == 405;
@@ -2905,27 +2914,36 @@ impl MonarrRuntime {
                 ..
             } => {
                 let probe_url = format!("{}/api/v3/system/status", base_url.trim_end_matches('/'));
-                let parsed = monarr_kernel::http::validate_http_url(&probe_url, allow_private_url)?;
+                let policy = if allow_private_url {
+                    monarr_kernel::IpScopePolicy::AllowPrivateButBlockMetadata
+                } else {
+                    monarr_kernel::IpScopePolicy::PublicOnly
+                };
                 let api_key = self
                     .open_vault_secret_opt(&vault_api_key)
                     .await
                     .ok()
                     .flatten();
-                let client = if allow_private_url {
-                    self.http_pool.no_proxy()
-                } else {
-                    self.http_pool.standard()
-                };
-                let mut builder = client
-                    .get(parsed)
-                    .timeout(std::time::Duration::from_secs(6));
-                if let Some(ref key) = api_key {
-                    builder = builder.header("X-Api-Key", key.expose_secret());
-                }
-                let resp = builder
-                    .send()
-                    .await
-                    .map_err(|e| MonarrError::Network(format!("external_arr probe failed: {e}")))?;
+                let api_key_for_req = api_key.clone();
+                let resp = monarr_kernel::http::send_with_ssrf_redirects_with_policy(
+                    &self.http_pool,
+                    reqwest::Method::GET,
+                    &probe_url,
+                    policy,
+                    false,
+                    5,
+                    move |b, same_origin| {
+                        let b = b.timeout(std::time::Duration::from_secs(6));
+                        if same_origin {
+                            if let Some(ref key) = api_key_for_req {
+                                return b.header("X-Api-Key", key.expose_secret());
+                            }
+                        }
+                        b
+                    },
+                )
+                .await
+                .map_err(|e| MonarrError::Network(format!("external_arr probe failed: {e}")))?;
                 let status = resp.status().as_u16();
                 Ok(json!({
                     "ok": resp.status().is_success(),
@@ -2946,20 +2964,24 @@ impl MonarrRuntime {
                 ..
             } => {
                 if let Some(ref url) = webhook_url {
-                    let parsed = monarr_kernel::http::validate_http_url(url, allow_private_url)?;
-                    let client = if allow_private_url {
-                        self.http_pool.no_proxy()
+                    let policy = if allow_private_url {
+                        monarr_kernel::IpScopePolicy::AllowPrivateButBlockMetadata
                     } else {
-                        self.http_pool.standard()
+                        monarr_kernel::IpScopePolicy::PublicOnly
                     };
-                    let resp = client
-                        .head(parsed)
-                        .timeout(std::time::Duration::from_secs(6))
-                        .send()
-                        .await
-                        .map_err(|e| {
-                            MonarrError::Network(format!("crossseed webhook probe failed: {e}"))
-                        })?;
+                    let resp = monarr_kernel::http::send_with_ssrf_redirects_with_policy(
+                        &self.http_pool,
+                        reqwest::Method::HEAD,
+                        url,
+                        policy,
+                        false,
+                        5,
+                        |b, _| b.timeout(std::time::Duration::from_secs(6)),
+                    )
+                    .await
+                    .map_err(|e| {
+                        MonarrError::Network(format!("crossseed webhook probe failed: {e}"))
+                    })?;
                     let status = resp.status().as_u16();
                     let reachable = resp.status().is_success() || status == 405;
                     return Ok(json!({

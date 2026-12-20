@@ -142,7 +142,13 @@ export MONARR_BIND
 umask 077
 
 toml_escape() {
-  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+  printf '%s' "$1" | awk '{
+    gsub(/\\/, "\\\\")
+    gsub(/"/, "\\\"")
+    gsub(/\r/, "\\r")
+    if (NR > 1) printf "\\n"
+    printf "%s", $0
+  }'
 }
 
 RUN_USER="root"
@@ -209,14 +215,14 @@ case "$1" in
     IS_MONARR_CMD=1
     SKIP_BOOTSTRAP=1
     ;;
-  init-config|explain-release|help|usenet-compat)
+  init-config|explain-release|help|usenet-compat|usenet-worker|usenet-archive|usenet-par2|mcp-remote|review-video|transfer-check|helper-check|music-preview|readarr-preview|reader-check|reader-worker|worker-render-overlay)
     IS_MONARR_CMD=1
     SKIP_BOOTSTRAP=1
     ;;
   -*)
     IS_MONARR_CMD=1
     ;;
-  serve|mcp|check|status|transfers|guardian-audit|modules|import-arr|make-torrent|horizon|plex|metadata|bt-route|bt-migrate|qbit|qbit-hook|secrets|cross-seed-btn-hashes|db|transition|feeds|collections|policy|cross-seed|guardian|worker-render-overlay)
+  serve|mcp|check|status|transfers|guardian-audit|modules|import-arr|migrate-video|make-torrent|edit-torrent|horizon|plex|metadata|bt-route|bt-migrate|qbit|qbit-hook|secrets|cross-seed-btn-hashes|db|transition|feeds|collections|policy|cross-seed|guardian|tv-check|movie-check|external-library|reader-delivery)
     IS_MONARR_CMD=1
     ;;
 esac
@@ -337,15 +343,6 @@ movie_root = "${ESC_MEDIA_ROOT}/media/movies"
 music_root = "${ESC_MEDIA_ROOT}/media/music"
 book_root = "${ESC_MEDIA_ROOT}/media/books"
 
-[arr.adult]
-root_path = "${ESC_MEDIA_ROOT}/media/adult"
-
-[arr.comics]
-root_path = "${ESC_MEDIA_ROOT}/media/comics"
-
-[arr.manga]
-root_path = "${ESC_MEDIA_ROOT}/media/manga"
-
 [arr.feeds]
 root_path = "${ESC_MEDIA_ROOT}/media/feeds"
 TOML
@@ -376,6 +373,9 @@ TOML
   exec /usr/local/bin/monarr "$@"
 fi
 
+if [ "$(id -u)" = "0" ] && [ "$RUN_USER" != "root" ]; then
+  exec gosu "$RUN_USER" "$@"
+fi
 exec "$@"
 EOF
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh

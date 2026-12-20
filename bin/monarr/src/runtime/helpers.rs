@@ -687,9 +687,9 @@ pub(super) async fn fetch_tmdb_json_with_config(
         }
     }
     let client = if allow_private {
-        http_pool.no_proxy()
+        http_pool.no_redirect_lan_safe()
     } else {
-        http_pool.standard()
+        http_pool.public_no_redirect()
     };
     let mut req = client.get(url).timeout(std::time::Duration::from_secs(10));
     if is_bearer {
@@ -1027,7 +1027,12 @@ pub(crate) fn validate_config_patch_policy(
             "Plex server changes with a saved token require offline credential rebinding".into(),
         ));
     }
-    if current.usenet != candidate.usenet {
+    // Allow runtime-safe Usenet scheduler fields (speed limit / pause) to stay in sync
+    // with UsenetEngine's persisted LiveScheduleState while keeping servers/queues/processing locked.
+    let mut prev_usenet_locked = current.usenet.clone();
+    prev_usenet_locked.speed_limit_bytes_per_second = candidate.usenet.speed_limit_bytes_per_second;
+    prev_usenet_locked.pause_until = candidate.usenet.pause_until;
+    if prev_usenet_locked != candidate.usenet {
         return Err(MonarrError::Policy(
             "Usenet providers, queue mappings and processing changes require editing monarr.toml and restarting the daemon".into(),
         ));
@@ -2409,5 +2414,24 @@ mod tests {
             .media_roots
             .push(std::path::PathBuf::from("/etc"));
         assert!(validate_config_patch_policy(&base, &bad_root, &json!({})).is_err());
+
+        // RC-12: Usenet scheduler speed limit and pause_until are runtime-mutable while servers stay locked.
+        let mut usenet_sched = base.clone();
+        usenet_sched.usenet.speed_limit_bytes_per_second = Some(5_000_000);
+        usenet_sched.usenet.pause_until = Some(chrono::Utc::now());
+        assert!(validate_config_patch_policy(&base, &usenet_sched, &json!({})).is_ok());
+
+        let mut usenet_srv = base.clone();
+        usenet_srv.usenet.servers.push(
+            serde_json::from_value(json!({
+                "name": "s1",
+                "host": "news.example.invalid",
+                "port": 563,
+                "use_tls": true,
+                "connections": 4
+            }))
+            .expect("nntp server"),
+        );
+        assert!(validate_config_patch_policy(&base, &usenet_srv, &json!({})).is_err());
     }
 }

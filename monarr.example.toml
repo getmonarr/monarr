@@ -57,6 +57,7 @@ mcp = true
 [web]
 bind_addr = "127.0.0.1:8787"
 enable_ui = true
+# Enable HTTP /mcp endpoint (kept synchronized with [mcp].enable_http at runtime).
 enable_mcp_http = true
 # Opt-in Sonarr v3 & Radarr v3 compatibility REST shims:
 enable_sonarr_compat = false
@@ -95,6 +96,7 @@ categories = []
 
 [mcp]
 enable_stdio = true
+# Kept synchronized with [web].enable_mcp_http at runtime.
 enable_http = true
 # Use a literal path outside built-in routes. Path changes take effect on restart.
 http_path = "/mcp"
@@ -309,6 +311,7 @@ enabled_on_announce = false
 allow_partial_match = true
 verify_pieces_before_inject = true
 inject_paused = false
+# Note: cross-crate enforcement of skip_hash_check_on_verified is tracked in monarr-crossseed.
 skip_hash_check_on_verified = false
 link_dir = "./monarr-data/cross-seeds"
 category = "cross-seed"

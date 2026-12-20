@@ -107,6 +107,70 @@ fn search_metadata(kind: MediaKind, row: &Value) -> Result<(Option<String>, AddI
 }
 
 impl MonarrRuntime {
+    pub(super) async fn validate_root_path_in_media_roots(
+        &self,
+        raw_root: &str,
+        kind: Option<MediaKind>,
+    ) -> Result<PathBuf> {
+        monarr_db::validate_safe_root_path(raw_root)?;
+        let candidate = PathBuf::from(raw_root);
+        let cfg = self.config.read().await;
+        let mut allowed: Vec<PathBuf> = cfg.storage.media_roots.clone();
+        match kind {
+            Some(MediaKind::Tv) => allowed.push(cfg.media.tv_root.clone()),
+            Some(MediaKind::Movie) => allowed.push(cfg.media.movie_root.clone()),
+            Some(MediaKind::Music) => allowed.push(cfg.media.music_root.clone()),
+            Some(MediaKind::Book | MediaKind::Audiobook) => {
+                allowed.push(cfg.media.book_root.clone())
+            }
+            Some(MediaKind::ChannelFeed) => allowed.push(cfg.arr.feeds.root_path.clone()),
+            _ => {
+                allowed.push(cfg.media.tv_root.clone());
+                allowed.push(cfg.media.movie_root.clone());
+                allowed.push(cfg.media.music_root.clone());
+                allowed.push(cfg.media.book_root.clone());
+                allowed.push(cfg.arr.feeds.root_path.clone());
+                allowed.extend(cfg.media.discovery_roots.iter().cloned());
+            }
+        }
+        drop(cfg);
+        if allowed.is_empty() {
+            return Err(MonarrError::Policy(
+                "no configured media roots available to confine root_path".into(),
+            ));
+        }
+        // Canonicalize the nearest existing ancestor so new subdirectories under an allowed
+        // media root work while symlinks escaping the root are rejected fail-closed.
+        let mut ancestor = candidate.as_path();
+        let mut tail = Vec::new();
+        while !ancestor.exists() {
+            let Some(name) = ancestor.file_name() else {
+                break;
+            };
+            tail.push(name.to_os_string());
+            let Some(parent) = ancestor.parent() else {
+                break;
+            };
+            ancestor = parent;
+        }
+        let mut resolved =
+            std::fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
+        for part in tail.into_iter().rev() {
+            resolved.push(part);
+        }
+        let contained = allowed.iter().any(|root| {
+            let r = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            resolved.starts_with(&r)
+        });
+        if !contained {
+            return Err(MonarrError::Policy(format!(
+                "root_path '{}' is outside configured media roots",
+                candidate.display()
+            )));
+        }
+        Ok(candidate)
+    }
+
     pub(super) async fn cp_list_buckets(&self) -> Result<Value> {
         let buckets = self.db.list_library_buckets().await?;
         Ok(json!({ "buckets": buckets }))
@@ -146,6 +210,9 @@ impl MonarrRuntime {
         let sort_order = req.get("sort_order").and_then(Value::as_i64).unwrap_or(0);
 
         monarr_db::validate_bucket_fields(Some(name), Some(color), default_root_path.as_deref())?;
+        if let Some(ref rp) = default_root_path {
+            self.validate_root_path_in_media_roots(rp, None).await?;
+        }
 
         let input = monarr_db::NewLibraryBucketInput {
             id: monarr_db::slugify_bucket_id(name),
@@ -207,6 +274,9 @@ impl MonarrRuntime {
             color.as_deref(),
             default_root_path.as_ref().and_then(|o| o.as_deref()),
         )?;
+        if let Some(Some(ref rp)) = default_root_path {
+            self.validate_root_path_in_media_roots(rp, None).await?;
+        }
 
         let patch = monarr_db::LibraryBucketPatch {
             name,
@@ -267,8 +337,9 @@ impl MonarrRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            monarr_db::validate_safe_root_path(rp)?;
-            item.root_path = PathBuf::from(rp);
+            item.root_path = self
+                .validate_root_path_in_media_roots(rp, Some(item.kind))
+                .await?;
             changed = true;
         }
         if changed {
@@ -929,7 +1000,7 @@ impl MonarrRuntime {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
         if let Some(ref rp) = explicit_root {
-            monarr_db::validate_safe_root_path(rp)?;
+            self.validate_root_path_in_media_roots(rp, None).await?;
         }
         #[cfg_attr(
             not(any(

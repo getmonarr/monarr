@@ -27,11 +27,11 @@ fn validate_target(tx: &Transaction<'_>, o: &MovieOwner) -> Result<()> {
     let root = o.root.to_str().ok_or_else(denied)?;
     let path = o.save_path.to_str().ok_or_else(denied)?;
     let exact:bool=tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM catalog_items WHERE id=?1 AND kind='movie' AND root_path=?2)
+        "SELECT EXISTS(SELECT 1 FROM catalog_items WHERE id=?1 AND kind='movie' AND rtrim(root_path,'/')=rtrim(?2,'/'))
          AND NOT EXISTS(SELECT 1 FROM catalog_items WHERE root_path<>'' AND id<>?1
-             AND (instr(root_path||'/',?2||'/')=1 OR instr(?2||'/',root_path||'/')=1))
+             AND (instr(rtrim(root_path,'/')||'/',rtrim(?2,'/')||'/')=1 OR instr(rtrim(?2,'/')||'/',rtrim(root_path,'/')||'/')=1))
          AND NOT EXISTS(SELECT 1 FROM catalog_items WHERE root_path<>''
-             AND (instr(root_path||'/',?3||'/')=1 OR instr(?3||'/',root_path||'/')=1))
+             AND (instr(rtrim(root_path,'/')||'/',rtrim(?3,'/')||'/')=1 OR instr(rtrim(?3,'/')||'/',rtrim(root_path,'/')||'/')=1))
          AND NOT EXISTS(SELECT 1 FROM external_ids a JOIN external_ids b
              ON lower(a.scheme)=lower(b.scheme) AND a.value=b.value
              WHERE a.catalog_item_id=?1 AND b.catalog_item_id<>?1 AND lower(a.scheme) IN ('tmdb','imdb') AND a.value<>'')",
@@ -114,7 +114,7 @@ impl Database {
 fn missing_only(tx: &Transaction<'_>, o: &MovieOwner) -> Result<()> {
     let clear: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM catalog_items WHERE id=?1 AND monitored=1 AND lower(status) NOT IN ('retired','unmonitored','available'))
-         AND NOT EXISTS(SELECT 1 FROM media_files WHERE catalog_item_id=?1 OR instr(path||'/',?2||'/')=1)
+         AND NOT EXISTS(SELECT 1 FROM media_files WHERE catalog_item_id=?1 OR instr(rtrim(path,'/')||'/',rtrim(?2,'/')||'/')=1)
          AND NOT EXISTS(SELECT 1 FROM transfer_bindings WHERE catalog_item_id=?1)
          AND NOT EXISTS(SELECT 1 FROM transfer_file_bindings WHERE catalog_item_id=?1)
          AND NOT EXISTS(SELECT 1 FROM postprocess_jobs WHERE catalog_item_id=?1)
@@ -128,6 +128,7 @@ fn missing_only(tx: &Transaction<'_>, o: &MovieOwner) -> Result<()> {
 }
 
 pub(crate) fn claim(tx: &Transaction<'_>, o: &MovieOwner, job_id: &str, hash: &str) -> Result<()> {
+    let hash = hash.trim().to_ascii_lowercase();
     if saved::<MovieOwner>(tx, OWNER_KEY)?.as_ref() != Some(o)
         || saved::<MovieClaim>(tx, CLAIM_KEY)?.is_some()
     {
@@ -139,18 +140,18 @@ pub(crate) fn claim(tx: &Transaction<'_>, o: &MovieOwner, job_id: &str, hash: &s
     }
     let eligible:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM catalog_items WHERE id=?1 AND monitored=1
        AND lower(status) NOT IN ('retired','unmonitored')) AND NOT EXISTS(
-       SELECT 1 FROM torrent_attempts WHERE ended_at IS NULL AND (category=?2 COLLATE NOCASE OR info_hash=?3 COLLATE NOCASE
+       SELECT 1 FROM torrent_attempts WHERE ended_at IS NULL AND (category=?2 COLLATE NOCASE OR lower(info_hash)=?3
          OR json_extract(target_json,'$.catalog_item_id')=?1))
        AND NOT EXISTS(SELECT 1 FROM transfer_bindings b JOIN transfer_resolution_holds h
           ON h.source='binding' AND h.row_key=b.id WHERE b.catalog_item_id=?1 OR lower(b.info_hash)=?3)",
-       params![o.item_id,o.category,hash],|r|r.get(0)).map_err(sql)?;
+       params![o.item_id,o.category,&hash],|r|r.get(0)).map_err(sql)?;
     if !eligible {
         return Err(denied());
     }
     let record = MovieClaim {
         owner: o.clone(),
         job_id: job_id.into(),
-        info_hash: hash.into(),
+        info_hash: hash,
     };
     tx.execute(
         "INSERT INTO kv_settings(key,value_json,updated_at) VALUES(?1,?2,?3)",

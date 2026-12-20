@@ -91,7 +91,7 @@ WHERE a.state = 'dispatched'
                               FROM torrent_attempts t
                               WHERE t.job_id = j.binding_id
                                 AND t.instance_id = j.instance_id
-                                AND t.info_hash = j.info_hash
+                                AND lower(t.info_hash) = lower(j.info_hash)
                                 AND CAST(t.generation AS TEXT) = j.generation
                                 AND t.ended_at IS NULL
                                 AND t.remote_id IS NOT NULL
@@ -112,13 +112,13 @@ WHERE a.state = 'dispatched'
                           AND NOT EXISTS (
                               SELECT 1
                               FROM transfer_bindings ob
-                              WHERE ob.info_hash = j.info_hash
+                              WHERE lower(ob.info_hash) = lower(j.info_hash)
                                 AND ob.id IS NOT j.binding_id
                           )
                           AND EXISTS (
                               SELECT 1
                               FROM usenet_jobs u
-                              WHERE u.info_hash = j.info_hash
+                              WHERE lower(u.info_hash) = lower(j.info_hash)
                                 AND u.generation = j.generation
                                 AND u.instance_id = j.instance_id
                                 AND u.removed = 0
@@ -131,7 +131,7 @@ WHERE a.state = 'dispatched'
                                                 AND EXISTS (
                                                     SELECT 1
                                                     FROM usenet_queue_ids q
-                                                    WHERE q.info_hash = u.info_hash
+                                                    WHERE lower(q.info_hash) = lower(u.info_hash)
                                                       AND q.generation = u.generation
                                                 )
                                             ELSE
@@ -139,7 +139,7 @@ WHERE a.state = 'dispatched'
                                                     SELECT 1
                                                     FROM external_usenet_submissions s
                                                     WHERE s.instance_id = u.instance_id
-                                                      AND s.info_hash = u.info_hash
+                                                      AND lower(s.info_hash) = lower(u.info_hash)
                                                       AND s.generation = u.generation
                                                       AND s.state = 'accepted'
                                                       AND s.binding_id = j.binding_id

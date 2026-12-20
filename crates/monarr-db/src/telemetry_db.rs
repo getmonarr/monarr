@@ -229,15 +229,16 @@ impl TelemetryDb {
 
     pub async fn flush(&self) -> Result<()> {
         let Some(sender) = self.actor.ctrl_tx.as_ref() else {
-            return Ok(());
+            return Err(MonarrError::Database("telemetry db actor closed".into()));
         };
         let (ack_tx, ack_rx) = oneshot::channel();
-        if sender.send(TelemetryCtrlMsg::Flush(ack_tx)).await.is_ok() {
-            return ack_rx.await.unwrap_or_else(|_| {
-                Err(MonarrError::Database("telemetry coalescer dropped".into()))
-            });
-        }
-        Ok(())
+        sender
+            .send(TelemetryCtrlMsg::Flush(ack_tx))
+            .await
+            .map_err(|_| MonarrError::Database("telemetry coalescer channel closed".into()))?;
+        ack_rx
+            .await
+            .unwrap_or_else(|_| Err(MonarrError::Database("telemetry coalescer dropped".into())))
     }
 
     pub async fn with_conn<F, T>(&self, f: F) -> Result<T>

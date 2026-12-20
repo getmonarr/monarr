@@ -47,6 +47,39 @@ fn contains_retired_usenet_tracker_route(val: &Value) -> bool {
     })
 }
 
+fn canonical_tracker_domain(tracker_key: &str) -> String {
+    let trimmed = tracker_key.trim().to_ascii_lowercase();
+    let domain = match trimmed.as_str() {
+        "btn" | "broadcasthenet" => "broadcasthe.net",
+        "ptp" | "passthepopcorn" => "passthepopcorn.me",
+        "hdb" | "hdbits" => "hdbits.org",
+        "bhd" | "beyondhd" => "beyond-hd.me",
+        "blu" | "blutopia" => "blutopia.cc",
+        "aither" => "aither.cc",
+        "fl" | "filelist" => "filelist.io",
+        "tl" | "torrentleech" => "torrentleech.org",
+        "ipt" | "iptorrents" => "iptorrents.com",
+        "hdt" | "hd-torrents" => "hd-torrents.org",
+        "red" | "redacted" => "redacted.sh",
+        "ops" | "orpheus" => "orpheus.network",
+        "ab" | "animebytes" => "animebytes.tv",
+        "mtv" | "morethantv" => "morethantv.me",
+        "ant" | "anthelion" => "anthelion.me",
+        "kg" | "karagarga" => "karagarga.in",
+        "cg" | "cinemageddon" => "cinemageddon.net",
+        "ggn" | "gazellegames" => "gazellegames.net",
+        "mam" | "myanonamouse" => "myanonamouse.net",
+        "ar" | "alpharatio" => "alpharatio.cc",
+        "uhdb" | "uhdbits" => "uhdbits.org",
+        "bib" | "bibliotik" => "bibliotik.me",
+        "nbl" | "nebulance" => "nebulance.io",
+        "lst" => "lst.gg",
+        "oe" | "onlyencodes" => "onlyencodes.cc",
+        _ => return trimmed,
+    };
+    domain.to_string()
+}
+
 fn validate_persisted_runtime_overlay(overlay: &Value, base: &MonarrConfig) -> Result<()> {
     if let Some(clients) = overlay.get("clients").and_then(Value::as_object) {
         if clients
@@ -103,28 +136,124 @@ fn validate_persisted_runtime_overlay(overlay: &Value, base: &MonarrConfig) -> R
     Ok(())
 }
 
+fn apply_overlay_field_level_fail_closed(
+    cfg: &mut MonarrConfig,
+    prepared: &Value,
+    original_err: &MonarrError,
+) -> Result<()> {
+    let Some(obj) = prepared.as_object() else {
+        return Err(MonarrError::Config(format!(
+            "persisted runtime:config_overlay is malformed ({original_err}); refusing fail-open boot"
+        )));
+    };
+    let mut failed_sections: Vec<String> = Vec::new();
+    let mut safety_section_failed = false;
+    for (section, section_val) in obj {
+        let mut single = serde_json::Map::new();
+        single.insert(section.clone(), section_val.clone());
+        let patch = Value::Object(single);
+        if let Err(err) = cfg.apply_json_patch(&patch) {
+            if let Some(sub_obj) = section_val.as_object() {
+                let mut any_sub_failed = false;
+                for (k, v) in sub_obj {
+                    let mut inner = serde_json::Map::new();
+                    inner.insert(k.clone(), v.clone());
+                    let mut wrap = serde_json::Map::new();
+                    wrap.insert(section.clone(), Value::Object(inner));
+                    if let Err(sub_err) = cfg.apply_json_patch(&Value::Object(wrap)) {
+                        any_sub_failed = true;
+                        failed_sections.push(format!("{section}.{k} ({sub_err})"));
+                    }
+                }
+                if !any_sub_failed {
+                    continue;
+                }
+            } else {
+                failed_sections.push(format!("{section} ({err})"));
+            }
+            if matches!(
+                section.as_str(),
+                "general" | "guardian" | "racer" | "storage" | "usenet" | "modules"
+            ) {
+                safety_section_failed = true;
+            }
+        }
+    }
+    if obj
+        .get("general")
+        .and_then(|g| g.get("lock_runtime_mutations"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        cfg.general.lock_runtime_mutations = true;
+    }
+    if obj
+        .get("guardian")
+        .and_then(|g| g.get("dry_run"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        cfg.guardian.dry_run = true;
+    }
+    if obj
+        .get("racer")
+        .and_then(|r| r.get("listen_only"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        cfg.racer.listen_only = true;
+    }
+    if safety_section_failed {
+        cfg.general.lock_runtime_mutations = true;
+        cfg.guardian.dry_run = true;
+        cfg.racer.listen_only = true;
+    }
+    if !failed_sections.is_empty() {
+        warn!(
+            original_error = %original_err,
+            failed_fields = %failed_sections.join(", "),
+            locked_safe_mode = safety_section_failed,
+            "partially applied persisted runtime:config_overlay; skipped invalid field(s) fail-closed"
+        );
+    }
+    Ok(())
+}
+
 impl MonarrRuntime {
     pub async fn build(cfg: MonarrConfig) -> Result<Arc<Self>> {
-        Self::build_inner(cfg, RuntimeBuildMode::Cli).await
+        Self::build_inner(cfg, RuntimeBuildMode::Cli, None).await
     }
 
     /// Validate the normal configuration and register its modules without
     /// starting schedulers, claiming work or warming remote providers.
     pub async fn build_for_inspection(cfg: MonarrConfig) -> Result<Arc<Self>> {
-        Self::build_inner(cfg, RuntimeBuildMode::Inspect).await
+        Self::build_inner(cfg, RuntimeBuildMode::Inspect, None).await
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn build_for_serve(cfg: MonarrConfig) -> Result<Arc<Self>> {
-        Self::build_inner(cfg, RuntimeBuildMode::Serve).await
+        Self::build_inner(cfg, RuntimeBuildMode::Serve, None).await
+    }
+
+    pub async fn build_for_serve_with_bind(
+        cfg: MonarrConfig,
+        bind_override: Option<String>,
+    ) -> Result<Arc<Self>> {
+        Self::build_inner(cfg, RuntimeBuildMode::Serve, bind_override).await
     }
 
     pub async fn build_for_local_secrets(cfg: MonarrConfig) -> Result<Arc<Self>> {
-        Self::build_inner(cfg, RuntimeBuildMode::LocalSecrets).await
+        Self::build_inner(cfg, RuntimeBuildMode::LocalSecrets, None).await
     }
 
-    async fn build_inner(mut cfg: MonarrConfig, mode: RuntimeBuildMode) -> Result<Arc<Self>> {
+    async fn build_inner(
+        mut cfg: MonarrConfig,
+        mode: RuntimeBuildMode,
+        bind_override: Option<String>,
+    ) -> Result<Arc<Self>> {
         let serving = mode == RuntimeBuildMode::Serve;
-        let background = matches!(mode, RuntimeBuildMode::Cli | RuntimeBuildMode::Serve);
+        let cli_or_serve = matches!(mode, RuntimeBuildMode::Cli | RuntimeBuildMode::Serve);
+        let background = matches!(mode, RuntimeBuildMode::Serve);
         let local_secrets = mode == RuntimeBuildMode::LocalSecrets;
         cfg.rebase_default_data_paths();
         if !local_secrets && cfg.modules.is_enabled(ModuleId::Usenet) {
@@ -134,7 +263,7 @@ impl MonarrRuntime {
         let db = Database::open(&db_path)?;
         // No scheduler, CLI write or background recovery may resume under a
         // different (or missing) movie owner after a restart.
-        if background {
+        if cli_or_serve {
             db.enroll_movie_owner().await?;
             #[cfg(feature = "bt-external")]
             {
@@ -212,17 +341,16 @@ impl MonarrRuntime {
                 validate_persisted_runtime_overlay(&prepared, &cfg)?;
             }
             if let Err(e) = cfg.apply_json_patch(&prepared) {
-                if !local_secrets {
-                    let usenet_enabled = prepared
-                        .get("modules")
-                        .and_then(|m| m.get("usenet").or_else(|| m.get("nzb")))
-                        .and_then(Value::as_bool)
-                        .unwrap_or_else(|| cfg.modules.is_enabled(ModuleId::Usenet));
-                    if usenet_enabled {
-                        cfg.usenet.validate_native_only()?;
-                    }
-                }
-                warn!(error = %e, "ignoring invalid persisted runtime:config_overlay");
+                apply_overlay_field_level_fail_closed(&mut cfg, &prepared, &e)?;
+            }
+        }
+        if !local_secrets && cfg.modules.is_enabled(ModuleId::Usenet) {
+            cfg.usenet.validate_native_only()?;
+        }
+        if let Some(ref addr) = bind_override {
+            let trimmed = addr.trim();
+            if !trimmed.is_empty() {
+                cfg.web.bind_addr = trimmed.to_string();
             }
         }
         #[cfg(feature = "web")]
@@ -1461,7 +1589,7 @@ impl MonarrRuntime {
                     admission.clone(),
                     memory_budget.clone(),
                     &cfg.arr.subtitles,
-                    &cfg.arr.feeds.ffmpeg_bin,
+                    &cfg.mediaserver.ffmpeg_bin,
                 )
                 .with_ffprobe_bin(&cfg.media.ffprobe_bin);
                 let subtitle_cfg = Arc::clone(&shared_cfg);
@@ -1470,7 +1598,7 @@ impl MonarrRuntime {
                     providers,
                     sync_eng,
                     admission.clone(),
-                    &cfg.arr.feeds.ffmpeg_bin,
+                    &cfg.mediaserver.ffmpeg_bin,
                 )
                 .with_auto_live_check(Arc::new(move || {
                     subtitle_cfg
@@ -1525,7 +1653,7 @@ impl MonarrRuntime {
         };
 
         let irc_bridge_telemetry = Arc::new(std::sync::Mutex::new(IrcBridgeTelemetry::default()));
-        let http_client = http_pool.standard().clone();
+        let http_client = http_pool.public_no_redirect().clone();
         let http_client_no_proxy = http_pool.no_proxy().clone();
         let artwork_enrichment_cache = Arc::new(ArtworkEnrichmentCache::new());
         let globe_inputs_cache = Arc::new(GlobeInputsCache::new());
@@ -1559,6 +1687,7 @@ impl MonarrRuntime {
             core_tasks: tokio::sync::Mutex::new(Vec::new()),
             transition_mutation_gate: Arc::new(RwLock::new(())),
             module_change: tokio::sync::Mutex::new(()),
+            config_patch_lock: tokio::sync::Mutex::new(()),
             artwork_enrichment_cache,
             globe_inputs_cache,
             #[cfg(feature = "media-subtitles")]
@@ -1854,21 +1983,23 @@ impl MonarrRuntime {
                 .await;
         }
 
-        if background {
+        if cli_or_serve {
             if let Err(err) = runtime.revalidate_writer_fence_on_startup().await {
                 warn!(
                     error = %err,
                     "startup writer fence revalidation held protected writers stopped"
                 );
             }
-            runtime.spawn_core_background_tasks(
-                &cfg,
-                serving,
-                local_secrets,
-                (triage_events, email_events, defer_events),
-                stream_defer_flag,
-                &mut core_tasks,
-            );
+            if background {
+                runtime.spawn_core_background_tasks(
+                    &cfg,
+                    serving,
+                    local_secrets,
+                    (triage_events, email_events, defer_events),
+                    stream_defer_flag,
+                    &mut core_tasks,
+                );
+            }
 
             match runtime.load_native_indexers_from_db().await {
                 Ok(count) if count > 0 => {
@@ -1880,7 +2011,7 @@ impl MonarrRuntime {
                 }
             }
 
-            match runtime.wire_btn_secret().await {
+            match runtime.wire_btn_secret_inner(serving).await {
                 Ok(true) => {
                     tracing::info!(
                         "vault: wired btn.api_key -> btn-rpc indexer & guardian BTN live sync"
@@ -1902,13 +2033,11 @@ impl MonarrRuntime {
                 }
             }
 
-            // Background Swarm Globe snapshot warmer & privacy-preserving flow history collector (zero IPs stored).
-            #[cfg(not(test))]
-            {
-                let cfg_snap = runtime.config.read().await.clone();
-                trigger_wan_home_if_needed(&runtime.globe, &cfg_snap);
+            if background {
+                // Background Swarm Globe snapshot warmer & privacy-preserving flow history collector (zero IPs stored).
+                // Note: initial WAN home detection is already spawned as tracked task `globe_wan_detect`.
+                runtime.spawn_globe_collector_task(local_secrets, &mut core_tasks);
             }
-            runtime.spawn_globe_collector_task(local_secrets, &mut core_tasks);
         }
 
         runtime.core_tasks.lock().await.extend(core_tasks);
@@ -1920,6 +2049,10 @@ impl MonarrRuntime {
     /// `BtnJsonRpcClient` (150 calls/hour budget) into the indexer hub, Guardian live sync,
     /// Horizon new-series radar, and CrossSeed pre-2023 hash lookup without mutating `monarr.toml`.
     pub async fn wire_btn_secret(&self) -> Result<bool> {
+        self.wire_btn_secret_inner(true).await
+    }
+
+    async fn wire_btn_secret_inner(&self, warm_intel: bool) -> Result<bool> {
         let clear_downstream = || async {
             #[cfg(feature = "indexers")]
             {
@@ -1989,14 +2122,22 @@ impl MonarrRuntime {
                 .set_btn_rpc_client(Some(Arc::clone(&client)))
                 .await;
             #[cfg(not(test))]
-            if self.registry.is_enabled_sync(ModuleId::Indexers)
-                || self.registry.is_enabled_sync(ModuleId::Guardian)
+            if warm_intel
+                && (self.registry.is_enabled_sync(ModuleId::Indexers)
+                    || self.registry.is_enabled_sync(ModuleId::Guardian))
             {
                 let warm_client = Arc::clone(&client);
-                tokio::spawn(async move {
-                    let _ = warm_client.fetch_intel_snapshot().await;
+                let warm_cancel = self.core_cancel.child_token();
+                let warm_handle = tokio::spawn(async move {
+                    tokio::select! {
+                        _ = warm_cancel.cancelled() => {}
+                        _ = warm_client.fetch_intel_snapshot() => {}
+                    }
                 });
+                self.register_core_task("btn_warmup", warm_handle).await;
             }
+            #[cfg(test)]
+            let _ = warm_intel;
         }
         Ok(true)
     }
@@ -2611,6 +2752,17 @@ pub(super) async fn resolve_config_vault_placeholders(
     resolve_opt_secret_placeholder(db, vault, &mut cfg.mcp.auth_token).await;
     for net in &mut cfg.racer.irc_networks {
         resolve_opt_secret_placeholder(db, vault, &mut net.nickserv_password).await;
+        resolve_opt_secret_placeholder(db, vault, &mut net.sasl_password).await;
+        resolve_opt_secret_placeholder(db, vault, &mut net.invite_command).await;
+    }
+    resolve_opt_secret_placeholder(db, vault, &mut cfg.crossseed.webhook_secret).await;
+    resolve_opt_secret_placeholder(db, vault, &mut cfg.racer.irc_bridge.password).await;
+    resolve_secret_string_placeholder(db, vault, &mut cfg.arr.feeds.oauth.client_secret).await;
+    resolve_opt_secret_placeholder(db, vault, &mut cfg.horizon.curator.api_key).await;
+    resolve_opt_secret_placeholder(db, vault, &mut cfg.email.password).await;
+    resolve_opt_secret_placeholder(db, vault, &mut cfg.email.muddlemail_provision_token).await;
+    for ch in &mut cfg.arr.notifications.channels {
+        resolve_opt_secret_placeholder(db, vault, &mut ch.webhook_secret).await;
     }
 }
 
@@ -2974,7 +3126,7 @@ impl monarr_racer::RacerRuntimePolicy for RuntimeRacerAcquisitionPolicy {
             probe_req.preferred_backend_name = req.backend_id.clone();
             probe_req.instance_id = req.backend_id.clone();
             probe_req.category = req.category.clone();
-            probe_req.tracker_hint = Some(req.tracker_key.clone());
+            probe_req.tracker_hint = Some(canonical_tracker_domain(&req.tracker_key));
             let backend = rt.transfers.probe_route(&probe_req).await?;
             return Ok((backend.kind(), backend.instance_id().to_string()));
         }
@@ -5603,5 +5755,171 @@ mod w06_tests {
             drop(rt);
         }
         Ok(())
+    }
+
+    #[test]
+    fn auto004_canonical_tracker_domain_maps_short_keys() {
+        assert_eq!(canonical_tracker_domain("btn"), "broadcasthe.net");
+        assert_eq!(canonical_tracker_domain("PTP"), "passthepopcorn.me");
+        assert_eq!(canonical_tracker_domain("hdb"), "hdbits.org");
+        assert_eq!(canonical_tracker_domain("fl"), "filelist.io");
+        assert_eq!(
+            canonical_tracker_domain("custom.tracker.tld"),
+            "custom.tracker.tld"
+        );
+    }
+
+    #[tokio::test]
+    async fn rc03_cli_mode_spawns_no_background_tasks_and_rc07_bind_override_wins() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = dir.path().to_path_buf();
+        cfg.general.db_path = Some(dir.path().join("monarr.db"));
+        cfg.modules.web = false;
+        cfg.globe.auto_detect_wan_home = true;
+        cfg.globe.home_lat = None;
+        cfg.globe.home_lon = None;
+        let rt = MonarrRuntime::build(cfg.clone()).await.expect("cli build");
+        assert!(
+            rt.core_tasks.lock().await.is_empty(),
+            "RuntimeBuildMode::Cli must not spawn daemon background workers"
+        );
+        rt.db
+            .set_kv(
+                "runtime:config_overlay",
+                &json!({ "web": { "bind_addr": "0.0.0.0:8787" } }),
+            )
+            .await
+            .expect("seed overlay");
+        rt.shutdown(std::time::Duration::from_secs(2)).await;
+        drop(rt);
+
+        let rt_serve =
+            MonarrRuntime::build_for_serve_with_bind(cfg, Some("127.0.0.1:9999".to_string()))
+                .await
+                .expect("serve build with bind override");
+        assert_eq!(rt_serve.config.read().await.web.bind_addr, "127.0.0.1:9999");
+        rt_serve.shutdown(std::time::Duration::from_secs(2)).await;
+    }
+
+    #[test]
+    fn rc18_overlay_field_level_merge_never_fails_open_safety_lock() {
+        let mut cfg = MonarrConfig::default();
+        cfg.general.lock_runtime_mutations = false;
+        let prepared = json!({
+            "general": { "lock_runtime_mutations": true },
+            "web": { "bind_addr": 12345 }
+        });
+        let err = cfg
+            .apply_json_patch(&prepared)
+            .expect_err("invalid web.bind_addr type should fail full patch");
+        apply_overlay_field_level_fail_closed(&mut cfg, &prepared, &err)
+            .expect("field-level fallback succeeds");
+        assert!(
+            cfg.general.lock_runtime_mutations,
+            "lock_runtime_mutations must never fail open"
+        );
+    }
+
+    #[tokio::test]
+    async fn rc13_resolve_config_vault_placeholders_covers_all_remaining_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(&dir.path().join("monarr.db")).expect("open db");
+        let vault =
+            SecretVault::load_or_init_at_path(&dir.path().join(".vault.key")).expect("vault");
+        let (ct, nonce) = vault.seal("test.k", "resolved-val").expect("seal");
+        db.upsert_vault_secret("test.k", &ct, &nonce, "Test", "****")
+            .await
+            .expect("upsert");
+
+        let mut cfg = MonarrConfig::default();
+        let tmpl = "${secret:test.k}";
+        cfg.crossseed.webhook_secret = Some(SecretString::new(tmpl));
+        cfg.racer.irc_bridge.password = Some(SecretString::new(tmpl));
+        cfg.racer
+            .irc_networks
+            .push(monarr_core::config::IrcNetworkConfig {
+                name: "test".into(),
+                server: "irc.example.invalid".into(),
+                sasl_password: Some(SecretString::new(tmpl)),
+                invite_command: Some(SecretString::new(tmpl)),
+                ..Default::default()
+            });
+        cfg.arr.feeds.oauth.client_secret = SecretString::new(tmpl);
+        cfg.horizon.curator.api_key = Some(SecretString::new(tmpl));
+        cfg.email.password = Some(SecretString::new(tmpl));
+        cfg.email.muddlemail_provision_token = Some(SecretString::new(tmpl));
+        cfg.arr
+            .notifications
+            .channels
+            .push(monarr_core::config::NotificationChannelConfig {
+                name: "Test".into(),
+                kind: "webhook".into(),
+                target: "https://example.invalid/hook".into(),
+                webhook_secret: Some(SecretString::new(tmpl)),
+                ..Default::default()
+            });
+
+        resolve_config_vault_placeholders(&db, &vault, &mut cfg).await;
+
+        assert_eq!(
+            cfg.crossseed
+                .webhook_secret
+                .as_ref()
+                .map(SecretString::expose_secret),
+            Some("resolved-val")
+        );
+        assert_eq!(
+            cfg.racer
+                .irc_bridge
+                .password
+                .as_ref()
+                .map(SecretString::expose_secret),
+            Some("resolved-val")
+        );
+        assert_eq!(
+            cfg.racer.irc_networks[0]
+                .sasl_password
+                .as_ref()
+                .map(SecretString::expose_secret),
+            Some("resolved-val")
+        );
+        assert_eq!(
+            cfg.racer.irc_networks[0]
+                .invite_command
+                .as_ref()
+                .map(SecretString::expose_secret),
+            Some("resolved-val")
+        );
+        assert_eq!(
+            cfg.arr.feeds.oauth.client_secret.expose_secret(),
+            "resolved-val"
+        );
+        assert_eq!(
+            cfg.horizon
+                .curator
+                .api_key
+                .as_ref()
+                .map(SecretString::expose_secret),
+            Some("resolved-val")
+        );
+        assert_eq!(
+            cfg.email.password.as_ref().map(SecretString::expose_secret),
+            Some("resolved-val")
+        );
+        assert_eq!(
+            cfg.email
+                .muddlemail_provision_token
+                .as_ref()
+                .map(SecretString::expose_secret),
+            Some("resolved-val")
+        );
+        assert_eq!(
+            cfg.arr.notifications.channels[0]
+                .webhook_secret
+                .as_ref()
+                .map(SecretString::expose_secret),
+            Some("resolved-val")
+        );
     }
 }

@@ -4106,7 +4106,23 @@ impl MonarrRuntime {
                         .get("trackers")
                         .and_then(|v| serde_json::from_value(v.clone()).ok())
                         .unwrap_or_default();
-                    let private = req.get("private").and_then(Value::as_bool).unwrap_or(true);
+                    let maker_cfg = self.config.read().await.maker.clone();
+                    let default_created_by = if maker_cfg.created_by.trim().is_empty() {
+                        format!("Monarr/{}", env!("CARGO_PKG_VERSION"))
+                    } else {
+                        maker_cfg.created_by.trim().to_string()
+                    };
+                    let created_by = req
+                        .get("created_by")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or(default_created_by);
+                    let private = req
+                        .get("private")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(maker_cfg.default_private);
                     let piece_size = req.get("piece_size").and_then(Value::as_u64);
                     let comment = req
                         .get("comment")
@@ -4250,7 +4266,7 @@ impl MonarrRuntime {
                         monarr_maker::MakeTorrentOptions::btn_preset(
                             src_canon.clone(),
                             trackers,
-                            format!("Monarr/{}", env!("CARGO_PKG_VERSION")),
+                            created_by.clone(),
                         )
                     } else {
                         monarr_maker::MakeTorrentOptions {
@@ -4262,7 +4278,7 @@ impl MonarrRuntime {
                             entropy: None,
                             randomize_entropy: false,
                             comment: comment.clone(),
-                            created_by: format!("Monarr/{}", env!("CARGO_PKG_VERSION")),
+                            created_by: created_by.clone(),
                         }
                     };
                     if piece_size.is_some() {
@@ -5299,62 +5315,6 @@ impl MonarrRuntime {
         }
     }
 
-    #[allow(dead_code)]
-    pub(super) async fn subtitles_handle_delete_track(&self, req: &Value) -> Result<Value> {
-        let track_id = req
-            .get("track_id")
-            .or_else(|| req.get("id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| MonarrError::Parse("missing 'track_id'".into()))?;
-        let track = monarr_postprocess::providers::get_subtitle_track(&self.db, track_id)
-            .await?
-            .ok_or_else(|| {
-                MonarrError::NotFound(format!("subtitle track '{track_id}' not found"))
-            })?;
-        self.ensure_item_mutations_allowed(&track.catalog_item_id, "subtitles_delete_track")
-            .await?;
-        let deleted =
-            monarr_postprocess::providers::delete_subtitle_track(&self.db, track_id).await?;
-        let p = std::path::Path::new(&track.path);
-        let is_sub_ext = p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "srt" | "ass" | "ssa" | "vtt" | "sub"
-            )
-        });
-        let mut file_removed = false;
-        if is_sub_ext && p.exists() {
-            file_removed = tokio::fs::remove_file(p).await.is_ok();
-        }
-        let _ = monarr_postprocess::providers::record_subtitle_history(
-            &self.db,
-            &monarr_postprocess::SubtitleHistoryRow {
-                id: format!(
-                    "sh-del-{}-{}",
-                    track.id,
-                    chrono::Utc::now().timestamp_millis()
-                ),
-                catalog_item_id: Some(track.catalog_item_id),
-                media_file_id: Some(track.media_file_id),
-                action: "deleted".into(),
-                language: track.language,
-                forced: track.forced,
-                hearing_impaired: track.hearing_impaired,
-                provider: track.provider,
-                provider_sub_id: track.provider_sub_id,
-                score: track.score,
-                sync_engine: Some(track.sync_engine),
-                detail_json: json!({ "path": track.path, "file_removed": file_removed }),
-                created_at: chrono::Utc::now(),
-            },
-        )
-        .await;
-        self.wanted_subtitles_cache.invalidate();
-        Ok(json!({ "deleted": deleted, "track_id": track_id, "file_removed": file_removed }))
-    }
-
     pub(super) async fn subtitles_handle_manual_upload(&self, req: &Value) -> Result<Value> {
         let mf_id = req
             .get("media_file_id")
@@ -5565,8 +5525,53 @@ impl MonarrRuntime {
         }
         if let Some(ref path_s) = sidecar_path {
             let p = std::path::Path::new(path_s);
-            if p.exists() {
-                let _ = tokio::fs::remove_file(p).await;
+            let is_sub_ext = p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "srt" | "ass" | "ssa" | "vtt" | "sub"
+                )
+            });
+            if !is_sub_ext {
+                return Err(MonarrError::Policy(
+                    "refusing to delete non-subtitle file on blacklist".into(),
+                ));
+            }
+            let mf =
+                self.db.get_media_file(&mf_id).await?.ok_or_else(|| {
+                    MonarrError::NotFound(format!("media file '{mf_id}' not found"))
+                })?;
+            monarr_postprocess::validate_sidecar_target_path(&mf.path, p)?;
+            let media_roots = self.config.read().await.storage.media_roots.clone();
+            if !media_roots.is_empty() {
+                let canon_target = std::fs::canonicalize(p).map_err(|_| {
+                    MonarrError::Policy("subtitle sidecar path could not be canonicalized".into())
+                })?;
+                let inside = media_roots.iter().any(|root| {
+                    std::fs::canonicalize(root)
+                        .ok()
+                        .is_some_and(|cr| canon_target.starts_with(&cr))
+                });
+                if !inside {
+                    return Err(MonarrError::Policy(
+                        "subtitle sidecar path escapes configured media roots".into(),
+                    ));
+                }
+            }
+            match std::fs::symlink_metadata(p) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(MonarrError::Policy(
+                            "refusing to delete symlink or non-regular subtitle sidecar".into(),
+                        ));
+                    }
+                    let _ = tokio::fs::remove_file(p).await;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(MonarrError::Storage(format!(
+                        "failed inspecting subtitle sidecar before delete: {e}"
+                    )));
+                }
             }
         }
         let _ = monarr_postprocess::providers::record_subtitle_history(

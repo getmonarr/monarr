@@ -12,10 +12,21 @@ services:
     restart: unless-stopped
     # Exceeds Monarr's 15s shutdown_timeout_secs so SQLite WAL truncates cleanly on stop
     stop_grace_period: 25s
+    cap_drop:
+      - ALL
+    # Minimal caps required for entrypoint volume ownership fixups and gosu privilege drop to PUID:PGID.
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
     ports:
       # Loopback-only host exposure by default (matches qBittorrent below); use a TLS reverse proxy
       # or override MONARR_HOST_BIND=0.0.0.0 with MONARR_AUTH_TOKEN set for explicit LAN access.
-      - "${MONARR_HOST_BIND:-127.0.0.1}:${MONARR_PORT:-8787}:8787"
+      - "${MONARR_HOST_BIND:-127.0.0.1}:${MONARR_PORT:-8787}:${MONARR_CONTAINER_PORT:-8787}"
     environment:
       PUID: ${PUID:-1000}
       PGID: ${PGID:-1000}
@@ -23,7 +34,7 @@ services:
       TZ: ${TZ:-UTC}
       MONARR_DATA_DIR: /config
       MONARR_CONFIG: /config/monarr.toml
-      MONARR_BIND: 0.0.0.0:8787
+      MONARR_BIND: ${MONARR_BIND:-0.0.0.0:8787}
       # Leave unset to auto-generate a CSPRNG first-boot token at /config/bootstrap.token (0600).
       MONARR_AUTH_TOKEN: ${MONARR_AUTH_TOKEN:-}
       # HTTP /mcp stays disabled by default; set to "true" only when an agent requires remote HTTP MCP.
@@ -56,7 +67,7 @@ services:
       # Only uncomment temporarily for Transition Studio discovery or route through a read-only socket proxy:
       # - /var/run/docker.sock:/var/run/docker.sock:ro
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8787/api/v1/health >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "PORT=\"$${MONARR_BIND##*:}\"; curl -fsS \"http://127.0.0.1:$${PORT:-8787}/api/v1/health\" >/dev/null || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3

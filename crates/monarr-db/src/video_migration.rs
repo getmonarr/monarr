@@ -713,15 +713,25 @@ fn record_ownership(
 fn publication_paths_tx(conn: &Connection) -> Result<HashSet<PathBuf>> {
     let mut stmt = conn
         .prepare_cached(
-            "SELECT CASE WHEN json_extract(value_json,'$.committed') IS 1
-                        THEN json_extract(value_json,'$.video.source')
-                        ELSE json_extract(value_json,'$.video.destination') END
-             FROM kv_settings
-             WHERE (key GLOB 'publication.import.v1.*'
-                    OR key GLOB 'publication.rename.v1.*'
-                    OR key GLOB 'publication.youtube.v1.*')
-               AND (json_extract(value_json,'$.committed') IS NOT 1
-                    OR json_extract(value_json,'$.retire') IS 1)",
+            "SELECT p FROM (
+                 SELECT CASE
+                            WHEN json_valid(value_json) = 1
+                                 AND (json_extract(value_json,'$.committed') IS NOT 1
+                                      OR json_extract(value_json,'$.retire') IS 1)
+                            THEN CASE WHEN json_extract(value_json,'$.committed') IS 1
+                                      THEN COALESCE(json_extract(value_json,'$.video.source'),
+                                                    json_extract(value_json,'$.prepared.source'),
+                                                    json_extract(value_json,'$.source'))
+                                      ELSE COALESCE(json_extract(value_json,'$.video.destination'),
+                                                    json_extract(value_json,'$.prepared.destination'),
+                                                    json_extract(value_json,'$.destination')) END
+                        END AS p
+                 FROM kv_settings
+                 WHERE (key GLOB 'publication.import.v1.*'
+                        OR key GLOB 'publication.rename.v1.*'
+                        OR key GLOB 'publication.youtube.v1.*')
+             )
+             WHERE typeof(p) = 'text' AND p <> ''",
         )
         .map_err(db_err)?;
     let rows = stmt
@@ -2191,24 +2201,31 @@ impl Database {
                                 )
                                 .optional()
                                 .map_err(db_err)?;
-                            let linked_to_pinned_node = node_ids_s
+                            let mut linked_to_pinned_node = node_ids_s
                                 .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
                                 .is_some_and(|nids| {
                                     nids.iter().any(|nid| surviving_nodes.contains(nid))
-                                })
-                                || surviving_nodes.iter().any(|nid| {
-                                    tx.query_row(
-                                        "SELECT EXISTS(
-                                            SELECT 1 FROM catalog_nodes
-                                            WHERE id = ?1 AND json_valid(domain_meta_json)
-                                              AND (json_extract(domain_meta_json, '$.episode_file_id') = ?2
-                                                   OR json_extract(domain_meta_json, '$.movie_file_id') = ?2)
-                                         )",
-                                        params![nid, mf_id],
-                                        |r| r.get::<_, bool>(0),
-                                    )
-                                    .unwrap_or(false)
                                 });
+                            if !linked_to_pinned_node {
+                                for nid in &surviving_nodes {
+                                    let linked: bool = tx
+                                        .query_row(
+                                            "SELECT EXISTS(
+                                                SELECT 1 FROM catalog_nodes
+                                                WHERE id = ?1 AND json_valid(domain_meta_json)
+                                                  AND (json_extract(domain_meta_json, '$.episode_file_id') = ?2
+                                                       OR json_extract(domain_meta_json, '$.movie_file_id') = ?2)
+                                             )",
+                                            params![nid, mf_id],
+                                            |r| r.get(0),
+                                        )
+                                        .map_err(db_err)?;
+                                    if linked {
+                                        linked_to_pinned_node = true;
+                                        break;
+                                    }
+                                }
+                            }
                             let has_active_jobs: bool = tx
                                 .query_row(
                                     "SELECT EXISTS(SELECT 1 FROM postprocess_jobs
@@ -2471,18 +2488,20 @@ impl Database {
                             )
                             .optional()
                             .map_err(db_err)?;
-                        tvdb.is_some_and(|tid| {
-                            tx.query_row(
-                                "SELECT EXISTS(
-                                    SELECT 1 FROM catalog_items
-                                    WHERE kind = 'tv' AND json_valid(metadata_json)
-                                      AND CAST(json_extract(metadata_json, '$.tvdb_id') AS INTEGER) = ?1
-                                 )",
-                                params![tid],
-                                |r| r.get::<_, bool>(0),
-                            )
-                            .unwrap_or(false)
-                        })
+                        match tvdb {
+                            Some(tid) => tx
+                                .query_row(
+                                    "SELECT EXISTS(
+                                        SELECT 1 FROM catalog_items
+                                        WHERE kind = 'tv' AND json_valid(metadata_json)
+                                          AND CAST(json_extract(metadata_json, '$.tvdb_id') AS INTEGER) = ?1
+                                     )",
+                                    params![tid],
+                                    |r| r.get::<_, bool>(0),
+                                )
+                                .map_err(db_err)?,
+                            None => false,
+                        }
                     }
                     "movie_collection" => {
                         let tmdb: Option<i64> = tx
@@ -2493,18 +2512,20 @@ impl Database {
                             )
                             .optional()
                             .map_err(db_err)?;
-                        tmdb.is_some_and(|tid| {
-                            tx.query_row(
-                                "SELECT EXISTS(
-                                    SELECT 1 FROM catalog_items
-                                    WHERE kind = 'movie' AND json_valid(metadata_json)
-                                      AND CAST(json_extract(metadata_json, '$.collection_tmdb_id') AS INTEGER) = ?1
-                                 )",
-                                params![tid],
-                                |r| r.get::<_, bool>(0),
-                            )
-                            .unwrap_or(false)
-                        })
+                        match tmdb {
+                            Some(tid) => tx
+                                .query_row(
+                                    "SELECT EXISTS(
+                                        SELECT 1 FROM catalog_items
+                                        WHERE kind = 'movie' AND json_valid(metadata_json)
+                                          AND CAST(json_extract(metadata_json, '$.collection_tmdb_id') AS INTEGER) = ?1
+                                     )",
+                                    params![tid],
+                                    |r| r.get::<_, bool>(0),
+                                )
+                                .map_err(db_err)?,
+                            None => false,
+                        }
                     }
                     "tag" => tx
                         .query_row(

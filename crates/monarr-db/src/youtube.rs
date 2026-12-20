@@ -1696,7 +1696,7 @@ impl Database {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let limit = limit.clamp(1, 1000) as i64;
-        let offset = offset as i64;
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
         let mut clauses = Vec::new();
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(ref query) = q {
@@ -2326,7 +2326,7 @@ impl Database {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
         let limit = limit.clamp(1, 500) as i64;
-        let offset = offset as i64;
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
         let mut clauses = Vec::new();
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(ref cid) = channel_id {
@@ -2395,7 +2395,7 @@ impl Database {
     pub async fn claim_next_queued_youtube_video(&self) -> Result<Option<YouTubeVideoRow>> {
         self.with_conn(|conn| {
             let tx = conn
-                .transaction()
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             let next_id: Option<String> = tx
                 .query_row(
@@ -2415,13 +2415,19 @@ impl Database {
                 return Ok(None);
             };
             let now = Utc::now().to_rfc3339();
-            tx.execute(
-                "UPDATE youtube_videos
-                 SET status = 'downloading', error_message = NULL, updated_at = ?2
-                 WHERE video_id = ?1 AND status = 'queued'",
-                params![vid, now],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let claimed = tx
+                .execute(
+                    "UPDATE youtube_videos
+                     SET status = 'downloading', error_message = NULL, updated_at = ?2
+                     WHERE video_id = ?1 AND status = 'queued'",
+                    params![vid, now],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            if claimed != 1 {
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                return Ok(None);
+            }
 
             let sql = format!(
                 "SELECT {VIDEO_SELECT_COLS}
@@ -3372,7 +3378,7 @@ impl Database {
         offset: usize,
     ) -> Result<(Vec<RssFeedRow>, usize)> {
         let limit = limit.clamp(1, 500) as i64;
-        let offset = offset as i64;
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
         let mut clauses = Vec::new();
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(en) = enabled {
@@ -3659,7 +3665,7 @@ impl Database {
     pub async fn claim_next_queued_rss_item(&self) -> Result<Option<RssFeedItemRow>> {
         self.with_conn(|conn| {
             let tx = conn
-                .transaction()
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             let next_id: Option<String> = tx
                 .query_row(
@@ -3675,13 +3681,19 @@ impl Database {
                 return Ok(None);
             };
             let now = Utc::now().to_rfc3339();
-            tx.execute(
-                "UPDATE rss_feed_items
-                 SET status = 'downloading', error_message = NULL, updated_at = ?2
-                 WHERE id = ?1 AND status = 'queued'",
-                params![id, now],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let claimed = tx
+                .execute(
+                    "UPDATE rss_feed_items
+                     SET status = 'downloading', error_message = NULL, updated_at = ?2
+                     WHERE id = ?1 AND status = 'queued'",
+                    params![id, now],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            if claimed != 1 {
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                return Ok(None);
+            }
             let sql = format!(
                 "SELECT {RSS_ITEM_SELECT_COLS}
                  FROM rss_feed_items i
@@ -3853,7 +3865,7 @@ impl Database {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let limit = limit.clamp(1, 500) as i64;
-        let offset = offset as i64;
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
         let mut clauses = Vec::new();
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(ref fid) = feed_id {

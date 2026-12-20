@@ -100,7 +100,23 @@ mod unix {
             tokio::io::copy(&mut rx, &mut stdout).await?;
             stdout.flush().await
         };
-        tokio::try_join!(send, receive)?;
+        // Stop immediately when the daemon closes the response stream instead of
+        // waiting forever for EOF on an open interactive stdin.
+        tokio::pin!(send);
+        tokio::pin!(receive);
+        let mut send_done = false;
+        loop {
+            tokio::select! {
+                res = &mut receive => {
+                    res?;
+                    break;
+                }
+                res = &mut send, if !send_done => {
+                    res?;
+                    send_done = true;
+                }
+            }
+        }
         Ok(true)
     }
 

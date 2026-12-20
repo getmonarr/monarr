@@ -47,15 +47,25 @@ fn check_registration(owner: &movie_owner::MovieOwner, file: &MediaFileEntry) ->
 // transfer receipt is retained indefinitely and must not suppress rescans.
 fn publication_paths(conn: &Connection) -> rusqlite::Result<HashSet<PathBuf>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT CASE WHEN json_extract(value_json,'$.committed') IS 1
-                    THEN json_extract(value_json,'$.video.source')
-                    ELSE json_extract(value_json,'$.video.destination') END
-         FROM kv_settings
-         WHERE (key GLOB 'publication.import.v1.*'
-                OR key GLOB 'publication.rename.v1.*'
-                OR key GLOB 'publication.youtube.v1.*')
-           AND (json_extract(value_json,'$.committed') IS NOT 1
-                OR json_extract(value_json,'$.retire') IS 1)",
+        "SELECT p FROM (
+             SELECT CASE
+                        WHEN json_valid(value_json) = 1
+                             AND (json_extract(value_json,'$.committed') IS NOT 1
+                                  OR json_extract(value_json,'$.retire') IS 1)
+                        THEN CASE WHEN json_extract(value_json,'$.committed') IS 1
+                                  THEN COALESCE(json_extract(value_json,'$.video.source'),
+                                                json_extract(value_json,'$.prepared.source'),
+                                                json_extract(value_json,'$.source'))
+                                  ELSE COALESCE(json_extract(value_json,'$.video.destination'),
+                                                json_extract(value_json,'$.prepared.destination'),
+                                                json_extract(value_json,'$.destination')) END
+                    END AS p
+             FROM kv_settings
+             WHERE (key GLOB 'publication.import.v1.*'
+                    OR key GLOB 'publication.rename.v1.*'
+                    OR key GLOB 'publication.youtube.v1.*')
+         )
+         WHERE typeof(p) = 'text' AND p <> ''",
     )?;
     let rows = stmt.query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?;
     rows.collect()
@@ -278,12 +288,40 @@ impl Database {
                 rusqlite::TransactionBehavior::Immediate,
             )
             .map_err(db_err)?;
+            for (scheme, value) in &aliases {
+                let norm_val = value.trim();
+                if norm_val.is_empty() {
+                    continue;
+                }
+                let dup_by_ext: Option<CatalogItem> = tx
+                    .query_row(
+                        "SELECT c.id, c.kind, c.title, c.year, c.external_id, c.monitored,
+                                c.quality_profile, c.root_path, c.status, c.metadata_json,
+                                c.created_at, c.updated_at
+                         FROM external_ids e
+                         JOIN catalog_items c ON c.id = e.catalog_item_id
+                         WHERE c.kind = ?1
+                           AND NOT monarr_restricted_kind(c.kind)
+                           AND LOWER(e.scheme) = LOWER(?2)
+                           AND LOWER(e.value) = LOWER(?3)
+                         LIMIT 1",
+                        params![prepared.kind, scheme.as_str(), norm_val],
+                        |row| map_raw_catalog_item(row).map(build_catalog_item),
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                if let Some(dup) = dup_by_ext {
+                    tx.commit().map_err(db_err)?;
+                    return Ok(Some(dup));
+                }
+            }
             let existing = {
                 let mut stmt = tx
                     .prepare_cached(
                         "SELECT id, kind, title, year, external_id, monitored, quality_profile, root_path,
                                 status, metadata_json, created_at, updated_at
-                         FROM catalog_items WHERE kind = ?1",
+                         FROM catalog_items
+                         WHERE kind = ?1 AND NOT monarr_restricted_kind(kind)",
                     )
                     .map_err(db_err)?;
                 collect_rows(&mut stmt, params![prepared.kind], |row| {
@@ -294,7 +332,7 @@ impl Database {
                 tx.commit().map_err(db_err)?;
                 return Ok(Some(dup));
             }
-            Self::exec_upsert_catalog_item(&tx, &prepared)?;
+            Self::exec_insert_catalog_item(&tx, &prepared)?;
             for (scheme, value) in aliases {
                 Self::exec_upsert_external_id(
                     &tx,
@@ -361,7 +399,7 @@ impl Database {
                 tx.commit().map_err(db_err)?;
                 return Ok(Some((id, original_bucket)));
             }
-            Self::exec_upsert_catalog_item(&tx, &prepared)?;
+            Self::exec_insert_catalog_item(&tx, &prepared)?;
             if let Some(bucket) = bucket {
                 let changed = tx.execute(
                     "UPDATE catalog_items SET bucket_id = ?2 WHERE id = ?1
@@ -625,6 +663,42 @@ impl Database {
              WHERE id = ?1 AND status IN ('available', 'partial')",
             params![owner, lost != 0, now],
         )?;
+        Ok(())
+    }
+
+    fn exec_insert_catalog_item(conn: &Connection, item: &PreparedCatalogItem) -> Result<()> {
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT INTO catalog_items (id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let written = stmt
+            .execute(params![
+                item.id,
+                item.kind,
+                item.title,
+                item.year,
+                item.external_id,
+                item.monitored,
+                item.quality_profile,
+                item.root_path,
+                item.status,
+                item.meta_str,
+                item.created_at,
+                item.updated_at,
+            ])
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("UNIQUE") || msg.contains("PRIMARY KEY") {
+                    MonarrError::Policy(format!("catalog item '{}' already exists", item.id))
+                } else {
+                    MonarrError::Database(msg)
+                }
+            })?;
+        if written != 1 {
+            return Err(MonarrError::Policy("catalog scope unavailable".into()));
+        }
         Ok(())
     }
 
@@ -1029,17 +1103,24 @@ impl Database {
                 return Ok(0);
             }
             if let Some(replacement) = replacement_id {
-                tx.execute(
+                for stmt_sql in [
                     "UPDATE media_files SET catalog_item_id = ?1 WHERE catalog_item_id = ?2",
-                    params![replacement, id],
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    "UPDATE watch_events SET catalog_item_id = ?1 WHERE catalog_item_id = ?2",
+                    "UPDATE subtitle_tracks SET catalog_item_id = ?1 WHERE catalog_item_id = ?2",
+                    "UPDATE subtitle_blacklist SET catalog_item_id = ?1 WHERE catalog_item_id = ?2",
+                    "UPDATE postprocess_jobs SET catalog_item_id = ?1 WHERE catalog_item_id = ?2",
+                ] {
+                    tx.execute(stmt_sql, params![replacement, id])
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                }
             }
             let deleted = tx
                 .execute("DELETE FROM catalog_items WHERE id = ?1", params![id])
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             tx.execute(
-                "DELETE FROM compat_id_map WHERE entity_kind = 'item' AND internal_id = ?1",
+                "DELETE FROM compat_id_map
+                 WHERE internal_id = ?1
+                   AND entity_kind IN ('item', 'artist', 'series', 'movie', 'author', 'book', 'comic')",
                 params![id],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -3016,16 +3097,26 @@ impl Database {
                                     mfd.node_ids_json, mfd.quality_json, mfd.custom_formats_json,
                                     mfd.release_group, mfd.scene_name, mfd.edition,
                                     mfd.languages_json, mfd.original_file_path, mfd.updated_at,
-                                    qp.profile_json
+                                    COALESCE(
+                                        (SELECT qp.profile_json
+                                         FROM quality_profiles qp
+                                         WHERE qp.kind = 'movie'
+                                           AND LOWER(qp.id) = LOWER(c.quality_profile)
+                                         ORDER BY qp.id ASC
+                                         LIMIT 1),
+                                        (SELECT qp.profile_json
+                                         FROM quality_profiles qp
+                                         WHERE qp.kind = 'movie'
+                                           AND LOWER(qp.name) = LOWER(c.quality_profile)
+                                         ORDER BY qp.id ASC
+                                         LIMIT 1)
+                                    )
                              FROM catalog_items c
                              INNER JOIN media_files mf
                                ON mf.catalog_item_id = c.id
                               AND mf.superseded = 0
                               {mf_filter}
                              LEFT JOIN media_file_details mfd ON mfd.media_file_id = mf.id
-                             LEFT JOIN quality_profiles qp
-                               ON qp.kind = 'movie'
-                              AND (LOWER(qp.name) = LOWER(c.quality_profile) OR LOWER(qp.id) = LOWER(c.quality_profile))
                              WHERE c.kind = 'movie' AND c.monitored = 1 AND c.status = 'available'{cursor_filter}
                              ORDER BY c.title ASC, c.id ASC, mf.id ASC
                              LIMIT {limit_param}"
@@ -3136,9 +3227,9 @@ impl Database {
                          WHERE air_or_release_at IS NOT NULL
                            AND NOT EXISTS (SELECT 1 FROM catalog_items WHERE id = catalog_nodes.catalog_item_id
                                            AND monarr_restricted_kind(kind))
-                           AND air_or_release_at >= ?1
-                           AND air_or_release_at <= ?2
-                         ORDER BY air_or_release_at ASC",
+                           AND julianday(air_or_release_at) >= julianday(?1)
+                           AND julianday(air_or_release_at) <= julianday(?2)
+                         ORDER BY julianday(air_or_release_at) ASC",
                     )
                     .map_err(|err| MonarrError::Database(err.to_string()))?;
                 collect_rows(&mut stmt, params![s, e], map_raw_catalog_node)
@@ -3961,8 +4052,8 @@ fn map_raw_inode(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawInodeTuple> {
 fn build_inode(r: RawInodeTuple) -> InodeRecord {
     InodeRecord {
         path: PathBuf::from(r.0),
-        dev: r.1.max(0) as u64,
-        ino: r.2.max(0) as u64,
+        dev: r.1 as u64,
+        ino: r.2 as u64,
         nlink: r.3.max(0) as u64,
         size_bytes: r.4.max(0) as u64,
         partial_hash: r.5,
@@ -5827,6 +5918,164 @@ mod inode_stats_visibility_tests {
         assert!(
             (3..=4).contains(&delta),
             "expected only the 3 dirty rows (+ optional stats dirty flag) to write, got delta={delta}"
+        );
+    }
+
+    #[tokio::test]
+    async fn insert_if_absent_blocks_cross_kind_overwrite_and_reparents_children() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let movie = CatalogItem {
+            id: "dup-id".into(),
+            kind: MediaKind::Movie,
+            title: "Original Movie".into(),
+            year: Some(2025),
+            external_id: Some("tmdb:100".into()),
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: PathBuf::from("/movies/dup"),
+            status: "available".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        assert!(db
+            .insert_catalog_item_if_absent(
+                &movie,
+                vec![(ExternalIdScheme::Tmdb, "100".into())],
+                |_| None,
+            )
+            .await
+            .unwrap()
+            .is_none());
+
+        // Cross-kind PK collision MUST fail without mutating existing Movie row.
+        let mut tv_dup = movie.clone();
+        tv_dup.kind = MediaKind::Tv;
+        tv_dup.title = "Overwrite Attempt".into();
+        assert!(db
+            .insert_catalog_item_if_absent(&tv_dup, vec![], |_| None)
+            .await
+            .is_err());
+        let preserved = db.get_catalog_item("dup-id").await.unwrap().unwrap();
+        assert_eq!(preserved.kind, MediaKind::Movie);
+        assert_eq!(preserved.title, "Original Movie");
+
+        // External ID dedup within same kind returns existing item.
+        let mut same_ext = movie.clone();
+        same_ext.id = "dup-id-2".into();
+        let dup = db
+            .insert_catalog_item_if_absent(
+                &same_ext,
+                vec![(ExternalIdScheme::Tmdb, "100".into())],
+                |_| None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup.map(|d| d.id), Some("dup-id".into()));
+
+        // High-bit 64-bit dev/ino round-trips cleanly through inodes.
+        let high_dev = u64::MAX - 5;
+        let high_ino = (1u64 << 63) + 42;
+        db.upsert_inode(&InodeRecord {
+            path: PathBuf::from("/movies/highbit.mkv"),
+            dev: high_dev,
+            ino: high_ino,
+            nlink: 1,
+            size_bytes: 123,
+            partial_hash: None,
+            source_transfer_hash: None,
+            modified_at: now,
+        })
+        .await
+        .unwrap();
+        let got_inode = db.find_inodes_by_dev_ino(high_dev, high_ino).await.unwrap();
+        assert_eq!(got_inode.len(), 1);
+        assert_eq!(got_inode[0].dev, high_dev);
+        assert_eq!(got_inode[0].ino, high_ino);
+
+        // Publication paths tolerate book/corrupt receipts.
+        db.set_kv(
+            "publication.import.v1.corrupt",
+            &serde_json::json!({ "committed": 0 }),
+        )
+        .await
+        .unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO kv_settings (key, value_json, updated_at)
+                 VALUES ('publication.import.v1.badjson', '{broken', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let _ = db.discovery_publication_paths().await.unwrap();
+
+        // delete_catalog_item_with_replacement reparents all 4 child tables and cleans artist compat_id_map.
+        let mut target = movie.clone();
+        target.id = "new-id".into();
+        db.upsert_catalog_item(&target).await.unwrap();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO media_files (id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, imported_at, superseded)
+                 VALUES ('mf-rep', 'dup-id', '/movies/dup/a.mkv', 100, 1, 2, '1080p', 0, '2026-01-01T00:00:00Z', 0);
+                 INSERT INTO watch_events (id, catalog_item_id, media_file_id, profile_name, position_secs, duration_secs, completed, watched_at)
+                 VALUES ('we-rep', 'dup-id', 'mf-rep', 'default', 5.0, 10.0, 0, '2026-01-01T00:00:00Z');
+                 INSERT INTO subtitle_tracks (id, media_file_id, catalog_item_id, path, language, format, created_at, updated_at)
+                 VALUES ('st-rep', 'mf-rep', 'dup-id', '/movies/dup/a.srt', 'en', 'srt', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO subtitle_blacklist (id, media_file_id, catalog_item_id, provider, provider_sub_id, language, created_at)
+                 VALUES ('sb-rep', 'mf-rep', 'dup-id', 'os', 's1', 'en', '2026-01-01T00:00:00Z');
+                 INSERT INTO postprocess_jobs (id, module_id, catalog_item_id, media_file_id, job_kind, status, created_at, updated_at)
+                 VALUES ('pj-rep', 'sub', 'dup-id', 'mf-rep', 'scan', 'queued', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO compat_id_map (compat_id, domain, entity_kind, internal_id)
+                 VALUES (77, 'lidarr', 'artist', 'dup-id');",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            db.delete_catalog_item_with_replacement("dup-id", Some("new-id".into()))
+                .await
+                .unwrap(),
+            1
+        );
+        let counts: (i64, i64, i64, i64, i64) = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT
+                        (SELECT COUNT(*) FROM watch_events WHERE catalog_item_id = 'new-id'),
+                        (SELECT COUNT(*) FROM subtitle_tracks WHERE catalog_item_id = 'new-id'),
+                        (SELECT COUNT(*) FROM subtitle_blacklist WHERE catalog_item_id = 'new-id'),
+                        (SELECT COUNT(*) FROM postprocess_jobs WHERE catalog_item_id = 'new-id'),
+                        (SELECT COUNT(*) FROM compat_id_map WHERE internal_id = 'dup-id')",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(counts, (1, 1, 1, 1, 0));
+
+        // Case-colliding movie quality profiles must NOT duplicate cutoff rows.
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO quality_profiles (id, kind, name, profile_json, updated_at)
+                 VALUES ('qp-1', 'movie', 'HD-1080p', '{}', '2026-01-01T00:00:00Z'),
+                        ('qp-2', 'movie', 'hd-1080p', '{}', '2026-01-01T00:00:00Z');",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        let cutoff_rows = db.list_wanted_cutoff_movies().await.unwrap();
+        assert_eq!(
+            cutoff_rows.iter().filter(|r| r.item.id == "new-id").count(),
+            1
         );
     }
 }

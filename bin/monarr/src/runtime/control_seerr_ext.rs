@@ -833,6 +833,21 @@ impl MonarrRuntime {
             )
             .await?;
 
+        let req_cfg = self.config.read().await.arr.requests.clone();
+        if !req_cfg.allow_plex_shared_user_login {
+            return Err(MonarrError::Policy(
+                "Plex shared user login is disabled by arr.requests.allow_plex_shared_user_login"
+                    .into(),
+            ));
+        }
+        let has_invite = extract_opt_str(&req, &["inviteCode", "invite_code"]).is_some();
+        if req_cfg.require_invite_for_plex_login && !has_invite {
+            return Err(MonarrError::Policy(
+                "Plex login requires an invite code (arr.requests.require_invite_for_plex_login)"
+                    .into(),
+            ));
+        }
+
         let (user, sess) = self
             .auth_service
             .authenticate_external(
@@ -1503,11 +1518,14 @@ impl MonarrRuntime {
                         "newPassword must be 8..=1024 printable characters".into(),
                     ));
                 }
-                let upd = monarr_arr::ops::seerr::UpdateUserInput {
-                    password: Some(SecretString::new(new_pw)),
-                    ..Default::default()
-                };
-                self.auth_service.update_user(user_id, upd).await?;
+                let current_pw = obj
+                    .get("currentPassword")
+                    .or_else(|| obj.get("current_password"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                self.auth_service
+                    .change_user_password(user_id, current_pw, new_pw)
+                    .await?;
                 Ok(json!({ "updated": true }))
             }
             "notifications" => {

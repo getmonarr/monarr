@@ -581,6 +581,7 @@ impl Database {
                     params![ARCHIVE,serde_json::to_string(&archive).map_err(db_err)?,chrono::Utc::now().to_rfc3339()]).map_err(db_err)?;
                 tx.execute("DELETE FROM kv_settings WHERE key=?1",[LEGACY]).map_err(db_err)?;
             }
+            let mut delete_delivery_key = None;
             if let (Kind::Application, Action::Delete(id,_)) = (kind,&action) {
                 let key = format!("indexer.delivery.v1.{id}");
                 let stored: Option<String> = tx.query_row("SELECT value_json FROM kv_settings WHERE key=?1",
@@ -592,9 +593,14 @@ impl Database {
                     if ledger["owned"].as_object().is_none_or(|entries|entries.values().any(|v| !v.is_null())) {
                         return Err(invalid("reconcile managed indexers before deleting the application"));
                     }
+                    delete_delivery_key = Some(key);
                 }
             }
             let (result, changed) = config.apply(kind,action)?;
+            if let Some(delivery_key) = delete_delivery_key {
+                tx.execute("DELETE FROM kv_settings WHERE key=?1", [&delivery_key])
+                    .map_err(db_err)?;
+            }
             if changed {
                 config.revision = config.revision.checked_add(1).ok_or_else(|| invalid("revision exhausted"))?;
             }

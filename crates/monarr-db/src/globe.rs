@@ -214,24 +214,28 @@ impl Database {
         self.with_conn_map(
             move |conn| {
                 let mut stmt = conn
-                    .prepare_cached(&sql)
+                    .prepare(&sql)
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                 let params_iter = rusqlite::params_from_iter(bind_vals.iter());
-                crate::collect_rows(&mut stmt, params_iter, |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, f64>(4)?,
-                        r.get::<_, f64>(5)?,
-                        r.get::<_, i64>(6)?,
-                        r.get::<_, i64>(7)?,
-                        r.get::<_, i64>(8)?,
-                        r.get::<_, i64>(9)?,
-                        r.get::<_, i64>(10)?,
-                    ))
-                })
+                let rows = stmt
+                    .query_map(params_iter, |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, f64>(4)?,
+                            r.get::<_, f64>(5)?,
+                            r.get::<_, i64>(6)?,
+                            r.get::<_, i64>(7)?,
+                            r.get::<_, i64>(8)?,
+                            r.get::<_, i64>(9)?,
+                            r.get::<_, i64>(10)?,
+                        ))
+                    })
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| MonarrError::Database(e.to_string()))
             },
             move |raw| {
                 let mut buckets_map: BTreeMap<String, GlobeHistoryBucket> = BTreeMap::new();
@@ -328,23 +332,27 @@ impl Database {
         self.with_conn_map(
             move |conn| {
                 let mut stmt = conn
-                    .prepare_cached(&sql)
+                    .prepare(&sql)
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                 let params_iter = rusqlite::params_from_iter(bind_vals.iter());
-                crate::collect_rows(&mut stmt, params_iter, |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, f64>(3)?,
-                        r.get::<_, f64>(4)?,
-                        r.get::<_, i64>(5)?,
-                        r.get::<_, i64>(6)?,
-                        r.get::<_, i64>(7)?,
-                        r.get::<_, i64>(8)?,
-                        r.get::<_, i64>(9)?,
-                    ))
-                })
+                let rows = stmt
+                    .query_map(params_iter, |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, f64>(3)?,
+                            r.get::<_, f64>(4)?,
+                            r.get::<_, i64>(5)?,
+                            r.get::<_, i64>(6)?,
+                            r.get::<_, i64>(7)?,
+                            r.get::<_, i64>(8)?,
+                            r.get::<_, i64>(9)?,
+                        ))
+                    })
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| MonarrError::Database(e.to_string()))
             },
             move |raw| {
                 let mut flows = Vec::with_capacity(raw.len());

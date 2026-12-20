@@ -165,8 +165,7 @@ async fn plex_pin_login_enforces_server_membership_and_isolates_same_display_nam
 
     // Account without membership on machine-alpha must be rejected before user/session creation.
     let err_alpha = rt
-        .seerr_authenticate_local(
-            "__plex_pin__",
+        .seerr_authenticate_plex_pin(
             &json!({
                 "pin_id": 201,
                 "code": "ALPH",
@@ -187,8 +186,7 @@ async fn plex_pin_login_enforces_server_membership_and_isolates_same_display_nam
 
     // Authorized member on machine-alpha logs in and receives a non-admin requester session.
     let login_alpha = rt
-        .seerr_authenticate_local(
-            "__plex_pin__",
+        .seerr_authenticate_plex_pin(
             &json!({
                 "pin_id": 101,
                 "code": "ALPH",
@@ -232,8 +230,7 @@ async fn plex_pin_login_enforces_server_membership_and_isolates_same_display_nam
 
     // Account with only machine-alpha membership must be rejected on machine-beta.
     let err_beta = rt
-        .seerr_authenticate_local(
-            "__plex_pin__",
+        .seerr_authenticate_plex_pin(
             &json!({
                 "pin_id": 202,
                 "code": "BETA",
@@ -250,8 +247,7 @@ async fn plex_pin_login_enforces_server_membership_and_isolates_same_display_nam
 
     // Authorized member on machine-beta with same displayed title logs in as a distinct user.
     let login_beta = rt
-        .seerr_authenticate_local(
-            "__plex_pin__",
+        .seerr_authenticate_plex_pin(
             &json!({
                 "pin_id": 102,
                 "code": "BETA",

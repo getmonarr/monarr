@@ -433,7 +433,8 @@ impl Database {
                 let rows = stmt
                     .query_map(params![section_key], |r| r.get::<_, String>(0))
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                rows.filter_map(std::result::Result::ok).collect()
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?
             };
             let to_delete: Vec<String> = existing
                 .into_iter()
@@ -812,10 +813,12 @@ impl Database {
                     move |conn| {
                         let mut stmt = conn
                             .prepare_cached(
-                                "SELECT rowid, catalog_item_id, scheme, value
-                                 FROM external_ids
-                                 WHERE rowid > ?1
-                                 ORDER BY rowid ASC
+                                "SELECT e.rowid, e.catalog_item_id, e.scheme, e.value
+                                 FROM external_ids e
+                                 JOIN catalog_items c ON c.id = e.catalog_item_id
+                                 WHERE e.rowid > ?1
+                                   AND NOT monarr_restricted_kind(c.kind)
+                                 ORDER BY e.rowid ASC
                                  LIMIT ?2",
                             )
                             .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -830,41 +833,20 @@ impl Database {
                     },
                     move |raw| {
                         let last_rowid = raw.last().map(|r| r.0).unwrap_or(cursor);
-                        let items: Vec<monarr_core::ExternalIdRef> = raw
-                            .into_iter()
-                            .map(|(_, catalog_item_id, scheme_raw, value)| {
-                                let scheme = match scheme_raw.as_str() {
-                                    "imdb" => monarr_core::ExternalIdScheme::Imdb,
-                                    "tmdb" => monarr_core::ExternalIdScheme::Tmdb,
-                                    "tvdb" => monarr_core::ExternalIdScheme::Tvdb,
-                                    "tvmaze" => monarr_core::ExternalIdScheme::TvMaze,
-                                    "anilist" => monarr_core::ExternalIdScheme::AniList,
-                                    "mal" => monarr_core::ExternalIdScheme::Mal,
-                                    "anidb" => monarr_core::ExternalIdScheme::AniDb,
-                                    "musicbrainz_artist" => {
-                                        monarr_core::ExternalIdScheme::MusicBrainzArtist
-                                    }
-                                    "musicbrainz_release_group" => {
-                                        monarr_core::ExternalIdScheme::MusicBrainzReleaseGroup
-                                    }
-                                    "isbn13" => monarr_core::ExternalIdScheme::Isbn13,
-                                    "asin" => monarr_core::ExternalIdScheme::Asin,
-                                    "comicvine" => monarr_core::ExternalIdScheme::ComicVine,
-                                    "mangadex" => monarr_core::ExternalIdScheme::MangaDex,
-                                    "stashdb" => monarr_core::ExternalIdScheme::StashDb,
-                                    "tpdb" => monarr_core::ExternalIdScheme::Tpdb,
-                                    "youtube_channel" => {
-                                        monarr_core::ExternalIdScheme::YouTubeChannel
-                                    }
-                                    _ => monarr_core::ExternalIdScheme::RssFeed,
-                                };
-                                monarr_core::ExternalIdRef {
-                                    catalog_item_id,
-                                    scheme,
-                                    value,
-                                }
-                            })
-                            .collect();
+                        let mut items = Vec::with_capacity(raw.len());
+                        for (_, catalog_item_id, scheme_raw, value) in raw {
+                            if scheme_raw.trim().is_empty() {
+                                return Err(MonarrError::Database(format!(
+                                    "empty external_ids scheme for catalog item '{catalog_item_id}'"
+                                )));
+                            }
+                            let scheme = monarr_core::ExternalIdScheme::parse(&scheme_raw);
+                            items.push(monarr_core::ExternalIdRef {
+                                catalog_item_id,
+                                scheme,
+                                value,
+                            });
+                        }
                         Ok((items, last_rowid))
                     },
                 )
@@ -886,14 +868,44 @@ impl Database {
         key: &str,
         generate: impl FnOnce() -> String,
     ) -> Result<String> {
-        if let Some(Value::String(existing)) = self.get_kv(key).await? {
-            if !existing.is_empty() {
-                return Ok(existing);
+        let key_owned = key.to_string();
+        let candidate = generate();
+        let candidate_json = serde_json::to_string(&Value::String(candidate.clone()))
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let now = Utc::now().to_rfc3339();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT value_json FROM kv_settings WHERE key = ?1",
+                    params![&key_owned],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            if let Some(raw) = existing {
+                if let Ok(Value::String(s)) = serde_json::from_str::<Value>(&raw) {
+                    if !s.is_empty() {
+                        tx.commit()
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        return Ok(s);
+                    }
+                }
             }
-        }
-        let val = generate();
-        self.set_kv(key, &Value::String(val.clone())).await?;
-        Ok(val)
+            tx.execute(
+                "INSERT INTO kv_settings (key, value_json, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                params![&key_owned, &candidate_json, &now],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(candidate)
+        })
+        .await
     }
 
     fn scoped_local_stop_count_tx(

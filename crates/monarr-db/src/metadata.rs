@@ -789,8 +789,8 @@ impl Database {
                         }
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
                         let mut out = Vec::new();
-                        for r in rows.flatten() {
-                            out.push(r);
+                        for r in rows {
+                            out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
                         }
                         Ok(out)
                     },

@@ -175,12 +175,16 @@ impl Database {
         let since = query
             .since
             .map(|t| t.to_rfc3339_opts(SecondsFormat::Nanos, true));
+        const MAX_INDEXER_HISTORY_LIMIT: i64 = 10_000;
         let limit = query
             .limit
-            .map(i64::try_from)
-            .transpose()
-            .map_err(db_error)?
-            .unwrap_or(-1);
+            .map(|l| {
+                i64::try_from(l)
+                    .unwrap_or(MAX_INDEXER_HISTORY_LIMIT)
+                    .min(MAX_INDEXER_HISTORY_LIMIT)
+            })
+            .unwrap_or(MAX_INDEXER_HISTORY_LIMIT);
+        let offset = i64::try_from(query.offset).unwrap_or(i64::MAX);
         let order = if query.ascending {
             "date ASC,id ASC"
         } else {
@@ -200,7 +204,7 @@ impl Database {
                  {MATCHING} ORDER BY {order} LIMIT ?6 OFFSET ?7"
             )).map_err(db_error)?;
             let rows = stmt.query_map(
-                params![providers,types,query.successful,query.download_id,since,limit,query.offset],
+                params![providers,types,query.successful,query.download_id,since,limit,offset],
                 |row| Ok(IndexerHistoryRow {
                     id: row.get(0)?,
                     indexer_id: row.get(1)?,

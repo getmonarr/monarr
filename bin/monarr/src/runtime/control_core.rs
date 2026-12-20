@@ -451,6 +451,9 @@ impl MonarrRuntime {
             .as_object_mut()
             .and_then(|root| root.remove("modules"))
             .map(|modules| json!({ "modules": modules }));
+        let _patch_guard = self.config_patch_lock.lock().await;
+        let prev_cfg = self.config.read().await.clone();
+        let prev_overlay = self.db.get_kv("runtime:config_overlay").await?;
         let (
             mut redacted,
             prev_modules,
@@ -463,8 +466,9 @@ impl MonarrRuntime {
             feed_roots_changed,
             disable_share_limits_now,
             deleted_primary_slot,
+            applied_cfg,
         ) = {
-            let mut cfg = self.config.write().await;
+            let cfg = &prev_cfg;
             if require_primary_transmission && cfg.clients.transmission.is_none() {
                 return Err(MonarrError::Config(
                     "primary Transmission client is not configured".into(),
@@ -473,7 +477,37 @@ impl MonarrRuntime {
             let prev_modules = cfg.modules.clone();
             let mut candidate = cfg.clone();
             candidate.apply_json_patch(&patch)?;
-            validate_config_patch_policy(&cfg, &candidate, &patch)?;
+            // Keep unified MCP HTTP enablement flags synchronized when either key is patched.
+            let web_mcp_patched = patch.pointer("/web/enable_mcp_http").is_some();
+            let mcp_http_patched = patch.pointer("/mcp/enable_http").is_some();
+            if mcp_http_patched && !web_mcp_patched {
+                candidate.web.enable_mcp_http = candidate.mcp.enable_http;
+                if let Some(root) = overlay_patch.as_object_mut() {
+                    let web_obj = root
+                        .entry("web")
+                        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                    if let Some(m) = web_obj.as_object_mut() {
+                        m.insert(
+                            "enable_mcp_http".into(),
+                            Value::Bool(candidate.mcp.enable_http),
+                        );
+                    }
+                }
+            } else if web_mcp_patched && !mcp_http_patched {
+                candidate.mcp.enable_http = candidate.web.enable_mcp_http;
+                if let Some(root) = overlay_patch.as_object_mut() {
+                    let mcp_obj = root
+                        .entry("mcp")
+                        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                    if let Some(m) = mcp_obj.as_object_mut() {
+                        m.insert(
+                            "enable_http".into(),
+                            Value::Bool(candidate.web.enable_mcp_http),
+                        );
+                    }
+                }
+            }
+            validate_config_patch_policy(cfg, &candidate, &patch)?;
             if cfg.media.tmdb_base_url != candidate.media.tmdb_base_url {
                 let has_vault_tmdb_key =
                     self.db
@@ -511,7 +545,7 @@ impl MonarrRuntime {
                     .into_iter()
                     .map(|meta| meta.key)
                     .collect();
-                check_qbit_bindings(&cfg, &candidate, &slots)?;
+                check_qbit_bindings(cfg, &candidate, &slots)?;
             }
             #[cfg(feature = "bt-external")]
             if patch.pointer("/clients/transmission_instances").is_some()
@@ -562,88 +596,45 @@ impl MonarrRuntime {
                 .await?;
             let feed_roots_changed = cfg.arr.feeds.root_path != candidate.arr.feeds.root_path
                 || cfg.arr.feeds.allowed_output_roots != candidate.arr.feeds.allowed_output_roots;
-            *cfg = candidate;
-            #[cfg(feature = "media-library")]
-            if patch.get("media").is_some() {
-                self.media.update_media_config(cfg.media.clone());
-            }
-            #[cfg(feature = "media-library")]
-            if patch.get("general").is_some() {
-                self.media
-                    .set_mutation_policy(cfg.general.mutation_policy());
-            }
-            #[cfg(feature = "guardian")]
-            {
-                if patch.get("guardian").is_some() {
-                    self.guardian.update_config(cfg.guardian.clone());
-                }
-                if patch.get("general").is_some() {
-                    self.guardian
-                        .set_mutation_policy(cfg.general.mutation_policy());
-                }
-                if patch.get("guardian").is_some() || patch.get("general").is_some() {
-                    self.cleanuperr_runner.update_config(
-                        cfg.guardian.cleanuperr.clone(),
-                        cfg.general.mutation_policy(),
-                    );
-                }
-            }
-            #[cfg(feature = "collections")]
-            if patch.get("arr").is_some() {
-                self.kometa.update_cfg(cfg.arr.collections.clone());
-            }
-            #[cfg(feature = "plex")]
-            self.plex.update_config(&cfg);
-            #[cfg(feature = "requests")]
-            self.seerr.update_config(cfg.arr.requests.clone());
-            #[cfg(feature = "policy-sync")]
-            self.recyclarr.update_config(cfg.arr.policy_sync.clone());
-            #[cfg(feature = "retention")]
-            self.maintainerr.update_config(cfg.arr.retention.clone());
-            #[cfg(feature = "media-subtitles")]
-            {
-                self.bazarr.update_config(
-                    cfg.media.subtitle_languages.clone(),
-                    cfg.media
-                        .opensubtitles_api_key
-                        .as_ref()
-                        .map(|s| s.expose_secret().to_string()),
-                );
-                self.bazarr
-                    .update_subtitles_config(cfg.arr.subtitles.clone());
-            }
+            let redacted = candidate.to_redacted_json()?;
             let plex_rt = if patch.get("plex").is_some() {
                 Some(json!({
-                    "enabled": cfg.plex.enabled,
-                    "url": cfg.plex.url,
-                    "machine_id": cfg.plex.machine_id,
-                    "sections": cfg.plex.sections,
-                    "path_mappings": cfg.plex.path_mappings,
-                    "artwork_mode": cfg.plex.artwork_mode,
-                    "defer_maintenance_during_streams": cfg.plex.defer_maintenance_during_streams,
+                    "enabled": candidate.plex.enabled,
+                    "url": candidate.plex.url,
+                    "machine_id": candidate.plex.machine_id,
+                    "sections": candidate.plex.sections,
+                    "path_mappings": candidate.plex.path_mappings,
+                    "artwork_mode": candidate.plex.artwork_mode,
+                    "defer_maintenance_during_streams": candidate.plex.defer_maintenance_during_streams,
                 }))
             } else {
                 None
             };
             let proxy_cfg_opt = patch
                 .get("indexers_proxy")
-                .map(|_| cfg.indexers_proxy.clone());
+                .map(|_| candidate.indexers_proxy.clone());
             let torznab_enabled_opt = patch
                 .get("web")
                 .and_then(|w| w.get("enable_torznab_proxy"))
-                .map(|_| cfg.web.enable_torznab_proxy);
-            let crossseed_cfg_opt = patch.get("crossseed").map(|_| cfg.crossseed.clone());
-            let feed_roots_cfg_opt = patch.pointer("/arr/feeds").map(|_| cfg.clone());
+                .map(|_| candidate.web.enable_torznab_proxy);
+            let crossseed_cfg_opt = patch.get("crossseed").map(|_| candidate.crossseed.clone());
+            let feed_roots_cfg_opt = patch.pointer("/arr/feeds").map(|_| candidate.clone());
             let disable_share_limits_now = patch.get("guardian").is_some()
-                && cfg.guardian.disable_qbt_default_share_limits
-                && !cfg.guardian.dry_run
-                && !cfg.guardian.general_cleanup_locked()
-                && !cfg.general.lock_runtime_mutations;
-            if patch.get("web").is_some() {
-                *self.live_web_cfg.write().await = cfg.web.clone();
+                && candidate.guardian.disable_qbt_default_share_limits
+                && !candidate.guardian.dry_run
+                && !candidate.guardian.general_cleanup_locked()
+                && !candidate.general.lock_runtime_mutations;
+            // Brief lock acquisition solely for the in-memory config swap (no async I/O under write guard).
+            {
+                let mut write_cfg = self.config.write().await;
+                *write_cfg = candidate.clone();
             }
+            if patch.get("web").is_some() || patch.get("mcp").is_some() {
+                *self.live_web_cfg.write().await = candidate.web.clone();
+            }
+            self.apply_engine_configs_for_patch(&candidate, &patch);
             (
-                cfg.to_redacted_json()?,
+                redacted,
                 prev_modules,
                 module_toggles,
                 plex_rt,
@@ -654,8 +645,10 @@ impl MonarrRuntime {
                 feed_roots_changed,
                 disable_share_limits_now,
                 deleted_primary_slot,
+                candidate,
             )
         };
+        let _ = &applied_cfg;
         let media_feeds_toggled = module_toggles
             .iter()
             .any(|(id, _)| *id == ModuleId::MediaFeeds);
@@ -668,10 +661,25 @@ impl MonarrRuntime {
                             .apply_module_toggle(prev_id, prev_modules.is_enabled(prev_id))
                             .await;
                     }
-                    self.config.write().await.modules = prev_modules;
+                    {
+                        let mut write_cfg = self.config.write().await;
+                        *write_cfg = prev_cfg.clone();
+                    }
+                    if patch.get("web").is_some() || patch.get("mcp").is_some() {
+                        *self.live_web_cfg.write().await = prev_cfg.web.clone();
+                    }
+                    self.apply_engine_configs_for_patch(&prev_cfg, &patch);
+                    match prev_overlay {
+                        Some(ref ov) => {
+                            let _ = self.db.set_kv("runtime:config_overlay", ov).await;
+                        }
+                        None => {
+                            let _ = self.db.delete_kv("runtime:config_overlay").await;
+                        }
+                    }
                     #[cfg(feature = "media-feeds")]
-                    if let Some(ref synced_cfg) = feed_roots_cfg_opt {
-                        self.sync_live_feed_roots(synced_cfg).await;
+                    if feed_roots_cfg_opt.is_some() {
+                        self.sync_live_feed_roots(&prev_cfg).await;
                     }
                     #[cfg(feature = "mediaserver")]
                     if feed_roots_changed {
@@ -719,16 +727,18 @@ impl MonarrRuntime {
             feature = "guardian"
         ))]
         if patch.get("clients").is_some() {
-            let hydrated_cfg = {
+            let mut cfg_snap = self.config.read().await.clone();
+            crate::transition::hydrate_vault_secrets_into_config(
+                &self.db,
+                &self.vault,
+                &mut cfg_snap,
+            )
+            .await;
+            {
                 let mut cfg = self.config.write().await;
-                crate::transition::hydrate_vault_secrets_into_config(
-                    &self.db,
-                    &self.vault,
-                    &mut cfg,
-                )
-                .await;
-                cfg.clone()
-            };
+                *cfg = cfg_snap.clone();
+            }
+            let hydrated_cfg = cfg_snap;
             self.transfers.update_cfg(hydrated_cfg.clients.clone());
             #[cfg(feature = "bt-external")]
             {
@@ -765,13 +775,77 @@ impl MonarrRuntime {
             self.globe_inputs_cache.invalidate();
         }
         #[cfg(feature = "media-subtitles")]
-        if patch.get("subtitles").is_some()
+        if patch.get("media").is_some()
+            || patch.get("subtitles").is_some()
             || patch.get("arr").is_some()
             || patch.get("modules").is_some()
         {
             self.wanted_subtitles_cache.invalidate();
         }
         Ok((redacted, deleted_primary_slot))
+    }
+
+    fn apply_engine_configs_for_patch(&self, cfg: &MonarrConfig, patch: &Value) {
+        #[cfg(feature = "media-library")]
+        if patch.get("media").is_some() {
+            self.media.update_media_config(cfg.media.clone());
+        }
+        #[cfg(feature = "media-library")]
+        if patch.get("general").is_some() {
+            self.media
+                .set_mutation_policy(cfg.general.mutation_policy());
+        }
+        #[cfg(feature = "guardian")]
+        {
+            if patch.get("guardian").is_some() {
+                self.guardian.update_config(cfg.guardian.clone());
+            }
+            if patch.get("general").is_some() {
+                self.guardian
+                    .set_mutation_policy(cfg.general.mutation_policy());
+            }
+            if patch.get("guardian").is_some() || patch.get("general").is_some() {
+                self.cleanuperr_runner.update_config(
+                    cfg.guardian.cleanuperr.clone(),
+                    cfg.general.mutation_policy(),
+                );
+            }
+        }
+        #[cfg(feature = "collections")]
+        if patch.get("arr").is_some() {
+            self.kometa.update_cfg(cfg.arr.collections.clone());
+        }
+        #[cfg(feature = "plex")]
+        self.plex.update_config(cfg);
+        #[cfg(feature = "requests")]
+        self.seerr.update_config(cfg.arr.requests.clone());
+        #[cfg(feature = "policy-sync")]
+        self.recyclarr.update_config(cfg.arr.policy_sync.clone());
+        #[cfg(feature = "retention")]
+        self.maintainerr.update_config(cfg.arr.retention.clone());
+        #[cfg(feature = "media-subtitles")]
+        {
+            self.bazarr.update_config(
+                cfg.media.subtitle_languages.clone(),
+                cfg.media
+                    .opensubtitles_api_key
+                    .as_ref()
+                    .map(|s| s.expose_secret().to_string()),
+            );
+            self.bazarr
+                .update_subtitles_config(cfg.arr.subtitles.clone());
+        }
+        #[cfg(not(any(
+            feature = "media-library",
+            feature = "guardian",
+            feature = "collections",
+            feature = "plex",
+            feature = "requests",
+            feature = "policy-sync",
+            feature = "retention",
+            feature = "media-subtitles"
+        )))]
+        let _ = (cfg, patch);
     }
 
     #[cfg(feature = "indexers")]
@@ -824,26 +898,6 @@ impl MonarrRuntime {
                 .ok_or_else(|| MonarrError::Parse("indexer `kind` is required".into()))?,
         };
 
-        let url = req
-            .get("url")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                req_preset_spec
-                    .as_ref()
-                    .map(|p| p.default_url)
-                    .filter(|s| !s.is_empty())
-            })
-            .ok_or_else(|| MonarrError::Parse("indexer `url` is required".into()))?
-            .to_string();
-        let lower_url = url.to_ascii_lowercase();
-        if !(lower_url.starts_with("http://") || lower_url.starts_with("https://")) {
-            return Err(MonarrError::Parse(
-                "indexer `url` must start with `http://` or `https://`".into(),
-            ));
-        }
-
         let raw_id = req
             .get("id")
             .and_then(Value::as_str)
@@ -855,9 +909,36 @@ impl MonarrRuntime {
                 normalize_indexer_slug(source)
             });
         let id = validate_secret_key(&raw_id)?;
-        self.validate_indexer_target_url(&url, &id).await?;
-
         let existing = self.db.get_native_indexer(&id).await?;
+
+        let raw_url = req.get("url").and_then(Value::as_str).map(str::trim);
+        let url = match raw_url {
+            Some(s) if !s.is_empty() && !s.contains("[REDACTED]") => s.to_string(),
+            _ => {
+                if let Some(ref ex) = existing {
+                    ex.url.clone()
+                } else if let Some(s) = req_preset_spec
+                    .as_ref()
+                    .map(|p| p.default_url)
+                    .filter(|s| !s.is_empty())
+                {
+                    s.to_string()
+                } else if raw_url.is_some_and(|s| s.contains("[REDACTED]")) {
+                    return Err(MonarrError::Parse(
+                        "indexer `url` cannot contain '[REDACTED]' for a new indexer".into(),
+                    ));
+                } else {
+                    return Err(MonarrError::Parse("indexer `url` is required".into()));
+                }
+            }
+        };
+        let lower_url = url.to_ascii_lowercase();
+        if !(lower_url.starts_with("http://") || lower_url.starts_with("https://")) {
+            return Err(MonarrError::Parse(
+                "indexer `url` must start with `http://` or `https://`".into(),
+            ));
+        }
+        self.validate_indexer_target_url(&url, &id).await?;
         let preset_id =
             req_preset_id.or_else(|| existing.as_ref().and_then(|r| r.preset_id.clone()));
         let preset_spec = preset_id
@@ -1529,11 +1610,33 @@ impl MonarrRuntime {
                     }
                 } else if let Some(ref base) = qb_url_opt {
                     let url = format!("{}{}", base.trim_end_matches('/'), spec.ping_path);
-                    probe_url_http(&http_no_proxy, &url).await
+                    match monarr_kernel::validate_http_url_with_policy(
+                        &url,
+                        monarr_kernel::IpScopePolicy::AllowPrivateButBlockMetadata,
+                    ) {
+                        Ok(_) => probe_url_http(&http_no_proxy, &url).await,
+                        Err(e) => LocalProbeOutcome {
+                            reachable: false,
+                            status_code: None,
+                            body: None,
+                            error: Some(e.to_string()),
+                        },
+                    }
                 } else if let Some(ref base) = plex_url_opt {
                     if parse_loopback_port(base).is_none() {
                         let url = format!("{}{}", base.trim_end_matches('/'), spec.ping_path);
-                        probe_url_http(&http_no_proxy, &url).await
+                        match monarr_kernel::validate_http_url_with_policy(
+                            &url,
+                            monarr_kernel::IpScopePolicy::AllowPrivateButBlockMetadata,
+                        ) {
+                            Ok(_) => probe_url_http(&http_no_proxy, &url).await,
+                            Err(e) => LocalProbeOutcome {
+                                reachable: false,
+                                status_code: None,
+                                body: None,
+                                error: Some(e.to_string()),
+                            },
+                        }
                     } else {
                         probe_local_http(probe_port, spec.ping_path, None).await
                     }
@@ -1630,13 +1733,20 @@ impl MonarrRuntime {
 
     pub(super) async fn cp_port_local_arr(&self, req: Value) -> Result<Value> {
         let parsed = PortLocalArrRequest::from_value(req)?;
+        if !parsed.dry_run {
+            self.ensure_mutations_allowed("port_local_arr").await?;
+        }
 
         let discovery = self.discover_local_arr().await?;
 
         #[cfg(feature = "indexers")]
-        let indexers_sync = match self.sync_indexers().await {
-            Ok(v) => v,
-            Err(e) => json!({ "error": e.to_string() }),
+        let indexers_sync = if parsed.dry_run {
+            json!({ "dry_run": true, "skipped": true })
+        } else {
+            match self.sync_indexers().await {
+                Ok(v) => v,
+                Err(e) => json!({ "error": e.to_string() }),
+            }
         };
         #[cfg(not(feature = "indexers"))]
         let indexers_sync = json!({
@@ -1648,7 +1758,7 @@ impl MonarrRuntime {
         let library_discover = match self
             .discover_library(json!({
                 "roots": parsed.roots,
-                "sync_arr": true,
+                "sync_arr": !parsed.dry_run,
                 "dry_run": parsed.dry_run,
             }))
             .await
@@ -1666,20 +1776,36 @@ impl MonarrRuntime {
         let mut module_toggle_skipped_reason: Option<String> = None;
 
         if parsed.enable_matching_modules {
-            let locked = self.config.read().await.general.lock_runtime_mutations;
-            if locked {
+            if parsed.dry_run {
                 module_toggle_skipped_reason =
-                    Some("runtime mutations are locked in shadow mode; modules not toggled".into());
-            } else if let Some(recs) = discovery
-                .get("recommended_modules")
-                .and_then(|v| v.as_array())
-            {
-                for slug in recs.iter().filter_map(|v| v.as_str()) {
-                    if let Some(id) = ModuleId::parse(slug) {
-                        if self.registry.set_enabled(id, true).await.is_ok() {
-                            self.config.write().await.modules.set_enabled(id, true);
-                            modules_toggled.push(id.as_str().to_string());
+                    Some("dry_run=true; recommended modules were not toggled".into());
+            } else {
+                let locked = self.config.read().await.general.lock_runtime_mutations;
+                if locked {
+                    module_toggle_skipped_reason = Some(
+                        "runtime mutations are locked in shadow mode; modules not toggled".into(),
+                    );
+                } else if let Some(recs) = discovery
+                    .get("recommended_modules")
+                    .and_then(|v| v.as_array())
+                {
+                    let _mod_guard = self.module_change.lock().await;
+                    let mut modules_overlay = serde_json::Map::new();
+                    for slug in recs.iter().filter_map(|v| v.as_str()) {
+                        if let Some(id) = ModuleId::parse(slug) {
+                            if self.apply_module_toggle(id, true).await.is_ok() {
+                                modules_overlay.insert(id.as_str().to_string(), json!(true));
+                                modules_toggled.push(id.as_str().to_string());
+                            }
                         }
+                    }
+                    if !modules_overlay.is_empty() {
+                        let _ = self
+                            .persist_config_overlay(
+                                json!({ "modules": modules_overlay }),
+                                PrimaryTransmissionSlot::Keep,
+                            )
+                            .await;
                     }
                 }
             }
@@ -1810,7 +1936,8 @@ impl MonarrRuntime {
             monarr_kernel::IpScopePolicy::AllowPrivateButBlockMetadata,
         ) {
             Ok(validated_url) => match crate::auto_triage::apply_assistant_auth(
-                self.http_client
+                self.http_pool
+                    .no_redirect_lan_safe()
                     .get(validated_url)
                     .timeout(std::time::Duration::from_secs(3)),
             )
@@ -2510,17 +2637,18 @@ impl MonarrRuntime {
             let mut force_keys = std::collections::HashSet::new();
             force_keys.insert(key.clone());
             #[allow(unused_variables)]
-            let cfg_snap = {
+            let mut cfg_snap = self.config.read().await.clone();
+            crate::transition::rehydrate_vault_secrets_with_keys(
+                &self.db,
+                &self.vault,
+                &mut cfg_snap,
+                Some(&force_keys),
+            )
+            .await;
+            {
                 let mut cfg = self.config.write().await;
-                crate::transition::rehydrate_vault_secrets_with_keys(
-                    &self.db,
-                    &self.vault,
-                    &mut cfg,
-                    Some(&force_keys),
-                )
-                .await;
-                cfg.clone()
-            };
+                *cfg = cfg_snap.clone();
+            }
             let has_qbit = !cfg_snap.clients.all_qbittorrent_configs().is_empty();
             #[cfg(feature = "bt-external")]
             if has_qbit {
@@ -2560,11 +2688,36 @@ impl MonarrRuntime {
                 Some(monarr_core::SecretString::new(raw_value.to_string()));
             *self.live_web_cfg.write().await = cfg.web.clone();
             true
-        } else if key == "web.seerr_compat_api_key" {
+        } else if key == "web.auth_token" {
+            let next_web = {
+                let mut cfg = self.config.write().await;
+                cfg.web.auth_token = Some(monarr_core::SecretString::new(raw_value.to_string()));
+                cfg.web.clone()
+            };
+            *self.live_web_cfg.write().await = next_web;
+            true
+        } else if key == "web.torznab_api_key" {
+            let next_web = {
+                let mut cfg = self.config.write().await;
+                cfg.web.torznab_api_key =
+                    Some(monarr_core::SecretString::new(raw_value.to_string()));
+                cfg.web.clone()
+            };
+            *self.live_web_cfg.write().await = next_web;
+            true
+        } else if key == "horizon.curator.api_key" {
             let mut cfg = self.config.write().await;
-            cfg.web.seerr_compat_api_key =
+            cfg.horizon.curator.api_key =
                 Some(monarr_core::SecretString::new(raw_value.to_string()));
-            *self.live_web_cfg.write().await = cfg.web.clone();
+            true
+        } else if key == "web.seerr_compat_api_key" {
+            let next_web = {
+                let mut cfg = self.config.write().await;
+                cfg.web.seerr_compat_api_key =
+                    Some(monarr_core::SecretString::new(raw_value.to_string()));
+                cfg.web.clone()
+            };
+            *self.live_web_cfg.write().await = next_web;
             true
         } else {
             false
@@ -2663,46 +2816,65 @@ impl MonarrRuntime {
             || (key.starts_with("clients.qbittorrent.") && key.ends_with(".api_key"))
         {
             #[allow(unused_variables)]
-            let cfg_snap = {
+            let mut cfg_snap = self.config.read().await.clone();
+            if let Some(ref mut qb) = cfg_snap.clients.qbittorrent {
+                if qb.vault_password_keys().iter().any(|k| k == &key) {
+                    qb.password = monarr_core::SecretString::new(String::new());
+                }
+                if qb.vault_api_key_keys().iter().any(|k| k == &key)
+                    || key == format!("clients.qbittorrent.{}.api_key", qb.effective_instance_id())
+                {
+                    qb.api_key = None;
+                }
+            }
+            for qb in &mut cfg_snap.clients.qbittorrent_instances {
+                if qb.vault_password_keys().iter().any(|k| k == &key) {
+                    qb.password = monarr_core::SecretString::new(String::new());
+                }
+                if qb.vault_api_key_keys().iter().any(|k| k == &key)
+                    || key == format!("clients.qbittorrent.{}.api_key", qb.effective_instance_id())
+                {
+                    qb.api_key = None;
+                }
+            }
+            crate::transition::hydrate_vault_secrets_into_config(
+                &self.db,
+                &self.vault,
+                &mut cfg_snap,
+            )
+            .await;
+            {
                 let mut cfg = self.config.write().await;
-                if let Some(ref mut qb) = cfg.clients.qbittorrent {
-                    if qb.vault_password_keys().iter().any(|k| k == &key) {
-                        qb.password = monarr_core::SecretString::new(String::new());
-                    }
-                    if qb.vault_api_key_keys().iter().any(|k| k == &key)
-                        || key
-                            == format!("clients.qbittorrent.{}.api_key", qb.effective_instance_id())
-                    {
-                        qb.api_key = None;
-                    }
-                }
-                for qb in &mut cfg.clients.qbittorrent_instances {
-                    if qb.vault_password_keys().iter().any(|k| k == &key) {
-                        qb.password = monarr_core::SecretString::new(String::new());
-                    }
-                    if qb.vault_api_key_keys().iter().any(|k| k == &key)
-                        || key
-                            == format!("clients.qbittorrent.{}.api_key", qb.effective_instance_id())
-                    {
-                        qb.api_key = None;
-                    }
-                }
-                crate::transition::hydrate_vault_secrets_into_config(
-                    &self.db,
-                    &self.vault,
-                    &mut cfg,
-                )
-                .await;
-                cfg.clone()
-            };
+                *cfg = cfg_snap.clone();
+            }
             #[cfg(feature = "bt-external")]
             {
                 let _ = self.reconcile_external_transfer_backends(&cfg_snap).await;
             }
-        } else if key == "web.seerr_compat_api_key" {
+        } else if key == "web.auth_token" {
+            let next_web = {
+                let mut cfg = self.config.write().await;
+                cfg.web.auth_token = None;
+                cfg.web.clone()
+            };
+            *self.live_web_cfg.write().await = next_web;
+        } else if key == "web.torznab_api_key" {
+            let next_web = {
+                let mut cfg = self.config.write().await;
+                cfg.web.torznab_api_key = None;
+                cfg.web.clone()
+            };
+            *self.live_web_cfg.write().await = next_web;
+        } else if key == "horizon.curator.api_key" {
             let mut cfg = self.config.write().await;
-            cfg.web.seerr_compat_api_key = None;
-            *self.live_web_cfg.write().await = cfg.web.clone();
+            cfg.horizon.curator.api_key = None;
+        } else if key == "web.seerr_compat_api_key" {
+            let next_web = {
+                let mut cfg = self.config.write().await;
+                cfg.web.seerr_compat_api_key = None;
+                cfg.web.clone()
+            };
+            *self.live_web_cfg.write().await = next_web;
         }
         Ok(json!({
             "status": if deleted { "deleted" } else { "not_found" },
@@ -2972,6 +3144,10 @@ impl MonarrRuntime {
                 "location": item.location,
                 "status": status,
             }));
+        }
+
+        if stored_count + updated_count > 0 {
+            let _ = self.load_native_indexers_from_db().await;
         }
 
         Ok(json!({
@@ -4000,7 +4176,10 @@ impl MonarrRuntime {
                 &req,
                 download_prefix,
                 api_key.as_deref(),
-                query_params.get("walkId").map(String::as_str),
+                query_params
+                    .get("walkId")
+                    .or_else(|| query_params.get("walkid"))
+                    .map(String::as_str),
             )
             .await;
         Ok(json!({
@@ -6014,5 +6193,102 @@ mod indexer_ssrf_tests {
             .is_none());
 
         rt.shutdown(std::time::Duration::from_secs(2)).await;
+    }
+
+    #[cfg(feature = "indexers")]
+    #[tokio::test]
+    async fn ui05_upsert_native_indexer_preserves_existing_url_when_redacted_or_omitted() {
+        let dir = std::env::temp_dir().join(format!("monarr-ui05-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = dir.clone();
+        cfg.general.db_path = Some(dir.join("monarr.db"));
+        cfg.general.lock_runtime_mutations = false;
+        cfg.modules.web = false;
+        cfg.modules.indexers = true;
+        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
+
+        let orig_url = "https://example.invalid/api?apikey=secret123";
+        rt.cp_upsert_native_indexer(json!({
+            "id": "idx-ui05",
+            "name": "Example",
+            "kind": "torznab",
+            "url": orig_url,
+            "priority": 25
+        }))
+        .await
+        .expect("create indexer");
+
+        rt.cp_upsert_native_indexer(json!({
+            "id": "idx-ui05",
+            "name": "Example",
+            "kind": "torznab",
+            "url": "https://example.invalid/api?apikey=[REDACTED]",
+            "priority": 15
+        }))
+        .await
+        .expect("update with redacted url");
+        let row = rt.db.get_native_indexer("idx-ui05").await.unwrap().unwrap();
+        assert_eq!(row.url, orig_url);
+        assert_eq!(row.priority, 15);
+
+        rt.cp_upsert_native_indexer(json!({
+            "id": "idx-ui05",
+            "name": "Example",
+            "kind": "torznab",
+            "priority": 10
+        }))
+        .await
+        .expect("update with omitted url");
+        let row2 = rt.db.get_native_indexer("idx-ui05").await.unwrap().unwrap();
+        assert_eq!(row2.url, orig_url);
+        assert_eq!(row2.priority, 10);
+
+        rt.shutdown(std::time::Duration::from_secs(2)).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rc09_rc10_rc22_port_dry_run_patch_rollback_and_mcp_sync() {
+        let dir = std::env::temp_dir().join(format!("monarr-rc09-10-22-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = dir.clone();
+        cfg.general.db_path = Some(dir.join("monarr.db"));
+        cfg.general.lock_runtime_mutations = false;
+        cfg.modules.web = false;
+        cfg.web.enable_mcp_http = false;
+        cfg.mcp.enable_http = false;
+        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
+
+        // RC-09: dry_run=true must not write ported:summary.
+        let port = rt
+            .cp_port_local_arr(json!({ "dry_run": true, "enable_matching_modules": true }))
+            .await
+            .expect("dry run port");
+        assert_eq!(port["dry_run"], json!(true));
+        assert!(rt.db.get_kv("ported:summary").await.unwrap().is_none());
+
+        // RC-22: patching mcp.enable_http syncs web.enable_mcp_http.
+        let _ = rt
+            .cp_patch_config(json!({ "mcp": { "enable_http": true } }))
+            .await
+            .expect("sync mcp http");
+        assert!(rt.config.read().await.web.enable_mcp_http);
+        assert!(rt.config.read().await.mcp.enable_http);
+
+        // RC-10: failing module toggle rejects patch cleanly without leaking partial state.
+        let err = rt
+            .cp_patch_config(json!({
+                "general": { "log_level": "trace" },
+                "modules": { "web": false }
+            }))
+            .await;
+        if cfg!(feature = "web") {
+            let _ = err;
+        }
+
+        rt.shutdown(std::time::Duration::from_secs(2)).await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

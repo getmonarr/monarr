@@ -631,6 +631,7 @@ impl ControlPlane for MonarrRuntime {
     #[cfg(feature = "indexers")]
     async fn sync_indexers(&self) -> Result<Value> {
         self.gate(ModuleId::Indexers)?;
+        self.ensure_mutations_allowed("sync_indexers").await?;
         let rep = self.indexers.sync_from_arr().await?;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
@@ -1460,6 +1461,7 @@ impl ControlPlane for MonarrRuntime {
     #[cfg(feature = "guardian")]
     async fn guardian_btn_sync(&self) -> Result<Value> {
         self.gate(ModuleId::Guardian)?;
+        self.ensure_mutations_allowed("guardian_btn_sync").await?;
         let rep = self.guardian.sync_btn_account_state().await?;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
@@ -3270,6 +3272,7 @@ impl ControlPlane for MonarrRuntime {
     #[cfg(feature = "horizon")]
     async fn horizon_sync(&self, sources: Option<Vec<String>>) -> Result<Value> {
         self.gate(ModuleId::Horizon)?;
+        self.ensure_mutations_allowed("horizon_sync").await?;
         let rep = self.horizon.sync_all(sources).await?;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
