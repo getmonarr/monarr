@@ -127,16 +127,25 @@ async fn project_artist_catalog(
     let safe_title = validated_artist_folder(item)?;
     let nodes = db.list_catalog_nodes(&item.id).await?;
     let external_ids = db.list_external_ids(&item.id).await?;
-    let (details, verified_files) = if item.monitored {
-        let details = db.list_media_file_details_for_item(&item.id).await?;
-        let file_ids: Vec<String> = details.iter().map(|d| d.media_file_id.clone()).collect();
-        let verified_files = db.verified_media_files(&file_ids).await?;
-        (details, verified_files)
-    } else {
-        (Vec::new(), HashMap::new())
+    let details = db.list_media_file_details_for_item(&item.id).await?;
+    let file_ids: Vec<String> = details.iter().map(|d| d.media_file_id.clone()).collect();
+    let verified_files = db.verified_media_files(&file_ids).await?;
+    let inspection = {
+        let item_c = item.clone();
+        let nodes_c = nodes.clone();
+        let details_c = details.clone();
+        let verified_c = verified_files.clone();
+        tokio::task::spawn_blocking(move || {
+            MusicCatalogModule::inspect_artist_with_evidence(
+                &item_c,
+                &nodes_c,
+                &details_c,
+                &verified_c,
+            )
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("music inspection task failed: {e}")))??
     };
-    let inspection =
-        MusicCatalogModule::inspect_artist_with_evidence(item, &nodes, &details, &verified_files)?;
 
     let validated = validate_artist_nodes(item, &nodes)?;
 
@@ -799,6 +808,13 @@ fn validated_artist_folder(item: &CatalogItem) -> Result<String> {
         return Err(MonarrError::Policy(format!(
             "music catalog item '{}' title contains control characters",
             item.id
+        )));
+    }
+    let raw_trimmed = item.title.trim();
+    if raw_trimmed.is_empty() || raw_trimmed == "." || raw_trimmed == ".." {
+        return Err(MonarrError::Policy(format!(
+            "music catalog item '{}' has unsafe artist title '{}'",
+            item.id, raw_trimmed
         )));
     }
 

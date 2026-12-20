@@ -1,9 +1,13 @@
 use monarr_core::{MonarrError, Result};
 use monarr_kernel::admission::{AdmissionKind, OperationLease, OperationResources};
-use monarr_kernel::http::{redact_error, validate_http_url, HttpClientPool};
+use monarr_kernel::http::{
+    redact_error, send_with_ssrf_redirects_with_policy, validate_http_url, HttpClientPool,
+    IpScopePolicy,
+};
 use monarr_kernel::SharedAdmissionController;
 use reqwest::header::{ACCEPT, AUTHORIZATION, ETAG, IF_NONE_MATCH, USER_AGENT};
 use reqwest::Client;
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
@@ -13,7 +17,36 @@ use tokio::task::JoinSet;
 pub const MAX_TREE_BODY_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_TRASH_FETCH_CONCURRENCY: usize = 4;
-pub const MAX_TREE_ENTRIES: usize = 1500;
+pub const MAX_TREE_ENTRIES: usize = 5000;
+
+fn is_valid_github_repo_slug(repo: &str) -> bool {
+    let mut parts = repo.split('/');
+    let Some(owner) = parts.next() else {
+        return false;
+    };
+    let Some(name) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    let valid_part = |p: &str| {
+        !p.is_empty()
+            && p != "."
+            && p != ".."
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    valid_part(owner) && valid_part(name)
+}
+
+fn is_github_token_origin(url: &reqwest::Url, expected_host: &str) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none_or(|p| p == 443)
+        && url
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(expected_host))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrashTreeEntry {
@@ -155,14 +188,42 @@ impl TrashGuidesClient {
         self
     }
 
-    fn client(&self) -> &Client {
-        self.override_client
-            .as_ref()
-            .unwrap_or_else(|| self.http_pool.standard())
-    }
-
     fn allow_private(&self) -> bool {
         self.upstream_base_url.is_some()
+    }
+
+    async fn send_get<F>(
+        &self,
+        url: &reqwest::Url,
+        allow_priv: bool,
+        configure: F,
+    ) -> Result<reqwest::Response>
+    where
+        F: Fn(reqwest::RequestBuilder, bool) -> reqwest::RequestBuilder,
+    {
+        if let Some(ref client) = self.override_client {
+            return configure(client.get(url.clone()), true)
+                .send()
+                .await
+                .map_err(|e| {
+                    MonarrError::Network(format!("TRaSH fetch failed: {}", redact_error(&e)))
+                });
+        }
+        let policy = if allow_priv {
+            IpScopePolicy::AllowPrivateButBlockMetadata
+        } else {
+            IpScopePolicy::PublicOnly
+        };
+        send_with_ssrf_redirects_with_policy(
+            &self.http_pool,
+            Method::GET,
+            url.as_str(),
+            policy,
+            false,
+            5,
+            configure,
+        )
+        .await
     }
 
     pub async fn fetch_tree(
@@ -183,39 +244,48 @@ impl TrashGuidesClient {
                 "{}/git/trees/{clean_branch}?recursive=1",
                 base.trim_end_matches('/')
             )
-        } else if clean_repo.starts_with("http://") || clean_repo.starts_with("https://") {
-            format!(
-                "{}/git/trees/{clean_branch}?recursive=1",
-                clean_repo.trim_end_matches('/')
-            )
         } else {
+            if !is_valid_github_repo_slug(clean_repo) {
+                return Err(MonarrError::Policy(format!(
+                    "invalid TRaSH source_repo slug '{clean_repo}'; expected 'owner/repo'"
+                )));
+            }
             format!(
                 "https://api.github.com/repos/{clean_repo}/git/trees/{clean_branch}?recursive=1"
             )
         };
 
-        let allow_priv = self.allow_private()
-            || clean_repo.starts_with("http://127.0.0.1")
-            || clean_repo.starts_with("http://localhost");
+        let allow_priv = self.allow_private();
         let parsed = validate_http_url(&url, allow_priv)?;
+        let attach_token = github_token
+            .filter(|s| !s.trim().is_empty())
+            .filter(|_| !allow_priv && is_github_token_origin(&parsed, "api.github.com"))
+            .map(|s| s.trim().to_string());
+        let send_etag = if !force_refresh {
+            prev_etag
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+        } else {
+            None
+        };
 
-        let mut req = self
-            .client()
-            .get(parsed)
-            .header(ACCEPT, "application/vnd.github+json")
-            .header(USER_AGENT, "monarr-recyclarr/1.0");
-        if let Some(token) = github_token.filter(|s| !s.trim().is_empty()) {
-            req = req.header(AUTHORIZATION, format!("Bearer {}", token.trim()));
-        }
-        if !force_refresh {
-            if let Some(etag) = prev_etag.filter(|s| !s.trim().is_empty()) {
-                req = req.header(IF_NONE_MATCH, etag.trim());
-            }
-        }
-
-        let resp = req.send().await.map_err(|e| {
-            MonarrError::Network(format!("TRaSH tree fetch failed: {}", redact_error(&e)))
-        })?;
+        let resp = self
+            .send_get(&parsed, allow_priv, |mut req, same_origin| {
+                req = req
+                    .header(ACCEPT, "application/vnd.github+json")
+                    .header(USER_AGENT, "monarr-recyclarr/1.0");
+                if same_origin {
+                    if let Some(ref token) = attach_token {
+                        req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+                    }
+                    if let Some(ref etag) = send_etag {
+                        req = req.header(IF_NONE_MATCH, etag);
+                    }
+                }
+                req
+            })
+            .await
+            .map_err(|e| MonarrError::Network(format!("TRaSH tree fetch failed: {e}")))?;
 
         let etag = resp
             .headers()
@@ -269,6 +339,12 @@ impl TrashGuidesClient {
             .unwrap_or_default()
             .to_string();
 
+        if val.get("truncated").and_then(Value::as_bool) == Some(true) {
+            return Err(MonarrError::Policy(
+                "TRaSH Git tree response was truncated by upstream API".into(),
+            ));
+        }
+
         let mut entries = Vec::new();
         if let Some(arr) = val.get("tree").and_then(Value::as_array) {
             for item in arr {
@@ -292,14 +368,16 @@ impl TrashGuidesClient {
                     continue;
                 };
                 let size = item.get("size").and_then(Value::as_u64);
+                if entries.len() >= MAX_TREE_ENTRIES {
+                    return Err(MonarrError::Policy(format!(
+                        "TRaSH Git tree exceeded MAX_TREE_ENTRIES ({MAX_TREE_ENTRIES})"
+                    )));
+                }
                 entries.push(TrashTreeEntry {
                     path: path.to_string(),
                     sha: sha.to_string(),
                     size,
                 });
-                if entries.len() >= MAX_TREE_ENTRIES {
-                    break;
-                }
             }
         }
 
@@ -343,33 +421,36 @@ impl TrashGuidesClient {
         let clean_path = path.trim().trim_start_matches('/');
         let url = if let Some(ref base) = self.upstream_base_url {
             format!("{}/{clean_path}", base.trim_end_matches('/'))
-        } else if clean_repo.starts_with("http://") || clean_repo.starts_with("https://") {
-            format!("{}/{clean_path}", clean_repo.trim_end_matches('/'))
         } else {
+            if !is_valid_github_repo_slug(clean_repo) {
+                return Err(MonarrError::Policy(format!(
+                    "invalid TRaSH source_repo slug '{clean_repo}'; expected 'owner/repo'"
+                )));
+            }
             format!("https://raw.githubusercontent.com/{clean_repo}/{clean_ref}/{clean_path}")
         };
 
-        let allow_priv = self.allow_private()
-            || clean_repo.starts_with("http://127.0.0.1")
-            || clean_repo.starts_with("http://localhost");
+        let allow_priv = self.allow_private();
         let parsed = validate_http_url(&url, allow_priv)?;
+        let attach_token = github_token
+            .filter(|s| !s.trim().is_empty())
+            .filter(|_| !allow_priv && is_github_token_origin(&parsed, "raw.githubusercontent.com"))
+            .map(|s| s.trim().to_string());
 
-        let mut req = self
-            .client()
-            .get(parsed)
-            .header(USER_AGENT, "monarr-recyclarr/1.0");
-        if let Some(token) = github_token.filter(|s| !s.trim().is_empty()) {
-            if self.upstream_base_url.is_none() {
-                req = req.header(AUTHORIZATION, format!("Bearer {}", token.trim()));
-            }
-        }
-
-        let resp = req.send().await.map_err(|e| {
-            MonarrError::Network(format!(
-                "TRaSH blob fetch failed ({clean_path}): {}",
-                redact_error(&e)
-            ))
-        })?;
+        let resp = self
+            .send_get(&parsed, allow_priv, |mut req, same_origin| {
+                req = req.header(USER_AGENT, "monarr-recyclarr/1.0");
+                if same_origin {
+                    if let Some(ref token) = attach_token {
+                        req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+                    }
+                }
+                req
+            })
+            .await
+            .map_err(|e| {
+                MonarrError::Network(format!("TRaSH blob fetch failed ({clean_path}): {e}"))
+            })?;
         if !resp.status().is_success() {
             return Err(MonarrError::Network(format!(
                 "TRaSH blob '{clean_path}' returned HTTP {}",
@@ -596,6 +677,36 @@ mod tests {
             assert!(snap.by_class["policy_sync"].cancellations >= 1);
 
             server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn as04_trash_client_rejects_loopback_and_arbitrary_url_repos() {
+        let pool = HttpClientPool::new().unwrap();
+        let client = TrashGuidesClient::new(pool);
+        for bad_repo in [
+            "http://127.0.0.1:8080/internal",
+            "http://localhost:9000/internal",
+            "https://attacker.example/org/repo",
+            "../evil/repo",
+            "owner/repo/extra",
+        ] {
+            let err = client
+                .fetch_tree(bad_repo, "master", None, Some("ghp_secret"), true)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Policy(_) | MonarrError::Network(_)),
+                "expected rejection for repo '{bad_repo}', got {err:?}"
+            );
+            let err2 = client
+                .fetch_raw_json(bad_repo, "master", "metadata.json", Some("ghp_secret"))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err2, MonarrError::Policy(_) | MonarrError::Network(_)),
+                "expected raw fetch rejection for repo '{bad_repo}', got {err2:?}"
+            );
         }
     }
 }

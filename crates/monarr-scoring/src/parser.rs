@@ -129,7 +129,7 @@ fn re_se_single() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:^|[\s._\-\[\(])S(\d{1,2})[\s._-]*E(\d{1,3})([a-d])?(?:$|[\s._\-\]\)\[])",
+            r"(?i)(?:^|[\s._\-\[\(])S(\d{1,2}|19\d{2}|20\d{2})[\s._-]*E(\d{1,3})([a-d])?(?:$|[\s._\-\]\)\[])",
         )
         .unwrap()
     })
@@ -155,7 +155,7 @@ fn re_daily_date() -> &'static Regex {
 fn re_season_only() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[\s._\-\[\(])(?:S(\d{1,2})(?:[\s._-]*(?:Complete|Pack|Part[\s._-]*(\d)))?|Season[\s._-]*(\d{1,2}))(?:$|[\s._\-\]\)\[])").unwrap()
+        Regex::new(r"(?i)(?:^|[\s._\-\[\(])(?:S(\d{1,2}|19\d{2}|20\d{2})(?:[\s._-]*(?:Complete|Pack|Part[\s._-]*(\d)))?|Season[\s._-]*(\d{1,2}|19\d{2}|20\d{2})(?:[\s._-]*(?:Complete|Pack|Part[\s._-]*(\d)))?)(?:$|[\s._\-\]\)\[])").unwrap()
     })
 }
 
@@ -785,7 +785,7 @@ pub fn parse_episode_title(raw_title: &str) -> ParsedEpisodeInfo {
             [_, end] if cap[3].starts_with('-') => Some(*end),
             _ => None,
         };
-        if let Some(end) = range_end.filter(|&end| end > es[0] && end - es[0] <= 30) {
+        if let Some(end) = range_end.filter(|&end| end > es[0] && end - es[0] <= 100) {
             episode_numbers.extend(es[0]..=end);
         } else {
             episode_numbers.extend(es);
@@ -813,13 +813,15 @@ pub fn parse_episode_title(raw_title: &str) -> ParsedEpisodeInfo {
         }
         if let Some(e1) = cap.get(2).and_then(|x| x.as_str().parse::<i32>().ok()) {
             if let Some(e2) = cap.get(3).and_then(|x| x.as_str().parse::<i32>().ok()) {
-                if e2 > e1 && (e2 - e1) <= 30 {
+                if e2 > e1 && (e2 - e1) <= 100 {
                     for e in e1..=e2 {
                         episode_numbers.push(e);
                     }
-                } else {
+                } else if e2 > e1 {
                     episode_numbers.push(e1);
                     episode_numbers.push(e2);
+                } else {
+                    episode_numbers.push(e1);
                 }
             } else {
                 episode_numbers.push(e1);
@@ -848,11 +850,15 @@ pub fn parse_episode_title(raw_title: &str) -> ParsedEpisodeInfo {
         {
             season_numbers.push(s);
         }
-        if let Some(p) = cap.get(2).and_then(|x| x.as_str().parse::<i32>().ok()) {
+        if let Some(p) = cap
+            .get(2)
+            .or_else(|| cap.get(4))
+            .and_then(|x| x.as_str().parse::<i32>().ok())
+        {
             is_partial_season = true;
             season_part = p;
         }
-        full_season = true;
+        full_season = !is_partial_season;
     } else if let Some(cap) = re_anime_range().captures(raw_title) {
         if let Some(m) = cap.get(0) {
             title_cut = title_cut.min(m.start());
@@ -972,7 +978,10 @@ pub fn parse_movie_title(raw_title: &str) -> ParsedMovieInfo {
 
     let (year, raw_prefix, meta_slice) = monarr_core::edition::movie_metadata(raw_title);
     let mut quality = parse_quality(meta_slice, true);
-    if quality.quality == ArrQuality::Unknown && meta_slice.len() < raw_title.len() {
+    if quality.quality == ArrQuality::Unknown
+        && year.is_none()
+        && meta_slice.len() < raw_title.len()
+    {
         let full_q = parse_quality(raw_title, true);
         if full_q.quality != ArrQuality::Unknown {
             quality.quality = full_q.quality;

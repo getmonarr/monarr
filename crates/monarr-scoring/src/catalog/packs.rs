@@ -58,7 +58,7 @@ pub(super) fn assess_pack(
 
     let (format, base_allowed) = assess_format(item.kind, &item.quality_profile, trimmed);
     let format_allowed = match item.kind {
-        MediaKind::Music => base_allowed && format == "flac",
+        MediaKind::Music => base_allowed,
         MediaKind::Audiobook => base_allowed && format == "mp3",
         MediaKind::Comic | MediaKind::Manga => base_allowed && format == "cbz",
         _ => false,
@@ -1070,7 +1070,9 @@ fn assess_comic_manga_pack(
             let unique: BTreeSet<i32> = target_indices.iter().copied().collect();
             let min_i = *unique.iter().next().unwrap();
             let max_i = *unique.iter().next_back().unwrap();
-            if unique.len() == targets.len() && (max_i - min_i + 1) as usize == unique.len() {
+            if unique.len() == targets.len()
+                && i64::from(max_i) - i64::from(min_i) + 1 == unique.len() as i64
+            {
                 Some((min_i, max_i))
             } else {
                 None

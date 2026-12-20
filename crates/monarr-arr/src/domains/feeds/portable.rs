@@ -167,13 +167,16 @@ pub(super) fn escape_xml_attr(raw: &str) -> String {
 fn map_opml_type_to_feed_kind(raw_type: Option<&str>) -> String {
     match raw_type.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("video_rss") => "video_rss".to_string(),
-        Some("atom") => "generic".to_string(),
+        Some("generic") => "generic".to_string(),
+        Some("atom") => "atom".to_string(),
         _ => "podcast".to_string(),
     }
 }
 
 fn map_feed_kind_to_opml_type(feed_kind: &str) -> &'static str {
     match feed_kind.trim().to_ascii_lowercase().as_str() {
+        "video_rss" => "video_rss",
+        "generic" => "generic",
         "atom" => "atom",
         _ => "rss",
     }

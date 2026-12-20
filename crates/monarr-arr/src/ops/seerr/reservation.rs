@@ -1260,18 +1260,33 @@ fn edit_pending_tx(
             let uid = req.user_id.as_deref().ok_or_else(|| {
                 MonarrError::Policy("4K requests require an enabled account".into())
             })?;
-            let allowed_4k: Option<(i64, i64, String)> = conn
+            let allowed_4k: Option<(i64, i64, String, Option<String>)> = conn
                 .query_row(
-                    "SELECT enabled, allow_4k_requests, role FROM users WHERE id = ?1",
+                    "SELECT enabled, allow_4k_requests, role, notify_prefs_json FROM users WHERE id = ?1",
                     params![uid],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()
                 .map_err(db_err)?;
-            let can_4k = matches!(
-                allowed_4k,
-                Some((1, allow_4k, ref role)) if allow_4k == 1 || role.eq_ignore_ascii_case("admin")
-            );
+            let can_4k = match allowed_4k {
+                Some((1, allow_4k, ref role_s, ref prefs_s)) => {
+                    let role = super::auth::UserRole::parse(role_s);
+                    let bits = prefs_s
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                        .and_then(|v| v.get("permissions").and_then(serde_json::Value::as_u64))
+                        .and_then(|n| u32::try_from(n).ok())
+                        .map(super::auth::PermissionFlags::from_bits);
+                    let perms = bits
+                        .unwrap_or_else(|| super::auth::PermissionFlags::default_for_role(role));
+                    role != super::auth::UserRole::Viewer
+                        && (role == super::auth::UserRole::Admin
+                            || perms.has_raw_bit(super::auth::Permission::Admin)
+                            || allow_4k == 1
+                            || perms.contains(super::auth::Permission::Request4k))
+                }
+                _ => false,
+            };
             if !can_4k {
                 return Err(MonarrError::Policy(
                     "4K requests are not enabled for this account".into(),
@@ -1326,14 +1341,54 @@ fn edit_pending_tx(
         .into_iter()
         .filter(|m| m.id != req.id)
         .collect();
-        let rule = if req.kind == MediaKind::Tv {
-            SlotRule::UserTv {
-                library_seasons: Vec::new(),
+        let (library_title, library_seasons) = if let Some(cid) = req.catalog_item_id.as_deref() {
+            if req.kind == MediaKind::Tv {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT DISTINCT s.index_number
+                         FROM catalog_nodes n
+                         JOIN catalog_nodes s ON s.id = n.parent_node_id
+                         WHERE n.catalog_item_id = ?1
+                           AND n.node_kind = 'episode'
+                           AND lower(n.status) = 'available'
+                           AND s.index_number IS NOT NULL
+                           AND s.index_number > 0
+                         ORDER BY s.index_number ASC",
+                    )
+                    .map_err(db_err)?;
+                let seasons: Vec<i32> = stmt
+                    .query_map(params![cid], |r| r.get::<_, i64>(0))
+                    .map_err(db_err)?
+                    .flatten()
+                    .filter_map(|v| i32::try_from(v).ok())
+                    .collect();
+                (None, seasons)
+            } else {
+                let has_matching_file: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM media_files
+                            WHERE catalog_item_id = ?1 AND superseded = 0
+                              AND (?2 = 0 OR lower(quality_label) LIKE '%2160%' OR lower(quality_label) LIKE '%4k%')
+                        )",
+                        params![cid, i64::from(req.is_4k)],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_err)?;
+                let title_opt = if has_matching_file {
+                    Some(req.title.clone())
+                } else {
+                    None
+                };
+                (title_opt, Vec::new())
             }
         } else {
-            SlotRule::UserSingle {
-                library_title: None,
-            }
+            (None, Vec::new())
+        };
+        let rule = if req.kind == MediaKind::Tv {
+            SlotRule::UserTv { library_seasons }
+        } else {
+            SlotRule::UserSingle { library_title }
         };
         apply_slot_rule(&mut req, &matching, rule)?;
     }
@@ -1442,6 +1497,64 @@ fn retry_failed_tx(
             "request '{}' already has pending provisioning state",
             req.id
         )));
+    }
+
+    // AS-60: Re-check blocklist (unless override_exclusion) and duplicate active requests before retry.
+    if !opts.override_exclusion {
+        if let Some(tid) = req.tmdb_id {
+            let bl_raw: Option<String> = conn
+                .query_row(
+                    "SELECT value_json FROM kv_settings WHERE key = 'seerr.blocklist.v1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let is_blocked = bl_raw
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| {
+                    v.get("items")
+                        .and_then(serde_json::Value::as_array)
+                        .cloned()
+                })
+                .is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.get("tmdbId").and_then(serde_json::Value::as_u64) == Some(tid)
+                            && item
+                                .get("mediaType")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|mt| mt.eq_ignore_ascii_case(req.kind.as_str()))
+                    })
+                });
+            if is_blocked {
+                return Err(MonarrError::Policy(
+                    "requested media is blocklisted; pass override_exclusion=true to retry".into(),
+                ));
+            }
+        }
+    }
+    let matching_active: Vec<MediaRequestRecord> = find_matching_requests_for_slot_tx(
+        conn,
+        req.kind,
+        &req.title,
+        req.tmdb_id,
+        req.external_id.as_deref(),
+        req.is_4k,
+    )?
+    .into_iter()
+    .filter(|m| m.id != req.id && !matches!(m.status.as_str(), "declined" | "failed"))
+    .collect();
+    if !matching_active.is_empty() {
+        let rule = if req.kind == MediaKind::Tv {
+            SlotRule::UserTv {
+                library_seasons: Vec::new(),
+            }
+        } else {
+            SlotRule::UserSingle {
+                library_title: None,
+            }
+        };
+        apply_slot_rule(&mut req, &matching_active, rule)?;
     }
 
     let previous = req.clone();

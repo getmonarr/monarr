@@ -11,14 +11,25 @@ const POGDESIGN_RECENT_URL: &str = "https://www.pogdesign.co.uk/cat/recent-addit
 pub async fn collect(http: &PoliteHttpClient, db: &Database) -> Result<SourceBatchResult> {
     let mut sightings = Vec::new();
     let mut any_fetched = false;
+    let mut any_not_modified = false;
+    let mut last_err: Option<monarr_core::MonarrError> = None;
     let now = Utc::now();
 
-    if let Ok(FetchOutcome::Fetched { body, .. }) = http
+    match http
         .get_text("pogdesign", POGDESIGN_NEXT_URL, Some(db), false)
         .await
     {
-        any_fetched = true;
-        sightings.extend(parse_pogdesign_next_airing(&body, now)?);
+        Ok(FetchOutcome::Fetched { body, .. }) => {
+            any_fetched = true;
+            sightings.extend(parse_pogdesign_next_airing(&body, now)?);
+        }
+        Ok(FetchOutcome::NotModified) => {
+            any_not_modified = true;
+        }
+        Err(e) => {
+            tracing::warn!(source = "pogdesign", page = "next-airing", error = %e, "page fetch failed");
+            last_err = Some(e);
+        }
     }
 
     match http
@@ -29,9 +40,12 @@ pub async fn collect(http: &PoliteHttpClient, db: &Database) -> Result<SourceBat
             any_fetched = true;
             sightings.extend(parse_pogdesign_recent_additions(&body, now));
         }
-        Ok(FetchOutcome::NotModified) => {}
+        Ok(FetchOutcome::NotModified) => {
+            any_not_modified = true;
+        }
         Err(e) => {
             tracing::warn!(source = "pogdesign", page = "recent-additions", error = %e, "page fetch failed");
+            last_err = Some(e);
         }
     }
 
@@ -46,9 +60,12 @@ pub async fn collect(http: &PoliteHttpClient, db: &Database) -> Result<SourceBat
                 any_fetched = true;
                 sightings.extend(parse_pogdesign_starting_month(&body, y, m));
             }
-            Ok(FetchOutcome::NotModified) => {}
+            Ok(FetchOutcome::NotModified) => {
+                any_not_modified = true;
+            }
             Err(e) => {
                 tracing::warn!(source = "pogdesign", month = %format!("{y}-{m:02}"), error = %e, "starting-month fetch failed");
+                last_err = Some(e);
             }
         }
         if m == 12 {
@@ -59,9 +76,16 @@ pub async fn collect(http: &PoliteHttpClient, db: &Database) -> Result<SourceBat
         }
     }
 
+    if !any_fetched && !any_not_modified {
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+    }
+
     Ok(SourceBatchResult {
         source: "pogdesign".to_string(),
         sightings,
+        not_modified: !any_fetched && any_not_modified,
         http_fetched: any_fetched,
         ..Default::default()
     })
@@ -390,9 +414,21 @@ fn parse_starting_section(
                 )
             };
 
-        let Some(nd) = NaiveDate::from_ymd_opt(year, mon, day) else {
+        // Pogdesign starting-month pages can reference Jan premieres on a Dec page (and vice versa).
+        let event_year = if default_month >= 11 && mon <= 2 {
+            year + 1
+        } else if default_month <= 2 && mon >= 11 {
+            year - 1
+        } else {
+            year
+        };
+        let Some(nd) = NaiveDate::from_ymd_opt(event_year, mon, day) else {
             continue;
         };
+        // Pogdesign prints local broadcast time without an explicit timezone offset; preserve
+        // parsed clock time for display/compat while marking `has_exact_time: false` so
+        // timezone-aware sources (TVMaze/TMDB) always win reconciliation.
+        let _ = has_exact_time;
         let observed_time_utc = Utc.from_utc_datetime(&nd.and_time(naive_time));
 
         let excerpt = syn_re
@@ -417,7 +453,7 @@ fn parse_starting_section(
 
         out.push(RawSighting {
             source: "pogdesign".to_string(),
-            source_key: format!("pogdesign:premiere:{year}-{mon:02}:{slug}"),
+            source_key: format!("pogdesign:premiere:{event_year}-{mon:02}:{slug}"),
             kind: "tv".to_string(),
             title: clean_title,
             year: parsed_year,
@@ -431,7 +467,7 @@ fn parse_starting_section(
             episode: Some(1),
             episode_title: None,
             observed_time_utc: Some(observed_time_utc),
-            has_exact_time,
+            has_exact_time: false,
             network,
             genre: None,
             poster_url: Some(format!("https://pogd.es/assets/new/thumb/{slug}.avif")),
@@ -506,6 +542,15 @@ fn parse_pog_date(raw: &str) -> Option<NaiveDate> {
     let day: u32 = parts[0].parse().ok()?;
     let month: u32 = parse_month_name(parts[1])?;
     let yy: i32 = parts[2].parse().ok()?;
-    let year = if yy < 100 { 2000 + yy } else { yy };
+    let year = if (0..100).contains(&yy) {
+        // Explicit 2-digit year pivot: 70..=99 -> 1970..=1999, 00..=69 -> 2000..=2069.
+        if yy >= 70 {
+            1900 + yy
+        } else {
+            2000 + yy
+        }
+    } else {
+        yy
+    };
     NaiveDate::from_ymd_opt(year, month, day)
 }

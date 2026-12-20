@@ -44,16 +44,36 @@ pub(super) fn target_hash(record: &MediaRequestRecord) -> Result<String> {
 }
 
 fn account_revision(conn: &Connection, id: &str, moderator: bool) -> Result<Option<DateTime<Utc>>> {
-    let raw: Option<String> = conn
+    let row: Option<(String, String, Option<String>)> = conn
         .query_row(
-            "SELECT updated_at FROM users WHERE id=?1 AND enabled=1
-         AND (?2=0 OR lower(trim(role)) IN ('admin','manager'))",
-            params![id, moderator],
-            |r| r.get(0),
+            "SELECT updated_at, role, notify_prefs_json FROM users WHERE id=?1 AND enabled=1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(db_err)?;
-    Ok(raw.and_then(|v| v.parse().ok()))
+    let Some((raw_updated, role_s, prefs_s)) = row else {
+        return Ok(None);
+    };
+    if moderator {
+        let role = crate::ops::seerr::auth::UserRole::parse(&role_s);
+        let raw_bits = prefs_s
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .and_then(|v| v.get("permissions").and_then(serde_json::Value::as_u64))
+            .and_then(|n| u32::try_from(n).ok())
+            .map(crate::ops::seerr::auth::PermissionFlags::from_bits);
+        let perms = raw_bits
+            .unwrap_or_else(|| crate::ops::seerr::auth::PermissionFlags::default_for_role(role));
+        let is_mod = role == crate::ops::seerr::auth::UserRole::Admin
+            || role == crate::ops::seerr::auth::UserRole::Manager
+            || perms.has_raw_bit(crate::ops::seerr::auth::Permission::Admin)
+            || perms.contains(crate::ops::seerr::auth::Permission::ManageRequests);
+        if !is_mod {
+            return Ok(None);
+        }
+    }
+    Ok(raw_updated.parse().ok())
 }
 
 pub(super) fn record(

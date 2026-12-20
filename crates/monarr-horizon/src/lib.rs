@@ -34,6 +34,15 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HorizonCalendarPage {
+    pub items: Vec<Value>,
+    pub total: usize,
+    pub truncated: bool,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceSyncReport {
     pub source: String,
     pub status: String, // "ok" | "not_modified" | "skipped" | "error"
@@ -752,6 +761,18 @@ impl HorizonEngine {
                     conflict.id
                 )));
             }
+        } else if decision.decision == "merge_entities" {
+            let target = decision
+                .target_title_id
+                .as_deref()
+                .ok_or_else(|| MonarrError::Parse("target_title_id required".into()))?;
+            let source = decision
+                .source_title_id
+                .as_deref()
+                .or(conflict.title_id.as_deref())
+                .ok_or_else(|| MonarrError::Parse("source_title_id required".into()))?;
+            curator::validate_merge_entities_for_conflict(&self.db, &conflict, source, target)
+                .await?;
         }
 
         apply_decision_to_db(&self.db, &conflict, &decision, "human", status).await?;
@@ -768,7 +789,30 @@ impl HorizonEngine {
         in_library_only: bool,
         premieres_only: bool,
     ) -> Result<Vec<Value>> {
-        let (items, _) = self
+        let page = self
+            .calendar_entries_for_window_paged(start, end, in_library_only, premieres_only, 500, 0)
+            .await?;
+        if page.truncated {
+            warn!(
+                total = page.total,
+                returned = page.items.len(),
+                "horizon calendar_entries_for_window truncated at limit 500; use calendar_entries_for_window_paged"
+            );
+        }
+        Ok(page.items)
+    }
+
+    pub async fn calendar_entries_for_window_paged(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        in_library_only: bool,
+        premieres_only: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<HorizonCalendarPage> {
+        let limit = limit.clamp(1, 2000);
+        let (items, total) = self
             .db
             .horizon_list_next_events(HorizonNextQuery {
                 kind: None,
@@ -778,12 +822,77 @@ impl HorizonEngine {
                 from_utc: Some(start),
                 to_utc: Some(end),
                 q: None,
-                limit: 500,
-                offset: 0,
+                limit,
+                offset,
             })
             .await?;
 
-        Ok(items
+        let now = Utc::now();
+        let cat_ids: Vec<String> = items
+            .iter()
+            .filter_map(|it| it.catalog_item_id.clone())
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
+        let movie_items_with_files: std::collections::HashSet<String> = self
+            .db
+            .list_media_files_for_items(&cat_ids)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| f.catalog_item_id)
+            .collect();
+        let available_tv_episodes: std::collections::HashSet<(String, i32, i32)> =
+            if cat_ids.is_empty() {
+                std::collections::HashSet::new()
+            } else {
+                let query_ids = cat_ids.clone();
+                self.db
+                    .with_conn(move |conn| {
+                        let mut out = std::collections::HashSet::new();
+                        for chunk in query_ids.chunks(100) {
+                            let placeholders = (1..=chunk.len())
+                                .map(|i| format!("?{i}"))
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            let sql = format!(
+                                "SELECT n.catalog_item_id, s.index_number, n.index_number
+                             FROM catalog_nodes n
+                             LEFT JOIN catalog_nodes s ON s.id = n.parent_node_id
+                             WHERE n.catalog_item_id IN ({placeholders})
+                               AND n.node_kind = 'episode'
+                               AND lower(n.status) = 'available'
+                               AND s.index_number IS NOT NULL
+                               AND n.index_number IS NOT NULL"
+                            );
+                            let mut stmt = conn
+                                .prepare(&sql)
+                                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                            let params_refs: Vec<&dyn monarr_db::rusqlite::ToSql> = chunk
+                                .iter()
+                                .map(|id| id as &dyn monarr_db::rusqlite::ToSql)
+                                .collect();
+                            let rows = stmt
+                                .query_map(params_refs.as_slice(), |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, i32>(1)?,
+                                        r.get::<_, i32>(2)?,
+                                    ))
+                                })
+                                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                            for row in rows.flatten() {
+                                out.insert(row);
+                            }
+                        }
+                        Ok(out)
+                    })
+                    .await
+                    .unwrap_or_default()
+            };
+
+        let truncated = offset.saturating_add(items.len()) < total;
+        let entries = items
             .into_iter()
             .map(|it| {
                 let mut flags = it.episode_flags.clone();
@@ -811,6 +920,28 @@ impl HorizonEngine {
                         flags.push("streaming".to_string());
                     }
                 }
+
+                let has_file = match it.catalog_item_id.as_deref() {
+                    Some(cid) if it.kind == "movie" => movie_items_with_files.contains(cid),
+                    Some(cid) if it.kind == "tv" => match (it.season, it.episode) {
+                        (Some(s), Some(e)) => {
+                            available_tv_episodes.contains(&(cid.to_string(), s, e))
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                let status = if has_file {
+                    "available"
+                } else if it.release_time_utc <= now {
+                    if it.in_library {
+                        "missing"
+                    } else {
+                        "aired"
+                    }
+                } else {
+                    "upcoming"
+                };
 
                 json!({
                     "id": it.event_id,
@@ -856,11 +987,19 @@ impl HorizonEngine {
                     "confidence": it.confidence,
                     "in_library": it.in_library,
                     "source": "horizon",
-                    "has_file": false,
-                    "status": "upcoming",
+                    "has_file": has_file,
+                    "status": status,
                 })
             })
-            .collect())
+            .collect();
+
+        Ok(HorizonCalendarPage {
+            items: entries,
+            total,
+            truncated,
+            limit,
+            offset,
+        })
     }
 
     pub async fn enrich_missing_with_tmdb(&self, api_key: &str, base_url: &str) -> usize {
@@ -2778,5 +2917,412 @@ mod tests {
             .await
             .is_err());
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn as49_as50_as51_as100_scraper_regressions() {
+        // AS-49: February selects Q1/Q2 sections (not only last 2 quarters).
+        let sections = vec![
+            (1, "1".to_string()),
+            (4, "2".to_string()),
+            (7, "3".to_string()),
+            (10, "4".to_string()),
+        ];
+        assert_eq!(
+            sources::wikipedia::select_wikipedia_quarter_sections(&sections, 1),
+            vec!["1".to_string(), "2".to_string()]
+        );
+        assert_eq!(
+            sources::wikipedia::select_wikipedia_quarter_sections(&sections, 2),
+            vec!["1".to_string(), "2".to_string(), "3".to_string()]
+        );
+        // AS-49: Changing month resets cur_day so TBA row under June does not inherit May 31.
+        let wt = r#"
+| data-sort-value="05" | May
+| '''31'''
+| ''[[May Film]]'' || Warner Bros.
+| data-sort-value="06" | June
+| ''[[June TBA]]'' || Warner Bros.
+"#;
+        let wiki_rows = sources::wikipedia::parse_wikipedia_films_wikitext(wt, 2026);
+        assert_eq!(wiki_rows.len(), 1);
+        assert_eq!(wiki_rows[0].title, "May Film");
+
+        // AS-50: Standalone "max" matches streaming, while IMAX/Miramax/Maximum Effort/Cinemax stay theatrical.
+        assert_eq!(
+            sources::wikipedia::classify_wikipedia_distributor("Warner Bros. (IMAX)"),
+            "theatrical"
+        );
+        assert_eq!(
+            sources::wikipedia::classify_wikipedia_distributor("Miramax"),
+            "theatrical"
+        );
+        assert_eq!(
+            sources::wikipedia::classify_wikipedia_distributor("Maximum Effort"),
+            "theatrical"
+        );
+        assert_eq!(
+            sources::wikipedia::classify_wikipedia_distributor("Cinemax"),
+            "theatrical"
+        );
+        assert_eq!(
+            sources::wikipedia::classify_wikipedia_distributor("Max"),
+            "streaming"
+        );
+        assert_eq!(
+            sources::the_numbers::classify_the_numbers_distributor("Miramax", ""),
+            "theatrical"
+        );
+        assert_eq!(
+            sources::the_numbers::classify_the_numbers_distributor(
+                "Warner Bros.",
+                "Mad Max tie-in"
+            ),
+            "theatrical"
+        );
+        assert_eq!(
+            sources::the_numbers::classify_the_numbers_distributor("HBO Max", ""),
+            "streaming"
+        );
+
+        // AS-51: Dec page referencing "Starts 1st Jan" wraps to year+1; cross-origin next-month link dropped; disc year not treated as movie year.
+        let dec_html = r#"<div class="contbox prembox"><a href="/cat/winter-show-summary"><h2>Winter Show</h2><span class="startz">Starts 1st Jan <span>9:00pm on HBO</span></span></a></div>"#;
+        let pog = sources::pogdesign::parse_pogdesign_starting_month(dec_html, 2026, 12);
+        assert_eq!(pog.len(), 1);
+        assert_eq!(
+            pog[0]
+                .observed_time_utc
+                .unwrap()
+                .format("%Y-%m-%d")
+                .to_string(),
+            "2027-01-01"
+        );
+        assert!(sources::dvdsreleasedates::extract_next_month_link(
+            r#"<a class='monthlink' href='https://evil.test/next'>Jan 2027 &gt;</a>"#
+        )
+        .is_none());
+        assert_eq!(
+            sources::dvdsreleasedates::extract_next_month_link(
+                r#"<a class='monthlink' href='/digital-releases/2027/1/jan'>Jan 2027 &gt;</a>"#
+            )
+            .as_deref(),
+            Some("https://www.dvdsreleasedates.com/digital-releases/2027/1/jan")
+        );
+        let dvd_html = r#"<table><tr><td class='reldate'>January 15, 2027</td><td class='dvdcell'><a href='/movies/123/classic'>Classic Film</a></td></tr></table></td>"#;
+        let dvd_rows =
+            sources::dvdsreleasedates::parse_dvdsreleasedates_page(dvd_html, "physical_4k", "");
+        assert_eq!(dvd_rows.len(), 1);
+        assert_eq!(dvd_rows[0].year, None);
+
+        // AS-100: TVMaze non-UTC airstamp preserves UTC instant and records local schedule across date boundary.
+        let tvm_json = r#"[{"name":"Late Ep","season":1,"number":1,"airstamp":"2026-05-01T22:00:00-04:00","show":{"id":42,"name":"Night Show"}}]"#;
+        let tvm = sources::tvmaze::parse_tvmaze_schedule(tvm_json, false).unwrap();
+        assert_eq!(tvm.len(), 1);
+        assert_eq!(
+            tvm[0].observed_time_utc.unwrap().to_rfc3339(),
+            "2026-05-02T02:00:00+00:00"
+        );
+        assert!(tvm[0]
+            .air_schedule
+            .as_deref()
+            .is_some_and(|s| s.contains("2026-05-01")));
+
+        // AS-100: Blu-ray RSS right-anchored/parenthesized year avoids sequel number collision.
+        let br_xml = r#"<rss><channel><item><title>Blade Runner 2049 (Blu-ray)</title><guid>br-1</guid><description>Warner Bros. (2017) | Nov 20, 2026</description><pubDate>Fri, 20 Nov 2026 00:00:00 +0000</pubDate></item></channel></rss>"#;
+        let br = sources::bluray_rss::parse_bluray_rss(br_xml).unwrap();
+        assert_eq!(br.len(), 1);
+        assert_eq!(br[0].year, Some(2017));
+    }
+
+    #[tokio::test]
+    async fn as52_tmdb_v4_bearer_and_tvdb_pagination_use_polite_http() {
+        use axum::http::HeaderMap;
+        use axum::routing::{get, post};
+        use axum::Router;
+        use std::sync::{Arc, Mutex};
+
+        let seen_auth: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let auth_c = seen_auth.clone();
+        let query_c = seen_queries.clone();
+        let app = Router::new()
+            .route(
+                "/3/movie/upcoming",
+                get(move |headers: HeaderMap, uri: axum::http::Uri| {
+                    let auth_c = auth_c.clone();
+                    let query_c = query_c.clone();
+                    async move {
+                        if let Some(a) = headers.get("authorization").and_then(|v| v.to_str().ok())
+                        {
+                            auth_c.lock().unwrap().push(a.to_string());
+                        }
+                        query_c
+                            .lock()
+                            .unwrap()
+                            .push(uri.query().unwrap_or("").to_string());
+                        r#"{"results":[]}"#
+                    }
+                }),
+            )
+            .route(
+                "/3/trending/tv/week",
+                get(|| async { r#"{"results":[]}"# }),
+            )
+            .route(
+                "/v4/login",
+                post(|| async { r#"{"data":{"token":"tvdb-tok"}}"# }),
+            )
+            .route(
+                "/v4/series/999/episodes/default",
+                get(|axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                    let page = q.get("page").map(String::as_str).unwrap_or("0");
+                    if page == "0" {
+                        r#"{"data":{"episodes":[{"seasonNumber":1,"number":1,"aired":"2020-01-01","name":"Old"}]},"links":{"next":"page=1"}}"#.to_string()
+                    } else {
+                        let future = (Utc::now() + Duration::days(30)).format("%Y-%m-%d");
+                        format!(r#"{{"data":{{"episodes":[{{"seasonNumber":2,"number":1,"aired":"{future}","name":"Upcoming"}}]}},"links":{{"next":null}}}}"#)
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let http = PoliteHttpClient::new("Test/1".into(), 2 * 1024 * 1024).unwrap();
+        let jwt = format!(
+            "{}.{}.{}",
+            "fake_hdr_0123456789", "fake_payload_0123456789", "fake_sig_0123456789"
+        );
+        sources::tmdb_tvdb::collect_tmdb_with_base(
+            &http,
+            &db,
+            &jwt,
+            &format!("http://{addr}/3"),
+            monarr_kernel::http::IpScopePolicy::AllowPrivateButBlockMetadata,
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen_auth.lock().unwrap()[0], format!("Bearer {jwt}"));
+        assert!(!seen_queries.lock().unwrap()[0].contains("api_key="));
+
+        // Seed TV item with tvdb_id = 999 and verify page 1 upcoming episode is collected.
+        let now = Utc::now();
+        db.upsert_catalog_item(&monarr_core::CatalogItem {
+            id: "tv-999".into(),
+            kind: monarr_core::MediaKind::Tv,
+            title: "Long Show".into(),
+            year: Some(2020),
+            external_id: Some("tvdb:999".into()),
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: std::path::PathBuf::from("/tmp"),
+            status: "wanted".into(),
+            metadata_json: json!({"tvdb_id": 999}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        let batch = sources::tmdb_tvdb::collect_tvdb_with_base(
+            &http,
+            &db,
+            "tvdb-key",
+            &format!("http://{addr}/v4"),
+            monarr_kernel::http::IpScopePolicy::AllowPrivateButBlockMetadata,
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch.sightings.len(), 1);
+        assert_eq!(
+            batch.sightings[0].episode_title.as_deref(),
+            Some("Upcoming")
+        );
+        assert_eq!(batch.sightings[0].season, Some(2));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn as53_as54_tba_keys_auto_resolve_conflicts_merge_validation_and_dry_run_curator() {
+        let db = Database::open_in_memory().unwrap();
+        let d1 = Utc.with_ymd_and_hms(2027, 3, 1, 0, 0, 0).unwrap();
+        let d2 = Utc.with_ymd_and_hms(2027, 3, 10, 0, 0, 0).unwrap();
+        let make = |source: &str, ep_title: Option<&str>, obs: DateTime<Utc>| RawSighting {
+            source: source.into(),
+            source_key: format!("{source}:tba:{}", ep_title.unwrap_or("none")),
+            kind: "tv".into(),
+            title: "Mystery Show".into(),
+            year: Some(2027),
+            tvdb_id: Some(777),
+            milestone: "episode_air".into(),
+            season: None,
+            episode: None,
+            episode_title: ep_title.map(str::to_string),
+            observed_time_utc: Some(obs),
+            ..Default::default()
+        };
+        reconcile_sightings(
+            &db,
+            vec![
+                make("src_a", Some("TBA Special A"), d1),
+                make("src_b", Some("TBA Special B"), d1),
+            ],
+            &[],
+            24,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let (evs, _) = db
+            .horizon_list_next_events(HorizonNextQuery {
+                kind: Some("tv".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            evs.len(),
+            2,
+            "distinct TBA events must not collide on s00e00"
+        );
+
+        // Conflict opens on >24h disagreement and auto-resolves when sources converge.
+        let ep_s = |source: &str, obs: DateTime<Utc>| RawSighting {
+            source: source.into(),
+            source_key: "tv:900".into(),
+            kind: "tv".into(),
+            title: "Date Shift".into(),
+            year: Some(2027),
+            tvdb_id: Some(900),
+            milestone: "episode_air".into(),
+            season: Some(1),
+            episode: Some(2),
+            observed_time_utc: Some(obs),
+            ..Default::default()
+        };
+        reconcile_sightings(
+            &db,
+            vec![ep_s("tvmaze", d1), ep_s("tvdb", d2)],
+            &[],
+            24,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.horizon_list_conflicts(Some("open"), 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        reconcile_sightings(
+            &db,
+            vec![ep_s("tvmaze", d1), ep_s("tvdb", d1)],
+            &[],
+            24,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(db
+            .horizon_list_conflicts(Some("open"), 10)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // AS-54: resolve_conflict_human rejects cross-kind or non-member merge_entities.
+        let now = Utc::now();
+        let mk_title = |id: &str, kind: &str| HorizonTitleRow {
+            id: id.into(),
+            kind: kind.into(),
+            title: id.into(),
+            normalized_title: id.into(),
+            year: Some(2027),
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            tvmaze_id: None,
+            network: None,
+            genre: None,
+            poster_url: None,
+            backdrop_url: None,
+            overview: None,
+            popularity_users: 0,
+            heat_score: 0,
+            heat_signals: json!({}),
+            show_type: None,
+            language: None,
+            rating: None,
+            series_status: None,
+            is_streaming: false,
+            air_schedule: None,
+            is_new_series: false,
+            first_seen_at: now,
+            source_added_at: None,
+            status: "upcoming".into(),
+            catalog_item_id: None,
+            curation_state: "active".into(),
+            updated_at: now,
+        };
+        db.horizon_upsert_title(&mk_title("movie:a", "movie"))
+            .await
+            .unwrap();
+        db.horizon_upsert_title(&mk_title("tv:b", "tv"))
+            .await
+            .unwrap();
+        db.horizon_upsert_conflict(&HorizonConflictRow {
+            id: "conf:merge:test".into(),
+            conflict_kind: "entity_ambiguity".into(),
+            status: "open".into(),
+            title_id: Some("movie:a".into()),
+            event_id: None,
+            summary: "test".into(),
+            observation_ids: vec![],
+            candidate_title_ids: vec!["movie:a".into(), "tv:b".into()],
+            resolution_json: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        let cfg = Arc::new(RwLock::new(MonarrConfig::default()));
+        let engine = HorizonEngine::new(cfg, db.clone()).unwrap();
+        let err_kind = engine
+            .resolve_conflict_human(
+                "conf:merge:test",
+                ResolveConflictInput {
+                    decision: "merge_entities".into(),
+                    chosen_observation_id: None,
+                    source_title_id: Some("movie:a".into()),
+                    target_title_id: Some("tv:b".into()),
+                    reasoning: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_kind, MonarrError::Policy(_)));
+
+        struct AlwaysMergeBackend;
+        #[async_trait]
+        impl curator::CuratorBackend for AlwaysMergeBackend {
+            fn backend_label(&self) -> String {
+                "stub".into()
+            }
+            async fn adjudicate(&self, _prompt: &str) -> Result<String> {
+                Ok(r#"{"decision":"keep_separate","confidence":0.99,"reasoning":"ok"}"#.into())
+            }
+        }
+        let dry_report = run_curator_pass(&db, &AlwaysMergeBackend, 0.5, 10, true)
+            .await
+            .unwrap();
+        assert_eq!(dry_report.applied, 0);
+        assert_eq!(dry_report.would_apply, 1);
     }
 }

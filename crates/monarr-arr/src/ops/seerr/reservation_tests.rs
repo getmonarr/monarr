@@ -1613,7 +1613,7 @@ async fn p08b_stale_revision_manager_override_revoke_and_reopen_claim() {
     let mgr1_id = mgr1.id.clone();
     db.with_conn(move |conn| {
         conn.execute(
-            "UPDATE users SET role = 'requester' WHERE id = ?1",
+            "UPDATE users SET role = 'requester', notify_prefs_json = '{}' WHERE id = ?1",
             params![mgr1_id],
         )
         .map_err(|e| MonarrError::Database(e.to_string()))?;

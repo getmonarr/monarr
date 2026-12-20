@@ -668,14 +668,9 @@ fn parse_comic_info(
                         });
                     }
                     if extract_identity {
-                        if let Some(field) = ComicInfoIdentityField::from_local_tag(&local) {
-                            return Err(IllustratedPageError::DecodeFailed {
-                                path: COMIC_INFO_PATH.to_string(),
-                                reason: format!(
-                                    "<{}/> must be a non-empty direct child of <ComicInfo>",
-                                    field.tag_name()
-                                ),
-                            });
+                        if let Some(_field) = ComicInfoIdentityField::from_local_tag(&local) {
+                            // Empty self-closing identity tags like `<Volume/>` or `<LanguageISO/>`
+                            // are common in real CBZ ComicInfo.xml files; treat them as absent (`None`).
                         }
                     }
                 }
@@ -702,8 +697,10 @@ fn parse_comic_info(
                             in_page_count = false;
                         } else if stack.len() == 1 {
                             if let Some((field, raw)) = active_identity_field.take() {
-                                let value = finalize_identity_field(field, &raw)?;
-                                *identity_slots.slot_mut(field) = Some(value);
+                                if !raw.trim().is_empty() {
+                                    let value = finalize_identity_field(field, &raw)?;
+                                    *identity_slots.slot_mut(field) = Some(value);
+                                }
                             }
                         }
                     }
@@ -2545,6 +2542,21 @@ mod tests {
 
     #[test]
     fn comic_info_identity_rejects_nested_duplicate_empty_and_ambiguous_spoof() {
+        for empty_ok in [
+            br#"<ComicInfo><Series/></ComicInfo>"#.as_slice(),
+            br#"<ComicInfo><Number/></ComicInfo>"#.as_slice(),
+            br#"<ComicInfo><Volume/></ComicInfo>"#.as_slice(),
+            br#"<ComicInfo><LanguageISO/></ComicInfo>"#.as_slice(),
+            br#"<ComicInfo><Series>   </Series></ComicInfo>"#.as_slice(),
+            br#"<ComicInfo><Series> &#x20; </Series></ComicInfo>"#.as_slice(),
+        ] {
+            assert_eq!(
+                comic_info_identity(empty_ok).unwrap(),
+                None,
+                "expected Ok(None) for empty identity tag {:?}",
+                String::from_utf8_lossy(empty_ok)
+            );
+        }
         for bad in [
             br#"<ComicInfo><Pages><Series>Spoof</Series></Pages></ComicInfo>"#.as_slice(),
             br#"<ComicInfo><Other><Number>1</Number></Other></ComicInfo>"#.as_slice(),
@@ -2554,12 +2566,6 @@ mod tests {
             br#"<ComicInfo><Volume>1</Volume><Volume>2</Volume></ComicInfo>"#.as_slice(),
             br#"<ComicInfo><LanguageISO>en</LanguageISO><LanguageISO>ja</LanguageISO></ComicInfo>"#
                 .as_slice(),
-            br#"<ComicInfo><Series/></ComicInfo>"#.as_slice(),
-            br#"<ComicInfo><Number/></ComicInfo>"#.as_slice(),
-            br#"<ComicInfo><Volume/></ComicInfo>"#.as_slice(),
-            br#"<ComicInfo><LanguageISO/></ComicInfo>"#.as_slice(),
-            br#"<ComicInfo><Series>   </Series></ComicInfo>"#.as_slice(),
-            br#"<ComicInfo><Series> &#x20; </Series></ComicInfo>"#.as_slice(),
             br#"<ComicInfo><Series>Foo<B>Bar</B></Series></ComicInfo>"#.as_slice(),
             br#"<ComicInfo><Series>Foo<Child/>Bar</Series></ComicInfo>"#.as_slice(),
             br#"<ComicInfo><Series>Foo<!--split-->Bar</Series></ComicInfo>"#.as_slice(),

@@ -347,6 +347,110 @@ impl Drop for ScopedStagingCookieGuard {
 
 pub type YoutubeManager = YouTubeEngine;
 
+const MAX_OAUTH_JSON_BYTES: usize = 2 * 1024 * 1024;
+const MAX_COOKIES_FILE_BYTES: usize = 1024 * 1024;
+
+fn sanitize_innertube_api_key(raw: Option<&str>) -> Option<String> {
+    let k = raw?.trim();
+    if k.is_empty()
+        || k.len() > 128
+        || !k
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(k.to_string())
+}
+
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    out: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    use tokio::io::AsyncReadExt;
+    out.clear();
+    let n = reader
+        .take((max_bytes.saturating_add(1)) as u64)
+        .read_until(b'\n', out)
+        .await?;
+    if n == 0 {
+        return Ok(0);
+    }
+    if out.len() > max_bytes && out.last() != Some(&b'\n') {
+        // Drain remainder of oversized line in bounded scratch buffer without growing `out`.
+        out.truncate(max_bytes);
+        let mut discard = [0u8; 4096];
+        loop {
+            let chunk = reader.fill_buf().await?;
+            if chunk.is_empty() {
+                break;
+            }
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                reader.consume(pos + 1);
+                break;
+            }
+            let take = chunk.len().min(discard.len());
+            discard[..take].copy_from_slice(&chunk[..take]);
+            reader.consume(take);
+        }
+    }
+    Ok(n)
+}
+
+fn compile_cached_filter_regex(pat: &str) -> std::result::Result<Regex, String> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<HashMap<String, std::result::Result<Regex, String>>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(pat) {
+            return hit.clone();
+        }
+    }
+    let compiled = regex::RegexBuilder::new(pat)
+        .size_limit(1 << 20)
+        .dfa_size_limit(1 << 20)
+        .build()
+        .map_err(|e| e.to_string());
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(pat.to_string(), compiled.clone());
+    }
+    compiled
+}
+
+fn read_cookies_file_bounded_sync(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let lmeta = std::fs::symlink_metadata(path)
+        .map_err(|e| MonarrError::Config(format!("failed inspecting cookies_file: {e}")))?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        return Err(MonarrError::Policy(
+            "configured cookies_file must be a regular file (not a symlink)".into(),
+        ));
+    }
+    if lmeta.len() > MAX_COOKIES_FILE_BYTES as u64 {
+        return Err(MonarrError::Policy(format!(
+            "configured cookies_file exceeds {MAX_COOKIES_FILE_BYTES} byte cap"
+        )));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| MonarrError::Config(format!("failed reading configured cookies_file: {e}")))?;
+    let mut buf = Vec::with_capacity((lmeta.len() as usize).min(64 * 1024));
+    file.take((MAX_COOKIES_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| MonarrError::Config(format!("failed reading configured cookies_file: {e}")))?;
+    if buf.len() > MAX_COOKIES_FILE_BYTES {
+        return Err(MonarrError::Policy(format!(
+            "configured cookies_file exceeds {MAX_COOKIES_FILE_BYTES} byte cap"
+        )));
+    }
+    String::from_utf8(buf)
+        .map_err(|_| MonarrError::Config("configured cookies_file must be valid UTF-8".into()))
+}
+
 impl YouTubeEngine {
     pub fn new(cfg: FeedsDomainConfig, db: Database, events: EventBus) -> Self {
         Self::with_vault(cfg, db, events, SecretVault::ephemeral())
@@ -616,6 +720,39 @@ impl YouTubeEngine {
     }
 
     /// Background coordinator loop run by `FeedsMediaModule`.
+    async fn collect_recycle_roots(&self) -> Vec<PathBuf> {
+        let mut roots = vec![self.cfg.read().await.root_path.clone()];
+        if let Ok(extra) = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT DISTINCT output_root FROM youtube_channels
+                         WHERE output_root IS NOT NULL AND length(trim(output_root)) > 0",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(PathBuf::from(
+                        r.map_err(|e| MonarrError::Database(e.to_string()))?,
+                    ));
+                }
+                Ok(out)
+            })
+            .await
+        {
+            for p in extra {
+                if !roots.contains(&p) {
+                    roots.push(p);
+                }
+            }
+        }
+        roots
+    }
+
     pub async fn run_loop(&self, cancel: CancellationToken) -> Result<()> {
         self.run_loop_with_retention_interval(cancel, std::time::Duration::from_secs(6 * 3600))
             .await
@@ -637,6 +774,25 @@ impl YouTubeEngine {
         }
         if let Err(err) = self.reconcile_pending_publications().await {
             warn!(error = %err, "initial YouTube publication receipt recovery failed");
+        }
+        let recycle_roots = self.collect_recycle_roots().await;
+        match super::feed_recycle::reconcile_recycle_intents(
+            &self.db,
+            FeedSource::YouTube,
+            &recycle_roots,
+        )
+        .await
+        {
+            Ok(n) if n > 0 => {
+                info!(
+                    reconciled = n,
+                    "reconciled interrupted YouTube recycle intents"
+                )
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(error = %err, "initial YouTube recycle intent reconciliation failed")
+            }
         }
 
         let (poll_secs, sync_secs) = {
@@ -1251,7 +1407,10 @@ impl YouTubeEngine {
             .send()
             .await
             .map_err(|e| {
-                MonarrError::Network(format!("youtube_tv: failed bootstrapping TV OAuth: {e}"))
+                MonarrError::Network(format!(
+                    "youtube_tv: failed bootstrapping TV OAuth: {}",
+                    monarr_kernel::http::redact_error(&e)
+                ))
             })?;
         if !resp.status().is_success() {
             return Err(MonarrError::Network(format!(
@@ -1259,10 +1418,8 @@ impl YouTubeEngine {
                 resp.status()
             )));
         }
-        let bytes = resp.bytes().await.map_err(|e| {
-            MonarrError::Network(format!("youtube_tv: failed reading TV HTML: {e}"))
-        })?;
-        let html = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_HTML_BODY_BYTES * 8)]);
+        let bytes = monarr_kernel::http::read_bounded_bytes(resp, MAX_HTML_BODY_BYTES * 8).await?;
+        let html = String::from_utf8_lossy(&bytes);
         let identity = parse_youtube_tv_oauth_identity(&html)?;
         *self.tv_oauth_cache.write().await = Some(CachedTvIdentity {
             identity: identity.clone(),
@@ -1301,13 +1458,19 @@ impl YouTubeEngine {
                 .send()
                 .await
                 .map_err(|e| {
-                    MonarrError::Network(format!("google_oauth: device code request failed: {e}"))
+                    MonarrError::Network(format!(
+                        "google_oauth: device code request failed: {}",
+                        monarr_kernel::http::redact_error(&e)
+                    ))
                 })?;
 
             let status = resp.status();
-            let mut body: Value = resp.json().await.map_err(|e| {
-                MonarrError::Network(format!("google_oauth: invalid device code JSON: {e}"))
-            })?;
+            let mut body: Value =
+                monarr_kernel::http::read_bounded_json(resp, MAX_OAUTH_JSON_BYTES)
+                    .await
+                    .map_err(|e| {
+                        MonarrError::Network(format!("google_oauth: invalid device code JSON: {e}"))
+                    })?;
             let body_error = body
                 .get("error")
                 .and_then(Value::as_str)
@@ -1347,12 +1510,18 @@ impl YouTubeEngine {
                 .send()
                 .await
                 .map_err(|e| {
-                    MonarrError::Network(format!("youtube_tv: device code request failed: {e}"))
+                    MonarrError::Network(format!(
+                        "youtube_tv: device code request failed: {}",
+                        monarr_kernel::http::redact_error(&e)
+                    ))
                 })?;
             let status = resp.status();
-            let mut body: Value = resp.json().await.map_err(|e| {
-                MonarrError::Network(format!("youtube_tv: invalid device code JSON: {e}"))
-            })?;
+            let mut body: Value =
+                monarr_kernel::http::read_bounded_json(resp, MAX_OAUTH_JSON_BYTES)
+                    .await
+                    .map_err(|e| {
+                        MonarrError::Network(format!("youtube_tv: invalid device code JSON: {e}"))
+                    })?;
             let body_error = body
                 .get("error")
                 .and_then(Value::as_str)
@@ -1423,12 +1592,17 @@ impl YouTubeEngine {
                 .send()
                 .await
                 .map_err(|e| {
-                    MonarrError::Network(format!("google_oauth: device token poll failed: {e}"))
+                    MonarrError::Network(format!(
+                        "google_oauth: device token poll failed: {}",
+                        monarr_kernel::http::redact_error(&e)
+                    ))
                 })?;
             let status = resp.status();
-            let body: Value = resp.json().await.map_err(|e| {
-                MonarrError::Network(format!("google_oauth: invalid token JSON: {e}"))
-            })?;
+            let body: Value = monarr_kernel::http::read_bounded_json(resp, MAX_OAUTH_JSON_BYTES)
+                .await
+                .map_err(|e| {
+                    MonarrError::Network(format!("google_oauth: invalid token JSON: {e}"))
+                })?;
 
             if let Some(err_resp) =
                 classify_device_poll_response(status.is_success(), &body, has_secret)
@@ -1461,12 +1635,17 @@ impl YouTubeEngine {
                 .send()
                 .await
                 .map_err(|e| {
-                    MonarrError::Network(format!("youtube_tv: device token poll failed: {e}"))
+                    MonarrError::Network(format!(
+                        "youtube_tv: device token poll failed: {}",
+                        monarr_kernel::http::redact_error(&e)
+                    ))
                 })?;
             let status = resp.status();
-            let body: Value = resp.json().await.map_err(|e| {
-                MonarrError::Network(format!("youtube_tv: invalid token JSON: {e}"))
-            })?;
+            let body: Value = monarr_kernel::http::read_bounded_json(resp, MAX_OAUTH_JSON_BYTES)
+                .await
+                .map_err(|e| {
+                    MonarrError::Network(format!("youtube_tv: invalid token JSON: {e}"))
+                })?;
             if body.get("error").and_then(Value::as_str) == Some("invalid_client") && attempt == 0 {
                 tv = self.fetch_youtube_tv_oauth_identity(true).await?;
                 continue;
@@ -1588,12 +1767,17 @@ impl YouTubeEngine {
             .send()
             .await
             .map_err(|e| {
-                MonarrError::Network(format!("google_oauth: code exchange failed: {e}"))
+                MonarrError::Network(format!(
+                    "google_oauth: code exchange failed: {}",
+                    monarr_kernel::http::redact_error(&e)
+                ))
             })?;
         let status = resp.status();
-        let body: Value = resp.json().await.map_err(|e| {
-            MonarrError::Network(format!("google_oauth: invalid token exchange JSON: {e}"))
-        })?;
+        let body: Value = monarr_kernel::http::read_bounded_json(resp, MAX_OAUTH_JSON_BYTES)
+            .await
+            .map_err(|e| {
+                MonarrError::Network(format!("google_oauth: invalid token exchange JSON: {e}"))
+            })?;
         if !status.is_success() {
             let err_code = body.get("error").and_then(Value::as_str).unwrap_or("");
             let desc = body
@@ -1654,11 +1838,11 @@ impl YouTubeEngine {
                 let path = self.cfg.read().await.cookies_file.clone();
                 match path {
                     Some(p) => (
-                        tokio::fs::read_to_string(&p).await.map_err(|e| {
-                            MonarrError::Config(format!(
-                                "failed reading configured cookies_file: {e}"
-                            ))
-                        })?,
+                        tokio::task::spawn_blocking(move || read_cookies_file_bounded_sync(&p))
+                            .await
+                            .map_err(|e| {
+                                MonarrError::Internal(format!("cookies_file read task failed: {e}"))
+                            })??,
                         false,
                     ),
                     None => {
@@ -1715,10 +1899,8 @@ impl YouTubeEngine {
             )));
         }
 
-        let bytes = resp.bytes().await.map_err(|e| {
-            MonarrError::Network(format!("youtube_cookies: failed reading response: {e}"))
-        })?;
-        let html = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_HTML_BODY_BYTES * 8)]);
+        let bytes = monarr_kernel::http::read_bounded_bytes(resp, MAX_HTML_BODY_BYTES * 8).await?;
+        let html = String::from_utf8_lossy(&bytes);
 
         let initial_json_str = extract_yt_initial_data_json(&html).ok_or_else(|| {
             MonarrError::Network(
@@ -1736,7 +1918,7 @@ impl YouTubeEngine {
 
         if let (Some(mut token), Some(api_key), Some(client_ver)) = (
             next_token.take(),
-            extract_ytcfg_str(&html, "INNERTUBE_API_KEY"),
+            sanitize_innertube_api_key(extract_ytcfg_str(&html, "INNERTUBE_API_KEY").as_deref()),
             extract_ytcfg_str(&html, "INNERTUBE_CLIENT_VERSION"),
         ) {
             let browse_base = {
@@ -1785,7 +1967,12 @@ impl YouTubeEngine {
                 if !page_resp.status().is_success() {
                     break;
                 }
-                let Ok(page_val) = page_resp.json::<Value>().await else {
+                let Ok(page_val) = monarr_kernel::http::read_bounded_json::<Value>(
+                    page_resp,
+                    MAX_OAUTH_JSON_BYTES * 4,
+                )
+                .await
+                else {
                     break;
                 };
                 let mut page_next = None;
@@ -2001,13 +2188,20 @@ impl YouTubeEngine {
             .query(&[("part", "snippet"), ("mine", "true")])
             .send()
             .await
-            .map_err(|e| MonarrError::Network(format!("youtube_api: channels.list failed: {e}")))?;
+            .map_err(|e| {
+                MonarrError::Network(format!(
+                    "youtube_api: channels.list failed: {}",
+                    monarr_kernel::http::redact_error(&e)
+                ))
+            })?;
         if !resp.status().is_success() {
             return Ok(None);
         }
-        let body: Value = resp.json().await.map_err(|e| {
-            MonarrError::Network(format!("youtube_api: invalid channels.list JSON: {e}"))
-        })?;
+        let body: Value = monarr_kernel::http::read_bounded_json(resp, MAX_OAUTH_JSON_BYTES)
+            .await
+            .map_err(|e| {
+                MonarrError::Network(format!("youtube_api: invalid channels.list JSON: {e}"))
+            })?;
         let Some(first) = body
             .get("items")
             .and_then(Value::as_array)
@@ -2060,11 +2254,11 @@ impl YouTubeEngine {
                 "https://www.youtube.com".to_string()
             }
         };
-        let url = match tv.api_key.as_deref() {
-            Some(k) if !k.is_empty() => {
+        let url = match sanitize_innertube_api_key(tv.api_key.as_deref()) {
+            Some(k) => {
                 format!("{base_host}/youtubei/v1/account/account_menu?key={k}")
             }
-            _ => format!("{base_host}/youtubei/v1/account/account_menu"),
+            None => format!("{base_host}/youtubei/v1/account/account_menu"),
         };
         let clients = [
             ("TVHTML5", tv.client_version.as_str(), YOUTUBE_TV_USER_AGENT),
@@ -2098,7 +2292,9 @@ impl YouTubeEngine {
             if !resp.status().is_success() {
                 continue;
             }
-            if let Ok(body) = resp.json::<Value>().await {
+            if let Ok(body) =
+                monarr_kernel::http::read_bounded_json::<Value>(resp, MAX_OAUTH_JSON_BYTES).await
+            {
                 if let Some(profile) = parse_tv_account_menu_profile(&body) {
                     return Ok(Some(profile));
                 }
@@ -2149,12 +2345,17 @@ impl YouTubeEngine {
                     .send()
                     .await
                     .map_err(|e| {
-                        MonarrError::Network(format!("youtube_tv: token refresh failed: {e}"))
+                        MonarrError::Network(format!(
+                            "youtube_tv: token refresh failed: {}",
+                            monarr_kernel::http::redact_error(&e)
+                        ))
                     })?;
                 let st = resp.status();
-                let b: Value = resp.json().await.map_err(|e| {
-                    MonarrError::Network(format!("youtube_tv: invalid refresh JSON: {e}"))
-                })?;
+                let b: Value = monarr_kernel::http::read_bounded_json(resp, MAX_OAUTH_JSON_BYTES)
+                    .await
+                    .map_err(|e| {
+                        MonarrError::Network(format!("youtube_tv: invalid refresh JSON: {e}"))
+                    })?;
                 if b.get("error").and_then(Value::as_str) == Some("invalid_client") && attempt == 0
                 {
                     tv = self.fetch_youtube_tv_oauth_identity(true).await?;
@@ -2198,12 +2399,17 @@ impl YouTubeEngine {
                 .send()
                 .await
                 .map_err(|e| {
-                    MonarrError::Network(format!("google_oauth: token refresh failed: {e}"))
+                    MonarrError::Network(format!(
+                        "google_oauth: token refresh failed: {}",
+                        monarr_kernel::http::redact_error(&e)
+                    ))
                 })?;
             let st = resp.status();
-            let b: Value = resp.json().await.map_err(|e| {
-                MonarrError::Network(format!("google_oauth: invalid refresh JSON: {e}"))
-            })?;
+            let b: Value = monarr_kernel::http::read_bounded_json(resp, MAX_OAUTH_JSON_BYTES)
+                .await
+                .map_err(|e| {
+                    MonarrError::Network(format!("google_oauth: invalid refresh JSON: {e}"))
+                })?;
             (st, b)
         };
 
@@ -2269,6 +2475,27 @@ impl YouTubeEngine {
         *self.tv_oauth_cache.write().await = None;
         if let Ok(mut pending) = self.pending_web_oauth.lock() {
             pending.clear();
+        }
+        // Best-effort remote token revocation before removing local vault secrets.
+        if let Ok((access_tok, refresh_tok)) = self.open_or_migrate_oauth_tokens(&acct).await {
+            let token_to_revoke = if !refresh_tok.is_empty() {
+                refresh_tok
+            } else {
+                access_tok
+            };
+            if !token_to_revoke.is_empty() {
+                let revoke_res = self
+                    .http
+                    .post("https://oauth2.googleapis.com/revoke")
+                    .timeout(std::time::Duration::from_secs(5))
+                    .form(&[("token", token_to_revoke.as_str())])
+                    .send()
+                    .await;
+                if let Err(err) = revoke_res {
+                    let safe = monarr_kernel::http::redact_error(&err);
+                    warn!(account_id = %acct.id, error = %safe, "best-effort Google OAuth revocation failed");
+                }
+            }
         }
         let vault_key = monarr_db::youtube::youtube_oauth_vault_key(&acct.id);
         let _ = self.db.delete_vault_secret(&vault_key).await;
@@ -2396,12 +2623,20 @@ impl YouTubeEngine {
                 req = req.query(&[("pageToken", pt.as_str())]);
             }
             let resp = req.send().await.map_err(|e| {
-                MonarrError::Network(format!("youtube_api: subscriptions.list failed: {e}"))
+                MonarrError::Network(format!(
+                    "youtube_api: subscriptions.list failed: {}",
+                    monarr_kernel::http::redact_error(&e)
+                ))
             })?;
             let status = resp.status();
-            let body: Value = resp.json().await.map_err(|e| {
-                MonarrError::Network(format!("youtube_api: invalid subscriptions.list JSON: {e}"))
-            })?;
+            let body: Value =
+                monarr_kernel::http::read_bounded_json(resp, MAX_OAUTH_JSON_BYTES * 4)
+                    .await
+                    .map_err(|e| {
+                        MonarrError::Network(format!(
+                            "youtube_api: invalid subscriptions.list JSON: {e}"
+                        ))
+                    })?;
             if !status.is_success() {
                 return Err(MonarrError::Network(format!(
                     "youtube_api: subscriptions.list returned {status}"
@@ -2426,9 +2661,9 @@ impl YouTubeEngine {
         access_token: &str,
     ) -> Result<Vec<OAuthSubscriptionInput>> {
         let tv = self.fetch_youtube_tv_oauth_identity(false).await?;
-        let key_suffix = match tv.api_key.as_deref() {
-            Some(k) if !k.is_empty() => format!("?key={k}"),
-            _ => String::new(),
+        let key_suffix = match sanitize_innertube_api_key(tv.api_key.as_deref()) {
+            Some(k) => format!("?key={k}"),
+            None => String::new(),
         };
         let base_host = {
             #[cfg(test)]
@@ -2526,7 +2761,10 @@ impl YouTubeEngine {
                     }
                 };
                 let status = resp.status();
-                let Ok(body) = resp.json::<Value>().await else {
+                let Ok(body) =
+                    monarr_kernel::http::read_bounded_json::<Value>(resp, MAX_OAUTH_JSON_BYTES * 4)
+                        .await
+                else {
                     last_error = Some("youtube_tv: invalid InnerTube JSON response".into());
                     break;
                 };
@@ -2542,7 +2780,20 @@ impl YouTubeEngine {
                 let before = subs.len();
                 let mut next_token = None;
                 collect_channel_renderers(&body, &mut subs, &mut seen, &mut next_token);
-                if body.get("error").is_some() || subs.len() == before {
+                if body.get("error").is_some() {
+                    last_error =
+                        Some("youtube_tv: missing or unrecognized subscription page".into());
+                    break;
+                }
+                if subs.len() == before {
+                    // Valid empty FEchannels response represents a signed-in account with 0 subscriptions.
+                    if browse_id == Some("FEchannels")
+                        && subs.is_empty()
+                        && next_token.is_none()
+                        && body.get("contents").is_some()
+                    {
+                        return Ok(Vec::new());
+                    }
                     last_error =
                         Some("youtube_tv: missing or unrecognized subscription page".into());
                     break;
@@ -3754,6 +4005,12 @@ impl YouTubeEngine {
                 if let Ok(mut guard) = self.active_downloads.lock() {
                     guard.insert(video_id.clone());
                 }
+                let _active_guard = YouTubeActiveDownloadGuard {
+                    active_tokens: Arc::clone(&self.active_download_tokens),
+                    active_downloads: Arc::clone(&self.active_downloads),
+                    active_progress: Arc::clone(&self.active_progress),
+                    video_id: video_id.clone(),
+                };
 
                 let cancel = self
                     .run_cancel
@@ -3815,12 +4072,7 @@ impl YouTubeEngine {
                     Err(native_err) => Err(native_err),
                 };
 
-                if let Ok(mut guard) = self.active_downloads.lock() {
-                    guard.remove(&video_id);
-                }
-                if let Ok(mut guard) = self.active_progress.lock() {
-                    guard.remove(&video_id);
-                }
+                drop(_active_guard);
                 drop(permit);
 
                 let printed_meta = match stream_res {
@@ -4114,7 +4366,9 @@ impl YouTubeEngine {
 
         let sidecar_item_id = item.id.clone();
         let sidecar_mf_id = media_file_id.clone();
-        let sidecars_for_tx = published_sidecars;
+        let sidecars_for_tx = published_sidecars.clone();
+        let cutoff_node_id = updated_node.as_ref().map(|n| n.id.clone());
+        let is_youtube_item_id = item.id.clone();
         let policy_rev = youtube_policy_revision(spec);
         let required_jobs = build_youtube_postprocess_v2_jobs(
             &item.id,
@@ -4127,7 +4381,8 @@ impl YouTubeEngine {
             now,
         );
         let claim = self.db.scoped_claim();
-        self.db
+        if let Err(err) = self
+            .db
             .commit_youtube_occurrence_publication_bundle(
                 &durable_pub.key,
                 &durable_pub.pending,
@@ -4138,6 +4393,22 @@ impl YouTubeEngine {
                 &required_jobs,
                 claim.as_ref(),
                 move |conn| {
+                    // AS-75 / YT-09: persist is_youtube and cutoff_met atomically in the same TX
+                    // alongside commit_youtube_occurrence_publication_bundle (pending monarr-db SQL update).
+                    conn.execute(
+                        "UPDATE catalog_items
+                         SET metadata_json = json_set(COALESCE(NULLIF(metadata_json, ''), '{}'), '$.is_youtube', json('true'))
+                         WHERE id = ?1",
+                        params![is_youtube_item_id],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    if let Some(ref nid) = cutoff_node_id {
+                        conn.execute(
+                            "UPDATE catalog_nodes SET cutoff_met = 1 WHERE id = ?1",
+                            params![nid],
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    }
                     if !sidecars_for_tx.is_empty() {
                         sidecar_publication::persist_published_sidecars_tx(
                             conn,
@@ -4149,7 +4420,11 @@ impl YouTubeEngine {
                     Ok(())
                 },
             )
-            .await?;
+            .await
+        {
+            sidecar_publication::rollback_published_sidecars(&published_sidecars).await;
+            return Err(err);
+        }
 
         durable_pub.finish().await?;
 
@@ -4203,7 +4478,7 @@ impl YouTubeEngine {
         &self,
         video_id: &str,
         action: &str,
-        authorize_commit: F,
+        mut authorize_commit: F,
     ) -> Result<Value>
     where
         F: FnMut() -> Fut,
@@ -4265,6 +4540,7 @@ impl YouTubeEngine {
                     .await?;
             }
             "delete_file" => {
+                authorize_commit().await?;
                 if self
                     .active_downloads
                     .lock()
@@ -4330,12 +4606,14 @@ impl YouTubeEngine {
     }
 
     pub async fn process_queue_batch(&self, max_items: usize) -> Result<Value> {
+        let clamped_max = max_items.clamp(1, 50);
         let mut processed = 0usize;
         let mut succeeded = 0usize;
         let mut failed = 0usize;
         let mut skipped = 0usize;
+        let mut join_set = tokio::task::JoinSet::new();
 
-        for _ in 0..max_items.max(1) {
+        for _ in 0..clamped_max {
             if !self.check_parallel_download_budget() {
                 debug!("skipping youtube download dequeue due to container memory budget");
                 break;
@@ -4353,23 +4631,41 @@ impl YouTubeEngine {
             if let Ok(mut guard) = self.active_downloads.lock() {
                 guard.insert(vid.clone());
             }
+            let engine = self.clone();
+            join_set.spawn(async move {
+                let _permit = permit;
+                let _active_guard = YouTubeActiveDownloadGuard {
+                    active_tokens: Arc::clone(&engine.active_download_tokens),
+                    active_downloads: Arc::clone(&engine.active_downloads),
+                    active_progress: Arc::clone(&engine.active_progress),
+                    video_id: vid.clone(),
+                };
+                let res = engine.download_single_video(&video).await;
+                (vid, res)
+            });
 
-            let res = self.download_single_video(&video).await;
-
-            if let Ok(mut guard) = self.active_downloads.lock() {
-                guard.remove(&vid);
+            let sleep_secs = self.cfg.read().await.sleep_between_downloads_secs;
+            if sleep_secs > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(sleep_secs.min(30))).await;
             }
-            if let Ok(mut guard) = self.active_progress.lock() {
-                guard.remove(&vid);
-            }
-            drop(permit);
+        }
 
+        while let Some(joined) = join_set.join_next().await {
+            let (vid, res) = match joined {
+                Ok(pair) => pair,
+                Err(e) => {
+                    failed += 1;
+                    warn!(error = %e, "youtube download worker panicked or cancelled");
+                    continue;
+                }
+            };
             match res {
                 Ok(DownloadOutcome::Downloaded) => succeeded += 1,
                 Ok(DownloadOutcome::Skipped) => skipped += 1,
                 Err(e) => {
                     failed += 1;
-                    warn!(video_id = %vid, error = %e, "yt-dlp download failed");
+                    let safe_err = monarr_core::redact_embedded_urls(&e.to_string());
+                    warn!(video_id = %vid, error = %safe_err, "yt-dlp download failed");
                     if self
                         .db
                         .get_youtube_video(&vid)
@@ -4378,17 +4674,9 @@ impl YouTubeEngine {
                         .flatten()
                         .is_some_and(|row| row.status == "downloading")
                     {
-                        let _ = self
-                            .db
-                            .mark_youtube_video_failed(&vid, &e.to_string())
-                            .await;
+                        let _ = self.db.mark_youtube_video_failed(&vid, &safe_err).await;
                     }
                 }
-            }
-
-            let sleep_secs = self.cfg.read().await.sleep_between_downloads_secs;
-            if sleep_secs > 0 {
-                tokio::time::sleep(std::time::Duration::from_secs(sleep_secs.min(30))).await;
             }
         }
 
@@ -4767,14 +5055,24 @@ impl YouTubeEngine {
         };
 
         if dl_cancel.is_cancelled() {
-            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            if !publication::has_pending_staging(&self.db, &staging_dir)
+                .await
+                .unwrap_or(true)
+            {
+                let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            }
             return Err(MonarrError::Policy(
                 "youtube video download cancelled before publication".into(),
             ));
         }
         if let Some(ref cid) = video.channel_id {
             if self.db.get_youtube_channel(cid).await?.is_none() {
-                let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+                if !publication::has_pending_staging(&self.db, &staging_dir)
+                    .await
+                    .unwrap_or(true)
+                {
+                    let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+                }
                 return Err(MonarrError::Policy(
                     "youtube channel deleted before publication".into(),
                 ));
@@ -4784,7 +5082,12 @@ impl YouTubeEngine {
             self.db.get_youtube_video(&video.video_id).await?,
             Some(ref cur) if cur.status == "downloading"
         ) {
-            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            if !publication::has_pending_staging(&self.db, &staging_dir)
+                .await
+                .unwrap_or(true)
+            {
+                let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            }
             return Err(MonarrError::Policy(
                 "youtube video revoked or skipped before publication".into(),
             ));
@@ -4825,7 +5128,13 @@ impl YouTubeEngine {
             Vec::new()
         };
 
-        let verified_identity = durable_pub.publish().await?;
+        let verified_identity = match durable_pub.publish().await {
+            Ok(id) => id,
+            Err(err) => {
+                sidecar_publication::rollback_published_sidecars(&published_sidecars).await;
+                return Err(err);
+            }
+        };
         let file_size = verified_identity.size_bytes;
         let (dev, ino) = (verified_identity.dev, verified_identity.ino);
 
@@ -4836,6 +5145,7 @@ impl YouTubeEngine {
                 .unwrap_or("_AdHoc"),
         ));
 
+        let mut created_nfos: Vec<PathBuf> = Vec::new();
         if spec.write_nfo {
             if let Some(ref ch) = channel {
                 let tvshow_nfo = channel_dir.join("tvshow.nfo");
@@ -4845,7 +5155,12 @@ impl YouTubeEngine {
                     ch.description.as_deref(),
                     spec.download_artwork,
                 );
-                let _ = publication::write_nfo_if_missing(&tvshow_nfo, &xml).await;
+                if matches!(
+                    publication::write_nfo_if_missing_tracked(&tvshow_nfo, &xml).await,
+                    Ok(true)
+                ) {
+                    created_nfos.push(tvshow_nfo);
+                }
             }
             let ep_nfo = dest_path.with_extension("nfo");
             let xml = presets::render_episode_nfo_detailed(
@@ -4857,7 +5172,12 @@ impl YouTubeEngine {
                 resolved_desc.as_deref(),
                 None,
             );
-            let _ = publication::write_nfo_if_missing(&ep_nfo, &xml).await;
+            if matches!(
+                publication::write_nfo_if_missing_tracked(&ep_nfo, &xml).await,
+                Ok(true)
+            ) {
+                created_nfos.push(ep_nfo);
+            }
         }
 
         let vcodec = printed_meta.as_ref().and_then(|m| m.vcodec.clone());
@@ -4894,7 +5214,7 @@ impl YouTubeEngine {
             at: now,
         };
 
-        let sidecars_for_tx = published_sidecars;
+        let sidecars_for_tx = published_sidecars.clone();
         let tx_catalog_item_id = catalog_item_id.clone();
         let tx_media_file_id = media_file_id.clone();
         let tx_video_id = video.video_id.clone();
@@ -4941,7 +5261,9 @@ impl YouTubeEngine {
             .await?;
         let claim = self.db.scoped_claim();
 
-        self.db
+        let sidecars_for_rollback = published_sidecars.clone();
+        if let Err(err) = self
+            .db
             .commit_youtube_occurrence_publication_bundle(
                 &durable_pub.key,
                 &durable_pub.pending,
@@ -4988,7 +5310,14 @@ impl YouTubeEngine {
                     Ok(())
                 },
             )
-            .await?;
+            .await
+        {
+            sidecar_publication::rollback_published_sidecars(&sidecars_for_rollback).await;
+            for nfo in created_nfos {
+                let _ = tokio::fs::remove_file(nfo).await;
+            }
+            return Err(err);
+        }
 
         if let Some(summary) = mediainfo_summary {
             let mtime_unix = std::fs::metadata(&dest_path)
@@ -5029,15 +5358,27 @@ impl YouTubeEngine {
     async fn materialize_cookies_in_staging(&self, staging_dir: &Path) -> Option<PathBuf> {
         let raw = self.load_vault_cookies_txt().await?;
         let path = staging_dir.join("cookies.txt");
-        if tokio::fs::write(&path, raw.as_bytes()).await.is_err() {
-            return None;
+        let path_owned = path.clone();
+        let written = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            use std::io::Write;
+            let _ = std::fs::remove_file(&path_owned);
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&path_owned)?;
+            f.write_all(raw.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })
+        .await;
+        match written {
+            Ok(Ok(())) => Some(path),
+            _ => None,
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).await;
-        }
-        Some(path)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5130,6 +5471,9 @@ impl YouTubeEngine {
         let meta =
             youtube_native_extractor::fetch_player_info(&self.http, &video.webpage_url).await?;
 
+        if spec.skip_shorts && video.is_short {
+            return Ok(None);
+        }
         let dur_u32 = meta.duration_secs.and_then(|d| u32::try_from(d).ok());
         if let Some(d) = dur_u32 {
             if let Some(min_d) = spec.min_duration_secs {
@@ -5280,11 +5624,14 @@ impl YouTubeEngine {
                     width: vfmt.width,
                     height: vfmt.height,
                     fps: vfmt.fps.map(|f| f as f64),
-                    tbr_kbps: None,
+                    tbr_kbps: (vfmt.bitrate > 0).then_some(vfmt.bitrate as f64 / 1000.0),
+                    audio_bitrate_bps: (afmt.bitrate > 0).then_some(afmt.bitrate),
                     asr_hz: None,
-                    audio_channels: None,
+                    audio_channels: afmt.audio_channels,
                     language: None,
                     upload_date: meta.upload_date,
+                    probe_source: Some("native_innertube".to_string()),
+                    dynamic_range: None,
                 }))
             }
             youtube_native_extractor::SelectedStreams::Progressive { stream, user_agent } => {
@@ -5330,11 +5677,14 @@ impl YouTubeEngine {
                     width: stream.width,
                     height: stream.height,
                     fps: stream.fps.map(|f| f as f64),
-                    tbr_kbps: None,
+                    tbr_kbps: (stream.bitrate > 0).then_some(stream.bitrate as f64 / 1000.0),
+                    audio_bitrate_bps: None,
                     asr_hz: None,
-                    audio_channels: None,
+                    audio_channels: stream.audio_channels,
                     language: None,
                     upload_date: meta.upload_date,
+                    probe_source: Some("native_innertube".to_string()),
+                    dynamic_range: None,
                 }))
             }
             youtube_native_extractor::SelectedStreams::AudioOnly { audio, user_agent } => {
@@ -5392,10 +5742,13 @@ impl YouTubeEngine {
                     height: None,
                     fps: None,
                     tbr_kbps: None,
+                    audio_bitrate_bps: (audio.bitrate > 0).then_some(audio.bitrate),
                     asr_hz: None,
-                    audio_channels: None,
+                    audio_channels: audio.audio_channels,
                     language: None,
                     upload_date: meta.upload_date,
+                    probe_source: Some("native_innertube".to_string()),
+                    dynamic_range: None,
                 }))
             }
         }
@@ -5457,7 +5810,9 @@ impl YouTubeEngine {
             let mut reader = BufReader::new(stderr);
             let mut buf = Vec::new();
             let mut total_bytes = 0usize;
-            while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
+            while let Ok(n) =
+                read_bounded_line(&mut reader, MAX_YTDLP_STDOUT_LINE_BYTES, &mut buf).await
+            {
                 if n == 0 {
                     break;
                 }
@@ -5495,7 +5850,9 @@ impl YouTubeEngine {
             let mut last_stage = String::from("starting");
             let mut last_emit = Instant::now() - Duration::from_secs(2);
 
-            while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
+            while let Ok(n) =
+                read_bounded_line(&mut reader, MAX_YTDLP_STDOUT_LINE_BYTES, &mut buf).await
+            {
                 if n == 0 {
                     break;
                 }
@@ -5697,35 +6054,49 @@ impl YouTubeEngine {
             .await?;
         let cfg = self.cfg.read().await.clone();
         let mut recovered = 0usize;
-        for (_key, val) in pending {
-            let video_id = val
+        let mut failures: Vec<String> = Vec::new();
+        for (key, val) in pending {
+            let Some(video_id) = val
                 .get("video_id")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| MonarrError::Policy("corrupt youtube receipt video_id".into()))?
-                .to_string();
-            let owner = val
+                .map(ToOwned::to_owned)
+            else {
+                warn!(key = %key, "skipping corrupt youtube receipt missing video_id");
+                failures.push(format!("{key}: missing video_id"));
+                continue;
+            };
+            let Some(owner) = val
                 .get("owner")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| MonarrError::Policy("corrupt youtube receipt owner".into()))?
-                .to_string();
+                .map(ToOwned::to_owned)
+            else {
+                warn!(key = %key, "skipping corrupt youtube receipt missing owner");
+                failures.push(format!("{key}: missing owner"));
+                continue;
+            };
             let node_id = val
                 .get("node_id")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
-            let source_path = val
+            let Some(source_path) = val
                 .get("video")
                 .and_then(|v| v.get("source"))
                 .and_then(Value::as_str)
                 .map(PathBuf::from)
-                .ok_or_else(|| MonarrError::Policy("corrupt youtube receipt source".into()))?;
-            let staging_dir = source_path
-                .parent()
-                .map(Path::to_path_buf)
-                .ok_or_else(|| MonarrError::Policy("corrupt youtube receipt staging_dir".into()))?;
+            else {
+                warn!(key = %key, "skipping corrupt youtube receipt missing source");
+                failures.push(format!("{key}: missing source"));
+                continue;
+            };
+            let Some(staging_dir) = source_path.parent().map(Path::to_path_buf) else {
+                warn!(key = %key, "skipping corrupt youtube receipt missing staging_dir");
+                failures.push(format!("{key}: missing staging_dir"));
+                continue;
+            };
             let dest_root = staging_dir
                 .parent()
                 .filter(|p| p.file_name().and_then(|s| s.to_str()) == Some(".staging"))
@@ -5733,7 +6104,7 @@ impl YouTubeEngine {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| cfg.root_path.clone());
 
-            match publication::recover_staging(
+            let recovery = match publication::recover_staging(
                 &self.db,
                 &video_id,
                 Some(&owner),
@@ -5741,12 +6112,24 @@ impl YouTubeEngine {
                 &staging_dir,
                 &dest_root,
             )
-            .await?
+            .await
             {
+                Ok(r) => r,
+                Err(e) => {
+                    let safe_err = monarr_core::redact_embedded_urls(&e.to_string());
+                    warn!(key = %key, video_id = %video_id, error = %safe_err, "failed recovering youtube publication receipt; continuing");
+                    failures.push(format!("{key}: {safe_err}"));
+                    continue;
+                }
+            };
+            match recovery {
                 publication::Recovery::Committed { .. } => {
                     recovered += 1;
                 }
-                publication::Recovery::Pending { .. } => {
+                publication::Recovery::Pending {
+                    source,
+                    destination,
+                } => {
                     if let Some(mut video) = self.db.get_youtube_video(&video_id).await? {
                         if matches!(video.status.as_str(), "queued" | "downloading") {
                             if video.status == "queued" {
@@ -5764,13 +6147,59 @@ impl YouTubeEngine {
                                     .await?;
                                 video.status = "downloading".into();
                             }
-                            self.download_single_video(&video).await?;
+                            if let Err(e) = self.download_single_video(&video).await {
+                                let safe_err = monarr_core::redact_embedded_urls(&e.to_string());
+                                warn!(key = %key, video_id = %video_id, error = %safe_err, "failed replaying youtube channel receipt");
+                                failures.push(format!("{key}: {safe_err}"));
+                            } else {
+                                recovered += 1;
+                            }
+                        }
+                    } else if let Ok(Some(item)) = self.db.get_catalog_item(&owner).await {
+                        // AS-77: reconcile pending grab_wanted_video receipts that have no youtube_videos row.
+                        let target_node = if let Some(ref nid) = node_id {
+                            self.db
+                                .list_catalog_nodes(&item.id)
+                                .await
+                                .ok()
+                                .and_then(|nodes| nodes.into_iter().find(|n| n.id == *nid))
+                        } else {
+                            None
+                        };
+                        let spec = self.resolve_effective_spec(&cfg, None).await;
+                        let quality_label = spec.quality.clone();
+                        if let Err(e) = self
+                            .finalize_wanted_download_with_spec_and_dest(
+                                item,
+                                target_node,
+                                &video_id,
+                                &source,
+                                None,
+                                &quality_label,
+                                Some(&staging_dir),
+                                &spec,
+                                Some(&destination),
+                            )
+                            .await
+                        {
+                            let safe_err = monarr_core::redact_embedded_urls(&e.to_string());
+                            warn!(key = %key, video_id = %video_id, error = %safe_err, "failed replaying wanted youtube receipt");
+                            failures.push(format!("{key}: {safe_err}"));
+                        } else {
+                            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
                             recovered += 1;
                         }
                     }
                 }
                 publication::Recovery::Fresh => {}
             }
+        }
+        if !failures.is_empty() {
+            return Err(MonarrError::Storage(format!(
+                "youtube publication reconciliation failed for {} receipt(s) after recovering {recovered}: {}",
+                failures.len(),
+                failures.join("; ")
+            )));
         }
         Ok(recovered)
     }
@@ -6400,10 +6829,13 @@ struct PrintedYtDlpMeta {
     height: Option<u32>,
     fps: Option<f64>,
     tbr_kbps: Option<f64>,
+    audio_bitrate_bps: Option<u64>,
     asr_hz: Option<u32>,
     audio_channels: Option<u32>,
     language: Option<String>,
     upload_date: Option<DateTime<Utc>>,
+    probe_source: Option<String>,
+    dynamic_range: Option<String>,
 }
 
 impl PrintedYtDlpMeta {
@@ -6446,20 +6878,23 @@ impl PrintedYtDlpMeta {
             video_bit_depth: None,
             video_fps: self.fps,
             video_bitrate_bps: self.tbr_kbps.map(|k| (k * 1000.0).round() as u64),
-            video_dynamic_range: Some("SDR".to_string()),
-            video_dynamic_range_type: Some("SDR".to_string()),
+            video_dynamic_range: self.dynamic_range.clone(),
+            video_dynamic_range_type: self.dynamic_range.clone(),
             audio_codec: self.acodec.clone().filter(|s| s != "none"),
             audio_channels: ch_fmt,
             audio_channels_raw: self.audio_channels,
             audio_atmos: false,
             audio_dts_x: false,
-            audio_bitrate_bps: None,
+            audio_bitrate_bps: self.audio_bitrate_bps,
             audio_sample_rate_hz: self.asr_hz,
             audio_languages: self.language.iter().cloned().collect(),
             audio_tracks,
             subtitle_languages: Vec::new(),
             subtitle_tracks: Vec::new(),
-            probe_source: "yt_dlp".to_string(),
+            probe_source: self
+                .probe_source
+                .clone()
+                .unwrap_or_else(|| "yt_dlp".to_string()),
         })
     }
 }
@@ -8100,20 +8535,26 @@ pub fn evaluate_channel_filters(
     if let Some(ref inc) = channel.title_include_regex {
         let pat = inc.trim();
         if !pat.is_empty() {
-            if let Ok(re) = Regex::new(pat) {
-                if !re.is_match(&entry.title) {
-                    return Err("include_regex_mismatch".to_string());
+            match compile_cached_filter_regex(pat) {
+                Ok(re) => {
+                    if !re.is_match(&entry.title) {
+                        return Err("include_regex_mismatch".to_string());
+                    }
                 }
+                Err(_) => return Err("invalid_include_regex".to_string()),
             }
         }
     }
     if let Some(ref exc) = channel.title_exclude_regex {
         let pat = exc.trim();
         if !pat.is_empty() {
-            if let Ok(re) = Regex::new(pat) {
-                if re.is_match(&entry.title) {
-                    return Err("exclude_regex_matched".to_string());
+            match compile_cached_filter_regex(pat) {
+                Ok(re) => {
+                    if re.is_match(&entry.title) {
+                        return Err("exclude_regex_matched".to_string());
+                    }
                 }
+                Err(_) => return Err("invalid_exclude_regex".to_string()),
             }
         }
     }
@@ -8342,6 +8783,11 @@ fn parse_monarr_meta_line(raw: &str) -> Option<PrintedYtDlpMeta> {
             .and_then(|n| u32::try_from(n).ok()),
         fps: v.get("fps").and_then(Value::as_f64),
         tbr_kbps: v.get("tbr").and_then(Value::as_f64),
+        audio_bitrate_bps: v
+            .get("abr")
+            .and_then(Value::as_f64)
+            .filter(|k| *k > 0.0)
+            .map(|k| (k * 1000.0).round() as u64),
         asr_hz: v
             .get("asr")
             .and_then(Value::as_u64)
@@ -8356,6 +8802,12 @@ fn parse_monarr_meta_line(raw: &str) -> Option<PrintedYtDlpMeta> {
             .filter(|s| !s.is_empty() && *s != "NA")
             .map(str::to_string),
         upload_date,
+        probe_source: Some("yt_dlp".to_string()),
+        dynamic_range: v
+            .get("dynamic_range")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && *s != "NA")
+            .map(str::to_string),
     })
 }
 
@@ -9693,7 +10145,6 @@ pub mod presets {
             "--cookies",
         ];
         const BOOLEAN_FLAGS: &[&str] = &[
-            "--no-check-certificate",
             "--geo-bypass",
             "--force-ipv4",
             "--force-ipv6",
@@ -18437,5 +18888,150 @@ echo 'MONARR_META|{"title":"Foreign Video","id":"vidForCh001","duration":60.0,"u
             .await
             .is_err());
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn as77_as80_as81_corrupt_receipt_isolated_no_check_cert_banned_and_delete_auth() {
+        assert!(presets::validate_extra_yt_dlp_args(&["--no-check-certificate".into()]).is_err());
+        assert!(sanitize_innertube_api_key(Some("AIzaSyABC_123-xyz")).is_some());
+        assert!(sanitize_innertube_api_key(Some("bad&host=evil.com")).is_none());
+
+        let db = Database::open_in_memory().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = FeedsDomainConfig {
+            root_path: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        let engine = YouTubeEngine::new(cfg, db.clone(), EventBus::default());
+
+        // AS-77: corrupt receipt is isolated (remaining receipts still run) and does not block has_pending_staging.
+        db.set_kv("publication.youtube.v1.badkey", &json!({ "broken": true }))
+            .await
+            .unwrap();
+        assert!(engine.reconcile_pending_publications().await.is_err());
+        assert!(!publication::has_pending_staging(&db, tmp.path())
+            .await
+            .unwrap());
+
+        // AS-81: failing authorize_commit blocks delete_file without recycling.
+        let vpath = tmp.path().join("v.mp4");
+        std::fs::write(&vpath, b"video").unwrap();
+        let now = Utc::now().to_rfc3339();
+        let p_str = vpath.to_string_lossy().into_owned();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO youtube_videos(video_id, title, webpage_url, status, file_path, created_at, updated_at)
+                 VALUES ('vidAuth0001', 'Test', 'https://www.youtube.com/watch?v=vidAuth0001', 'downloaded', ?1, ?2, ?2)",
+                params![p_str, now],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let res = engine
+            .video_action_with_auth("vidAuth0001", "delete_file", || {
+                std::future::ready(Err(MonarrError::Policy("denied".into())))
+            })
+            .await;
+        assert!(matches!(res, Err(MonarrError::Policy(_))));
+        assert!(vpath.exists());
+
+        // AS-78: RAII guard drops entry cleanly.
+        {
+            let mut set = engine.active_downloads.lock().unwrap();
+            set.insert("guard000001".into());
+        }
+        {
+            let _g = YouTubeActiveDownloadGuard {
+                active_tokens: Arc::clone(&engine.active_download_tokens),
+                active_downloads: Arc::clone(&engine.active_downloads),
+                active_progress: Arc::clone(&engine.active_progress),
+                video_id: "guard000001".into(),
+            };
+        }
+        assert!(!engine
+            .active_downloads
+            .lock()
+            .unwrap()
+            .contains("guard000001"));
+    }
+
+    #[tokio::test]
+    async fn as25_read_bounded_line_caps_and_drains_oversized_line() {
+        let mut data = vec![b'A'; 10_000];
+        data.push(b'\n');
+        data.extend_from_slice(b"next-line\n");
+        let mut reader = BufReader::new(std::io::Cursor::new(data));
+        let mut buf = Vec::new();
+        let _ = read_bounded_line(&mut reader, 64, &mut buf).await.unwrap();
+        assert_eq!(buf.len(), 64);
+        let _ = read_bounded_line(&mut reader, 64, &mut buf).await.unwrap();
+        assert_eq!(buf, b"next-line\n");
+    }
+
+    #[test]
+    fn as117_invalid_channel_filter_regex_fails_closed() {
+        let now = Utc::now();
+        let ch = YouTubeChannelRow {
+            channel_id: "UC1234567890123456789012".into(),
+            account_id: None,
+            source: "oauth_subscription".into(),
+            title: "Test".into(),
+            handle: None,
+            channel_url: "https://www.youtube.com/channel/UC1234567890123456789012".into(),
+            thumbnail_url: None,
+            description: None,
+            subscribed_at: None,
+            download_enabled: true,
+            still_subscribed: true,
+            catalog_item_id: None,
+            quality_override: None,
+            container_override: None,
+            root_path_override: None,
+            skip_shorts: Some(true),
+            min_duration_secs: None,
+            max_duration_secs: None,
+            title_include_regex: Some("[unclosed".into()),
+            title_exclude_regex: None,
+            retention_days: None,
+            max_videos_keep: None,
+            download_after: None,
+            last_polled_at: None,
+            last_video_published_at: None,
+            last_error: None,
+            downloaded_count: 0,
+            queued_count: 0,
+            created_at: now,
+            updated_at: now,
+            preset_id: None,
+            source_kind: "channel".into(),
+            playlist_id: None,
+            playlist_url: None,
+            video_codec_override: None,
+            audio_format_override: None,
+            folder_template_override: None,
+            season_folder_template_override: None,
+            filename_template_override: None,
+            episode_numbering_mode: None,
+            download_artwork: None,
+            fanart_url: None,
+            plex_section_key: None,
+            custom_format_selector: None,
+            bucket_id: None,
+        };
+        let entry = YouTubeAtomEntry {
+            video_id: "abcdefghijk".into(),
+            title: "Hello".into(),
+            url: "https://www.youtube.com/watch?v=abcdefghijk".into(),
+            published_at: None,
+            thumbnail_url: None,
+            description: None,
+            is_short: false,
+        };
+        assert_eq!(
+            evaluate_channel_filters(&FeedsDomainConfig::default(), &ch, &entry, false),
+            Err("invalid_include_regex".to_string())
+        );
     }
 }

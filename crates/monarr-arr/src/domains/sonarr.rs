@@ -114,21 +114,21 @@ pub enum NewItemMonitorType {
 /// Typed Sonarr series metadata stored inside `CatalogItem.metadata_json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SonarrSeriesMeta {
-    #[serde(default)]
+    #[serde(default, alias = "tvdbId")]
     pub tvdb_id: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "imdbId")]
     pub imdb_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "tmdbId")]
     pub tmdb_id: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "tvmazeId")]
     pub tvmaze_id: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "seriesType")]
     pub series_type: SeriesType,
-    #[serde(default)]
+    #[serde(default, alias = "seriesStatus")]
     pub series_status: SeriesStatus,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", alias = "seasonFolder")]
     pub season_folder: bool,
-    #[serde(default)]
+    #[serde(default, alias = "useSceneNumbering")]
     pub use_scene_numbering: bool,
     #[serde(default)]
     pub runtime: u32,
@@ -138,16 +138,18 @@ pub struct SonarrSeriesMeta {
     pub certification: Option<String>,
     #[serde(default)]
     pub overview: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "posterUrl")]
     pub poster_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "fanartUrl")]
     pub fanart_url: Option<String>,
     #[serde(default)]
     pub genres: Vec<String>,
-    #[serde(default)]
+    #[serde(default, alias = "monitorNewItems")]
     pub monitor_new_items: NewItemMonitorType,
-    #[serde(default)]
+    #[serde(default, alias = "monitorSpecials")]
     pub monitor_specials: bool,
+    #[serde(default, alias = "originalLanguage")]
+    pub original_language: Option<monarr_scoring::Language>,
 }
 
 fn default_true() -> bool {
@@ -156,20 +158,88 @@ fn default_true() -> bool {
 
 impl SonarrSeriesMeta {
     pub fn from_catalog_item(item: &CatalogItem) -> Self {
+        let obj = item.metadata_json.as_object();
         let mut meta =
-            serde_json::from_value::<Self>(item.metadata_json.clone()).unwrap_or_default();
+            serde_json::from_value::<Self>(item.metadata_json.clone()).unwrap_or_else(|_| {
+                let mut m = Self {
+                    season_folder: true,
+                    ..Default::default()
+                };
+                if let Some(map) = obj {
+                    m.tvdb_id = map
+                        .get("tvdb_id")
+                        .or_else(|| map.get("tvdbId"))
+                        .and_then(|v| v.as_u64());
+                    m.tmdb_id = map
+                        .get("tmdb_id")
+                        .or_else(|| map.get("tmdbId"))
+                        .and_then(|v| v.as_u64());
+                    m.tvmaze_id = map
+                        .get("tvmaze_id")
+                        .or_else(|| map.get("tvmazeId"))
+                        .and_then(|v| v.as_u64());
+                    m.imdb_id = map
+                        .get("imdb_id")
+                        .or_else(|| map.get("imdbId"))
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned);
+                    m.season_folder = map
+                        .get("season_folder")
+                        .or_else(|| map.get("seasonFolder"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    m.use_scene_numbering = map
+                        .get("use_scene_numbering")
+                        .or_else(|| map.get("useSceneNumbering"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    m.monitor_specials = map
+                        .get("monitor_specials")
+                        .or_else(|| map.get("monitorSpecials"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    m.network = map
+                        .get("network")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned);
+                    m.certification = map
+                        .get("certification")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned);
+                    m.overview = map
+                        .get("overview")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned);
+                    m.original_language = map
+                        .get("original_language")
+                        .or_else(|| map.get("originalLanguage"))
+                        .and_then(|v| v.as_str())
+                        .map(monarr_scoring::Language::from_name);
+                }
+                m
+            });
         if meta.series_type == SeriesType::Standard {
-            if let Some(st) = item
-                .metadata_json
-                .get("seriesType")
+            if let Some(st) = obj
+                .and_then(|m| m.get("series_type").or_else(|| m.get("seriesType")))
                 .and_then(|v| v.as_str())
             {
                 meta.series_type = SeriesType::parse(st);
             }
         }
         if meta.runtime == 0 {
-            if let Some(rt) = item.metadata_json.get("runtime").and_then(|v| v.as_u64()) {
+            if let Some(rt) = obj.and_then(|m| m.get("runtime")).and_then(|v| v.as_u64()) {
                 meta.runtime = rt as u32;
+            }
+        }
+        if meta.original_language.is_none() {
+            if let Some(lang) = obj
+                .and_then(|m| {
+                    m.get("original_language")
+                        .or_else(|| m.get("originalLanguage"))
+                })
+                .and_then(|v| v.as_str())
+            {
+                meta.original_language = Some(monarr_scoring::Language::from_name(lang));
             }
         }
         meta
@@ -440,11 +510,13 @@ impl SonarrDomain {
                 monitored_seasons.contains(&s)
             };
             node.monitored = mon;
-            node.status = if mon {
-                NodeStatus::Wanted
-            } else {
-                NodeStatus::Unmonitored
-            };
+            if node.status != NodeStatus::Available {
+                node.status = if mon {
+                    NodeStatus::Wanted
+                } else {
+                    NodeStatus::Unmonitored
+                };
+            }
             node.updated_at = now;
         }
     }
@@ -543,7 +615,8 @@ impl SonarrDomain {
         };
 
         let mut queries = Vec::new();
-        if tvdb_id.is_some() && meta.series_type != SeriesType::Daily {
+        let emitted_id_query = tvdb_id.is_some() && meta.series_type != SeriesType::Daily;
+        if emitted_id_query {
             // Canonical Torznab ID lookup first (matches upstream Sonarr against BTN/Prowlarr).
             queries.push(SearchQuery {
                 text: None,
@@ -589,14 +662,14 @@ impl SonarrDomain {
             queries.push(SearchQuery {
                 text: Some(text),
                 kind: Some(MediaKind::Tv),
-                imdb_id: if tvdb_id.is_some() {
+                imdb_id: if emitted_id_query {
                     None
                 } else {
                     imdb_id.clone()
                 },
-                tvdb_id: if tvdb_id.is_some() { None } else { tvdb_id },
-                season: if tvdb_id.is_some() { None } else { season },
-                episode: if tvdb_id.is_some() { None } else { episode },
+                tvdb_id: if emitted_id_query { None } else { tvdb_id },
+                season: if emitted_id_query { None } else { season },
+                episode: if emitted_id_query { None } else { episode },
                 categories: cats.clone(),
                 air_date: daily_air_date,
                 absolute_episode: anime_abs,
@@ -636,47 +709,72 @@ impl SonarrDomain {
         }
 
         // 2. Scene / Standard SxxExx matching
+        let mut seen = HashSet::new();
         if !parsed.season_numbers.is_empty() {
             let s_raw = parsed.season_numbers[0];
-            let mapped_season = scene_mappings
-                .iter()
-                .find(|sm| sm.scene_season_number == Some(s_raw))
-                .and_then(|sm| sm.season_number)
-                .unwrap_or(s_raw);
+            let mapped_season = if use_scene_numbering {
+                scene_mappings
+                    .iter()
+                    .find(|sm| sm.scene_season_number == Some(s_raw))
+                    .and_then(|sm| sm.season_number)
+                    .unwrap_or(s_raw)
+            } else {
+                s_raw
+            };
 
             if !parsed.episode_numbers.is_empty() {
                 for ep_num in &parsed.episode_numbers {
-                    for n in &ep_nodes {
-                        let em = SonarrEpisodeMeta::from_node(n);
-                        let direct_match = n.index_number == Some(mapped_season)
-                            && n.secondary_index == Some(*ep_num);
-                        let scene_match = use_scene_numbering
-                            && em.scene_season_number == Some(s_raw)
-                            && em.scene_episode_number == Some(*ep_num);
-                        if direct_match || scene_match {
-                            matched.push(n.id.clone());
+                    let mut ep_scene_hits = Vec::new();
+                    if use_scene_numbering {
+                        for n in &ep_nodes {
+                            let em = SonarrEpisodeMeta::from_node(n);
+                            if em.scene_season_number == Some(s_raw)
+                                && em.scene_episode_number == Some(*ep_num)
+                            {
+                                ep_scene_hits.push(n.id.clone());
+                            }
+                        }
+                    }
+                    if !ep_scene_hits.is_empty() {
+                        for id in ep_scene_hits {
+                            if seen.insert(id.clone()) {
+                                matched.push(id);
+                            }
+                        }
+                    } else {
+                        for n in &ep_nodes {
+                            if n.index_number == Some(mapped_season)
+                                && n.secondary_index == Some(*ep_num)
+                                && seen.insert(n.id.clone())
+                            {
+                                matched.push(n.id.clone());
+                            }
                         }
                     }
                 }
                 if !matched.is_empty() {
                     return matched;
                 }
-            } else if parsed.full_season {
+            } else if parsed.full_season && !parsed.is_partial_season {
                 let target_seasons: Vec<i32> = parsed
                     .season_numbers
                     .iter()
                     .map(|&s| {
-                        scene_mappings
-                            .iter()
-                            .find(|sm| sm.scene_season_number == Some(s))
-                            .and_then(|sm| sm.season_number)
-                            .unwrap_or(s)
+                        if use_scene_numbering {
+                            scene_mappings
+                                .iter()
+                                .find(|sm| sm.scene_season_number == Some(s))
+                                .and_then(|sm| sm.season_number)
+                                .unwrap_or(s)
+                        } else {
+                            s
+                        }
                     })
                     .collect();
                 for n in &ep_nodes {
-                    if n.index_number.is_some_and(|s| {
-                        parsed.season_numbers.contains(&s) || target_seasons.contains(&s)
-                    }) {
+                    if n.index_number.is_some_and(|s| target_seasons.contains(&s))
+                        && seen.insert(n.id.clone())
+                    {
                         matched.push(n.id.clone());
                     }
                 }
@@ -696,9 +794,10 @@ impl SonarrDomain {
                         .get("absolute")
                         .and_then(|v| v.as_i64())
                         .map(|v| v as i32);
-                    if em.absolute_episode_number == Some(*abs)
-                        || em.scene_absolute_episode_number == Some(*abs)
-                        || legacy_abs == Some(*abs)
+                    if (em.absolute_episode_number == Some(*abs)
+                        || (use_scene_numbering && em.scene_absolute_episode_number == Some(*abs))
+                        || legacy_abs == Some(*abs))
+                        && seen.insert(n.id.clone())
                     {
                         matched.push(n.id.clone());
                     }
@@ -753,9 +852,7 @@ impl SonarrDomain {
         alt_titles: &[String],
     ) -> bool {
         if let (Some(a), Some(b)) = (cand_tvdb, meta.tvdb_id) {
-            if a == b {
-                return true;
-            }
+            return a == b;
         }
         let title_ok = canonical_title_matches(&parsed.series_title, &item.title, alt_titles)
             || canonical_title_matches(&parsed.clean_series_title, &item.title, alt_titles);
@@ -801,16 +898,20 @@ impl SonarrDomain {
     ) -> Vec<SonarrCandidateDecision> {
         let meta = SonarrSeriesMeta::from_catalog_item(item);
         let is_anime = meta.series_type == SeriesType::Anime;
-        let alt_titles: Vec<String> = meta
+        let series_scene_mappings: Vec<SceneMappingRow> = meta
             .tvdb_id
             .map(|tid| {
                 scene_mappings
                     .iter()
                     .filter(|sm| sm.tvdb_id == tid)
-                    .map(|sm| sm.parse_term.clone())
+                    .cloned()
                     .collect()
             })
             .unwrap_or_default();
+        let alt_titles: Vec<String> = series_scene_mappings
+            .iter()
+            .map(|sm| sm.parse_term.clone())
+            .collect();
 
         let rules = monarr_scoring::DecisionRules::new(
             profile,
@@ -818,6 +919,7 @@ impl SonarrDomain {
             delay_profile,
             release_profiles,
         );
+        let now = Utc::now();
         let mut evaluated: Vec<SonarrCandidateDecision> = candidates
             .iter()
             .map(|cand| {
@@ -828,7 +930,7 @@ impl SonarrDomain {
                 let resolved_ids = Self::resolve_file_to_episodes(
                     &parsed,
                     nodes,
-                    scene_mappings,
+                    &series_scene_mappings,
                     meta.use_scene_numbering,
                 );
                 // An explicit search scope constrains a result. It cannot prove a match.
@@ -837,7 +939,7 @@ impl SonarrDomain {
                     && target_node.is_none_or(|target| match target.node_kind {
                         CatalogNodeKind::Episode => target_ids.contains(&target.id),
                         CatalogNodeKind::Season | CatalogNodeKind::Special => {
-                            target_ids.iter().all(|id| {
+                            target_ids.iter().any(|id| {
                                 nodes
                                     .iter()
                                     .any(|n| n.id == *id && n.index_number == target.index_number)
@@ -879,7 +981,7 @@ impl SonarrDomain {
                     || blocklisted_titles.contains(&cand.title);
                 let age_minutes = cand
                     .published_at
-                    .map(|p| ((Utc::now() - p).num_minutes().max(0)) as f64)
+                    .map(|p| ((now - p).num_minutes().max(0)) as f64)
                     .unwrap_or(10_000.0);
                 let flags = IndexerFlags::from_torznab_factors(
                     cand.is_freeleech,
@@ -914,7 +1016,7 @@ impl SonarrDomain {
                         allow_multi_season: true,
                         allow_split_episode: false,
                         season_pack_only: false,
-                        original_language: None,
+                        original_language: meta.original_language,
                     },
                 });
                 if !scope_ok {
@@ -949,21 +1051,24 @@ impl SonarrDomain {
             })
             .collect();
 
+        let now = Utc::now();
         evaluated.sort_by(|a, b| {
+            let pa = parse_episode_title(&a.candidate.title);
+            let pb = parse_episode_title(&b.candidate.title);
             let ca = ComparableDecision {
                 decision: &a.decision,
                 protocol: &a.candidate.protocol,
-                is_full_season: a.target_node_ids.len() > 2,
+                is_full_season: pa.full_season && !pa.is_partial_season,
                 episode_count: a.target_node_ids.len().max(1),
-                first_episode_number: 1,
+                first_episode_number: pa.episode_numbers.first().copied().unwrap_or(1),
                 is_anime,
                 indexer_priority: 25,
                 seeders: a.candidate.seeders.unwrap_or(0),
-                peers: a.candidate.leechers.unwrap_or(0),
+                peers: a.candidate.leechers.unwrap_or(0) + a.candidate.seeders.unwrap_or(0),
                 age_hours: a
                     .candidate
                     .published_at
-                    .map(|p| (Utc::now() - p).num_hours().max(0) as f64)
+                    .map(|p| (now - p).num_hours().max(0) as f64)
                     .unwrap_or(48.0),
                 size_bytes: a.candidate.size_bytes,
                 prefer_indexer_flags: true,
@@ -971,17 +1076,17 @@ impl SonarrDomain {
             let cb = ComparableDecision {
                 decision: &b.decision,
                 protocol: &b.candidate.protocol,
-                is_full_season: b.target_node_ids.len() > 2,
+                is_full_season: pb.full_season && !pb.is_partial_season,
                 episode_count: b.target_node_ids.len().max(1),
-                first_episode_number: 1,
+                first_episode_number: pb.episode_numbers.first().copied().unwrap_or(1),
                 is_anime,
                 indexer_priority: 25,
                 seeders: b.candidate.seeders.unwrap_or(0),
-                peers: b.candidate.leechers.unwrap_or(0),
+                peers: b.candidate.leechers.unwrap_or(0) + b.candidate.seeders.unwrap_or(0),
                 age_hours: b
                     .candidate
                     .published_at
-                    .map(|p| (Utc::now() - p).num_hours().max(0) as f64)
+                    .map(|p| (now - p).num_hours().max(0) as f64)
                     .unwrap_or(48.0),
                 size_bytes: b.candidate.size_bytes,
                 prefer_indexer_flags: true,
@@ -1105,15 +1210,32 @@ impl SonarrDomain {
 
     pub fn compute_series_stats(nodes: &[CatalogNode], files: &[MediaFileEntry]) -> SeriesStats {
         let mut by_season: BTreeMap<i32, Vec<&CatalogNode>> = BTreeMap::new();
+        let mut node_to_season: HashMap<&str, i32> = HashMap::new();
         for n in nodes {
             if n.node_kind == CatalogNodeKind::Episode {
-                by_season
-                    .entry(n.index_number.unwrap_or(0))
-                    .or_default()
-                    .push(n);
+                let s_num = n.index_number.unwrap_or(0);
+                node_to_season.insert(n.id.as_str(), s_num);
+                by_season.entry(s_num).or_default().push(n);
             }
         }
+        let mut size_by_season: HashMap<i32, u64> = HashMap::new();
         let total_size_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
+        for f in files {
+            let fname = f
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let parsed = parse_episode_title(fname);
+            let season_opt = parsed.season_numbers.first().copied().or_else(|| {
+                Self::resolve_file_to_episodes(&parsed, nodes, &[], false)
+                    .first()
+                    .and_then(|nid| node_to_season.get(nid.as_str()).copied())
+            });
+            if let Some(s_num) = season_opt {
+                *size_by_season.entry(s_num).or_default() += f.size_bytes;
+            }
+        }
         let mut seasons = Vec::new();
         let mut total_eps = 0usize;
         let mut total_avail = 0usize;
@@ -1138,7 +1260,7 @@ impl SonarrDomain {
                 episode_count: ep_c,
                 available_count: avail_c,
                 monitored_count: mon_c,
-                total_size_bytes: 0,
+                total_size_bytes: size_by_season.get(&s_num).copied().unwrap_or(0),
                 percent_complete: pct,
             });
         }
@@ -1706,5 +1828,97 @@ mod tests {
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir)));
         assert!(!legacy.to_string_lossy().contains("Safe Show/Safe Show"));
+    }
+
+    #[test]
+    fn as40_as41_scene_mapping_daily_ids_and_season_stats_work() {
+        let now = Utc::now();
+        let item = CatalogItem {
+            id: "tv-daily".into(),
+            kind: MediaKind::Tv,
+            title: "Daily Show".into(),
+            year: Some(2024),
+            external_id: Some("tvdb:123".into()),
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: PathBuf::from("/tv"),
+            status: "wanted".into(),
+            metadata_json: serde_json::json!({ "tvdbId": 123, "seriesType": "daily", "useSceneNumbering": false }),
+            created_at: now,
+            updated_at: now,
+        };
+        let queries = SonarrDomain::build_sonarr_search_queries(&item, None, &[], &[]);
+        assert!(queries.iter().any(|q| q.tvdb_id == Some(123)));
+
+        let s1e1 = CatalogNode {
+            id: "s01e01".into(),
+            catalog_item_id: item.id.clone(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(1),
+            title: "Ep 1".into(),
+            monitored: true,
+            air_or_release_at: None,
+            status: NodeStatus::Available,
+            cutoff_met: true,
+            domain_meta: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        let s2e1 = CatalogNode {
+            id: "s02e01".into(),
+            index_number: Some(2),
+            ..s1e1.clone()
+        };
+        let sm = SceneMappingRow {
+            id: "sm-other".into(),
+            tvdb_id: 999,
+            title: "Other".into(),
+            parse_term: "Other".into(),
+            search_term: "Other".into(),
+            season_number: Some(1),
+            scene_season_number: Some(2),
+            scene_origin: None,
+            updated_at: now,
+        };
+        let parsed = parse_episode_title("Show.S02E01.1080p.WEB-DL");
+        let resolved = SonarrDomain::resolve_file_to_episodes(
+            &parsed,
+            &[s1e1.clone(), s2e1.clone()],
+            &[sm],
+            false,
+        );
+        assert_eq!(resolved, vec!["s02e01".to_string()]);
+
+        let files = vec![
+            MediaFileEntry {
+                id: "f1".into(),
+                catalog_item_id: item.id.clone(),
+                path: PathBuf::from("/tv/Show.S01E01.1080p.mkv"),
+                size_bytes: 1_073_741_824,
+                dev: 1,
+                ino: 1,
+                quality_label: "WEBDL-1080p".into(),
+                score: 100,
+                source_info_hash: None,
+                imported_at: now,
+            },
+            MediaFileEntry {
+                id: "f2".into(),
+                catalog_item_id: item.id.clone(),
+                path: PathBuf::from("/tv/Show.S02E01.1080p.mkv"),
+                size_bytes: 2 * 1_073_741_824,
+                dev: 1,
+                ino: 2,
+                quality_label: "WEBDL-1080p".into(),
+                score: 100,
+                source_info_hash: None,
+                imported_at: now,
+            },
+        ];
+        let stats = SonarrDomain::compute_series_stats(&[s1e1, s2e1], &files);
+        assert_eq!(stats.seasons[0].total_size_bytes, 1_073_741_824);
+        assert_eq!(stats.seasons[1].total_size_bytes, 2 * 1_073_741_824);
     }
 }

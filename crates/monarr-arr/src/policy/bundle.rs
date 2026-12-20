@@ -401,7 +401,11 @@ impl Profile {
                             return Err(invalid());
                         }
                     }
-                    Vec::new()
+                    return Err(MonarrError::Policy(format!(
+                        "non-video quality group '{}' for {} is not yet representable; list individual qualities instead",
+                        entry.name,
+                        kind.as_str()
+                    )));
                 };
                 let id = entry.id.unwrap_or(group);
                 if id < 1000 {
@@ -436,12 +440,21 @@ impl Profile {
                 preferred_size: None,
             });
         }
-        let highest = items.iter().find(|i| i.allowed).ok_or_else(invalid)?.id;
+        let sort_bottom = matches!(self.quality_sort.as_deref(), Some("bottom"));
+        let highest = if sort_bottom {
+            items.iter().rev().find(|i| i.allowed)
+        } else {
+            items.iter().find(|i| i.allowed)
+        }
+        .ok_or_else(invalid)?
+        .id;
         if cutoff.is_none() && (self.upgrade.allowed || self.upgrade.until_quality.is_some()) {
             return Err(invalid());
         }
-        // Both source lists are highest first. The decision engine uses ascending order.
-        items.reverse();
+        // Decision engine uses ascending order (lowest -> highest). Reverse top-first lists only.
+        if !sort_bottom {
+            items.reverse();
+        }
         let language = self.language.as_deref().map(Language::from_name);
         if language == Some(Language::Unknown) || (language.is_some() && kind == MediaKind::Tv) {
             return Err(invalid());

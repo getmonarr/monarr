@@ -460,6 +460,17 @@ fn compute_suggestions_tx(conn: &Connection, user_id: &str) -> Result<Vec<Sugges
                      )
                )
                AND NOT EXISTS (
+                   SELECT 1 FROM kv_settings bl
+                   WHERE bl.key = 'seerr.blocklist.v1'
+                     AND json_valid(bl.value_json)
+                     AND EXISTS (
+                         SELECT 1 FROM json_each(bl.value_json, '$.items') be
+                         WHERE lower(json_extract(be.value, '$.mediaType')) = ht.kind
+                           AND json_extract(be.value, '$.tmdbId') = ht.tmdb_id
+                           AND ht.tmdb_id IS NOT NULL
+                     )
+               )
+               AND NOT EXISTS (
                    SELECT 1 FROM external_ids eid
                    JOIN catalog_items ci ON ci.id = eid.catalog_item_id
                    WHERE ci.kind = ht.kind

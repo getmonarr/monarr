@@ -15,6 +15,7 @@ use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 
 const INTENT_KEY_PREFIX: &str = "publication.transcode.v1.";
+const REVERSE_INTENT_KEY_PREFIX: &str = "publication.transcode.reverse_intent.v1.";
 const RECEIPT_KEY_PREFIX: &str = "publication.transcode.receipt.v1.";
 const REVERSED_KEY_PREFIX: &str = "publication.transcode.reversed.v1.";
 const ACTIVE_RECEIPT_KEY_PREFIX: &str = "publication.transcode.active.v1.";
@@ -120,6 +121,52 @@ pub struct TranscodeReverseOutcome {
     pub reversible: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TranscodeReverseIntent {
+    publication_id: String,
+    receipt_key: String,
+    receipt: TranscodePublicationReceipt,
+    raw_receipt_json: String,
+    produced_backup_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_lease_owner: Option<String>,
+    created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevertBackupGcPolicy {
+    pub max_age_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_bytes: Option<u64>,
+    pub max_removals: usize,
+    #[serde(default)]
+    pub allowed_media_roots: Vec<PathBuf>,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevertBackupGcEntry {
+    pub publication_id: String,
+    pub backup_path: PathBuf,
+    pub size_bytes: u64,
+    pub committed_at: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevertBackupGcReport {
+    pub dry_run: bool,
+    pub scanned_receipts: usize,
+    pub candidate_count: usize,
+    pub candidate_bytes: u64,
+    pub removed_count: usize,
+    pub reclaimed_bytes: u64,
+    pub skipped_count: usize,
+    pub entries: Vec<RevertBackupGcEntry>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DbPublicationState {
     Committed,
@@ -154,6 +201,37 @@ fn db_error(e: SqlError) -> MonarrError {
 
 pub(super) fn intent_key_for(source_id: &str) -> String {
     format!("{INTENT_KEY_PREFIX}{source_id}")
+}
+
+fn reverse_intent_key_for(source_id: &str) -> String {
+    format!("{REVERSE_INTENT_KEY_PREFIX}{source_id}")
+}
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let dir_path = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        let dir_file = std::fs::File::open(dir_path)?;
+        if let Err(err) = dir_file.sync_all() {
+            if !matches!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput
+                    | std::io::ErrorKind::ReadOnlyFilesystem
+                    | std::io::ErrorKind::Unsupported
+            ) {
+                return Err(err.into());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
 }
 
 fn receipt_key_for(publication_id: &str) -> String {
@@ -632,7 +710,8 @@ where
             .map_err(db_error)?;
         if !owns_lease {
             return Err(MonarrError::Policy(
-                "postprocess lease expired or lost before transcode commit".into(),
+                "postprocess job lost its claim (lease expired or lost before transcode commit)"
+                    .into(),
             ));
         }
     } else {
@@ -1152,6 +1231,37 @@ fn cleanup_empty_stage_dir(stage_path: &Path) {
     }
 }
 
+async fn cleanup_uninstalled_stage(
+    stage_path: &Path,
+    produced_entry: &MediaFileEntry,
+    produced_sha256: &str,
+) -> Result<()> {
+    ensure_owned_scratch_dir(stage_path)?;
+    if path_exists_no_follow(stage_path)? {
+        let expected = identity_from_entry(produced_entry);
+        inspect_regular_matching(stage_path, &expected)?;
+        let stage_entry = MediaFileEntry {
+            path: stage_path.to_path_buf(),
+            ..produced_entry.clone()
+        };
+        if Database::capture_media_revision(&stage_entry)
+            .await?
+            .sha256()
+            != produced_sha256
+        {
+            return Err(MonarrError::Policy(
+                "transcode staging output changed, retained for review".into(),
+            ));
+        }
+        std::fs::remove_file(stage_path)?;
+        if let Some(parent) = stage_path.parent() {
+            let _ = sync_dir(parent);
+        }
+    }
+    cleanup_empty_stage_dir(stage_path);
+    Ok(())
+}
+
 fn inspect_exact_regular(
     path: &Path,
     expected: &FileIdentity,
@@ -1273,6 +1383,8 @@ async fn cleanup_matching_scratch(intent: &TranscodePublicationIntent) -> Result
             }
             validate_private_dir_on_device(&revert_root_owned, backup_id.dev)?;
             validate_private_dir_on_device(&pub_dir_owned, backup_id.dev)?;
+            let _ = sync_dir(&pub_dir_owned);
+            let _ = sync_dir(&revert_root_owned);
             Ok(())
         })
         .await
@@ -1380,7 +1492,7 @@ impl TranscodeEngine {
         original: FileIdentity,
         mode: TranscodeActionMode,
     ) -> Result<String> {
-        let default_policy = transcode_policy_revision(&self.cfg);
+        let default_policy = transcode_policy_revision(&self.current_cfg());
         self.publish_transcode_with_options(
             staged,
             file,
@@ -1544,18 +1656,32 @@ impl TranscodeEngine {
                         if copy {
                             // Unlike rename, hard_link fails if the destination appeared during encoding.
                             std::fs::hard_link(&tx_staged_path, &tx_dest)?;
+                            if let Some(parent) = tx_dest.parent() {
+                                sync_dir(parent)?;
+                            }
                         } else {
                             validate_revert_target_before_replace(
                                 &tx_source,
                                 original.dev,
                                 tx_revert_backup_path.as_deref(),
                             )?;
+                            if let Some(ref rev_bak) = tx_revert_backup_path {
+                                if let Some(pub_dir) = rev_bak.parent() {
+                                    sync_dir(pub_dir)?;
+                                    if let Some(rev_root) = pub_dir.parent() {
+                                        sync_dir(rev_root)?;
+                                    }
+                                }
+                            }
                             let backup = tx_backup_path.as_deref().expect("in-place backup path");
                             if let Err(err) = std::fs::hard_link(&tx_source, backup) {
                                 if let Some(ref rev_bak) = tx_revert_backup_path {
                                     cleanup_empty_revert_dir(rev_bak);
                                 }
                                 return Err(err.into());
+                            }
+                            if let Some(stage_dir) = backup.parent() {
+                                sync_dir(stage_dir)?;
                             }
                             let pre_rename_ok = (|| -> Result<()> {
                                 let backup_id = inspect_regular_matching(backup, &original)?;
@@ -1581,12 +1707,20 @@ impl TranscodeEngine {
                                 }
                                 return Err(err);
                             }
+                            #[cfg(test)]
+                            super::crash_tests::exit_if_requested("pre_rename");
                             if let Err(err) = std::fs::rename(&tx_staged_path, &tx_dest) {
                                 let _ = std::fs::remove_file(backup);
                                 if let Some(ref rev_bak) = tx_revert_backup_path {
                                     cleanup_empty_revert_dir(rev_bak);
                                 }
                                 return Err(err.into());
+                            }
+                            if let Some(parent) = tx_dest.parent() {
+                                sync_dir(parent)?;
+                            }
+                            if let Some(stage_dir) = tx_staged_path.parent() {
+                                sync_dir(stage_dir)?;
                             }
                         }
                         #[cfg(test)]
@@ -1611,18 +1745,36 @@ impl TranscodeEngine {
             .await;
 
         if let Err(err) = tx_res {
-            // Only remove our pre-install intent if the destination does not already hold produced bytes
-            // and no in-place backup remains on disk.
+            // Only remove our pre-install intent if the destination does not already hold produced bytes,
+            // no in-place backup remains on disk, and the owned staged file was safely cleaned up first.
             let installed = inspect_regular_matching(&dest, &produced)
                 .is_ok_and(|cur| cur.modified_at == produced.modified_at);
             let backup_present = backup_path
                 .as_ref()
                 .is_some_and(|b| path_exists_no_follow(b).unwrap_or(true));
             if !installed && !backup_present {
-                if let Some(ref rev_bak) = revert_backup_path {
-                    cleanup_empty_revert_dir(rev_bak);
+                match cleanup_uninstalled_stage(
+                    &intent.stage_path,
+                    &intent.produced,
+                    &intent.produced_sha256,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        if let Some(ref rev_bak) = revert_backup_path {
+                            cleanup_empty_revert_dir(rev_bak);
+                        }
+                        let _ = self.delete_intent(&intent_key, &intent_json).await;
+                    }
+                    Err(clean_err) => {
+                        tracing::warn!(
+                            publication_id = %publication_id,
+                            media_file_id = %file.id,
+                            error = %clean_err,
+                            "failed to remove uninstalled transcode stage; retaining intent for review"
+                        );
+                    }
                 }
-                let _ = self.delete_intent(&intent_key, &intent_json).await;
             }
             return Err(err);
         }
@@ -1633,8 +1785,21 @@ impl TranscodeEngine {
             ));
         }
 
-        cleanup_matching_scratch(&intent).await?;
-        self.delete_intent(&intent_key, &intent_json).await?;
+        if let Err(err) = cleanup_matching_scratch(&intent).await {
+            tracing::warn!(
+                publication_id = %publication_id,
+                media_file_id = %file.id,
+                error = %err,
+                "transcode publication committed; post-commit scratch cleanup failed (intent retained for recovery)"
+            );
+        } else if let Err(err) = self.delete_intent(&intent_key, &intent_json).await {
+            tracing::warn!(
+                publication_id = %publication_id,
+                media_file_id = %file.id,
+                error = %err,
+                "transcode publication committed; failed to delete publication intent (retained for recovery)"
+            );
+        }
         Ok(publication_id)
     }
 
@@ -1644,6 +1809,9 @@ impl TranscodeEngine {
         source: &Path,
     ) -> Result<Option<MediaFileEntry>> {
         check_movie_scope(file, source)?;
+        if self.recover_reverse_publication(&file.id).await?.is_some() {
+            return Ok(None);
+        }
         let intent_key = intent_key_for(&file.id);
         let key_q = intent_key.clone();
         let raw_intent = self
@@ -1709,8 +1877,21 @@ impl TranscodeEngine {
                     .ok_or_else(|| {
                         MonarrError::Policy("published transcode revision unavailable".into())
                     })?;
-                cleanup_matching_scratch(&intent).await?;
-                self.delete_intent(&intent_key, &intent_json).await?;
+                if let Err(err) = cleanup_matching_scratch(&intent).await {
+                    tracing::warn!(
+                        publication_id = %intent.publication_id,
+                        media_file_id = %file.id,
+                        error = %err,
+                        "committed transcode recovery: scratch cleanup failed (intent retained)"
+                    );
+                } else if let Err(err) = self.delete_intent(&intent_key, &intent_json).await {
+                    tracing::warn!(
+                        publication_id = %intent.publication_id,
+                        media_file_id = %file.id,
+                        error = %err,
+                        "committed transcode recovery: failed to delete intent (retained)"
+                    );
+                }
                 Ok(Some(verified))
             }
             DbPublicationState::Uncommitted => {
@@ -1797,6 +1978,15 @@ impl TranscodeEngine {
                             intent.original_identity.clone().unwrap_or(backup_id)
                         };
 
+                        if let Some(parent) = intent.destination.parent() {
+                            sync_dir(parent)?;
+                        }
+                        if let Some(stage_dir) = intent.stage_path.parent() {
+                            if path_exists_no_follow(stage_dir)? {
+                                sync_dir(stage_dir)?;
+                            }
+                        }
+
                         let tx_intent_key = intent_key.clone();
                         let tx_intent_json = intent_json.clone();
                         let tx_pub_id = intent.publication_id.clone();
@@ -1850,8 +2040,22 @@ impl TranscodeEngine {
                                     "published transcode revision unavailable".into(),
                                 )
                             })?;
-                        cleanup_matching_scratch(&intent).await?;
-                        self.delete_intent(&intent_key, &intent_json).await?;
+                        if let Err(err) = cleanup_matching_scratch(&intent).await {
+                            tracing::warn!(
+                                publication_id = %intent.publication_id,
+                                media_file_id = %file.id,
+                                error = %err,
+                                "roll-forward transcode recovery: scratch cleanup failed (intent retained)"
+                            );
+                        } else if let Err(err) = self.delete_intent(&intent_key, &intent_json).await
+                        {
+                            tracing::warn!(
+                                publication_id = %intent.publication_id,
+                                media_file_id = %file.id,
+                                error = %err,
+                                "roll-forward transcode recovery: failed to delete intent (retained)"
+                            );
+                        }
                         return Ok(Some(verified));
                     }
 
@@ -1862,15 +2066,6 @@ impl TranscodeEngine {
                         ));
                     }
 
-                    if intent
-                        .backup_path
-                        .as_ref()
-                        .is_some_and(|b| path_exists_no_follow(b).unwrap_or(true))
-                    {
-                        return Err(MonarrError::Policy(
-                            "transcode pre-install backup exists, retained for review".into(),
-                        ));
-                    }
                     if (dest_id.dev, dest_id.ino, dest_id.size_bytes)
                         != (
                             original_expected.dev,
@@ -1886,25 +2081,36 @@ impl TranscodeEngine {
                             "transcode source changed pre-install, retained for review".into(),
                         ));
                     }
-                    ensure_owned_scratch_dir(&intent.stage_path)?;
-                    if path_exists_no_follow(&intent.stage_path)? {
-                        inspect_regular_matching(&intent.stage_path, &produced_expected)?;
-                        let stage_entry = MediaFileEntry {
-                            path: intent.stage_path.clone(),
-                            ..intent.produced.clone()
-                        };
-                        if Database::capture_media_revision(&stage_entry)
-                            .await?
-                            .sha256()
-                            != intent.produced_sha256
-                        {
-                            return Err(MonarrError::Policy(
-                                "transcode pre-install stage changed, retained for review".into(),
-                            ));
+                    // Crash between hard_link(source, backup) and rename(stage, dest):
+                    // unlink the verified pre-rename hardlink backup so source returns to nlink == 1.
+                    if let Some(ref backup_path) = intent.backup_path {
+                        if path_exists_no_follow(backup_path)? {
+                            let backup_id =
+                                inspect_regular_matching(backup_path, &original_expected)?;
+                            if (backup_id.dev, backup_id.ino) != (dest_id.dev, dest_id.ino)
+                                || backup_id.nlink != 2
+                                || dest_id.nlink != 2
+                            {
+                                return Err(MonarrError::Policy(
+                                    "transcode pre-install backup mismatch, retained for review"
+                                        .into(),
+                                ));
+                            }
+                            std::fs::remove_file(backup_path)?;
+                            if let Some(stage_dir) = backup_path.parent() {
+                                sync_dir(stage_dir)?;
+                            }
                         }
-                        std::fs::remove_file(&intent.stage_path)?;
                     }
-                    cleanup_empty_stage_dir(&intent.stage_path);
+                    cleanup_uninstalled_stage(
+                        &intent.stage_path,
+                        &intent.produced,
+                        &intent.produced_sha256,
+                    )
+                    .await?;
+                    if let Some(ref rev_bak) = intent.revert_backup_path {
+                        cleanup_empty_revert_dir(rev_bak);
+                    }
                     self.delete_intent(&intent_key, &intent_json).await?;
                     Ok(None)
                 } else {
@@ -1923,25 +2129,12 @@ impl TranscodeEngine {
                             "transcode source changed pre-install, retained for review".into(),
                         ));
                     }
-                    ensure_owned_scratch_dir(&intent.stage_path)?;
-                    if path_exists_no_follow(&intent.stage_path)? {
-                        inspect_regular_matching(&intent.stage_path, &produced_expected)?;
-                        let stage_entry = MediaFileEntry {
-                            path: intent.stage_path.clone(),
-                            ..intent.produced.clone()
-                        };
-                        if Database::capture_media_revision(&stage_entry)
-                            .await?
-                            .sha256()
-                            != intent.produced_sha256
-                        {
-                            return Err(MonarrError::Policy(
-                                "transcode pre-install stage changed, retained for review".into(),
-                            ));
-                        }
-                        std::fs::remove_file(&intent.stage_path)?;
-                    }
-                    cleanup_empty_stage_dir(&intent.stage_path);
+                    cleanup_uninstalled_stage(
+                        &intent.stage_path,
+                        &intent.produced,
+                        &intent.produced_sha256,
+                    )
+                    .await?;
                     self.delete_intent(&intent_key, &intent_json).await?;
                     Ok(None)
                 }
@@ -2131,8 +2324,313 @@ impl TranscodeEngine {
             }
         }
 
-        verify_active_publication_on_disk_and_db(&self.db, &receipt, true).await?;
+        verify_active_publication_on_disk_and_db(&self.db, &receipt, receipt.backup_path.is_some())
+            .await?;
         Ok(Some(receipt))
+    }
+
+    /// Recover an interrupted `reverse_publication` using its durable reverse intent.
+    pub async fn recover_reverse_publication(
+        &self,
+        media_file_id: &str,
+    ) -> Result<Option<TranscodeReverseOutcome>> {
+        let rev_intent_key = reverse_intent_key_for(media_file_id.trim());
+        let key_q = rev_intent_key.clone();
+        let raw_opt = self
+            .db
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT value_json FROM kv_settings WHERE key=?1",
+                    params![key_q],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(db_error)
+            })
+            .await?;
+        let Some(raw_intent_json) = raw_opt else {
+            return Ok(None);
+        };
+        let rintent: TranscodeReverseIntent =
+            serde_json::from_str(&raw_intent_json).map_err(|_| {
+                MonarrError::Policy("invalid transcode reverse intent, retained for review".into())
+            })?;
+        self.recover_reverse_intent_inner(&rev_intent_key, &raw_intent_json, rintent)
+            .await
+    }
+
+    async fn recover_reverse_intent_inner(
+        &self,
+        rev_intent_key: &str,
+        raw_intent_json: &str,
+        rintent: TranscodeReverseIntent,
+    ) -> Result<Option<TranscodeReverseOutcome>> {
+        let receipt = &rintent.receipt;
+        let pub_id = parse_canonical_uuid(&rintent.publication_id, "transcode publication")?;
+        validate_receipt_paths(receipt, None)?;
+        check_movie_scope(&receipt.original, &receipt.destination)?;
+
+        let expected_rev_dir = receipt
+            .destination
+            .parent()
+            .ok_or_else(|| MonarrError::Policy("transcode destination missing parent".into()))?
+            .join(REVERT_ROOT_DIR)
+            .join(&pub_id);
+        let expected_produced_bak = expected_rev_dir.join("produced.bak");
+        if rintent.produced_backup_path != expected_produced_bak {
+            return Err(MonarrError::Policy(
+                "transcode reverse intent backup path mismatch, retained for review".into(),
+            ));
+        }
+        ensure_not_symlink(&rintent.produced_backup_path)?;
+
+        let receipt_key = receipt_key_for(&pub_id);
+        let reversed_key = reversed_key_for(&pub_id);
+        let (has_receipt, has_reversed): (bool, bool) = self
+            .db
+            .with_conn({
+                let rk = receipt_key.clone();
+                let revk = reversed_key.clone();
+                move |conn| {
+                    let r: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM kv_settings WHERE key=?1)",
+                            params![rk],
+                            |row| row.get(0),
+                        )
+                        .map_err(db_error)?;
+                    let rv: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM kv_settings WHERE key=?1)",
+                            params![revk],
+                            |row| row.get(0),
+                        )
+                        .map_err(db_error)?;
+                    Ok((r, rv))
+                }
+            })
+            .await?;
+
+        let removed_media_file_id =
+            (receipt.mode == TranscodeActionMode::CopyOnWrite).then(|| receipt.produced.id.clone());
+
+        // Case A: DB reversal already committed; only cleanup/intent retirement remains.
+        if !has_receipt && has_reversed {
+            if let Err(err) = cleanup_produced_backup_and_dirs(
+                &rintent.produced_backup_path,
+                &receipt.produced_identity,
+                &receipt.produced_sha256,
+            )
+            .await
+            {
+                tracing::warn!(
+                    publication_id = %pub_id,
+                    error = %err,
+                    "committed transcode reversal recovery: backup cleanup failed (intent retained)"
+                );
+            } else if let Err(err) = self.delete_intent(rev_intent_key, raw_intent_json).await {
+                tracing::warn!(
+                    publication_id = %pub_id,
+                    error = %err,
+                    "committed transcode reversal recovery: failed to delete reverse intent"
+                );
+            }
+            return Ok(Some(TranscodeReverseOutcome {
+                publication_id: pub_id,
+                mode: receipt.mode,
+                catalog_item_id: receipt.catalog_item_id.clone(),
+                restored_media_file_id: receipt.original.id.clone(),
+                removed_media_file_id,
+                restored_path: receipt.original.path.clone(),
+                restored_sha256: receipt.original_sha256.clone(),
+                dry_run: false,
+                reversed: true,
+                reversible: false,
+            }));
+        }
+
+        if !has_receipt || has_reversed {
+            return Err(MonarrError::Policy(
+                "transcode reverse intent state inconsistent with DB, retained for review".into(),
+            ));
+        }
+
+        let dest_parent = receipt
+            .destination
+            .parent()
+            .ok_or_else(|| MonarrError::Policy("transcode destination missing parent".into()))?;
+        let dest_parent_id = parent_dev_ino(dest_parent)?;
+        let produced_bak_exists = path_exists_no_follow(&rintent.produced_backup_path)?;
+        let dest_exists = path_exists_no_follow(&receipt.destination)?;
+
+        match receipt.mode {
+            TranscodeActionMode::SafeInPlace => {
+                let backup_path = receipt.backup_path.as_deref().ok_or_else(|| {
+                    MonarrError::Policy("missing backup path for in-place reverse recovery".into())
+                })?;
+                let backup_exists = path_exists_no_follow(backup_path)?;
+
+                // Pre-FS abort: nothing was moved yet.
+                if dest_exists && backup_exists && !produced_bak_exists {
+                    inspect_exact_regular(
+                        &receipt.destination,
+                        &receipt.produced_identity,
+                        Some(1),
+                    )?;
+                    inspect_exact_regular(backup_path, &receipt.original_identity, Some(1))?;
+                    self.delete_intent(rev_intent_key, raw_intent_json).await?;
+                    return Ok(None);
+                }
+
+                // Mid-FS crash: produced moved to produced.bak, original still at backup_path.
+                if !dest_exists && backup_exists && produced_bak_exists {
+                    verify_exact_file_digest(
+                        &rintent.produced_backup_path,
+                        &receipt.produced,
+                        &receipt.produced_identity,
+                        &receipt.produced_sha256,
+                    )
+                    .await?;
+                    verify_exact_file_digest(
+                        backup_path,
+                        &receipt.original,
+                        &receipt.original_identity,
+                        &receipt.original_sha256,
+                    )
+                    .await?;
+                    StorageEngine::restore_recycled_file(
+                        &receipt.destination,
+                        backup_path,
+                        &receipt.original_identity,
+                        Some(dest_parent_id),
+                    )?;
+                    sync_dir(dest_parent)?;
+                } else if dest_exists && !backup_exists && produced_bak_exists {
+                    // Post-FS / pre-commit crash: original already restored at dest, produced at produced.bak.
+                    verify_exact_file_digest(
+                        &rintent.produced_backup_path,
+                        &receipt.produced,
+                        &receipt.produced_identity,
+                        &receipt.produced_sha256,
+                    )
+                    .await?;
+                } else {
+                    return Err(MonarrError::Policy(
+                        "in-place transcode reverse recovery filesystem state ambiguous, retained for review".into(),
+                    ));
+                }
+
+                let restored_rev = verify_exact_file_digest(
+                    &receipt.destination,
+                    &receipt.original,
+                    &receipt.original_identity,
+                    &receipt.original_sha256,
+                )
+                .await?;
+                sync_dir(dest_parent)?;
+                sync_dir(&expected_rev_dir)?;
+
+                commit_reverse_db_only(
+                    &self.db,
+                    rev_intent_key,
+                    raw_intent_json,
+                    receipt,
+                    &rintent.raw_receipt_json,
+                    Some(&restored_rev),
+                )
+                .await?;
+            }
+            TranscodeActionMode::CopyOnWrite => {
+                if dest_exists && !produced_bak_exists {
+                    inspect_exact_regular(
+                        &receipt.destination,
+                        &receipt.produced_identity,
+                        Some(1),
+                    )?;
+                    self.delete_intent(rev_intent_key, raw_intent_json).await?;
+                    return Ok(None);
+                }
+                if dest_exists || !produced_bak_exists {
+                    return Err(MonarrError::Policy(
+                        "CoW transcode reverse recovery filesystem state ambiguous, retained for review".into(),
+                    ));
+                }
+                verify_exact_file_digest(
+                    &rintent.produced_backup_path,
+                    &receipt.produced,
+                    &receipt.produced_identity,
+                    &receipt.produced_sha256,
+                )
+                .await?;
+                sync_dir(dest_parent)?;
+                sync_dir(&expected_rev_dir)?;
+
+                commit_reverse_db_only(
+                    &self.db,
+                    rev_intent_key,
+                    raw_intent_json,
+                    receipt,
+                    &rintent.raw_receipt_json,
+                    None,
+                )
+                .await?;
+            }
+            TranscodeActionMode::Block => {
+                return Err(MonarrError::Policy(
+                    "invalid blocked transcode reverse intent".into(),
+                ));
+            }
+        }
+
+        if let Err(err) = cleanup_produced_backup_and_dirs(
+            &rintent.produced_backup_path,
+            &receipt.produced_identity,
+            &receipt.produced_sha256,
+        )
+        .await
+        {
+            tracing::warn!(
+                publication_id = %pub_id,
+                error = %err,
+                "recovered transcode reversal committed; backup cleanup failed (intent retained)"
+            );
+        } else if let Err(err) = self.delete_intent(rev_intent_key, raw_intent_json).await {
+            tracing::warn!(
+                publication_id = %pub_id,
+                error = %err,
+                "recovered transcode reversal committed; failed to delete reverse intent"
+            );
+        }
+
+        let verified = self
+            .db
+            .verified_media_file(&receipt.original.id)
+            .await?
+            .filter(|m| {
+                m.path == receipt.original.path
+                    && (m.dev, m.ino, m.size_bytes)
+                        == (
+                            receipt.original.dev,
+                            receipt.original.ino,
+                            receipt.original.size_bytes,
+                        )
+            })
+            .ok_or_else(|| {
+                MonarrError::Policy("reversed transcode reader mapping verification failed".into())
+            })?;
+
+        Ok(Some(TranscodeReverseOutcome {
+            publication_id: pub_id,
+            mode: receipt.mode,
+            catalog_item_id: receipt.catalog_item_id.clone(),
+            restored_media_file_id: verified.id,
+            removed_media_file_id,
+            restored_path: verified.path,
+            restored_sha256: receipt.original_sha256.clone(),
+            dry_run: false,
+            reversed: true,
+            reversible: false,
+        }))
     }
 
     /// Preview or reverse a committed, ownership- and revision-bound transcode publication,
@@ -2158,34 +2656,49 @@ impl TranscodeEngine {
             .with_conn({
                 let receipt_key = receipt_key.clone();
                 let reversed_key = reversed_key.clone();
-                move |conn| -> Result<(String, TranscodePublicationReceipt)> {
-                    let Some((raw, receipt)) = load_kv_json_opt::<TranscodePublicationReceipt>(
+                move |conn| -> Result<Option<(String, TranscodePublicationReceipt)>> {
+                    if let Some(found) = load_kv_json_opt::<TranscodePublicationReceipt>(
                         conn,
                         &receipt_key,
                         "transcode publication receipt",
-                    )?
-                    else {
-                        let already_rev: bool = conn
-                            .query_row(
-                                "SELECT EXISTS(SELECT 1 FROM kv_settings WHERE key=?1)",
-                                params![reversed_key],
-                                |r| r.get(0),
-                            )
-                            .map_err(db_error)?;
-                        if already_rev {
-                            return Err(MonarrError::Policy(format!(
-                                "transcode publication '{pub_id_for_lookup}' was already reversed"
-                            )));
-                        }
-                        return Err(MonarrError::NotFound(format!(
-                            "unknown transcode publication '{pub_id_for_lookup}'"
-                        )));
-                    };
-                    Ok((raw, receipt))
+                    )? {
+                        return Ok(Some(found));
+                    }
+                    let already_rev: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM kv_settings WHERE key=?1)",
+                            params![reversed_key],
+                            |r| r.get(0),
+                        )
+                        .map_err(db_error)?;
+                    if already_rev {
+                        return Ok(None);
+                    }
+                    Err(MonarrError::NotFound(format!(
+                        "unknown transcode publication '{pub_id_for_lookup}'"
+                    )))
                 }
             })
             .await?;
-        let (raw_receipt_json, receipt) = loaded;
+
+        let Some((raw_receipt_json, receipt)) = loaded else {
+            // Check if a pending reverse intent exists for this publication (post-commit crash cleanup).
+            if !req.dry_run {
+                if let Some((rk, rjson, rintent)) =
+                    self.find_reverse_intent_by_pub_id(&pub_id).await?
+                {
+                    if let Some(outcome) = self
+                        .recover_reverse_intent_inner(&rk, &rjson, rintent)
+                        .await?
+                    {
+                        return Ok(outcome);
+                    }
+                }
+            }
+            return Err(MonarrError::Policy(format!(
+                "transcode publication '{pub_id}' was already reversed"
+            )));
+        };
 
         if receipt.publication_id != pub_id {
             return Err(MonarrError::Policy(
@@ -2227,7 +2740,47 @@ impl TranscodeEngine {
 
         validate_receipt_paths(&receipt, req.allowed_media_roots)?;
 
-        // Check pending intent before inspecting DB/FS readiness.
+        // Check for an interrupted reverse intent on this media file before validating disk state.
+        let reverse_intent_key = reverse_intent_key_for(&receipt.original.id);
+        let existing_rev_intent = self
+            .db
+            .with_conn({
+                let rk = reverse_intent_key.clone();
+                move |conn| {
+                    conn.query_row(
+                        "SELECT value_json FROM kv_settings WHERE key=?1",
+                        params![rk],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(db_error)
+                }
+            })
+            .await?;
+        if let Some(raw_ri) = existing_rev_intent {
+            if req.dry_run {
+                return Err(MonarrError::Policy(
+                    "transcode publication has pending reversal intent; recover before previewing"
+                        .into(),
+                ));
+            }
+            let rintent: TranscodeReverseIntent = serde_json::from_str(&raw_ri).map_err(|_| {
+                MonarrError::Policy("invalid transcode reverse intent, retained for review".into())
+            })?;
+            if rintent.publication_id != pub_id {
+                return Err(MonarrError::Policy(
+                    "another transcode reversal is pending for this media file".into(),
+                ));
+            }
+            if let Some(outcome) = self
+                .recover_reverse_intent_inner(&reverse_intent_key, &raw_ri, rintent)
+                .await?
+            {
+                return Ok(outcome);
+            }
+        }
+
+        // Check pending forward intent before inspecting DB/FS readiness.
         let pending_intent_key = intent_key_for(&receipt.original.id);
         let has_pending_intent: bool = self
             .db
@@ -2308,6 +2861,24 @@ impl TranscodeEngine {
             ));
         }
 
+        let reverse_intent = TranscodeReverseIntent {
+            publication_id: pub_id.clone(),
+            receipt_key: receipt_key.clone(),
+            receipt: receipt.clone(),
+            raw_receipt_json: raw_receipt_json.clone(),
+            produced_backup_path: produced_bak.clone(),
+            expected_job_id: req.expected_job_id.map(ToOwned::to_owned),
+            expected_lease_owner: req.expected_lease_owner.map(ToOwned::to_owned),
+            created_at: Utc::now().to_rfc3339(),
+        };
+        let reverse_intent_json = serde_json::to_string(&reverse_intent).map_err(|e| {
+            MonarrError::Internal(format!("serialize transcode reverse intent failed: {e}"))
+        })?;
+        self.insert_intent(&reverse_intent_key, &reverse_intent_json)
+            .await?;
+
+        let tx_rev_intent_key = reverse_intent_key.clone();
+        let tx_rev_intent_json = reverse_intent_json.clone();
         let tx_receipt = receipt.clone();
         let tx_raw_json = raw_receipt_json.clone();
         let tx_exp_job_id = req.expected_job_id.map(ToOwned::to_owned);
@@ -2317,11 +2888,24 @@ impl TranscodeEngine {
             .map(|(j, o)| (j.to_owned(), o.to_owned()));
         let tx_produced_bak = produced_bak.clone();
 
-        self.db
+        let tx_res = self
+            .db
             .with_conn(move |conn| {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(db_error)?;
+                let rev_intent_ok: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM kv_settings WHERE key=?1 AND value_json=?2)",
+                        params![tx_rev_intent_key, tx_rev_intent_json],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_error)?;
+                if !rev_intent_ok {
+                    return Err(MonarrError::Policy(
+                        "transcode reverse intent missing or modified".into(),
+                    ));
+                }
                 check_reverse_db_ready(
                     &tx,
                     &tx_receipt,
@@ -2428,6 +3012,12 @@ impl TranscodeEngine {
                             );
                             return Err(err);
                         }
+                        if let Some(parent) = tx_receipt.destination.parent() {
+                            sync_dir(parent)?;
+                        }
+                        if let Some(rev_dir) = tx_produced_bak.parent() {
+                            sync_dir(rev_dir)?;
+                        }
                         if let Err(err) = tx.commit() {
                             let _ = StorageEngine::recycle_file_under_parent(
                                 &tx_receipt.destination,
@@ -2507,6 +3097,10 @@ impl TranscodeEngine {
                             Some(dest_parent_id),
                             true,
                         )?;
+                        sync_dir(dest_parent)?;
+                        if let Some(rev_dir) = tx_produced_bak.parent() {
+                            sync_dir(rev_dir)?;
+                        }
                         if let Err(err) = tx.commit() {
                             let _ = StorageEngine::restore_recycled_file(
                                 &tx_receipt.destination,
@@ -2522,13 +3116,52 @@ impl TranscodeEngine {
                 }
                 Ok(())
             })
-            .await?;
+            .await;
 
-        if path_exists_no_follow(&produced_bak)? {
-            inspect_exact_regular(&produced_bak, &receipt.produced_identity, Some(1))?;
-            std::fs::remove_file(&produced_bak)?;
+        if let Err(err) = tx_res {
+            let dest_is_produced =
+                inspect_exact_regular(&receipt.destination, &receipt.produced_identity, Some(1))
+                    .is_ok();
+            let bak_absent = !path_exists_no_follow(&produced_bak).unwrap_or(true);
+            let orig_bak_ok = match receipt.mode {
+                TranscodeActionMode::SafeInPlace => {
+                    receipt.backup_path.as_deref().is_some_and(|b| {
+                        inspect_exact_regular(b, &receipt.original_identity, Some(1)).is_ok()
+                    })
+                }
+                TranscodeActionMode::CopyOnWrite => true,
+                TranscodeActionMode::Block => false,
+            };
+            if dest_is_produced && bak_absent && orig_bak_ok {
+                let _ = self
+                    .delete_intent(&reverse_intent_key, &reverse_intent_json)
+                    .await;
+            }
+            return Err(err);
         }
-        cleanup_empty_revert_dir(&produced_bak);
+
+        if let Err(err) = cleanup_produced_backup_and_dirs(
+            &produced_bak,
+            &receipt.produced_identity,
+            &receipt.produced_sha256,
+        )
+        .await
+        {
+            tracing::warn!(
+                publication_id = %pub_id,
+                error = %err,
+                "transcode reversal committed; post-commit backup cleanup failed (intent retained)"
+            );
+        } else if let Err(err) = self
+            .delete_intent(&reverse_intent_key, &reverse_intent_json)
+            .await
+        {
+            tracing::warn!(
+                publication_id = %pub_id,
+                error = %err,
+                "transcode reversal committed; failed to delete reverse intent"
+            );
+        }
 
         let verified = self
             .db
@@ -2560,6 +3193,501 @@ impl TranscodeEngine {
             reversible: false,
         })
     }
+
+    async fn find_reverse_intent_by_pub_id(
+        &self,
+        pub_id: &str,
+    ) -> Result<Option<(String, String, TranscodeReverseIntent)>> {
+        let target = pub_id.to_string();
+        self.db
+            .with_conn(move |conn| {
+                let mut stmt = conn
+                    .prepare("SELECT key, value_json FROM kv_settings WHERE key LIKE ?1")
+                    .map_err(db_error)?;
+                let pattern = format!("{REVERSE_INTENT_KEY_PREFIX}%");
+                let mut rows = stmt.query(params![pattern]).map_err(db_error)?;
+                while let Some(row) = rows.next().map_err(db_error)? {
+                    let key: String = row.get(0).map_err(db_error)?;
+                    let raw: String = row.get(1).map_err(db_error)?;
+                    if let Ok(parsed) = serde_json::from_str::<TranscodeReverseIntent>(&raw) {
+                        if parsed.publication_id == target {
+                            return Ok(Some((key, raw, parsed)));
+                        }
+                    }
+                }
+                Ok(None)
+            })
+            .await
+    }
+
+    /// Preview or prune expired / over-budget `.monarr-revert` backups with strict ownership,
+    /// root-containment, and active-intent guards.
+    pub async fn purge_expired_revert_backups(
+        &self,
+        policy: &RevertBackupGcPolicy,
+    ) -> Result<RevertBackupGcReport> {
+        if policy.max_removals == 0 {
+            return Ok(RevertBackupGcReport {
+                dry_run: policy.dry_run,
+                scanned_receipts: 0,
+                candidate_count: 0,
+                candidate_bytes: 0,
+                removed_count: 0,
+                reclaimed_bytes: 0,
+                skipped_count: 0,
+                entries: Vec::new(),
+            });
+        }
+        if !policy.dry_run && policy.allowed_media_roots.is_empty() {
+            return Err(MonarrError::Policy(
+                "revert backup GC requires explicit allowed_media_roots when dry_run is false"
+                    .into(),
+            ));
+        }
+
+        let (mut receipts, pinned_files) = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT key, value_json FROM kv_settings WHERE key LIKE ?1")
+                    .map_err(db_error)?;
+                let pattern = format!("{RECEIPT_KEY_PREFIX}%");
+                let mut rows = stmt.query(params![pattern]).map_err(db_error)?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next().map_err(db_error)? {
+                    let key: String = row.get(0).map_err(db_error)?;
+                    let raw: String = row.get(1).map_err(db_error)?;
+                    if let Ok(receipt) = serde_json::from_str::<TranscodePublicationReceipt>(&raw) {
+                        if receipt.mode == TranscodeActionMode::SafeInPlace
+                            && receipt.reversed_at.is_none()
+                            && receipt.backup_path.is_some()
+                        {
+                            out.push((key, raw, receipt));
+                        }
+                    }
+                }
+                drop(rows);
+                drop(stmt);
+
+                let mut pinned = std::collections::HashSet::new();
+                for prefix in [INTENT_KEY_PREFIX, REVERSE_INTENT_KEY_PREFIX] {
+                    let mut p_stmt = conn
+                        .prepare("SELECT key FROM kv_settings WHERE key LIKE ?1")
+                        .map_err(db_error)?;
+                    let p_pat = format!("{prefix}%");
+                    let mut p_rows = p_stmt.query(params![p_pat]).map_err(db_error)?;
+                    while let Some(row) = p_rows.next().map_err(db_error)? {
+                        let key: String = row.get(0).map_err(db_error)?;
+                        if let Some(id) = key.strip_prefix(prefix) {
+                            pinned.insert(id.to_string());
+                        }
+                    }
+                }
+                Ok((out, pinned))
+            })
+            .await?;
+
+        let scanned_receipts = receipts.len();
+        receipts.sort_by(|a, b| a.2.committed_at.cmp(&b.2.committed_at));
+
+        let now = Utc::now();
+        let roots_opt = (!policy.allowed_media_roots.is_empty())
+            .then_some(policy.allowed_media_roots.as_slice());
+
+        struct EligibleBackup {
+            key: String,
+            raw: String,
+            receipt: TranscodePublicationReceipt,
+            backup_path: PathBuf,
+            size_bytes: u64,
+            expired: bool,
+        }
+
+        let mut eligible = Vec::new();
+        let mut skipped_count = 0usize;
+        let mut total_bytes = 0u64;
+
+        for (key, raw, receipt) in receipts {
+            if pinned_files.contains(&receipt.original.id)
+                || check_movie_scope(&receipt.original, &receipt.destination).is_err()
+                || validate_receipt_paths(&receipt, roots_opt).is_err()
+            {
+                skipped_count += 1;
+                continue;
+            }
+            let Some(backup_path) = receipt.backup_path.clone() else {
+                skipped_count += 1;
+                continue;
+            };
+            let Some(pub_dir) = backup_path.parent() else {
+                skipped_count += 1;
+                continue;
+            };
+            let Some(revert_root) = pub_dir.parent() else {
+                skipped_count += 1;
+                continue;
+            };
+            if validate_private_dir_on_device(revert_root, receipt.original_identity.dev).is_err()
+                || validate_private_dir_on_device(pub_dir, receipt.original_identity.dev).is_err()
+            {
+                skipped_count += 1;
+                continue;
+            }
+            let Ok(actual) =
+                inspect_exact_regular(&backup_path, &receipt.original_identity, Some(1))
+            else {
+                skipped_count += 1;
+                continue;
+            };
+            let expired = chrono::DateTime::parse_from_rfc3339(&receipt.committed_at)
+                .ok()
+                .is_some_and(|dt| {
+                    let age = now.signed_duration_since(dt.with_timezone(&Utc));
+                    age.num_seconds() >= 0 && (age.num_seconds() as u64) >= policy.max_age_secs
+                });
+            total_bytes = total_bytes.saturating_add(actual.size_bytes);
+            eligible.push(EligibleBackup {
+                key,
+                raw,
+                receipt,
+                backup_path,
+                size_bytes: actual.size_bytes,
+                expired,
+            });
+        }
+
+        let mut remaining_bytes = total_bytes;
+        let mut candidates = Vec::new();
+        for item in eligible {
+            if candidates.len() >= policy.max_removals {
+                break;
+            }
+            let over_budget = policy
+                .max_total_bytes
+                .is_some_and(|cap| remaining_bytes > cap);
+            if item.expired || over_budget {
+                let reason = if item.expired {
+                    "ttl_expired"
+                } else {
+                    "max_total_bytes_exceeded"
+                };
+                remaining_bytes = remaining_bytes.saturating_sub(item.size_bytes);
+                candidates.push((item, reason.to_string()));
+            }
+        }
+
+        let candidate_count = candidates.len();
+        let candidate_bytes = candidates.iter().map(|(i, _)| i.size_bytes).sum();
+        let mut entries = Vec::with_capacity(candidate_count);
+        let mut removed_count = 0usize;
+        let mut reclaimed_bytes = 0u64;
+
+        for (item, reason) in candidates {
+            if policy.dry_run {
+                entries.push(RevertBackupGcEntry {
+                    publication_id: item.receipt.publication_id,
+                    backup_path: item.backup_path,
+                    size_bytes: item.size_bytes,
+                    committed_at: item.receipt.committed_at,
+                    reason,
+                });
+                continue;
+            }
+
+            let mut updated_receipt = item.receipt.clone();
+            updated_receipt.backup_path = None;
+            let updated_json = serde_json::to_string(&updated_receipt).map_err(|e| {
+                MonarrError::Internal(format!(
+                    "serialize GC-updated transcode receipt failed: {e}"
+                ))
+            })?;
+            let tx_key = item.key.clone();
+            let tx_raw = item.raw.clone();
+            let tx_orig_id = item.receipt.original.id.clone();
+            let tx_prod_id = item.receipt.produced.id.clone();
+            let tx_intent_key = intent_key_for(&tx_orig_id);
+            let tx_rev_intent_key = reverse_intent_key_for(&tx_orig_id);
+
+            let committed = self
+                .db
+                .with_conn(move |conn| {
+                    let tx = conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .map_err(db_error)?;
+                    let lease_now_s = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+                    let blocked: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM kv_settings WHERE key IN (?1, ?2))
+                                OR EXISTS(
+                                    SELECT 1 FROM postprocess_jobs
+                                    WHERE media_file_id IN (?3, ?4)
+                                      AND status = 'running'
+                                      AND dry_run = 0
+                                      AND lease_expires_at IS NOT NULL
+                                      AND julianday(lease_expires_at) > julianday(?5)
+                                )",
+                            params![
+                                tx_intent_key,
+                                tx_rev_intent_key,
+                                tx_orig_id,
+                                tx_prod_id,
+                                lease_now_s
+                            ],
+                            |r| r.get(0),
+                        )
+                        .map_err(db_error)?;
+                    if blocked {
+                        return Ok(false);
+                    }
+                    let changed = tx
+                        .execute(
+                            "UPDATE kv_settings SET value_json=?1, updated_at=?2
+                             WHERE key=?3 AND value_json=?4",
+                            params![updated_json, Utc::now().to_rfc3339(), tx_key, tx_raw],
+                        )
+                        .map_err(db_error)?;
+                    if changed != 1 {
+                        return Ok(false);
+                    }
+                    tx.commit().map_err(db_error)?;
+                    Ok(true)
+                })
+                .await?;
+
+            if !committed {
+                skipped_count += 1;
+                continue;
+            }
+
+            if let Ok(()) =
+                inspect_exact_regular(&item.backup_path, &item.receipt.original_identity, Some(1))
+                    .map(|_| ())
+            {
+                if let Err(err) = std::fs::remove_file(&item.backup_path) {
+                    tracing::warn!(
+                        publication_id = %item.receipt.publication_id,
+                        path = %item.backup_path.display(),
+                        error = %err,
+                        "revert backup GC committed receipt update; failed to remove backup file"
+                    );
+                } else {
+                    if let Some(pub_dir) = item.backup_path.parent() {
+                        let _ = sync_dir(pub_dir);
+                    }
+                    cleanup_empty_revert_dir(&item.backup_path);
+                    reclaimed_bytes = reclaimed_bytes.saturating_add(item.size_bytes);
+                }
+            }
+            removed_count += 1;
+            entries.push(RevertBackupGcEntry {
+                publication_id: item.receipt.publication_id,
+                backup_path: item.backup_path,
+                size_bytes: item.size_bytes,
+                committed_at: item.receipt.committed_at,
+                reason,
+            });
+        }
+
+        Ok(RevertBackupGcReport {
+            dry_run: policy.dry_run,
+            scanned_receipts,
+            candidate_count,
+            candidate_bytes,
+            removed_count,
+            reclaimed_bytes,
+            skipped_count,
+            entries,
+        })
+    }
+}
+
+async fn verify_exact_file_digest(
+    path: &Path,
+    entry: &MediaFileEntry,
+    identity: &FileIdentity,
+    expected_sha256: &str,
+) -> Result<MediaRevision> {
+    inspect_exact_regular(path, identity, Some(1))?;
+    let probe_entry = MediaFileEntry {
+        path: path.to_path_buf(),
+        ..entry.clone()
+    };
+    let rev = Database::capture_media_revision(&probe_entry).await?;
+    if rev.sha256() != expected_sha256 {
+        return Err(MonarrError::Policy(format!(
+            "transcode file digest mismatch at '{}', retained for review",
+            path.display()
+        )));
+    }
+    Ok(rev)
+}
+
+async fn cleanup_produced_backup_and_dirs(
+    produced_bak: &Path,
+    produced_identity: &FileIdentity,
+    produced_sha256: &str,
+) -> Result<()> {
+    if path_exists_no_follow(produced_bak)? {
+        inspect_exact_regular(produced_bak, produced_identity, Some(1))?;
+        let bak_entry = MediaFileEntry {
+            id: "reverse-produced-bak".into(),
+            catalog_item_id: String::new(),
+            path: produced_bak.to_path_buf(),
+            size_bytes: produced_identity.size_bytes,
+            dev: produced_identity.dev,
+            ino: produced_identity.ino,
+            quality_label: String::new(),
+            score: 0,
+            source_info_hash: None,
+            imported_at: Utc::now(),
+        };
+        if Database::capture_media_revision(&bak_entry).await?.sha256() != produced_sha256 {
+            return Err(MonarrError::Policy(
+                "transcode reversal backup digest mismatch, retained for review".into(),
+            ));
+        }
+        std::fs::remove_file(produced_bak)?;
+        if let Some(pub_dir) = produced_bak.parent() {
+            let _ = sync_dir(pub_dir);
+        }
+    }
+    cleanup_empty_revert_dir(produced_bak);
+    Ok(())
+}
+
+async fn commit_reverse_db_only(
+    db: &Database,
+    rev_intent_key: &str,
+    raw_intent_json: &str,
+    receipt: &TranscodePublicationReceipt,
+    raw_receipt_json: &str,
+    restored_rev: Option<&MediaRevision>,
+) -> Result<()> {
+    let tx_rev_key = rev_intent_key.to_string();
+    let tx_rev_json = raw_intent_json.to_string();
+    let tx_receipt = receipt.clone();
+    let tx_raw_receipt = raw_receipt_json.to_string();
+    let tx_restored_rev = restored_rev.cloned();
+    db.with_conn(move |conn| {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let intent_ok: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM kv_settings WHERE key=?1 AND value_json=?2)",
+                params![tx_rev_key, tx_rev_json],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        if !intent_ok {
+            return Err(MonarrError::Policy(
+                "transcode reverse intent missing or modified during recovery".into(),
+            ));
+        }
+        let receipt_ok: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM kv_settings WHERE key=?1 AND value_json=?2)",
+                params![receipt_key_for(&tx_receipt.publication_id), tx_raw_receipt],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        if !receipt_ok {
+            return Err(MonarrError::Policy(
+                "transcode publication receipt missing or modified during reverse recovery".into(),
+            ));
+        }
+        let now_rfc3339 = Utc::now().to_rfc3339();
+        match tx_receipt.mode {
+            TranscodeActionMode::SafeInPlace => {
+                let rev = tx_restored_rev.as_ref().ok_or_else(|| {
+                    MonarrError::Policy(
+                        "missing restored revision for in-place reverse recovery".into(),
+                    )
+                })?;
+                let changed = tx
+                    .execute(
+                        "UPDATE media_files SET size_bytes=?1, dev=?2, ino=?3
+                         WHERE id=?4 AND catalog_item_id=?5 AND path=?6
+                           AND size_bytes=?7 AND dev=?8 AND ino=?9 AND superseded=0",
+                        params![
+                            tx_receipt.original.size_bytes as i64,
+                            tx_receipt.original.dev as i64,
+                            tx_receipt.original.ino as i64,
+                            tx_receipt.original.id,
+                            tx_receipt.original.catalog_item_id,
+                            tx_receipt.original.path.to_string_lossy(),
+                            tx_receipt.produced.size_bytes as i64,
+                            tx_receipt.produced.dev as i64,
+                            tx_receipt.produced.ino as i64,
+                        ],
+                    )
+                    .map_err(db_error)?;
+                if changed != 1 {
+                    return Err(MonarrError::Policy(
+                        "transcode destination mapping changed during reverse recovery".into(),
+                    ));
+                }
+                tx.execute(
+                    "DELETE FROM media_file_revisions WHERE media_file_id=?1",
+                    params![tx_receipt.original.id],
+                )
+                .map_err(db_error)?;
+                rev.record(&tx, &tx_receipt.original.id)?;
+                tx.execute(
+                    "UPDATE media_file_details SET mediainfo_json=NULL,
+                        mediainfo_probed_at=NULL, mediainfo_fingerprint=NULL,
+                        updated_at=?2
+                     WHERE media_file_id=?1",
+                    params![tx_receipt.original.id, now_rfc3339],
+                )
+                .map_err(db_error)?;
+                tx.execute(
+                    "UPDATE postprocess_jobs
+                     SET status='blocked', lease_owner=NULL, lease_expires_at=NULL,
+                         updated_at=?2, last_error='transcode publication reversed'
+                     WHERE media_file_id=?1 AND job_kind='subtitle_sync'
+                       AND id LIKE 'sub-recheck:%'
+                       AND status IN ('queued','retry_wait')",
+                    params![tx_receipt.original.id, now_rfc3339],
+                )
+                .map_err(db_error)?;
+            }
+            TranscodeActionMode::CopyOnWrite => {
+                tx.execute(
+                    "UPDATE postprocess_jobs
+                     SET status='blocked', lease_owner=NULL, lease_expires_at=NULL,
+                         updated_at=?2, last_error='transcode publication reversed'
+                     WHERE media_file_id=?1 AND status IN ('queued','retry_wait')",
+                    params![tx_receipt.produced.id, now_rfc3339],
+                )
+                .map_err(db_error)?;
+                let deleted = tx
+                    .execute(
+                        "DELETE FROM media_files
+                         WHERE id=?1 AND catalog_item_id=?2 AND path=?3
+                           AND size_bytes=?4 AND dev=?5 AND ino=?6 AND superseded=0",
+                        params![
+                            tx_receipt.produced.id,
+                            tx_receipt.produced.catalog_item_id,
+                            tx_receipt.produced.path.to_string_lossy(),
+                            tx_receipt.produced.size_bytes as i64,
+                            tx_receipt.produced.dev as i64,
+                            tx_receipt.produced.ino as i64,
+                        ],
+                    )
+                    .map_err(db_error)?;
+                if deleted != 1 {
+                    return Err(MonarrError::Policy(
+                        "transcode CoW mapping changed during reverse recovery".into(),
+                    ));
+                }
+            }
+            TranscodeActionMode::Block => unreachable!(),
+        }
+        mark_receipt_reversed_tx(&tx, &tx_receipt, &now_rfc3339)?;
+        tx.commit().map_err(db_error)
+    })
+    .await
 }
 
 fn load_kv_json_opt<T: serde::de::DeserializeOwned>(
@@ -2611,7 +3739,9 @@ fn validate_receipt_paths(
 
     if receipt.mode == TranscodeActionMode::SafeInPlace {
         let backup = receipt.backup_path.as_deref().ok_or_else(|| {
-            MonarrError::Policy("in-place transcode receipt missing backup path".into())
+            MonarrError::Policy(
+                "in-place transcode receipt missing backup path (purged or unavailable)".into(),
+            )
         })?;
         let expected_backup =
             revert_backup_path_for(&receipt.original.path, &receipt.publication_id)?;
@@ -2873,7 +4003,7 @@ fn check_reverse_db_ready(
             .map_err(db_error)?;
         if !owns_rev_lease {
             return Err(MonarrError::Policy(
-                "transcode reversal worker lease expired or lost (stale owner)".into(),
+                "transcode reversal worker lost its claim (lease expired or stale owner)".into(),
             ));
         }
     } else {
@@ -2906,7 +4036,7 @@ fn check_reverse_db_ready(
                             .map_err(db_error)?;
                         if !valid_running {
                             return Err(MonarrError::Policy(
-                                "transcode owner lease expired or superseded (stale owner)".into(),
+                                "transcode owner lost its claim (lease expired or superseded; stale owner)".into(),
                             ));
                         }
                     } else if matches!(status.as_str(), "blocked" | "dead_letter" | "cancelled") {
@@ -3456,6 +4586,11 @@ mod tests {
             "unexpected: {err}"
         );
         assert!(!cow_dest.exists());
+        assert!(
+            !stage_path.exists(),
+            "AS-84: uninstalled staged file must be cleaned BEFORE delete_intent"
+        );
+        assert!(!stage_path.parent().unwrap().exists());
         assert_eq!(std::fs::read(&source).unwrap(), b"SOURCE-ORIGINAL-BYTES");
         assert_eq!(
             db.list_media_files(Some("mv-exp-pub".into()))
@@ -3464,5 +4599,372 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn as84_crash_between_hardlink_and_rename_recovers_cleanly_with_nlink_one() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let db = Database::open(&root.join("as84_pre_rename.db")).unwrap();
+        let source = root.join("Standalone.mkv");
+        std::fs::write(&source, b"AS84-ORIGINAL-BYTES").unwrap();
+        let orig_id = StorageEngine::inspect_file(&source).unwrap();
+        assert_eq!(orig_id.nlink, 1);
+
+        let item = test_item("mv-as84-pr", root.clone());
+        let file = MediaFileEntry {
+            id: "mf-as84-pr".into(),
+            catalog_item_id: item.id.clone(),
+            path: source.clone(),
+            size_bytes: orig_id.size_bytes,
+            dev: orig_id.dev,
+            ino: orig_id.ino,
+            quality_label: "1080p".into(),
+            score: 1000,
+            source_info_hash: None,
+            imported_at: Utc::now(),
+        };
+        db.register_verified_media(&[item], vec![file.clone()])
+            .await
+            .unwrap();
+
+        let pub_id = Uuid::new_v4().to_string();
+        let stage_path = super::super::staging_temp_path(&source, &source);
+        let mut staged = StagedOutput::new(stage_path.clone()).unwrap();
+        std::fs::write(&staged.path, b"AS84-PRODUCED-BYTES").unwrap();
+        let prod_id = StorageEngine::inspect_file(&staged.path).unwrap();
+        let backup_path = stage_path.with_file_name("original");
+        let revert_backup_path = revert_backup_path_for(&source, &pub_id).unwrap();
+        validate_revert_target_before_replace(&source, orig_id.dev, Some(&revert_backup_path))
+            .unwrap();
+        std::fs::hard_link(&source, &backup_path).unwrap();
+        assert_eq!(StorageEngine::inspect_file(&source).unwrap().nlink, 2);
+        staged.disarm();
+
+        let orig_sha = Database::capture_media_revision(&file)
+            .await
+            .unwrap()
+            .sha256();
+        let prod_entry = MediaFileEntry {
+            id: file.id.clone(),
+            path: source.clone(),
+            size_bytes: prod_id.size_bytes,
+            dev: prod_id.dev,
+            ino: prod_id.ino,
+            ..file.clone()
+        };
+        let prod_sha = Database::capture_media_revision(&MediaFileEntry {
+            path: stage_path.clone(),
+            ..prod_entry.clone()
+        })
+        .await
+        .unwrap()
+        .sha256();
+
+        let intent = TranscodePublicationIntent {
+            publication_id: pub_id,
+            mode: TranscodeActionMode::SafeInPlace,
+            original: file.clone(),
+            produced: prod_entry,
+            destination: source.clone(),
+            stage_path: stage_path.clone(),
+            backup_path: Some(backup_path.clone()),
+            revert_backup_path: Some(revert_backup_path),
+            original_identity: Some(orig_id),
+            produced_identity: Some(prod_id),
+            job_id: None,
+            lease_owner: None,
+            policy_revision: None,
+            original_sha256: orig_sha,
+            produced_sha256: prod_sha,
+        };
+        let intent_key = intent_key_for(&file.id);
+        let intent_json = serde_json::to_string(&intent).unwrap();
+        let engine = TranscodeEngine::new(
+            TranscodeModuleConfig::default(),
+            db.clone(),
+            EventBus::default(),
+        );
+        engine
+            .insert_intent(&intent_key, &intent_json)
+            .await
+            .unwrap();
+
+        let recovered = engine.recover_publication(&file, &source).await.unwrap();
+        assert!(recovered.is_none());
+        assert_eq!(std::fs::read(&source).unwrap(), b"AS84-ORIGINAL-BYTES");
+        assert_eq!(StorageEngine::inspect_file(&source).unwrap().nlink, 1);
+        assert!(!backup_path.exists());
+        assert!(!stage_path.exists());
+        assert!(!stage_path.parent().unwrap().exists());
+        assert!(!root.join(".monarr-revert").exists());
+        assert!(db.get_kv(&intent_key).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn as84_reverse_intent_recovers_post_fs_pre_commit() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let db = Database::open(&root.join("as84_rev_intent.db")).unwrap();
+        let source = root.join("Rev.mkv");
+        std::fs::write(&source, b"REV-ORIGINAL-BYTES").unwrap();
+        let orig_id = StorageEngine::inspect_file(&source).unwrap();
+        let item = test_item("mv-as84-ri", root.clone());
+        let file = MediaFileEntry {
+            id: "mf-as84-ri".into(),
+            catalog_item_id: item.id.clone(),
+            path: source.clone(),
+            size_bytes: orig_id.size_bytes,
+            dev: orig_id.dev,
+            ino: orig_id.ino,
+            quality_label: "1080p".into(),
+            score: 1000,
+            source_info_hash: None,
+            imported_at: Utc::now(),
+        };
+        db.register_verified_media(&[item], vec![file.clone()])
+            .await
+            .unwrap();
+        let orig_sha = Database::capture_media_revision(&file)
+            .await
+            .unwrap()
+            .sha256();
+
+        let staged = StagedOutput::new(super::super::staging_temp_path(&source, &source)).unwrap();
+        std::fs::write(&staged.path, b"REV-PRODUCED-BYTES").unwrap();
+        let engine = TranscodeEngine::new(
+            TranscodeModuleConfig::default(),
+            db.clone(),
+            EventBus::default(),
+        );
+        let pub_id = engine
+            .publish_transcode(
+                staged,
+                file.clone(),
+                source.clone(),
+                orig_id.clone(),
+                TranscodeActionMode::SafeInPlace,
+            )
+            .await
+            .unwrap();
+        let receipt = engine
+            .get_publication_receipt(&pub_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let receipt_key = receipt_key_for(&pub_id);
+        let raw_receipt_json: String = db
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT value_json FROM kv_settings WHERE key=?1",
+                    params![receipt_key],
+                    |r| r.get(0),
+                )
+                .map_err(db_error)
+            })
+            .await
+            .unwrap();
+
+        // Simulate crash right after FS swap and before SQLite commit.
+        let dest_parent_id = parent_dev_ino(&root).unwrap();
+        let produced_bak = root
+            .join(REVERT_ROOT_DIR)
+            .join(&pub_id)
+            .join("produced.bak");
+        let backup_path = receipt.backup_path.clone().unwrap();
+        let rev_intent = TranscodeReverseIntent {
+            publication_id: pub_id.clone(),
+            receipt_key: receipt_key_for(&pub_id),
+            receipt: receipt.clone(),
+            raw_receipt_json,
+            produced_backup_path: produced_bak.clone(),
+            expected_job_id: None,
+            expected_lease_owner: None,
+            created_at: Utc::now().to_rfc3339(),
+        };
+        let ri_key = reverse_intent_key_for(&file.id);
+        let ri_json = serde_json::to_string(&rev_intent).unwrap();
+        engine.insert_intent(&ri_key, &ri_json).await.unwrap();
+
+        StorageEngine::recycle_file_under_parent(
+            &source,
+            &produced_bak,
+            &receipt.produced_identity,
+            Some(dest_parent_id),
+            true,
+        )
+        .unwrap();
+        StorageEngine::restore_recycled_file(
+            &source,
+            &backup_path,
+            &receipt.original_identity,
+            Some(dest_parent_id),
+        )
+        .unwrap();
+
+        let outcome = engine
+            .recover_reverse_publication(&file.id)
+            .await
+            .unwrap()
+            .expect("expected reverse recovery");
+        assert!(outcome.reversed);
+        assert_eq!(outcome.restored_sha256, orig_sha);
+        assert_eq!(std::fs::read(&source).unwrap(), b"REV-ORIGINAL-BYTES");
+        assert!(!produced_bak.exists());
+        assert!(!root.join(REVERT_ROOT_DIR).exists());
+        assert!(db.get_kv(&ri_key).await.unwrap().is_none());
+        assert!(engine
+            .get_publication_receipt(&pub_id)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn as85_purge_expired_revert_backups_dry_run_and_live_ttl() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let db = Database::open(&root.join("as85_gc.db")).unwrap();
+        let engine = TranscodeEngine::new(
+            TranscodeModuleConfig::default(),
+            db.clone(),
+            EventBus::default(),
+        );
+
+        let mut pub_ids = Vec::new();
+        let mut files = Vec::new();
+        for idx in 0..2 {
+            let source = root.join(format!("Item{idx}.mkv"));
+            std::fs::write(&source, format!("ORIG-{idx}-PAYLOAD")).unwrap();
+            let orig_id = StorageEngine::inspect_file(&source).unwrap();
+            let item = test_item(&format!("mv-gc-{idx}"), root.clone());
+            let file = MediaFileEntry {
+                id: format!("mf-gc-{idx}"),
+                catalog_item_id: item.id.clone(),
+                path: source.clone(),
+                size_bytes: orig_id.size_bytes,
+                dev: orig_id.dev,
+                ino: orig_id.ino,
+                quality_label: "1080p".into(),
+                score: 1000,
+                source_info_hash: None,
+                imported_at: Utc::now(),
+            };
+            db.register_verified_media(&[item], vec![file.clone()])
+                .await
+                .unwrap();
+            let staged =
+                StagedOutput::new(super::super::staging_temp_path(&source, &source)).unwrap();
+            std::fs::write(&staged.path, format!("PROD-{idx}-PAYLOAD")).unwrap();
+            let pid = engine
+                .publish_transcode(
+                    staged,
+                    file.clone(),
+                    source,
+                    orig_id,
+                    TranscodeActionMode::SafeInPlace,
+                )
+                .await
+                .unwrap();
+            pub_ids.push(pid);
+            files.push(file);
+        }
+
+        // Backdate receipt 0 so only it is TTL-expired.
+        let mut old_receipt = engine
+            .get_publication_receipt(&pub_ids[0])
+            .await
+            .unwrap()
+            .unwrap();
+        let old_backup_path = old_receipt.backup_path.clone().unwrap();
+        let fresh_backup_path = engine
+            .get_publication_receipt(&pub_ids[1])
+            .await
+            .unwrap()
+            .unwrap()
+            .backup_path
+            .unwrap();
+        old_receipt.committed_at = (Utc::now() - chrono::Duration::seconds(7200)).to_rfc3339();
+        let old_key = receipt_key_for(&pub_ids[0]);
+        let old_json = serde_json::to_string(&old_receipt).unwrap();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE kv_settings SET value_json=?1 WHERE key=?2",
+                params![old_json, old_key],
+            )
+            .map_err(db_error)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // Dry-run previews expired backup without deleting anything.
+        let preview = engine
+            .purge_expired_revert_backups(&RevertBackupGcPolicy {
+                max_age_secs: 3600,
+                max_total_bytes: None,
+                max_removals: 10,
+                allowed_media_roots: vec![root.clone()],
+                dry_run: true,
+            })
+            .await
+            .unwrap();
+        assert!(preview.dry_run);
+        assert_eq!(preview.candidate_count, 1);
+        assert_eq!(preview.removed_count, 0);
+        assert!(old_backup_path.exists());
+        assert!(fresh_backup_path.exists());
+
+        // Live GC without allowed_media_roots fails closed.
+        let no_roots_err = engine
+            .purge_expired_revert_backups(&RevertBackupGcPolicy {
+                max_age_secs: 3600,
+                max_total_bytes: None,
+                max_removals: 10,
+                allowed_media_roots: vec![],
+                dry_run: false,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(no_roots_err, MonarrError::Policy(_)));
+
+        // Live GC removes only expired backup and clears backup_path on its receipt.
+        let report = engine
+            .purge_expired_revert_backups(&RevertBackupGcPolicy {
+                max_age_secs: 3600,
+                max_total_bytes: None,
+                max_removals: 10,
+                allowed_media_roots: vec![root.clone()],
+                dry_run: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(report.removed_count, 1);
+        assert!(report.reclaimed_bytes > 0);
+        assert!(!old_backup_path.exists());
+        assert!(fresh_backup_path.exists());
+        assert!(engine
+            .get_publication_receipt(&pub_ids[0])
+            .await
+            .unwrap()
+            .unwrap()
+            .backup_path
+            .is_none());
+
+        // Reversing the GC'd publication refuses cleanly.
+        let rev_err = engine
+            .reverse_publication(ReverseTranscodePublicationRequest {
+                publication_id: &pub_ids[0],
+                expected_catalog_item_id: "mv-gc-0",
+                expected_media_file_id: &files[0].id,
+                expected_job_id: None,
+                expected_lease_owner: None,
+                active_reverse_lease: None,
+                allowed_media_roots: Some(std::slice::from_ref(&root)),
+                dry_run: false,
+            })
+            .await
+            .unwrap_err();
+        assert!(rev_err.to_string().contains("missing backup path"));
     }
 }

@@ -155,17 +155,23 @@ pub fn parse_tvmaze_schedule(json_str: &str, is_web: bool) -> Result<Vec<RawSigh
             continue;
         }
 
-        let (observed_time_utc, has_exact_time) = if let Some(airstamp) = item.airstamp.as_deref() {
-            if let Ok(dt) = DateTime::parse_from_rfc3339(airstamp) {
-                (dt.with_timezone(&Utc), true)
-            } else {
-                continue;
-            }
+        let (observed_time_utc, has_exact_time, air_schedule) = if let Some(dt) = item
+            .airstamp
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        {
+            let utc_dt = dt.with_timezone(&Utc);
+            // Preserve local broadcast calendar date/offset when the RFC 3339 airstamp
+            // crosses midnight into a different UTC date.
+            let schedule = (dt.date_naive() != utc_dt.date_naive())
+                .then(|| format!("{} ({})", dt.format("%Y-%m-%d %H:%M"), dt.offset()));
+            (utc_dt, true, schedule)
         } else if let Some(airdate) = item.airdate.as_deref() {
             if let Ok(nd) = NaiveDate::parse_from_str(airdate, "%Y-%m-%d") {
                 (
                     Utc.from_utc_datetime(&nd.and_hms_opt(0, 0, 0).expect("valid time")),
                     false,
+                    None,
                 )
             } else {
                 continue;
@@ -321,7 +327,7 @@ pub fn parse_tvmaze_schedule(json_str: &str, is_web: bool) -> Result<Vec<RawSigh
             series_status,
             is_streaming,
             episode_flags,
-            air_schedule: None,
+            air_schedule,
             is_new_series: s_num == 1 && e_num == 1,
             source_added_at: None,
             source_url,

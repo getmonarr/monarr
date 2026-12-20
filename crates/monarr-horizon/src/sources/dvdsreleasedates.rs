@@ -28,6 +28,8 @@ pub async fn collect(http: &PoliteHttpClient, db: &Database) -> Result<SourceBat
 
     let mut sightings = Vec::new();
     let mut any_fetched = false;
+    let mut any_not_modified = false;
+    let mut last_err: Option<monarr_core::MonarrError> = None;
     let mut next_digital_url: Option<String> = None;
 
     for (milestone, url) in pages {
@@ -42,43 +44,69 @@ pub async fn collect(http: &PoliteHttpClient, db: &Database) -> Result<SourceBat
                     next_digital_url = extract_next_month_link(&body);
                 }
             }
-            Ok(FetchOutcome::NotModified) => {}
+            Ok(FetchOutcome::NotModified) => {
+                any_not_modified = true;
+            }
             Err(e) => {
                 tracing::warn!(source = "dvdsreleasedates", milestone, error = %e, "page fetch failed");
+                last_err = Some(e);
             }
         }
     }
 
     if let Some(next_url) = next_digital_url {
-        if let Ok(FetchOutcome::Fetched { body, .. }) = http
+        match http
             .get_text("dvdsreleasedates", &next_url, Some(db), false)
             .await
         {
-            any_fetched = true;
-            sightings.extend(parse_dvdsreleasedates_page(&body, "digital", &next_url));
+            Ok(FetchOutcome::Fetched { body, .. }) => {
+                any_fetched = true;
+                sightings.extend(parse_dvdsreleasedates_page(&body, "digital", &next_url));
+            }
+            Ok(FetchOutcome::NotModified) => {
+                any_not_modified = true;
+            }
+            Err(e) => {
+                tracing::warn!(source = "dvdsreleasedates", milestone = "digital-next", error = %e, "next-month fetch failed");
+                last_err = Some(e);
+            }
+        }
+    }
+
+    if !any_fetched && !any_not_modified {
+        if let Some(err) = last_err {
+            return Err(err);
         }
     }
 
     Ok(SourceBatchResult {
         source: "dvdsreleasedates".to_string(),
         sightings,
+        not_modified: !any_fetched && any_not_modified,
         http_fetched: any_fetched,
         ..Default::default()
     })
 }
 
-fn extract_next_month_link(html: &str) -> Option<String> {
+pub(crate) fn extract_next_month_link(html: &str) -> Option<String> {
     // e.g. <a class='monthlink' href='/digital-releases/2027/1/digital-hd-releases-january-2027' >Jan 2027 &gt;</a>
     let re =
         Regex::new(r#"<a[^>]*class=['"]monthlink['"][^>]*href=['"]([^'"]+)['"][^>]*>[^<]*&gt;"#)
             .ok()?;
     let cap = re.captures(html)?;
     let href = cap[1].trim();
-    if href.starts_with("http") {
-        Some(href.to_string())
-    } else {
-        Some(format!("https://www.dvdsreleasedates.com{href}"))
+    let base = url::Url::parse("https://www.dvdsreleasedates.com/").ok()?;
+    let parsed = base.join(href).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if parsed.scheme() != "https"
+        || (host != "www.dvdsreleasedates.com" && host != "dvdsreleasedates.com")
+    {
+        return None;
     }
+    if parsed.username() != "" || parsed.password().is_some() {
+        return None;
+    }
+    Some(parsed.to_string())
 }
 
 pub fn parse_dvdsreleasedates_page(
@@ -152,7 +180,9 @@ pub fn parse_dvdsreleasedates_page(
             source_key: format!("dvds:{movie_id}"),
             kind: "movie".to_string(),
             title,
-            year: Some(rel_date.year() as u16),
+            // Disc/digital release years frequently differ from the movie's production year
+            // (e.g. catalog 4K re-releases), so only trust the date year on theatrical listings.
+            year: (milestone == "theatrical").then_some(rel_date.year() as u16),
             imdb_id,
             tmdb_id: None,
             tvdb_id: None,

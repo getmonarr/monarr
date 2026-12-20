@@ -2,8 +2,9 @@ mod portable;
 
 use super::feed_recycle::{
     canonical_receipt_id, format_revision_id, lookup_recycle_provenance_tx,
-    parse_bound_feed_action, recycle_and_commit_feed_output, restore_staged_feed_output_with_auth,
-    FeedRemovalError, FeedSource, ParsedFeedAction, RecycleCommitSummary, RestoreBinding,
+    parse_bound_feed_action, reconcile_recycle_intents, recycle_and_commit_feed_output,
+    restore_staged_feed_output_with_auth, FeedRemovalError, FeedSource, ParsedFeedAction,
+    RecycleCommitSummary, RestoreBinding,
 };
 use crate::domains::youtube::{presets, YouTubeEngine};
 use crate::{sanitize_path_segment, ArrEcosystemRegistry};
@@ -108,9 +109,28 @@ impl RssPublicationReceipt {
     }
 }
 
-fn rss_publication_key(item_id: &str) -> String {
+pub(super) fn rss_publication_key(item_id: &str) -> String {
     let digest = Sha256::digest(item_id.as_bytes());
     format!("{RSS_PUBLICATION_KEY_PREFIX}{}", hex::encode(digest))
+}
+
+fn url_fallback_title(raw_url: &str) -> String {
+    let redacted = monarr_core::redact_url_secrets(raw_url.trim());
+    if let Ok(mut parsed) = Url::parse(&redacted) {
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        let cleaned = parsed.to_string();
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    redacted
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("RSS Feed")
+        .to_string()
 }
 
 fn rss_feed_policy_revision(feed: Option<&RssFeedRow>, feed_id: &str) -> String {
@@ -344,13 +364,15 @@ impl FeedsDomain {
 
     fn parse_feed_with_metadata_inner(xml: &str, allow_loopback_test: bool) -> ParsedFeedMetadata {
         let mut reader = Reader::from_str(xml);
-        reader.config_mut().trim_text(true);
+        reader.config_mut().trim_text(false);
         let mut meta = ParsedFeedMetadata::default();
         let mut in_entry = false;
         let mut in_channel_image = false;
         let mut cur_tag = String::new();
         let mut title = String::new();
+        let mut alt_title = String::new();
         let mut desc = String::new();
+        let mut img_url = String::new();
         let mut buf = Vec::new();
 
         loop {
@@ -360,6 +382,7 @@ impl FeedsDomain {
                     let local = raw.rsplit(':').next().unwrap_or("").to_string();
                     if local == "item" || local == "entry" {
                         in_entry = true;
+                        cur_tag.clear();
                     } else if !in_entry {
                         if local == "image" {
                             if let Some(href) = attr_value(e, "href") {
@@ -370,6 +393,7 @@ impl FeedsDomain {
                                 }
                             } else {
                                 in_channel_image = true;
+                                img_url.clear();
                             }
                         }
                         cur_tag = raw;
@@ -393,36 +417,66 @@ impl FeedsDomain {
                         .decode()
                         .map(|c| c.into_owned())
                         .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).to_string());
-                    let trimmed = txt.trim();
-                    if trimmed.is_empty() {
+                    if txt.is_empty() {
                         continue;
                     }
                     let local = cur_tag.rsplit(':').next().unwrap_or("");
                     if in_channel_image && local == "url" {
-                        if meta.artwork_url.is_none()
-                            && (Self::is_safe_feed_url(trimmed) || allow_loopback_test)
-                        {
-                            meta.artwork_url = Some(trimmed.to_string());
-                        }
+                        img_url.push_str(&txt);
                     } else if !in_channel_image {
-                        match local {
-                            "title" if meta.title.is_none() => title.push_str(trimmed),
-                            "description" | "subtitle" | "summary"
+                        match (cur_tag.as_str(), local) {
+                            ("title", _) if meta.title.is_none() => title.push_str(&txt),
+                            (_, "title") if meta.title.is_none() && alt_title.is_empty() => {
+                                alt_title.push_str(&txt);
+                            }
+                            (_, "description" | "subtitle" | "summary")
                                 if meta.description.is_none() =>
                             {
-                                desc.push_str(trimmed);
+                                desc.push_str(&txt);
                             }
                             _ => {}
                         }
                     }
                 }
+                Ok(XmlEvent::GeneralRef(ref e)) if !in_entry => {
+                    let resolved = if let Ok(Some(ch)) = e.resolve_char_ref() {
+                        ch.to_string()
+                    } else {
+                        let raw = e.decode().unwrap_or_default();
+                        quick_xml::escape::resolve_xml_entity(&raw)
+                            .unwrap_or_default()
+                            .to_string()
+                    };
+                    if !resolved.is_empty() {
+                        let local = cur_tag.rsplit(':').next().unwrap_or("");
+                        if in_channel_image && local == "url" {
+                            img_url.push_str(&resolved);
+                        } else if !in_channel_image {
+                            match (cur_tag.as_str(), local) {
+                                ("title", _) if meta.title.is_none() => title.push_str(&resolved),
+                                (_, "title") if meta.title.is_none() && alt_title.is_empty() => {
+                                    alt_title.push_str(&resolved);
+                                }
+                                (_, "description" | "subtitle" | "summary")
+                                    if meta.description.is_none() =>
+                                {
+                                    desc.push_str(&resolved);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 Ok(XmlEvent::CData(ref e)) if !in_entry => {
-                    let txt = String::from_utf8_lossy(e.as_ref()).trim().to_string();
+                    let txt = String::from_utf8_lossy(e.as_ref()).into_owned();
                     if !txt.is_empty() && !in_channel_image {
                         let local = cur_tag.rsplit(':').next().unwrap_or("");
-                        match local {
-                            "title" if meta.title.is_none() => title.push_str(&txt),
-                            "description" | "subtitle" | "summary"
+                        match (cur_tag.as_str(), local) {
+                            ("title", _) if meta.title.is_none() => title.push_str(&txt),
+                            (_, "title") if meta.title.is_none() && alt_title.is_empty() => {
+                                alt_title.push_str(&txt);
+                            }
+                            (_, "description" | "subtitle" | "summary")
                                 if meta.description.is_none() =>
                             {
                                 desc.push_str(&txt);
@@ -432,23 +486,41 @@ impl FeedsDomain {
                     }
                 }
                 Ok(XmlEvent::End(ref e)) => {
-                    let local = String::from_utf8_lossy(e.name().as_ref())
-                        .rsplit(':')
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
+                    let raw = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                    let local = raw.rsplit(':').next().unwrap_or("");
                     if local == "item" || local == "entry" {
                         in_entry = false;
                     } else if local == "image" {
                         in_channel_image = false;
+                        img_url.clear();
                     } else if !in_entry {
-                        if local == "title" && meta.title.is_none() && !title.trim().is_empty() {
-                            meta.title = Some(title.trim().to_string());
-                        } else if matches!(local.as_str(), "description" | "subtitle" | "summary")
+                        if in_channel_image && local == "url" {
+                            let candidate = img_url.trim();
+                            if meta.artwork_url.is_none()
+                                && !candidate.is_empty()
+                                && (Self::is_safe_feed_url(candidate) || allow_loopback_test)
+                            {
+                                meta.artwork_url = Some(candidate.to_string());
+                            }
+                            img_url.clear();
+                        } else if !in_channel_image && raw == "title" && meta.title.is_none() {
+                            let t = title.trim();
+                            if !t.is_empty() {
+                                meta.title = Some(t.to_string());
+                            }
+                        } else if !in_channel_image && local == "title" && meta.title.is_none() {
+                            let t = alt_title.trim();
+                            if !t.is_empty() {
+                                meta.title = Some(t.to_string());
+                            }
+                        } else if !in_channel_image
+                            && matches!(local, "description" | "subtitle" | "summary")
                             && meta.description.is_none()
-                            && !desc.trim().is_empty()
                         {
-                            meta.description = Some(desc.trim().to_string());
+                            let d = desc.trim();
+                            if !d.is_empty() {
+                                meta.description = Some(d.to_string());
+                            }
                         }
                     }
                     cur_tag.clear();
@@ -468,12 +540,17 @@ impl FeedsDomain {
         let mut entries = Vec::new();
         let mut in_entry = false;
         let mut cur_tag = String::new();
+        let mut cur_local = String::new();
         let mut title = String::new();
+        let mut alt_title = String::new();
         let mut enclosure_url = String::new();
         let mut fallback_url = String::new();
+        let mut link_buf = String::new();
         let mut mime_type: Option<String> = None;
         let mut byte_length: Option<u64> = None;
         let mut guid = String::new();
+        let mut guid_buf = String::new();
+        let mut date_buf = String::new();
         let mut published_at: Option<DateTime<Utc>> = None;
         let mut buf = Vec::new();
 
@@ -504,12 +581,8 @@ impl FeedsDomain {
                     if let Some(u) = url_val {
                         if name == "enclosure" || enclosure_url.is_empty() {
                             *enclosure_url = u;
-                            if typ_val.is_some() {
-                                *mime_type = typ_val;
-                            }
-                            if len_val.is_some() {
-                                *byte_length = len_val;
-                            }
+                            *mime_type = typ_val;
+                            *byte_length = len_val;
                         }
                     }
                 } else if name == "link" {
@@ -534,12 +607,8 @@ impl FeedsDomain {
                     if let Some(h) = href {
                         if rel == "enclosure" {
                             *enclosure_url = h;
-                            if typ_val.is_some() {
-                                *mime_type = typ_val;
-                            }
-                            if len_val.is_some() {
-                                *byte_length = len_val;
-                            }
+                            *mime_type = typ_val;
+                            *byte_length = len_val;
                         } else if (rel.is_empty() || rel == "alternate") && fallback_url.is_empty()
                         {
                             *fallback_url = h;
@@ -551,23 +620,32 @@ impl FeedsDomain {
         loop {
             match reader.read_event_into(&mut buf) {
                 Ok(XmlEvent::Start(ref e)) => {
-                    let name = String::from_utf8_lossy(e.name().as_ref())
-                        .rsplit(':')
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
+                    let raw = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                    let name = raw.rsplit(':').next().unwrap_or("").to_string();
                     if name == "item" || name == "entry" {
                         in_entry = true;
                         cur_tag.clear();
+                        cur_local.clear();
                         title.clear();
+                        alt_title.clear();
                         enclosure_url.clear();
                         fallback_url.clear();
+                        link_buf.clear();
                         mime_type = None;
                         byte_length = None;
                         guid.clear();
+                        guid_buf.clear();
+                        date_buf.clear();
                         published_at = None;
                     } else if in_entry {
-                        cur_tag = name.clone();
+                        cur_tag = raw;
+                        cur_local = name.clone();
+                        match name.as_str() {
+                            "link" => link_buf.clear(),
+                            "guid" | "id" => guid_buf.clear(),
+                            "pubdate" | "published" | "updated" => date_buf.clear(),
+                            _ => {}
+                        }
                         capture_media_attrs(
                             &name,
                             e,
@@ -598,19 +676,16 @@ impl FeedsDomain {
                         .decode()
                         .map(|c| c.into_owned())
                         .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).to_string());
-                    let trimmed = txt.trim();
-                    if trimmed.is_empty() {
+                    if txt.is_empty() {
                         continue;
                     }
-                    match cur_tag.as_str() {
-                        "title" => title.push_str(&txt),
-                        "link" if fallback_url.is_empty() => fallback_url = trimmed.to_string(),
-                        "guid" | "id" if guid.is_empty() => guid.push_str(trimmed),
-                        "pubdate" | "published" | "updated" if published_at.is_none() => {
-                            published_at = DateTime::parse_from_rfc2822(trimmed)
-                                .or_else(|_| DateTime::parse_from_rfc3339(trimmed))
-                                .ok()
-                                .map(|d| d.with_timezone(&Utc));
+                    match (cur_tag.as_str(), cur_local.as_str()) {
+                        ("title", _) => title.push_str(&txt),
+                        (_, "title") if title.is_empty() => alt_title.push_str(&txt),
+                        (_, "link") if fallback_url.is_empty() => link_buf.push_str(&txt),
+                        (_, "guid" | "id") if guid.is_empty() => guid_buf.push_str(&txt),
+                        (_, "pubdate" | "published" | "updated") if published_at.is_none() => {
+                            date_buf.push_str(&txt);
                         }
                         _ => {}
                     }
@@ -624,14 +699,29 @@ impl FeedsDomain {
                             .unwrap_or_default()
                             .to_string()
                     };
-                    if !resolved.is_empty() && cur_tag == "title" {
-                        title.push_str(&resolved);
+                    if !resolved.is_empty() {
+                        match (cur_tag.as_str(), cur_local.as_str()) {
+                            ("title", _) => title.push_str(&resolved),
+                            (_, "title") if title.is_empty() => alt_title.push_str(&resolved),
+                            (_, "link") if fallback_url.is_empty() => link_buf.push_str(&resolved),
+                            (_, "guid" | "id") if guid.is_empty() => guid_buf.push_str(&resolved),
+                            _ => {}
+                        }
                     }
                 }
                 Ok(XmlEvent::CData(ref e)) if in_entry => {
-                    let txt = String::from_utf8_lossy(e.as_ref()).trim().to_string();
-                    if !txt.is_empty() && cur_tag == "title" {
-                        title.push_str(&txt);
+                    let txt = String::from_utf8_lossy(e.as_ref()).into_owned();
+                    if !txt.is_empty() {
+                        match (cur_tag.as_str(), cur_local.as_str()) {
+                            ("title", _) => title.push_str(&txt),
+                            (_, "title") if title.is_empty() => alt_title.push_str(&txt),
+                            (_, "link") if fallback_url.is_empty() => link_buf.push_str(&txt),
+                            (_, "guid" | "id") if guid.is_empty() => guid_buf.push_str(&txt),
+                            (_, "pubdate" | "published" | "updated") if published_at.is_none() => {
+                                date_buf.push_str(&txt);
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 Ok(XmlEvent::End(ref e)) => {
@@ -640,7 +730,41 @@ impl FeedsDomain {
                         .next()
                         .unwrap_or("")
                         .to_ascii_lowercase();
+                    if in_entry {
+                        match name.as_str() {
+                            "link" if fallback_url.is_empty() => {
+                                let t = link_buf.trim();
+                                if !t.is_empty() {
+                                    fallback_url = t.to_string();
+                                }
+                                link_buf.clear();
+                            }
+                            "guid" | "id" if guid.is_empty() => {
+                                let t = guid_buf.trim();
+                                if !t.is_empty() {
+                                    guid = t.to_string();
+                                }
+                                guid_buf.clear();
+                            }
+                            "pubdate" | "published" | "updated" if published_at.is_none() => {
+                                let t = date_buf.trim();
+                                if !t.is_empty() {
+                                    published_at = DateTime::parse_from_rfc2822(t)
+                                        .or_else(|_| DateTime::parse_from_rfc3339(t))
+                                        .ok()
+                                        .map(|d| d.with_timezone(&Utc));
+                                }
+                                date_buf.clear();
+                            }
+                            _ => {}
+                        }
+                    }
                     if name == "item" || name == "entry" {
+                        let chosen_title = if !title.trim().is_empty() {
+                            title.trim()
+                        } else {
+                            alt_title.trim()
+                        };
                         let candidate_url = if !enclosure_url.is_empty() {
                             &enclosure_url
                         } else {
@@ -648,9 +772,9 @@ impl FeedsDomain {
                         };
                         let url_ok = Self::is_safe_feed_url(candidate_url)
                             || (cfg!(test) && allow_loopback_test);
-                        if !title.is_empty() && url_ok {
+                        if !chosen_title.is_empty() && url_ok {
                             entries.push(FeedEnclosureItem {
-                                title: title.trim().to_string(),
+                                title: chosen_title.to_string(),
                                 media_url: candidate_url.trim().to_string(),
                                 mime_type: mime_type.clone(),
                                 byte_length,
@@ -659,8 +783,9 @@ impl FeedsDomain {
                             });
                         }
                         in_entry = false;
-                        cur_tag.clear();
                     }
+                    cur_tag.clear();
+                    cur_local.clear();
                 }
                 Ok(XmlEvent::Eof) | Err(_) => break,
                 _ => {}
@@ -675,12 +800,13 @@ impl FeedsDomain {
     /// `<media:description>`, and Shorts detection.
     pub fn parse_youtube_atom_xml(xml: &str) -> Vec<YouTubeAtomEntry> {
         let mut reader = Reader::from_str(xml);
-        reader.config_mut().trim_text(true);
+        reader.config_mut().trim_text(false);
         let mut entries = Vec::new();
         let mut in_entry = false;
         let mut cur_tag = String::new();
         let mut video_id = String::new();
         let mut title = String::new();
+        let mut alt_title = String::new();
         let mut url = String::new();
         let mut published_at: Option<DateTime<Utc>> = None;
         let mut thumbnail_url: Option<String> = None;
@@ -697,6 +823,7 @@ impl FeedsDomain {
                         cur_tag.clear();
                         video_id.clear();
                         title.clear();
+                        alt_title.clear();
                         url.clear();
                         published_at = None;
                         thumbnail_url = None;
@@ -716,36 +843,32 @@ impl FeedsDomain {
                         .decode()
                         .map(|c| c.into_owned())
                         .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).to_string());
-                    let trimmed = txt.trim();
-                    if trimmed.is_empty() {
+                    if txt.is_empty() {
                         continue;
                     }
                     let local = cur_tag.rsplit(':').next().unwrap_or("");
                     match (cur_tag.as_str(), local) {
-                        ("yt:videoid", _) | (_, "videoid") => video_id.push_str(trimmed),
+                        ("yt:videoid", _) | (_, "videoid") => video_id.push_str(txt.trim()),
                         ("media:description", _) | (_, "description") => {
-                            if !description.is_empty() {
-                                description.push('\n');
-                            }
-                            description.push_str(trimmed);
+                            description.push_str(&txt);
                         }
-                        (_, "title") => {
-                            if !title.is_empty() && !title.ends_with(' ') {
-                                title.push(' ');
-                            }
-                            title.push_str(trimmed);
-                        }
+                        ("title", _) => title.push_str(&txt),
+                        (_, "title") if title.is_empty() => alt_title.push_str(&txt),
                         (_, "published") => {
-                            if published_at.is_none() {
-                                published_at = DateTime::parse_from_rfc3339(trimmed)
+                            let t = txt.trim();
+                            if published_at.is_none() && !t.is_empty() {
+                                published_at = DateTime::parse_from_rfc3339(t)
                                     .ok()
                                     .map(|d| d.with_timezone(&Utc));
                             }
                         }
                         (_, "updated") if published_at.is_none() => {
-                            published_at = DateTime::parse_from_rfc3339(trimmed)
-                                .ok()
-                                .map(|d| d.with_timezone(&Utc));
+                            let t = txt.trim();
+                            if !t.is_empty() {
+                                published_at = DateTime::parse_from_rfc3339(t)
+                                    .ok()
+                                    .map(|d| d.with_timezone(&Utc));
+                            }
                         }
                         _ => {}
                     }
@@ -765,28 +888,22 @@ impl FeedsDomain {
                             ("media:description", _) | (_, "description") => {
                                 description.push_str(&resolved);
                             }
-                            (_, "title") => {
-                                if !title.is_empty() && !title.ends_with(' ') {
-                                    title.push(' ');
-                                }
-                                title.push_str(&resolved);
-                            }
+                            ("title", _) => title.push_str(&resolved),
+                            (_, "title") if title.is_empty() => alt_title.push_str(&resolved),
                             _ => {}
                         }
                     }
                 }
                 Ok(XmlEvent::CData(ref e)) if in_entry => {
-                    let txt = String::from_utf8_lossy(e.as_ref()).trim().to_string();
+                    let txt = String::from_utf8_lossy(e.as_ref()).into_owned();
                     if !txt.is_empty() {
                         let local = cur_tag.rsplit(':').next().unwrap_or("");
                         match (cur_tag.as_str(), local) {
                             ("media:description", _) | (_, "description") => {
-                                if !description.is_empty() {
-                                    description.push('\n');
-                                }
                                 description.push_str(&txt);
                             }
-                            (_, "title") => title.push_str(&txt),
+                            ("title", _) => title.push_str(&txt),
+                            (_, "title") if title.is_empty() => alt_title.push_str(&txt),
                             _ => {}
                         }
                     }
@@ -798,23 +915,29 @@ impl FeedsDomain {
                         .unwrap_or("")
                         .to_ascii_lowercase();
                     if local == "entry" {
-                        if !video_id.is_empty() && !title.is_empty() {
+                        let chosen_title = if !title.trim().is_empty() {
+                            title.trim().to_string()
+                        } else {
+                            alt_title.trim().to_string()
+                        };
+                        if !video_id.is_empty() && !chosen_title.is_empty() {
                             let final_url = if url.is_empty() {
                                 format!("https://www.youtube.com/watch?v={video_id}")
                             } else {
                                 url.clone()
                             };
                             let is_short = final_url.contains("/shorts/");
+                            let desc_trimmed = description.trim();
                             entries.push(YouTubeAtomEntry {
                                 video_id: video_id.clone(),
-                                title: title.clone(),
+                                title: chosen_title,
                                 url: final_url,
                                 published_at,
                                 thumbnail_url: thumbnail_url.clone(),
-                                description: if description.is_empty() {
+                                description: if desc_trimmed.is_empty() {
                                     None
                                 } else {
-                                    Some(description.clone())
+                                    Some(desc_trimmed.to_string())
                                 },
                                 is_short,
                             });
@@ -1272,6 +1395,12 @@ impl RssFeedEngine {
         if let Err(err) = self.reconcile_pending_publications().await {
             warn!(error = %err, "initial RSS receipt recovery failed");
         }
+        let recycle_roots = self.collect_recycle_roots().await;
+        match reconcile_recycle_intents(&self.db, FeedSource::Rss, &recycle_roots).await {
+            Ok(n) if n > 0 => info!(reconciled = n, "reconciled interrupted RSS recycle intents"),
+            Ok(_) => {}
+            Err(err) => warn!(error = %err, "initial RSS recycle intent reconciliation failed"),
+        }
         let poll_secs = self.cfg.read().await.rss_poll_interval_secs.max(60);
         let mut poll_tick = tokio::time::interval(Duration::from_secs(poll_secs));
         let mut queue_tick = tokio::time::interval(Duration::from_secs(30));
@@ -1346,7 +1475,7 @@ impl RssFeedEngine {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or(meta.title.clone())
-            .unwrap_or_else(|| req.feed_url.clone());
+            .unwrap_or_else(|| url_fallback_title(&req.feed_url));
 
         if req.dry_run {
             return Ok(json!({
@@ -1417,7 +1546,7 @@ impl RssFeedEngine {
         let title = meta
             .title
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| feed_url.to_string());
+            .unwrap_or_else(|| url_fallback_title(feed_url));
         Ok(json!({
             "title": title,
             "description": meta.description,
@@ -1534,9 +1663,48 @@ impl RssFeedEngine {
                 }
             }
         }
+        let feed_id_owned = id.to_string();
+        let item_ids: Vec<String> = self
+            .db
+            .with_conn(move |conn| {
+                let mut stmt = conn
+                    .prepare("SELECT id FROM rss_feed_items WHERE feed_id = ?1")
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![feed_id_owned], |r| r.get::<_, String>(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+                Ok(out)
+            })
+            .await
+            .unwrap_or_default();
         let deleted = self.db.delete_rss_feed(id).await?;
         if !deleted {
             return Err(MonarrError::NotFound(format!("rss feed '{id}' not found")));
+        }
+        if !item_ids.is_empty() {
+            let _ = self
+                .db
+                .with_conn(move |conn| {
+                    for iid in item_ids {
+                        let pkey = format!("rss.enclosure.partial.v1.{iid}");
+                        let hkey = format!("rss.enclosure.history.v1.{iid}");
+                        let rkey = rss_publication_key(&iid);
+                        let _ = conn.execute(
+                            "DELETE FROM kv_settings WHERE key IN (?1, ?2)",
+                            params![pkey, hkey],
+                        );
+                        let _ = conn.execute(
+                            "DELETE FROM kv_settings WHERE key = ?1 AND COALESCE(json_extract(value_json, '$.committed'), 0) = 0",
+                            params![rkey],
+                        );
+                    }
+                    Ok(())
+                })
+                .await;
         }
         Ok(json!({ "deleted": true, "id": id }))
     }
@@ -1714,7 +1882,7 @@ impl RssFeedEngine {
         &self,
         item_id: &str,
         action: &str,
-        authorize_commit: F,
+        mut authorize_commit: F,
     ) -> Result<Value>
     where
         F: FnMut() -> Fut,
@@ -1775,6 +1943,7 @@ impl RssFeedEngine {
                     .await?;
             }
             "delete_file" => {
+                authorize_commit().await?;
                 if self
                     .active_downloads
                     .lock()
@@ -1881,9 +2050,10 @@ impl RssFeedEngine {
             Ok(f) => f,
             Err(e) => {
                 if !dry_run {
+                    let safe_err = monarr_core::redact_embedded_urls(&e.to_string());
                     let _ = self
                         .db
-                        .mark_rss_feed_polled(&feed.id, None, None, Some(&e.to_string()))
+                        .mark_rss_feed_polled(&feed.id, None, None, Some(&safe_err))
                         .await;
                 }
                 return Err(e);
@@ -1923,7 +2093,21 @@ impl RssFeedEngine {
             FeedsDomain::parse_feed_with_metadata_inner(&body, self.allow_loopback_in_tests());
         let mut items = meta.items;
         if let Some(max_keep) = feed.max_items_keep {
-            items.truncate(max_keep.max(1) as usize);
+            let keep = max_keep.max(1) as usize;
+            if items.len() > keep {
+                let mut order: Vec<usize> = (0..items.len()).collect();
+                order.sort_by(|&a, &b| items[b].published_at.cmp(&items[a].published_at));
+                let mut keep_mask = vec![false; items.len()];
+                for idx in order.into_iter().take(keep) {
+                    keep_mask[idx] = true;
+                }
+                let mut i = 0usize;
+                items.retain(|_| {
+                    let k = keep_mask[i];
+                    i += 1;
+                    k
+                });
+            }
         }
 
         if dry_run {
@@ -1957,6 +2141,31 @@ impl RssFeedEngine {
                 &hex::encode(Sha256::digest(format!("{}:{guid}", feed.id).as_bytes()))[..16]
             );
             let existing = self.db.get_rss_feed_item(&item_id).await?;
+            let user_protected = existing.as_ref().is_some_and(|prev| {
+                matches!(
+                    prev.skip_reason.as_deref(),
+                    Some("manual_skip" | "retention_pruned" | "manual_delete")
+                )
+            });
+            let (url_for_upsert, allow_url_update) = if let Some(ref prev) = existing {
+                if user_protected || prev.media_url == item.media_url {
+                    (prev.media_url.clone(), false)
+                } else {
+                    let history = self.load_enclosure_history(&item_id).await;
+                    let redacted_media_url = monarr_core::redact_url_secrets(&item.media_url);
+                    let already_downloaded = history.iter().any(|h| {
+                        (h.media_url == item.media_url || h.media_url == redacted_media_url)
+                            && h.downloaded_bytes.is_some()
+                    });
+                    if already_downloaded || (prev.status == "downloaded" && status != "queued") {
+                        (prev.media_url.clone(), false)
+                    } else {
+                        (item.media_url.clone(), true)
+                    }
+                }
+            } else {
+                (item.media_url.clone(), false)
+            };
             let inserted = self
                 .db
                 .upsert_rss_feed_item_discovered(&NewRssFeedItemInput {
@@ -1964,7 +2173,7 @@ impl RssFeedEngine {
                     feed_id: feed.id.clone(),
                     item_guid: guid,
                     title: item.title.clone(),
-                    media_url: item.media_url.clone(),
+                    media_url: url_for_upsert,
                     mime_type: item.mime_type.clone(),
                     expected_bytes: item.byte_length,
                     published_at: item.published_at,
@@ -1980,25 +2189,15 @@ impl RssFeedEngine {
                     skipped += 1;
                 }
             } else if let Some(prev) = existing {
-                if prev.media_url != item.media_url {
+                if allow_url_update {
+                    // Cancel any in-flight download for the old URL before clearing partial state.
+                    if let Ok(guard) = self.active_downloads.lock() {
+                        if let Some((_, token)) = guard.get(&item_id) {
+                            token.cancel();
+                        }
+                    }
                     let _ = self.clear_partial_enclosure_state(&item_id).await;
-                    let history = self.load_enclosure_history(&item_id).await;
-                    let redacted_media_url = monarr_core::redact_url_secrets(&item.media_url);
-                    let already_downloaded = (prev.status == "downloaded"
-                        && prev.media_url == item.media_url)
-                        || history.iter().any(|h| {
-                            (h.media_url == item.media_url || h.media_url == redacted_media_url)
-                                && h.downloaded_bytes.is_some()
-                        });
-                    let protected_skip_or_delete = matches!(
-                        prev.skip_reason.as_deref(),
-                        Some("manual_skip" | "retention_pruned" | "manual_delete")
-                    );
-                    if !already_downloaded
-                        && !protected_skip_or_delete
-                        && status == "queued"
-                        && prev.status != "queued"
-                    {
+                    if status == "queued" && prev.status != "queued" {
                         self.db
                             .set_rss_item_status(&item_id, "queued", None)
                             .await?;
@@ -2114,7 +2313,8 @@ impl RssFeedEngine {
                 Ok(()) => succeeded += 1,
                 Err(e) => {
                     failed += 1;
-                    warn!(item_id = %item.id, error = %e, "rss enclosure download failed");
+                    let safe_err = monarr_core::redact_embedded_urls(&e.to_string());
+                    warn!(item_id = %item.id, error = %safe_err, "rss enclosure download failed");
                     if self
                         .db
                         .get_rss_feed_item(&item.id)
@@ -2125,7 +2325,7 @@ impl RssFeedEngine {
                     {
                         let _ = self
                             .db
-                            .mark_rss_download_failed(&item.id, &item.media_url, &e.to_string())
+                            .mark_rss_download_failed(&item.id, &item.media_url, &safe_err)
                             .await;
                     }
                 }
@@ -2136,6 +2336,39 @@ impl RssFeedEngine {
             "succeeded": succeeded,
             "failed": failed,
         }))
+    }
+
+    async fn collect_recycle_roots(&self) -> Vec<PathBuf> {
+        let mut roots = vec![self.cfg.read().await.root_path.clone()];
+        if let Ok(extra) = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT DISTINCT output_root FROM rss_feeds
+                         WHERE output_root IS NOT NULL AND length(trim(output_root)) > 0",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(PathBuf::from(
+                        r.map_err(|e| MonarrError::Database(e.to_string()))?,
+                    ));
+                }
+                Ok(out)
+            })
+            .await
+        {
+            for p in extra {
+                if !roots.contains(&p) {
+                    roots.push(p);
+                }
+            }
+        }
+        roots
     }
 
     async fn effective_feed_root(
@@ -2306,7 +2539,8 @@ impl RssFeedEngine {
                         )
                         .await;
                         return Err(MonarrError::Network(format!(
-                            "rss enclosure stream error: {e}"
+                            "rss enclosure stream error: {}",
+                            monarr_kernel::http::redact_error(&e)
                         )));
                     }
                 }
@@ -2323,9 +2557,14 @@ impl RssFeedEngine {
                 )));
             }
             for sub in chunk.chunks(RSS_DOWNLOAD_CHUNK_BYTES) {
-                file.write_all(sub)
-                    .await
-                    .map_err(|e| MonarrError::Storage(format!("failed writing rss chunk: {e}")))?;
+                if let Err(e) = file.write_all(sub).await {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    let _ = self.clear_partial_enclosure_state(&item.id).await;
+                    return Err(MonarrError::Storage(format!(
+                        "failed writing rss chunk: {e}"
+                    )));
+                }
             }
             if last_emit.elapsed() >= Duration::from_secs(1) {
                 last_emit = Instant::now();
@@ -2560,7 +2799,14 @@ impl RssFeedEngine {
                 })
                 .await
                 {
-                    let _ = prep.discard_uncommitted();
+                    let root_rb = root.clone();
+                    let prep_rb = prep.clone();
+                    let _ = blocking_storage(move || {
+                        let roots = std::slice::from_ref(&root_rb);
+                        prep_rb.rollback_uncommitted(roots)
+                    })
+                    .await;
+                    let _ = self.delete_uncommitted_rss_receipt_kv(&receipt_key).await;
                     return Err(e);
                 }
                 (dest_path, Some(prep), pending_val)
@@ -2758,6 +3004,22 @@ impl RssFeedEngine {
         Ok(())
     }
 
+    async fn delete_uncommitted_rss_receipt_kv(&self, receipt_key: &str) -> Result<()> {
+        let key = receipt_key.to_string();
+        self.db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "DELETE FROM kv_settings
+                     WHERE key = ?1
+                       AND COALESCE(json_extract(value_json, '$.committed'), 0) = 0",
+                    params![key],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await
+    }
+
     async fn delete_rss_receipt_kv(&self, receipt_key: &str) -> Result<()> {
         let key = receipt_key.to_string();
         self.db
@@ -2895,11 +3157,32 @@ impl RssFeedEngine {
             .pending_publication_receipts(RSS_PUBLICATION_KEY_PREFIX)
             .await?;
         let mut recovered = 0usize;
+        let mut failures: Vec<String> = Vec::new();
         for (key, val) in pending {
-            let receipt: RssPublicationReceipt = serde_json::from_value(val.clone())
-                .map_err(|e| MonarrError::Policy(format!("corrupt rss receipt: {e}")))?;
-            self.recover_rss_receipt(&key, &val, receipt, None).await?;
-            recovered += 1;
+            let receipt: RssPublicationReceipt = match serde_json::from_value(val.clone()) {
+                Ok(r) => r,
+                Err(e) => {
+                    let safe_err = monarr_core::redact_embedded_urls(&e.to_string());
+                    warn!(key = %key, error = %safe_err, "skipping corrupt rss publication receipt");
+                    failures.push(format!("{key}: corrupt receipt ({safe_err})"));
+                    continue;
+                }
+            };
+            match self.recover_rss_receipt(&key, &val, receipt, None).await {
+                Ok(()) => recovered += 1,
+                Err(e) => {
+                    let safe_err = monarr_core::redact_embedded_urls(&e.to_string());
+                    warn!(key = %key, error = %safe_err, "failed reconciling rss publication receipt; continuing");
+                    failures.push(format!("{key}: {safe_err}"));
+                }
+            }
+        }
+        if !failures.is_empty() {
+            return Err(MonarrError::Storage(format!(
+                "rss publication reconciliation failed for {} receipt(s) after recovering {recovered}: {}",
+                failures.len(),
+                failures.join("; ")
+            )));
         }
         Ok(recovered)
     }
@@ -3145,6 +3428,9 @@ impl RssFeedEngine {
                 true,
                 max_redirects,
                 |mut req, same_origin| {
+                    // Send Range/If-Range only to the originating origin so validators and byte
+                    // offsets are not forwarded across redirects; cross-origin 200 OK resets cleanly
+                    // to resume_offset=0 below.
                     if same_origin {
                         if let Some((offset, ref validator)) = resume_req {
                             req = req.header(RANGE, format!("bytes={offset}-"));
@@ -3332,17 +3618,24 @@ impl RssFeedEngine {
             }
         }
         let cid = format!("rss-feed-{feed_id}");
+        let safe_title = if feed_title.trim_start().starts_with("http://")
+            || feed_title.trim_start().starts_with("https://")
+        {
+            url_fallback_title(feed_title)
+        } else {
+            feed_title.to_string()
+        };
         let now = Utc::now();
         self.db
             .upsert_catalog_item(&CatalogItem {
                 id: cid.clone(),
                 kind: MediaKind::ChannelFeed,
-                title: feed_title.to_string(),
+                title: safe_title.clone(),
                 year: None,
                 external_id: Some(feed_id.to_string()),
                 monitored: feed.is_some_and(|f| f.enabled),
                 quality_profile: "feeds-audio".to_string(),
-                root_path: root.join(sanitize_path_segment(feed_title)),
+                root_path: root.join(sanitize_path_segment(&safe_title)),
                 status: "continuing".to_string(),
                 metadata_json: json!({
                     "source": "rss",
@@ -8414,5 +8707,106 @@ mod tests {
         assert!(!root.join("Slow Feed").exists());
         assert!(db.get_rss_feed_item(&item_id).await.unwrap().is_none());
         srv.abort();
+    }
+
+    #[test]
+    fn as69_xml_preserves_distinct_primary_title_entities_and_full_guid() {
+        let rss = r#"<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+          <channel>
+            <title>Tom &amp; Jerry&apos;s Show</title>
+            <item>
+              <title>Ep &amp; 1</title>
+              <itunes:title>Duplicate Subtitle</itunes:title>
+              <guid>https://example.org/ep?a=1&amp;b=2</guid>
+              <enclosure url="https://example.org/a.mp3" type="audio/mpeg" length="123" />
+              <enclosure url="https://example.org/b.mp3" />
+            </item>
+          </channel>
+        </rss>"#;
+        let meta = FeedsDomain::parse_feed_with_metadata(rss);
+        assert_eq!(meta.title.as_deref(), Some("Tom & Jerry's Show"));
+        assert_eq!(meta.items.len(), 1);
+        assert_eq!(meta.items[0].title, "Ep & 1");
+        assert_eq!(
+            meta.items[0].guid.as_deref(),
+            Some("https://example.org/ep?a=1&b=2")
+        );
+        // Second enclosure without type/length must not inherit first enclosure's metadata.
+        assert_eq!(meta.items[0].media_url, "https://example.org/b.mp3");
+        assert!(meta.items[0].mime_type.is_none());
+        assert!(meta.items[0].byte_length.is_none());
+
+        let atom = r#"<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/">
+          <entry>
+            <yt:videoId>abcdefghijk</yt:videoId>
+            <title>Tom&apos;s Video</title>
+            <media:group><media:title>Tom&apos;s Video</media:title></media:group>
+          </entry>
+        </feed>"#;
+        let entries = FeedsDomain::parse_youtube_atom_xml(atom);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].title, "Tom's Video");
+    }
+
+    #[test]
+    fn as72_url_fallback_title_strips_query_and_secrets() {
+        let cleaned = url_fallback_title("https://alice:pw@cdn.example/rss.xml?token=SECRET#frag");
+        assert!(!cleaned.contains("SECRET"));
+        assert!(!cleaned.contains("pw"));
+        assert!(!cleaned.contains('?'));
+        assert!(!cleaned.contains('#'));
+        assert_eq!(cleaned, "https://cdn.example/rss.xml");
+    }
+
+    #[tokio::test]
+    async fn as27_as71_as81_corrupt_receipt_isolated_and_auth_checked_on_delete() {
+        let db = Database::open_in_memory().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = FeedsDomainConfig {
+            root_path: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        let engine = RssFeedEngine::new(cfg, db.clone(), EventBus::default());
+
+        // AS-27: corrupt RSS receipt is isolated (remaining receipts still run) and surfaced as Err.
+        db.set_kv("publication.rss.v1.corrupt", &json!("not-an-object"))
+            .await
+            .unwrap();
+        assert!(engine.reconcile_pending_publications().await.is_err());
+
+        // AS-81: failing authorize_commit blocks delete_file before recycling.
+        db.upsert_rss_feed(&NewRssFeedInput {
+            id: "f-auth".into(),
+            title: "Auth Feed".into(),
+            feed_url: "https://example.org/auth.xml".into(),
+            enabled: true,
+            poll_interval_secs: 300,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let fpath = tmp.path().join("ep.mp3");
+        std::fs::write(&fpath, b"keep-me").unwrap();
+        db.upsert_rss_feed_item_discovered(&NewRssFeedItemInput {
+            id: "i-auth".into(),
+            feed_id: "f-auth".into(),
+            item_guid: "g-auth".into(),
+            title: "Ep".into(),
+            media_url: "https://example.org/ep.mp3".into(),
+            status: "downloaded".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        db.mark_rss_item_downloaded("i-auth", None, &fpath.to_string_lossy(), 7)
+            .await
+            .unwrap();
+        let res = engine
+            .item_action_with_auth("i-auth", "delete_file", || {
+                std::future::ready(Err(MonarrError::Policy("denied".into())))
+            })
+            .await;
+        assert!(matches!(res, Err(MonarrError::Policy(_))));
+        assert!(fpath.exists());
     }
 }

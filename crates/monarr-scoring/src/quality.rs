@@ -492,6 +492,13 @@ impl ArrQuality {
         }
     }
 
+    /// Canonical ascending quality rank (higher = better quality).
+    /// Distinguishes `Unknown`/`Cam`/`Dvd` and same-resolution tiers
+    /// (`HDTV-1080p < WEBRip-1080p < WEBDL-1080p < Bluray-1080p < Remux-1080p`).
+    pub fn canonical_rank(&self) -> usize {
+        Self::ALL.iter().position(|q| q == self).unwrap_or(0)
+    }
+
     pub fn modifier(&self) -> QualityModifier {
         match self {
             Self::Regional => QualityModifier::Regional,

@@ -8,8 +8,8 @@
 use super::{validate_format_slot_separation, ReadingFormatSlot};
 use chrono::{DateTime, Utc};
 use monarr_core::{
-    CatalogItem, CatalogNode, CatalogNodeKind, DomainScoreResult, MediaKind, MonarrError,
-    NodeStatus, ReleaseGateStatus, Result,
+    CatalogItem, CatalogNode, DomainScoreResult, MediaKind, MonarrError, NodeStatus,
+    ReleaseGateStatus, Result,
 };
 use monarr_db::Database;
 use serde::{Deserialize, Serialize};
@@ -1057,139 +1057,299 @@ pub async fn reconcile_detached_reading_import(
         let edition_node_id =
             format!("{source_system}:ed:{source_author_id}:{source_book_id}:{source_edition_id}");
 
-        let existing = db.get_catalog_item(&item_id).await?;
-        let created_at = existing.as_ref().map(|i| i.created_at).unwrap_or(now);
-        let status = existing
-            .as_ref()
-            .map(|i| i.status.clone())
-            .unwrap_or_else(|| {
-                if rec.monitored {
-                    "wanted".to_string()
-                } else {
-                    "unmonitored".to_string()
-                }
-            });
-
-        let item = CatalogItem {
-            id: item_id.clone(),
-            kind,
-            title: title.to_string(),
-            year: rec.year,
-            external_id: Some(format!("{source_system}:book:{source_book_id}")),
-            monitored: rec.monitored,
-            quality_profile: "default".to_string(),
-            root_path: rec.root_path.clone(),
-            status,
-            metadata_json: json!({
-                "source_system": source_system,
-                "source_author_id": source_author_id,
-                "source_book_id": source_book_id,
-                "source_edition_id": source_edition_id,
-                "author_name": author_name,
-                "work_id": format!("{source_system}:work:{source_author_id}:{source_book_id}"),
-                "detached_migration": true,
-            }),
-            created_at,
-            updated_at: now,
-        };
-        db.upsert_catalog_item(&item).await?;
-        if existing.is_some() {
-            summary.updated_items += 1;
-        } else {
-            summary.inserted_items += 1;
-        }
-
-        let mut edition_meta = json!({
-            "edition_id": edition_node_id,
-            "source_system": source_system,
-            "source_author_id": source_author_id,
-            "source_book_id": source_book_id,
-            "source_edition_id": source_edition_id,
-            "language": language,
-            "format": slot_label,
-        });
-        if let Some(ref narrator) = rec
+        let rec_monitored = rec.monitored;
+        let rec_year = rec.year;
+        let rec_root_path = rec.root_path.to_string_lossy().into_owned();
+        let rec_narrator = rec
             .narrator
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            edition_meta["narrator"] = json!(narrator);
-        }
-        if let Some(abr) = rec.abridgement {
-            edition_meta["abridgement"] = json!(abr.as_str());
-        }
-        if let Some(parts) = rec.expected_parts.filter(|&p| p > 0) {
-            edition_meta["expected_parts"] = json!(parts);
-        }
+            .map(ToOwned::to_owned);
+        let rec_abridgement = rec.abridgement;
+        let rec_format_slot = rec.format_slot;
+        let rec_expected_parts = rec.expected_parts;
+        let author_name_owned = author_name.to_string();
+        let title_owned = title.to_string();
+        let item_id_c = item_id.clone();
+        let edition_node_id_c = edition_node_id.clone();
+        let now_s = now.to_rfc3339();
+        let slot_label_owned = slot_label.to_string();
 
-        let edition_node = CatalogNode {
-            id: edition_node_id.clone(),
-            catalog_item_id: item_id.clone(),
-            parent_node_id: None,
-            node_kind: CatalogNodeKind::Edition,
-            index_number: Some(1),
-            secondary_index: Some(1),
-            title: title.to_string(),
-            monitored: rec.monitored,
-            air_or_release_at: None,
-            status: if rec.monitored {
-                NodeStatus::Wanted
-            } else {
-                NodeStatus::Unmonitored
-            },
-            cutoff_met: false,
-            domain_meta: edition_meta,
-            created_at,
-            updated_at: now,
-        };
-        db.upsert_catalog_node(&edition_node).await?;
-        summary.upserted_editions += 1;
+        let was_existing = db
+            .with_conn(move |conn| {
+                use monarr_db::rusqlite::{params, OptionalExtension, TransactionBehavior};
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
 
-        if kind == MediaKind::Audiobook {
-            let part_count = rec.expected_parts.unwrap_or(1).clamp(1, 256);
-            for part_idx in 1..=part_count {
-                let mut part_meta = json!({
-                    "edition_id": edition_node_id,
-                    "source_edition_id": source_edition_id,
-                    "language": language,
-                    "format": slot_label,
-                    "expected_parts": part_count,
+                let existing_item: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT status, created_at FROM catalog_items WHERE id = ?1",
+                        params![item_id_c],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let (item_status, item_created_at) = existing_item.clone().unwrap_or_else(|| {
+                    (
+                        if rec_monitored {
+                            "wanted".to_string()
+                        } else {
+                            "unmonitored".to_string()
+                        },
+                        now_s.clone(),
+                    )
                 });
-                if let Some(ref narrator) = rec
-                    .narrator
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    part_meta["narrator"] = json!(narrator);
+                let item_meta_s = json!({
+                    "source_system": source_system,
+                    "source_author_id": source_author_id,
+                    "source_book_id": source_book_id,
+                    "source_edition_id": source_edition_id,
+                    "author_name": author_name_owned,
+                    "work_id": format!("{source_system}:work:{source_author_id}:{source_book_id}"),
+                    "detached_migration": true,
+                })
+                .to_string();
+                let item_written = tx
+                    .execute(
+                        "INSERT INTO catalog_items (id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                         ON CONFLICT(id) DO UPDATE SET
+                           title = excluded.title,
+                           year = excluded.year,
+                           external_id = excluded.external_id,
+                           monitored = excluded.monitored,
+                           root_path = excluded.root_path,
+                           status = catalog_items.status,
+                           metadata_json = excluded.metadata_json,
+                           updated_at = excluded.updated_at
+                         WHERE NOT monarr_restricted_kind(catalog_items.kind)",
+                        params![
+                            item_id_c,
+                            kind.as_str(),
+                            title_owned,
+                            rec_year.map(i64::from),
+                            format!("{source_system}:book:{source_book_id}"),
+                            if rec_monitored { 1i64 } else { 0i64 },
+                            "default",
+                            rec_root_path,
+                            item_status,
+                            item_meta_s,
+                            item_created_at,
+                            now_s,
+                        ],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                if item_written != 1 {
+                    return Err(MonarrError::Policy("catalog scope unavailable".into()));
                 }
-                if let Some(abr) = rec.abridgement {
-                    part_meta["abridgement"] = json!(abr.as_str());
-                }
-                let chapter = CatalogNode {
-                    id: format!("{edition_node_id}:part-{part_idx:03}"),
-                    catalog_item_id: item_id.clone(),
-                    parent_node_id: Some(edition_node_id.clone()),
-                    node_kind: CatalogNodeKind::Chapter,
-                    index_number: Some(part_idx as i32),
-                    secondary_index: Some(1),
-                    title: format!("Part {part_idx}"),
-                    monitored: rec.monitored,
-                    air_or_release_at: None,
-                    status: if rec.monitored {
-                        NodeStatus::Wanted
-                    } else {
-                        NodeStatus::Unmonitored
-                    },
-                    cutoff_met: false,
-                    domain_meta: part_meta,
-                    created_at,
-                    updated_at: now,
+
+                let existing_ed: Option<(String, i64, String, String)> = tx
+                    .query_row(
+                        "SELECT status, cutoff_met, domain_meta_json, created_at FROM catalog_nodes WHERE id = ?1",
+                        params![edition_node_id_c],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let incoming_refresh = RefreshedEditionMetadata {
+                    edition_id: Some(edition_node_id_c.clone()),
+                    title: Some(title_owned.clone()),
+                    language: Some(language.clone()),
+                    narrator: rec_narrator.clone(),
+                    abridgement: rec_abridgement,
+                    format_slot: Some(rec_format_slot),
+                    isbn13: None,
+                    asin: None,
                 };
-                db.upsert_catalog_node(&chapter).await?;
-            }
+                let (ed_status, ed_cutoff_met, edition_meta, ed_created_at) =
+                    if let Some((st, cm, dm_s, ca)) = existing_ed {
+                        let mut dm: Value =
+                            serde_json::from_str(&dm_s).unwrap_or_else(|_| json!({}));
+                        let _ = apply_metadata_refresh_to_node_meta(&mut dm, &incoming_refresh)?;
+                        dm["source_system"] = json!(source_system);
+                        dm["source_author_id"] = json!(source_author_id);
+                        dm["source_book_id"] = json!(source_book_id);
+                        dm["source_edition_id"] = json!(source_edition_id);
+                        if let Some(parts) = rec_expected_parts.filter(|&p| p > 0) {
+                            dm["expected_parts"] = json!(parts);
+                        }
+                        let preserved_status = if st == NodeStatus::Available.as_str() {
+                            st
+                        } else if rec_monitored {
+                            NodeStatus::Wanted.as_str().to_string()
+                        } else {
+                            NodeStatus::Unmonitored.as_str().to_string()
+                        };
+                        (preserved_status, cm, dm, ca)
+                    } else {
+                        let mut dm = json!({
+                            "edition_id": edition_node_id_c,
+                            "source_system": source_system,
+                            "source_author_id": source_author_id,
+                            "source_book_id": source_book_id,
+                            "source_edition_id": source_edition_id,
+                            "language": language,
+                            "format": slot_label_owned,
+                        });
+                        if let Some(ref narrator) = rec_narrator {
+                            dm["narrator"] = json!(narrator);
+                        }
+                        if let Some(abr) = rec_abridgement {
+                            dm["abridgement"] = json!(abr.as_str());
+                        }
+                        if let Some(parts) = rec_expected_parts.filter(|&p| p > 0) {
+                            dm["expected_parts"] = json!(parts);
+                        }
+                        let st = if rec_monitored {
+                            NodeStatus::Wanted.as_str().to_string()
+                        } else {
+                            NodeStatus::Unmonitored.as_str().to_string()
+                        };
+                        (st, 0i64, dm, now_s.clone())
+                    };
+                let _ = edition_meta.as_object();
+                let ed_written = tx
+                    .execute(
+                        "INSERT INTO catalog_nodes (id, catalog_item_id, parent_node_id, node_kind, index_number, secondary_index, title, monitored, air_or_release_at, status, cutoff_met, domain_meta_json, created_at, updated_at)
+                         SELECT ?1, ?2, NULL, 'edition', 1, 1, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9
+                         WHERE NOT EXISTS (SELECT 1 FROM catalog_items WHERE id = ?2 AND monarr_restricted_kind(kind))
+                         ON CONFLICT(id) DO UPDATE SET
+                           title = excluded.title,
+                           monitored = excluded.monitored,
+                           status = excluded.status,
+                           cutoff_met = excluded.cutoff_met,
+                           domain_meta_json = excluded.domain_meta_json,
+                           updated_at = excluded.updated_at
+                         WHERE catalog_nodes.catalog_item_id = excluded.catalog_item_id
+                           AND NOT EXISTS (SELECT 1 FROM catalog_items WHERE id = catalog_nodes.catalog_item_id AND monarr_restricted_kind(kind))",
+                        params![
+                            edition_node_id_c,
+                            item_id_c,
+                            title_owned,
+                            if rec_monitored { 1i64 } else { 0i64 },
+                            ed_status,
+                            ed_cutoff_met,
+                            edition_meta.to_string(),
+                            ed_created_at,
+                            now_s,
+                        ],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                if ed_written != 1 {
+                    return Err(MonarrError::Policy("catalog scope unavailable".into()));
+                }
+
+                if kind == MediaKind::Audiobook {
+                    let part_count = rec_expected_parts.unwrap_or(1).clamp(1, 256);
+                    for part_idx in 1..=part_count {
+                        let part_id = format!("{edition_node_id_c}:part-{part_idx:03}");
+                        let existing_part: Option<(String, i64, String, String)> = tx
+                            .query_row(
+                                "SELECT status, cutoff_met, domain_meta_json, created_at FROM catalog_nodes WHERE id = ?1",
+                                params![part_id],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                            )
+                            .optional()
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        let (part_status, part_cutoff, part_meta, part_created) =
+                            if let Some((st, cm, dm_s, ca)) = existing_part {
+                                let mut dm: Value =
+                                    serde_json::from_str(&dm_s).unwrap_or_else(|_| json!({}));
+                                let _ = apply_metadata_refresh_to_node_meta(
+                                    &mut dm,
+                                    &incoming_refresh,
+                                )?;
+                                dm["source_edition_id"] = json!(source_edition_id);
+                                dm["expected_parts"] = json!(part_count);
+                                let preserved_status = if st == NodeStatus::Available.as_str() {
+                                    st
+                                } else if rec_monitored {
+                                    NodeStatus::Wanted.as_str().to_string()
+                                } else {
+                                    NodeStatus::Unmonitored.as_str().to_string()
+                                };
+                                (preserved_status, cm, dm, ca)
+                            } else {
+                                let mut dm = json!({
+                                    "edition_id": edition_node_id_c,
+                                    "source_edition_id": source_edition_id,
+                                    "language": language,
+                                    "format": slot_label_owned,
+                                    "expected_parts": part_count,
+                                });
+                                if let Some(ref narrator) = rec_narrator {
+                                    dm["narrator"] = json!(narrator);
+                                }
+                                if let Some(abr) = rec_abridgement {
+                                    dm["abridgement"] = json!(abr.as_str());
+                                }
+                                let st = if rec_monitored {
+                                    NodeStatus::Wanted.as_str().to_string()
+                                } else {
+                                    NodeStatus::Unmonitored.as_str().to_string()
+                                };
+                                (st, 0i64, dm, now_s.clone())
+                            };
+                        let _ = part_meta.as_object();
+                        tx.execute(
+                            "INSERT INTO catalog_nodes (id, catalog_item_id, parent_node_id, node_kind, index_number, secondary_index, title, monitored, air_or_release_at, status, cutoff_met, domain_meta_json, created_at, updated_at)
+                             SELECT ?1, ?2, ?3, 'chapter', ?4, 1, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11
+                             WHERE NOT EXISTS (SELECT 1 FROM catalog_items WHERE id = ?2 AND monarr_restricted_kind(kind))
+                             ON CONFLICT(id) DO UPDATE SET
+                               title = excluded.title,
+                               monitored = excluded.monitored,
+                               status = excluded.status,
+                               cutoff_met = excluded.cutoff_met,
+                               domain_meta_json = excluded.domain_meta_json,
+                               updated_at = excluded.updated_at
+                             WHERE catalog_nodes.catalog_item_id = excluded.catalog_item_id
+                               AND NOT EXISTS (SELECT 1 FROM catalog_items WHERE id = catalog_nodes.catalog_item_id AND monarr_restricted_kind(kind))",
+                            params![
+                                part_id,
+                                item_id_c,
+                                edition_node_id_c,
+                                i64::from(part_idx),
+                                format!("Part {part_idx}"),
+                                if rec_monitored { 1i64 } else { 0i64 },
+                                part_status,
+                                part_cutoff,
+                                part_meta.to_string(),
+                                part_created,
+                                now_s,
+                            ],
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    }
+                    // Prune orphaned trailing part nodes when expected_parts shrinks (only if unattached).
+                    tx.execute(
+                        "DELETE FROM catalog_nodes
+                         WHERE catalog_item_id = ?1
+                           AND parent_node_id = ?2
+                           AND node_kind = 'chapter'
+                           AND index_number > ?3
+                           AND status != 'available'
+                           AND NOT EXISTS (
+                               SELECT 1 FROM media_file_details mfd, json_each(mfd.node_ids_json) je
+                               WHERE je.value = catalog_nodes.id
+                           )",
+                        params![item_id_c, edition_node_id_c, i64::from(part_count)],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                }
+
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(existing_item.is_some())
+            })
+            .await?;
+        if was_existing {
+            summary.updated_items += 1;
+        } else {
+            summary.inserted_items += 1;
         }
+        summary.upserted_editions += 1;
 
         summary.item_ids.push(item_id);
     }

@@ -398,22 +398,49 @@ fn write_format_bits(grid: &mut [Vec<bool>], ecc: EccLevel, mask_id: u8) {
     let bits = ((data << 10) | rem) ^ 0b101010000010010;
     let n = grid.len();
 
+    // ISO/IEC 18004 Figure 25: bit 14 (MSB) -> bit 0 (LSB), leaving timing (6,8)/(8,6)
+    // and mandatory dark module (n-8,8) untouched.
+    let copy1 = [
+        (8, 0),
+        (8, 1),
+        (8, 2),
+        (8, 3),
+        (8, 4),
+        (8, 5),
+        (8, 7),
+        (8, 8),
+        (7, 8),
+        (5, 8),
+        (4, 8),
+        (3, 8),
+        (2, 8),
+        (1, 8),
+        (0, 8),
+    ];
+    let copy2 = [
+        (n - 1, 8),
+        (n - 2, 8),
+        (n - 3, 8),
+        (n - 4, 8),
+        (n - 5, 8),
+        (n - 6, 8),
+        (n - 7, 8),
+        (8, n - 8),
+        (8, n - 7),
+        (8, n - 6),
+        (8, n - 5),
+        (8, n - 4),
+        (8, n - 3),
+        (8, n - 2),
+        (8, n - 1),
+    ];
+    grid[n - 8][8] = true;
     for i in 0..15 {
-        let dark = ((bits >> i) & 1) != 0;
-        // First copy (top-left)
-        if i < 6 {
-            grid[8][i] = dark;
-        } else if i < 8 {
-            grid[8][i + 1] = dark;
-        } else {
-            grid[14 - i][8] = dark;
-        }
-        // Second copy (bottom-left and top-right)
-        if i < 8 {
-            grid[n - 1 - i][8] = dark;
-        } else {
-            grid[8][n - 15 + i] = dark;
-        }
+        let dark = ((bits >> (14 - i)) & 1) != 0;
+        let (r1, c1) = copy1[i];
+        let (r2, c2) = copy2[i];
+        grid[r1][c1] = dark;
+        grid[r2][c2] = dark;
     }
 }
 
@@ -583,5 +610,92 @@ mod tests {
 
         assert!(encode_qr_matrix("").is_none());
         assert!(encode_qr_matrix(&"x".repeat(200)).is_none());
+    }
+
+    fn bch_syndrome(raw_masked: u16) -> u16 {
+        let mut rem = raw_masked ^ 0b101010000010010;
+        for i in (0..5).rev() {
+            if ((rem >> (i + 10)) & 1) != 0 {
+                rem ^= 0b10100110111 << i;
+            }
+        }
+        rem
+    }
+
+    #[test]
+    fn as73_format_bits_match_iso18004_bch_dark_module_and_timing() {
+        for spec in SPECS {
+            let n = spec.size;
+            for mask_id in 0u8..8 {
+                let (mut grid, _is_fn) = build_function_grid(spec);
+                write_format_bits(&mut grid, spec.ecc, mask_id);
+                // Dark module (n-8, 8) must remain dark.
+                assert!(
+                    grid[n - 8][8],
+                    "dark module unset v={} mask={}",
+                    spec.version,
+                    mask_id
+                );
+                // Timing patterns at (6, 8) and (8, 6) must stay dark (even index 8).
+                assert!(grid[6][8], "row 6 timing overwritten v={}", spec.version);
+                assert!(grid[8][6], "col 6 timing overwritten v={}", spec.version);
+
+                let copy1 = [
+                    (8, 0),
+                    (8, 1),
+                    (8, 2),
+                    (8, 3),
+                    (8, 4),
+                    (8, 5),
+                    (8, 7),
+                    (8, 8),
+                    (7, 8),
+                    (5, 8),
+                    (4, 8),
+                    (3, 8),
+                    (2, 8),
+                    (1, 8),
+                    (0, 8),
+                ];
+                let copy2 = [
+                    (n - 1, 8),
+                    (n - 2, 8),
+                    (n - 3, 8),
+                    (n - 4, 8),
+                    (n - 5, 8),
+                    (n - 6, 8),
+                    (n - 7, 8),
+                    (8, n - 8),
+                    (8, n - 7),
+                    (8, n - 6),
+                    (8, n - 5),
+                    (8, n - 4),
+                    (8, n - 3),
+                    (8, n - 2),
+                    (8, n - 1),
+                ];
+                let mut f1 = 0u16;
+                let mut f2 = 0u16;
+                for i in 0..15 {
+                    f1 = (f1 << 1) | u16::from(grid[copy1[i].0][copy1[i].1]);
+                    f2 = (f2 << 1) | u16::from(grid[copy2[i].0][copy2[i].1]);
+                }
+                assert_eq!(
+                    f1, f2,
+                    "format copies differ v={} mask={}",
+                    spec.version, mask_id
+                );
+                assert_eq!(
+                    bch_syndrome(f1),
+                    0,
+                    "nonzero BCH syndrome v={} mask={}",
+                    spec.version,
+                    mask_id
+                );
+                let unmasked = f1 ^ 0b101010000010010;
+                assert_eq!((unmasked >> 13) & 0x03, spec.ecc.format_bits());
+                assert_eq!((unmasked >> 10) & 0x07, u16::from(mask_id));
+            }
+        }
     }
 }

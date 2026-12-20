@@ -266,6 +266,10 @@ struct Receipt {
     youtube_playlist_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     playlist_occurrence: Option<PlaylistOccurrenceRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quality_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    score: Option<i64>,
 }
 
 fn digest(mut file: &File, size: u64) -> Result<Vec<u8>> {
@@ -376,6 +380,8 @@ impl Receipt {
             youtube_channel_id: None,
             youtube_playlist_id: None,
             playlist_occurrence: None,
+            quality_label: None,
+            score: None,
         }
     }
     fn key(&self) -> String {
@@ -520,6 +526,19 @@ impl Receipt {
             let (rev_sha, stat_tok) = rev.unwrap_or_else(|| (sha_hex.clone(), String::new()));
             self.revision_id = format_revision_id(Some(mid.as_str()), Some(&rev_sha));
             self.stat_token = Some(stat_tok);
+            if let Ok(Some((ql, sc))) = conn
+                .query_row(
+                    "SELECT quality_label, score FROM media_files WHERE id = ?1",
+                    params![mid],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .optional()
+            {
+                if !ql.is_empty() {
+                    self.quality_label = Some(ql);
+                }
+                self.score = Some(sc);
+            }
         } else {
             self.revision_id = format_revision_id(Some("legacy"), Some(&sha_hex));
             self.stat_token = None;
@@ -906,7 +925,7 @@ impl Receipt {
             return Err(held());
         }
 
-        let rss_pub_key = format!("publication.rss.v1.{}", self.item);
+        let rss_pub_key = super::feeds::rss_publication_key(&self.item);
         let yt_pub_raw_key = format!(
             "publication.youtube.v1.{}",
             hex::encode(Sha256::digest(self.path.as_bytes()))
@@ -989,6 +1008,7 @@ impl Receipt {
 
         let now = Utc::now().to_rfc3339();
         let committed_key = format!("feed.recycle.committed.v1.{}", self.operation);
+        let restoring_key = format!("feed.recycle.restoring.v1.{}", self.operation);
         let restored_key = format!("feed.recycle.restored.v1.{}", self.operation);
         let changed = tx
             .execute(
@@ -999,10 +1019,15 @@ impl Receipt {
         if changed != 1 {
             return Err(held());
         }
+        tx.execute(
+            "DELETE FROM kv_settings WHERE key=?1",
+            params![restoring_key],
+        )
+        .map_err(sql)?;
 
         let main = &self.files[0];
         if let Some(mid) = &self.media {
-            let (quality_label, downloaded_at): (String, Option<String>) = match self.source {
+            let (db_quality_label, downloaded_at): (String, Option<String>) = match self.source {
                 FeedSource::Rss => {
                     let dl: Option<String> = tx
                         .query_row(
@@ -1025,12 +1050,18 @@ impl Receipt {
                     .map_err(sql)?
                     .unwrap_or((String::new(), None)),
             };
+            let quality_label = self
+                .quality_label
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(db_quality_label);
+            let score = self.score.unwrap_or(0);
             let imported_at = downloaded_at.as_deref().unwrap_or(&now);
             tx.execute(
                 "INSERT INTO media_files (
                     id, catalog_item_id, path, size_bytes, dev, ino,
                     quality_label, score, source_info_hash, imported_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, NULL, ?8)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9)",
                 params![
                     mid,
                     self.owner,
@@ -1039,6 +1070,7 @@ impl Receipt {
                     main.identity.dev as i64,
                     main.identity.ino as i64,
                     quality_label,
+                    score,
                     imported_at,
                 ],
             )
@@ -1050,6 +1082,19 @@ impl Receipt {
             )
             .map_err(sql)?;
         }
+        tx.execute(
+            "INSERT OR REPLACE INTO inode_index (
+                path, dev, ino, nlink, size_bytes, partial_hash, source_transfer_hash, modified_at
+             ) VALUES (?1, ?2, ?3, 1, ?4, NULL, NULL, ?5)",
+            params![
+                self.path,
+                main.identity.dev as i64,
+                main.identity.ino as i64,
+                main.identity.size_bytes as i64,
+                now,
+            ],
+        )
+        .map_err(sql)?;
 
         let update = match self.source {
             FeedSource::Rss => "UPDATE rss_feed_items
@@ -1203,6 +1248,7 @@ pub(super) fn lookup_recycle_provenance_tx(
 fn validate_staged_for_restore_in_allowed_roots(
     receipt: &Receipt,
     allowed_roots: &[PathBuf],
+    allow_already_original: bool,
 ) -> Result<(PathBuf, Vec<File>)> {
     if receipt.files.is_empty() || allowed_roots.is_empty() {
         return Err(held());
@@ -1227,19 +1273,28 @@ fn validate_staged_for_restore_in_allowed_roots(
         }
         let mut path_ok = true;
         for m in &receipt.files {
-            match fs::symlink_metadata(&m.original) {
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                _ => {
-                    last_err = Some(held());
-                    path_ok = false;
-                    break;
-                }
+            let orig_meta = fs::symlink_metadata(&m.original);
+            let staged_meta = fs::symlink_metadata(&m.staged);
+            let orig_absent =
+                matches!(&orig_meta, Err(err) if err.kind() == std::io::ErrorKind::NotFound);
+            let staged_absent =
+                matches!(&staged_meta, Err(err) if err.kind() == std::io::ErrorKind::NotFound);
+            let orig_is_file = orig_meta.as_ref().is_ok_and(|md| md.is_file());
+            let staged_is_file = staged_meta.as_ref().is_ok_and(|md| md.is_file());
+
+            if orig_absent && staged_is_file {
+                continue;
             }
-            if !fs::symlink_metadata(&m.staged).is_ok_and(|md| md.is_file()) {
+            if allow_already_original && orig_is_file && staged_absent {
+                continue;
+            }
+            if orig_is_file {
+                last_err = Some(held());
+            } else {
                 last_err = Some(unavailable());
-                path_ok = false;
-                break;
             }
+            path_ok = false;
+            break;
         }
         if !path_ok {
             continue;
@@ -1431,6 +1486,168 @@ pub(super) async fn restore_staged_feed_output(
 /// Binds source, item, occurrence, receipt, and shared-root containment; verifies non-superseded
 /// revisions/receipts and active playlist occurrences; and revalidates writer authority via
 /// `authorize_commit` + SQLite fence/claim checks at the last reversible commit point.
+/// Startup reconciliation for interrupted `feed.recycle.intent.v1.<source>.*` removals
+/// (restored for review) and `feed.recycle.restoring.v1.*` restores (completed atomically).
+/// Errors on individual receipts are isolated so one bad receipt never blocks others.
+pub(super) async fn reconcile_recycle_intents(
+    db: &Database,
+    source: FeedSource,
+    allowed_roots: &[PathBuf],
+) -> Result<usize> {
+    if allowed_roots.is_empty() {
+        return Ok(0);
+    }
+    let intent_prefix = format!("feed.recycle.intent.v1.{}.", source.as_str());
+    let restoring_prefix = "feed.recycle.restoring.v1.";
+    type KvPairRows = Vec<(String, String)>;
+    let (intents, restorings): (KvPairRows, KvPairRows) = db
+        .with_conn(move |conn| {
+            let load_prefix = |prefix: &str| -> Result<Vec<(String, String)>> {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT key, value_json FROM kv_settings
+                         WHERE substr(key, 1, length(?1)) = ?1
+                         ORDER BY key ASC",
+                    )
+                    .map_err(sql)?;
+                let rows = stmt
+                    .query_map(params![prefix], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(sql)?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row.map_err(sql)?);
+                }
+                Ok(out)
+            };
+            Ok((load_prefix(&intent_prefix)?, load_prefix(restoring_prefix)?))
+        })
+        .await?;
+
+    let mut reconciled = 0usize;
+    for (key, raw) in intents {
+        let receipt: Receipt = match serde_json::from_str(&raw) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(key = %key, error = %e, "skipping corrupt feed recycle intent");
+                continue;
+            }
+        };
+        if receipt.source != source || receipt.key() != key {
+            tracing::warn!(key = %key, "skipping mismatched feed recycle intent");
+            continue;
+        }
+        let roots = allowed_roots.to_vec();
+        let relock_res = blocking({
+            let r = receipt.clone();
+            move || {
+                let mut last_err = None;
+                for cand in &roots {
+                    let Ok((canonical_root, original, parent)) = resolve(cand, Path::new(&r.path))
+                    else {
+                        continue;
+                    };
+                    if r.parent != parent || r.files.first().is_none_or(|f| f.original != original)
+                    {
+                        continue;
+                    }
+                    match r.relock(&canonical_root, &original) {
+                        Ok(locks) => return Ok(locks),
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                Err(last_err.unwrap_or_else(held))
+            }
+        })
+        .await;
+        let _locks = match relock_res {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!(key = %key, error = %e, "unable to lock interrupted feed recycle intent");
+                continue;
+            }
+        };
+        match restore(db, receipt).await {
+            Ok(()) => reconciled += 1,
+            Err(e) => {
+                tracing::warn!(key = %key, error = %e, "failed restoring interrupted feed recycle intent");
+            }
+        }
+    }
+
+    for (key, raw) in restorings {
+        let receipt: Receipt = match serde_json::from_str(&raw) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(key = %key, error = %e, "skipping corrupt feed restoring intent");
+                continue;
+            }
+        };
+        if receipt.source != source {
+            continue;
+        }
+        let expected_key = format!("feed.recycle.restoring.v1.{}", receipt.operation);
+        if key != expected_key {
+            tracing::warn!(key = %key, "skipping mismatched feed restoring intent key");
+            continue;
+        }
+        let roots = allowed_roots.to_vec();
+        let check_receipt = receipt.clone();
+        let (original, locks) = match blocking(move || {
+            validate_staged_for_restore_in_allowed_roots(&check_receipt, &roots, true)
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::warn!(key = %key, error = %e, "unable to validate feed restoring intent on startup");
+                continue;
+            }
+        };
+        let db_check_receipt = receipt.clone();
+        let orig_check = original.clone();
+        if let Err(e) = db
+            .with_conn(move |conn| {
+                check_writer_fence_tx(conn)?;
+                db_check_receipt.check_restore_ready(conn, &orig_check)
+            })
+            .await
+        {
+            tracing::warn!(key = %key, error = %e, "deferring feed restoring intent until DB/fence ready");
+            drop(locks);
+            continue;
+        }
+        let move_receipt = receipt.clone();
+        let stat_res = blocking(move || -> Result<(String, Vec<File>)> {
+            move_receipt.move_files(true)?;
+            let meta = locks[0].metadata()?;
+            Ok((format_stat_token(&meta), locks))
+        })
+        .await;
+        let (stat_token, locks) = match stat_res {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(key = %key, error = %e, "failed finishing feed restore file move on startup");
+                continue;
+            }
+        };
+        let commit_receipt = receipt.clone();
+        match db
+            .with_conn(move |conn| commit_receipt.commit_restore(conn, &original, &stat_token))
+            .await
+        {
+            Ok(()) => reconciled += 1,
+            Err(e) => {
+                tracing::warn!(key = %key, error = %e, "failed committing feed restoring intent on startup");
+            }
+        }
+        drop(locks);
+    }
+
+    Ok(reconciled)
+}
+
 pub(super) async fn restore_staged_feed_output_with_auth<F, Fut>(
     db: &Database,
     operation: &str,
@@ -1451,6 +1668,7 @@ where
         .ok_or_else(|| MonarrError::Config("invalid feed recycle operation UUID".into()))?;
     let op_str = op_uuid.to_string();
     let committed_key = format!("feed.recycle.committed.v1.{op_str}");
+    let restoring_key = format!("feed.recycle.restoring.v1.{op_str}");
     let restored_key = format!("feed.recycle.restored.v1.{op_str}");
 
     let Some(raw_receipt) = db.get_kv(&committed_key).await? else {
@@ -1467,6 +1685,16 @@ where
     if receipt.operation != op_uuid {
         return Err(held());
     }
+    let resuming_restore = if let Some(restoring_val) = db.get_kv(&restoring_key).await? {
+        let restoring_receipt: Receipt =
+            serde_json::from_value(restoring_val).map_err(|_| held())?;
+        if restoring_receipt.json()? != receipt.json()? {
+            return Err(held());
+        }
+        true
+    } else {
+        false
+    };
 
     if receipt.source != binding.expected_source
         || receipt.item != binding.expected_item_id
@@ -1479,7 +1707,7 @@ where
     let roots_owned: Vec<PathBuf> = binding.allowed_roots.to_vec();
     let check_receipt = receipt.clone();
     let (original, locks) = blocking(move || {
-        validate_staged_for_restore_in_allowed_roots(&check_receipt, &roots_owned)
+        validate_staged_for_restore_in_allowed_roots(&check_receipt, &roots_owned, resuming_restore)
     })
     .await?;
 
@@ -1540,8 +1768,70 @@ where
         return Err(MonarrError::Policy(reason));
     }
 
+    // Persist durable restoring intent before moving any files back to m.original so a
+    // crash between file restore and commit_restore can finish idempotently on retry/startup.
+    let intent_receipt = receipt.clone();
+    let intent_op = op_str.clone();
+    db.with_conn(move |conn| {
+        let tx = conn.transaction().map_err(sql)?;
+        let expected_json = intent_receipt.json()?;
+        let committed_ok: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM kv_settings WHERE key=?1 AND value_json=?2)
+                    AND NOT EXISTS(SELECT 1 FROM kv_settings WHERE key=?3)
+                    AND NOT EXISTS(SELECT 1 FROM kv_settings WHERE key=?4)",
+                params![
+                    format!("feed.recycle.committed.v1.{intent_op}"),
+                    expected_json,
+                    format!("feed.recycle.restored.v1.{intent_op}"),
+                    intent_receipt.key(),
+                ],
+                |r| r.get(0),
+            )
+            .map_err(sql)?;
+        if !committed_ok {
+            return Err(held());
+        }
+        let restoring_key = format!("feed.recycle.restoring.v1.{intent_op}");
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT value_json FROM kv_settings WHERE key=?1",
+                params![restoring_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql)?;
+        match existing {
+            Some(prev) if prev == expected_json => {}
+            Some(_) => return Err(held()),
+            None => {
+                tx.execute(
+                    "INSERT INTO kv_settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)",
+                    params![restoring_key, expected_json, Utc::now().to_rfc3339()],
+                )
+                .map_err(sql)?;
+            }
+        }
+        tx.commit().map_err(sql)
+    })
+    .await?;
+
+    let clear_restoring_intent = |db: Database, op: String| async move {
+        let _ = db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "DELETE FROM kv_settings WHERE key=?1",
+                    params![format!("feed.recycle.restoring.v1.{op}")],
+                )
+                .map_err(sql)?;
+                Ok(())
+            })
+            .await;
+    };
+
+    type RestoreMoveOutcome = std::result::Result<(String, Vec<File>), (MonarrError, bool)>;
     let move_receipt = receipt.clone();
-    let (stat_token, locks) = blocking(move || -> Result<(String, Vec<File>)> {
+    let move_res = blocking(move || -> Result<RestoreMoveOutcome> {
         let mut restored_count = 0usize;
         let mut move_err = None;
         for m in move_receipt.files.iter().rev() {
@@ -1563,32 +1853,50 @@ where
             }
         }
         if let Some(err) = move_err {
+            let mut rollback_ok = true;
             for m in move_receipt.files.iter().rev().take(restored_count) {
-                let _ = StorageEngine::recycle_file_under_parent(
+                if StorageEngine::recycle_file_under_parent(
                     &m.original,
                     &m.staged,
                     &m.identity,
                     Some(move_receipt.parent),
                     true,
-                );
+                )
+                .is_err()
+                {
+                    rollback_ok = false;
+                }
+            }
+            return Ok(Err((err, rollback_ok && !resuming_restore)));
+        }
+        let meta = locks[0].metadata()?;
+        Ok(Ok((format_stat_token(&meta), locks)))
+    })
+    .await?;
+    let (stat_token, locks) = match move_res {
+        Ok(v) => v,
+        Err((err, can_clear)) => {
+            if can_clear {
+                clear_restoring_intent(db.clone(), op_str.clone()).await;
             }
             return Err(err);
         }
-        let meta = locks[0].metadata()?;
-        Ok((format_stat_token(&meta), locks))
-    })
-    .await?;
+    };
 
     // Revalidate caller/writer authority and DB claim at the last reversible commit point.
     if let Err(err) = authorize_commit().await {
         let rollback = receipt.clone();
-        let _ = blocking(move || rollback.move_files(false)).await;
+        if blocking(move || rollback.move_files(false)).await.is_ok() {
+            clear_restoring_intent(db.clone(), op_str.clone()).await;
+        }
         drop(locks);
         return Err(err);
     }
     if let Err(err) = db.check_recovery_claim().await {
         let rollback = receipt.clone();
-        let _ = blocking(move || rollback.move_files(false)).await;
+        if blocking(move || rollback.move_files(false)).await.is_ok() {
+            clear_restoring_intent(db.clone(), op_str.clone()).await;
+        }
         drop(locks);
         return Err(err);
     }
@@ -1603,7 +1911,9 @@ where
         .await
     {
         let rollback = receipt.clone();
-        let _ = blocking(move || rollback.move_files(false)).await;
+        if blocking(move || rollback.move_files(false)).await.is_ok() {
+            clear_restoring_intent(db.clone(), op_str.clone()).await;
+        }
         drop(locks);
         return Err(err);
     }
@@ -2658,5 +2968,121 @@ mod tests {
                 .unwrap();
         assert_eq!(restored["restored"], true);
         assert_eq!(std::fs::read(&file_a).unwrap(), bytes_a);
+    }
+
+    #[tokio::test]
+    async fn as26_restore_rejects_active_hashed_rss_publication_receipt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let root = tmp.path().join("rss");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("ep.mp3");
+        std::fs::write(&file, b"audio-bytes").unwrap();
+        let p_str = file.to_string_lossy().into_owned();
+        let seed = format!(
+            "INSERT INTO rss_feeds(id,title,feed_url,enabled,output_root,retention_days,created_at,updated_at)
+             VALUES ('f1','Show','https://example.org/rss',1,'{r}',30,'','');
+             INSERT INTO rss_feed_items(id,feed_id,item_guid,title,media_url,published_at,status,file_path,created_at,updated_at)
+             VALUES ('item-1','f1','g1','Ep 1','https://example.org/ep1.mp3','2026-01-01T00:00:00Z','downloaded','{p}','','');",
+            r = sql_esc(&root),
+            p = sql_esc(&file),
+        );
+        db.with_conn(move |c| c.execute_batch(&seed).map_err(sql))
+            .await
+            .unwrap();
+
+        let summary = recycle_and_commit_feed_output(
+            &db,
+            &root,
+            FeedSource::Rss,
+            "item-1",
+            &p_str,
+            None,
+            "manual_delete",
+        )
+        .await
+        .unwrap();
+
+        let hashed_key = super::super::feeds::rss_publication_key("item-1");
+        db.set_kv(&hashed_key, &json!({ "committed": false }))
+            .await
+            .unwrap();
+
+        let binding = RestoreBinding {
+            expected_source: FeedSource::Rss,
+            expected_item_id: "item-1",
+            expected_occurrence_id: &summary.occurrence_id,
+            expected_receipt_id: &summary.receipt_id,
+            allowed_roots: std::slice::from_ref(&root),
+        };
+        assert!(matches!(
+            restore_staged_feed_output(&db, &summary.recycle_operation_id, true, binding).await,
+            Err(MonarrError::Policy(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn as28_reconcile_restoring_intent_completes_after_simulated_crash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("restore_crash.db");
+        let db = Database::open(&db_path).unwrap();
+        let root = tmp.path().join("rss");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("ep.mp3");
+        std::fs::write(&file, b"restore-me-bytes").unwrap();
+        let p_str = file.to_string_lossy().into_owned();
+        let seed = format!(
+            "INSERT INTO rss_feeds(id,title,feed_url,enabled,output_root,retention_days,created_at,updated_at)
+             VALUES ('f1','Show','https://example.org/rss',1,'{r}',30,'','');
+             INSERT INTO rss_feed_items(id,feed_id,item_guid,title,media_url,published_at,status,file_path,created_at,updated_at)
+             VALUES ('item-r','f1','gr','Ep R','https://example.org/epr.mp3','2026-01-01T00:00:00Z','downloaded','{p}','','');",
+            r = sql_esc(&root),
+            p = sql_esc(&file),
+        );
+        db.with_conn(move |c| c.execute_batch(&seed).map_err(sql))
+            .await
+            .unwrap();
+
+        let summary = recycle_and_commit_feed_output(
+            &db,
+            &root,
+            FeedSource::Rss,
+            "item-r",
+            &p_str,
+            None,
+            "manual_delete",
+        )
+        .await
+        .unwrap();
+        let op = summary.recycle_operation_id.clone();
+        let committed_key = format!("feed.recycle.committed.v1.{op}");
+        let raw_receipt = db.get_kv(&committed_key).await.unwrap().unwrap();
+        let receipt: Receipt = serde_json::from_value(raw_receipt.clone()).unwrap();
+        // Simulate crash: restoring intent written AND file moved back to original before commit_restore.
+        db.set_kv(&format!("feed.recycle.restoring.v1.{op}"), &raw_receipt)
+            .await
+            .unwrap();
+        receipt.move_files(true).unwrap();
+        assert!(file.exists());
+        drop(db);
+
+        let db = Database::open(&db_path).unwrap();
+        let reconciled =
+            reconcile_recycle_intents(&db, FeedSource::Rss, std::slice::from_ref(&root))
+                .await
+                .unwrap();
+        assert_eq!(reconciled, 1);
+        let row = db.get_rss_feed_item("item-r").await.unwrap().unwrap();
+        assert_eq!(row.status, "downloaded");
+        assert!(db
+            .get_kv(&format!("feed.recycle.restoring.v1.{op}"))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .get_kv(&format!("feed.recycle.restored.v1.{op}"))
+            .await
+            .unwrap()
+            .is_some());
     }
 }

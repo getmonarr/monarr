@@ -27,6 +27,8 @@ const INNERTUBE_SEARCH_URL: &str = "https://www.youtube.com/youtubei/v1/search?p
 const INNERTUBE_RESOLVE_URL: &str =
     "https://www.youtube.com/youtubei/v1/navigation/resolve_url?prettyPrint=false";
 const MAX_INNERTUBE_SEARCH_BYTES: usize = 4 * 1024 * 1024;
+const MAX_INNERTUBE_JSON_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STREAM_BYTES_WITHOUT_LENGTH: u64 = 2 * 1024 * 1024 * 1024;
 
 const UA_ANDROID_VR: &str =
     "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
@@ -539,7 +541,11 @@ async fn fetch_player_data<T>(
         {
             Ok(r) => r,
             Err(e) => {
-                errors.push(format!("{}: {e}", profile.name));
+                errors.push(format!(
+                    "{}: {}",
+                    profile.name,
+                    monarr_kernel::http::redact_error(&e)
+                ));
                 continue;
             }
         };
@@ -547,13 +553,16 @@ async fn fetch_player_data<T>(
             errors.push(format!("{}: HTTP {}", profile.name, resp.status()));
             continue;
         }
-        let val: Value = match resp.json().await {
-            Ok(v) => v,
-            Err(e) => {
-                errors.push(format!("{}: invalid JSON: {e}", profile.name));
-                continue;
-            }
-        };
+        let val: Value =
+            match monarr_kernel::http::read_bounded_json::<Value>(resp, MAX_INNERTUBE_JSON_BYTES)
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    errors.push(format!("{}: invalid JSON: {e}", profile.name));
+                    continue;
+                }
+            };
         match parse(video_id, profile.user_agent, &val) {
             Ok(meta) => return Ok(meta),
             Err(e) => errors.push(format!("{}: {e}", profile.name)),
@@ -725,8 +734,19 @@ pub fn select_best_streams(
     meta: &NativePlayerMetadata,
     quality: &str,
     video_codec: &str,
-    _audio_format: &str,
+    audio_format: &str,
 ) -> Result<SelectedStreams> {
+    if meta.is_live {
+        return Err(MonarrError::Parse(
+            "cannot select direct MP4 streams for live broadcast".into(),
+        ));
+    }
+    let af_norm = audio_format.trim().to_ascii_lowercase();
+    if !af_norm.is_empty() && !matches!(af_norm.as_str(), "any" | "m4a" | "mp4" | "aac") {
+        return Err(MonarrError::Parse(format!(
+            "unsupported native audio format '{audio_format}'"
+        )));
+    }
     let ua = meta.user_agent.clone();
     let best_audio = meta
         .adaptive_formats
@@ -734,9 +754,10 @@ pub fn select_best_streams(
         .filter(|f| {
             f.is_audio
                 && f.mime_type.to_ascii_lowercase().starts_with("audio/mp4")
+                && f.codecs.to_ascii_lowercase().contains("mp4a")
                 && validate_youtube_cdn_url(&f.url).is_ok()
         })
-        .max_by_key(|f| (f.codecs.contains("mp4a") as u8, f.bitrate))
+        .max_by_key(|f| f.bitrate)
         .cloned();
 
     if quality.trim().eq_ignore_ascii_case("audio")
@@ -749,16 +770,18 @@ pub fn select_best_streams(
             });
         }
         return Err(MonarrError::Parse(
-            "no audio/mp4 adaptive stream available for audio-only selection".into(),
+            "no audio/mp4 AAC adaptive stream available for audio-only selection".into(),
         ));
     }
 
     let max_h = parse_max_height(quality).unwrap_or(1080);
-    let wanted_codec = if video_codec.trim().is_empty() || video_codec.eq_ignore_ascii_case("any") {
+    let explicit_codec =
+        !(video_codec.trim().is_empty() || video_codec.eq_ignore_ascii_case("any"));
+    let wanted_codec = if explicit_codec {
+        video_codec.trim()
+    } else {
         // Prefer H.264/avc1 in pure-Rust MP4 remuxer unless user explicitly picks another codec
         "avc1"
-    } else {
-        video_codec.trim()
     };
 
     let pick_video = |strict_codec: bool| -> Option<NativeStreamFormat> {
@@ -786,7 +809,11 @@ pub fn select_best_streams(
             .cloned()
     };
 
-    let best_video = pick_video(true).or_else(|| pick_video(false));
+    let best_video = if explicit_codec {
+        pick_video(true)
+    } else {
+        pick_video(true).or_else(|| pick_video(false))
+    };
     if let (Some(video), Some(audio)) = (best_video, best_audio) {
         return Ok(SelectedStreams::SeparateAv {
             video,
@@ -795,20 +822,19 @@ pub fn select_best_streams(
         });
     }
 
+    let compatible_prog = |f: &&NativeStreamFormat| {
+        f.mime_type.to_ascii_lowercase().starts_with("video/mp4")
+            && f.codecs.to_ascii_lowercase().contains("mp4a")
+            && (!explicit_codec || codec_matches(&f.codecs, wanted_codec))
+            && validate_youtube_cdn_url(&f.url).is_ok()
+    };
     if let Some(prog) = meta
         .progressive_formats
         .iter()
-        .filter(|f| {
-            f.mime_type.to_ascii_lowercase().starts_with("video/mp4")
-                && validate_youtube_cdn_url(&f.url).is_ok()
-        })
+        .filter(compatible_prog)
         .filter(|f| f.height.unwrap_or(0) <= max_h)
         .max_by_key(|f| (f.height.unwrap_or(0), f.bitrate))
-        .or_else(|| {
-            meta.progressive_formats
-                .iter()
-                .find(|f| validate_youtube_cdn_url(&f.url).is_ok())
-        })
+        .or_else(|| meta.progressive_formats.iter().find(compatible_prog))
         .cloned()
     {
         return Ok(SelectedStreams::Progressive {
@@ -830,6 +856,51 @@ pub struct StreamDownloadCtx<'a> {
     pub user_agent: &'a str,
     pub timeout_secs: u64,
     pub cancel: &'a CancellationToken,
+}
+
+async fn read_bounded_range_chunk(
+    mut resp: reqwest::Response,
+    downloaded: u64,
+    total: u64,
+    expected_len: u64,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>> {
+    let st = resp.status();
+    if !(st.is_success() || st == reqwest::StatusCode::PARTIAL_CONTENT) {
+        return Err(MonarrError::Network(format!(
+            "range request returned HTTP {st}"
+        )));
+    }
+    if downloaded > 0 && st != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(MonarrError::Network(format!(
+            "range request ignored by server (HTTP {st})"
+        )));
+    }
+    if st != reqwest::StatusCode::PARTIAL_CONTENT && total > CHUNK_SIZE_BYTES {
+        return Err(MonarrError::Network(format!(
+            "range request returned HTTP {st} instead of 206 for multi-chunk stream ({total} bytes)"
+        )));
+    }
+    if resp.content_length().is_some_and(|cl| cl > expected_len) {
+        return Err(MonarrError::Network(format!(
+            "range chunk Content-Length exceeded requested length ({expected_len})"
+        )));
+    }
+    let init_cap = (expected_len as usize).min(64 * 1024);
+    let mut chunk_bytes = Vec::with_capacity(init_cap);
+    while let Some(b) = tokio::select! {
+        _ = cancel.cancelled() => return Err(MonarrError::Policy("download cancelled".into())),
+        part = resp.chunk() => part.map_err(|e| MonarrError::Network(format!("range chunk read failed: {}", monarr_kernel::http::redact_error(&e))))?,
+    } {
+        let next_len = (chunk_bytes.len() as u64).saturating_add(b.len() as u64);
+        if next_len > expected_len {
+            return Err(MonarrError::Network(format!(
+                "range chunk exceeded requested length ({next_len} > {expected_len})"
+            )));
+        }
+        chunk_bytes.extend_from_slice(&b);
+    }
+    Ok(chunk_bytes)
 }
 
 /// Download a DASH/progressive media URL in bounded 8 MiB HTTP Range chunks with retries.
@@ -862,14 +933,19 @@ where
 
     let res: Result<u64> = async {
         let Some(total) = content_length.filter(|&n| n > 0) else {
-            // Single streamed GET when server omits contentLength
+            // Single streamed GET when server omits contentLength, strictly capped.
             let mut resp = http
                 .get(url)
                 .header(reqwest::header::USER_AGENT, user_agent)
                 .timeout(Duration::from_secs(timeout_secs.max(60)))
                 .send()
                 .await
-                .map_err(|e| MonarrError::Network(format!("stream GET failed: {e}")))?;
+                .map_err(|e| {
+                    MonarrError::Network(format!(
+                        "stream GET failed: {}",
+                        monarr_kernel::http::redact_error(&e)
+                    ))
+                })?;
             if !resp.status().is_success() {
                 return Err(MonarrError::Network(format!(
                     "stream GET returned HTTP {}",
@@ -877,14 +953,25 @@ where
                 )));
             }
             let total_hdr = resp.content_length();
+            if total_hdr.is_some_and(|l| l > MAX_STREAM_BYTES_WITHOUT_LENGTH) {
+                return Err(MonarrError::Policy(format!(
+                    "stream Content-Length exceeds {MAX_STREAM_BYTES_WITHOUT_LENGTH} byte cap"
+                )));
+            }
             while let Some(bytes) = tokio::select! {
                 _ = cancel.cancelled() => return Err(MonarrError::Policy("download cancelled".into())),
-                chunk = resp.chunk() => chunk.map_err(|e| MonarrError::Network(format!("stream chunk error: {e}")))?,
+                chunk = resp.chunk() => chunk.map_err(|e| MonarrError::Network(format!("stream chunk error: {}", monarr_kernel::http::redact_error(&e))))?,
             } {
+                let next_total = downloaded.saturating_add(bytes.len() as u64);
+                if next_total > MAX_STREAM_BYTES_WITHOUT_LENGTH {
+                    return Err(MonarrError::Policy(format!(
+                        "stream exceeded {MAX_STREAM_BYTES_WITHOUT_LENGTH} byte cap"
+                    )));
+                }
                 file.write_all(&bytes).await.map_err(|e| {
                     MonarrError::Storage(format!("stream write failed: {e}"))
                 })?;
-                downloaded += bytes.len() as u64;
+                downloaded = next_total;
                 on_progress(downloaded, total_hdr);
             }
             file.flush()
@@ -915,33 +1002,20 @@ where
                     return Err(MonarrError::Policy("download cancelled".into()));
                 }
                 let attempt_res = async {
-                    let mut resp = http
+                    let resp = http
                         .get(url)
                         .header(reqwest::header::USER_AGENT, user_agent)
                         .header(reqwest::header::RANGE, &range_hdr)
                         .timeout(chunk_timeout)
                         .send()
                         .await
-                        .map_err(|e| MonarrError::Network(format!("range request failed: {e}")))?;
-                    let st = resp.status();
-                    if !(st.is_success() || st == reqwest::StatusCode::PARTIAL_CONTENT) {
-                        return Err(MonarrError::Network(format!(
-                            "range request returned HTTP {st}"
-                        )));
-                    }
-                    if downloaded > 0 && st != reqwest::StatusCode::PARTIAL_CONTENT {
-                        return Err(MonarrError::Network(format!(
-                            "range request ignored by server (HTTP {st})"
-                        )));
-                    }
-                    let mut chunk_bytes = Vec::new();
-                    while let Some(b) = tokio::select! {
-                        _ = cancel.cancelled() => return Err(MonarrError::Policy("download cancelled".into())),
-                        part = resp.chunk() => part.map_err(|e| MonarrError::Network(format!("range chunk read failed: {e}")))?,
-                    } {
-                        chunk_bytes.extend_from_slice(&b);
-                    }
-                    Ok(chunk_bytes)
+                        .map_err(|e| {
+                            MonarrError::Network(format!(
+                                "range request failed: {}",
+                                monarr_kernel::http::redact_error(&e)
+                            ))
+                        })?;
+                    read_bounded_range_chunk(resp, downloaded, total, expected_len, cancel).await
                 }
                 .await;
 
@@ -994,22 +1068,26 @@ fn parse_relative_published_text(raw: &str) -> Option<DateTime<Utc>> {
     let num: i64 = lower
         .split_whitespace()
         .find_map(|tok| tok.parse::<i64>().ok())?;
-    let now = Utc::now();
-    if lower.contains("minute") {
-        Some(now - ChronoDuration::minutes(num))
-    } else if lower.contains("hour") {
-        Some(now - ChronoDuration::hours(num))
-    } else if lower.contains("day") {
-        Some(now - ChronoDuration::days(num))
-    } else if lower.contains("week") {
-        Some(now - ChronoDuration::weeks(num))
-    } else if lower.contains("month") {
-        Some(now - ChronoDuration::days(num * 30))
-    } else if lower.contains("year") {
-        Some(now - ChronoDuration::days(num * 365))
-    } else {
-        None
+    if !(0..=10_000).contains(&num) {
+        return None;
     }
+    let now = Utc::now();
+    let delta = if lower.contains("minute") {
+        ChronoDuration::try_minutes(num)?
+    } else if lower.contains("hour") {
+        ChronoDuration::try_hours(num)?
+    } else if lower.contains("day") {
+        ChronoDuration::try_days(num)?
+    } else if lower.contains("week") {
+        ChronoDuration::try_weeks(num)?
+    } else if lower.contains("month") {
+        ChronoDuration::try_days(num.checked_mul(30)?)?
+    } else if lower.contains("year") {
+        ChronoDuration::try_days(num.checked_mul(365)?)?
+    } else {
+        return None;
+    };
+    now.checked_sub_signed(delta)
 }
 
 fn extract_text(val: Option<&Value>) -> Option<String> {
@@ -1059,14 +1137,14 @@ fn video_byline(vr: &Value) -> (Option<&str>, Option<String>) {
 
 fn browse_entry_from_renderer(vr: &Value, vid: &str) -> YouTubeAtomEntry {
     let title = extract_text(vr.get("title")).unwrap_or_else(|| vid.to_string());
-    let thumbnail_url = vr
-        .get("thumbnail")
-        .and_then(|t| t.get("thumbnails"))
-        .and_then(Value::as_array)
-        .and_then(|a| a.last())
-        .and_then(|t| t.get("url"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let thumbnail_url = normalize_yt_thumb(
+        vr.get("thumbnail")
+            .and_then(|t| t.get("thumbnails"))
+            .and_then(Value::as_array)
+            .and_then(|a| a.last())
+            .and_then(|t| t.get("url"))
+            .and_then(Value::as_str),
+    );
     let published_at =
         extract_text(vr.get("publishedTimeText")).and_then(|s| parse_relative_published_text(&s));
     let is_short = vr
@@ -1120,16 +1198,19 @@ async fn post_innertube_browse(http: &reqwest::Client, body: &Value) -> Result<V
         .json(body)
         .send()
         .await
-        .map_err(|e| MonarrError::Network(format!("youtube browse request failed: {e}")))?;
+        .map_err(|e| {
+            MonarrError::Network(format!(
+                "youtube browse request failed: {}",
+                monarr_kernel::http::redact_error(&e)
+            ))
+        })?;
     if !resp.status().is_success() {
         return Err(MonarrError::Network(format!(
             "youtube browse returned HTTP {}",
             resp.status()
         )));
     }
-    resp.json()
-        .await
-        .map_err(|e| MonarrError::Network(format!("youtube browse invalid JSON: {e}")))
+    monarr_kernel::http::read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES).await
 }
 
 #[derive(Debug, Default)]
@@ -1459,6 +1540,9 @@ pub async fn fetch_channel_videos_innertube(
 
     for (k, v) in parsed_url.query_pairs() {
         if k == "list" && !v.is_empty() {
+            if !is_valid_playlist_id(&v) {
+                return Err(MonarrError::Policy("invalid YouTube playlist ID".into()));
+            }
             browse_id = Some(format!("VL{v}"));
             break;
         }
@@ -1834,11 +1918,18 @@ pub async fn resolve_channel_innertube(
         .json(&body)
         .send()
         .await
-        .map_err(|e| MonarrError::Network(format!("youtube resolve_url failed: {e}")))?;
+        .map_err(|e| {
+            MonarrError::Network(format!(
+                "youtube resolve_url failed: {}",
+                monarr_kernel::http::redact_error(&e)
+            ))
+        })?;
     if !resp.status().is_success() {
         return Ok(None);
     }
-    let val: Value = resp.json().await.unwrap_or(Value::Null);
+    let val: Value = monarr_kernel::http::read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES)
+        .await
+        .unwrap_or(Value::Null);
     let bid = val
         .get("endpoint")
         .and_then(|e| e.get("browseEndpoint"))
@@ -1919,17 +2010,10 @@ fn collect_search_videos(
                             .and_then(Value::as_array)
                             .and_then(|a| a.last())
                             .and_then(|t| t.get("url"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        let thumbnail_url = match raw_thumb {
-                            Some(u) if u.starts_with("//") => format!("https:{u}"),
-                            Some(u) if u.starts_with("http://") => {
-                                u.replacen("http://", "https://", 1)
-                            }
-                            Some(u) => u.to_string(),
-                            None => format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"),
-                        };
+                            .and_then(Value::as_str);
+                        let thumbnail_url = normalize_yt_thumb(raw_thumb).unwrap_or_else(|| {
+                            format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")
+                        });
                         let webpage_url = format!("https://www.youtube.com/watch?v={vid}");
                         out.push(json!({
                             "video_id": vid,
@@ -2021,7 +2105,12 @@ pub async fn search_videos_innertube(
         .json(&body)
         .send()
         .await
-        .map_err(|e| MonarrError::Network(format!("youtube search request failed: {e}")))?;
+        .map_err(|e| {
+            MonarrError::Network(format!(
+                "youtube search request failed: {}",
+                monarr_kernel::http::redact_error(&e)
+            ))
+        })?;
     if !resp.status().is_success() {
         return Err(MonarrError::Network(format!(
             "youtube search returned HTTP {}",
@@ -2030,11 +2119,12 @@ pub async fn search_videos_innertube(
     }
 
     let mut buf = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| MonarrError::Network(format!("youtube search read failed: {e}")))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        MonarrError::Network(format!(
+            "youtube search read failed: {}",
+            monarr_kernel::http::redact_error(&e)
+        ))
+    })? {
         let remaining = MAX_INNERTUBE_SEARCH_BYTES.saturating_sub(buf.len());
         if remaining == 0 {
             break;
@@ -2049,13 +2139,27 @@ pub async fn search_videos_innertube(
 
 fn normalize_yt_thumb(raw: Option<&str>) -> Option<String> {
     let u = raw.map(str::trim).filter(|s| !s.is_empty())?;
-    if u.starts_with("//") {
-        Some(format!("https:{u}"))
-    } else if u.starts_with("http://") {
-        Some(u.replacen("http://", "https://", 1))
-    } else {
-        Some(u.to_string())
+    if u.chars().any(char::is_control) {
+        return None;
     }
+    let candidate = if u.starts_with("//") {
+        format!("https:{u}")
+    } else if u.starts_with("http://") {
+        u.replacen("http://", "https://", 1)
+    } else if u.starts_with("https://") {
+        u.to_string()
+    } else {
+        return None;
+    };
+    let parsed = reqwest::Url::parse(&candidate).ok()?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    Some(parsed.to_string())
 }
 
 fn collect_search_channels(
@@ -2071,7 +2175,7 @@ fn collect_search_channels(
         Value::Object(map) => {
             if let Some(cr) = map.get("channelRenderer") {
                 if let Some(cid) = cr.get("channelId").and_then(Value::as_str) {
-                    if !cid.is_empty() && seen.insert(cid.to_string()) {
+                    if is_valid_channel_id(cid) && seen.insert(cid.to_string()) {
                         let title =
                             extract_text(cr.get("title")).unwrap_or_else(|| cid.to_string());
                         let handle = cr
@@ -2237,7 +2341,12 @@ pub async fn search_channels_innertube(
         .json(&body)
         .send()
         .await
-        .map_err(|e| MonarrError::Network(format!("youtube channel search failed: {e}")))?;
+        .map_err(|e| {
+            MonarrError::Network(format!(
+                "youtube channel search failed: {}",
+                monarr_kernel::http::redact_error(&e)
+            ))
+        })?;
     if !resp.status().is_success() {
         return Err(MonarrError::Network(format!(
             "youtube channel search returned HTTP {}",
@@ -2246,11 +2355,12 @@ pub async fn search_channels_innertube(
     }
 
     let mut buf = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| MonarrError::Network(format!("youtube channel search read failed: {e}")))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        MonarrError::Network(format!(
+            "youtube channel search read failed: {}",
+            monarr_kernel::http::redact_error(&e)
+        ))
+    })? {
         let remaining = MAX_INNERTUBE_SEARCH_BYTES.saturating_sub(buf.len());
         if remaining == 0 {
             break;
@@ -3026,5 +3136,52 @@ mod tests {
                 "expected url={bad:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn as79_relative_time_overflow_and_thumbnail_scheme_validation() {
+        assert!(parse_relative_published_text("999999999999999999 years ago").is_none());
+        assert!(parse_relative_published_text("50000 years ago").is_none());
+        assert!(parse_relative_published_text("3 days ago").is_some());
+        assert!(normalize_yt_thumb(Some("javascript:alert(1)")).is_none());
+        assert!(normalize_yt_thumb(Some("data:text/html,boom")).is_none());
+        assert!(normalize_yt_thumb(Some("https://user:pass@i.ytimg.com/vi/abc/hq.jpg")).is_none());
+        assert_eq!(
+            normalize_yt_thumb(Some("//i.ytimg.com/vi/abc/hq.jpg")).as_deref(),
+            Some("https://i.ytimg.com/vi/abc/hq.jpg")
+        );
+    }
+
+    #[tokio::test]
+    async fn as25_chunk0_200_ok_multi_chunk_stream_aborts_without_buffering() {
+        use axum::{body::Body, http::Response, routing::get, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/big",
+            get(|| async {
+                Response::builder()
+                    .status(200)
+                    .body(Body::from(vec![b'X'; 10 * 1024 * 1024]))
+                    .unwrap()
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://{addr}/big"))
+            .send()
+            .await
+            .unwrap();
+        let err = read_bounded_range_chunk(
+            resp,
+            0,
+            CHUNK_SIZE_BYTES + 1024,
+            CHUNK_SIZE_BYTES,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(err.is_err());
+        server.abort();
     }
 }

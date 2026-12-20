@@ -292,8 +292,10 @@ pub async fn reconcile_sightings_batch(
         .map(|e| (e.normalized_title.clone(), (e.tvmaze_id, e.network.clone())))
         .collect();
 
-    db.horizon_in_tx(move |tx| {
+    let (summary, converged_conflict_ids) = db
+        .horizon_in_tx(move |tx| {
         let mut summary = ReconcileSummary::default();
+        let mut converged_conflict_ids: Vec<String> = Vec::new();
         let mut touched_titles = HashSet::new();
         let mut touched_events = HashSet::new();
         let mut title_heat_cache: HashMap<String, (Value, Option<f64>)> = HashMap::new();
@@ -488,11 +490,37 @@ pub async fn reconcile_sightings_batch(
                             format!("{title_id}:returning:{ym}")
                         }
                     } else {
-                        let id = format!(
-                            "{title_id}:s{:02}e{:02}",
-                            s.season.unwrap_or(0),
-                            s.episode.unwrap_or(0)
-                        );
+                        let id = match (s.season, s.episode) {
+                            (Some(season), Some(episode)) if !(season == 0 && episode == 0) => {
+                                format!("{title_id}:s{season:02}e{episode:02}")
+                            }
+                            (season_opt, ep_opt) => {
+                                let mut h = Sha256::new();
+                                h.update(s.source_key.as_bytes());
+                                h.update(b"|");
+                                h.update(s.milestone.as_bytes());
+                                h.update(b"|");
+                                h.update(s.premiere_kind.as_deref().unwrap_or("").as_bytes());
+                                h.update(b"|");
+                                h.update(
+                                    s.episode_title
+                                        .as_deref()
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_ascii_lowercase()
+                                        .as_bytes(),
+                                );
+                                h.update(b"|");
+                                h.update(obs_time.format("%Y-%m-%d").to_string().as_bytes());
+                                let digest = hex::encode(h.finalize());
+                                match (season_opt, ep_opt) {
+                                    (Some(season), None) if season > 0 => {
+                                        format!("{title_id}:s{season:02}:tba:{}", &digest[..12])
+                                    }
+                                    _ => format!("{title_id}:tba:{}", &digest[..12]),
+                                }
+                            }
+                        };
                         if s.episode == Some(1)
                             || matches!(
                                 s.premiere_kind.as_deref(),
@@ -699,6 +727,8 @@ pub async fn reconcile_sightings_batch(
                     updated_at: now,
                 })?;
                 summary.conflicts_opened += 1;
+            } else if pinned_id.is_none() && disagreeing.is_empty() {
+                converged_conflict_ids.push(format!("conf:date:{event_id}"));
             }
         }
 
@@ -707,9 +737,34 @@ pub async fn reconcile_sightings_batch(
             summary.library_linked = tx.link_catalog_items(write_catalog_metadata)?;
         }
 
-        Ok(summary)
+        Ok((summary, converged_conflict_ids))
     })
-    .await
+    .await?;
+
+    if !converged_conflict_ids.is_empty() {
+        let now_str = Utc::now().to_rfc3339();
+        let res_str = serde_json::to_string(&json!({
+            "decision": "sources_converged",
+            "auto_resolved": true
+        }))
+        .unwrap_or_else(|_| "{}".to_string());
+        let _ = db
+            .with_conn(move |conn| {
+                for conf_id in converged_conflict_ids {
+                    conn.execute(
+                        "UPDATE horizon_conflicts
+                         SET status = 'resolved_auto', resolution_json = ?2, updated_at = ?3
+                         WHERE id = ?1 AND status = 'open'",
+                        monarr_db::rusqlite::params![conf_id, res_str, now_str],
+                    )
+                    .map_err(|e| monarr_core::MonarrError::Database(e.to_string()))?;
+                }
+                Ok(())
+            })
+            .await;
+    }
+
+    Ok(summary)
 }
 
 fn pick_best_observation<'a>(obs: &[&'a HorizonObservationRow]) -> &'a HorizonObservationRow {

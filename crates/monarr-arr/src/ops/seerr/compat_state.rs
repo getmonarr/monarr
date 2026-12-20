@@ -68,6 +68,10 @@ pub struct SeerrBlocklistEntry {
     pub title: Option<String>,
     pub user_id: Option<String>,
     pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub from_collection_ids: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_added: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -525,22 +529,57 @@ impl RequestsEngine {
                 let val = serde_json::to_value(&state)
                     .map_err(|e| MonarrError::Internal(e.to_string()))?;
                 upsert_kv_tx(&tx, COLLECTION_BLOCKLIST_KV_KEY, &val, &now_s)?;
+
+                // AS-61: Track collection provenance atomically on movie blocklist rows so
+                // removing a collection never deletes manually blocklisted movies or movies
+                // still referenced by another blocklisted collection.
+                let mut bl_state: BlocklistState = match load_kv_json_tx(&tx, BLOCKLIST_KV_KEY)? {
+                    Some(val) => serde_json::from_value(val)
+                        .map_err(|e| MonarrError::Database(format!("corrupt blocklist: {e}")))?,
+                    None => BlocklistState::default(),
+                };
+                let mut bl_changed = false;
+                for tid in &ids_for_items {
+                    if let Some(existing) = bl_state
+                        .items
+                        .iter_mut()
+                        .find(|e| e.tmdb_id == *tid && e.media_type == MediaKind::Movie.as_str())
+                    {
+                        if existing.manual_added.is_none() {
+                            existing.manual_added = Some(true);
+                        }
+                        if !existing.from_collection_ids.contains(&collection_id) {
+                            existing.from_collection_ids.push(collection_id);
+                            existing.from_collection_ids.sort_unstable();
+                        }
+                        bl_changed = true;
+                    } else {
+                        bl_state.next_id = bl_state.next_id.saturating_add(1).max(1);
+                        bl_state.items.push(SeerrBlocklistEntry {
+                            reason: None,
+                            id: bl_state.next_id,
+                            tmdb_id: *tid,
+                            media_type: MediaKind::Movie.as_str().to_string(),
+                            title: title_for_items.clone(),
+                            user_id: uid_for_items.clone(),
+                            created_at: now,
+                            from_collection_ids: vec![collection_id],
+                            manual_added: Some(false),
+                        });
+                        bl_changed = true;
+                    }
+                }
+                if bl_changed {
+                    let bl_val = serde_json::to_value(&bl_state)
+                        .map_err(|e| MonarrError::Internal(e.to_string()))?;
+                    upsert_kv_tx(&tx, BLOCKLIST_KV_KEY, &bl_val, &now_s)?;
+                }
+
                 tx.commit().map_err(db_err)?;
                 Ok(entry)
             })
             .await?;
 
-        for tid in ids_for_items {
-            let _ = self
-                .add_blocklist_entry(SeerrBlocklistInput {
-                    reason: None,
-                    tmdb_id: tid,
-                    kind: MediaKind::Movie,
-                    title: title_for_items.clone(),
-                    user_id: uid_for_items.clone(),
-                })
-                .await;
-        }
         Ok(entry)
     }
 
@@ -549,7 +588,7 @@ impl RequestsEngine {
             return Ok(false);
         }
         let now_s = Utc::now().to_rfc3339();
-        let removed_entry = self
+        let removed = self
             .db
             .with_conn(move |conn| {
                 let tx = conn
@@ -560,7 +599,7 @@ impl RequestsEngine {
                         Some(val) => serde_json::from_value(val).map_err(|e| {
                             MonarrError::Database(format!("corrupt collection blocklist: {e}"))
                         })?,
-                        None => return Ok(None),
+                        None => return Ok(false),
                     };
                 let found = state
                     .items
@@ -572,20 +611,36 @@ impl RequestsEngine {
                     let val = serde_json::to_value(&state)
                         .map_err(|e| MonarrError::Internal(e.to_string()))?;
                     upsert_kv_tx(&tx, COLLECTION_BLOCKLIST_KV_KEY, &val, &now_s)?;
+
+                    if let Some(bl_val) = load_kv_json_tx(&tx, BLOCKLIST_KV_KEY)? {
+                        let mut bl_state: BlocklistState =
+                            serde_json::from_value(bl_val).map_err(|e| {
+                                MonarrError::Database(format!("corrupt blocklist: {e}"))
+                            })?;
+                        let mut bl_changed = false;
+                        bl_state.items.retain_mut(|e| {
+                            if e.media_type == MediaKind::Movie.as_str()
+                                && e.from_collection_ids.contains(&collection_id)
+                            {
+                                e.from_collection_ids.retain(|cid| *cid != collection_id);
+                                bl_changed = true;
+                                !(e.from_collection_ids.is_empty() && e.manual_added == Some(false))
+                            } else {
+                                true
+                            }
+                        });
+                        if bl_changed {
+                            let new_bl = serde_json::to_value(&bl_state)
+                                .map_err(|e| MonarrError::Internal(e.to_string()))?;
+                            upsert_kv_tx(&tx, BLOCKLIST_KV_KEY, &new_bl, &now_s)?;
+                        }
+                    }
                 }
                 tx.commit().map_err(db_err)?;
-                Ok(found)
+                Ok(found.is_some())
             })
             .await?;
-        if let Some(entry) = removed_entry {
-            for tid in entry.movie_tmdb_ids {
-                let _ = self
-                    .remove_blocklist_entry(tid, Some(MediaKind::Movie))
-                    .await;
-            }
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(removed)
     }
 
     pub async fn add_blocklist_entry(
@@ -622,12 +677,21 @@ impl RequestsEngine {
                 };
                 if let Some(existing) = state
                     .items
-                    .iter()
+                    .iter_mut()
                     .find(|e| e.tmdb_id == input.tmdb_id && e.media_type == media_type)
-                    .cloned()
                 {
+                    if existing.manual_added != Some(true) {
+                        existing.manual_added = Some(true);
+                        let cloned = existing.clone();
+                        let val = serde_json::to_value(&state)
+                            .map_err(|e| MonarrError::Internal(e.to_string()))?;
+                        upsert_kv_tx(&tx, BLOCKLIST_KV_KEY, &val, &now_s)?;
+                        tx.commit().map_err(db_err)?;
+                        return Ok(cloned);
+                    }
+                    let cloned = existing.clone();
                     tx.commit().map_err(db_err)?;
-                    return Ok(existing);
+                    return Ok(cloned);
                 }
                 state.next_id = state.next_id.saturating_add(1).max(1);
                 let entry = SeerrBlocklistEntry {
@@ -638,6 +702,8 @@ impl RequestsEngine {
                     title,
                     user_id,
                     created_at: now,
+                    from_collection_ids: Vec::new(),
+                    manual_added: Some(true),
                 };
                 state.items.push(entry.clone());
                 let val = serde_json::to_value(&state)
@@ -1112,7 +1178,8 @@ impl RequestsEngine {
                         "UPDATE media_requests
                          SET media_status = ?2, updated_at = ?3
                          WHERE catalog_item_id = ?1
-                           AND status NOT IN ('declined', 'failed', 'pending')",
+                           AND status NOT IN ('declined', 'failed', 'pending')
+                           AND NOT monarr_restricted_kind(kind)",
                         params![mid, native, now_s],
                     )
                     .map_err(db_err)?;
@@ -1121,7 +1188,8 @@ impl RequestsEngine {
                             "UPDATE media_requests
                              SET media_status = ?3, updated_at = ?4
                              WHERE kind = ?1 AND tmdb_id = ?2
-                               AND status NOT IN ('declined', 'failed', 'pending')",
+                               AND status NOT IN ('declined', 'failed', 'pending')
+                               AND NOT monarr_restricted_kind(kind)",
                             params![ks, tid as i64, native, now_s],
                         )
                         .map_err(db_err)?;
@@ -1685,5 +1753,33 @@ mod tests {
         assert!(eng.remove_collection_blocklist_entry(10).await.unwrap());
         assert!(eng.list_collection_blocklist().await.unwrap().is_empty());
         assert!(eng.get_blocklist_entry(11).await.unwrap().is_none());
+
+        // AS-61: Removing collection 10 must preserve manually blocklisted movie 10.
+        eng.add_blocklist_entry(SeerrBlocklistInput {
+            reason: Some("manual".into()),
+            tmdb_id: 10,
+            kind: MediaKind::Movie,
+            title: Some("Movie 10".into()),
+            user_id: Some("admin-1".into()),
+        })
+        .await
+        .unwrap();
+        eng.add_collection_blocklist_entry(
+            10,
+            vec![10, 99],
+            Some("Col 10".into()),
+            Some("admin-1".into()),
+        )
+        .await
+        .unwrap();
+        assert!(eng.remove_collection_blocklist_entry(10).await.unwrap());
+        assert!(eng
+            .is_media_blocklisted(MediaKind::Movie, 10)
+            .await
+            .unwrap());
+        assert!(!eng
+            .is_media_blocklisted(MediaKind::Movie, 99)
+            .await
+            .unwrap());
     }
 }

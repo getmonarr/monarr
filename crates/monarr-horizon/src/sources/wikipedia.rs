@@ -37,22 +37,17 @@ pub async fn collect(http: &PoliteHttpClient, db: &Database) -> Result<SourceBat
     {
         for s in secs {
             let line = s.get("line").and_then(Value::as_str).unwrap_or("");
-            if line.contains("January")
-                || line.contains("April")
-                || line.contains("July")
-                || line.contains("October")
-            {
+            if let Some(start_m) = quarter_start_month(line) {
                 if let Some(idx) = s.get("index").and_then(Value::as_str) {
-                    section_indices.push(idx.to_string());
+                    section_indices.push((start_m, idx.to_string()));
                 }
             }
         }
     }
 
-    // Fetch up to the last 2 quarter sections so we stay polite and fast
-    let start_idx = section_indices.len().saturating_sub(2);
+    let target_sections = select_wikipedia_quarter_sections(&section_indices, Utc::now().month());
     let mut sightings = Vec::new();
-    for idx in &section_indices[start_idx..] {
+    for idx in target_sections {
         let wt_url = format!(
             "https://en.wikipedia.org/w/api.php?action=parse&page={page}&section={idx}&prop=wikitext&format=json"
         );
@@ -75,6 +70,46 @@ pub async fn collect(http: &PoliteHttpClient, db: &Database) -> Result<SourceBat
     })
 }
 
+fn quarter_start_month(line: &str) -> Option<u32> {
+    if line.contains("January") {
+        Some(1)
+    } else if line.contains("April") {
+        Some(4)
+    } else if line.contains("July") {
+        Some(7)
+    } else if line.contains("October") {
+        Some(10)
+    } else {
+        None
+    }
+}
+
+/// Selects the quarter section indices overlapping `[month, min(12, month + 5)]`
+/// (current quarter plus next quarter, staying within the target year).
+pub(crate) fn select_wikipedia_quarter_sections(
+    sections: &[(u32, String)],
+    month: u32,
+) -> Vec<String> {
+    let win_start = month.clamp(1, 12);
+    let win_end = (win_start + 5).min(12);
+    let selected: Vec<String> = sections
+        .iter()
+        .filter(|(start_m, _)| {
+            let q_end = start_m.saturating_add(2);
+            *start_m <= win_end && q_end >= win_start
+        })
+        .map(|(_, idx)| idx.clone())
+        .collect();
+    if !selected.is_empty() {
+        return selected;
+    }
+    let start_idx = sections.len().saturating_sub(2);
+    sections[start_idx..]
+        .iter()
+        .map(|(_, idx)| idx.clone())
+        .collect()
+}
+
 pub fn parse_wikipedia_films_wikitext(wikitext: &str, year: i32) -> Vec<RawSighting> {
     let month_re = Regex::new(r#"data-sort-value="(\d{2})""#).expect("valid month regex");
     let day_re =
@@ -91,7 +126,11 @@ pub fn parse_wikipedia_films_wikitext(wikitext: &str, year: i32) -> Vec<RawSight
     for line in wikitext.lines() {
         let trimmed = line.trim();
         if let Some(mcap) = month_re.captures(trimmed) {
-            cur_month = mcap[1].parse::<u32>().ok();
+            let parsed_month = mcap[1].parse::<u32>().ok();
+            if parsed_month != cur_month {
+                cur_day = None;
+            }
+            cur_month = parsed_month;
         }
         if let Some(dcap) = day_re.captures(trimmed) {
             if let Some(d) = dcap.get(1).or_else(|| dcap.get(2)) {
@@ -131,26 +170,7 @@ pub fn parse_wikipedia_films_wikitext(wikitext: &str, year: i32) -> Vec<RawSight
                 .trim()
                 .to_string();
 
-            let dist_lower = distributor.to_ascii_lowercase();
-            let is_streaming = [
-                "netflix",
-                "apple tv",
-                "amazon",
-                "prime video",
-                "disney+",
-                "hulu",
-                "peacock",
-                "paramount+",
-                "max",
-                "tubi",
-            ]
-            .iter()
-            .any(|kw| dist_lower.contains(kw));
-            let milestone = if is_streaming {
-                "streaming"
-            } else {
-                "theatrical"
-            };
+            let milestone = classify_wikipedia_distributor(&distributor);
 
             let observed_time_utc =
                 Utc.from_utc_datetime(&nd.and_hms_opt(0, 0, 0).expect("valid midnight"));
@@ -191,4 +211,30 @@ pub fn parse_wikipedia_films_wikitext(wikitext: &str, year: i32) -> Vec<RawSight
     }
 
     out
+}
+
+pub(crate) fn classify_wikipedia_distributor(distributor: &str) -> &'static str {
+    let dist_lower = distributor.to_ascii_lowercase();
+    let is_streaming = [
+        "netflix",
+        "apple tv",
+        "amazon",
+        "prime video",
+        "disney+",
+        "hulu",
+        "peacock",
+        "paramount+",
+        "hbo max",
+        "tubi",
+    ]
+    .iter()
+    .any(|kw| dist_lower.contains(kw))
+        || dist_lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|tok| tok == "max");
+    if is_streaming {
+        "streaming"
+    } else {
+        "theatrical"
+    }
 }

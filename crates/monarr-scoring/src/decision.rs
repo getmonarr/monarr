@@ -205,9 +205,13 @@ impl UpgradableSpecification {
             ));
         }
 
-        // 3. Revision upgrade (PROPER/REPACK/REAL) when propers preferred & upgrades allowed -> accept
+        // 3. Revision upgrade (PROPER/REPACK/REAL) applies ONLY within the same quality tier
+        //    and when propers are preferred (does not bypass UpgradesNotAllowed or QualityCutoffMet
+        //    for higher-quality releases).
         let rev_compare = new_quality.revision.cmp(&current_quality.revision);
-        if proper_pref == ProperDownloadTypes::PreferAndUpgrade && rev_compare == Ordering::Greater
+        if quality_compare == Ordering::Equal
+            && proper_pref == ProperDownloadTypes::PreferAndUpgrade
+            && rev_compare == Ordering::Greater
         {
             return Ok(());
         }
@@ -220,15 +224,7 @@ impl UpgradableSpecification {
             ));
         }
 
-        // 5. Revision downgrade -> reject
-        if proper_pref != ProperDownloadTypes::DoNotPrefer && rev_compare == Ordering::Less {
-            return Err(DownloadRejection::permanent(
-                DownloadRejectionReason::BetterRevisionExists,
-                "Existing item has a better PROPER/REPACK revision",
-            ));
-        }
-
-        // 6. Better quality, but cutoff was already met -> reject
+        // 5. Better quality, but cutoff was already met -> reject
         if quality_compare == Ordering::Greater {
             return Err(DownloadRejection::permanent(
                 DownloadRejectionReason::QualityCutoffMet,
@@ -236,6 +232,14 @@ impl UpgradableSpecification {
                     "Existing quality '{}' already meets profile cutoff",
                     current_quality.quality.title()
                 ),
+            ));
+        }
+
+        // 6. Same quality, revision downgrade -> reject
+        if proper_pref != ProperDownloadTypes::DoNotPrefer && rev_compare == Ordering::Less {
+            return Err(DownloadRejection::permanent(
+                DownloadRejectionReason::BetterRevisionExists,
+                "Existing item has a better PROPER/REPACK revision",
             ));
         }
 
@@ -473,40 +477,58 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
             parsed,
             original_language,
             ..
-        } => (
-            parsed.quality.clone(),
-            CustomFormatInput {
-                release_title: input.release_title.clone(),
-                release_group: parsed.release_group.clone(),
-                quality: parsed.quality.clone(),
-                edition: None,
-                languages: parsed.languages.clone(),
-                original_language: *original_language,
-                indexer_flags: input.indexer_flags,
-                size_bytes: input.size_bytes,
-                release_type: parsed.release_type,
-                year: None,
-            },
-        ),
+        } => {
+            let languages = if parsed.languages == [Language::English]
+                && parse_actual_title_languages(&input.release_title).is_empty()
+            {
+                Vec::new()
+            } else {
+                parsed.languages.clone()
+            };
+            (
+                parsed.quality.clone(),
+                CustomFormatInput {
+                    release_title: input.release_title.clone(),
+                    release_group: parsed.release_group.clone(),
+                    quality: parsed.quality.clone(),
+                    edition: None,
+                    languages,
+                    original_language: *original_language,
+                    indexer_flags: input.indexer_flags,
+                    size_bytes: input.size_bytes,
+                    release_type: parsed.release_type,
+                    year: None,
+                },
+            )
+        }
         DomainDecisionContext::Movie {
             parsed,
             original_language,
             ..
-        } => (
-            parsed.quality.clone(),
-            CustomFormatInput {
-                release_title: input.release_title.clone(),
-                release_group: parsed.release_group.clone(),
-                quality: parsed.quality.clone(),
-                edition: parsed.edition.clone(),
-                languages: parsed.languages.clone(),
-                original_language: *original_language,
-                indexer_flags: input.indexer_flags,
-                size_bytes: input.size_bytes,
-                release_type: ReleaseType::Unknown,
-                year: parsed.year,
-            },
-        ),
+        } => {
+            let languages = if parsed.languages == [Language::English]
+                && parse_actual_title_languages(&input.release_title).is_empty()
+            {
+                Vec::new()
+            } else {
+                parsed.languages.clone()
+            };
+            (
+                parsed.quality.clone(),
+                CustomFormatInput {
+                    release_title: input.release_title.clone(),
+                    release_group: parsed.release_group.clone(),
+                    quality: parsed.quality.clone(),
+                    edition: parsed.edition.clone(),
+                    languages,
+                    original_language: *original_language,
+                    indexer_flags: input.indexer_flags,
+                    size_bytes: input.size_bytes,
+                    release_type: ReleaseType::Unknown,
+                    year: parsed.year,
+                },
+            )
+        }
         DomainDecisionContext::Catalog {
             original_language, ..
         } => (
@@ -532,12 +554,12 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
     let mut upgrade_disk_cf_score = 0i32;
     for cf in &matched {
         let s = input.rules.profile.score_for_custom_format(cf, None);
-        cf_score += s;
+        cf_score = cf_score.saturating_add(s);
         // Positive pack-only ReleaseType bonuses prefer full season packs over
         // single-episode candidates without triggering phantom CF upgrades
         // over already-satisfied individual episode files on disk.
         if !cf.is_pack_only_release_type() || s < 0 {
-            upgrade_disk_cf_score += s;
+            upgrade_disk_cf_score = upgrade_disk_cf_score.saturating_add(s);
         }
         matched_custom_formats.push((cf.name.clone(), s));
     }
@@ -746,7 +768,7 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
                     "Split episodes are rejected",
                 ));
             }
-            if *season_pack_only && !parsed.full_season {
+            if *season_pack_only && (!parsed.full_season || parsed.is_partial_season) {
                 rejections.push(DownloadRejection::permanent(
                     DownloadRejectionReason::SeasonPackOnly,
                     "Season pack required",
@@ -754,7 +776,7 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
             }
 
             // FullSeasonSpecification: all episodes in full season pack must have aired within 24h unless overridden.
-            if parsed.full_season && !parsed.special {
+            if parsed.full_season && !parsed.is_partial_season && !parsed.special {
                 let allow_uncompleted_season = input.rules.release_profiles.iter().any(|rp| {
                     rp.applies_to(input.item_tags, &input.indexer_id)
                         && rp.allow_season_pack_without_all_episodes_aired
@@ -806,7 +828,7 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
             // AcceptableSizeSpecification (skip specials, size == 0, unknown zero runtime,
             // or season packs lacking per-episode runtime breakdown)
             if input.size_bytes > 0 && !parsed.special {
-                if parsed.full_season {
+                if parsed.full_season && !parsed.is_partial_season {
                     let known_season_runtime: u32 = episode_runtimes_mins
                         .iter()
                         .copied()
@@ -937,9 +959,10 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
     // 12. DelaySpecification (only on RSS/automated evaluations)
     if !input.user_invoked_search {
         let delay = input.rules.delay_profile.delay_minutes(&input.protocol);
-        let preferred = input
-            .protocol
-            .eq_ignore_ascii_case(&input.rules.delay_profile.preferred_protocol);
+        let preferred = protocols_match(
+            &input.protocol,
+            &input.rules.delay_profile.preferred_protocol,
+        );
         if delay > 0 && input.age_minutes < f64::from(delay) {
             let is_highest = !matches!(input.domain, DomainDecisionContext::Catalog { .. })
                 && input.rules.delay_profile.bypass_if_highest_quality
@@ -1144,12 +1167,8 @@ pub fn compare_decisions_descending(
         })
         // 3. Preferred Protocol
         .then_with(|| {
-            let r_pref = right
-                .protocol
-                .eq_ignore_ascii_case(&delay.preferred_protocol);
-            let l_pref = left
-                .protocol
-                .eq_ignore_ascii_case(&delay.preferred_protocol);
+            let r_pref = protocols_match(right.protocol, &delay.preferred_protocol);
+            let l_pref = protocols_match(left.protocol, &delay.preferred_protocol);
             r_pref.cmp(&l_pref)
         })
         // 4. Domain-specific Sonarr episode count / season pack OR Radarr Indexer Flags
@@ -1174,8 +1193,9 @@ pub fn compare_decisions_descending(
                 right
                     .is_full_season
                     .cmp(&left.is_full_season)
+                    .then_with(|| right.is_anime.cmp(&left.is_anime))
                     .then_with(|| {
-                        if left.is_anime && right.is_anime {
+                        if left.is_anime {
                             right.episode_count.cmp(&left.episode_count)
                         } else {
                             left.episode_count.cmp(&right.episode_count)
@@ -1185,40 +1205,58 @@ pub fn compare_decisions_descending(
                     .then_with(|| left.indexer_priority.cmp(&right.indexer_priority))
             }
         })
-        // 5. Log10 seeders & peers if torrent
+        // 5. Partition by protocol first to guarantee strict total order (no driftsort 3-cycle),
+        //    then compare log10 seeders/peers within torrent or age bucket within usenet/other.
         .then_with(|| {
-            if left.protocol.eq_ignore_ascii_case("torrent")
-                && right.protocol.eq_ignore_ascii_case("torrent")
-            {
-                let ls = if left.seeders > 0 {
-                    (left.seeders as f64).log10().round() as i32
+            let l_rank = protocol_sort_rank(left.protocol);
+            let r_rank = protocol_sort_rank(right.protocol);
+            l_rank.cmp(&r_rank).then_with(|| {
+                if l_rank == 1 {
+                    let ls = if left.seeders > 0 {
+                        (left.seeders as f64).log10().round() as i32
+                    } else {
+                        0
+                    };
+                    let rs = if right.seeders > 0 {
+                        (right.seeders as f64).log10().round() as i32
+                    } else {
+                        0
+                    };
+                    let lp = if left.peers > 0 {
+                        (left.peers as f64).log10().round() as i32
+                    } else {
+                        0
+                    };
+                    let rp = if right.peers > 0 {
+                        (right.peers as f64).log10().round() as i32
+                    } else {
+                        0
+                    };
+                    rs.cmp(&ls).then_with(|| rp.cmp(&lp))
                 } else {
-                    0
-                };
-                let rs = if right.seeders > 0 {
-                    (right.seeders as f64).log10().round() as i32
-                } else {
-                    0
-                };
-                let lp = if left.peers > 0 {
-                    (left.peers as f64).log10().round() as i32
-                } else {
-                    0
-                };
-                let rp = if right.peers > 0 {
-                    (right.peers as f64).log10().round() as i32
-                } else {
-                    0
-                };
-                rs.cmp(&ls).then_with(|| rp.cmp(&lp))
-            } else {
-                let lb = usenet_age_bucket(left.age_hours);
-                let rb = usenet_age_bucket(right.age_hours);
-                rb.cmp(&lb)
-            }
+                    let lb = usenet_age_bucket(left.age_hours);
+                    let rb = usenet_age_bucket(right.age_hours);
+                    rb.cmp(&lb)
+                }
+            })
         })
         // 6. Larger size within bounds as final tiebreaker
         .then_with(|| right.size_bytes.cmp(&left.size_bytes))
+}
+
+fn protocols_match(a: &str, b: &str) -> bool {
+    (crate::profiles::is_usenet_protocol(a) && crate::profiles::is_usenet_protocol(b))
+        || a.eq_ignore_ascii_case(b)
+}
+
+fn protocol_sort_rank(protocol: &str) -> u8 {
+    if crate::profiles::is_usenet_protocol(protocol) {
+        0
+    } else if protocol.eq_ignore_ascii_case("torrent") {
+        1
+    } else {
+        2
+    }
 }
 
 fn usenet_age_bucket(age_hours: f64) -> i32 {
@@ -2121,5 +2159,173 @@ mod tests {
             .rejections
             .iter()
             .any(|r| { r.reason == DownloadRejectionReason::CustomFormatScoreNotImproved }));
+    }
+
+    #[test]
+    fn as03_as29_as30_total_order_original_language_and_proper_cutoff() {
+        // AS-03: 6 permutations of [torrent hi-seed old, torrent lo-seed fresh, usenet mid-age]
+        use monarr_core::MediaKind;
+        let profile = ArrQualityProfile::preset("HD-1080p", MediaKind::Movie);
+        let delay = DelayProfile {
+            preferred_protocol: String::new(),
+            ..Default::default()
+        };
+        let dec = DownloadDecision {
+            policy_revision: None,
+            release_title: String::new(),
+            approved: true,
+            temporarily_rejected: false,
+            quality: QualityModel {
+                quality: ArrQuality::Bluray1080p,
+                revision: Revision::default(),
+            },
+            custom_format_score: 0,
+            matched_custom_formats: vec![],
+            indexer_flags: 0,
+            rejections: vec![],
+        };
+        let items = [
+            ("t1", "torrent", 1000u32, 200.0f64),
+            ("t2", "torrent", 1u32, 0.5f64),
+            ("u1", "usenet", 0u32, 10.0f64),
+        ];
+        let perms = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let mut first_order: Option<Vec<&str>> = None;
+        for perm in perms {
+            let mut v: Vec<_> = perm.iter().map(|&i| items[i]).collect();
+            v.sort_by(|a, b| {
+                let ca = ComparableDecision {
+                    decision: &dec,
+                    protocol: a.1,
+                    is_full_season: false,
+                    episode_count: 1,
+                    first_episode_number: 1,
+                    is_anime: false,
+                    indexer_priority: 25,
+                    seeders: a.2,
+                    peers: 0,
+                    age_hours: a.3,
+                    size_bytes: 1_000_000,
+                    prefer_indexer_flags: false,
+                };
+                let cb = ComparableDecision {
+                    decision: &dec,
+                    protocol: b.1,
+                    is_full_season: false,
+                    episode_count: 1,
+                    first_episode_number: 1,
+                    is_anime: false,
+                    indexer_priority: 25,
+                    seeders: b.2,
+                    peers: 0,
+                    age_hours: b.3,
+                    size_bytes: 1_000_000,
+                    prefer_indexer_flags: false,
+                };
+                compare_decisions_descending(
+                    &ca,
+                    &cb,
+                    &profile,
+                    &delay,
+                    ProperDownloadTypes::PreferAndUpgrade,
+                    true,
+                )
+            });
+            let names: Vec<&str> = v.iter().map(|x| x.0).collect();
+            if let Some(ref expected) = first_order {
+                assert_eq!(&names, expected);
+            } else {
+                first_order = Some(names);
+            }
+        }
+
+        // AS-29: untagged movie with original_language = French inherits French
+        let mut fr_profile = ArrQualityProfile::preset("HD-1080p", MediaKind::Movie);
+        fr_profile.language = Some(Language::Original);
+        let parsed_mv = crate::parser::parse_movie_title("Amelie.2001.1080p.BluRay-GRP");
+        let fr_delay = DelayProfile::default();
+        let rules = DecisionRules::new(&fr_profile, &[], &fr_delay, &[]);
+        let d = evaluate_download_decision(&DecisionEvaluationInput {
+            release_title: "Amelie.2001.1080p.BluRay-GRP".into(),
+            protocol: "torrent".into(),
+            size_bytes: 8_000_000_000,
+            seeders: Some(10),
+            peers: Some(12),
+            min_seeders: 1,
+            age_minutes: 60.0,
+            indexer_id: "idx".into(),
+            indexer_priority: 25,
+            indexer_flags: IndexerFlags::default(),
+            blocklisted: false,
+            user_invoked_search: true,
+            proper_preference: ProperDownloadTypes::PreferAndUpgrade,
+            rules,
+            item_tags: &[],
+            existing_disk: vec![],
+            existing_queue: vec![],
+            domain: DomainDecisionContext::Movie {
+                parsed: &parsed_mv,
+                runtime_mins: 120,
+                movie_is_available: true,
+                availability_label: "released",
+                allow_hardcoded_subs: false,
+                whitelisted_hardcoded_subs: vec![],
+                original_language: Some(Language::French),
+            },
+        });
+        assert!(
+            !d.rejections
+                .iter()
+                .any(|r| r.reason == DownloadRejectionReason::LanguageNotWanted),
+            "unexpected rejections: {:?}",
+            d.rejections
+        );
+
+        // AS-30: PROPER on higher quality must NOT bypass QualityCutoffMet
+        let cutoff_prof = ArrQualityProfile::from_trash_profile_json(
+            &serde_json::json!({
+                "name": "Cutoff1080",
+                "upgradeAllowed": true,
+                "cutoff": "Bluray-1080p",
+                "items": [
+                    { "name": "Remux-2160p", "allowed": true },
+                    { "name": "Bluray-1080p", "allowed": true },
+                    { "name": "DVD", "allowed": false }
+                ]
+            }),
+            MediaKind::Movie,
+            &std::collections::HashMap::new(),
+            None,
+        )
+        .unwrap();
+        let cur = QualityModel {
+            quality: ArrQuality::Bluray1080p,
+            revision: Revision::default(),
+        };
+        let proper_2160 = QualityModel {
+            quality: ArrQuality::Remux2160p,
+            revision: Revision {
+                version: 2,
+                real: 0,
+                is_repack: false,
+            },
+        };
+        let rej = UpgradableSpecification::is_upgradable(
+            &cutoff_prof,
+            ProperDownloadTypes::PreferAndUpgrade,
+            &cur,
+            0,
+            &proper_2160,
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(rej.reason, DownloadRejectionReason::QualityCutoffMet);
     }
 }

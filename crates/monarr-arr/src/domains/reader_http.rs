@@ -536,9 +536,8 @@ fn validate_base_url(raw: &str, scope: ReaderTransportScope) -> Result<Url> {
 
 fn is_loopback_host(host: &str) -> bool {
     let clean = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
-    if clean.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
+    // Require literal loopback IP (127.0.0.1 / ::1) so DNS/hosts overrides on "localhost"
+    // cannot steer LoopbackFixture requests onto private LAN hosts.
     clean
         .parse::<IpAddr>()
         .is_ok_and(|ip| canonicalize_ip(ip).is_loopback())

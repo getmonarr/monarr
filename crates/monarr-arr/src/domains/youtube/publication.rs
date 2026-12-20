@@ -49,13 +49,75 @@ fn preserve_error_class(err: MonarrError, reason: &str) -> MonarrError {
     }
 }
 
+#[cfg(unix)]
+fn unix_nofollow_nonblock_flags() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        // O_NONBLOCK | O_NOFOLLOW
+        0x0004 | 0x0100
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        // O_NONBLOCK | O_NOFOLLOW
+        0o4000 | 0o100000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        // O_NONBLOCK | O_NOFOLLOW
+        0o4000 | 0o400000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    )))]
+    {
+        0
+    }
+}
+
 fn validate_real_dir_path(path: &Path, label: &str) -> Result<()> {
-    if path.as_os_str().is_empty() || path.to_string_lossy().trim().is_empty() {
+    let raw = path.to_string_lossy();
+    if path.as_os_str().is_empty() || raw.trim().is_empty() {
         return Err(MonarrError::Config(format!("{label} is empty")));
     }
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        || raw == "."
+        || raw.ends_with("/.")
+        || raw.ends_with("\\.")
+        || raw.contains("/./")
+    {
         return Err(MonarrError::Policy(format!(
-            "{label} cannot contain parent traversal ('..')"
+            "{label} cannot contain parent ('..') or current ('.') traversal segments"
         )));
     }
     Ok(())
@@ -63,12 +125,28 @@ fn validate_real_dir_path(path: &Path, label: &str) -> Result<()> {
 
 fn ensure_real_dir_strict(path: &Path, label: &str) -> Result<()> {
     validate_real_dir_path(path, label)?;
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| MonarrError::Storage(format!("{label} unavailable ({})", e.kind())))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err(MonarrError::Policy(format!(
-            "{label} must be a real directory (not a symlink)"
-        )));
+    let mut cur = path;
+    loop {
+        let meta = fs::symlink_metadata(cur)
+            .map_err(|e| MonarrError::Storage(format!("{label} unavailable ({})", e.kind())))?;
+        if meta.file_type().is_symlink() {
+            #[cfg(target_os = "macos")]
+            if matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc")) {
+                break;
+            }
+            return Err(MonarrError::Policy(format!(
+                "{label} must be a real directory (not a symlink)"
+            )));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(MonarrError::Policy(format!(
+                "{label} must be a real directory (not a symlink)"
+            )));
+        }
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() && p != cur => cur = p,
+            _ => break,
+        }
     }
     Ok(())
 }
@@ -255,7 +333,8 @@ impl StagedMediaPublication {
 }
 
 /// Write an NFO file only if it does not already exist, refusing symlinks.
-pub(crate) async fn write_nfo_if_missing(path: &Path, content: &str) -> Result<()> {
+/// Returns `Ok(true)` if the file was newly created, `Ok(false)` if an existing regular file was kept.
+pub(crate) async fn write_nfo_if_missing_tracked(path: &Path, content: &str) -> Result<bool> {
     let path_owned = path.to_path_buf();
     let bytes = content.as_bytes().to_vec();
     tokio::task::spawn_blocking(move || {
@@ -266,39 +345,103 @@ pub(crate) async fn write_nfo_if_missing(path: &Path, content: &str) -> Result<(
         };
         ensure_real_dir_strict(parent, "NFO parent directory")?;
         if let Ok(meta) = fs::symlink_metadata(&path_owned) {
-            if meta.file_type().is_symlink() {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                 return Err(MonarrError::Policy(format!(
-                    "refusing to write NFO over symlink '{}'",
+                    "refusing to write NFO over symlink or non-regular file '{}'",
                     path_owned.display()
                 )));
             }
-            return Ok(());
+            return Ok(false);
         }
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path_owned)
-        {
-            Ok(mut file) => {
-                file.write_all(&bytes)
-                    .and_then(|()| file.sync_all())
-                    .map_err(|e| {
-                        MonarrError::Storage(format!(
-                            "failed writing NFO '{}': {e}",
-                            path_owned.display()
-                        ))
-                    })?;
-                Ok(())
+        let tmp_path = parent.join(format!(".monarr-nfo-{}.tmp", Uuid::new_v4()));
+        let write_res = (|| -> Result<()> {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(unix_nofollow_nonblock_flags());
             }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+            let mut tmp = opts
+                .open(&tmp_path)
+                .map_err(|e| MonarrError::Storage(format!("failed creating NFO temp: {e}")))?;
+            tmp.write_all(&bytes)
+                .and_then(|()| tmp.sync_all())
+                .map_err(|e| MonarrError::Storage(format!("failed writing NFO temp: {e}")))?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        let link_res = fs::hard_link(&tmp_path, &path_owned);
+        let _ = fs::remove_file(&tmp_path);
+        match link_res {
+            Ok(()) => {
+                #[cfg(unix)]
+                if let Ok(d) = fs::File::open(parent) {
+                    let _ = d.sync_all();
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(&path_owned).map_err(|me| {
+                    MonarrError::Storage(format!("failed inspecting existing NFO: {me}"))
+                })?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(MonarrError::Policy(format!(
+                        "refusing existing symlink or non-regular NFO '{}'",
+                        path_owned.display()
+                    )));
+                }
+                Ok(false)
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::Unsupported | ErrorKind::PermissionDenied
+                ) =>
+            {
+                let mut opts = OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.custom_flags(unix_nofollow_nonblock_flags());
+                }
+                match opts.open(&path_owned) {
+                    Ok(mut file) => {
+                        if let Err(we) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+                            let _ = fs::remove_file(&path_owned);
+                            return Err(MonarrError::Storage(format!(
+                                "failed writing NFO '{}': {we}",
+                                path_owned.display()
+                            )));
+                        }
+                        Ok(true)
+                    }
+                    Err(oe) if oe.kind() == ErrorKind::AlreadyExists => Ok(false),
+                    Err(oe) => Err(MonarrError::Storage(format!(
+                        "failed creating NFO '{}': {oe}",
+                        path_owned.display()
+                    ))),
+                }
+            }
             Err(e) => Err(MonarrError::Storage(format!(
-                "failed creating NFO '{}': {e}",
+                "failed installing NFO '{}': {e}",
                 path_owned.display()
             ))),
         }
     })
     .await
     .map_err(|e| MonarrError::Internal(format!("NFO write task failed: {e}")))?
+}
+
+/// Write an NFO file only if it does not already exist, refusing symlinks.
+#[allow(dead_code)]
+pub(crate) async fn write_nfo_if_missing(path: &Path, content: &str) -> Result<()> {
+    let _ = write_nfo_if_missing_tracked(path, content).await?;
+    Ok(())
 }
 
 const YOUTUBE_PUBLICATION_KEY_PREFIX: &str = "publication.youtube.v1.";
@@ -1002,23 +1145,40 @@ async fn load_staging_receipt(db: &Database, staging_dir: &Path) -> Result<Optio
         })
         .await?;
 
+    let staging_needle = staging_dir.to_string_lossy();
     let mut matched: Option<MatchedReceipt> = None;
     for (key, raw) in rows {
         if !is_valid_youtube_publication_key(&key) {
-            return Err(MonarrError::Policy(
-                "corrupt youtube publication receipt key".into(),
-            ));
+            tracing::warn!(key = %key, "skipping corrupt youtube publication receipt key");
+            continue;
         }
-        let (value, receipt) = parse_receipt(&raw)?;
+        let (value, receipt) = match parse_receipt(&raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                if !staging_needle.is_empty() && raw.contains(staging_needle.as_ref()) {
+                    return Err(err);
+                }
+                tracing::warn!(key = %key, error = %err, "skipping corrupt youtube publication receipt");
+                continue;
+            }
+        };
         if receipt.committed != receipt.retire {
-            return Err(MonarrError::Policy(
-                "corrupt youtube publication receipt state".into(),
-            ));
+            if receipt.video.source.parent() == Some(staging_dir) {
+                return Err(MonarrError::Policy(
+                    "corrupt youtube publication receipt state".into(),
+                ));
+            }
+            tracing::warn!(key = %key, "skipping youtube publication receipt with mismatched committed/retire state");
+            continue;
         }
         if youtube_publication_key(&receipt.video.destination) != key {
-            return Err(MonarrError::Policy(
-                "youtube publication receipt key mismatch".into(),
-            ));
+            if receipt.video.source.parent() == Some(staging_dir) {
+                return Err(MonarrError::Policy(
+                    "youtube publication receipt key mismatch".into(),
+                ));
+            }
+            tracing::warn!(key = %key, "skipping youtube publication receipt with key mismatch");
+            continue;
         }
         if receipt.video.source.parent() == Some(staging_dir) {
             if matched.is_some() {

@@ -11,7 +11,7 @@ use monarr_db::rusqlite::{params, Connection, OptionalExtension, TransactionBeha
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
 
 const LEGACY_KV_PREFIX: &str = "seerr.legacy.v1.";
@@ -275,6 +275,9 @@ fn run_legacy_import_tx(
 
     let mut source_to_local_user: HashMap<String, (String, String)> = HashMap::new();
     let mut quarantined_source_users: HashMap<String, ()> = HashMap::new();
+    let mut seen_user_kv_keys: HashSet<String> = HashSet::new();
+    let mut seen_ext_id_keys: HashSet<String> = HashSet::new();
+    let mut seen_req_kv_keys: HashSet<String> = HashSet::new();
 
     for user in &batch.users {
         let src_uid = user.source_user_id.trim();
@@ -308,6 +311,10 @@ fn run_legacy_import_tx(
         }
 
         let kv_key = legacy_kv_key(batch.source, "user", source_instance, src_uid);
+        if seen_user_kv_keys.contains(&kv_key) {
+            report.users_skipped_existing += 1;
+            continue;
+        }
         if let Some(existing) = load_kv_json(conn, &kv_key)? {
             if let Some(local_uid) = existing.get("local_user_id").and_then(Value::as_str) {
                 let stored_uname: Option<String> = conn
@@ -334,6 +341,11 @@ fn run_legacy_import_tx(
             user.remote_user_id.as_deref().map(str::trim),
         ) {
             let ext_key = ext_id_kv_key(provider, srv, rid);
+            if seen_ext_id_keys.contains(&ext_key) {
+                report.users_skipped_existing += 1;
+                seen_user_kv_keys.insert(kv_key);
+                continue;
+            }
             if let Some(ext_val) = load_kv_json(conn, &ext_key)? {
                 if let Ok(binding) = serde_json::from_value::<ExternalIdentityBinding>(ext_val) {
                     let stored_uname: Option<String> = conn
@@ -372,6 +384,14 @@ fn run_legacy_import_tx(
             allocate_unique_username_tx(conn, base_uname)?
         };
         report.users_created += 1;
+        seen_user_kv_keys.insert(kv_key.clone());
+        if let (Some(provider), Some(srv), Some(rid)) = (
+            user.provider,
+            user.server_instance.as_deref().map(str::trim),
+            user.remote_user_id.as_deref().map(str::trim),
+        ) {
+            seen_ext_id_keys.insert(ext_id_kv_key(provider, srv, rid));
+        }
         source_to_local_user.insert(src_uid.to_string(), (new_uid.clone(), username.clone()));
 
         if dry_run {
@@ -587,6 +607,12 @@ fn run_legacy_import_tx(
         };
 
         let kv_key = legacy_kv_key(batch.source, "req", source_instance, src_rid);
+        if seen_req_kv_keys.contains(&kv_key) {
+            let st_key = parsed_status.as_str().to_string();
+            report.requests_skipped_existing += 1;
+            *report.counts_by_status.entry(st_key).or_insert(0) += 1;
+            continue;
+        }
         if let Some(existing) = load_kv_json(conn, &kv_key)? {
             if let Some(local_rid) = existing.get("local_request_id").and_then(Value::as_str) {
                 let stored_status: Option<String> = conn
@@ -605,6 +631,14 @@ fn run_legacy_import_tx(
             }
         }
 
+        if let Some(rp) = req
+            .root_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            super::validate_request_override_scope(true, None, Some(rp))?;
+        }
         let requested_seasons = normalize_requested_seasons(req.kind, req.season_numbers.clone())?;
         let status_str = parsed_status.as_str().to_string();
         let (media_status, provision_state) = legacy_media_status_and_provision(parsed_status);
@@ -614,6 +648,7 @@ fn run_legacy_import_tx(
             .entry(status_str.clone())
             .or_insert(0) += 1;
         report.requests_created += 1;
+        seen_req_kv_keys.insert(kv_key.clone());
 
         if dry_run {
             continue;
@@ -922,7 +957,11 @@ impl RequestsEngine {
             let source_user_id = unique_uname_to_suid
                 .get(&req_by_clean.to_ascii_lowercase())
                 .cloned();
-            let tmdb_id = external_id.trim().parse::<u64>().ok();
+            let parsed_ext_num = external_id.trim().parse::<u64>().ok();
+            let (tmdb_id, tvdb_id) = match kind {
+                MediaKind::Tv => (None, parsed_ext_num),
+                _ => (parsed_ext_num, None),
+            };
             let created_at = requested_at
                 .as_deref()
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
@@ -941,7 +980,7 @@ impl RequestsEngine {
                 title,
                 year: None,
                 tmdb_id,
-                tvdb_id: None,
+                tvdb_id,
                 external_id: Some(external_id),
                 season_numbers: season_number.filter(|s| *s > 0).map(|s| vec![s]),
                 seasons_available: Vec::new(),
@@ -971,7 +1010,11 @@ impl RequestsEngine {
         staged_db_path: &std::path::Path,
         source_instance: &str,
     ) -> Result<LegacySeerrImportReport> {
-        let batch = Self::load_ombi_staged_batch(staged_db_path, source_instance)?;
+        let path = staged_db_path.to_path_buf();
+        let inst = source_instance.to_string();
+        let batch = tokio::task::spawn_blocking(move || Self::load_ombi_staged_batch(&path, &inst))
+            .await
+            .map_err(|e| MonarrError::Internal(e.to_string()))??;
         self.preview_legacy_seerr_import(&batch).await
     }
 
@@ -983,7 +1026,11 @@ impl RequestsEngine {
         staged_db_path: &std::path::Path,
         source_instance: &str,
     ) -> Result<LegacySeerrImportReport> {
-        let batch = Self::load_ombi_staged_batch(staged_db_path, source_instance)?;
+        let path = staged_db_path.to_path_buf();
+        let inst = source_instance.to_string();
+        let batch = tokio::task::spawn_blocking(move || Self::load_ombi_staged_batch(&path, &inst))
+            .await
+            .map_err(|e| MonarrError::Internal(e.to_string()))??;
         self.apply_legacy_seerr_import(&batch).await
     }
 
@@ -1499,5 +1546,104 @@ mod tests {
             .apply_ombi_staged_db(&bad_stage_path, "ombi-bad")
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn as63_dry_run_dedups_intra_batch_and_ombi_tv_uses_tvdb_id() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("as63.db")).unwrap();
+        let engine = RequestsEngine::new(Default::default(), db.clone(), EventBus::default());
+        let now = Utc::now();
+        let dup_batch = LegacySeerrImportBatch {
+            source: LegacySeerrSource::Overseerr,
+            source_instance: "ov-dup".into(),
+            users: vec![LegacySeerrUser {
+                source_user_id: "u1".into(),
+                username: "dup_user".into(),
+                email: None,
+                display_name: None,
+                role: UserRole::Requester,
+                provider: None,
+                server_instance: None,
+                remote_user_id: None,
+                allow_4k: false,
+                resolved: true,
+                movie_quota_limit: None,
+                tv_quota_limit: None,
+            }],
+            requests: vec![
+                LegacySeerrRequest {
+                    source_request_id: "r1".into(),
+                    source_user_id: Some("u1".into()),
+                    requested_by: "dup_user".into(),
+                    kind: MediaKind::Movie,
+                    title: "Dup Movie".into(),
+                    year: Some(2025),
+                    tmdb_id: Some(123),
+                    tvdb_id: None,
+                    external_id: Some("tmdb:123".into()),
+                    season_numbers: None,
+                    seasons_available: vec![],
+                    is_4k: false,
+                    status: "pending".into(),
+                    quality_profile: None,
+                    root_path: None,
+                    approved_by: None,
+                    declined_reason: None,
+                    note: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+                LegacySeerrRequest {
+                    source_request_id: "r1".into(),
+                    source_user_id: Some("u1".into()),
+                    requested_by: "dup_user".into(),
+                    kind: MediaKind::Movie,
+                    title: "Dup Movie".into(),
+                    year: Some(2025),
+                    tmdb_id: Some(123),
+                    tvdb_id: None,
+                    external_id: Some("tmdb:123".into()),
+                    season_numbers: None,
+                    seasons_available: vec![],
+                    is_4k: false,
+                    status: "pending".into(),
+                    quality_profile: None,
+                    root_path: None,
+                    approved_by: None,
+                    declined_reason: None,
+                    note: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+            ],
+        };
+        let dry = engine
+            .preview_legacy_seerr_import(&dup_batch)
+            .await
+            .unwrap();
+        let applied = engine.apply_legacy_seerr_import(&dup_batch).await.unwrap();
+        assert_eq!(dry.requests_created, 1);
+        assert_eq!(dry.requests_skipped_existing, 1);
+        assert_eq!(dry.requests_created, applied.requests_created);
+        assert_eq!(
+            dry.requests_skipped_existing,
+            applied.requests_skipped_existing
+        );
+
+        let stage_path = dir.path().join("ombi_tv_stage.db");
+        {
+            let conn = Connection::open(&stage_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE ombi_staging_users (source_user_id TEXT, username TEXT, email TEXT, permissions INTEGER, grants_count INTEGER);
+                 CREATE TABLE ombi_staging_requests (source_request_id TEXT, media_kind TEXT, external_id TEXT, title TEXT, season_number INTEGER, requested_by TEXT, status TEXT, decision TEXT, conflict_reason TEXT, approved_at TEXT, requested_at TEXT);
+                 INSERT INTO ombi_staging_requests VALUES ('tv-1', 'tv', '81189', 'Breaking Bad', 1, 'alice', 'approved', 'pending', NULL, NULL, NULL);",
+            )
+            .unwrap();
+        }
+        let batch = RequestsEngine::load_ombi_staged_batch(&stage_path, "ombi-tv").unwrap();
+        assert_eq!(batch.requests.len(), 1);
+        assert_eq!(batch.requests[0].tvdb_id, Some(81189));
+        assert_eq!(batch.requests[0].tmdb_id, None);
     }
 }

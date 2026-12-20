@@ -139,15 +139,16 @@ fn validate_requested_scope(
         if album_id == 0 || i32::try_from(album_id).is_err() {
             return Err(MonarrError::NotFound(format!("album {album_id} not found")));
         }
-        let album = albums_by_id
-            .get(&album_id)
-            .ok_or_else(|| MonarrError::NotFound(format!("album {album_id} not found")))?;
-        let album_artist_id = album.get("artistId").and_then(Value::as_u64);
-        let valid_owner = album_artist_id.is_some_and(|owner| {
-            artists_by_id.contains_key(&owner)
-                && (query.artist_ids.is_empty() || query.artist_ids.contains(&owner))
-        });
-        if !valid_owner {
+        if let Some(album) = albums_by_id.get(&album_id) {
+            let album_artist_id = album.get("artistId").and_then(Value::as_u64);
+            let valid_owner = album_artist_id.is_some_and(|owner| {
+                artists_by_id.contains_key(&owner)
+                    && (query.artist_ids.is_empty() || query.artist_ids.contains(&owner))
+            });
+            if !valid_owner {
+                return Err(MonarrError::NotFound(format!("album {album_id} not found")));
+            }
+        } else if query.page.is_none() {
             return Err(MonarrError::NotFound(format!("album {album_id} not found")));
         }
     }

@@ -247,6 +247,8 @@ pub struct CurateRunReport {
     pub dry_run: bool,
     pub processed: usize,
     pub applied: usize,
+    #[serde(default)]
+    pub would_apply: usize,
     pub deferred: usize,
     pub rejected: usize,
     pub items: Vec<CuratorItemReport>,
@@ -786,6 +788,7 @@ pub async fn run_curator_pass(
         dry_run,
         processed: 0,
         applied: 0,
+        would_apply: 0,
         deferred: 0,
         rejected: 0,
         items: Vec::new(),
@@ -793,14 +796,68 @@ pub async fn run_curator_pass(
 
     for conflict in conflicts {
         report.processed += 1;
-        let obs = db
+        let obs = match db
             .horizon_get_observations_by_ids(&conflict.observation_ids)
-            .await?;
-        let mut cands = Vec::new();
-        for tid in &conflict.candidate_title_ids {
-            if let Some(t) = db.horizon_get_title(tid).await? {
-                cands.push(t);
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                let err_msg = e.to_string();
+                let _ = db
+                    .horizon_append_audit(
+                        Some(&conflict.id),
+                        &backend.backend_label(),
+                        "error",
+                        "db_error",
+                        None,
+                        Some(&err_msg),
+                        &json!({"dry_run": dry_run}),
+                    )
+                    .await;
+                report.rejected += 1;
+                report.items.push(CuratorItemReport {
+                    conflict_id: conflict.id,
+                    outcome: "db_error".to_string(),
+                    applied: false,
+                    decision: None,
+                    error: Some(err_msg),
+                });
+                continue;
             }
+        };
+        let mut cands = Vec::new();
+        let mut cand_err = None;
+        for tid in &conflict.candidate_title_ids {
+            match db.horizon_get_title(tid).await {
+                Ok(Some(t)) => cands.push(t),
+                Ok(None) => {}
+                Err(e) => {
+                    cand_err = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        if let Some(err_msg) = cand_err {
+            let _ = db
+                .horizon_append_audit(
+                    Some(&conflict.id),
+                    &backend.backend_label(),
+                    "error",
+                    "db_error",
+                    None,
+                    Some(&err_msg),
+                    &json!({"dry_run": dry_run}),
+                )
+                .await;
+            report.rejected += 1;
+            report.items.push(CuratorItemReport {
+                conflict_id: conflict.id,
+                outcome: "db_error".to_string(),
+                applied: false,
+                decision: None,
+                error: Some(err_msg),
+            });
+            continue;
         }
         let prompt = build_conflict_prompt(&conflict, &obs, &cands);
         let raw_resp = match backend.adjudicate(&prompt).await {
@@ -885,14 +942,38 @@ pub async fn run_curator_pass(
         }
 
         if !dry_run {
-            apply_decision_to_db(
+            if let Err(e) = apply_decision_to_db(
                 db,
                 &conflict,
                 &decision,
                 &backend.backend_label(),
                 "resolved_llm",
             )
-            .await?;
+            .await
+            {
+                let err_msg = e.to_string();
+                let _ = db
+                    .horizon_append_audit(
+                        Some(&conflict.id),
+                        &backend.backend_label(),
+                        &decision.decision,
+                        "apply_error",
+                        Some(f64::from(decision.confidence)),
+                        Some(&err_msg),
+                        &json!({"dry_run": dry_run}),
+                    )
+                    .await;
+                report.rejected += 1;
+                report.items.push(CuratorItemReport {
+                    conflict_id: conflict.id,
+                    outcome: "apply_error".to_string(),
+                    applied: false,
+                    decision: Some(decision),
+                    error: Some(err_msg),
+                });
+                continue;
+            }
+            report.applied += 1;
         } else {
             let _ = db
                 .horizon_append_audit(
@@ -905,9 +986,9 @@ pub async fn run_curator_pass(
                     &serde_json::to_value(&decision).unwrap_or(Value::Null),
                 )
                 .await;
+            report.would_apply += 1;
         }
 
-        report.applied += 1;
         report.items.push(CuratorItemReport {
             conflict_id: conflict.id,
             outcome: if dry_run {
@@ -967,6 +1048,7 @@ pub async fn apply_decision_to_db(
                 .as_ref()
                 .or(conflict.title_id.as_ref())
                 .ok_or_else(|| MonarrError::Parse("source_title_id required".into()))?;
+            validate_merge_entities_for_conflict(db, conflict, source, target).await?;
             if source != target {
                 db.horizon_merge_titles(source, target).await?;
             }
@@ -997,5 +1079,44 @@ pub async fn apply_decision_to_db(
         &res_val,
     )
     .await?;
+    Ok(())
+}
+
+pub(crate) async fn validate_merge_entities_for_conflict(
+    db: &Database,
+    conflict: &HorizonConflictRow,
+    source_id: &str,
+    target_id: &str,
+) -> Result<()> {
+    let belongs = |tid: &str| {
+        conflict.candidate_title_ids.iter().any(|id| id == tid)
+            || conflict.title_id.as_deref() == Some(tid)
+    };
+    if conflict.candidate_title_ids.is_empty() && conflict.title_id.is_none() {
+        return Err(MonarrError::Policy(format!(
+            "conflict '{}' has no candidate titles eligible for merge_entities",
+            conflict.id
+        )));
+    }
+    if !belongs(source_id) || !belongs(target_id) {
+        return Err(MonarrError::Policy(format!(
+            "merge_entities source '{source_id}' and target '{target_id}' must belong to conflict '{}'",
+            conflict.id
+        )));
+    }
+    let src = db
+        .horizon_get_title(source_id)
+        .await?
+        .ok_or_else(|| MonarrError::NotFound(format!("source title '{source_id}' not found")))?;
+    let dst = db
+        .horizon_get_title(target_id)
+        .await?
+        .ok_or_else(|| MonarrError::NotFound(format!("target title '{target_id}' not found")))?;
+    if !src.kind.eq_ignore_ascii_case(&dst.kind) {
+        return Err(MonarrError::Policy(format!(
+            "cannot merge title '{source_id}' (kind '{}') into '{target_id}' (kind '{}')",
+            src.kind, dst.kind
+        )));
+    }
     Ok(())
 }

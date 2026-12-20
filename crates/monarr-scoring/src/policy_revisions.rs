@@ -479,6 +479,43 @@ pub(super) fn capture_active_policy_snapshot_conn(
             bundles.push((spec, bj));
         }
     }
+    let mut qdefs: Vec<Value> = Vec::new();
+    if table_exists(conn, "quality_definitions")? {
+        let mut stmt = conn
+            .prepare("SELECT quality_id, title, min_size, max_size, preferred_size, updated_at FROM quality_definitions WHERE kind = ?1 ORDER BY quality_id ASC")
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map([kind.as_str()], |r| {
+                Ok(json!({
+                    "quality_id": r.get::<_, i64>(0)?,
+                    "title": r.get::<_, String>(1)?,
+                    "min_size": r.get::<_, f64>(2)?,
+                    "max_size": r.get::<_, f64>(3)?,
+                    "preferred_size": r.get::<_, f64>(4)?,
+                    "updated_at": r.get::<_, String>(5)?,
+                }))
+            })
+            .map_err(db_error)?;
+        for r in rows {
+            qdefs.push(r.map_err(db_error)?);
+        }
+    }
+    let mut naming_cfg: Option<Value> = None;
+    if table_exists(conn, "naming_configs")? {
+        naming_cfg = conn
+            .query_row(
+                "SELECT config_json, updated_at FROM naming_configs WHERE kind = ?1",
+                [kind.as_str()],
+                |r| {
+                    Ok(json!({
+                        "config_json": r.get::<_, String>(0)?,
+                        "updated_at": r.get::<_, String>(1)?,
+                    }))
+                },
+            )
+            .optional()
+            .map_err(db_error)?;
+    }
     let mut kvs: Vec<(String, Value)> = Vec::new();
     for (k, v_s, _) in query_kind_policy_kvs(conn, kind)? {
         let v = serde_json::from_str(&v_s).unwrap_or(Value::String(v_s));
@@ -489,6 +526,8 @@ pub(super) fn capture_active_policy_snapshot_conn(
         "snapshot_revision": snapshot(conn, kind)?,
         "quality_profiles": qps,
         "custom_formats": cfs,
+        "quality_definitions": qdefs,
+        "naming_config": naming_cfg,
         "delay_profiles": dps,
         "release_profiles": rps,
         "policy_bundles": bundles,
@@ -590,6 +629,36 @@ pub async fn rollback_policy_revision(
 
         for existing in query_quality_profiles_conn(&tx, Some(kind))? {
             if existing.managed_by != "user" && !qp_ids.contains(&existing.id) {
+                if table_exists(&tx, "catalog_items")? {
+                    let ref_count: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM catalog_items WHERE kind = ?1 AND (quality_profile = ?2 OR quality_profile = ?3)",
+                            params![kind.as_str(), existing.id, existing.name],
+                            |r| r.get(0),
+                        )
+                        .map_err(db_error)?;
+                    if ref_count > 0 {
+                        return Err(MonarrError::Policy(format!(
+                            "cannot roll back quality profile '{}' ({}): still referenced by {ref_count} catalog item(s)",
+                            existing.name, existing.id
+                        )));
+                    }
+                }
+                if table_exists(&tx, "movie_collections")? {
+                    let col_refs: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM movie_collections WHERE quality_profile = ?1 OR quality_profile = ?2",
+                            params![existing.id, existing.name],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    if col_refs > 0 {
+                        return Err(MonarrError::Policy(format!(
+                            "cannot roll back quality profile '{}' ({}): still referenced by {col_refs} movie collection(s)",
+                            existing.name, existing.id
+                        )));
+                    }
+                }
                 tx.execute(
                     "DELETE FROM quality_profiles WHERE id = ?1 AND managed_by != 'user'",
                     params![existing.id],
@@ -616,10 +685,86 @@ pub async fn rollback_policy_revision(
                 exec_upsert_quality_profile(&tx, qp)?;
             }
         }
+        if table_exists(&tx, "quality_definitions")? {
+            if let Some(raw_qdefs) = snap.get("quality_definitions").and_then(Value::as_array) {
+                tx.execute(
+                    "DELETE FROM quality_definitions WHERE kind = ?1",
+                    [kind.as_str()],
+                )
+                .map_err(db_error)?;
+                for qd in raw_qdefs {
+                    let qid = qd.get("quality_id").and_then(Value::as_i64).unwrap_or(0);
+                    let title = qd
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let min_s = qd.get("min_size").and_then(Value::as_f64).unwrap_or(0.0);
+                    let max_s = qd.get("max_size").and_then(Value::as_f64).unwrap_or(0.0);
+                    let pref_s = qd
+                        .get("preferred_size")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    let upd = qd
+                        .get("updated_at")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| Utc::now().to_rfc3339());
+                    tx.execute(
+                        "INSERT INTO quality_definitions (kind, quality_id, title, min_size, max_size, preferred_size, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![kind.as_str(), qid, title, min_s, max_s, pref_s, upd],
+                    )
+                    .map_err(db_error)?;
+                }
+            }
+        }
+        if table_exists(&tx, "naming_configs")? {
+            if let Some(raw_nc) = snap.get("naming_config") {
+                if raw_nc.is_null() {
+                    tx.execute(
+                        "DELETE FROM naming_configs WHERE kind = ?1",
+                        [kind.as_str()],
+                    )
+                    .map_err(db_error)?;
+                } else if let Some(cfg_json) = raw_nc.get("config_json").and_then(Value::as_str) {
+                    let upd = raw_nc
+                        .get("updated_at")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| Utc::now().to_rfc3339());
+                    tx.execute(
+                        "INSERT INTO naming_configs (kind, config_json, updated_at) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(kind) DO UPDATE SET config_json = excluded.config_json, updated_at = excluded.updated_at",
+                        params![kind.as_str(), cfg_json, upd],
+                    )
+                    .map_err(db_error)?;
+                }
+            }
+        }
         if table_exists(&tx, "delay_profiles")? {
             if let Some(raw_dps) = snap.get("delay_profiles") {
                 let dps: Vec<monarr_db::DelayProfileRow> =
                     serde_json::from_value(raw_dps.clone()).map_err(db_error)?;
+                let dp_ids: HashSet<&str> = dps.iter().map(|d| d.id.as_str()).collect();
+                let cur_dp_ids: Vec<String> = {
+                    let mut stmt = tx
+                        .prepare("SELECT id FROM delay_profiles WHERE kind = ?1")
+                        .map_err(db_error)?;
+                    let ids = stmt
+                        .query_map([kind.as_str()], |r| r.get::<_, String>(0))
+                        .map_err(db_error)?
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(db_error)?;
+                    ids
+                };
+                for cid in cur_dp_ids {
+                    if !dp_ids.contains(cid.as_str()) {
+                        tx.execute(
+                            "DELETE FROM delay_profiles WHERE id = ?1 AND kind = ?2",
+                            params![cid, kind.as_str()],
+                        )
+                        .map_err(db_error)?;
+                    }
+                }
                 for dp in &dps {
                     Database::upsert_delay_profile_tx(&tx, dp)?;
                 }
@@ -629,6 +774,27 @@ pub async fn rollback_policy_revision(
             if let Some(raw_rps) = snap.get("release_profiles") {
                 let rps: Vec<monarr_db::ReleaseProfileRow> =
                     serde_json::from_value(raw_rps.clone()).map_err(db_error)?;
+                let rp_ids: HashSet<&str> = rps.iter().map(|r| r.id.as_str()).collect();
+                let cur_rp_ids: Vec<String> = {
+                    let mut stmt = tx
+                        .prepare("SELECT id FROM release_profiles WHERE kind = ?1")
+                        .map_err(db_error)?;
+                    let ids = stmt
+                        .query_map([kind.as_str()], |r| r.get::<_, String>(0))
+                        .map_err(db_error)?
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(db_error)?;
+                    ids
+                };
+                for cid in cur_rp_ids {
+                    if !rp_ids.contains(cid.as_str()) {
+                        tx.execute(
+                            "DELETE FROM release_profiles WHERE id = ?1 AND kind = ?2",
+                            params![cid, kind.as_str()],
+                        )
+                        .map_err(db_error)?;
+                    }
+                }
                 for rp in &rps {
                     Database::upsert_release_profile_tx(&tx, rp)?;
                 }
@@ -638,6 +804,27 @@ pub async fn rollback_policy_revision(
             if let Some(raw_bundles) = snap.get("policy_bundles") {
                 let bundles: Vec<(monarr_core::PolicyBundleSpec, Value)> =
                     serde_json::from_value(raw_bundles.clone()).map_err(db_error)?;
+                let b_ids: HashSet<&str> = bundles.iter().map(|(s, _)| s.id.as_str()).collect();
+                let cur_b_ids: Vec<String> = {
+                    let mut stmt = tx
+                        .prepare("SELECT id FROM policy_bundles WHERE target_kind = ?1")
+                        .map_err(db_error)?;
+                    let ids = stmt
+                        .query_map([kind.as_str()], |r| r.get::<_, String>(0))
+                        .map_err(db_error)?
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(db_error)?;
+                    ids
+                };
+                for cid in cur_b_ids {
+                    if !b_ids.contains(cid.as_str()) {
+                        tx.execute(
+                            "DELETE FROM policy_bundles WHERE id = ?1 AND target_kind = ?2",
+                            params![cid, kind.as_str()],
+                        )
+                        .map_err(db_error)?;
+                    }
+                }
                 for (spec, bj) in &bundles {
                     Database::upsert_policy_bundle_tx(&tx, spec, bj)?;
                 }
@@ -647,6 +834,13 @@ pub async fn rollback_policy_revision(
             if let Some(raw_kvs) = snap.get("kv_settings") {
                 let kvs: Vec<(String, Value)> =
                     serde_json::from_value(raw_kvs.clone()).map_err(db_error)?;
+                let keep_keys: HashSet<&str> = kvs.iter().map(|(k, _)| k.as_str()).collect();
+                for (cur_k, _, _) in query_kind_policy_kvs(&tx, kind)? {
+                    if !keep_keys.contains(cur_k.as_str()) {
+                        tx.execute("DELETE FROM kv_settings WHERE key = ?1", [cur_k])
+                            .map_err(db_error)?;
+                    }
+                }
                 for (k, v) in &kvs {
                     Database::set_kv_tx(&tx, k, v)?;
                 }

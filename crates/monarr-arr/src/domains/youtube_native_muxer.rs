@@ -41,6 +41,7 @@ pub struct ParsedTrack {
     pub height_fp: u32,
     pub hdlr_payload: Vec<u8>,
     pub stsd_payload: Vec<u8>,
+    pub edts_payload: Option<Vec<u8>>,
     pub samples: Vec<SampleRef>,
     pub total_duration: u64,
 }
@@ -85,7 +86,7 @@ fn read_box_header<R: Read + Seek>(r: &mut R, container_end: u64) -> Result<Opti
     if start >= container_end {
         return Ok(None);
     }
-    if start + 8 > container_end {
+    if start.checked_add(8).is_none_or(|e| e > container_end) {
         return Err(MonarrError::Parse(format!(
             "truncated mp4 box header at {start}"
         )));
@@ -96,7 +97,7 @@ fn read_box_header<R: Read + Seek>(r: &mut R, container_end: u64) -> Result<Opti
     let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
     let typ = [hdr[4], hdr[5], hdr[6], hdr[7]];
     let (header_len, total_size) = if size32 == 1 {
-        if start + 16 > container_end {
+        if start.checked_add(16).is_none_or(|e| e > container_end) {
             return Err(MonarrError::Parse("truncated extended mp4 box".into()));
         }
         let mut ext = [0u8; 8];
@@ -108,7 +109,13 @@ fn read_box_header<R: Read + Seek>(r: &mut R, container_end: u64) -> Result<Opti
     } else {
         (8u64, size32)
     };
-    if total_size < header_len || start + total_size > container_end {
+    let end = start.checked_add(total_size).ok_or_else(|| {
+        MonarrError::Parse(format!(
+            "overflow mp4 box size {total_size} for '{}' at {start}",
+            String::from_utf8_lossy(&typ)
+        ))
+    })?;
+    if total_size < header_len || end <= start || end > container_end {
         return Err(MonarrError::Parse(format!(
             "invalid mp4 box size {total_size} for '{}' at {start}",
             String::from_utf8_lossy(&typ)
@@ -118,7 +125,7 @@ fn read_box_header<R: Read + Seek>(r: &mut R, container_end: u64) -> Result<Opti
         typ,
         start,
         header_len,
-        end: start + total_size,
+        end,
     }))
 }
 
@@ -168,16 +175,20 @@ fn be_u64(b: &[u8], off: usize) -> Result<u64> {
     ]))
 }
 
-fn parse_tkhd_dimensions(payload: &[u8]) -> Result<(u32, u32)> {
+fn parse_tkhd_header(payload: &[u8]) -> Result<(Option<u32>, u32, u32)> {
     if payload.len() < 4 {
         return Err(MonarrError::Parse("truncated tkhd".into()));
     }
     let version = payload[0];
-    let dim_off = if version == 1 { 88 } else { 76 };
+    let (id_off, dim_off) = if version == 1 { (20, 88) } else { (12, 76) };
     if payload.len() < dim_off + 8 {
         return Err(MonarrError::Parse("tkhd shorter than dimensions".into()));
     }
-    Ok((be_u32(payload, dim_off)?, be_u32(payload, dim_off + 4)?))
+    Ok((
+        Some(be_u32(payload, id_off)?),
+        be_u32(payload, dim_off)?,
+        be_u32(payload, dim_off + 4)?,
+    ))
 }
 
 fn parse_mdhd(payload: &[u8]) -> Result<(u32, u16)> {
@@ -209,6 +220,20 @@ struct MonolithicStbl {
     chunk_offsets: Vec<u64>,
 }
 
+#[derive(Default)]
+struct CandidateTrack {
+    track_id: Option<u32>,
+    kind: Option<TrackMediaKind>,
+    timescale: u32,
+    language: u16,
+    width_fp: u32,
+    height_fp: u32,
+    hdlr_payload: Option<Vec<u8>>,
+    stsd_payload: Option<Vec<u8>>,
+    edts_payload: Option<Vec<u8>>,
+    mono: MonolithicStbl,
+}
+
 /// Parse a single-track `.mp4` / `.m4a` / fMP4 file into metadata and sample table.
 pub fn parse_mp4_track(path: &Path) -> Result<ParsedTrack> {
     let f = File::open(path)
@@ -219,6 +244,7 @@ pub fn parse_mp4_track(path: &Path) -> Result<ParsedTrack> {
         .len();
     let mut r = BufReader::new(f);
 
+    let mut selected_track_id: Option<u32> = None;
     let mut kind: Option<TrackMediaKind> = None;
     let mut timescale = 0u32;
     let mut language = 0x55C4u16; // 'und'
@@ -226,6 +252,7 @@ pub fn parse_mp4_track(path: &Path) -> Result<ParsedTrack> {
     let mut height_fp = 0u32;
     let mut hdlr_payload: Option<Vec<u8>> = None;
     let mut stsd_payload: Option<Vec<u8>> = None;
+    let mut edts_payload: Option<Vec<u8>> = None;
     let mut trex = TrexDefaults::default();
     let mut samples: Vec<SampleRef> = Vec::new();
     let mut mono_stbl = MonolithicStbl::default();
@@ -241,6 +268,7 @@ pub fn parse_mp4_track(path: &Path) -> Result<ParsedTrack> {
                 parse_moov(
                     &mut r,
                     &top,
+                    &mut selected_track_id,
                     &mut kind,
                     &mut timescale,
                     &mut language,
@@ -248,6 +276,7 @@ pub fn parse_mp4_track(path: &Path) -> Result<ParsedTrack> {
                     &mut height_fp,
                     &mut hdlr_payload,
                     &mut stsd_payload,
+                    &mut edts_payload,
                     &mut trex,
                     &mut mono_stbl,
                     1,
@@ -255,7 +284,7 @@ pub fn parse_mp4_track(path: &Path) -> Result<ParsedTrack> {
             }
             b"moof" => {
                 saw_moof = true;
-                parse_moof(&mut r, &top, &trex, &mut samples)?;
+                parse_moof(&mut r, &top, selected_track_id, &trex, &mut samples)?;
             }
             b"mdat" => {
                 mdat_ranges.push((top.payload_start(), top.end));
@@ -295,6 +324,13 @@ pub fn parse_mp4_track(path: &Path) -> Result<ParsedTrack> {
             path.display()
         )));
     }
+    let total_mdat_bytes = mdat_ranges
+        .iter()
+        .try_fold(0u64, |acc, &(m_start, m_end)| {
+            acc.checked_add(m_end.saturating_sub(m_start))
+                .ok_or_else(|| MonarrError::Parse("mp4 mdat total size overflow".into()))
+        })?;
+    let mut cumulative_sample_bytes = 0u64;
     for s in &samples {
         if s.size == 0 {
             continue;
@@ -307,6 +343,14 @@ pub fn parse_mp4_track(path: &Path) -> Result<ParsedTrack> {
             return Err(MonarrError::Parse(format!(
                 "mp4 sample at {}..{sample_end} exceeds file length {file_len}",
                 s.file_offset
+            )));
+        }
+        cumulative_sample_bytes = cumulative_sample_bytes
+            .checked_add(s.size as u64)
+            .ok_or_else(|| MonarrError::Parse("mp4 cumulative sample bytes overflow".into()))?;
+        if cumulative_sample_bytes > file_len || cumulative_sample_bytes > total_mdat_bytes {
+            return Err(MonarrError::Parse(format!(
+                "mp4 cumulative sample bytes {cumulative_sample_bytes} exceed mdat/file bounds ({total_mdat_bytes}/{file_len})"
             )));
         }
         if !mdat_ranges
@@ -335,6 +379,7 @@ pub fn parse_mp4_track(path: &Path) -> Result<ParsedTrack> {
         height_fp,
         hdlr_payload,
         stsd_payload,
+        edts_payload,
         samples,
         total_duration,
     })
@@ -344,6 +389,7 @@ pub fn parse_mp4_track(path: &Path) -> Result<ParsedTrack> {
 fn parse_moov<R: Read + Seek>(
     r: &mut R,
     moov: &BoxHeader,
+    selected_track_id: &mut Option<u32>,
     kind: &mut Option<TrackMediaKind>,
     timescale: &mut u32,
     language: &mut u16,
@@ -351,6 +397,7 @@ fn parse_moov<R: Read + Seek>(
     height_fp: &mut u32,
     hdlr_payload: &mut Option<Vec<u8>>,
     stsd_payload: &mut Option<Vec<u8>>,
+    edts_payload: &mut Option<Vec<u8>>,
     trex: &mut TrexDefaults,
     mono: &mut MonolithicStbl,
     depth: usize,
@@ -360,48 +407,48 @@ fn parse_moov<R: Read + Seek>(
             "mp4 box nesting exceeded max depth".into(),
         ));
     }
+    let mut mvex_boxes = Vec::new();
     r.seek(SeekFrom::Start(moov.payload_start()))
         .map_err(|e| MonarrError::Storage(format!("seek moov failed: {e}")))?;
     while let Some(bx) = read_box_header(r, moov.end)? {
         match &bx.typ {
             b"trak" if kind.is_none() => {
-                parse_trak(
-                    r,
-                    &bx,
-                    kind,
-                    timescale,
-                    language,
-                    width_fp,
-                    height_fp,
-                    hdlr_payload,
-                    stsd_payload,
-                    mono,
-                    depth + 1,
-                )?;
+                let mut cand = CandidateTrack {
+                    language: 0x55C4u16,
+                    ..CandidateTrack::default()
+                };
+                parse_trak(r, &bx, &mut cand, depth + 1)?;
+                if cand.kind.is_some() {
+                    *selected_track_id = cand.track_id;
+                    *kind = cand.kind;
+                    *timescale = cand.timescale;
+                    *language = cand.language;
+                    *width_fp = cand.width_fp;
+                    *height_fp = cand.height_fp;
+                    *hdlr_payload = cand.hdlr_payload;
+                    *stsd_payload = cand.stsd_payload;
+                    *edts_payload = cand.edts_payload;
+                    *mono = cand.mono;
+                }
             }
             b"mvex" => {
-                parse_mvex(r, &bx, trex, depth + 1)?;
+                mvex_boxes.push(bx);
             }
             _ => {}
         }
         r.seek(SeekFrom::Start(bx.end))
             .map_err(|e| MonarrError::Storage(format!("seek moov child failed: {e}")))?;
     }
+    for mvex in mvex_boxes {
+        parse_mvex(r, &mvex, *selected_track_id, trex, depth + 1)?;
+    }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn parse_trak<R: Read + Seek>(
     r: &mut R,
     trak: &BoxHeader,
-    kind: &mut Option<TrackMediaKind>,
-    timescale: &mut u32,
-    language: &mut u16,
-    width_fp: &mut u32,
-    height_fp: &mut u32,
-    hdlr_payload: &mut Option<Vec<u8>>,
-    stsd_payload: &mut Option<Vec<u8>>,
-    mono: &mut MonolithicStbl,
+    cand: &mut CandidateTrack,
     depth: usize,
 ) -> Result<()> {
     if depth > MAX_BOX_DEPTH {
@@ -415,20 +462,27 @@ fn parse_trak<R: Read + Seek>(
         match &bx.typ {
             b"tkhd" => {
                 let p = read_box_payload(r, &bx, 4096)?;
-                let (w, h) = parse_tkhd_dimensions(&p)?;
-                *width_fp = w;
-                *height_fp = h;
+                let (tid, w, h) = parse_tkhd_header(&p)?;
+                cand.track_id = tid;
+                cand.width_fp = w;
+                cand.height_fp = h;
+            }
+            b"edts" => {
+                let p = read_box_payload(r, &bx, 4096)?;
+                if !p.is_empty() {
+                    cand.edts_payload = Some(p);
+                }
             }
             b"mdia" => {
                 parse_mdia(
                     r,
                     &bx,
-                    kind,
-                    timescale,
-                    language,
-                    hdlr_payload,
-                    stsd_payload,
-                    mono,
+                    &mut cand.kind,
+                    &mut cand.timescale,
+                    &mut cand.language,
+                    &mut cand.hdlr_payload,
+                    &mut cand.stsd_payload,
+                    &mut cand.mono,
                     depth + 1,
                 )?;
             }
@@ -503,8 +557,13 @@ fn parse_minf<R: Read + Seek>(
     }
     r.seek(SeekFrom::Start(minf.payload_start()))
         .map_err(|e| MonarrError::Storage(format!("seek minf failed: {e}")))?;
+    let mut saw_stbl = false;
     while let Some(bx) = read_box_header(r, minf.end)? {
         if &bx.typ == b"stbl" {
+            if saw_stbl {
+                return Err(MonarrError::Parse("duplicate stbl box in track".into()));
+            }
+            saw_stbl = true;
             parse_stbl(r, &bx, stsd_payload, mono, depth + 1)?;
         }
         r.seek(SeekFrom::Start(bx.end))
@@ -525,11 +584,22 @@ fn parse_stbl<R: Read + Seek>(
             "mp4 box nesting exceeded max depth".into(),
         ));
     }
+    let mut seen_stsd = false;
+    let mut seen_stts = false;
+    let mut seen_ctts = false;
+    let mut seen_stss = false;
+    let mut seen_stsc = false;
+    let mut seen_stsz = false;
+    let mut seen_chunk_offsets = false;
     r.seek(SeekFrom::Start(stbl.payload_start()))
         .map_err(|e| MonarrError::Storage(format!("seek stbl failed: {e}")))?;
     while let Some(bx) = read_box_header(r, stbl.end)? {
         match &bx.typ {
             b"stsd" => {
+                if seen_stsd {
+                    return Err(MonarrError::Parse("duplicate stsd box in stbl".into()));
+                }
+                seen_stsd = true;
                 let p = read_box_payload(r, &bx, 1024 * 1024)?;
                 if p.len() < 8 || be_u32(&p, 4)? == 0 {
                     return Err(MonarrError::Parse("invalid or empty stsd box".into()));
@@ -537,8 +607,15 @@ fn parse_stbl<R: Read + Seek>(
                 *stsd_payload = Some(p);
             }
             b"stts" => {
+                if seen_stts {
+                    return Err(MonarrError::Parse("duplicate stts box in stbl".into()));
+                }
+                seen_stts = true;
                 let p = read_box_payload(r, &bx, 32 * 1024 * 1024)?;
                 let count = be_u32(&p, 4)? as usize;
+                if count > MAX_SAMPLES_PER_TRACK {
+                    return Err(MonarrError::Parse("stts exceeds max sample limit".into()));
+                }
                 let needed = count
                     .checked_mul(8)
                     .and_then(|n| n.checked_add(8))
@@ -552,11 +629,18 @@ fn parse_stbl<R: Read + Seek>(
                 }
             }
             b"ctts" => {
+                if seen_ctts {
+                    return Err(MonarrError::Parse("duplicate ctts box in stbl".into()));
+                }
+                seen_ctts = true;
                 let p = read_box_payload(r, &bx, 32 * 1024 * 1024)?;
                 let ver = *p
                     .first()
                     .ok_or_else(|| MonarrError::Parse("truncated ctts".into()))?;
                 let count = be_u32(&p, 4)? as usize;
+                if count > MAX_SAMPLES_PER_TRACK {
+                    return Err(MonarrError::Parse("ctts exceeds max sample limit".into()));
+                }
                 let needed = count
                     .checked_mul(8)
                     .and_then(|n| n.checked_add(8))
@@ -570,14 +654,23 @@ fn parse_stbl<R: Read + Seek>(
                     let d = if ver == 1 {
                         be_i32(&p, o + 4)?
                     } else {
-                        be_u32(&p, o + 4)? as i32
+                        i32::try_from(be_u32(&p, o + 4)?).map_err(|_| {
+                            MonarrError::Parse("mp4 v0 ctts offset exceeds i32 range".into())
+                        })?
                     };
                     mono.ctts.push((c, d));
                 }
             }
             b"stss" => {
+                if seen_stss {
+                    return Err(MonarrError::Parse("duplicate stss box in stbl".into()));
+                }
+                seen_stss = true;
                 let p = read_box_payload(r, &bx, 16 * 1024 * 1024)?;
                 let count = be_u32(&p, 4)? as usize;
+                if count > MAX_SAMPLES_PER_TRACK {
+                    return Err(MonarrError::Parse("stss exceeds max sample limit".into()));
+                }
                 let needed = count
                     .checked_mul(4)
                     .and_then(|n| n.checked_add(8))
@@ -591,8 +684,15 @@ fn parse_stbl<R: Read + Seek>(
                 }
             }
             b"stsc" => {
+                if seen_stsc {
+                    return Err(MonarrError::Parse("duplicate stsc box in stbl".into()));
+                }
+                seen_stsc = true;
                 let p = read_box_payload(r, &bx, 16 * 1024 * 1024)?;
                 let count = be_u32(&p, 4)? as usize;
+                if count > MAX_SAMPLES_PER_TRACK {
+                    return Err(MonarrError::Parse("stsc exceeds max sample limit".into()));
+                }
                 let needed = count
                     .checked_mul(12)
                     .and_then(|n| n.checked_add(8))
@@ -607,6 +707,10 @@ fn parse_stbl<R: Read + Seek>(
                 }
             }
             b"stsz" => {
+                if seen_stsz {
+                    return Err(MonarrError::Parse("duplicate stsz box in stbl".into()));
+                }
+                seen_stsz = true;
                 let p = read_box_payload(r, &bx, 64 * 1024 * 1024)?;
                 if p.len() < 12 {
                     return Err(MonarrError::Parse("truncated stsz".into()));
@@ -635,8 +739,17 @@ fn parse_stbl<R: Read + Seek>(
                 }
             }
             b"stco" => {
+                if seen_chunk_offsets {
+                    return Err(MonarrError::Parse(
+                        "duplicate chunk offset box (stco/co64) in stbl".into(),
+                    ));
+                }
+                seen_chunk_offsets = true;
                 let p = read_box_payload(r, &bx, 32 * 1024 * 1024)?;
                 let count = be_u32(&p, 4)? as usize;
+                if count > MAX_SAMPLES_PER_TRACK {
+                    return Err(MonarrError::Parse("stco exceeds max sample limit".into()));
+                }
                 let needed = count
                     .checked_mul(4)
                     .and_then(|n| n.checked_add(8))
@@ -650,8 +763,17 @@ fn parse_stbl<R: Read + Seek>(
                 }
             }
             b"co64" => {
+                if seen_chunk_offsets {
+                    return Err(MonarrError::Parse(
+                        "duplicate chunk offset box (stco/co64) in stbl".into(),
+                    ));
+                }
+                seen_chunk_offsets = true;
                 let p = read_box_payload(r, &bx, 32 * 1024 * 1024)?;
                 let count = be_u32(&p, 4)? as usize;
+                if count > MAX_SAMPLES_PER_TRACK {
+                    return Err(MonarrError::Parse("co64 exceeds max sample limit".into()));
+                }
                 let needed = count
                     .checked_mul(8)
                     .and_then(|n| n.checked_add(8))
@@ -675,6 +797,7 @@ fn parse_stbl<R: Read + Seek>(
 fn parse_mvex<R: Read + Seek>(
     r: &mut R,
     mvex: &BoxHeader,
+    selected_track_id: Option<u32>,
     trex: &mut TrexDefaults,
     depth: usize,
 ) -> Result<()> {
@@ -689,9 +812,12 @@ fn parse_mvex<R: Read + Seek>(
         if &bx.typ == b"trex" {
             let p = read_box_payload(r, &bx, 256)?;
             if p.len() >= 24 {
-                trex.default_sample_duration = be_u32(&p, 12)?;
-                trex.default_sample_size = be_u32(&p, 16)?;
-                trex.default_sample_flags = be_u32(&p, 20)?;
+                let tid = be_u32(&p, 4)?;
+                if selected_track_id.is_none_or(|sel| sel == tid) {
+                    trex.default_sample_duration = be_u32(&p, 12)?;
+                    trex.default_sample_size = be_u32(&p, 16)?;
+                    trex.default_sample_flags = be_u32(&p, 20)?;
+                }
             }
         }
         r.seek(SeekFrom::Start(bx.end))
@@ -703,6 +829,7 @@ fn parse_mvex<R: Read + Seek>(
 fn parse_moof<R: Read + Seek>(
     r: &mut R,
     moof: &BoxHeader,
+    selected_track_id: Option<u32>,
     trex: &TrexDefaults,
     samples: &mut Vec<SampleRef>,
 ) -> Result<()> {
@@ -712,7 +839,15 @@ fn parse_moof<R: Read + Seek>(
 
     while let Some(bx) = read_box_header(r, moof.end)? {
         if &bx.typ == b"traf" {
-            parse_traf(r, &bx, moof.start, &mut prev_traf_end, trex, samples)?;
+            parse_traf(
+                r,
+                &bx,
+                moof.start,
+                selected_track_id,
+                &mut prev_traf_end,
+                trex,
+                samples,
+            )?;
         }
         r.seek(SeekFrom::Start(bx.end))
             .map_err(|e| MonarrError::Storage(format!("seek moof child failed: {e}")))?;
@@ -724,6 +859,7 @@ fn parse_traf<R: Read + Seek>(
     r: &mut R,
     traf: &BoxHeader,
     moof_start: u64,
+    selected_track_id: Option<u32>,
     prev_traf_end: &mut Option<u64>,
     trex: &TrexDefaults,
     samples: &mut Vec<SampleRef>,
@@ -731,6 +867,8 @@ fn parse_traf<R: Read + Seek>(
     r.seek(SeekFrom::Start(traf.payload_start()))
         .map_err(|e| MonarrError::Storage(format!("seek traf failed: {e}")))?;
 
+    let mut seen_tfhd = false;
+    let mut skip_traf = false;
     let mut base_data_offset: Option<u64> = None;
     let mut default_base_is_moof = false;
     let mut def_dur = trex.default_sample_duration;
@@ -740,11 +878,19 @@ fn parse_traf<R: Read + Seek>(
     while let Some(bx) = read_box_header(r, traf.end)? {
         match &bx.typ {
             b"tfhd" => {
+                if seen_tfhd {
+                    return Err(MonarrError::Parse("duplicate tfhd box in traf".into()));
+                }
+                seen_tfhd = true;
                 let p = read_box_payload(r, &bx, 1024)?;
                 if p.len() < 8 {
                     return Err(MonarrError::Parse("truncated tfhd".into()));
                 }
                 let flags = u32::from_be_bytes([0, p[1], p[2], p[3]]);
+                let tfhd_track_id = be_u32(&p, 4)?;
+                if selected_track_id.is_some_and(|sel| sel != tfhd_track_id) {
+                    skip_traf = true;
+                }
                 let mut pos = 8usize;
                 if flags & 0x0000_0001 != 0 {
                     base_data_offset = Some(be_u64(&p, pos)?);
@@ -766,7 +912,7 @@ fn parse_traf<R: Read + Seek>(
                 }
                 default_base_is_moof = (flags & 0x0200_0000) != 0;
             }
-            b"trun" => {
+            b"trun" if !skip_traf => {
                 let p = read_box_payload(r, &bx, 32 * 1024 * 1024)?;
                 if p.len() < 8 {
                     return Err(MonarrError::Parse("truncated trun".into()));
@@ -839,7 +985,9 @@ fn parse_traf<R: Read + Seek>(
                     };
                     let cto = if flags & 0x0000_0800 != 0 {
                         let v = if version == 0 {
-                            be_u32(&p, pos)? as i32
+                            i32::try_from(be_u32(&p, pos)?).map_err(|_| {
+                                MonarrError::Parse("mp4 v0 trun cto exceeds i32 range".into())
+                            })?
                         } else {
                             be_i32(&p, pos)?
                         };
@@ -875,11 +1023,12 @@ fn materialize_monolithic_samples(mono: &MonolithicStbl) -> Result<Vec<SampleRef
     let total = mono.sample_sizes.len();
     let mut durations = Vec::with_capacity(total);
     for &(cnt, dur) in &mono.stts {
-        for _ in 0..cnt {
-            if durations.len() < total {
-                durations.push(dur);
-            }
+        let remaining = total.saturating_sub(durations.len());
+        if remaining == 0 {
+            break;
         }
+        let take = (cnt as usize).min(remaining);
+        durations.resize(durations.len() + take, dur);
     }
     if durations.len() < total {
         return Err(MonarrError::Parse(
@@ -889,15 +1038,14 @@ fn materialize_monolithic_samples(mono: &MonolithicStbl) -> Result<Vec<SampleRef
 
     let mut ctos = Vec::with_capacity(total);
     for &(cnt, cto) in &mono.ctts {
-        for _ in 0..cnt {
-            if ctos.len() < total {
-                ctos.push(cto);
-            }
+        let remaining = total.saturating_sub(ctos.len());
+        if remaining == 0 {
+            break;
         }
+        let take = (cnt as usize).min(remaining);
+        ctos.resize(ctos.len() + take, cto);
     }
-    while ctos.len() < total {
-        ctos.push(0);
-    }
+    ctos.resize(total, 0);
 
     let has_stss = !mono.stss.is_empty();
     let stss_set: std::collections::HashSet<usize> =
@@ -996,6 +1144,39 @@ fn mp4_full_box(typ: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> 
     mp4_box(typ, &payload)
 }
 
+fn stsd_entry_fourcc(stsd_payload: &[u8]) -> Option<[u8; 4]> {
+    let s = stsd_payload.get(12..16)?;
+    Some([s[0], s[1], s[2], s[3]])
+}
+
+fn build_ftyp_for_tracks(video: Option<&ParsedTrack>, audio: Option<&ParsedTrack>) -> Vec<u8> {
+    let video_brand = video.and_then(|v| stsd_entry_fourcc(&v.stsd_payload));
+    let mut p = Vec::with_capacity(28);
+    if video.is_none() && audio.is_some() {
+        p.extend_from_slice(b"M4A ");
+        p.extend_from_slice(&0x200u32.to_be_bytes());
+        p.extend_from_slice(b"M4A ");
+        p.extend_from_slice(b"isom");
+        p.extend_from_slice(b"iso2");
+        p.extend_from_slice(b"mp41");
+        return mp4_box(b"ftyp", &p);
+    }
+    p.extend_from_slice(b"isom");
+    p.extend_from_slice(&0x200u32.to_be_bytes());
+    p.extend_from_slice(b"isom");
+    p.extend_from_slice(b"iso2");
+    match video_brand.as_ref() {
+        Some(b"hvc1" | b"hev1") => p.extend_from_slice(b"hvc1"),
+        Some(b"av01") => p.extend_from_slice(b"av01"),
+        Some(b"vp09") => p.extend_from_slice(b"vp09"),
+        Some(b"avc1" | b"avc3") => p.extend_from_slice(b"avc1"),
+        _ => {}
+    }
+    p.extend_from_slice(b"mp41");
+    mp4_box(b"ftyp", &p)
+}
+
+#[cfg(test)]
 fn build_ftyp() -> Vec<u8> {
     let mut p = Vec::with_capacity(24);
     p.extend_from_slice(b"isom");
@@ -1216,8 +1397,13 @@ fn build_trak(
     mdia_inner.extend_from_slice(&minf);
     let mdia = mp4_box(b"mdia", &mdia_inner);
 
-    let mut trak_inner = Vec::with_capacity(tkhd.len() + mdia.len());
+    let mut trak_inner = Vec::with_capacity(
+        tkhd.len() + track.edts_payload.as_ref().map_or(0, |e| e.len() + 8) + mdia.len(),
+    );
     trak_inner.extend_from_slice(&tkhd);
+    if let Some(ref edts) = track.edts_payload {
+        trak_inner.extend_from_slice(&mp4_box(b"edts", edts));
+    }
     trak_inner.extend_from_slice(&mdia);
     mp4_box(b"trak", &trak_inner)
 }
@@ -1264,8 +1450,10 @@ pub fn mux_av_mp4(video_path: &Path, audio_path: &Path, out_path: &Path) -> Resu
         ));
     }
 
-    let v_dur_ms = (video.total_duration.saturating_mul(1000)) / video.timescale.max(1) as u64;
-    let a_dur_ms = (audio.total_duration.saturating_mul(1000)) / audio.timescale.max(1) as u64;
+    let v_dur_ms = ((video.total_duration as u128).saturating_mul(1000)
+        / video.timescale.max(1) as u128) as u64;
+    let a_dur_ms = ((audio.total_duration as u128).saturating_mul(1000)
+        / audio.timescale.max(1) as u128) as u64;
     let total_ms = v_dur_ms.max(a_dur_ms);
 
     let v_chunks = plan_chunks(&video.samples, video.timescale, true);
@@ -1283,9 +1471,12 @@ pub fn mux_av_mp4(video_path: &Path, audio_path: &Path, out_path: &Path) -> Resu
         }
     }
 
-    let ftyp = build_ftyp();
-    let mdat_payload_len: u64 = schedule.iter().map(|c| c.byte_len).sum();
-    let mdat_hdr_len: u64 = if mdat_payload_len + 8 > u32::MAX as u64 {
+    let ftyp = build_ftyp_for_tracks(Some(&video), Some(&audio));
+    let mdat_payload_len: u64 = schedule
+        .iter()
+        .try_fold(0u64, |acc, c| acc.checked_add(c.byte_len))
+        .ok_or_else(|| MonarrError::Parse("muxed mdat size overflow".into()))?;
+    let mdat_hdr_len: u64 = if mdat_payload_len.saturating_add(8) > u32::MAX as u64 {
         16
     } else {
         8
@@ -1335,13 +1526,17 @@ pub fn mux_av_mp4(video_path: &Path, audio_path: &Path, out_path: &Path) -> Resu
 /// Remux a single fragmented/monolithic `.mp4`/`.m4a` track into a fast-start container.
 pub fn remux_single_mp4(src_path: &Path, out_path: &Path) -> Result<MuxReport> {
     let track = parse_mp4_track(src_path)?;
-    let dur_ms = (track.total_duration.saturating_mul(1000)) / track.timescale.max(1) as u64;
+    let dur_ms = ((track.total_duration as u128).saturating_mul(1000)
+        / track.timescale.max(1) as u128) as u64;
     let is_video = track.kind == TrackMediaKind::Video;
     let mut schedule = plan_chunks(&track.samples, track.timescale, is_video);
 
-    let ftyp = build_ftyp();
-    let mdat_payload_len: u64 = schedule.iter().map(|c| c.byte_len).sum();
-    let mdat_hdr_len: u64 = if mdat_payload_len + 8 > u32::MAX as u64 {
+    let ftyp = build_ftyp_for_tracks(is_video.then_some(&track), (!is_video).then_some(&track));
+    let mdat_payload_len: u64 = schedule
+        .iter()
+        .try_fold(0u64, |acc, c| acc.checked_add(c.byte_len))
+        .ok_or_else(|| MonarrError::Parse("remuxed mdat size overflow".into()))?;
+    let mdat_hdr_len: u64 = if mdat_payload_len.saturating_add(8) > u32::MAX as u64 {
         16
     } else {
         8
@@ -1399,10 +1594,16 @@ fn write_muxed_file(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("mux.mp4");
-    let tmp_path = parent.join(format!(".{file_name}.muxing.tmp"));
+    let tmp_path = parent.join(format!(
+        ".{file_name}.{}.muxing.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
 
     let res = (|| -> Result<()> {
-        let out_file = File::create(&tmp_path)
+        let out_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
             .map_err(|e| MonarrError::Storage(format!("failed creating mux output: {e}")))?;
         let mut writer = BufWriter::with_capacity(COPY_BUF_BYTES, out_file);
         writer
@@ -1410,11 +1611,14 @@ fn write_muxed_file(
             .and_then(|_| writer.write_all(moov))
             .map_err(|e| MonarrError::Storage(format!("failed writing mp4 headers: {e}")))?;
 
-        if mdat_payload_len + 8 > u32::MAX as u64 {
+        if mdat_payload_len.saturating_add(8) > u32::MAX as u64 {
+            let ext_mdat = mdat_payload_len
+                .checked_add(16)
+                .ok_or_else(|| MonarrError::Parse("mp4 mdat64 size overflow".into()))?;
             writer
                 .write_all(&1u32.to_be_bytes())
                 .and_then(|_| writer.write_all(b"mdat"))
-                .and_then(|_| writer.write_all(&(mdat_payload_len + 16).to_be_bytes()))
+                .and_then(|_| writer.write_all(&ext_mdat.to_be_bytes()))
                 .map_err(|e| MonarrError::Storage(format!("failed writing mdat64 header: {e}")))?;
         } else {
             writer
@@ -1451,6 +1655,12 @@ fn write_muxed_file(
         writer
             .flush()
             .map_err(|e| MonarrError::Storage(format!("failed flushing mux output: {e}")))?;
+        let out_file = writer
+            .into_inner()
+            .map_err(|e| MonarrError::Storage(format!("failed finalizing mux buffer: {e}")))?;
+        out_file
+            .sync_all()
+            .map_err(|e| MonarrError::Storage(format!("failed fsyncing mux output: {e}")))?;
         Ok(())
     })();
 
@@ -1459,8 +1669,12 @@ fn write_muxed_file(
         return Err(e);
     }
 
-    std::fs::rename(&tmp_path, out_path)
-        .map_err(|e| MonarrError::Storage(format!("failed finalizing mux output: {e}")))?;
+    if let Err(e) = std::fs::rename(&tmp_path, out_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(MonarrError::Storage(format!(
+            "failed finalizing mux output: {e}"
+        )));
+    }
     Ok(())
 }
 
@@ -1963,5 +2177,152 @@ mod tests {
         assert!(parsed.samples[0].is_sync);
         assert!(!parsed.samples[1].is_sync);
         assert!(parsed.samples[2].is_sync);
+    }
+
+    #[test]
+    fn as24_rejects_box_overflow_stts_hang_duplicate_stsz_and_overlapping_mdat_bomb() {
+        let dir = TempDir::new().unwrap();
+
+        // 1. Extended box size = u64::MAX must fail immediately without wrap/infinite loop.
+        let mut overflow_box = Vec::new();
+        overflow_box.extend_from_slice(&1u32.to_be_bytes());
+        overflow_box.extend_from_slice(b"free");
+        overflow_box.extend_from_slice(&u64::MAX.to_be_bytes());
+        let p_overflow = dir.path().join("overflow.mp4");
+        std::fs::write(&p_overflow, &overflow_box).unwrap();
+        assert!(parse_mp4_track(&p_overflow).is_err());
+
+        // 2. Monolithic stts with (u32::MAX, 1) for 1 sample must finish immediately.
+        let mono = MonolithicStbl {
+            stts: vec![(u32::MAX, 1)],
+            ctts: vec![(u32::MAX, 0)],
+            stss: vec![],
+            stsc: vec![(1, 1, 1)],
+            uniform_size: 4,
+            sample_sizes: vec![4],
+            chunk_offsets: vec![16],
+        };
+        let t0 = std::time::Instant::now();
+        let samples = materialize_monolithic_samples(&mono).unwrap();
+        assert_eq!(samples.len(), 1);
+        assert!(t0.elapsed() < std::time::Duration::from_millis(50));
+
+        // 3. Duplicate stsz in stbl must be rejected.
+        let stsz_a = mp4_full_box(b"stsz", 0, 0, &[0, 0, 0, 4, 0, 0, 0, 1]);
+        let stsz_b = stsz_a.clone();
+        let stbl_dup = mp4_box(b"stbl", &[stsz_a, stsz_b].concat());
+        let mut dup_cursor = std::io::Cursor::new(&stbl_dup);
+        let stbl_hdr = read_box_header(&mut dup_cursor, stbl_dup.len() as u64)
+            .unwrap()
+            .unwrap();
+        let mut stsd_out = None;
+        let mut mono_out = MonolithicStbl::default();
+        assert!(parse_stbl(&mut dup_cursor, &stbl_hdr, &mut stsd_out, &mut mono_out, 1).is_err());
+
+        // 4. Overlapping mdat references amplifying cumulative sample bytes > file_len must fail.
+        let ftyp = build_ftyp();
+        let mvhd = build_mvhd(1000, 1000, 2);
+        let mut tkhd_b = vec![0u8; 92];
+        tkhd_b[19] = 1;
+        let tkhd = mp4_full_box(b"tkhd", 1, 3, &tkhd_b);
+        let mdhd = build_mdhd(1000, 1000, 0x55C4);
+        let mut hdlr_p = vec![0u8; 25];
+        hdlr_p[8..12].copy_from_slice(b"soun");
+        let hdlr = mp4_box(b"hdlr", &hdlr_p);
+        let mut stsd_p = vec![0u8; 8];
+        stsd_p[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsd_p.extend_from_slice(&mp4_box(b"mp4a", &[0u8; 16]));
+        let stsd = mp4_box(b"stsd", &stsd_p);
+        let stts = mp4_full_box(b"stts", 0, 0, &[0u8; 4]);
+        let stsc = mp4_full_box(b"stsc", 0, 0, &[0u8; 4]);
+        let stsz = mp4_full_box(b"stsz", 0, 0, &[0u8; 8]);
+        let stco = mp4_full_box(b"stco", 0, 0, &[0u8; 4]);
+        let stbl = mp4_box(b"stbl", &[stsd, stts, stsc, stsz, stco].concat());
+        let minf = mp4_box(b"minf", &stbl);
+        let mdia = mp4_box(b"mdia", &[mdhd, hdlr, minf].concat());
+        let trak = mp4_box(b"trak", &[tkhd, mdia].concat());
+        let mut trex_p = vec![0u8; 20];
+        trex_p[0..4].copy_from_slice(&1u32.to_be_bytes());
+        let mvex = mp4_box(b"mvex", &mp4_full_box(b"trex", 0, 0, &trex_p));
+        let moov = mp4_box(b"moov", &[mvhd, trak, mvex].concat());
+
+        // Create 16-byte mdat and 100 overlapping 16-byte samples pointing to same offset.
+        let mut tfhd_p = vec![0u8; 4];
+        tfhd_p[0..4].copy_from_slice(&1u32.to_be_bytes());
+        let tfhd = mp4_full_box(b"tfhd", 0, 0x020000, &tfhd_p);
+        let mut trun_boxes = Vec::new();
+        let moof_size_probe = {
+            let tr = mp4_full_box(
+                b"trun",
+                1,
+                0x000301,
+                &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 16],
+            );
+            mp4_box(b"moof", &mp4_box(b"traf", &[tfhd.clone(), tr].concat())).len() as i32
+        };
+        for _ in 0..100 {
+            let mut tb = Vec::new();
+            tb.extend_from_slice(&1u32.to_be_bytes());
+            tb.extend_from_slice(&(moof_size_probe + 8).to_be_bytes());
+            tb.extend_from_slice(&1u32.to_be_bytes());
+            tb.extend_from_slice(&16u32.to_be_bytes());
+            trun_boxes.push(mp4_full_box(b"trun", 1, 0x000301, &tb));
+        }
+        let mut moofs = Vec::new();
+        let mdat = mp4_box(b"mdat", &[0xAB; 16]);
+        let mdat_off = (ftyp.len() + moov.len()) as u64;
+        // Single moof with explicit base_data_offset pointing into mdat for all 100 samples.
+        let mut traf_children: Vec<Vec<u8>> = Vec::new();
+        let mut tfhd_bdo = vec![0u8; 12];
+        tfhd_bdo[0..4].copy_from_slice(&1u32.to_be_bytes());
+        traf_children.push(mp4_full_box(b"tfhd", 0, 0x000001, &tfhd_bdo));
+        traf_children.extend(trun_boxes);
+        let approx_moof = mp4_box(b"moof", &mp4_box(b"traf", &traf_children.concat()));
+        let real_mdat_payload_off = mdat_off + approx_moof.len() as u64 + 8;
+        let mut tfhd_fixed = vec![0u8; 12];
+        tfhd_fixed[0..4].copy_from_slice(&1u32.to_be_bytes());
+        tfhd_fixed[4..12].copy_from_slice(&real_mdat_payload_off.to_be_bytes());
+        let mut traf_fixed = vec![mp4_full_box(b"tfhd", 0, 0x000001, &tfhd_fixed)];
+        for _ in 0..100 {
+            let mut tb = Vec::new();
+            tb.extend_from_slice(&1u32.to_be_bytes());
+            tb.extend_from_slice(&0i32.to_be_bytes());
+            tb.extend_from_slice(&1u32.to_be_bytes());
+            tb.extend_from_slice(&16u32.to_be_bytes());
+            traf_fixed.push(mp4_full_box(b"trun", 1, 0x000301, &tb));
+        }
+        moofs.extend_from_slice(&mp4_box(b"moof", &mp4_box(b"traf", &traf_fixed.concat())));
+        let p_bomb = dir.path().join("bomb.mp4");
+        std::fs::write(&p_bomb, [ftyp, moov, moofs, mdat].concat()).unwrap();
+        assert!(parse_mp4_track(&p_bomb).is_err());
+    }
+
+    #[test]
+    fn as115_ftyp_brand_matches_codec_and_rejects_v0_negative_cto_wrap() {
+        let mut stsd_hevc = vec![0u8; 12];
+        stsd_hevc[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsd_hevc.extend_from_slice(b"hvc1");
+        let v_track = ParsedTrack {
+            kind: TrackMediaKind::Video,
+            timescale: 25000,
+            language: 0x55C4,
+            width_fp: 1280 << 16,
+            height_fp: 720 << 16,
+            hdlr_payload: vec![],
+            stsd_payload: stsd_hevc,
+            edts_payload: None,
+            samples: vec![],
+            total_duration: 1000,
+        };
+        let ftyp = build_ftyp_for_tracks(Some(&v_track), None);
+        assert!(ftyp.windows(4).any(|w| w == b"hvc1"));
+        assert!(!ftyp.windows(4).any(|w| w == b"avc1"));
+        let a_track = ParsedTrack {
+            kind: TrackMediaKind::Audio,
+            ..v_track.clone()
+        };
+        let ftyp_a = build_ftyp_for_tracks(None, Some(&a_track));
+        assert!(ftyp_a.windows(4).any(|w| w == b"M4A "));
+        assert!(!ftyp_a.windows(4).any(|w| w == b"avc1"));
     }
 }

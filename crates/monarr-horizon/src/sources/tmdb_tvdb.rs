@@ -5,15 +5,72 @@ use monarr_core::Result;
 use monarr_db::Database;
 use serde_json::Value;
 
+const TMDB_API_BASE: &str = "https://api.themoviedb.org/3";
+const TVDB_API_BASE: &str = "https://api4.thetvdb.com/v4";
+const MAX_TVDB_SERIES_PER_RUN: usize = 100;
+const MAX_TVDB_EPISODE_PAGES: u32 = 25;
+
+pub(crate) fn is_tmdb_v4_bearer(api_key: &str) -> bool {
+    let secret = api_key.trim();
+    secret.len() > 40 && secret.contains('.')
+}
+
+fn build_tmdb_url(
+    base_url: &str,
+    path: &str,
+    api_key: &str,
+    extra_params: &[(&str, &str)],
+) -> Result<(String, Option<String>)> {
+    let secret = api_key.trim();
+    let is_bearer = is_tmdb_v4_bearer(secret);
+    let raw = format!(
+        "{}/{}",
+        base_url.trim_end_matches('/'),
+        path.trim_start_matches('/')
+    );
+    let mut url = url::Url::parse(&raw)
+        .map_err(|e| monarr_core::MonarrError::Config(format!("invalid tmdb URL: {e}")))?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        if !is_bearer {
+            pairs.append_pair("api_key", secret);
+        }
+        for (k, v) in extra_params {
+            pairs.append_pair(k, v);
+        }
+    }
+    Ok((url.to_string(), is_bearer.then(|| secret.to_string())))
+}
+
 pub async fn collect_tmdb(
     http: &PoliteHttpClient,
     db: &Database,
     api_key: &str,
 ) -> Result<SourceBatchResult> {
-    let url = format!(
-        "https://api.themoviedb.org/3/movie/upcoming?api_key={api_key}&language=en-US&page=1"
-    );
-    let body = match http.get_text("tmdb", &url, Some(db), false).await? {
+    collect_tmdb_with_base(
+        http,
+        db,
+        api_key,
+        TMDB_API_BASE,
+        monarr_kernel::http::IpScopePolicy::PublicOnly,
+    )
+    .await
+}
+
+pub(crate) async fn collect_tmdb_with_base(
+    http: &PoliteHttpClient,
+    db: &Database,
+    api_key: &str,
+    base_url: &str,
+    #[cfg_attr(not(test), allow(unused_variables))] policy: monarr_kernel::http::IpScopePolicy,
+) -> Result<SourceBatchResult> {
+    let (url, bearer) = build_tmdb_url(
+        base_url,
+        "/movie/upcoming",
+        api_key,
+        &[("language", "en-US"), ("page", "1")],
+    )?;
+    let body = match fetch_tmdb(http, db, &url, bearer.as_deref(), policy).await? {
         FetchOutcome::Fetched { body, .. } => body,
         FetchOutcome::NotModified => {
             return Ok(SourceBatchResult {
@@ -51,11 +108,14 @@ pub async fn collect_tmdb(
             .map(|p| format!("https://image.tmdb.org/t/p/w342{p}"));
 
         // Fetch release_dates + external_ids for this movie
-        let detail_url = format!(
-            "https://api.themoviedb.org/3/movie/{tmdb_id}?api_key={api_key}&append_to_response=release_dates,external_ids"
-        );
+        let (detail_url, detail_bearer) = build_tmdb_url(
+            base_url,
+            &format!("/movie/{tmdb_id}"),
+            api_key,
+            &[("append_to_response", "release_dates,external_ids")],
+        )?;
         if let Ok(FetchOutcome::Fetched { body: det_body, .. }) =
-            http.get_text("tmdb", &detail_url, Some(db), false).await
+            fetch_tmdb(http, db, &detail_url, detail_bearer.as_deref(), policy).await
         {
             if let Ok(det) = serde_json::from_str::<Value>(&det_body) {
                 sightings.extend(parse_tmdb_movie_detail(
@@ -70,10 +130,14 @@ pub async fn collect_tmdb(
     }
 
     // Trending TV shows this week (single lightweight page for Heat Meter & premiere signals)
-    let tv_trend_url =
-        format!("https://api.themoviedb.org/3/trending/tv/week?api_key={api_key}&language=en-US");
+    let (tv_trend_url, tv_bearer) = build_tmdb_url(
+        base_url,
+        "/trending/tv/week",
+        api_key,
+        &[("language", "en-US")],
+    )?;
     if let Ok(FetchOutcome::Fetched { body: tv_body, .. }) =
-        http.get_text("tmdb", &tv_trend_url, Some(db), false).await
+        fetch_tmdb(http, db, &tv_trend_url, tv_bearer.as_deref(), policy).await
     {
         if let Ok(tv_json) = serde_json::from_str::<Value>(&tv_body) {
             sightings.extend(parse_tmdb_trending_tv(&tv_json));
@@ -86,6 +150,30 @@ pub async fn collect_tmdb(
         http_fetched: true,
         ..Default::default()
     })
+}
+
+async fn fetch_tmdb(
+    http: &PoliteHttpClient,
+    db: &Database,
+    url: &str,
+    bearer: Option<&str>,
+    #[cfg_attr(not(test), allow(unused_variables))] policy: monarr_kernel::http::IpScopePolicy,
+) -> Result<FetchOutcome> {
+    #[cfg(test)]
+    {
+        http.get_text_with_policy_and_bearer_for_test("tmdb", url, bearer, Some(db), false, policy)
+            .await
+    }
+    #[cfg(not(test))]
+    {
+        match bearer {
+            Some(tok) => {
+                http.get_text_with_bearer("tmdb", url, tok, Some(db), false)
+                    .await
+            }
+            None => http.get_text("tmdb", url, Some(db), false).await,
+        }
+    }
 }
 
 pub fn parse_tmdb_trending_tv(val: &Value) -> Vec<RawSighting> {
@@ -290,36 +378,60 @@ pub async fn collect_tvdb(
     db: &Database,
     api_key: &str,
 ) -> Result<SourceBatchResult> {
-    // TVDB v4 login to obtain bearer token, then fetch tracked series next-aired metadata if any exist
-    let login_resp = http
-        .reqwest_client()
-        .post("https://api4.thetvdb.com/v4/login")
-        .json(&serde_json::json!({ "apikey": api_key }))
-        .send()
-        .await
-        .map_err(|e| monarr_core::MonarrError::Network(format!("tvdb login failed: {e}")))?;
+    collect_tvdb_with_base(
+        http,
+        db,
+        api_key,
+        TVDB_API_BASE,
+        monarr_kernel::http::IpScopePolicy::PublicOnly,
+    )
+    .await
+}
 
-    if !login_resp.status().is_success() {
-        return Err(monarr_core::MonarrError::Network(format!(
-            "tvdb login HTTP {}",
-            login_resp.status()
-        )));
-    }
-    let login_json: Value = monarr_kernel::http::read_bounded_json(login_resp, 1024 * 1024)
-        .await
-        .map_err(|e| monarr_core::MonarrError::Network(format!("tvdb login json error: {e}")))?;
+pub(crate) async fn collect_tvdb_with_base(
+    http: &PoliteHttpClient,
+    db: &Database,
+    api_key: &str,
+    base_url: &str,
+    #[cfg_attr(not(test), allow(unused_variables))] policy: monarr_kernel::http::IpScopePolicy,
+) -> Result<SourceBatchResult> {
+    // TVDB v4 login via Horizon's rate-limited, circuit-broken, SSRF-safe HTTP helper.
+    let login_url = format!("{}/login", base_url.trim_end_matches('/'));
+    let login_payload = serde_json::json!({ "apikey": api_key });
+    #[cfg(test)]
+    let login_json = http
+        .post_json_bounded_with_policy_for_test(
+            "tvdb",
+            &login_url,
+            &login_payload,
+            1024 * 1024,
+            policy,
+        )
+        .await?;
+    #[cfg(not(test))]
+    let login_json = http
+        .post_json_bounded("tvdb", &login_url, &login_payload, 1024 * 1024)
+        .await?;
     let Some(token) = login_json.pointer("/data/token").and_then(Value::as_str) else {
         return Err(monarr_core::MonarrError::Network(
             "tvdb login response missing token".into(),
         ));
     };
 
-    // Enrich TV catalog items that have tvdb_id configured in monarr_db
+    // Enrich TV catalog items that have tvdb_id configured in monarr_db.
     let tv_items = db
         .list_catalog_items(Some(monarr_core::MediaKind::Tv))
         .await?;
+    if tv_items.len() > MAX_TVDB_SERIES_PER_RUN {
+        tracing::debug!(
+            total = tv_items.len(),
+            limit = MAX_TVDB_SERIES_PER_RUN,
+            "tvdb collector capped tracked TV series per sync pass"
+        );
+    }
+    let today = Utc::now().date_naive();
     let mut sightings = Vec::new();
-    for item in tv_items.into_iter().take(25) {
+    for item in tv_items.into_iter().take(MAX_TVDB_SERIES_PER_RUN) {
         let tvdb_id = item
             .metadata_json
             .get("tvdb_id")
@@ -333,81 +445,102 @@ pub async fn collect_tvdb(
         let Some(tvdb_id) = tvdb_id else {
             continue;
         };
-        let url = format!("https://api4.thetvdb.com/v4/series/{tvdb_id}/episodes/default?page=0");
-        let resp = http
-            .reqwest_client()
-            .get(&url)
-            .bearer_auth(token)
-            .send()
-            .await;
-        let Ok(r) = resp else { continue };
-        if !r.status().is_success() {
-            continue;
-        }
-        let Ok(val) = monarr_kernel::http::read_bounded_json::<Value>(r, 4 * 1024 * 1024).await
-        else {
-            continue;
-        };
-        let Some(eps) = val.pointer("/data/episodes").and_then(Value::as_array) else {
-            continue;
-        };
-        let today = Utc::now().date_naive();
-        for ep in eps {
-            let Some(aired) = ep.get("aired").and_then(Value::as_str) else {
-                continue;
+        for page in 0..MAX_TVDB_EPISODE_PAGES {
+            let url = format!(
+                "{}/series/{tvdb_id}/episodes/default?page={page}",
+                base_url.trim_end_matches('/')
+            );
+            #[cfg(test)]
+            let fetched = http
+                .get_text_with_policy_and_bearer_for_test(
+                    "tvdb",
+                    &url,
+                    Some(token),
+                    Some(db),
+                    false,
+                    policy,
+                )
+                .await;
+            #[cfg(not(test))]
+            let fetched = http
+                .get_text_with_bearer("tvdb", &url, token, Some(db), false)
+                .await;
+            let Ok(FetchOutcome::Fetched { body, .. }) = fetched else {
+                break;
             };
-            let Ok(nd) = NaiveDate::parse_from_str(aired, "%Y-%m-%d") else {
-                continue;
+            let Ok(val) = serde_json::from_str::<Value>(&body) else {
+                break;
             };
-            if nd < today {
-                continue;
+            let Some(eps) = val.pointer("/data/episodes").and_then(Value::as_array) else {
+                break;
+            };
+            if eps.is_empty() {
+                break;
             }
-            let season = ep
-                .get("seasonNumber")
-                .and_then(Value::as_i64)
-                .map(|v| v as i32);
-            let number = ep.get("number").and_then(Value::as_i64).map(|v| v as i32);
-            if season.is_none() || number.is_none() {
-                continue;
+            for ep in eps {
+                let Some(aired) = ep.get("aired").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Ok(nd) = NaiveDate::parse_from_str(aired, "%Y-%m-%d") else {
+                    continue;
+                };
+                if nd < today {
+                    continue;
+                }
+                let season = ep
+                    .get("seasonNumber")
+                    .and_then(Value::as_i64)
+                    .map(|v| v as i32);
+                let number = ep.get("number").and_then(Value::as_i64).map(|v| v as i32);
+                if season.is_none() || number.is_none() {
+                    continue;
+                }
+                sightings.push(RawSighting {
+                    source: "tvdb".to_string(),
+                    source_key: format!("tvdb:{tvdb_id}"),
+                    kind: "tv".to_string(),
+                    title: item.title.clone(),
+                    year: item.year,
+                    imdb_id: None,
+                    tmdb_id: None,
+                    tvdb_id: Some(tvdb_id),
+                    tvmaze_id: None,
+                    milestone: "episode_air".to_string(),
+                    premiere_kind: match (season, number) {
+                        (Some(1), Some(1)) => Some("new_series".to_string()),
+                        (Some(s), Some(1)) if s > 1 => Some("returning_season".to_string()),
+                        _ => Some("episode".to_string()),
+                    },
+                    season,
+                    episode: number,
+                    episode_title: ep.get("name").and_then(Value::as_str).map(str::to_string),
+                    observed_time_utc: Some(
+                        Utc.from_utc_datetime(&nd.and_hms_opt(0, 0, 0).expect("valid")),
+                    ),
+                    has_exact_time: false,
+                    network: None,
+                    genre: None,
+                    poster_url: None,
+                    backdrop_url: None,
+                    popularity_users: 0,
+                    air_schedule: None,
+                    is_new_series: season == Some(1) && number == Some(1),
+                    source_added_at: None,
+                    source_url: format!("https://thetvdb.com/series/{tvdb_id}"),
+                    excerpt: ep
+                        .get("overview")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    ..Default::default()
+                });
             }
-            sightings.push(RawSighting {
-                source: "tvdb".to_string(),
-                source_key: format!("tvdb:{tvdb_id}"),
-                kind: "tv".to_string(),
-                title: item.title.clone(),
-                year: item.year,
-                imdb_id: None,
-                tmdb_id: None,
-                tvdb_id: Some(tvdb_id),
-                tvmaze_id: None,
-                milestone: "episode_air".to_string(),
-                premiere_kind: match (season, number) {
-                    (Some(1), Some(1)) => Some("new_series".to_string()),
-                    (Some(s), Some(1)) if s > 1 => Some("returning_season".to_string()),
-                    _ => Some("episode".to_string()),
-                },
-                season,
-                episode: number,
-                episode_title: ep.get("name").and_then(Value::as_str).map(str::to_string),
-                observed_time_utc: Some(
-                    Utc.from_utc_datetime(&nd.and_hms_opt(0, 0, 0).expect("valid")),
-                ),
-                has_exact_time: false,
-                network: None,
-                genre: None,
-                poster_url: None,
-                backdrop_url: None,
-                popularity_users: 0,
-                air_schedule: None,
-                is_new_series: season == Some(1) && number == Some(1),
-                source_added_at: None,
-                source_url: format!("https://thetvdb.com/series/{tvdb_id}"),
-                excerpt: ep
-                    .get("overview")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                ..Default::default()
-            });
+            let has_next = val
+                .pointer("/links/next")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_next {
+                break;
+            }
         }
     }
 

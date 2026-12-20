@@ -136,7 +136,8 @@ impl CustomFormatSpecification {
             CustomFormatSpecKind::Size { min_gb, max_gb } => {
                 let min_bytes = (*min_gb * 1_073_741_824.0) as u64;
                 let max_bytes = (*max_gb * 1_073_741_824.0) as u64;
-                input.size_bytes > min_bytes && input.size_bytes <= max_bytes
+                let max_ok = *max_gb <= 0.0 || input.size_bytes <= max_bytes;
+                input.size_bytes > min_bytes && max_ok
             }
             CustomFormatSpecKind::ReleaseType { release_type } => {
                 input.release_type == *release_type
@@ -252,11 +253,7 @@ fn compile_ci_regex_checked(pat: &str) -> Result<CiRegex, String> {
                 .ok_or_else(|| "invalid or oversized regex pattern".to_string());
         }
     }
-    let normalized = if pat.starts_with("(?") {
-        pat.to_string()
-    } else {
-        format!("(?i){pat}")
-    };
+    let normalized = format!("(?i:{pat})");
     let compiled = RegexBuilder::new(&normalized)
         .size_limit(MAX_REGEX_COMPILED_SIZE_BYTES)
         .build()
@@ -291,7 +288,7 @@ fn compile_ci_regex(pat: &str) -> Option<CiRegex> {
     compile_ci_regex_checked(pat).ok()
 }
 
-fn ci_regex_is_match(pat: &str, text: &str) -> bool {
+pub(crate) fn ci_regex_is_match(pat: &str, text: &str) -> bool {
     match compile_ci_regex(pat) {
         Some(CiRegex::Standard(re)) => re.is_match(text),
         Some(CiRegex::Fancy(re)) => match re.is_match(text) {
@@ -1388,5 +1385,32 @@ mod tests {
             }],
         };
         assert!(!non_rt.is_pack_only_release_type());
+    }
+
+    #[test]
+    fn as31_as32_size_max_zero_unlimited_and_non_capturing_group_ci() {
+        let size_spec = CustomFormatSpecification {
+            name: "Min 5GB".into(),
+            negate: false,
+            required: true,
+            spec: CustomFormatSpecKind::Size {
+                min_gb: 5.0,
+                max_gb: 0.0,
+            },
+        };
+        let input = CustomFormatInput {
+            release_title: "Movie.2024.HDR.mkv".into(),
+            release_group: None,
+            quality: QualityModel::default(),
+            edition: None,
+            languages: vec![],
+            original_language: None,
+            indexer_flags: IndexerFlags::default(),
+            size_bytes: 12 * 1_073_741_824,
+            release_type: ReleaseType::Unknown,
+            year: Some(2024),
+        };
+        assert!(size_spec.is_satisfied_by(&input));
+        assert!(ci_regex_is_match(r"(?:^|\.)hdr", "Movie.2024.HDR.mkv"));
     }
 }

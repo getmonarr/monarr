@@ -8,12 +8,65 @@ use std::collections::BTreeMap;
 pub const MAX_RECYCLARR_YAML_BYTES: usize = 256 * 1024;
 
 /// Never expand an anchored credential into a field shown in the preview.
-/// These profiles need no YAML references. A literal can use Unicode escapes.
+/// These profiles need no YAML references. Detect anchor (`&name`) and alias
+/// (`*name`) tokens outside quoted strings and `#` comments so titles like `"R&B"`
+/// combined with `# ***` comments do not trigger false positives.
 pub(super) fn reject_yaml_aliases(yaml: &str) -> Result<()> {
-    if yaml.contains('&') && yaml.contains('*') {
-        return Err(MonarrError::Parse(
-            "YAML anchors and aliases are unsupported in policy input".into(),
-        ));
+    for raw_line in yaml.lines() {
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
+        let bytes = raw_line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_single {
+                if b == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_double {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_double = false;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => break,
+                b'&' | b'*' => {
+                    let prev_ok = i == 0
+                        || matches!(
+                            bytes[i - 1],
+                            b' ' | b'\t' | b':' | b'[' | b',' | b'{' | b'-'
+                        );
+                    let next_ok = i + 1 < bytes.len()
+                        && !matches!(
+                            bytes[i + 1],
+                            b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}' | b':' | b'*' | b'&'
+                        );
+                    if prev_ok && next_ok {
+                        return Err(MonarrError::Parse(
+                            "YAML anchors and aliases are unsupported in policy input".into(),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
     }
     Ok(())
 }

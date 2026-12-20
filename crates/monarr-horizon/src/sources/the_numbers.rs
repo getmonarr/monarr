@@ -72,28 +72,7 @@ pub fn parse_the_numbers_schedule(html: &str) -> Vec<RawSighting> {
         let release_note = decode_html_entities(mcap[3].trim());
         let distributor = strip_html_tags(&mcap[4]);
 
-        let dist_lower = format!("{distributor} {release_note}").to_ascii_lowercase();
-        let is_streaming = [
-            "netflix",
-            "apple tv",
-            "amazon",
-            "prime video",
-            "disney+",
-            "hulu",
-            "peacock",
-            "paramount+",
-            "max",
-            "streaming",
-            "digital",
-        ]
-        .iter()
-        .any(|kw| dist_lower.contains(kw));
-
-        let milestone = if is_streaming {
-            "streaming"
-        } else {
-            "theatrical"
-        };
+        let milestone = classify_the_numbers_distributor(&distributor, &release_note);
 
         let observed_time_utc =
             Utc.from_utc_datetime(&rel_date.and_hms_opt(0, 0, 0).expect("valid midnight"));
@@ -130,4 +109,35 @@ pub fn parse_the_numbers_schedule(html: &str) -> Vec<RawSighting> {
     }
 
     out
+}
+
+pub(crate) fn classify_the_numbers_distributor(
+    distributor: &str,
+    release_note: &str,
+) -> &'static str {
+    let dist_only_lower = distributor.to_ascii_lowercase();
+    let combined_lower = format!("{distributor} {release_note}").to_ascii_lowercase();
+    let is_streaming = [
+        "netflix",
+        "apple tv",
+        "amazon",
+        "prime video",
+        "disney+",
+        "hulu",
+        "peacock",
+        "paramount+",
+        "hbo max",
+        "streaming",
+        "digital",
+    ]
+    .iter()
+    .any(|kw| combined_lower.contains(kw))
+        || dist_only_lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|tok| tok == "max");
+    if is_streaming {
+        "streaming"
+    } else {
+        "theatrical"
+    }
 }

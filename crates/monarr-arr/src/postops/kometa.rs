@@ -10,7 +10,7 @@ use monarr_core::{
 use monarr_db::plex::PlexItemRow;
 use monarr_db::{Database, MovieCollectionRow};
 use monarr_kernel::admission::{AdmissionKind, SharedAdmissionController};
-use monarr_kernel::http::{validate_http_url, HostRateLimiter, HttpClientPool};
+use monarr_kernel::http::{HostRateLimiter, HttpClientPool};
 use monarr_kernel::memory::LruCache;
 use monarr_storage::artwork::{validate_allowed_upstream_artwork_url, validate_image_magic};
 use reqwest::StatusCode;
@@ -313,9 +313,13 @@ pub mod db {
             Some(_) => plex_kind.as_deref().is_some_and(is_public_catalog_kind),
             None => true,
         };
+        let ids_consistent = match (state.catalog_item_id.as_deref(), plex_cat_id.as_deref()) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
         let attributed = state.catalog_item_id.is_some() || plex_cat_id.is_some();
 
-        if attributed && direct_ok && plex_ok {
+        if attributed && direct_ok && plex_ok && ids_consistent {
             Ok(Some(state))
         } else {
             Ok(None)
@@ -587,21 +591,22 @@ pub mod db {
         let rid = rule_id.to_string();
         let cname = collection_name.to_string();
         let skey = section_key.to_string();
-        let members = members.to_vec();
-        db.with_conn(move |conn| {
-            let tx = conn
-                .transaction()
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            if let Some(ref c) = claim {
-                c.check(&tx)?;
+        let mut seen_rks = HashSet::with_capacity(members.len());
+        let mut deduped: Vec<KometaCollectionMemberRow> = Vec::with_capacity(members.len());
+        for m in members {
+            let rk = m.plex_item_rating_key.trim();
+            if !rk.is_empty() && seen_rks.insert(rk.to_string()) {
+                deduped.push(m.clone());
             }
+        }
+        super::claim::guarded_write(db, claim, move |tx| {
             tx.execute(
                 "DELETE FROM kometa_collection_members
                  WHERE rule_id = ?1 AND collection_name = ?2 AND plex_section_key = ?3",
                 params![rid, cname, skey],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
-            for m in &members {
+            for m in &deduped {
                 tx.execute(
                     "INSERT INTO kometa_collection_members (
                         rule_id, collection_name, plex_section_key, plex_collection_rating_key,
@@ -621,14 +626,15 @@ pub mod db {
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             }
             if let Some((key, value)) = receipt {
+                let value_json = serde_json::to_string(&value)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
                 tx.execute(
                     "INSERT INTO kv_settings(key, value_json, updated_at) VALUES(?1, ?2, ?3)
                      ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
-                    params![key, value.to_string(), Utc::now().to_rfc3339()],
-                ).map_err(|e| MonarrError::Database(e.to_string()))?;
-            }
-            tx.commit()
+                    params![key, value_json, Utc::now().to_rfc3339()],
+                )
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
+            }
             Ok(())
         })
         .await
@@ -715,7 +721,17 @@ pub mod db {
         claim: Option<super::claim::KometaClaim>,
         row: &KometaOverlayStateRow,
     ) -> Result<()> {
+        upsert_overlay_state_and_receipt_claimed(db, claim, row, None).await
+    }
+
+    pub(super) async fn upsert_overlay_state_and_receipt_claimed(
+        db: &Database,
+        claim: Option<super::claim::KometaClaim>,
+        row: &KometaOverlayStateRow,
+        receipt: Option<(&str, &Value)>,
+    ) -> Result<()> {
         let row = row.clone();
+        let receipt_owned = receipt.map(|(k, v)| (k.to_string(), v.clone()));
         super::claim::guarded_write(db, claim, move |tx| {
             let badges_json =
                 serde_json::to_string(&row.applied_badges).unwrap_or_else(|_| "[]".to_string());
@@ -754,6 +770,16 @@ pub mod db {
                 ],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
+            if let Some((key, value)) = receipt_owned {
+                let value_json = serde_json::to_string(&value)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.execute(
+                    "INSERT INTO kv_settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                    params![key, value_json, Utc::now().to_rfc3339()],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            }
             Ok(())
         })
         .await
@@ -768,8 +794,18 @@ pub mod db {
         claim: Option<super::claim::KometaClaim>,
         rating_key: &str,
     ) -> Result<()> {
+        clear_overlay_applied_and_receipt_claimed(db, claim, rating_key, None).await
+    }
+
+    pub(super) async fn clear_overlay_applied_and_receipt_claimed(
+        db: &Database,
+        claim: Option<super::claim::KometaClaim>,
+        rating_key: &str,
+        receipt: Option<(&str, &Value)>,
+    ) -> Result<()> {
         let rk = rating_key.to_string();
         let now = Utc::now().to_rfc3339();
+        let receipt_owned = receipt.map(|(k, v)| (k.to_string(), v.clone()));
         super::claim::guarded_write(db, claim, move |tx| {
             tx.execute(
                 "UPDATE kometa_overlay_state
@@ -783,6 +819,16 @@ pub mod db {
                 params![rk, now],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
+            if let Some((key, value)) = receipt_owned {
+                let value_json = serde_json::to_string(&value)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.execute(
+                    "INSERT INTO kv_settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                    params![key, value_json, now],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            }
             Ok(())
         })
         .await
@@ -947,13 +993,15 @@ pub mod db {
         limit: usize,
     ) -> Result<Vec<LocalWatchStat>> {
         let cutoff = days.map(|d| (Utc::now() - chrono::Duration::days(i64::from(d))).to_rfc3339());
-        let lim = limit.clamp(1, 500) as i64;
+        let lim = limit.clamp(1, 500);
+        let lim_i = lim as i64;
         db.with_conn(move |conn| {
             let sql = if cutoff.is_some() {
                 "SELECT ci.id, ci.kind, ci.title, ci.year, COUNT(we.id) AS cnt, MAX(we.watched_at) AS last_w
                  FROM watch_events we
                  JOIN catalog_items ci ON ci.id = we.catalog_item_id
                  WHERE we.watched_at >= ?1
+                   AND lower(trim(ci.kind)) NOT IN ('adult', 'xxx', 'nsfw', 'hentai', 'erotica')
                  GROUP BY ci.id
                  ORDER BY cnt DESC, last_w DESC
                  LIMIT ?2"
@@ -961,6 +1009,7 @@ pub mod db {
                 "SELECT ci.id, ci.kind, ci.title, ci.year, COUNT(we.id) AS cnt, MAX(we.watched_at) AS last_w
                  FROM watch_events we
                  JOIN catalog_items ci ON ci.id = we.catalog_item_id
+                 WHERE lower(trim(ci.kind)) NOT IN ('adult', 'xxx', 'nsfw', 'hentai', 'erotica')
                  GROUP BY ci.id
                  ORDER BY cnt DESC, last_w DESC
                  LIMIT ?1"
@@ -968,27 +1017,35 @@ pub mod db {
             let mut stmt = conn
                 .prepare(sql)
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mapper = |r: &monarr_db::rusqlite::Row<'_>| -> monarr_db::rusqlite::Result<LocalWatchStat> {
+            let mapper = |r: &monarr_db::rusqlite::Row<'_>| -> monarr_db::rusqlite::Result<Option<LocalWatchStat>> {
                 let kind_s: String = r.get(1)?;
+                let Some(kind) = MediaKind::parse(&kind_s).filter(|k| !k.is_restricted()) else {
+                    return Ok(None);
+                };
                 let year_i: Option<i64> = r.get(3)?;
                 let last_w: Option<String> = r.get(5)?;
-                Ok(LocalWatchStat {
+                Ok(Some(LocalWatchStat {
                     catalog_item_id: r.get(0)?,
-                    kind: MediaKind::parse(&kind_s).unwrap_or(MediaKind::Movie),
+                    kind,
                     title: r.get(2)?,
                     year: year_i.and_then(|y| u16::try_from(y).ok()),
                     watch_count: r.get(4)?,
                     last_watched_at: parse_dt_opt(last_w),
-                })
+                }))
             };
             let rows = match cutoff {
-                Some(c) => stmt.query_map(params![c, lim], mapper),
-                None => stmt.query_map(params![lim], mapper),
+                Some(c) => stmt.query_map(params![c, lim_i], mapper),
+                None => stmt.query_map(params![lim_i], mapper),
             }
             .map_err(|e| MonarrError::Database(e.to_string()))?;
             let mut out = Vec::new();
             for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                if let Some(stat) = r.map_err(|e| MonarrError::Database(e.to_string()))? {
+                    out.push(stat);
+                    if out.len() >= lim {
+                        break;
+                    }
+                }
             }
             Ok(out)
         })
@@ -1212,12 +1269,20 @@ pub mod rules {
                     "cron schedule '{expr}' must have exactly 5 fields"
                 )));
             }
+            let mut days_of_week = parse_cron_field(parts[4], 0, 7)?;
+            for d in &mut days_of_week {
+                if *d == 7 {
+                    *d = 0;
+                }
+            }
+            days_of_week.sort_unstable();
+            days_of_week.dedup();
             Ok(Self {
                 minutes: parse_cron_field(parts[0], 0, 59)?,
                 hours: parse_cron_field(parts[1], 0, 23)?,
                 days_of_month: parse_cron_field(parts[2], 1, 31)?,
                 months: parse_cron_field(parts[3], 1, 12)?,
-                days_of_week: parse_cron_field(parts[4], 0, 6)?,
+                days_of_week,
             })
         }
 
@@ -1359,6 +1424,25 @@ pub mod rules {
                 Self::Cron(c) => c.matches(dt),
             }
         }
+
+        /// Returns a deterministic schedule-window slot key when `dt` falls in a due window.
+        /// Used to ensure `All`/`Daily`/`Weekly`/`Monthly` windows fire once per slot rather
+        /// than on every 60s ticker iteration.
+        pub fn slot_key_at(&self, dt: DateTime<Utc>) -> Option<String> {
+            match self {
+                Self::Never => None,
+                Self::All | Self::Daily => Some(format!("day:{}", dt.format("%Y-%m-%d"))),
+                Self::Weekly(days) => days
+                    .contains(&dt.weekday())
+                    .then(|| format!("week-day:{}", dt.format("%Y-%m-%d"))),
+                Self::Monthly(day) => {
+                    (dt.day() == *day).then(|| format!("month-day:{}", dt.format("%Y-%m-%d")))
+                }
+                Self::Cron(c) => c
+                    .matches(dt)
+                    .then(|| format!("cron:{}", dt.format("%Y-%m-%dT%H:%M"))),
+            }
+        }
     }
 
     pub fn parse_collection_mode(v: &YamlValue) -> Option<i32> {
@@ -1433,6 +1517,53 @@ pub mod rules {
         }
     }
 
+    fn is_yaml_anchor_or_alias_start(bytes: &[u8], i: usize) -> bool {
+        let ch = bytes[i];
+        if ch != b'&' && ch != b'*' {
+            return false;
+        }
+        // Only treat `&`/`*` as an anchor/alias token when preceded by a YAML delimiter
+        // (start of line/input, whitespace, or flow/mapping punctuation), so plain scalars
+        // like `R&B` or `AT&T` never false-positive.
+        let preceded_by_delim = i == 0
+            || matches!(
+                bytes[i - 1],
+                b' ' | b'\t' | b'\r' | b'\n' | b'[' | b'{' | b',' | b':' | b'-' | b'?'
+            );
+        if !preceded_by_delim {
+            return false;
+        }
+        // An anchor/alias must be followed by a non-whitespace, non-flow-delimiter char.
+        bytes.get(i + 1).is_some_and(|&next| {
+            !matches!(
+                next,
+                b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}' | b'#'
+            )
+        })
+    }
+
+    fn is_block_scalar_indicator(rest: &str) -> bool {
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        let Some(first) = trimmed.as_bytes().first().copied() else {
+            return false;
+        };
+        if first != b'|' && first != b'>' {
+            return false;
+        }
+        let after = &trimmed[1..];
+        let mut chars = after.chars().peekable();
+        while let Some(&c) = chars.peek() {
+            if matches!(c, '+' | '-' | '1'..='9') {
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let tail: String = chars.collect();
+        let tail_trimmed = tail.trim_start_matches([' ', '\t']);
+        tail_trimmed.is_empty() || tail_trimmed.starts_with('#')
+    }
+
     fn check_yaml_safety(raw: &str) -> Result<()> {
         if raw.len() > MAX_KOMETA_YAML_BYTES {
             return Err(MonarrError::Parse(format!(
@@ -1440,25 +1571,75 @@ pub mod rules {
                 raw.len()
             )));
         }
-        let mut alias_count = 0usize;
-        let mut anchor_count = 0usize;
+        let mut block_scalar_indent: Option<usize> = None;
         for line in raw.lines() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with('#') {
+            let line_no_cr = line.trim_end_matches('\r');
+            let indent = line_no_cr.bytes().take_while(|&b| b == b' ').count();
+            let content = &line_no_cr[indent..];
+            if let Some(base_indent) = block_scalar_indent {
+                if content.is_empty() || indent > base_indent {
+                    continue;
+                }
+                block_scalar_indent = None;
+            }
+            if content.is_empty() || content.starts_with('#') {
                 continue;
             }
-            for tok in trimmed.split_whitespace() {
-                if tok.starts_with('&') && tok.len() > 1 {
-                    anchor_count += 1;
-                } else if tok.starts_with('*') && tok.len() > 1 {
-                    alias_count += 1;
+            let bytes = content.as_bytes();
+            let mut i = 0usize;
+            let mut in_single = false;
+            let mut in_double = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if in_single {
+                    if b == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        in_single = false;
+                    }
+                    i += 1;
+                    continue;
                 }
+                if in_double {
+                    if b == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_double = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'\'' {
+                    in_single = true;
+                    i += 1;
+                    continue;
+                }
+                if b == b'"' {
+                    in_double = true;
+                    i += 1;
+                    continue;
+                }
+                if b == b'#' && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t')) {
+                    break;
+                }
+                if b == b':'
+                    && bytes.get(i + 1).is_none_or(|&n| matches!(n, b' ' | b'\t'))
+                    && is_block_scalar_indicator(&content[i + 1..])
+                {
+                    block_scalar_indent = Some(indent);
+                    break;
+                }
+                if is_yaml_anchor_or_alias_start(bytes, i) {
+                    return Err(MonarrError::Policy(
+                        "Kometa YAML anchors and aliases are not permitted".into(),
+                    ));
+                }
+                i += 1;
             }
-        }
-        if anchor_count > MAX_YAML_ALIASES || alias_count > MAX_YAML_ALIASES {
-            return Err(MonarrError::Policy(format!(
-                "Kometa YAML exceeds safe anchor/alias limit ({MAX_YAML_ALIASES})"
-            )));
         }
         Ok(())
     }
@@ -2056,6 +2237,15 @@ pub mod rules {
                     continue;
                 };
                 let style_json = yaml_to_json(v, 1)?;
+                if style_json
+                    .get("font_path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| !p.trim().is_empty())
+                {
+                    return Err(MonarrError::Policy(
+                        "custom overlay font_path is not permitted via API or rule JSON".into(),
+                    ));
+                }
                 let builder_cfg = if let Some(sf) = map
                     .get("smart_filter")
                     .or_else(|| map.get("filters"))
@@ -2564,6 +2754,31 @@ pub mod rules {
             .map(|mc| (mc.tmdb_id, mc))
             .collect();
 
+        let target_tmdb_collection_ids: HashSet<u64> = rule
+            .builder_config_json
+            .get("tmdb_collection_id")
+            .map(|v| {
+                let mut ids = HashSet::new();
+                let mut push_val = |entry: &Value| {
+                    if let Some(n) = entry.as_u64() {
+                        ids.insert(n);
+                    } else if let Some(s) = entry.as_str() {
+                        if let Ok(n) = s.trim().parse::<u64>() {
+                            ids.insert(n);
+                        }
+                    }
+                };
+                if let Some(arr) = v.as_array() {
+                    for entry in arr {
+                        push_val(entry);
+                    }
+                } else {
+                    push_val(v);
+                }
+                ids
+            })
+            .unwrap_or_default();
+
         let mut grouped: BTreeMap<String, Vec<CatalogItem>> = BTreeMap::new();
         for item in items {
             // Hard ChannelFeed exclusion guard for movie/tv rules unless opted in.
@@ -2594,6 +2809,11 @@ pub mod rules {
                         .get("collection_tmdb_id")
                         .and_then(Value::as_u64)
                     {
+                        if !target_tmdb_collection_ids.is_empty()
+                            && !target_tmdb_collection_ids.contains(&cid)
+                        {
+                            continue;
+                        }
                         let title = item
                             .metadata_json
                             .get("collection_title")
@@ -2602,12 +2822,16 @@ pub mod rules {
                             .or_else(|| mc_by_tmdb.get(&cid).map(|mc| mc.title.clone()))
                             .unwrap_or_else(|| format!("Collection {cid}"));
                         vec![title]
-                    } else if let Some(ct) = item
-                        .metadata_json
-                        .get("collection_title")
-                        .and_then(Value::as_str)
-                    {
-                        vec![ct.to_string()]
+                    } else if target_tmdb_collection_ids.is_empty() {
+                        if let Some(ct) = item
+                            .metadata_json
+                            .get("collection_title")
+                            .and_then(Value::as_str)
+                        {
+                            vec![ct.to_string()]
+                        } else {
+                            Vec::new()
+                        }
                     } else {
                         Vec::new()
                     }
@@ -2721,6 +2945,30 @@ pub mod connectors {
         pool: HttpClientPool,
         limiter: HostRateLimiter,
         cfg: ExternalBuilderConfig,
+        #[cfg(test)]
+        test_allow_private_public_apis: bool,
+    }
+
+    fn encode_url_path_segment(raw: &str, field: &str) -> Result<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed == "."
+            || trimmed == ".."
+            || trimmed.contains("..")
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains('?')
+            || trimmed.contains('#')
+            || trimmed.chars().any(|c| c.is_control())
+        {
+            return Err(MonarrError::Parse(format!(
+                "invalid {field}: contains disallowed path characters"
+            )));
+        }
+        Ok(
+            percent_encoding::utf8_percent_encode(trimmed, percent_encoding::NON_ALPHANUMERIC)
+                .to_string(),
+        )
     }
 
     impl ExternalBuilderClient {
@@ -2729,16 +2977,40 @@ pub mod connectors {
                 pool,
                 limiter: HostRateLimiter::new(120, 20),
                 cfg,
+                #[cfg(test)]
+                test_allow_private_public_apis: false,
             }
         }
 
-        async fn get_json(&self, raw_url: &str, headers: &[(&str, &str)]) -> Result<Value> {
-            const MAX_BUILDER_BODY_BYTES: usize = 4 * 1024 * 1024;
-            let policy = if self.cfg.allow_private_urls {
+        #[cfg(test)]
+        pub(super) fn with_test_private_public_apis(mut self) -> Self {
+            self.test_allow_private_public_apis = true;
+            self
+        }
+
+        fn public_api_policy(&self) -> monarr_kernel::http::IpScopePolicy {
+            #[cfg(test)]
+            if self.test_allow_private_public_apis {
+                return monarr_kernel::http::IpScopePolicy::AllowPrivateButBlockMetadata;
+            }
+            monarr_kernel::http::IpScopePolicy::PublicOnly
+        }
+
+        fn local_service_policy(&self) -> monarr_kernel::http::IpScopePolicy {
+            if self.cfg.allow_private_urls {
                 monarr_kernel::http::IpScopePolicy::AllowPrivateButBlockMetadata
             } else {
                 monarr_kernel::http::IpScopePolicy::PublicOnly
-            };
+            }
+        }
+
+        async fn get_json_with_policy(
+            &self,
+            raw_url: &str,
+            headers: &[(&str, &str)],
+            policy: monarr_kernel::http::IpScopePolicy,
+        ) -> Result<Value> {
+            const MAX_BUILDER_BODY_BYTES: usize = 4 * 1024 * 1024;
             let parsed = monarr_kernel::http::validate_http_url_with_policy(raw_url, policy)?;
             self.limiter.acquire_for_url(&parsed).await;
             let owned_headers: Vec<(String, String)> = headers
@@ -2762,7 +3034,12 @@ pub mod connectors {
                 },
             )
             .await
-            .map_err(|e| MonarrError::Network(format!("external builder GET failed: {e}")))?;
+            .map_err(|e| {
+                MonarrError::Network(format!(
+                    "external builder GET failed: {}",
+                    monarr_kernel::http::redact_error(&e)
+                ))
+            })?;
             let status = resp.status();
             if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
                 return Err(MonarrError::Policy(format!(
@@ -2787,13 +3064,12 @@ pub mod connectors {
                 .map_err(|e| MonarrError::Parse(format!("invalid builder JSON: {e}")))
         }
 
-        async fn get_text(&self, raw_url: &str) -> Result<String> {
+        async fn get_text_with_policy(
+            &self,
+            raw_url: &str,
+            policy: monarr_kernel::http::IpScopePolicy,
+        ) -> Result<String> {
             const MAX_BUILDER_BODY_BYTES: usize = 4 * 1024 * 1024;
-            let policy = if self.cfg.allow_private_urls {
-                monarr_kernel::http::IpScopePolicy::AllowPrivateButBlockMetadata
-            } else {
-                monarr_kernel::http::IpScopePolicy::PublicOnly
-            };
             let parsed = monarr_kernel::http::validate_http_url_with_policy(raw_url, policy)?;
             self.limiter.acquire_for_url(&parsed).await;
             let resp = monarr_kernel::http::send_with_ssrf_redirects_with_policy(
@@ -2806,7 +3082,12 @@ pub mod connectors {
                 |req, _same_origin| req.header("Accept", "text/html,application/json"),
             )
             .await
-            .map_err(|e| MonarrError::Network(format!("external builder GET failed: {e}")))?;
+            .map_err(|e| {
+                MonarrError::Network(format!(
+                    "external builder GET failed: {}",
+                    monarr_kernel::http::redact_error(&e)
+                ))
+            })?;
             if !resp.status().is_success() {
                 return Err(MonarrError::Network(format!(
                     "external builder HTTP {}",
@@ -2848,9 +3129,17 @@ pub mod connectors {
 
             let mut out = Vec::new();
             let pages = max_pages.clamp(1, 5);
+            let policy = self.public_api_policy();
             for page in 1..=pages {
-                let url = format!("{base}/{endpoint}?api_key={api_key}&page={page}");
-                let val = self.get_json(&url, &[]).await?;
+                let mut parsed_url = reqwest::Url::parse(&format!("{base}/{endpoint}"))
+                    .map_err(|e| MonarrError::Config(format!("invalid TMDB URL: {e}")))?;
+                parsed_url
+                    .query_pairs_mut()
+                    .append_pair("api_key", api_key)
+                    .append_pair("page", &page.to_string());
+                let val = self
+                    .get_json_with_policy(parsed_url.as_str(), &[], policy)
+                    .await?;
                 let results = val
                     .get("results")
                     .and_then(Value::as_array)
@@ -2902,8 +3191,13 @@ pub mod connectors {
                 .as_deref()
                 .unwrap_or("https://api.themoviedb.org/3")
                 .trim_end_matches('/');
-            let url = format!("{base}/list/{}?api_key={api_key}", list_id.trim());
-            let val = self.get_json(&url, &[]).await?;
+            let enc_list_id = encode_url_path_segment(list_id, "tmdb list_id")?;
+            let mut parsed_url = reqwest::Url::parse(&format!("{base}/list/{enc_list_id}"))
+                .map_err(|e| MonarrError::Config(format!("invalid TMDB list URL: {e}")))?;
+            parsed_url.query_pairs_mut().append_pair("api_key", api_key);
+            let val = self
+                .get_json_with_policy(parsed_url.as_str(), &[], self.public_api_policy())
+                .await?;
             let items = val
                 .get("items")
                 .and_then(Value::as_array)
@@ -2974,13 +3268,14 @@ pub mod connectors {
             let lim = limit.clamp(1, 200);
             let url = format!("{base}/{mt}/{endpoint}?limit={lim}");
             let val = self
-                .get_json(
+                .get_json_with_policy(
                     &url,
                     &[
                         ("trakt-api-key", client_id),
                         ("trakt-api-version", "2"),
                         ("Content-Type", "application/json"),
                     ],
+                    self.public_api_policy(),
                 )
                 .await?;
             parse_trakt_items_array(&val, kind)
@@ -3005,19 +3300,24 @@ pub mod connectors {
                 .as_deref()
                 .unwrap_or("https://api.trakt.tv")
                 .trim_end_matches('/');
+            let enc_user = encode_url_path_segment(user, "trakt user")?;
             let path = match list_slug.filter(|s| !s.trim().is_empty()) {
-                Some(slug) => format!("users/{user}/lists/{slug}/items"),
-                None => format!("users/{user}/watchlist"),
+                Some(slug) => {
+                    let enc_slug = encode_url_path_segment(slug, "trakt list slug")?;
+                    format!("users/{enc_user}/lists/{enc_slug}/items")
+                }
+                None => format!("users/{enc_user}/watchlist"),
             };
             let url = format!("{base}/{path}");
             let val = self
-                .get_json(
+                .get_json_with_policy(
                     &url,
                     &[
                         ("trakt-api-key", client_id),
                         ("trakt-api-version", "2"),
                         ("Content-Type", "application/json"),
                     ],
+                    self.public_api_policy(),
                 )
                 .await?;
             parse_trakt_items_array(&val, kind)
@@ -3060,10 +3360,15 @@ pub mod connectors {
                 } else {
                     format!("{trimmed}/json")
                 }
-            } else if trimmed.chars().all(|c| c.is_ascii_digit()) {
-                format!("{base}/api/lists/{trimmed}/items")
+            } else if trimmed.chars().all(|c| c.is_ascii_digit()) && !trimmed.is_empty() {
+                let enc_id = encode_url_path_segment(trimmed, "mdblist id")?;
+                format!("{base}/api/lists/{enc_id}/items")
             } else {
-                format!("{base}/lists/{trimmed}/json")
+                let mut encoded_segs = Vec::new();
+                for seg in trimmed.split('/') {
+                    encoded_segs.push(encode_url_path_segment(seg, "mdblist list_id")?);
+                }
+                format!("{base}/lists/{}/json", encoded_segs.join("/"))
             };
             if let Some(key) = self
                 .cfg
@@ -3076,7 +3381,9 @@ pub mod connectors {
                 parsed_for_key.query_pairs_mut().append_pair("apikey", key);
                 url = parsed_for_key.into();
             }
-            let val = self.get_json(&url, &[]).await?;
+            let val = self
+                .get_json_with_policy(&url, &[], self.public_api_policy())
+                .await?;
             let arr = val
                 .as_array()
                 .or_else(|| val.get("items").and_then(Value::as_array))
@@ -3139,16 +3446,25 @@ pub mod connectors {
                 .unwrap_or("https://www.imdb.com")
                 .trim_end_matches('/');
             let spec = chart_or_list_id.trim();
-            let path = match spec.to_ascii_lowercase().as_str() {
-                "top_250" | "top_movies" => "chart/top/".to_string(),
-                "top_shows" | "top_tv" => "chart/toptv/".to_string(),
-                "popular_movies" => "chart/moviemeter/".to_string(),
-                "popular_shows" | "popular_tv" => "chart/tvmeter/".to_string(),
-                other if other.starts_with("ls") => format!("list/{spec}/"),
-                _ => format!("search/title/?title={spec}"),
+            let url = match spec.to_ascii_lowercase().as_str() {
+                "top_250" | "top_movies" => format!("{base}/chart/top/"),
+                "top_shows" | "top_tv" => format!("{base}/chart/toptv/"),
+                "popular_movies" => format!("{base}/chart/moviemeter/"),
+                "popular_shows" | "popular_tv" => format!("{base}/chart/tvmeter/"),
+                other if other.starts_with("ls") => {
+                    let enc_id = encode_url_path_segment(spec, "imdb list_id")?;
+                    format!("{base}/list/{enc_id}/")
+                }
+                _ => {
+                    let mut parsed_url = reqwest::Url::parse(&format!("{base}/search/title/"))
+                        .map_err(|e| MonarrError::Config(format!("invalid IMDb URL: {e}")))?;
+                    parsed_url.query_pairs_mut().append_pair("title", spec);
+                    parsed_url.into()
+                }
             };
-            let url = format!("{base}/{path}");
-            let body = self.get_text(&url).await?;
+            let body = self
+                .get_text_with_policy(&url, self.public_api_policy())
+                .await?;
             Ok(extract_imdb_ids_from_body(&body, kind))
         }
 
@@ -3171,24 +3487,29 @@ pub mod connectors {
                     .as_deref()
                     .filter(|s| !s.trim().is_empty()),
             ) {
-                let url = format!(
-                    "{}/api/v2?apikey={api_key}&cmd=get_home_stats&time_range={days}&stats_count={count}",
-                    url_base.trim_end_matches('/')
-                );
-                let val = self.get_json(&url, &[]).await?;
-                let target_stat = if kind == MediaKind::Tv {
-                    "top_tv"
-                } else {
-                    "top_movies"
-                };
+                let mut parsed_url =
+                    reqwest::Url::parse(&format!("{}/api/v2", url_base.trim_end_matches('/')))
+                        .map_err(|e| MonarrError::Config(format!("invalid tautulli URL: {e}")))?;
+                parsed_url
+                    .query_pairs_mut()
+                    .append_pair("apikey", api_key)
+                    .append_pair("cmd", "get_home_stats")
+                    .append_pair("time_range", &days.to_string())
+                    .append_pair("stats_count", &count.to_string());
+                let val = self
+                    .get_json_with_policy(parsed_url.as_str(), &[], self.local_service_policy())
+                    .await?;
+                let (target_stat, popular_stat) =
+                    if matches!(kind, MediaKind::Tv | MediaKind::ChannelFeed) {
+                        ("top_tv", "popular_tv")
+                    } else {
+                        ("top_movies", "popular_movies")
+                    };
                 if let Some(stats) = val.pointer("/response/data").and_then(Value::as_array) {
                     let mut out = Vec::new();
                     for bucket in stats {
                         let stat_id = bucket.get("stat_id").and_then(Value::as_str).unwrap_or("");
-                        if stat_id == target_stat
-                            || stat_id == "popular_movies"
-                            || stat_id == "popular_tv"
-                        {
+                        if stat_id == target_stat || stat_id == popular_stat {
                             if let Some(rows) = bucket.get("rows").and_then(Value::as_array) {
                                 for r in rows {
                                     let title = r
@@ -3612,22 +3933,15 @@ pub mod sync {
             {
                 continue;
             }
-            if !kind_compatible(
-                item.kind,
-                if item.kind == MediaKind::Tv {
-                    "show"
-                } else {
-                    "movie"
-                },
-            ) {
-                continue;
-            }
             let expected_plex_type =
                 if item.kind == MediaKind::Tv || item.kind == MediaKind::ChannelFeed {
                     "show"
                 } else {
                     "movie"
                 };
+            if !kind_compatible(item.kind, expected_plex_type) {
+                continue;
+            }
 
             // Priority 1: Direct `plex_items.catalog_item_id` link
             if let Some(p) = by_plex_cat.get(item.id.as_str()) {
@@ -3872,15 +4186,19 @@ pub mod sync {
                 }
             }
 
-            let delete = desired_rks.is_empty()
+            let delete = desired_rks.len() < min_items
                 && presentation.delete_if_empty
                 && may_remove
-                && !live_members.is_empty()
-                && live_members.iter().all(|rk| owned.contains_key(rk));
+                && (live_members.is_empty()
+                    || live_members.iter().all(|rk| owned.contains_key(rk)));
             if delete && !created_by_rule {
                 // Membership permission does not extend to an operator's collection.
                 diff.to_remove.clear();
                 return Ok(diff);
+            }
+            if delete {
+                diff.to_add.clear();
+                diff.to_remove.clear();
             }
             if dry_run {
                 diff.deleted = delete;
@@ -4091,8 +4409,13 @@ pub mod sync {
         diff.plex_collection_rating_key = Some(created.rating_key.clone());
 
         let now = Utc::now();
+        let mut seen_member_rks = HashSet::with_capacity(desired_matches.len());
         let member_rows: Vec<KometaCollectionMemberRow> = desired_matches
             .iter()
+            .filter(|m| {
+                let rk = m.rating_key.trim();
+                !rk.is_empty() && seen_member_rks.insert(rk.to_string())
+            })
             .map(|m| KometaCollectionMemberRow {
                 rule_id: rule.id.clone(),
                 collection_name: collection_name.to_string(),
@@ -4185,8 +4508,9 @@ pub mod sync {
 
 pub mod overlays {
     use super::db::{
-        clear_kometa_overlay_applied_claimed, get_kometa_overlay_state,
-        upsert_kometa_overlay_state_claimed, KometaOverlayStateRow, MediaInfoDetailsRecord,
+        clear_overlay_applied_and_receipt_claimed, get_kometa_overlay_state,
+        upsert_kometa_overlay_state_claimed, upsert_overlay_state_and_receipt_claimed,
+        KometaOverlayStateRow, MediaInfoDetailsRecord,
     };
     use super::sync::PlexCollectionTransport;
     use super::*;
@@ -4639,6 +4963,157 @@ pub mod overlays {
         hex::encode(h.finalize())
     }
 
+    const MAX_ORIGINAL_POSTER_BYTES: usize = 16 * 1024 * 1024;
+    const STALE_TMP_MAX_AGE: Duration = Duration::from_secs(3600);
+    const MAX_OVERLAY_WORKER_STDIN_BYTES: usize = 24 * 1024 * 1024;
+    const MAX_OVERLAY_WORKER_STDOUT_BYTES: usize = 24 * 1024 * 1024;
+    const OVERLAY_WORKER_TIMEOUT: Duration = Duration::from_secs(30);
+
+    #[cfg(unix)]
+    fn unix_nofollow_nonblock_flags() -> i32 {
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            0x0100 | 0x0004 // O_NOFOLLOW | O_NONBLOCK
+        }
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        {
+            0o400000 | 0o4000 // O_NOFOLLOW | O_NONBLOCK
+        }
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        {
+            0o100000 | 0o4000 // O_NOFOLLOW | O_NONBLOCK
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly",
+            all(
+                target_os = "linux",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "x86",
+                    target_arch = "aarch64",
+                    target_arch = "arm"
+                )
+            )
+        )))]
+        {
+            0
+        }
+    }
+
+    fn open_regular_nofollow_read(path: &Path) -> Result<std::fs::File> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(unix_nofollow_nonblock_flags());
+        }
+        let file = opts.open(path).map_err(|e| {
+            MonarrError::NotFound(format!(
+                "clean original '{}' unreadable: {e}",
+                path.display()
+            ))
+        })?;
+        let meta = file.metadata().map_err(|e| {
+            MonarrError::NotFound(format!(
+                "clean original '{}' unreadable: {e}",
+                path.display()
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(MonarrError::Policy(format!(
+                "refusing non-regular original poster file '{}'",
+                path.display()
+            )));
+        }
+        Ok(file)
+    }
+
+    fn fsync_dir(dir: &Path) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let f = std::fs::File::open(dir)?;
+            if let Err(e) = f.sync_all() {
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+                ) {
+                    return Err(e.into());
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = dir;
+        Ok(())
+    }
+
+    struct TempFileCleanup<'a> {
+        path: &'a Path,
+        armed: bool,
+    }
+
+    impl Drop for TempFileCleanup<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_file(self.path);
+            }
+        }
+    }
+
+    fn compute_poster_luma16(bytes: &[u8]) -> Option<[u8; 256]> {
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_DECODE_WIDTH);
+        limits.max_image_height = Some(MAX_DECODE_HEIGHT);
+        limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+        let mut reader = ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?;
+        reader.limits(limits);
+        let img = reader.decode().ok()?;
+        let small = img.resize_exact(16, 16, FilterType::Triangle).to_luma8();
+        let raw = small.into_raw();
+        <[u8; 256]>::try_from(raw).ok()
+    }
+
+    pub(super) fn compute_poster_visual_sig(bytes: &[u8]) -> Option<String> {
+        compute_poster_luma16(bytes).map(hex::encode)
+    }
+
+    fn visual_sig_matches_reencoded(expected_hex: &str, candidate_bytes: &[u8]) -> bool {
+        let Ok(expected) = hex::decode(expected_hex) else {
+            return false;
+        };
+        if expected.len() != 256 {
+            return false;
+        }
+        let Some(actual) = compute_poster_luma16(candidate_bytes) else {
+            return false;
+        };
+        let mut sum_diff = 0u64;
+        let mut max_diff = 0u8;
+        for (a, b) in expected.iter().zip(actual.iter()) {
+            let d = a.abs_diff(*b);
+            sum_diff += u64::from(d);
+            if d > max_diff {
+                max_diff = d;
+            }
+        }
+        let mean_diff = sum_diff as f64 / 256.0;
+        mean_diff <= 3.0 && max_diff <= 16
+    }
+
     /// Disk store for clean un-overlayed original posters under `<data_dir>/artwork/originals/`.
     #[derive(Clone)]
     pub struct OverlayOriginalsStore {
@@ -4674,20 +5149,32 @@ pub mod overlays {
         }
 
         pub fn sanitized_rel_path(rating_key: &str, content_type: &str) -> String {
-            let safe_rk: String = rating_key
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                .collect();
             let ext = match content_type {
                 "image/png" => "png",
                 "image/webp" => "webp",
                 _ => "jpg",
             };
-            format!("{safe_rk}.{ext}")
+            if !rating_key.is_empty() && rating_key.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return format!("{rating_key}.{ext}");
+            }
+            let safe_rk: String = rating_key
+                .chars()
+                .take(64)
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            let digest = hex::encode(&Sha256::digest(rating_key.as_bytes())[..6]);
+            format!("{safe_rk}_{digest}.{ext}")
         }
 
         pub fn resolve_path(&self, rel_path: &str) -> Result<PathBuf> {
-            if rel_path.contains("..") || rel_path.contains('/') || rel_path.contains('\\') {
+            if rel_path.is_empty()
+                || rel_path == "."
+                || rel_path == ".."
+                || rel_path.contains("..")
+                || rel_path.contains('/')
+                || rel_path.contains('\\')
+                || rel_path.chars().any(|c| c.is_control())
+            {
                 return Err(MonarrError::Policy(
                     "invalid original poster rel_path".into(),
                 ));
@@ -4696,6 +5183,7 @@ pub mod overlays {
         }
 
         pub fn write_atomic(&self, rel_path: &str, bytes: &[u8]) -> Result<String> {
+            use std::io::Write as _;
             let ct = validate_image_magic(bytes).ok_or_else(|| {
                 MonarrError::Parse("refusing to backup invalid poster bytes".into())
             })?;
@@ -4708,19 +5196,49 @@ pub mod overlays {
                 ))
             })?;
             let tmp = self.dir.join(format!(".tmp-{}", Uuid::new_v4()));
-            std::fs::write(&tmp, bytes)?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600)
+                    .custom_flags(unix_nofollow_nonblock_flags());
+            }
+            let mut file = opts.open(&tmp)?;
+            let mut cleanup = TempFileCleanup {
+                path: &tmp,
+                armed: true,
+            };
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
             std::fs::rename(&tmp, &target)?;
+            cleanup.armed = false;
+            fsync_dir(&self.dir)?;
             Ok(sha256_hex(bytes))
         }
 
         pub fn read(&self, rel_path: &str) -> Result<Vec<u8>> {
+            use std::io::Read as _;
             let path = self.resolve_path(rel_path)?;
-            std::fs::read(&path).map_err(|e| {
-                MonarrError::NotFound(format!(
-                    "clean original '{}' unreadable: {e}",
-                    path.display()
-                ))
-            })
+            let file = open_regular_nofollow_read(&path)?;
+            let mut buf = Vec::new();
+            file.take((MAX_ORIGINAL_POSTER_BYTES as u64) + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| {
+                    MonarrError::NotFound(format!(
+                        "clean original '{}' unreadable: {e}",
+                        path.display()
+                    ))
+                })?;
+            if buf.len() > MAX_ORIGINAL_POSTER_BYTES {
+                return Err(MonarrError::Policy(format!(
+                    "original poster '{}' exceeds {} byte cap",
+                    path.display(),
+                    MAX_ORIGINAL_POSTER_BYTES
+                )));
+            }
+            Ok(buf)
         }
 
         pub fn total_bytes(&self) -> u64 {
@@ -4728,7 +5246,10 @@ pub mod overlays {
                 return 0;
             };
             rd.flatten()
-                .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+                .filter_map(|e| {
+                    let meta = std::fs::symlink_metadata(e.path()).ok()?;
+                    meta.is_file().then_some(meta.len())
+                })
                 .sum()
         }
 
@@ -4757,9 +5278,29 @@ pub mod overlays {
         }
 
         pub fn prune_unreferenced(&self, active_rel_paths: &HashSet<String>) -> Result<usize> {
+            let mut removed = 0usize;
+            let now = std::time::SystemTime::now();
+            if let Ok(rd) = std::fs::read_dir(&self.dir) {
+                for ent in rd.flatten() {
+                    let name = ent.file_name().to_string_lossy().to_string();
+                    if name.starts_with(".tmp-") {
+                        let path = ent.path();
+                        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                            let stale = meta
+                                .modified()
+                                .ok()
+                                .and_then(|m| now.duration_since(m).ok())
+                                .is_some_and(|age| age >= STALE_TMP_MAX_AGE);
+                            if meta.is_file() && stale && std::fs::remove_file(&path).is_ok() {
+                                removed += 1;
+                            }
+                        }
+                    }
+                }
+            }
             let mut total = self.total_bytes();
             if total <= self.max_bytes {
-                return Ok(0);
+                return Ok(removed);
             }
             let mut candidates = Vec::new();
             for ent in std::fs::read_dir(&self.dir)?.flatten() {
@@ -4767,16 +5308,18 @@ pub mod overlays {
                 if name.starts_with(".tmp-") || active_rel_paths.contains(&name) {
                     continue;
                 }
-                if let Ok(meta) = ent.metadata() {
-                    candidates.push((
-                        ent.path(),
-                        meta.len(),
-                        meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
-                    ));
+                let path = ent.path();
+                if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                    if meta.is_file() {
+                        candidates.push((
+                            path,
+                            meta.len(),
+                            meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                        ));
+                    }
                 }
             }
             candidates.sort_by_key(|c| c.2);
-            let mut removed = 0usize;
             for (path, sz, _) in candidates {
                 if total <= self.max_bytes {
                     break;
@@ -4877,6 +5420,7 @@ pub mod overlays {
 
             // On memory-constrained 256 MiB hosts, offload image decode/composite to a short-lived
             // `monarr worker-render-overlay` subprocess so the kernel reclaims 100% of burst arenas on exit.
+            // Fail closed on subprocess error rather than risking an in-process OOM kill.
             let use_subprocess = self.admission.memory_budget().constrained_256m
                 && std::env::var("MONARR_OVERLAY_SUBPROCESS").ok().as_deref() != Some("0");
             if use_subprocess {
@@ -4886,9 +5430,8 @@ pub mod overlays {
                     style.clone(),
                     font_bytes.as_deref().map(Vec::as_slice),
                 );
-                if let Ok(rendered) = render_overlay_in_subprocess(&req).await {
-                    return Ok(rendered);
-                }
+                let _permit = permit;
+                return render_overlay_in_subprocess(&req).await;
             }
 
             tokio::task::spawn_blocking(move || {
@@ -5127,7 +5670,32 @@ pub mod overlays {
                                     )
                                     .await
                                     {
-                                        if sha256_hex(&remote_bytes) == pending_sha {
+                                        let remote_sha = sha256_hex(&remote_bytes);
+                                        let thumb_changed = st
+                                            .original_plex_thumb_path
+                                            .as_deref()
+                                            .is_some_and(|orig| orig != thumb);
+                                        let matches_pending = remote_sha == pending_sha
+                                            || receipt
+                                                .get("pending_transcoded_sha256")
+                                                .and_then(Value::as_str)
+                                                == Some(remote_sha.as_str())
+                                            || (thumb_changed
+                                                && receipt
+                                                    .get("pending_plex_thumb_path")
+                                                    .and_then(Value::as_str)
+                                                    == Some(thumb))
+                                            || (thumb_changed
+                                                && receipt
+                                                    .get("pending_visual_sig")
+                                                    .and_then(Value::as_str)
+                                                    .is_some_and(|sig| {
+                                                        visual_sig_matches_reencoded(
+                                                            sig,
+                                                            &remote_bytes,
+                                                        )
+                                                    }));
+                                        if matches_pending {
                                             let now = Utc::now();
                                             let finalized_badges: Vec<String> = receipt
                                                 .get("applied_badges")
@@ -5144,25 +5712,21 @@ pub mod overlays {
                                                 fin.applied_at = Some(now);
                                                 fin.last_error = None;
                                                 fin.updated_at = now;
-                                                upsert_kometa_overlay_state_claimed(
+                                                let applied_receipt = json!({
+                                                    "status": "applied",
+                                                    "original_sha256": st.original_sha256,
+                                                    "applied_hash": pending_hash,
+                                                    "applied_poster_sha256": pending_sha,
+                                                    "applied_transcoded_sha256": remote_sha,
+                                                    "applied_plex_thumb_path": plex_item.thumb_path,
+                                                    "applied_badges": finalized_badges,
+                                                    "updated_at": now.to_rfc3339(),
+                                                });
+                                                upsert_overlay_state_and_receipt_claimed(
                                                     db,
                                                     transport.job_claim(),
                                                     &fin,
-                                                )
-                                                .await?;
-                                                super::claim::set_kv(
-                                                    db,
-                                                    transport.job_claim(),
-                                                    &receipt_key,
-                                                    &json!({
-                                                        "status": "applied",
-                                                        "original_sha256": st.original_sha256,
-                                                        "applied_hash": pending_hash,
-                                                        "applied_poster_sha256": pending_sha,
-                                                        "applied_plex_thumb_path": plex_item.thumb_path,
-                                                        "applied_badges": finalized_badges,
-                                                        "updated_at": now.to_rfc3339(),
-                                                    }),
+                                                    Some((&receipt_key, &applied_receipt)),
                                                 )
                                                 .await?;
                                             }
@@ -5255,8 +5819,23 @@ pub mod overlays {
                 .render_poster(source_bytes, signals, style.clone())
                 .await?;
             let rendered_sha256 = sha256_hex(&rendered_jpeg);
+            let pending_visual_sig = compute_poster_visual_sig(&rendered_jpeg);
             let pending_at = Utc::now();
-            upsert_kometa_overlay_state_claimed(
+            let orig_thumb = existing_state
+                .as_ref()
+                .and_then(|s| s.original_plex_thumb_path.clone())
+                .or_else(|| plex_item.thumb_path.clone());
+            let pending_receipt = json!({
+                "status": "pending",
+                "original_sha256": original_sha256,
+                "original_plex_thumb_path": orig_thumb,
+                "pending_applied_hash": applied_hash,
+                "pending_poster_sha256": rendered_sha256,
+                "pending_visual_sig": pending_visual_sig,
+                "applied_badges": active_badge_texts,
+                "updated_at": pending_at.to_rfc3339(),
+            });
+            upsert_overlay_state_and_receipt_claimed(
                 db,
                 transport.job_claim(),
                 &KometaOverlayStateRow {
@@ -5265,10 +5844,7 @@ pub mod overlays {
                     catalog_item_id: Some(catalog_item.id.clone()),
                     original_rel_path: rel_path.clone(),
                     original_sha256: original_sha256.clone(),
-                    original_plex_thumb_path: existing_state
-                        .as_ref()
-                        .and_then(|s| s.original_plex_thumb_path.clone())
-                        .or_else(|| plex_item.thumb_path.clone()),
+                    original_plex_thumb_path: orig_thumb.clone(),
                     applied_hash: existing_state.as_ref().and_then(|s| s.applied_hash.clone()),
                     applied_badges: existing_state
                         .as_ref()
@@ -5281,20 +5857,7 @@ pub mod overlays {
                     last_error: None,
                     updated_at: pending_at,
                 },
-            )
-            .await?;
-            super::claim::set_kv(
-                db,
-                transport.job_claim(),
-                &receipt_key,
-                &json!({
-                    "status": "pending",
-                    "original_sha256": original_sha256,
-                    "pending_applied_hash": applied_hash,
-                    "pending_poster_sha256": rendered_sha256,
-                    "applied_badges": active_badge_texts,
-                    "updated_at": pending_at.to_rfc3339(),
-                }),
+                Some((&receipt_key, &pending_receipt)),
             )
             .await?;
 
@@ -5311,9 +5874,38 @@ pub mod overlays {
             )
             .await?;
 
+            // Capture Plex's post-upload /photo/:/transcode digest so subsequent rollbacks
+            // verify against the transcoded bytes Plex actually serves rather than failing
+            // on deterministic JPEG re-encoding differences.
+            let applied_transcoded_sha256 = if let Some(ref uploaded_thumb) = new_thumb {
+                match fetch_overlay_poster_with_retry(transport, uploaded_thumb, 1200, 1800).await {
+                    Ok((readback_bytes, _)) => Some(sha256_hex(&readback_bytes)),
+                    Err(e) => {
+                        debug!(
+                            rating_key = %plex_item.rating_key,
+                            error = %e,
+                            "post-upload poster readback unavailable; falling back to local digest"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
             let now = Utc::now();
             let final_thumb = new_thumb.clone().or_else(|| plex_item.thumb_path.clone());
-            upsert_kometa_overlay_state_claimed(
+            let applied_receipt = json!({
+                "status": "applied",
+                "original_sha256": original_sha256,
+                "applied_hash": applied_hash,
+                "applied_poster_sha256": rendered_sha256,
+                "applied_transcoded_sha256": applied_transcoded_sha256,
+                "applied_plex_thumb_path": final_thumb,
+                "applied_badges": active_badge_texts,
+                "updated_at": now.to_rfc3339(),
+            });
+            upsert_overlay_state_and_receipt_claimed(
                 db,
                 transport.job_claim(),
                 &KometaOverlayStateRow {
@@ -5322,10 +5914,7 @@ pub mod overlays {
                     catalog_item_id: Some(catalog_item.id.clone()),
                     original_rel_path: rel_path,
                     original_sha256: original_sha256.clone(),
-                    original_plex_thumb_path: existing_state
-                        .as_ref()
-                        .and_then(|s| s.original_plex_thumb_path.clone())
-                        .or_else(|| plex_item.thumb_path.clone()),
+                    original_plex_thumb_path: orig_thumb,
                     applied_hash: Some(applied_hash.clone()),
                     applied_badges: active_badge_texts.clone(),
                     applied_plex_thumb_path: final_thumb.clone(),
@@ -5333,21 +5922,7 @@ pub mod overlays {
                     last_error: None,
                     updated_at: now,
                 },
-            )
-            .await?;
-            super::claim::set_kv(
-                db,
-                transport.job_claim(),
-                &receipt_key,
-                &json!({
-                    "status": "applied",
-                    "original_sha256": original_sha256,
-                    "applied_hash": applied_hash,
-                    "applied_poster_sha256": rendered_sha256,
-                    "applied_plex_thumb_path": final_thumb,
-                    "applied_badges": active_badge_texts,
-                    "updated_at": now.to_rfc3339(),
-                }),
+                Some((&receipt_key, &applied_receipt)),
             )
             .await?;
 
@@ -5423,26 +5998,33 @@ pub mod overlays {
                 match fetch_overlay_poster_with_retry(transport, applied_thumb, 1200, 1800).await {
                     Ok((remote_bytes, _)) => {
                         let remote_sha = sha256_hex(&remote_bytes);
-                        if let Some(expected_sha) = receipt
+                        let expected_local = receipt
                             .as_ref()
                             .and_then(|r| r.get("applied_poster_sha256"))
-                            .and_then(Value::as_str)
-                        {
-                            if remote_sha != expected_sha {
-                                let msg = "held_remote_poster_edit: remote poster digest mismatch; refusing rollback";
-                                if !dry_run {
-                                    let mut err_row = st.clone();
-                                    err_row.last_error = Some(msg.to_string());
-                                    err_row.updated_at = Utc::now();
-                                    let _ = upsert_kometa_overlay_state_claimed(
-                                        db,
-                                        transport.job_claim(),
-                                        &err_row,
-                                    )
-                                    .await;
-                                }
-                                return Err(MonarrError::Policy(msg.into()));
+                            .and_then(Value::as_str);
+                        let expected_transcoded = receipt
+                            .as_ref()
+                            .and_then(|r| r.get("applied_transcoded_sha256"))
+                            .and_then(Value::as_str);
+                        let has_expected =
+                            expected_local.is_some() || expected_transcoded.is_some();
+                        let digest_matches = !has_expected
+                            || expected_local == Some(remote_sha.as_str())
+                            || expected_transcoded == Some(remote_sha.as_str());
+                        if !digest_matches {
+                            let msg = "held_remote_poster_edit: remote poster digest mismatch; refusing rollback";
+                            if !dry_run {
+                                let mut err_row = st.clone();
+                                err_row.last_error = Some(msg.to_string());
+                                err_row.updated_at = Utc::now();
+                                let _ = upsert_kometa_overlay_state_claimed(
+                                    db,
+                                    transport.job_claim(),
+                                    &err_row,
+                                )
+                                .await;
                             }
+                            return Err(MonarrError::Policy(msg.into()));
                         }
                     }
                     Err(MonarrError::NotFound(_)) => {}
@@ -5468,16 +6050,16 @@ pub mod overlays {
                 || transport.upload_poster(rating_key, clean_bytes.clone(), ct),
             )
             .await?;
-            clear_kometa_overlay_applied_claimed(db, transport.job_claim(), rating_key).await?;
-            super::claim::set_kv(
+            let reverted_receipt = json!({
+                "status": "reverted",
+                "original_sha256": st.original_sha256,
+                "reverted_at": Utc::now().to_rfc3339(),
+            });
+            clear_overlay_applied_and_receipt_claimed(
                 db,
                 transport.job_claim(),
-                &receipt_key,
-                &json!({
-                    "status": "reverted",
-                    "original_sha256": st.original_sha256,
-                    "reverted_at": Utc::now().to_rfc3339(),
-                }),
+                rating_key,
+                Some((&receipt_key, &reverted_receipt)),
             )
             .await?;
             Ok(true)
@@ -5557,21 +6139,33 @@ pub mod overlays {
         use base64::Engine as _;
         use std::io::{Read as _, Write as _};
         let mut input = String::new();
-        std::io::stdin().read_to_string(&mut input)?;
-        let resp = match serde_json::from_str::<OverlayWorkerRequest>(&input)
-            .map_err(|e| MonarrError::Parse(format!("invalid overlay worker JSON: {e}")))
-            .and_then(|req| render_overlay_via_request(&req))
-        {
-            Ok(jpeg) => OverlayWorkerResponse {
-                ok: true,
-                jpeg_b64: Some(base64::engine::general_purpose::STANDARD.encode(jpeg)),
-                error: None,
-            },
-            Err(e) => OverlayWorkerResponse {
+        std::io::stdin()
+            .take((MAX_OVERLAY_WORKER_STDIN_BYTES as u64) + 1)
+            .read_to_string(&mut input)?;
+        let resp = if input.len() > MAX_OVERLAY_WORKER_STDIN_BYTES {
+            OverlayWorkerResponse {
                 ok: false,
                 jpeg_b64: None,
-                error: Some(e.to_string()),
-            },
+                error: Some(format!(
+                    "overlay worker stdin exceeded {MAX_OVERLAY_WORKER_STDIN_BYTES} byte cap"
+                )),
+            }
+        } else {
+            match serde_json::from_str::<OverlayWorkerRequest>(&input)
+                .map_err(|e| MonarrError::Parse(format!("invalid overlay worker JSON: {e}")))
+                .and_then(|req| render_overlay_via_request(&req))
+            {
+                Ok(jpeg) => OverlayWorkerResponse {
+                    ok: true,
+                    jpeg_b64: Some(base64::engine::general_purpose::STANDARD.encode(jpeg)),
+                    error: None,
+                },
+                Err(e) => OverlayWorkerResponse {
+                    ok: false,
+                    jpeg_b64: None,
+                    error: Some(e.to_string()),
+                },
+            }
         };
         let encoded = serde_json::to_vec(&resp)
             .map_err(|e| MonarrError::Internal(format!("overlay response encode failed: {e}")))?;
@@ -5583,31 +6177,72 @@ pub mod overlays {
 
     async fn render_overlay_in_subprocess(req: &OverlayWorkerRequest) -> Result<Vec<u8>> {
         use base64::Engine as _;
-        use tokio::io::AsyncWriteExt as _;
-        let exe = std::env::current_exe()?;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let payload = serde_json::to_vec(req)
             .map_err(|e| MonarrError::Internal(format!("overlay req serialize failed: {e}")))?;
+        if payload.len() > MAX_OVERLAY_WORKER_STDIN_BYTES {
+            return Err(MonarrError::Policy(format!(
+                "overlay worker payload ({} bytes) exceeds {MAX_OVERLAY_WORKER_STDIN_BYTES} byte cap",
+                payload.len()
+            )));
+        }
+        let exe = std::env::current_exe()?;
         let mut child = tokio::process::Command::new(exe)
             .arg("worker-render-overlay")
+            .kill_on_drop(true)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&payload).await?;
-            drop(stdin);
-        }
-        let output = child.wait_with_output().await?;
-        if !output.status.success() {
-            return Err(MonarrError::Internal(format!(
-                "worker-render-overlay exited with status {}",
-                output.status
+        let mut stdin = child.stdin.take();
+        let mut stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
+        let result = tokio::time::timeout(OVERLAY_WORKER_TIMEOUT, async move {
+            if let Some(mut si) = stdin.take() {
+                si.write_all(&payload).await?;
+                si.shutdown().await?;
+                drop(si);
+            }
+            let mut out_bytes = Vec::new();
+            let mut err_bytes = Vec::new();
+            let read_out = async {
+                if let Some(so) = stdout.take() {
+                    so.take((MAX_OVERLAY_WORKER_STDOUT_BYTES as u64) + 1)
+                        .read_to_end(&mut out_bytes)
+                        .await?;
+                }
+                Ok::<_, std::io::Error>(out_bytes)
+            };
+            let read_err = async {
+                if let Some(se) = stderr.take() {
+                    se.take(64 * 1024).read_to_end(&mut err_bytes).await?;
+                }
+                Ok::<_, std::io::Error>(err_bytes)
+            };
+            let (out_res, err_res, status_res) = tokio::join!(read_out, read_err, child.wait());
+            Ok::<_, std::io::Error>((out_res?, err_res?, status_res?))
+        })
+        .await
+        .map_err(|_| {
+            MonarrError::Network(format!(
+                "worker-render-overlay timed out after {}s",
+                OVERLAY_WORKER_TIMEOUT.as_secs()
+            ))
+        })??;
+        let (out_bytes, _err_bytes, status) = result;
+        if out_bytes.len() > MAX_OVERLAY_WORKER_STDOUT_BYTES {
+            return Err(MonarrError::Policy(format!(
+                "worker-render-overlay stdout exceeded {MAX_OVERLAY_WORKER_STDOUT_BYTES} byte cap"
             )));
         }
-        let parsed: OverlayWorkerResponse =
-            serde_json::from_slice(&output.stdout).map_err(|e| {
-                MonarrError::Parse(format!("worker-render-overlay output invalid: {e}"))
-            })?;
+        if !status.success() {
+            return Err(MonarrError::Internal(format!(
+                "worker-render-overlay exited with status {status}"
+            )));
+        }
+        let parsed: OverlayWorkerResponse = serde_json::from_slice(&out_bytes).map_err(|e| {
+            MonarrError::Parse(format!("worker-render-overlay output invalid: {e}"))
+        })?;
         if !parsed.ok {
             return Err(MonarrError::Parse(
                 parsed
@@ -6070,7 +6705,7 @@ impl CollectionsEngine {
         admission: SharedAdmissionController,
     ) -> Self {
         let http_pool = HttpClientPool::default();
-        let http = http_pool.standard().clone();
+        let http = http_pool.public_no_redirect().clone();
         let originals_dir = std::env::temp_dir().join("monarr-kometa-originals");
         let originals =
             overlays::OverlayOriginalsStore::new_lazy(originals_dir, cfg.originals_max_mb);
@@ -6136,17 +6771,24 @@ impl CollectionsEngine {
     }
 
     pub fn with_http_pool(mut self, pool: HttpClientPool) -> Self {
-        self.http = pool.standard().clone();
+        self.http = pool.public_no_redirect().clone();
         self.has_custom_http = false;
         self.http_pool = pool;
         self
     }
 
     fn plex_http_client_for_url(&self, base_url: &str) -> &reqwest::Client {
-        if !self.has_custom_http && validate_http_url(base_url, false).is_err() {
-            self.http_pool.no_proxy()
-        } else {
+        if self.has_custom_http {
             &self.http
+        } else if monarr_kernel::http::validate_http_url_with_policy(
+            base_url,
+            monarr_kernel::http::IpScopePolicy::PublicOnly,
+        )
+        .is_err()
+        {
+            self.http_pool.no_redirect_lan_safe()
+        } else {
+            self.http_pool.public_no_redirect()
         }
     }
 
@@ -6204,19 +6846,20 @@ impl CollectionsEngine {
                 Err(e) => {
                     let is_transient_err =
                         e.is_connect() || e.is_timeout() || e.is_request() || e.is_body();
+                    let redacted = monarr_kernel::http::redact_error(&e);
                     if is_transient_err && attempt == 0 {
                         attempt += 1;
                         debug!(
                             op = op_label,
                             url = %safe_url,
-                            error = %e,
+                            error = %redacted,
                             "retrying transient plex HTTP transport error"
                         );
                         tokio::time::sleep(PLEX_HTTP_RETRY_BACKOFF).await;
                         continue;
                     }
                     return Err(MonarrError::Network(format!(
-                        "{op_label} '{safe_url}' failed: {e}"
+                        "{op_label} '{safe_url}' failed: {redacted}"
                     )));
                 }
             }
@@ -6342,12 +6985,7 @@ impl CollectionsEngine {
                 matched_titles,
             });
         }
-
-        if !cfg.dry_run {
-            if let Ok(val) = serde_json::to_value(&out) {
-                let _ = self.db.set_kv("kometa_collections", &val).await;
-            }
-        }
+        let _ = cfg;
         Ok(out)
     }
 
@@ -6410,6 +7048,13 @@ impl CollectionsEngine {
             let _ = self.db.set_kv("kometa_collections", &val).await;
         }
 
+        if !effective_dry_run {
+            monarr_kernel::http::validate_http_url_with_policy(
+                &base_url,
+                monarr_kernel::http::IpScopePolicy::AllowPrivateButBlockMetadata,
+            )?;
+        }
+
         let section_url = format!("{base_url}/library/sections/{section_id}/all");
         let plex_http = self.plex_http_client_for_url(&base_url);
         let resp = self
@@ -6427,10 +7072,9 @@ impl CollectionsEngine {
             )
             .await?;
 
-        let payload: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| MonarrError::Parse(format!("invalid plex section JSON: {e}")))?;
+        const MAX_PLEX_SECTION_BYTES: usize = 4 * 1024 * 1024;
+        let payload: serde_json::Value =
+            monarr_kernel::http::read_bounded_json(resp, MAX_PLEX_SECTION_BYTES).await?;
 
         let mut title_to_keys: HashMap<String, Vec<String>> = HashMap::new();
         if let Some(items) = payload
@@ -6736,6 +7380,80 @@ impl CollectionsEngine {
                     );
                 }
             }
+        } else if rule.builder_type == "awards" {
+            let spec = rule
+                .builder_config_json
+                .get("spec")
+                .unwrap_or(&rule.builder_config_json);
+            let spec_tokens: Vec<String> = match spec {
+                Value::String(s) => s
+                    .split(',')
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .filter(|t| !t.is_empty())
+                    .collect(),
+                Value::Array(arr) => arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .filter(|t| !t.is_empty())
+                    .collect(),
+                Value::Object(map) => map
+                    .get("event")
+                    .or_else(|| map.get("award"))
+                    .and_then(Value::as_str)
+                    .map(|s| vec![s.trim().to_ascii_lowercase()])
+                    .unwrap_or_default(),
+                Value::Bool(true) => vec!["oscar".to_string()],
+                _ => Vec::new(),
+            };
+            for item in items {
+                if item.kind == MediaKind::ChannelFeed
+                    && !rule.include_channel_feeds
+                    && target_kind != MediaKind::ChannelFeed
+                {
+                    continue;
+                }
+                if item.kind != target_kind {
+                    continue;
+                }
+                let matched_award =
+                    item.metadata_json.get("awards").is_some_and(|aw| match aw {
+                        Value::Bool(b) => *b,
+                        Value::String(s) => {
+                            let sl = s.to_ascii_lowercase();
+                            spec_tokens.is_empty() || spec_tokens.iter().any(|tok| sl.contains(tok))
+                        }
+                        Value::Array(arr) => {
+                            !arr.is_empty()
+                                && (spec_tokens.is_empty()
+                                    || arr.iter().any(|v| {
+                                        v.as_str().is_some_and(|s| {
+                                            let sl = s.to_ascii_lowercase();
+                                            spec_tokens.iter().any(|tok| sl.contains(tok))
+                                        })
+                                    }))
+                        }
+                        Value::Object(m) => {
+                            let won = m.get("wins").and_then(Value::as_u64).unwrap_or(0) > 0
+                                || m.get("oscar_wins").and_then(Value::as_u64).unwrap_or(0) > 0
+                                || m.get("won").and_then(Value::as_bool) == Some(true);
+                            if !won {
+                                false
+                            } else if spec_tokens.is_empty() {
+                                true
+                            } else {
+                                let blob = aw.to_string().to_ascii_lowercase();
+                                spec_tokens.iter().any(|tok| blob.contains(tok))
+                            }
+                        }
+                        _ => false,
+                    }) || (item.metadata_json.get("oscars").and_then(Value::as_bool) == Some(true)
+                        && (spec_tokens.is_empty()
+                            || spec_tokens.iter().any(|tok| tok.contains("oscar"))));
+                if matched_award {
+                    desired_items.push(item.clone());
+                }
+            }
         }
 
         Ok(vec![rules::MaterializedDynamicGroup {
@@ -6914,11 +7632,12 @@ impl CollectionsEngine {
                 )
                 .await?;
 
-            let target_sec_type = if target_kind == MediaKind::Tv {
-                "show"
-            } else {
-                "movie"
-            };
+            let target_sec_type =
+                if target_kind == MediaKind::Tv || target_kind == MediaKind::ChannelFeed {
+                    "show"
+                } else {
+                    "movie"
+                };
             let target_sections: Vec<&sync::TransportSectionInfo> = sections
                 .iter()
                 .filter(|s| s.section_type == target_sec_type)
@@ -7010,50 +7729,62 @@ impl CollectionsEngine {
                         show_receipts.push((grab_key, cand.clone()));
                     }
                 }
-                if !movies.is_empty()
-                    && adder
+                if !movies.is_empty() {
+                    match adder
                         .add_missing_candidates(MediaKind::Movie, &movies, effective_dry_run)
                         .await
-                        .is_ok()
-                    && !effective_dry_run
-                {
-                    let now_iso = Utc::now().to_rfc3339();
-                    for (grab_key, cand) in movie_receipts {
-                        let _ = claim::set_kv(
-                            &self.db,
-                            transport.job_claim(),
-                            &grab_key,
-                            &json!({
-                                "scheme": cand.scheme,
-                                "external_id": cand.external_id,
-                                "kind": "movie",
-                                "recorded_at": now_iso,
-                            }),
-                        )
-                        .await;
+                    {
+                        Ok(_) if !effective_dry_run => {
+                            let now_iso = Utc::now().to_rfc3339();
+                            for (grab_key, cand) in movie_receipts {
+                                claim::set_kv(
+                                    &self.db,
+                                    transport.job_claim(),
+                                    &grab_key,
+                                    &json!({
+                                        "scheme": cand.scheme,
+                                        "external_id": cand.external_id,
+                                        "kind": "movie",
+                                        "recorded_at": now_iso,
+                                    }),
+                                )
+                                .await?;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            warn!(error = %e, count = movies.len(), "kometa add_missing_candidates failed for movies");
+                            return Err(e);
+                        }
                     }
                 }
-                if !shows.is_empty()
-                    && adder
+                if !shows.is_empty() {
+                    match adder
                         .add_missing_candidates(MediaKind::Tv, &shows, effective_dry_run)
                         .await
-                        .is_ok()
-                    && !effective_dry_run
-                {
-                    let now_iso = Utc::now().to_rfc3339();
-                    for (grab_key, cand) in show_receipts {
-                        let _ = claim::set_kv(
-                            &self.db,
-                            transport.job_claim(),
-                            &grab_key,
-                            &json!({
-                                "scheme": cand.scheme,
-                                "external_id": cand.external_id,
-                                "kind": "tv",
-                                "recorded_at": now_iso,
-                            }),
-                        )
-                        .await;
+                    {
+                        Ok(_) if !effective_dry_run => {
+                            let now_iso = Utc::now().to_rfc3339();
+                            for (grab_key, cand) in show_receipts {
+                                claim::set_kv(
+                                    &self.db,
+                                    transport.job_claim(),
+                                    &grab_key,
+                                    &json!({
+                                        "scheme": cand.scheme,
+                                        "external_id": cand.external_id,
+                                        "kind": "tv",
+                                        "recorded_at": now_iso,
+                                    }),
+                                )
+                                .await?;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            warn!(error = %e, count = shows.len(), "kometa add_missing_candidates failed for tv");
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -7206,6 +7937,11 @@ impl CollectionsEngine {
                         dry_run,
                     )
                     .await?;
+                if !dry_run {
+                    if let Err(e) = self.prune_unreferenced_originals().await {
+                        warn!(error = %e, "kometa originals prune failed after overlay apply");
+                    }
+                }
                 serde_json::to_value(res).map_err(|e| MonarrError::Internal(e.to_string()))
             }
             "kometa_overlay_reset" => {
@@ -7226,6 +7962,11 @@ impl CollectionsEngine {
                         .revert_overlay_for_item(&self.db, tx, rk, dry_run)
                         .await?,
                 );
+                if !dry_run && reverted > 0 {
+                    if let Err(e) = self.prune_unreferenced_originals().await {
+                        warn!(error = %e, "kometa originals prune failed after overlay reset");
+                    }
+                }
                 Ok(json!({ "reverted": reverted, "dry_run": dry_run }))
             }
             other => Err(MonarrError::Parse(format!(
@@ -7342,29 +8083,22 @@ impl Module for CollectionsEngine {
                                 warn!(error = %e, "kometa debounce postprocess job enqueue failed");
                             }
                             if self.wakeup_notify.read().ok().and_then(|g| g.clone()).is_none() {
-                                if let Err(e) = self.evaluate_collections(None).await {
-                                    warn!(error = %e, "kometa debounce collection evaluation failed");
+                                match self.evaluate_collections(None).await {
+                                    Ok(cols) if !cfg.dry_run => {
+                                        if let Ok(val) = serde_json::to_value(&cols) {
+                                            let _ = self.db.set_kv("kometa_collections", &val).await;
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        warn!(error = %e, "kometa debounce collection evaluation failed");
+                                    }
                                 }
                             }
                         }
                     }
-                    if let Ok(sched) = rules::KometaSchedule::parse(&cfg.schedule_cron) {
-                        if sched.is_due_at(Utc::now()) {
-                            if let Err(e) = self
-                                .enqueue_postprocess_sync_jobs(
-                                    cfg.dry_run,
-                                    "cron_schedule",
-                                    cfg.apply_overlays,
-                                    &[],
-                                )
-                                .await
-                            {
-                                warn!(error = %e, "kometa scheduled postprocess job enqueue failed");
-                            }
-                            if let Err(e) = self.evaluate_collections(None).await {
-                                warn!(error = %e, "kometa scheduled collection evaluation failed");
-                            }
-                        }
+                    if let Err(e) = self.tick_schedule_at(Utc::now()).await {
+                        warn!(error = %e, "kometa scheduled tick failed");
                     }
                 }
             }
@@ -7374,6 +8108,95 @@ impl Module for CollectionsEngine {
 }
 
 impl CollectionsEngine {
+    pub async fn prune_unreferenced_originals(&self) -> Result<usize> {
+        let states = db::list_kometa_overlay_states(&self.db, None).await?;
+        let active: HashSet<String> = states
+            .into_iter()
+            .map(|s| s.original_rel_path)
+            .filter(|p| !p.trim().is_empty())
+            .collect();
+        let store = self.compositor.originals_store().clone();
+        tokio::task::spawn_blocking(move || store.prune_unreferenced(&active))
+            .await
+            .map_err(|e| MonarrError::Internal(format!("originals prune task panicked: {e}")))?
+    }
+
+    fn rule_slot_kv_key(rule_id: &str) -> String {
+        format!(
+            "kometa.schedule.last_slot.rule.{}",
+            hex::encode(Sha256::digest(rule_id.as_bytes()))
+        )
+    }
+
+    /// Evaluates the engine schedule and per-rule schedules at `now`, persisting
+    /// `last_scheduled_slot` in `kv_settings` so `All`/`Daily`/`Weekly`/`Monthly`/`Cron`
+    /// windows fire at most once per slot across repeated 60s ticker runs.
+    pub async fn tick_schedule_at(&self, now: DateTime<Utc>) -> Result<bool> {
+        let cfg = self.current_cfg();
+        let engine_slot_opt = rules::KometaSchedule::parse(&cfg.schedule_cron)
+            .ok()
+            .and_then(|s| s.slot_key_at(now));
+        let engine_kv_key = "kometa.schedule.last_slot.engine";
+        let prev_engine_slot = self
+            .db
+            .get_kv(engine_kv_key)
+            .await?
+            .and_then(|v| v.as_str().map(ToOwned::to_owned));
+        let engine_due = engine_slot_opt
+            .as_deref()
+            .is_some_and(|slot| prev_engine_slot.as_deref() != Some(slot));
+
+        let enabled_rules = db::list_kometa_rules(&self.db, None, true).await?;
+        let mut newly_due_rules: Vec<(String, String)> = Vec::new();
+        for rule in &enabled_rules {
+            let sched_expr = rule.schedule_cron.as_deref().unwrap_or(&cfg.schedule_cron);
+            let Some(slot) = rules::KometaSchedule::parse(sched_expr)
+                .ok()
+                .and_then(|s| s.slot_key_at(now))
+            else {
+                continue;
+            };
+            let rk = Self::rule_slot_kv_key(&rule.id);
+            let prev = self
+                .db
+                .get_kv(&rk)
+                .await?
+                .and_then(|v| v.as_str().map(ToOwned::to_owned));
+            if prev.as_deref() != Some(slot.as_str()) {
+                newly_due_rules.push((rk, slot));
+            }
+        }
+
+        if !engine_due && newly_due_rules.is_empty() {
+            return Ok(false);
+        }
+
+        self.enqueue_postprocess_sync_jobs(cfg.dry_run, "cron_schedule", cfg.apply_overlays, &[])
+            .await?;
+
+        if let Some(slot) = engine_slot_opt {
+            if engine_due {
+                self.db.set_kv(engine_kv_key, &json!(slot)).await?;
+            }
+        }
+        for (rk, slot) in newly_due_rules {
+            self.db.set_kv(&rk, &json!(slot)).await?;
+        }
+
+        match self.evaluate_collections(None).await {
+            Ok(cols) if !cfg.dry_run => {
+                if let Ok(val) = serde_json::to_value(&cols) {
+                    let _ = self.db.set_kv("kometa_collections", &val).await;
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(error = %e, "kometa scheduled collection evaluation failed");
+            }
+        }
+        Ok(true)
+    }
+
     fn is_external_list_builder(rule: &db::KometaRuleRow) -> bool {
         let prov = rule
             .builder_config_json
@@ -8590,7 +9413,8 @@ collections:
                 tautulli_api_key: Some("taut-key".into()),
                 allow_private_urls: true,
             },
-        );
+        )
+        .with_test_private_public_apis();
 
         let tmdb_chart = client
             .fetch_tmdb_chart(MediaKind::Movie, "trending_daily", 1)
@@ -10522,5 +11346,877 @@ collections:
                 .await,
             Err(MonarrError::Policy(_))
         ));
+    }
+
+    #[test]
+    fn as90_yaml_safety_blocks_flow_alias_bomb_fast_and_allows_quoted_rb_and_comments() {
+        let mut bomb = String::from("a: &a [\"x\",\"x\"]\n");
+        for lvl in 1..=10 {
+            let prev = if lvl == 1 {
+                "a".to_string()
+            } else {
+                format!("l{}", lvl - 1)
+            };
+            bomb.push_str(&format!(
+                "l{lvl}: &l{lvl} [*{prev},*{prev},*{prev},*{prev},*{prev}]\n"
+            ));
+        }
+        let start = Instant::now();
+        let res = parse_kometa_yaml(&bomb);
+        let elapsed = start.elapsed();
+        assert!(matches!(res, Err(MonarrError::Policy(_))));
+        assert!(
+            elapsed < Duration::from_millis(10),
+            "flow alias bomb took {elapsed:?}, expected <10ms"
+        );
+
+        // Quoted "&", plain scalar "R&B", block scalar text, and "# ***" comments must succeed.
+        let safe_yaml = r#"
+# *** header comment with &anchor and *alias ***
+collections:
+  "R&B Classics":
+    summary: "Best of R&B and 'Tom & Jerry' *specials*"
+    sort_title: R&B
+    smart_filter:
+      genre: "R&B"
+"#;
+        let parsed = parse_kometa_yaml(safe_yaml).unwrap();
+        assert_eq!(parsed.rules.len(), 1);
+        assert_eq!(parsed.rules[0].name, "R&B Classics");
+    }
+
+    #[tokio::test]
+    async fn as91_daily_schedule_slot_fires_once_across_three_consecutive_ticks() {
+        let db = Database::open_in_memory().unwrap();
+        let cfg = CollectionsModuleConfig {
+            schedule_cron: "daily".into(),
+            dry_run: true,
+            ..Default::default()
+        };
+        let engine = CollectionsEngine::new(cfg, db.clone());
+        let now = Utc::now();
+        let rule = KometaRuleRow {
+            id: "rule-daily-once".into(),
+            name: "Daily Once".into(),
+            rule_kind: "collection".into(),
+            media_kind: "movie".into(),
+            enabled: true,
+            priority: 10,
+            plex_section_keys: vec![],
+            include_channel_feeds: false,
+            builder_type: "smart_filter".into(),
+            builder_config_json: json!({ "all_items": true }),
+            presentation_json: json!({}),
+            overlay_style_json: json!({}),
+            schedule_cron: Some("daily".into()),
+            source_yaml_hash: None,
+            created_at: now,
+            updated_at: now,
+        };
+        upsert_kometa_rule(&db, &rule).await.unwrap();
+
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-20T08:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t1 = t0 + chrono::Duration::seconds(60);
+        let t2 = t0 + chrono::Duration::seconds(120);
+        let next_day = t0 + chrono::Duration::days(1);
+
+        assert!(engine.tick_schedule_at(t0).await.unwrap());
+        assert!(!engine.tick_schedule_at(t1).await.unwrap());
+        assert!(!engine.tick_schedule_at(t2).await.unwrap());
+        assert!(engine.tick_schedule_at(next_day).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn as92_channel_feed_maps_to_show_tautulli_scoped_and_awards_tmdb_collection_wired() {
+        let feed_item = make_item(
+            "cf-1",
+            MediaKind::ChannelFeed,
+            "Tech Channel",
+            Some(2025),
+            json!({ "tmdb_id": 555001 }),
+        );
+        let plex_show = make_plex_item(
+            "rk-cf-1",
+            "2",
+            "show",
+            "Tech Channel",
+            Some("cf-1"),
+            vec!["tmdb://555001".into()],
+            None,
+        );
+        // Excluded when neither opted in nor targeting ChannelFeed.
+        assert!(match_catalog_items_to_plex(
+            std::slice::from_ref(&feed_item),
+            std::slice::from_ref(&plex_show),
+            &[],
+            MediaKind::Tv,
+            false,
+        )
+        .is_empty());
+        // Matched as "show" when targeting ChannelFeed or opted in.
+        let m = match_catalog_items_to_plex(
+            std::slice::from_ref(&feed_item),
+            std::slice::from_ref(&plex_show),
+            &[],
+            MediaKind::ChannelFeed,
+            false,
+        );
+        assert_eq!(
+            m.get("cf-1").map(|x| x.rating_key.as_str()),
+            Some("rk-cf-1")
+        );
+        let m_opt =
+            match_catalog_items_to_plex(&[feed_item], &[plex_show], &[], MediaKind::Tv, true);
+        assert_eq!(
+            m_opt.get("cf-1").map(|x| x.rating_key.as_str()),
+            Some("rk-cf-1")
+        );
+
+        // tmdb_collection_id filter in materialize_dynamic_collections.
+        let m1 = make_item(
+            "m-col-1",
+            MediaKind::Movie,
+            "Dune",
+            Some(2021),
+            json!({ "collection_tmdb_id": 726871, "collection_title": "Dune Collection", "awards": ["Oscars Best Sound"] }),
+        );
+        let m2 = make_item(
+            "m-col-2",
+            MediaKind::Movie,
+            "Other",
+            Some(2021),
+            json!({ "collection_tmdb_id": 999 }),
+        );
+        let now = Utc::now();
+        let col_rule = KometaRuleRow {
+            id: "r-tmdb-col".into(),
+            name: "Dune Franchise".into(),
+            rule_kind: "collection".into(),
+            media_kind: "movie".into(),
+            enabled: true,
+            priority: 10,
+            plex_section_keys: vec![],
+            include_channel_feeds: false,
+            builder_type: "tmdb_franchise".into(),
+            builder_config_json: json!({ "tmdb_collection_id": 726871 }),
+            presentation_json: json!({}),
+            overlay_style_json: json!({}),
+            schedule_cron: None,
+            source_yaml_hash: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let groups = materialize_dynamic_collections(&col_rule, &[m1.clone(), m2.clone()], &[]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].items.len(), 1);
+        assert_eq!(groups[0].items[0].id, "m-col-1");
+
+        // awards builder wired in dry_run_local_preview.
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_catalog_item(&m1).await.unwrap();
+        db.upsert_catalog_item(&m2).await.unwrap();
+        let awards_rule = KometaRuleRow {
+            id: "r-awards".into(),
+            name: "Oscar Winners".into(),
+            builder_type: "awards".into(),
+            builder_config_json: json!({ "spec": "oscars" }),
+            ..col_rule
+        };
+        upsert_kometa_rule(&db, &awards_rule).await.unwrap();
+        let engine = CollectionsEngine::new(CollectionsModuleConfig::default(), db.clone());
+        let preview = engine
+            .dry_run_local_preview(Some(&["r-awards".into()]))
+            .await
+            .unwrap();
+        assert_eq!(preview.diffs.len(), 1);
+        assert_eq!(preview.diffs[0].to_add, vec!["m-col-1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn as92_tautulli_stats_do_not_mix_movies_and_tv() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = json!({
+                    "response": {
+                        "data": [
+                            { "stat_id": "popular_movies", "rows": [{ "title": "Movie A", "year": 2024, "guid": "tmdb://11" }] },
+                            { "stat_id": "popular_tv", "rows": [{ "title": "Show B", "year": 2024, "guid": "tmdb://22" }] }
+                        ]
+                    }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let client = ExternalBuilderClient::new(
+            HttpClientPool::shared().clone(),
+            ExternalBuilderConfig {
+                tautulli_url: Some(format!("http://{addr}")),
+                tautulli_api_key: Some("k".into()),
+                allow_private_urls: true,
+                ..Default::default()
+            },
+        );
+        let tv = client
+            .fetch_tautulli_most_watched(None, MediaKind::Tv, 30, 10)
+            .await
+            .unwrap();
+        assert_eq!(tv.len(), 1);
+        assert_eq!(tv[0].external_id, "22");
+        let movies = client
+            .fetch_tautulli_most_watched(None, MediaKind::Movie, 30, 10)
+            .await
+            .unwrap();
+        assert_eq!(movies.len(), 1);
+        assert_eq!(movies[0].external_id, "11");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn as94_url_segment_traversal_rejected_public_api_pinned_and_subprocess_fails_closed() {
+        let client = ExternalBuilderClient::new(
+            HttpClientPool::shared().clone(),
+            ExternalBuilderConfig {
+                tmdb_api_key: Some("k".into()),
+                tmdb_base_url: Some("http://127.0.0.1:9".into()),
+                trakt_client_id: Some("k".into()),
+                trakt_base_url: Some("http://127.0.0.1:9".into()),
+                mdblist_base_url: Some("https://mdblist.com".into()),
+                imdb_base_url: Some("https://www.imdb.com".into()),
+                allow_private_urls: true,
+                ..Default::default()
+            },
+        );
+        // Path traversal rejected before any HTTP call.
+        assert!(matches!(
+            client.fetch_tmdb_list("../account").await,
+            Err(MonarrError::Parse(_))
+        ));
+        assert!(matches!(
+            client
+                .fetch_trakt_user_list("../admin", Some("list"), MediaKind::Movie)
+                .await,
+            Err(MonarrError::Parse(_))
+        ));
+        assert!(matches!(
+            client
+                .fetch_trakt_user_list("alice", Some("../secret"), MediaKind::Movie)
+                .await,
+            Err(MonarrError::Parse(_))
+        ));
+        assert!(matches!(
+            client
+                .fetch_imdb_chart_or_list("ls123/../../etc", MediaKind::Movie)
+                .await,
+            Err(MonarrError::Parse(_))
+        ));
+        assert!(matches!(
+            client.fetch_mdblist("alice/../admin").await,
+            Err(MonarrError::Parse(_))
+        ));
+        // Public metadata APIs enforce PublicOnly even when allow_private_urls is true.
+        assert!(matches!(
+            client.fetch_tmdb_list("123").await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(matches!(
+            client
+                .fetch_trakt_chart(MediaKind::Movie, "trending", 5)
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+
+        // Constrained 256 MiB host must fail closed on subprocess error (no in-process fallback).
+        let dir = tempdir().unwrap();
+        let originals = OverlayOriginalsStore::new(dir.path().join("orig"), 16).unwrap();
+        let budget =
+            monarr_kernel::ContainerMemoryBudget::from_cgroup_limit(Some(256 * monarr_kernel::MIB));
+        assert!(budget.constrained_256m);
+        let comp = OverlayCompositor::new(originals, SharedAdmissionController::new(&budget));
+        let res = comp
+            .render_poster(
+                make_test_png(400, 600),
+                OverlaySignals::default(),
+                OverlayStyleConfig::default(),
+            )
+            .await;
+        assert!(res.is_err(), "expected subprocess failure to fail closed");
+
+        // Duplicate rating_key in replace_owned_members does not fail with PK error.
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let rule = KometaRuleRow {
+            id: "r-dedup".into(),
+            name: "Dedup".into(),
+            rule_kind: "collection".into(),
+            media_kind: "movie".into(),
+            enabled: true,
+            priority: 1,
+            plex_section_keys: vec!["1".into()],
+            include_channel_feeds: false,
+            builder_type: "smart_filter".into(),
+            builder_config_json: json!({ "all_items": true }),
+            presentation_json: json!({}),
+            overlay_style_json: json!({}),
+            schedule_cron: None,
+            source_yaml_hash: None,
+            created_at: now,
+            updated_at: now,
+        };
+        upsert_kometa_rule(&db, &rule).await.unwrap();
+        let dup_row = KometaCollectionMemberRow {
+            rule_id: "r-dedup".into(),
+            collection_name: "Dedup".into(),
+            plex_section_key: "1".into(),
+            plex_collection_rating_key: Some("c1".into()),
+            plex_item_rating_key: "rk-dup".into(),
+            catalog_item_id: Some("cat-1".into()),
+            match_source: "exact_guid".into(),
+            synced_at: now,
+        };
+        replace_owned_members(
+            &db,
+            "r-dedup",
+            "Dedup",
+            "1",
+            &[dup_row.clone(), dup_row],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let saved = list_kometa_collection_members(&db, "r-dedup", Some("Dedup"))
+            .await
+            .unwrap();
+        assert_eq!(saved.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn as82_overlay_rollback_and_recovery_succeed_with_reencoding_plex_mock() {
+        struct ReencodingPlexTransport {
+            posters: Mutex<HashMap<String, Vec<u8>>>,
+            raw_uploaded: Mutex<HashMap<String, Vec<u8>>>,
+            seq: AtomicUsize,
+        }
+
+        fn reencode_jpeg(bytes: &[u8]) -> Vec<u8> {
+            let img = image::load_from_memory(bytes).unwrap();
+            let mut out = std::io::Cursor::new(Vec::new());
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 78);
+            enc.encode_image(&img).unwrap();
+            out.into_inner()
+        }
+
+        #[async_trait]
+        impl PlexCollectionTransport for ReencodingPlexTransport {
+            async fn machine_id(&self) -> Result<String> {
+                Ok("mid-reenc".into())
+            }
+            async fn list_sections(&self) -> Result<Vec<TransportSectionInfo>> {
+                Ok(vec![])
+            }
+            async fn list_collections(&self, _: &str) -> Result<Vec<TransportCollectionInfo>> {
+                Ok(vec![])
+            }
+            async fn collection_items(&self, _: &str) -> Result<Vec<String>> {
+                Ok(vec![])
+            }
+            async fn create_collection(
+                &self,
+                _: &str,
+                _: &str,
+                _: u8,
+                _: &str,
+                _: &[String],
+            ) -> Result<TransportCollectionInfo> {
+                Err(MonarrError::Internal("unused".into()))
+            }
+            async fn add_items_to_collection(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[String],
+            ) -> Result<usize> {
+                Ok(0)
+            }
+            async fn remove_item_from_collection(&self, _: &str, _: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_collection(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn update_collection_metadata(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: Option<&str>,
+                _: Option<i32>,
+                _: Option<i32>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn sync_collection_labels(&self, _: &str, _: &str, _: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn fetch_overlay_source_poster(
+                &self,
+                thumb_path: &str,
+                _: u32,
+                _: u32,
+            ) -> Result<(Vec<u8>, String)> {
+                let bytes = self
+                    .posters
+                    .lock()
+                    .unwrap()
+                    .get(thumb_path)
+                    .cloned()
+                    .ok_or_else(|| MonarrError::NotFound("poster missing".into()))?;
+                Ok((bytes, "image/jpeg".into()))
+            }
+            async fn upload_poster(
+                &self,
+                rating_key: &str,
+                bytes: Vec<u8>,
+                _: &str,
+            ) -> Result<Option<String>> {
+                let n = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let path = format!("/library/metadata/{rating_key}/thumb/reenc-{n}");
+                // Simulate Plex /photo/:/transcode re-encoding bytes to a different SHA-256.
+                let transcoded = reencode_jpeg(&bytes);
+                assert_ne!(sha256_hex(&transcoded), sha256_hex(&bytes));
+                self.posters
+                    .lock()
+                    .unwrap()
+                    .insert(path.clone(), transcoded);
+                self.raw_uploaded
+                    .lock()
+                    .unwrap()
+                    .insert(rating_key.to_string(), bytes);
+                Ok(Some(path))
+            }
+            fn should_defer_maintenance(&self) -> Option<String> {
+                None
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("kometa_as82.db")).unwrap();
+        let originals = OverlayOriginalsStore::new(dir.path().join("orig"), 16).unwrap();
+        let budget = monarr_kernel::ContainerMemoryBudget::from_cgroup_limit(Some(
+            1024 * monarr_kernel::MIB,
+        ));
+        let compositor = OverlayCompositor::new(originals, SharedAdmissionController::new(&budget));
+        let clean_png = make_test_png(400, 600);
+        let item = make_item(
+            "cat-reenc",
+            MediaKind::Movie,
+            "Reencode Test",
+            Some(2024),
+            json!({ "imdb_rating": 8.5 }),
+        );
+        let pitem = make_plex_item(
+            "rk-reenc",
+            "1",
+            "movie",
+            "Reencode Test",
+            Some("cat-reenc"),
+            vec!["tmdb://777".into()],
+            Some("/library/metadata/rk-reenc/thumb/orig"),
+        );
+        db.upsert_catalog_item(&item).await.unwrap();
+        db.upsert_plex_items_batch(std::slice::from_ref(&pitem))
+            .await
+            .unwrap();
+        let tx = ReencodingPlexTransport {
+            posters: Mutex::new(HashMap::from([(
+                "/library/metadata/rk-reenc/thumb/orig".into(),
+                clean_png.clone(),
+            )])),
+            raw_uploaded: Mutex::new(HashMap::new()),
+            seq: AtomicUsize::new(0),
+        };
+        let style = OverlayStyleConfig {
+            canvas_width: 400,
+            canvas_height: 600,
+            ..Default::default()
+        };
+
+        let applied = compositor
+            .apply_overlay_for_item(&db, &tx, &pitem, &item, None, &style, false)
+            .await
+            .unwrap();
+        assert!(applied.uploaded);
+        let mut pitem_applied = pitem.clone();
+        pitem_applied.thumb_path = applied.new_thumb_path.clone();
+        db.upsert_plex_items_batch(&[pitem_applied]).await.unwrap();
+        // Revert must succeed even though /photo/:/transcode returns different SHA-256 bytes.
+        assert!(compositor
+            .revert_overlay_for_item(&db, &tx, "rk-reenc", false)
+            .await
+            .unwrap());
+        assert_eq!(
+            tx.raw_uploaded.lock().unwrap().get("rk-reenc").unwrap(),
+            &clean_png
+        );
+
+        // Interrupted-apply recovery with transcoded bytes and changed thumb_path also succeeds.
+        let signals = OverlaySignals::from_item_and_mediainfo(&item, None);
+        let rendered = compositor
+            .render_poster(clean_png.clone(), signals.clone(), style.clone())
+            .await
+            .unwrap();
+        let transcoded = reencode_jpeg(&rendered);
+        let visual_sig = compute_poster_visual_sig(&rendered).unwrap();
+        let orig_rel = OverlayOriginalsStore::sanitized_rel_path("rk-reenc", "image/png");
+        let orig_sha = sha256_hex(&clean_png);
+        let applied_hash = compute_applied_overlay_hash(&orig_sha, &signals, &style, None);
+        let rk_key = format!(
+            "kometa.overlay.receipt.{}",
+            hex::encode(Sha256::digest(b"rk-reenc"))
+        );
+        upsert_overlay_state_and_receipt_claimed(
+            &db,
+            None,
+            &KometaOverlayStateRow {
+                plex_item_rating_key: "rk-reenc".into(),
+                plex_section_key: "1".into(),
+                catalog_item_id: Some("cat-reenc".into()),
+                original_rel_path: orig_rel,
+                original_sha256: orig_sha.clone(),
+                original_plex_thumb_path: Some("/library/metadata/rk-reenc/thumb/orig".into()),
+                applied_hash: None,
+                applied_badges: vec![],
+                applied_plex_thumb_path: None,
+                applied_at: None,
+                last_error: None,
+                updated_at: Utc::now(),
+            },
+            Some((
+                &rk_key,
+                &json!({
+                    "status": "pending",
+                    "original_sha256": orig_sha,
+                    "pending_applied_hash": applied_hash,
+                    "pending_poster_sha256": sha256_hex(&rendered),
+                    "pending_visual_sig": visual_sig,
+                    "applied_badges": ["IMDb 8.5"],
+                }),
+            )),
+        )
+        .await
+        .unwrap();
+        let mut pitem_post = pitem.clone();
+        pitem_post.thumb_path = Some("/library/metadata/rk-reenc/thumb/after-crash".into());
+        tx.posters.lock().unwrap().insert(
+            "/library/metadata/rk-reenc/thumb/after-crash".into(),
+            transcoded,
+        );
+        let recovered = compositor
+            .apply_overlay_for_item(&db, &tx, &pitem_post, &item, None, &style, false)
+            .await
+            .unwrap();
+        assert!(recovered.skipped_unchanged);
+        assert!(!recovered.uploaded);
+    }
+
+    #[tokio::test]
+    async fn as120_as121_cron_sunday_7_originals_hardening_watch_filter_and_readonly_get() {
+        // 1. CronSchedule accepts Sunday 7 and range 5-7.
+        let sun = CronSchedule::parse("0 3 * * 7").unwrap();
+        assert_eq!(sun.days_of_week, vec![0]);
+        let sun_dt = chrono::DateTime::parse_from_rfc3339("2026-12-20T03:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc); // Sunday
+        assert!(sun.matches(sun_dt));
+        let range = CronSchedule::parse("0 3 * * 5-7").unwrap();
+        assert_eq!(range.days_of_week, vec![0, 5, 6]);
+
+        // 2. OverlayOriginalsStore collision safety, path validation, symlink rejection, stale tmp cleanup.
+        let dir = tempdir().unwrap();
+        let store = OverlayOriginalsStore::new(dir.path().join("orig"), 16).unwrap();
+        assert_ne!(
+            OverlayOriginalsStore::sanitized_rel_path("a/b", "image/jpeg"),
+            OverlayOriginalsStore::sanitized_rel_path("a_b", "image/jpeg")
+        );
+        assert!(store.resolve_path("..").is_err());
+        assert!(store.resolve_path(".").is_err());
+        assert!(store.resolve_path("a\0b.png").is_err());
+
+        #[cfg(unix)]
+        {
+            let secret = dir.path().join("secret.txt");
+            std::fs::write(&secret, b"secret").unwrap();
+            let link = store.dir().join("sym.png");
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            assert!(store.read("sym.png").is_err());
+        }
+
+        // 3. load_local_watch_stats filters out restricted kinds.
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let pub_m = make_item("m-pub", MediaKind::Movie, "Public", Some(2024), json!({}));
+        db.upsert_catalog_item(&pub_m).await.unwrap();
+        db.insert_watch_event(&monarr_core::WatchTelemetryEvent {
+            id: "w-pub".into(),
+            catalog_item_id: "m-pub".into(),
+            media_file_id: "mf".into(),
+            profile_name: "u".into(),
+            position_secs: 10.0,
+            duration_secs: 100.0,
+            completed: true,
+            watched_at: now,
+        })
+        .await
+        .unwrap();
+        let now_str = now.to_rfc3339();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO catalog_items (
+                    id, kind, title, year, external_id, monitored, quality_profile,
+                    root_path, status, metadata_json, created_at, updated_at
+                 ) VALUES ('m-adult', 'adult', 'Restricted', 2024, NULL, 1, 'default', '/tmp', 'available', '{}', ?1, ?1)",
+                monarr_db::rusqlite::params![now_str],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO watch_events (
+                    id, catalog_item_id, media_file_id, profile_name,
+                    position_secs, duration_secs, completed, watched_at
+                 ) VALUES ('w-adult', 'm-adult', 'mf', 'u', 10.0, 100.0, 1, ?1)",
+                monarr_db::rusqlite::params![now_str],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let stats = load_local_watch_stats(&db, Some(30), 10).await.unwrap();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].catalog_item_id, "m-pub");
+
+        // 4. evaluate_collections is strictly read-only (zero KV writes even when dry_run = false).
+        let cfg = CollectionsModuleConfig {
+            dry_run: false,
+            ..Default::default()
+        };
+        let engine = CollectionsEngine::new(cfg, db.clone());
+        let _ = engine.evaluate_collections(None).await.unwrap();
+        assert!(db.get_kv("kometa_collections").await.unwrap().is_none());
+
+        // 5. plex_http_client_for_url never returns no_proxy(); LAN -> no_redirect_lan_safe(), public -> public_no_redirect().
+        assert!(std::ptr::eq(
+            engine.plex_http_client_for_url("http://192.168.1.50:32400"),
+            engine.http_pool().no_redirect_lan_safe()
+        ));
+        assert!(std::ptr::eq(
+            engine.plex_http_client_for_url("https://plex.example.com:32400"),
+            engine.http_pool().public_no_redirect()
+        ));
+    }
+
+    #[tokio::test]
+    async fn as121_delete_below_minimum_deletes_owned_collection_under_min_items() {
+        struct DeleteSpyTransport {
+            collections: Mutex<Vec<TransportCollectionInfo>>,
+            members: Mutex<HashMap<String, Vec<String>>>,
+            deleted: Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl PlexCollectionTransport for DeleteSpyTransport {
+            async fn machine_id(&self) -> Result<String> {
+                Ok("mid-del".into())
+            }
+            async fn list_sections(&self) -> Result<Vec<TransportSectionInfo>> {
+                Ok(vec![])
+            }
+            async fn list_collections(&self, _: &str) -> Result<Vec<TransportCollectionInfo>> {
+                Ok(self.collections.lock().unwrap().clone())
+            }
+            async fn collection_items(&self, _: &str) -> Result<Vec<String>> {
+                Ok(self
+                    .members
+                    .lock()
+                    .unwrap()
+                    .get("col-min")
+                    .cloned()
+                    .unwrap_or_default())
+            }
+            async fn create_collection(
+                &self,
+                _: &str,
+                _: &str,
+                _: u8,
+                _: &str,
+                _: &[String],
+            ) -> Result<TransportCollectionInfo> {
+                Err(MonarrError::Internal("unused".into()))
+            }
+            async fn add_items_to_collection(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[String],
+            ) -> Result<usize> {
+                Ok(0)
+            }
+            async fn remove_item_from_collection(&self, _: &str, _: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_collection(&self, col_rk: &str) -> Result<()> {
+                self.deleted.lock().unwrap().push(col_rk.to_string());
+                Ok(())
+            }
+            async fn update_collection_metadata(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: Option<&str>,
+                _: Option<i32>,
+                _: Option<i32>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn sync_collection_labels(&self, _: &str, _: &str, _: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn fetch_overlay_source_poster(
+                &self,
+                _: &str,
+                _: u32,
+                _: u32,
+            ) -> Result<(Vec<u8>, String)> {
+                Err(MonarrError::NotFound("unused".into()))
+            }
+            async fn upload_poster(&self, _: &str, _: Vec<u8>, _: &str) -> Result<Option<String>> {
+                Ok(None)
+            }
+            fn should_defer_maintenance(&self) -> Option<String> {
+                None
+            }
+        }
+
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let rule = KometaRuleRow {
+            id: "r-min".into(),
+            name: "Min 3".into(),
+            rule_kind: "collection".into(),
+            media_kind: "movie".into(),
+            enabled: true,
+            priority: 1,
+            plex_section_keys: vec!["1".into()],
+            include_channel_feeds: false,
+            builder_type: "smart_filter".into(),
+            builder_config_json: json!({ "all_items": true }),
+            presentation_json: json!({ "sync_mode": "sync", "minimum_items": 3, "delete_if_empty": true }),
+            overlay_style_json: json!({}),
+            schedule_cron: None,
+            source_yaml_hash: None,
+            created_at: now,
+            updated_at: now,
+        };
+        upsert_kometa_rule(&db, &rule).await.unwrap();
+        let scope = json!(["mid-del", "1", "col-min", "r-min", "Min 3"]);
+        let key = format!(
+            "kometa.ownership.{}",
+            hex::encode(Sha256::digest(scope.to_string()))
+        );
+        replace_owned_members(
+            &db,
+            "r-min",
+            "Min 3",
+            "1",
+            &[
+                KometaCollectionMemberRow {
+                    rule_id: "r-min".into(),
+                    collection_name: "Min 3".into(),
+                    plex_section_key: "1".into(),
+                    plex_collection_rating_key: Some("col-min".into()),
+                    plex_item_rating_key: "rk-a".into(),
+                    catalog_item_id: Some("c-a".into()),
+                    match_source: "exact_guid".into(),
+                    synced_at: now,
+                },
+                KometaCollectionMemberRow {
+                    rule_id: "r-min".into(),
+                    collection_name: "Min 3".into(),
+                    plex_section_key: "1".into(),
+                    plex_collection_rating_key: Some("col-min".into()),
+                    plex_item_rating_key: "rk-b".into(),
+                    catalog_item_id: Some("c-b".into()),
+                    match_source: "exact_guid".into(),
+                    synced_at: now,
+                },
+            ],
+            Some((key, json!({ "created": true, "members": ["rk-a", "rk-b"] }))),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let tx = DeleteSpyTransport {
+            collections: Mutex::new(vec![TransportCollectionInfo {
+                rating_key: "col-min".into(),
+                title: "Min 3".into(),
+                section_key: "1".into(),
+                child_count: 2,
+                smart: false,
+            }]),
+            members: Mutex::new(HashMap::from([(
+                "col-min".into(),
+                vec!["rk-a".into(), "rk-b".into()],
+            )])),
+            deleted: Mutex::new(vec![]),
+        };
+        let pres = CollectionPresentationConfig {
+            sync_mode: "sync".into(),
+            minimum_items: 3,
+            delete_if_empty: true,
+            ..Default::default()
+        };
+        // Only 1 desired item (< minimum_items 3) -> deletes owned collection cleanly.
+        let diff = reconcile_collection_with_plex(
+            &db,
+            &tx,
+            &rule,
+            "Min 3",
+            "1",
+            1,
+            &[PlexMatchedItem {
+                rating_key: "rk-a".into(),
+                section_key: "1".into(),
+                item_type: "movie".into(),
+                catalog_item_id: "c-a".into(),
+                thumb_path: None,
+                match_source: "exact_guid".into(),
+            }],
+            &[],
+            &pres,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(diff.deleted);
+        assert!(diff.to_add.is_empty());
+        assert!(diff.to_remove.is_empty());
+        assert_eq!(*tx.deleted.lock().unwrap(), vec!["col-min".to_string()]);
     }
 }

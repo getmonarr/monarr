@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use uuid::Uuid;
 
 const GRANT_LOCK_STRIPES: usize = 256;
+const CLAIM_LEASE_SECS: i64 = 300;
 static GRANT_SLOT_LOCKS: OnceLock<Box<[tokio::sync::Mutex<()>]>> = OnceLock::new();
 
 fn grant_slot_lock(spec: &InviteGrantSpec) -> &'static tokio::sync::Mutex<()> {
@@ -111,6 +112,7 @@ struct GrantRow {
     user_id: String,
     expires_at: DateTime<Utc>,
     state: InviteGrantState,
+    updated_at: DateTime<Utc>,
 }
 
 enum InitOutcome {
@@ -234,11 +236,27 @@ impl AuthService {
                     .await?;
                 Ok(InviteGrantState::Owned)
             }
-            MembershipObservation::Absent
-            | MembershipObservation::Other
-            | MembershipObservation::Unknown => Err(MonarrError::Policy(
-                "claimed grant readback not owned; holding without blind retry".into(),
-            )),
+            MembershipObservation::Absent => {
+                let lease_expired = (Utc::now() - row.updated_at).num_seconds() >= CLAIM_LEASE_SECS;
+                if lease_expired {
+                    self.cas_state(
+                        &row.id,
+                        InviteGrantState::Claimed,
+                        InviteGrantState::Pending,
+                    )
+                    .await?;
+                    Box::pin(self.reconcile_pending(spec, row, transport)).await
+                } else {
+                    Err(MonarrError::Policy(
+                        "claimed grant readback not owned; holding without blind retry".into(),
+                    ))
+                }
+            }
+            MembershipObservation::Other | MembershipObservation::Unknown => {
+                Err(MonarrError::Policy(
+                    "claimed grant readback not owned; holding without blind retry".into(),
+                ))
+            }
         }
     }
 
@@ -258,10 +276,26 @@ impl AuthService {
             InviteGrantState::Claimed => {
                 let obs = transport.observe(spec, &row.id).await?;
                 match obs {
-                    MembershipObservation::Absent => Err(MonarrError::Policy(
-                        "claimed grant readback is absent during revocation; may still be in flight, holding"
-                            .into(),
-                    )),
+                    MembershipObservation::Absent => {
+                        let lease_expired =
+                            (Utc::now() - row.updated_at).num_seconds() >= CLAIM_LEASE_SECS;
+                        if lease_expired {
+                            // Claim lease expired and remote membership is absent:
+                            // converge to Revoked so the active-scope unique index cannot deadlock.
+                            self.cas_state(
+                                &row.id,
+                                InviteGrantState::Claimed,
+                                InviteGrantState::Revoked,
+                            )
+                            .await?;
+                            Ok(InviteGrantState::Revoked)
+                        } else {
+                            Err(MonarrError::Policy(
+                                "claimed grant readback is absent during revocation; may still be in flight, holding"
+                                    .into(),
+                            ))
+                        }
+                    }
                     MembershipObservation::Owned => {
                         self.cas_state(
                             &row.id,
@@ -445,6 +479,7 @@ impl AuthService {
                     user_id: spec.user_id,
                     expires_at: spec.expires_at,
                     state: InviteGrantState::Pending,
+                    updated_at: now,
                 };
                 tx.commit()
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -629,7 +664,7 @@ fn parse_utc_rfc3339(raw: &str) -> Result<DateTime<Utc>> {
 fn query_grant_row(conn: &Connection, spec: &InviteGrantSpec) -> Result<Option<GrantRow>> {
     let row = conn
         .query_row(
-            "SELECT id, invite_id, user_id, expires_at, state
+            "SELECT id, invite_id, user_id, expires_at, state, updated_at
              FROM invitation_grants
              WHERE redemption_id = ?1 AND server_id = ?2 AND remote_user_id = ?3 AND library_id = ?4",
             params![
@@ -645,6 +680,7 @@ fn query_grant_row(conn: &Connection, spec: &InviteGrantSpec) -> Result<Option<G
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
                 ))
             },
         )
@@ -652,21 +688,22 @@ fn query_grant_row(conn: &Connection, spec: &InviteGrantSpec) -> Result<Option<G
         .map_err(|e| MonarrError::Database(e.to_string()))?;
 
     match row {
-        Some((id, invite_id, user_id, expires_at_s, state_s)) => Ok(Some(GrantRow {
+        Some((id, invite_id, user_id, expires_at_s, state_s, updated_at_s)) => Ok(Some(GrantRow {
             id,
             invite_id,
             user_id,
             expires_at: parse_utc_rfc3339(&expires_at_s)?,
             state: InviteGrantState::parse(&state_s)?,
+            updated_at: parse_utc_rfc3339(&updated_at_s)?,
         })),
         None => Ok(None),
     }
 }
 
 fn query_grant_row_by_id(conn: &Connection, id: &str) -> Result<GrantRow> {
-    let (invite_id, user_id, expires_at_s, state_s) = conn
+    let (invite_id, user_id, expires_at_s, state_s, updated_at_s) = conn
         .query_row(
-            "SELECT invite_id, user_id, expires_at, state
+            "SELECT invite_id, user_id, expires_at, state, updated_at
              FROM invitation_grants
              WHERE id = ?1",
             params![id],
@@ -676,6 +713,7 @@ fn query_grant_row_by_id(conn: &Connection, id: &str) -> Result<GrantRow> {
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
                 ))
             },
         )
@@ -687,6 +725,7 @@ fn query_grant_row_by_id(conn: &Connection, id: &str) -> Result<GrantRow> {
         user_id,
         expires_at: parse_utc_rfc3339(&expires_at_s)?,
         state: InviteGrantState::parse(&state_s)?,
+        updated_at: parse_utc_rfc3339(&updated_at_s)?,
     })
 }
 

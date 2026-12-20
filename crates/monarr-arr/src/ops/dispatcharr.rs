@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
-use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct M3uChannelEntry {
@@ -48,7 +47,7 @@ impl LiveTvEngine {
     pub async fn upsert_channel(&self, ch: LiveChannelSpec) -> Result<Vec<LiveChannelSpec>> {
         if !is_valid_http_stream_url(&ch.source_url) {
             return Err(MonarrError::Policy(
-                "live channel source_url must be a valid http/https stream URL without unsafe schemes, credentials, or metadata targets".into(),
+                "live channel source_url must be a valid http/https stream URL without unsafe schemes, credentials, loopback, NAT64/6to4, or metadata targets".into(),
             ));
         }
         if contains_control_chars(&ch.id)
@@ -59,13 +58,40 @@ impl LiveTvEngine {
                 "live channel metadata cannot contain control characters or line breaks".into(),
             ));
         }
-        let mut list = self.list_channels().await?;
-        list.retain(|existing| existing.id != ch.id);
-        list.push(ch);
-        list.sort_by_key(|c| c.number);
-        let val = serde_json::to_value(&list).map_err(|e| MonarrError::Internal(e.to_string()))?;
-        self.db.set_kv("livetv_channels", &val).await?;
-        Ok(list)
+        let now_s = Utc::now().to_rfc3339();
+        self.db
+            .with_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(monarr_db::rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let raw: Option<String> = monarr_db::rusqlite::OptionalExtension::optional(
+                    tx.query_row(
+                        "SELECT value_json FROM kv_settings WHERE key = 'livetv_channels'",
+                        [],
+                        |r| r.get(0),
+                    ),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut list: Vec<LiveChannelSpec> = raw
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                list.retain(|existing| existing.id != ch.id);
+                list.push(ch);
+                list.sort_by_key(|c| c.number);
+                let serialized = serde_json::to_string(&list)
+                    .map_err(|e| MonarrError::Internal(e.to_string()))?;
+                tx.execute(
+                    "INSERT INTO kv_settings (key, value_json, updated_at)
+                     VALUES ('livetv_channels', ?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                    monarr_db::rusqlite::params![serialized, now_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(list)
+            })
+            .await
     }
 
     pub async fn generate_m3u(&self) -> Result<String> {
@@ -290,37 +316,30 @@ fn sanitize_m3u_display(s: &str) -> String {
         .to_string()
 }
 
-fn is_blocked_metadata_host(host: &str) -> bool {
-    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
-    ) {
-        return true;
-    }
-    let ip_str = lower.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_link_local()
-                    || v4 == std::net::Ipv4Addr::new(100, 100, 100, 200)
-                    || v4.is_unspecified()
+fn is_blocked_stream_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_link_local()
+                || v4 == std::net::Ipv4Addr::new(100, 100, 100, 200)
+                || v4.is_unspecified()
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_stream_ip(std::net::IpAddr::V4(mapped));
             }
-            std::net::IpAddr::V6(v6) => {
-                if let Some(mapped) = v6.to_ipv4_mapped() {
-                    return mapped.is_link_local()
-                        || mapped == std::net::Ipv4Addr::new(100, 100, 100, 200)
-                        || mapped.is_unspecified();
-                }
-                let segs = v6.segments();
-                // fe80::/10 link-local or AWS IPv6 IMDS fd00:ec2::254
-                (segs[0] & 0xffc0) == 0xfe80
-                    || (segs[0] == 0xfd00 && segs[1] == 0x0ec2 && segs[7] == 0x0254)
-                    || v6.is_unspecified()
-            }
-        };
+            let segs = v6.segments();
+            // Reject loopback, unspecified, link-local (fe80::/10), AWS IMDS (fd00:ec2::254),
+            // NAT64 (64:ff9b::/96 & 64:ff9b:1::/48), 6to4 (2002::/16), and Teredo (2001:0::/32).
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] == 0xfd00 && segs[1] == 0x0ec2 && segs[7] == 0x0254)
+                || (segs[0] == 0x0064 && segs[1] == 0xff9b)
+                || segs[0] == 0x2002
+                || (segs[0] == 0x2001 && segs[1] == 0x0000)
+        }
     }
-    false
 }
 
 fn is_valid_http_stream_url(raw: &str) -> bool {
@@ -328,19 +347,29 @@ fn is_valid_http_stream_url(raw: &str) -> bool {
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
-    let Ok(url) = Url::parse(trimmed) else {
+    let Ok(url) = monarr_kernel::http::validate_http_url_with_policy(
+        trimmed,
+        monarr_kernel::http::IpScopePolicy::AllowPrivateButBlockMetadata,
+    ) else {
         return false;
     };
-    if !matches!(url.scheme(), "http" | "https") {
-        return false;
-    }
     if !url.username().is_empty() || url.password().is_some() || url.port() == Some(0) {
         return false;
     }
     let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
         return false;
     };
-    !is_blocked_metadata_host(host)
+    let clean = host.trim_matches(['[', ']']).trim_end_matches('.');
+    if clean.eq_ignore_ascii_case("localhost") || clean.to_ascii_lowercase().ends_with(".localhost")
+    {
+        return false;
+    }
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        if is_blocked_stream_ip(ip) {
+            return false;
+        }
+    }
+    true
 }
 
 fn unescape_attr(s: &str) -> String {
@@ -514,5 +543,53 @@ https://cdn.example.com/live/index.m3u8
         assert!(!xmltv.contains("&amp;quot;"));
         let m3u = engine.generate_m3u().await.unwrap();
         assert!(m3u.contains("tvg-id=\"id&amp;&quot;1&quot;\""));
+    }
+
+    #[tokio::test]
+    async fn as64_blocks_loopback_nat64_6to4_and_serializes_concurrent_upserts() {
+        let db = Database::open_in_memory().unwrap();
+        let engine = LiveTvEngine::new(LiveTvModuleConfig::default(), db);
+        for bad in [
+            "http://127.0.0.1:8080/stream.m3u8",
+            "http://[::1]:8080/stream.m3u8",
+            "http://[64:ff9b::169.254.169.254]/latest/meta-data",
+            "http://[2002:a9fe:a9fe::]/latest/meta-data",
+            "http://localhost:8080/live",
+        ] {
+            let err = engine
+                .upsert_channel(LiveChannelSpec {
+                    id: "bad".into(),
+                    number: 1,
+                    name: "Bad".into(),
+                    source_url: bad.into(),
+                    epg_id: None,
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Policy(_)),
+                "expected Policy for {bad}"
+            );
+        }
+
+        let mut tasks = Vec::new();
+        for i in 0..10u32 {
+            let eng = engine.clone();
+            tasks.push(tokio::spawn(async move {
+                eng.upsert_channel(LiveChannelSpec {
+                    id: format!("ch-{i}"),
+                    number: i + 1,
+                    name: format!("Channel {i}"),
+                    source_url: format!("http://192.168.1.50:5004/ch/{i}"),
+                    epg_id: None,
+                })
+                .await
+                .unwrap();
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(engine.list_channels().await.unwrap().len(), 10);
     }
 }

@@ -966,9 +966,85 @@ fn re_absolute_template() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)\{absolute(?::[^}]*)?\}").expect("valid absolute regex"))
 }
 
+fn re_nested_tag_token() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(\{|\[)(edition|imdb|imdbid|tmdb|tmdbid|tvdb|tvdbid)-\{([^}]+)\}(\}|\])")
+            .expect("valid nested tag regex")
+    })
+}
+
+fn re_split_mediainfo_pair() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\{\[([^}\]]+)\}\{([^{}\]]+)\]\}").expect("valid split mediainfo pair regex")
+    })
+}
+
+fn re_bracket_token_suffix() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\{\[([^}\]]+)\]([A-Za-z0-9]+)\}").expect("valid bracket token suffix regex")
+    })
+}
+
 fn render_template(template: &str, tokens: &HashMap<&str, String>) -> String {
     // Pass 1: normalize Radarr double-brace edition syntax `{{edition-{Edition Tags}}}` cleanly
-    let normalized = template.replace("{{edition-{Edition Tags}}}", "{_edition_braced_}");
+    // plus TRaSH single-brace `{edition-{Edition Tags}}`, `{imdb-{ImdbId}}`, `{tmdb-{TmdbId}}`,
+    // `{tvdb-{TvdbId}}`, `[imdbid-{ImdbId}]`, `[tmdbid-{TmdbId}]`, `[tvdbid-{TvdbId}]`,
+    // split bracket pairs `{[AudioCodec}{ AudioChannels]}`, and `{[VideoBitDepth]bit}`.
+    let step1 = template.replace("{{edition-{Edition Tags}}}", "{_edition_braced_}");
+    let step2 = re_nested_tag_token()
+        .replace_all(&step1, |caps: &regex::Captures<'_>| {
+            let open = &caps[1];
+            let label = &caps[2];
+            let key = &caps[3];
+            let close = &caps[4];
+            if let Some(val) = lookup_token_case_insensitive(tokens, key).filter(|s| !s.is_empty())
+            {
+                format!("{open}{label}-{val}{close}")
+            } else {
+                String::new()
+            }
+        })
+        .into_owned();
+    let step3 = re_split_mediainfo_pair()
+        .replace_all(&step2, |caps: &regex::Captures<'_>| {
+            let k1 = caps[1].trim();
+            let raw_k2 = &caps[2];
+            let sep = if raw_k2.starts_with(char::is_whitespace) {
+                " "
+            } else {
+                ""
+            };
+            let k2 = raw_k2.trim();
+            let v1 = lookup_token_case_insensitive(tokens, k1)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let v2 = lookup_token_case_insensitive(tokens, k2)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            match (v1, v2) {
+                (Some(a), Some(b)) => format!("[{a}{sep}{b}]"),
+                (Some(a), None) => format!("[{a}]"),
+                (None, Some(b)) => format!("[{b}]"),
+                (None, None) => String::new(),
+            }
+        })
+        .into_owned();
+    let normalized = re_bracket_token_suffix()
+        .replace_all(&step3, |caps: &regex::Captures<'_>| {
+            let key = caps[1].trim();
+            let suffix = &caps[2];
+            if let Some(val) =
+                lookup_token_case_insensitive(tokens, key).filter(|s| !s.trim().is_empty())
+            {
+                format!("[{}{suffix}]", val.trim())
+            } else {
+                String::new()
+            }
+        })
+        .into_owned();
     let mut out = String::with_capacity(normalized.len() + 32);
     let mut last = 0usize;
     for cap in re_token().captures_iter(&normalized) {
@@ -1255,10 +1331,18 @@ pub fn build_sonarr_episode_path_with_mediainfo(
         )
     };
     let safe_ext = sanitize_extension(ext, "mkv");
-    let safe_name = if rendered_name.is_empty() {
-        "_"
-    } else {
+    let fallback_stem = clean_filename_segment(
+        &original_filename_stem(&ctx.original_filename, ext),
+        cfg.replace_illegal_characters,
+        cfg.colon_replacement_format,
+        &cfg.custom_colon_replacement_format,
+    );
+    let safe_name = if !rendered_name.is_empty() {
         rendered_name.as_str()
+    } else if !fallback_stem.is_empty() {
+        fallback_stem.as_str()
+    } else {
+        "Unknown"
     };
     let leaf = format!("{safe_name}.{safe_ext}");
     let series_dir = if series_folder.is_empty() {
@@ -1379,10 +1463,18 @@ pub fn build_radarr_movie_path_with_mediainfo(
         )
     };
     let safe_ext = sanitize_extension(ext, "mkv");
-    let safe_stem = if file_stem.is_empty() {
-        "_"
-    } else {
+    let fallback_stem = clean_filename_segment(
+        &original_filename_stem(&ctx.original_filename, ext),
+        cfg.replace_illegal_characters,
+        cfg.colon_replacement_format,
+        &cfg.custom_colon_replacement_format,
+    );
+    let safe_stem = if !file_stem.is_empty() {
         file_stem.as_str()
+    } else if !fallback_stem.is_empty() {
+        fallback_stem.as_str()
+    } else {
+        "Unknown"
     };
     let leaf = format!("{safe_stem}.{safe_ext}");
     let parent = if folder.is_empty() {

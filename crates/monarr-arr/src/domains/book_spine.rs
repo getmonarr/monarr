@@ -297,6 +297,7 @@ pub fn validate_epub_spine_with_limits(
 
     let mut total_bytes: usize = 0;
     let mut member_map: HashMap<&str, &[u8]> = HashMap::with_capacity(members.len());
+    let mut seen_folded: HashSet<String> = HashSet::with_capacity(members.len());
     for member in members {
         validate_normalized_member_path(member.path, limits.max_path_bytes)?;
         total_bytes = total_bytes
@@ -308,7 +309,9 @@ pub fn validate_epub_spine_with_limits(
                 limits.max_total_bytes
             )));
         }
-        if member_map.insert(member.path, member.bytes).is_some() {
+        if !seen_folded.insert(member.path.to_ascii_lowercase())
+            || member_map.insert(member.path, member.bytes).is_some()
+        {
             return Err(EpubValidationError::DuplicateMemberPath(
                 member.path.to_string(),
             ));
@@ -401,12 +404,16 @@ fn capture_rootfile_attr(
             EpubValidationError::CorruptXml(format!("container.xml attribute error: {err}"))
         })?;
         let key = local_tag_name(attr.key.as_ref());
-        let val = std::str::from_utf8(attr.value.as_ref()).map_err(|_| {
-            EpubValidationError::CorruptXml("container.xml attribute is not valid UTF-8".into())
-        })?;
+        let val = attr
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+            .map_err(|err| {
+                EpubValidationError::CorruptXml(format!(
+                    "container.xml attribute decode error: {err}"
+                ))
+            })?;
         match key.as_str() {
-            "full-path" => full_path = Some(val.to_string()),
-            "media-type" => media_type = Some(val.to_string()),
+            "full-path" => full_path = Some(val.into_owned()),
+            "media-type" => media_type = Some(val.into_owned()),
             _ => {}
         }
     }
@@ -583,12 +590,14 @@ fn record_manifest_item(
             EpubValidationError::CorruptXml(format!("opf <item> attribute error: {err}"))
         })?;
         let key = local_tag_name(attr.key.as_ref());
-        let val = std::str::from_utf8(attr.value.as_ref()).map_err(|_| {
-            EpubValidationError::CorruptXml("opf <item> attribute is not valid UTF-8".into())
-        })?;
+        let val = attr
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+            .map_err(|err| {
+                EpubValidationError::CorruptXml(format!("opf <item> attribute decode error: {err}"))
+            })?;
         match key.as_str() {
             "id" => id = Some(val.trim().to_string()),
-            "href" => href = Some(val.to_string()),
+            "href" => href = Some(val.into_owned()),
             "media-type" => media_type = Some(val.trim().to_string()),
             _ => {}
         }
@@ -990,8 +999,20 @@ where
                     )));
                 }
             }
-            Ok(XmlEvent::DocType(_)) => {
-                return Err(EpubValidationError::DtdNotAllowed(context.to_string()));
+            Ok(XmlEvent::DocType(ref e)) => {
+                // Allow parameterless standard EPUB 2.0.1 / XHTML / NCX DOCTYPE declarations
+                // without internal DTD subsets (`[...]` or `<!ENTITY`).
+                let raw = std::str::from_utf8(e.as_ref())
+                    .map_err(|_| EpubValidationError::DtdNotAllowed(context.to_string()))?;
+                let lower = raw.to_ascii_lowercase();
+                let is_safe_standard_doctype = !raw.contains('[')
+                    && !lower.contains("<!entity")
+                    && !lower.contains("<!element")
+                    && !lower.contains("<!attlist")
+                    && (lower.contains("-//w3c//dtd xhtml") || lower.contains("-//niso//dtd ncx"));
+                if !is_safe_standard_doctype {
+                    return Err(EpubValidationError::DtdNotAllowed(context.to_string()));
+                }
             }
             Ok(XmlEvent::GeneralRef(ref e)) => {
                 reject_unsafe_entity_ref(e, context)?;
@@ -1070,7 +1091,40 @@ fn reject_unsafe_entity_ref(
     let name = e.decode().map_err(|err| {
         EpubValidationError::CorruptXml(format!("{context} invalid entity ref: {err}"))
     })?;
-    if matches!(name.as_ref(), "lt" | "gt" | "amp" | "quot" | "apos") {
+    if matches!(
+        name.as_ref(),
+        "lt" | "gt"
+            | "amp"
+            | "quot"
+            | "apos"
+            | "nbsp"
+            | "ndash"
+            | "mdash"
+            | "lsquo"
+            | "rsquo"
+            | "ldquo"
+            | "rdquo"
+            | "hellip"
+            | "copy"
+            | "reg"
+            | "trade"
+            | "deg"
+            | "times"
+            | "divide"
+            | "plusmn"
+            | "sect"
+            | "para"
+            | "middot"
+            | "bull"
+            | "laquo"
+            | "raquo"
+            | "shy"
+            | "ensp"
+            | "emsp"
+            | "thinsp"
+            | "zwnj"
+            | "zwj"
+    ) {
         return Ok(());
     }
     Err(EpubValidationError::DtdNotAllowed(format!(

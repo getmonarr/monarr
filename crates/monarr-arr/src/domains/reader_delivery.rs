@@ -4,7 +4,7 @@
 //! user actions on construction.
 
 use async_trait::async_trait;
-use monarr_core::Result;
+use monarr_core::{MonarrError, Result};
 use monarr_db::{Database, ReaderDeliveryAction};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -300,10 +300,37 @@ impl<T: ReaderDeliveryTransport> ReaderDelivery<T> {
         target_digest: [u8; 32],
         revision: [u8; 32],
     ) -> Result<ReaderDeliveryOutcome> {
-        let readback = self
-            .transport
-            .readback(&request.target, &request.expectation)
-            .await?;
+        let mut last_err = None;
+        let mut readback = None;
+        for attempt in 0..3u32 {
+            match self
+                .transport
+                .readback(&request.target, &request.expectation)
+                .await
+            {
+                Ok(rb) => {
+                    readback = Some(rb);
+                    break;
+                }
+                Err(err @ MonarrError::NotFound(_)) if attempt < 2 => {
+                    // Async reader scans (Komga / Audiobookshelf) may briefly 404 right after POST .../scan.
+                    last_err = Some(err);
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        100 * u64::from(attempt + 1),
+                    ))
+                    .await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let readback = match readback {
+            Some(rb) => rb,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    MonarrError::NotFound("reader readback unavailable".into())
+                }))
+            }
+        };
         if !request
             .expectation
             .matches_readback(&readback.primary, readback.progress.as_ref())

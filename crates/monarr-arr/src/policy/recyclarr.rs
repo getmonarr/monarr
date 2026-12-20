@@ -11,7 +11,10 @@ use monarr_core::{
     PolicyBundleSpec, PolicySyncProvider, Result, ScheduledWriteGate,
 };
 use monarr_db::{Database, PolicySyncStateRow, QualityDefinitionRow};
-use monarr_kernel::http::{redact_error, HttpClientPool};
+use monarr_kernel::http::{
+    read_bounded_bytes, redact_error, send_with_ssrf_redirects_with_policy, HttpClientPool,
+    IpScopePolicy,
+};
 use monarr_kernel::SharedAdmissionController;
 use monarr_scoring::{
     apply_policy_sync_tx, builtin_trash_naming_json, builtin_trash_quality_definitions,
@@ -34,8 +37,6 @@ use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
-
-const TRASH_RAW_BASE: &str = "https://raw.githubusercontent.com/TRaSH-Guides/Guides/master";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct PolicySyncDiff {
@@ -254,12 +255,6 @@ impl PolicySyncEngine {
         kind: Option<MediaKind>,
     ) -> Result<monarr_core::ScheduledWritePermit> {
         monarr_core::ScheduledWritePermit::acquire(self.write_gate.as_deref(), action, kind).await
-    }
-
-    fn http_client(&self) -> &reqwest::Client {
-        self.override_http
-            .as_ref()
-            .unwrap_or_else(|| self.http_pool.standard())
     }
 
     fn trash_client(&self) -> TrashGuidesClient {
@@ -1043,9 +1038,11 @@ impl PolicySyncEngine {
             }
         }
 
-        if desired_profile_trash_ids
-            .iter()
-            .any(|tid| !fetched_trash_profiles.contains_key(tid))
+        let allow_builtin_profile_fallback = config.source_repo.eq_ignore_ascii_case("builtin");
+        if (!allow_builtin_profile_fallback
+            && desired_profile_trash_ids
+                .iter()
+                .any(|tid| !fetched_trash_profiles.contains_key(tid)))
             || (has_naming_keys(&config.naming_preset_json) && fetched_naming_val.is_none())
             || !diff.warnings.is_empty()
         {
@@ -1215,9 +1212,7 @@ impl PolicySyncEngine {
                     )));
                 }
             }
-            let mut next_profile = if let Some(prev) = existing {
-                prev.profile.clone()
-            } else if let Some(val) = qp_spec
+            let mut next_profile = if let Some(val) = qp_spec
                 .trash_id
                 .as_deref()
                 .and_then(|tid| fetched_trash_profiles.get(tid))
@@ -1229,6 +1224,8 @@ impl PolicySyncEngine {
                     qp_spec.score_set.as_deref(),
                 )
                 .map_err(|_| MonarrError::Parse("invalid upstream quality profile".into()))?
+            } else if let Some(prev) = existing {
+                prev.profile.clone()
             } else {
                 ArrQualityProfile::preset(&qp_spec.name, config.kind)
             };
@@ -1563,6 +1560,13 @@ impl PolicySyncEngine {
                         new_value: new_cfg.anime_episode_format.clone(),
                     });
                 }
+                if old_cfg.rename_episodes != new_cfg.rename_episodes {
+                    diff.naming_changes.push(NamingDiffItem {
+                        field: "rename_episodes".into(),
+                        old_value: old_cfg.rename_episodes.to_string(),
+                        new_value: new_cfg.rename_episodes.to_string(),
+                    });
+                }
                 diff.naming_preview = Some(new_cfg.preview_sample());
                 if !diff.naming_changes.is_empty() {
                     batch.upsert_naming_config = Some((
@@ -1749,6 +1753,7 @@ impl PolicySyncEngine {
     ) -> Result<Vec<TrashSyncReport>> {
         let configs = list_policy_sync_configs(&self.db, None).await?;
         let mut reports = Vec::new();
+        let mut errors = Vec::new();
         for cfg in configs.into_iter().filter(|c| c.enabled) {
             // Periodic and batch work cannot implicitly approve deletions.
             let preview = if cfg.delete_old_custom_formats {
@@ -1756,14 +1761,26 @@ impl PolicySyncEngine {
             } else {
                 dry_run
             };
-            let report = if scheduled {
+            let res = if scheduled {
                 self.sync_policy_config_scheduled(&cfg.id, preview, force_refresh, github_token)
-                    .await?
+                    .await
             } else {
                 self.sync_policy_config(&cfg.id, preview, force_refresh, github_token)
-                    .await?
+                    .await
             };
-            reports.push(report);
+            match res {
+                Ok(report) => reports.push(report),
+                Err(err) => {
+                    warn!(config_id = %cfg.id, error = %err, "policy sync config failed; continuing remaining configs");
+                    errors.push(format!("{}: {err}", cfg.id));
+                }
+            }
+        }
+        if reports.is_empty() && !errors.is_empty() {
+            return Err(MonarrError::Policy(format!(
+                "all enabled policy sync configs failed: {}",
+                errors.join("; ")
+            )));
         }
         Ok(reports)
     }
@@ -2011,7 +2028,7 @@ impl PolicySyncEngine {
                         "specifications": [{
                             "name": rule.name,
                             "implementation": "ReleaseTitleSpecification",
-                            "negate": rule.banned,
+                            "negate": false,
                             "required": rule.required,
                             "fields": { "value": rule.pattern }
                         }]
@@ -2335,30 +2352,63 @@ impl PolicySyncEngine {
         prev_etag: Option<&str>,
         allow_conditional: bool,
     ) -> Result<Option<UpstreamBundlePayload>> {
+        let allow_priv = self.upstream_base_url.is_some();
         let url = if let Some(ref base) = self.upstream_base_url {
             format!("{}/{}.json", base.trim_end_matches('/'), spec.id)
         } else if cfg.source_repo.starts_with("http://") || cfg.source_repo.starts_with("https://")
         {
             format!("{}/{}.json", cfg.source_repo.trim_end_matches('/'), spec.id)
-        } else if cfg.source_repo == "TRaSH-Guides" && spec.source == "TRaSH-Guides" {
-            format!("{TRASH_RAW_BASE}/metadata.json")
         } else {
             return Ok(None);
         };
 
-        let mut req = self.http_client().get(&url);
-        if allow_conditional {
-            if let Some(etag) = prev_etag.filter(|s| !s.is_empty()) {
+        let send_etag = if allow_conditional {
+            prev_etag.filter(|s| !s.is_empty()).map(ToOwned::to_owned)
+        } else {
+            None
+        };
+        let resp = if let Some(ref client) = self.override_http {
+            let mut req = client.get(&url);
+            if let Some(ref etag) = send_etag {
                 req = req.header(reqwest::header::IF_NONE_MATCH, etag);
             }
-        }
-        let resp = req.send().await.map_err(|e| {
-            MonarrError::Network(format!(
-                "upstream policy fetch failed for '{}': {}",
-                spec.id,
-                redact_error(&e.to_string())
-            ))
-        })?;
+            req.send().await.map_err(|e| {
+                MonarrError::Network(format!(
+                    "upstream policy fetch failed for '{}': {}",
+                    spec.id,
+                    redact_error(&e)
+                ))
+            })?
+        } else {
+            let policy = if allow_priv {
+                IpScopePolicy::AllowPrivateButBlockMetadata
+            } else {
+                IpScopePolicy::PublicOnly
+            };
+            send_with_ssrf_redirects_with_policy(
+                &self.http_pool,
+                reqwest::Method::GET,
+                &url,
+                policy,
+                false,
+                5,
+                |mut req, same_origin| {
+                    if same_origin {
+                        if let Some(ref etag) = send_etag {
+                            req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+                        }
+                    }
+                    req
+                },
+            )
+            .await
+            .map_err(|e| {
+                MonarrError::Network(format!(
+                    "upstream policy fetch failed for '{}': {e}",
+                    spec.id
+                ))
+            })?
+        };
         let etag = resp
             .headers()
             .get(reqwest::header::ETAG)
@@ -2380,7 +2430,15 @@ impl PolicySyncEngine {
                 spec.id
             )));
         }
-        let val: Value = resp.json().await.map_err(|e| {
+        let bytes = read_bounded_bytes(resp, crate::policy::trash_client::MAX_JSON_BODY_BYTES)
+            .await
+            .map_err(|e| {
+                MonarrError::Policy(format!(
+                    "upstream policy response for '{}' exceeded limit or failed: {e}",
+                    spec.id
+                ))
+            })?;
+        let val: Value = serde_json::from_slice(&bytes).map_err(|e| {
             MonarrError::Parse(format!(
                 "failed parsing upstream policy JSON for '{}': {e}",
                 spec.id
@@ -2490,29 +2548,46 @@ fn apply_yaml_qualities_to_profile(
     }
     if !new_items.is_empty() {
         // Recyclarr `quality_sort: top` (default) puts highest priority first in YAML;
-        // ArrQualityProfile orders lowest -> highest (unless bottom). Reverse if top/default and descending.
-        let sort_bottom = spec
-            .quality_sort
-            .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case("bottom"));
-        if !sort_bottom && new_items.len() >= 2 {
-            let first_res = new_items
-                .first()
-                .and_then(|it| it.quality.or_else(|| it.items.first().copied()))
-                .map(|q| q.resolution_px())
-                .unwrap_or(0);
-            let last_res = new_items
-                .last()
-                .and_then(|it| it.quality.or_else(|| it.items.first().copied()))
-                .map(|q| q.resolution_px())
-                .unwrap_or(0);
-            if first_res > last_res && last_res > 0 {
-                new_items.reverse();
+        // ArrQualityProfile orders lowest -> highest. Honor explicit `quality_sort`, and
+        // when omitted compare canonical ArrQuality rank (handles DVD/CAM/Unknown and
+        // same-resolution tiers like Remux-1080p > Bluray-1080p > WEB 1080p > HDTV-1080p).
+        if new_items.len() >= 2 {
+            match spec
+                .quality_sort
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("bottom") => {}
+                Some("top") => new_items.reverse(),
+                _ => {
+                    let first_rank = new_items
+                        .first()
+                        .and_then(|it| {
+                            it.quality.or_else(|| {
+                                it.items.iter().copied().max_by_key(|q| q.canonical_rank())
+                            })
+                        })
+                        .map(|q| q.canonical_rank())
+                        .unwrap_or(0);
+                    let last_rank = new_items
+                        .last()
+                        .and_then(|it| {
+                            it.quality.or_else(|| {
+                                it.items.iter().copied().max_by_key(|q| q.canonical_rank())
+                            })
+                        })
+                        .map(|q| q.canonical_rank())
+                        .unwrap_or(0);
+                    if first_rank > last_rank {
+                        new_items.reverse();
+                    }
+                }
             }
         }
-        if profile.items.len() != new_items.len() {
+        if profile.items != new_items {
             changes.push(format!(
-                "items: {} -> {} entries",
+                "items: {} -> {} entries (updated order/settings)",
                 profile.items.len(),
                 new_items.len()
             ));
@@ -4156,5 +4231,91 @@ radarr:
             .is_empty());
 
         srv.abort();
+    }
+
+    #[test]
+    fn as01_apply_yaml_qualities_handles_same_res_and_dvd_and_bottom_sort() {
+        let mut prof = ArrQualityProfile::preset("Test", MediaKind::Movie);
+        let spec_top = ParsedQualityProfileSpec {
+            trash_id: None,
+            name: "SameRes".into(),
+            score_set: None,
+            min_format_score: None,
+            min_upgrade_format_score: None,
+            reset_unmatched_scores: None,
+            upgrade: None,
+            quality_sort: None,
+            qualities: vec![
+                crate::policy::yaml_import::ParsedQualityEntry {
+                    name: "Remux-1080p".into(),
+                    enabled: Some(true),
+                    qualities: vec![],
+                },
+                crate::policy::yaml_import::ParsedQualityEntry {
+                    name: "Bluray-1080p".into(),
+                    enabled: Some(true),
+                    qualities: vec![],
+                },
+                crate::policy::yaml_import::ParsedQualityEntry {
+                    name: "WEBDL-1080p".into(),
+                    enabled: Some(true),
+                    qualities: vec![],
+                },
+                crate::policy::yaml_import::ParsedQualityEntry {
+                    name: "DVD".into(),
+                    enabled: Some(false),
+                    qualities: vec![],
+                },
+            ],
+        };
+        let mut changes = Vec::new();
+        apply_yaml_qualities_to_profile(&mut prof, &spec_top, MediaKind::Movie, &mut changes);
+        assert!(
+            prof.get_index(ArrQuality::Remux1080p, false).index
+                > prof.get_index(ArrQuality::Webdl1080p, false).index
+        );
+        assert!(
+            prof.get_index(ArrQuality::Remux1080p, false).index
+                > prof.get_index(ArrQuality::Dvd, false).index
+        );
+
+        let mut spec_bottom = spec_top;
+        spec_bottom.quality_sort = Some("bottom".into());
+        spec_bottom.qualities.reverse();
+        apply_yaml_qualities_to_profile(&mut prof, &spec_bottom, MediaKind::Movie, &mut changes);
+        assert!(
+            prof.get_index(ArrQuality::Remux1080p, false).index
+                > prof.get_index(ArrQuality::Dvd, false).index
+        );
+    }
+
+    #[tokio::test]
+    async fn as02_sync_bundle_does_not_negate_banned_negative_score_cfs() {
+        let db = Database::open_in_memory().unwrap();
+        let engine = PolicySyncEngine::new(
+            PolicySyncModuleConfig::default(),
+            db.clone(),
+            EventBus::default(),
+        );
+        let _preview = engine
+            .sync_bundle("trash-uhd-remux", Some(true))
+            .await
+            .unwrap();
+        let report = engine
+            .sync_bundle("trash-uhd-remux", Some(false))
+            .await
+            .unwrap();
+        assert!(!report.dry_run);
+        let cfs = list_canonical_custom_formats(&db, Some(MediaKind::Movie))
+            .await
+            .unwrap();
+        let cam_ban = cfs
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case("CAM/TS Ban"))
+            .expect("CAM/TS Ban CF synced");
+        assert!(
+            cam_ban.specifications.iter().all(|s| !s.negate),
+            "banned negative-score CF must use negate: false"
+        );
     }
 }

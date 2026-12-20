@@ -1397,11 +1397,8 @@ impl AuthService {
         let Some((user, Some(pw_hash))) = found else {
             return Err(MonarrError::Policy("invalid username or password".into()));
         };
-        if !user.enabled {
-            return Err(MonarrError::Policy("user account is disabled".into()));
-        }
         let ok = self.hasher.verify_password(password, &pw_hash).await?;
-        if !ok {
+        if !ok || !user.enabled {
             return Err(MonarrError::Policy("invalid username or password".into()));
         }
 

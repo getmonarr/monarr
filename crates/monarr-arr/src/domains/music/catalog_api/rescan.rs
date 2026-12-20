@@ -13,6 +13,17 @@ const MAX_SIDECAR_TEXT_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SIDECAR_FILES: usize = 5_000;
 
 fn sidecar_size_cap(path: &Path) -> Option<u64> {
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)?;
+    if matches!(
+        file_name.as_str(),
+        ".ds_store" | "thumbs.db" | "desktop.ini" | "._."
+    ) || file_name.starts_with("._")
+    {
+        return Some(MAX_SIDECAR_TEXT_BYTES);
+    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -27,12 +38,36 @@ fn sidecar_size_cap(path: &Path) -> Option<u64> {
     }
 
     match ext.as_str() {
-        "lrc" | "cue" | "log" | "nfo" => Some(MAX_SIDECAR_TEXT_BYTES),
-        "jpg" | "jpeg" | "png" | "webp" => match stem.as_str() {
-            "cover" | "folder" | "front" | "back" | "albumart" | "artist" | "fanart" | "banner"
-            | "thumb" | "disc" => Some(MAX_SIDECAR_ART_BYTES),
-            _ => None,
-        },
+        "lrc" | "cue" | "log" | "nfo" | "m3u" | "m3u8" | "sfv" | "md5" | "sha1" | "sha256"
+        | "txt" | "accurip" => Some(MAX_SIDECAR_TEXT_BYTES),
+        "pdf" => Some(MAX_SIDECAR_ART_BYTES),
+        "jpg" | "jpeg" | "png" | "webp" => {
+            if matches!(
+                stem.as_str(),
+                "cover"
+                    | "folder"
+                    | "front"
+                    | "back"
+                    | "albumart"
+                    | "artist"
+                    | "fanart"
+                    | "banner"
+                    | "thumb"
+                    | "disc"
+                    | "booklet"
+                    | "inlay"
+            ) || stem.starts_with("cover-")
+                || stem.starts_with("cover_")
+                || stem.starts_with("front-")
+                || stem.starts_with("back-")
+                || stem.starts_with("disc")
+                || stem.starts_with("cd")
+            {
+                Some(MAX_SIDECAR_ART_BYTES)
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }

@@ -203,22 +203,30 @@ fn is_external_account_revoked_tx(
     conn: &monarr_db::rusqlite::Connection,
     user_id: &str,
 ) -> Result<bool> {
-    let row: Option<(i64, String, bool)> = conn
+    let row: Option<(i64, String, bool, Option<String>)> = conn
         .query_row(
-            "SELECT enabled, COALESCE(auth_provider, 'local'), password_hash IS NOT NULL
+            "SELECT enabled, COALESCE(auth_provider, 'local'), password_hash IS NOT NULL, plex_user_id
              FROM users WHERE id = ?1",
             params![user_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
         .map_err(db_error)?;
-    let Some((enabled, auth_provider, has_password)) = row else {
+    let Some((enabled, auth_provider, has_password, plex_user_id)) = row else {
         return Ok(true);
     };
     if enabled != 1 {
         return Ok(true);
     }
     if !has_password && !auth_provider.eq_ignore_ascii_case("local") {
+        let has_native_plex = (auth_provider.eq_ignore_ascii_case("plex")
+            || auth_provider.eq_ignore_ascii_case("both"))
+            && plex_user_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        if has_native_plex {
+            return Ok(false);
+        }
         let ext_key = format!("seerr.user_ext_ids.v1.{user_id}");
         let raw_ext: Option<String> = conn
             .query_row(
@@ -349,19 +357,25 @@ fn evaluate_channel_for_recipient(
         return RecipientChannelCheck::SuppressedOptOut("global_opt_out");
     }
 
-    let avail_flag = prefs
-        .get("notificationTypes")
-        .and_then(|t| {
-            t.get("mediaAvailable")
-                .or_else(|| t.get("available"))
-                .or_else(|| t.get("media_available"))
-        })
-        .or_else(|| {
-            prefs
-                .get("mediaAvailable")
-                .or_else(|| prefs.get("media_available"))
-        })
-        .and_then(Value::as_bool);
+    // Overseerr notification bitmask constant: MEDIA_AVAILABLE = 4 (1 << 2).
+    const OVERSEERR_MEDIA_AVAILABLE_BIT: u64 = 4;
+    let avail_flag = match prefs.get("notificationTypes") {
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(|mask| (mask & OVERSEERR_MEDIA_AVAILABLE_BIT) != 0),
+        Some(t) => t
+            .get("mediaAvailable")
+            .or_else(|| t.get("available"))
+            .or_else(|| t.get("media_available"))
+            .and_then(Value::as_bool),
+        None => None,
+    }
+    .or_else(|| {
+        prefs
+            .get("mediaAvailable")
+            .or_else(|| prefs.get("media_available"))
+            .and_then(Value::as_bool)
+    });
     if avail_flag == Some(false) {
         return RecipientChannelCheck::SuppressedOptOut("availability_opt_out");
     }
@@ -1010,6 +1024,7 @@ mod tests {
             let (id, _, _) = availability_state(&db, "req").await;
             let mut cfg = import_channels(addr);
             cfg.channels.clear();
+            cfg.allow_private_targets = true;
             cfg.max_retries = 2;
             let engine = NotificationsEngine::new(cfg, db.clone(), bus)
                 .with_retry_base_delay(Duration::from_millis(1));
@@ -1017,7 +1032,7 @@ mod tests {
                 .upsert_db_channel(
                     serde_json::from_value(json!({
                         "name":"retry", "kind":"webhook", "target":format!("http://{addr}/flaky"),
-                        "config_json":{"owner_user_id":user.id, "allow_local":true}
+                        "config_json":{"owner_user_id":user.id}
                     }))
                     .unwrap(),
                 )
@@ -1630,6 +1645,7 @@ mod tests {
 
         let mut cfg = import_channels(addr);
         cfg.channels.clear();
+        cfg.allow_private_targets = true;
         cfg.max_retries = 1;
         cfg.request_timeout_secs = 2;
         let engine = NotificationsEngine::new(cfg.clone(), db.clone(), bus.clone());
@@ -1646,8 +1662,7 @@ mod tests {
                 events: vec!["all".into()],
                 secret: None,
                 config_json: serde_json::json!({
-                    "owner_user_id": owner_u.id,
-                    "allow_local": true
+                    "owner_user_id": owner_u.id
                 }),
                 rate_limit_rpm: 60,
                 min_severity: NotificationSeverity::Info,
@@ -1665,8 +1680,7 @@ mod tests {
                 events: vec!["all".into()],
                 secret: None,
                 config_json: serde_json::json!({
-                    "owner_user_id": owner_u.id,
-                    "allow_local": true
+                    "owner_user_id": owner_u.id
                 }),
                 rate_limit_rpm: 60,
                 min_severity: NotificationSeverity::Info,
@@ -1684,8 +1698,7 @@ mod tests {
                 events: vec!["all".into()],
                 secret: None,
                 config_json: serde_json::json!({
-                    "owner_user_id": "someone-else",
-                    "allow_local": true
+                    "owner_user_id": "someone-else"
                 }),
                 rate_limit_rpm: 60,
                 min_severity: NotificationSeverity::Info,
@@ -1782,6 +1795,64 @@ mod tests {
                 .iter()
                 .any(|e| e["status"] == json!("uncertain")),
             "uncertain acknowledgement must survive subsequent opt-out reconciliation"
+        );
+    }
+
+    #[tokio::test]
+    async fn as13_as62_native_plex_user_not_revoked_and_overseer_bitmask_respected() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now().to_rfc3339();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO users (id, username, role, auth_provider, password_hash, plex_user_id, enabled, notify_prefs_json, created_at, updated_at)
+                 VALUES ('u-plex', 'plexuser', 'requester', 'plex', NULL, '123456', 1, '{\"notificationTypes\":4}', ?1, ?1)",
+                [&now],
+            )
+            .map_err(db_error)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let revoked = db
+            .with_conn(|conn| is_external_account_revoked_tx(conn, "u-plex"))
+            .await
+            .unwrap();
+        assert!(
+            !revoked,
+            "native Plex user with plex_user_id must not be revoked"
+        );
+
+        let ch = ResolvedChannel {
+            id: "ch1".into(),
+            name: "ch1".into(),
+            kind: "webhook".into(),
+            target: "https://example.com/hook".into(),
+            secret: None,
+            config_json: json!({"owner_user_id": "u-plex"}),
+            rate_limit_rpm: 10,
+            allow_local: false,
+            from_db: true,
+        };
+        let enabled_snap = RecipientSnapshot {
+            user_id: Some("u-plex".into()),
+            enabled: true,
+            revoked: false,
+            email: None,
+            notify_prefs: json!({"notificationTypes": 4}),
+            canonical_digest: [0; 32],
+        };
+        assert_eq!(
+            evaluate_channel_for_recipient(&enabled_snap, &ch),
+            RecipientChannelCheck::Eligible
+        );
+        let opt_out_snap = RecipientSnapshot {
+            notify_prefs: json!({"notificationTypes": 0}),
+            ..enabled_snap
+        };
+        assert_eq!(
+            evaluate_channel_for_recipient(&opt_out_snap, &ch),
+            RecipientChannelCheck::SuppressedOptOut("availability_opt_out")
         );
     }
 }

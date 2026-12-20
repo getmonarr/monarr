@@ -617,14 +617,10 @@ impl RadarrDomain {
             cand_imdb.or(parsed.imdb_id.as_deref()),
             meta.imdb_id.as_deref(),
         ) {
-            if a.eq_ignore_ascii_case(b) {
-                return true;
-            }
+            return a.eq_ignore_ascii_case(b);
         }
         if let (Some(a), Some(b)) = (cand_tmdb.or(parsed.tmdb_id), meta.tmdb_id) {
-            if a == b {
-                return true;
-            }
+            return a == b;
         }
         let year_ok = match (item.year, parsed.year) {
             (Some(ey), Some(py)) => (ey as i32 - py as i32).abs() <= 1,
@@ -794,6 +790,7 @@ impl RadarrDomain {
             })
             .collect();
 
+        let now = Utc::now();
         out.sort_by(|a, b| {
             let ca = ComparableDecision {
                 decision: &a.decision,
@@ -804,11 +801,11 @@ impl RadarrDomain {
                 is_anime: false,
                 indexer_priority: 25,
                 seeders: a.candidate.seeders.unwrap_or(0),
-                peers: a.candidate.leechers.unwrap_or(0),
+                peers: a.candidate.leechers.unwrap_or(0) + a.candidate.seeders.unwrap_or(0),
                 age_hours: a
                     .candidate
                     .published_at
-                    .map(|p| (Utc::now() - p).num_hours().max(0) as f64)
+                    .map(|p| (now - p).num_hours().max(0) as f64)
                     .unwrap_or(48.0),
                 size_bytes: a.candidate.size_bytes,
                 prefer_indexer_flags: true,
@@ -822,11 +819,11 @@ impl RadarrDomain {
                 is_anime: false,
                 indexer_priority: 25,
                 seeders: b.candidate.seeders.unwrap_or(0),
-                peers: b.candidate.leechers.unwrap_or(0),
+                peers: b.candidate.leechers.unwrap_or(0) + b.candidate.seeders.unwrap_or(0),
                 age_hours: b
                     .candidate
                     .published_at
-                    .map(|p| (Utc::now() - p).num_hours().max(0) as f64)
+                    .map(|p| (now - p).num_hours().max(0) as f64)
                     .unwrap_or(48.0),
                 size_bytes: b.candidate.size_bytes,
                 prefer_indexer_flags: true,
@@ -922,11 +919,56 @@ impl RadarrDomain {
         if !template.contains("MediaInfo") && !template.contains("mediainfo") {
             return template.to_string();
         }
-        let mut out = String::with_capacity(template.len() + 32);
+        let re_split_pair = regex::Regex::new(r"\{\[([^}\]]+)\}\{([^{}\]]+)\]\}").ok();
+        let re_bracket_suffix = regex::Regex::new(r"\{\[([^}\]]+)\]([A-Za-z0-9]+)\}").ok();
+        let step1 = if let Some(ref re) = re_split_pair {
+            re.replace_all(template, |caps: &regex::Captures<'_>| {
+                let k1 = caps[1].trim();
+                let raw_k2 = &caps[2];
+                let sep = if raw_k2.starts_with(char::is_whitespace) {
+                    " "
+                } else {
+                    ""
+                };
+                let k2 = raw_k2.trim();
+                let v1 = lookup_mediainfo_token_value(k1, mediainfo, is_3d);
+                let v2 = lookup_mediainfo_token_value(k2, mediainfo, is_3d);
+                match (v1.is_empty(), v2.is_empty()) {
+                    (false, false) => format!("[{v1}{sep}{v2}]"),
+                    (false, true) => format!("[{v1}]"),
+                    (true, false) => format!("[{v2}]"),
+                    (true, true) => String::new(),
+                }
+            })
+            .into_owned()
+        } else {
+            template.to_string()
+        };
+        let step2 = if let Some(ref re) = re_bracket_suffix {
+            re.replace_all(&step1, |caps: &regex::Captures<'_>| {
+                let key = caps[1].trim();
+                let suffix = &caps[2];
+                let val = lookup_mediainfo_token_value(key, mediainfo, is_3d);
+                if val.is_empty() {
+                    String::new()
+                } else if val
+                    .to_ascii_lowercase()
+                    .ends_with(&suffix.to_ascii_lowercase())
+                {
+                    format!("[{val}]")
+                } else {
+                    format!("[{val}{suffix}]")
+                }
+            })
+            .into_owned()
+        } else {
+            step1
+        };
+        let mut out = String::with_capacity(step2.len() + 32);
         let mut last = 0usize;
-        for cap in re_mediainfo_tokens().captures_iter(template) {
+        for cap in re_mediainfo_tokens().captures_iter(&step2) {
             let m = cap.get(0).unwrap();
-            out.push_str(&template[last..m.start()]);
+            out.push_str(&step2[last..m.start()]);
             last = m.end();
 
             let raw_inner = cap.get(1).map(|c| c.as_str()).unwrap_or("");
@@ -951,7 +993,7 @@ impl RadarrDomain {
                 out.push_str(suffix);
             }
         }
-        out.push_str(&template[last..]);
+        out.push_str(&step2[last..]);
         out
     }
 
@@ -1168,8 +1210,8 @@ fn format_mediainfo_video_codec(summary: &MediaInfoSummary) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|raw| match raw.to_ascii_lowercase().as_str() {
-            "hevc" | "h265" | "h.265" => "x265".to_string(),
-            "h264" | "h.264" | "avc" => "x264".to_string(),
+            "hevc" | "h265" | "h.265" => "h265".to_string(),
+            "h264" | "h.264" | "avc" => "h264".to_string(),
             "av1" => "AV1".to_string(),
             "vc1" | "vc-1" => "VC1".to_string(),
             "mpeg2video" | "mpeg2" => "MPEG2".to_string(),
@@ -1674,5 +1716,65 @@ mod tests {
         assert!(!legacy
             .to_string_lossy()
             .contains("Safe Film (2024)/Safe Film (2024)/"));
+    }
+
+    #[test]
+    fn as42_title_matches_movie_rejects_conflicting_ids() {
+        let now = Utc::now();
+        let item = CatalogItem {
+            id: "mv-dune-2021".into(),
+            kind: MediaKind::Movie,
+            title: "Dune".into(),
+            year: Some(2021),
+            external_id: Some("tmdb:438631".into()),
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: PathBuf::from("/movies"),
+            status: "wanted".into(),
+            metadata_json: serde_json::json!({ "tmdb_id": 438631, "imdb_id": "tt1160419" }),
+            created_at: now,
+            updated_at: now,
+        };
+        let meta = RadarrMovieMeta::from_catalog_item(&item);
+        let parsed = parse_movie_title("Dune.2021.1080p.BluRay-GRP");
+        assert!(!RadarrDomain::title_matches_movie(
+            &parsed,
+            None,
+            Some(841),
+            &item,
+            &meta
+        ));
+        assert!(!RadarrDomain::title_matches_movie(
+            &parsed,
+            Some("tt0087182"),
+            None,
+            &item,
+            &meta
+        ));
+        assert!(RadarrDomain::title_matches_movie(
+            &parsed,
+            None,
+            Some(438631),
+            &item,
+            &meta
+        ));
+    }
+
+    #[test]
+    fn as36_expand_mediainfo_tokens_handles_split_pairs_and_avoids_x265_mislabel() {
+        let mi = MediaInfoSummary {
+            video_codec: Some("hevc".into()),
+            video_bit_depth: Some(10),
+            audio_codec: Some("truehd".into()),
+            audio_atmos: true,
+            audio_channels: Some("7.1".into()),
+            ..Default::default()
+        };
+        let out = RadarrDomain::resolve_mediainfo_tokens(
+            "{[MediaInfo VideoBitDepth]bit}{[MediaInfo AudioCodec}{ MediaInfo AudioChannels]}{[MediaInfo VideoCodec]}",
+            Some(&mi),
+            false,
+        );
+        assert_eq!(out, "[10bit][TrueHD Atmos 7.1][h265]");
     }
 }

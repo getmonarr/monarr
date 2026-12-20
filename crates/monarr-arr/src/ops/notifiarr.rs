@@ -2692,7 +2692,24 @@ async fn build_provider_request(
         }
         "ntfy" => {
             let url = validate_webhook_target(&ch.target, ch.allow_local).await?;
-            headers.push(("Title".to_string(), notif.title.clone()));
+            let clean_title: String = notif
+                .title
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n'))
+                .collect();
+            let header_title = if clean_title.is_ascii() {
+                clean_title
+            } else {
+                use base64::Engine as _;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(clean_title.as_bytes());
+                format!("=?UTF-8?B?{b64}?=")
+            };
+            let clean_tags: String = notif
+                .event_kind
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n'))
+                .collect();
+            headers.push(("Title".to_string(), header_title));
             let prio = match notif.severity {
                 NotificationSeverity::Error => "high",
                 NotificationSeverity::Warning => "default",
@@ -2700,7 +2717,7 @@ async fn build_provider_request(
                 NotificationSeverity::Debug => "low",
             };
             headers.push(("Priority".to_string(), prio.to_string()));
-            headers.push(("Tags".to_string(), notif.event_kind.clone()));
+            headers.push(("Tags".to_string(), clean_tags));
             if let Some(ref sec) = secret_opt {
                 headers.push(("Authorization".to_string(), format!("Bearer {sec}")));
             }

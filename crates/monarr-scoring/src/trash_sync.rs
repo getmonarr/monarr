@@ -2351,10 +2351,16 @@ fn evaluate_existing_catalog_file_upgrade(
         return None;
     }
 
-    let existing_cf_score = if existing_file.score >= existing_fmt_score {
-        existing_file.score - existing_fmt_score
+    // `existing_file.score` persists `base_quality_score + custom_format_score`,
+    // so subtract `existing_fmt_score` unconditionally to recover negative CF scores too.
+    // Unscored legacy/sentinel rows (`score == 0` with empty or `Unknown-Unknown` label) default to 0.
+    let label_trim = existing_file.quality_label.trim();
+    let existing_cf_score = if existing_file.score == 0
+        && (label_trim.is_empty() || label_trim.eq_ignore_ascii_case("Unknown-Unknown"))
+    {
+        0
     } else {
-        existing_file.score
+        existing_file.score.saturating_sub(existing_fmt_score)
     };
     if candidate_cf_score <= existing_cf_score {
         return Some(DownloadRejection::permanent(
@@ -3663,6 +3669,20 @@ mod tests {
             &[mp3_detail.clone()],
             "flac",
             0,
+        )
+        .is_empty());
+
+        // AS-35: penalized existing FLAC (fmt=1000, cf=-200 -> score=800) upgrades to clean +50 FLAC.
+        let neg_cf_file = make_file("mf-neg", "/music/track-1.flac", "FLAC", 800);
+        let neg_cf_detail = make_detail("mf-neg", vec!["track-1"], json!({}));
+        assert!(check_catalog_existing_disk_coverage(
+            MediaKind::Music,
+            &profile,
+            &target,
+            &[neg_cf_file],
+            &[neg_cf_detail],
+            "flac",
+            50,
         )
         .is_empty());
 

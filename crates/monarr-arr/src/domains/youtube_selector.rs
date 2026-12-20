@@ -515,11 +515,25 @@ impl FormatSelector {
     }
 
     pub fn supports_output(&self, audio_only: bool) -> bool {
-        let first = &self.0[0];
         if audio_only {
-            first.audio.is_none() && first.first.0[0].kind != Kind::Combined
+            self.0.iter().any(|choice| {
+                choice.audio.is_none()
+                    && choice
+                        .first
+                        .0
+                        .iter()
+                        .any(|term| matches!(term.kind, Kind::Audio | Kind::Id(_)))
+            })
         } else {
-            !self.prefers_audio()
+            self.0.iter().any(|choice| {
+                choice.audio.is_some()
+                    || choice.first.0.iter().any(|term| {
+                        matches!(
+                            term.kind,
+                            Kind::Video | Kind::AnyVideo | Kind::Combined | Kind::Id(_)
+                        )
+                    })
+            })
         }
     }
 
@@ -628,11 +642,11 @@ mod tests {
         let payload = json!({
             "playabilityStatus": { "status": "OK" },
             "streamingData": {
-                "formats": [{"itag": 18, "url": "https://cdn.example/18", "mimeType": "video/mp4; codecs=\"avc1.4d, mp4a.40.2\"", "height":360}],
+                "formats": [{"itag": 18, "url": "https://rr1---sn-fixture.googlevideo.com/18", "mimeType": "video/mp4; codecs=\"avc1.4d, mp4a.40.2\"", "height":360}],
                 "adaptiveFormats": [
-                    {"itag":137, "url":"https://cdn.example/v", "mimeType":"video/mp4; codecs=avc1.64", "height":1080},
-                    {"itag":140, "url":"https://cdn.example/a", "mimeType":"audio/mp4; codecs=mp4a.40.2", "bitrate":128000},
-                    {"itag":139, "url":"https://cdn.example/b", "mimeType":"audio/mp4; codecs=mp4a.40.2", "bitrate":48000}
+                    {"itag":137, "url":"https://rr1---sn-fixture.googlevideo.com/v", "mimeType":"video/mp4; codecs=avc1.64", "height":1080},
+                    {"itag":140, "url":"https://rr1---sn-fixture.googlevideo.com/a", "mimeType":"audio/mp4; codecs=mp4a.40.2", "bitrate":128000},
+                    {"itag":139, "url":"https://rr1---sn-fixture.googlevideo.com/b", "mimeType":"audio/mp4; codecs=mp4a.40.2", "bitrate":48000}
                 ]
             }
         });
@@ -695,13 +709,13 @@ mod tests {
         let payload = json!({
             "playabilityStatus": {"status":"OK"},
             "streamingData": {
-                "formats":[{"itag":18, "url":"https://fixtures.invalid/18", "mimeType":"video/mp4; codecs=\"avc1.4d, mp4a.40.2\"", "height":360}],
+                "formats":[{"itag":18, "url":"https://rr1---sn-fixture.googlevideo.com/18", "mimeType":"video/mp4; codecs=\"avc1.4d, mp4a.40.2\"", "height":360}],
                 "adaptiveFormats":[
-                    {"itag":137, "url":"https://fixtures.invalid/137", "mimeType":"video/mp4; codecs=avc1.4d", "height":1080},
-                    {"itag":247, "url":"https://fixtures.invalid/247", "mimeType":"video/webm; codecs=vp9", "height":720},
-                    {"itag":139, "url":"https://fixtures.invalid/139", "mimeType":"audio/mp4; codecs=mp4a.40.2", "bitrate":48000},
-                    {"itag":140, "url":"https://fixtures.invalid/140", "mimeType":"audio/mp4; codecs=mp4a.40.2", "bitrate":48000},
-                    {"itag":141, "url":"https://fixtures.invalid/141", "mimeType":"audio/mp4; codecs=mp4a.40.2", "bitrate":128000}
+                    {"itag":137, "url":"https://rr1---sn-fixture.googlevideo.com/137", "mimeType":"video/mp4; codecs=avc1.4d", "height":1080},
+                    {"itag":247, "url":"https://rr1---sn-fixture.googlevideo.com/247", "mimeType":"video/webm; codecs=vp9", "height":720},
+                    {"itag":139, "url":"https://rr1---sn-fixture.googlevideo.com/139", "mimeType":"audio/mp4; codecs=mp4a.40.2", "bitrate":48000},
+                    {"itag":140, "url":"https://rr1---sn-fixture.googlevideo.com/140", "mimeType":"audio/mp4; codecs=mp4a.40.2", "bitrate":48000},
+                    {"itag":141, "url":"https://rr1---sn-fixture.googlevideo.com/141", "mimeType":"audio/mp4; codecs=mp4a.40.2", "bitrate":128000}
                 ]
             }
         });
@@ -738,16 +752,16 @@ mod tests {
             "playabilityStatus": {"status":"OK"},
             "streamingData": {
                 "formats":[
-                    {"itag":18, "url":"https://fixtures.invalid/18", "mimeType":"video/mp4; codecs=\"avc1.4d, mp4a.40.2\"", "quality":"medium", "width":640, "height":360, "fps":30, "audioChannels":2, "contentLength":"4000", "bitrate":800},
-                    {"itag":22, "url":"https://fixtures.invalid/22", "mimeType":"video/mp4; codecs=\"avc1.4d, mp4a.40.2\"", "quality":"hd720", "width":1280, "height":720, "fps":30, "audioChannels":2, "contentLength":"8000", "bitrate":1200}
+                    {"itag":18, "url":"https://rr1---sn-fixture.googlevideo.com/18", "mimeType":"video/mp4; codecs=\"avc1.4d, mp4a.40.2\"", "quality":"medium", "width":640, "height":360, "fps":30, "audioChannels":2, "contentLength":"4000", "bitrate":800},
+                    {"itag":22, "url":"https://rr1---sn-fixture.googlevideo.com/22", "mimeType":"video/mp4; codecs=\"avc1.4d, mp4a.40.2\"", "quality":"hd720", "width":1280, "height":720, "fps":30, "audioChannels":2, "contentLength":"8000", "bitrate":1200}
                 ],
                 "adaptiveFormats":[
-                    {"itag":136, "url":"https://fixtures.invalid/136", "mimeType":"video/mp4; codecs=avc1.4d", "quality":"hd720", "width":1280, "height":720, "fps":30, "contentLength":"7000", "bitrate":1500},
-                    {"itag":137, "url":"https://fixtures.invalid/137", "mimeType":"video/mp4; codecs=avc1.4d", "quality":"hd1080", "width":1080, "height":1920, "fps":30, "contentLength":"14000", "bitrate":4000},
-                    {"itag":138, "url":"https://fixtures.invalid/138", "mimeType":"video/mp4; codecs=avc1.4d", "quality":"hd720", "width":1280, "height":720, "fps":60, "contentLength":"6000", "bitrate":1300},
-                    {"itag":139, "url":"https://fixtures.invalid/139", "mimeType":"audio/mp4; codecs=mp4a.40.2", "quality":"tiny", "audioQuality":"AUDIO_QUALITY_MEDIUM", "audioChannels":2, "contentLength":"350", "bitrate":48000},
-                    {"itag":140, "url":"https://fixtures.invalid/140", "mimeType":"audio/mp4; codecs=mp4a.40.2", "quality":"tiny", "audioQuality":"AUDIO_QUALITY_MEDIUM", "audioChannels":2, "contentLength":"600", "bitrate":128000},
-                    {"itag":141, "url":"https://fixtures.invalid/141", "mimeType":"audio/mp4; codecs=mp4a.40.2", "quality":"tiny", "audioQuality":"AUDIO_QUALITY_MEDIUM", "audioChannels":6, "contentLength":"550", "bitrate":96000}
+                    {"itag":136, "url":"https://rr1---sn-fixture.googlevideo.com/136", "mimeType":"video/mp4; codecs=avc1.4d", "quality":"hd720", "width":1280, "height":720, "fps":30, "contentLength":"7000", "bitrate":1500},
+                    {"itag":137, "url":"https://rr1---sn-fixture.googlevideo.com/137", "mimeType":"video/mp4; codecs=avc1.4d", "quality":"hd1080", "width":1080, "height":1920, "fps":30, "contentLength":"14000", "bitrate":4000},
+                    {"itag":138, "url":"https://rr1---sn-fixture.googlevideo.com/138", "mimeType":"video/mp4; codecs=avc1.4d", "quality":"hd720", "width":1280, "height":720, "fps":60, "contentLength":"6000", "bitrate":1300},
+                    {"itag":139, "url":"https://rr1---sn-fixture.googlevideo.com/139", "mimeType":"audio/mp4; codecs=mp4a.40.2", "quality":"tiny", "audioQuality":"AUDIO_QUALITY_MEDIUM", "audioChannels":2, "contentLength":"350", "bitrate":48000},
+                    {"itag":140, "url":"https://rr1---sn-fixture.googlevideo.com/140", "mimeType":"audio/mp4; codecs=mp4a.40.2", "quality":"tiny", "audioQuality":"AUDIO_QUALITY_MEDIUM", "audioChannels":2, "contentLength":"600", "bitrate":128000},
+                    {"itag":141, "url":"https://rr1---sn-fixture.googlevideo.com/141", "mimeType":"audio/mp4; codecs=mp4a.40.2", "quality":"tiny", "audioQuality":"AUDIO_QUALITY_MEDIUM", "audioChannels":6, "contentLength":"550", "bitrate":96000}
                 ]
             }
         });

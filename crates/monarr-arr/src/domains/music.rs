@@ -761,10 +761,15 @@ impl MusicCatalogModule {
         }
 
         let text = String::from_utf8_lossy(&raw);
+        let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
         let mut referenced = BTreeSet::new();
         for line in text.lines() {
             let trimmed = line.trim();
-            if trimmed.len() < 5 || !trimmed[..4].eq_ignore_ascii_case("FILE") {
+            if !trimmed
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("FILE"))
+                || !trimmed[4..].starts_with(char::is_whitespace)
+            {
                 continue;
             }
             let after_kw = trimmed[4..].trim_start();
@@ -797,14 +802,14 @@ impl MusicCatalogModule {
         let mut stack = vec![(canonical_root.to_path_buf(), 0usize)];
         let mut entries_seen = 0usize;
 
-        while let Some((dir, depth)) = stack.pop() {
+        'walk: while let Some((dir, depth)) = stack.pop() {
             let Ok(read_dir) = std::fs::read_dir(&dir) else {
                 continue;
             };
             for entry_res in read_dir {
                 entries_seen += 1;
                 if entries_seen > MAX_CUE_WALK_ENTRIES {
-                    break;
+                    break 'walk;
                 }
                 let Ok(entry) = entry_res else {
                     continue;
@@ -869,7 +874,7 @@ impl MusicCatalogModule {
                     reason: "cue_sheet_requires_manual_review".to_string(),
                 });
                 if holds.len() >= MAX_CUE_HOLDS {
-                    break;
+                    break 'walk;
                 }
             }
         }
@@ -2349,5 +2354,18 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn as06_parse_cue_referenced_files_handles_multibyte_utf8_and_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let cue = dir.path().join("album.cue");
+        std::fs::write(
+            &cue,
+            "\u{FEFF}日本語トラック\nREM COMMENT \"テスト\"\nFILE \"01.flac\" WAVE\n  TRACK 01 AUDIO\n",
+        )
+        .unwrap();
+        let files = MusicCatalogModule::parse_cue_referenced_files(&cue).unwrap();
+        assert_eq!(files, vec!["01.flac".to_string()]);
     }
 }

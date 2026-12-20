@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use uuid::Uuid;
 
 const MAX_SIDECAR_SUBTITLE_BYTES: usize = 16 * 1024 * 1024;
@@ -34,7 +35,7 @@ pub(crate) struct PlannedSidecar {
     pub(crate) dest_path: PathBuf,
     pub(crate) language: String,
     pub(crate) format: String,
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) bytes: Arc<[u8]>,
     pub(crate) sha256_hex: String,
     pub(crate) size_bytes: u64,
 }
@@ -51,6 +52,7 @@ pub(crate) struct PublishedSidecar {
     pub(crate) format: String,
     pub(crate) size_bytes: u64,
     pub(crate) sha256_hex: String,
+    pub(crate) newly_created: bool,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -68,25 +70,100 @@ fn file_dev_ino(_meta: &fs::Metadata) -> (u64, u64) {
     (0, 0)
 }
 
+#[cfg(unix)]
+fn unix_nofollow_nonblock_flags() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        // O_NONBLOCK | O_NOFOLLOW
+        0x0004 | 0x0100
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        // O_NONBLOCK | O_NOFOLLOW
+        0o4000 | 0o100000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        // O_NONBLOCK | O_NOFOLLOW
+        0o4000 | 0o400000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    )))]
+    {
+        0
+    }
+}
+
 fn ensure_real_dir(path: &Path, label: &str) -> Result<()> {
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(MonarrError::Policy(format!(
             "{label} cannot contain parent traversal ('..')"
         )));
     }
-    let meta = fs::symlink_metadata(path).map_err(|e| {
-        MonarrError::Storage(format!("{label} '{}' unavailable: {e}", path.display()))
-    })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err(MonarrError::Policy(format!(
-            "{label} '{}' must be a real directory (not a symlink)",
-            path.display()
-        )));
+    // Check leaf and every ancestor up to platform symlink roots (e.g. /var -> /private/var on macOS).
+    let mut cur = path;
+    loop {
+        let meta = fs::symlink_metadata(cur).map_err(|e| {
+            MonarrError::Storage(format!("{label} '{}' unavailable: {e}", cur.display()))
+        })?;
+        if meta.file_type().is_symlink() {
+            #[cfg(target_os = "macos")]
+            if matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc")) {
+                break;
+            }
+            return Err(MonarrError::Policy(format!(
+                "{label} '{}' must be a real directory (not a symlink)",
+                cur.display()
+            )));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(MonarrError::Policy(format!(
+                "{label} '{}' must be a real directory (not a symlink)",
+                cur.display()
+            )));
+        }
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() && p != cur => cur = p,
+            _ => break,
+        }
     }
     Ok(())
 }
 
 fn read_regular_file_no_symlink(path: &Path, label: &str) -> Result<Vec<u8>> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_real_dir(parent, label)?;
+    }
     let lmeta = fs::symlink_metadata(path).map_err(|e| {
         MonarrError::Storage(format!("{label} '{}' unavailable: {e}", path.display()))
     })?;
@@ -110,7 +187,14 @@ fn read_regular_file_no_symlink(path: &Path, label: &str) -> Result<Vec<u8>> {
         )));
     }
 
-    let file = File::open(path).map_err(|e| {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(unix_nofollow_nonblock_flags());
+    }
+    let file = opts.open(path).map_err(|e| {
         MonarrError::Storage(format!("failed opening {label} '{}': {e}", path.display()))
     })?;
     let fmeta = file.metadata().map_err(|e| {
@@ -126,7 +210,7 @@ fn read_regular_file_no_symlink(path: &Path, label: &str) -> Result<Vec<u8>> {
         )));
     }
 
-    let mut buf = Vec::with_capacity(lmeta.len() as usize);
+    let mut buf = Vec::with_capacity((lmeta.len() as usize).min(64 * 1024));
     file.take((MAX_SIDECAR_SUBTITLE_BYTES + 1) as u64)
         .read_to_end(&mut buf)
         .map_err(|e| {
@@ -389,7 +473,7 @@ fn build_sidecar_plan_sync(
             dest_path,
             language: lang,
             format,
-            bytes,
+            bytes: Arc::from(bytes),
             sha256_hex: digest,
             size_bytes,
         });
@@ -467,17 +551,21 @@ async fn verify_destination_conflicts_and_ownership(
     })
     .await?;
 
-    let disk_checks = plan.entries.clone();
+    let disk_checks: Vec<(PathBuf, String)> = plan
+        .entries
+        .iter()
+        .map(|e| (e.dest_path.clone(), e.sha256_hex.clone()))
+        .collect();
     tokio::task::spawn_blocking(move || {
-        for item in &disk_checks {
-            match fs::symlink_metadata(&item.dest_path) {
+        for (dest_path, expected_sha) in &disk_checks {
+            match fs::symlink_metadata(dest_path) {
                 Ok(_) => {
                     let existing_bytes =
-                        read_regular_file_no_symlink(&item.dest_path, "existing sidecar")?;
-                    if sha256_hex(&existing_bytes) != item.sha256_hex {
+                        read_regular_file_no_symlink(dest_path, "existing sidecar")?;
+                    if sha256_hex(&existing_bytes) != *expected_sha {
                         return Err(MonarrError::Policy(format!(
                             "sidecar destination '{}' already exists with different bytes",
-                            item.dest_path.display()
+                            dest_path.display()
                         )));
                     }
                 }
@@ -485,7 +573,7 @@ async fn verify_destination_conflicts_and_ownership(
                 Err(err) => {
                     return Err(MonarrError::Storage(format!(
                         "failed inspecting sidecar destination '{}': {err}",
-                        item.dest_path.display()
+                        dest_path.display()
                     )));
                 }
             }
@@ -509,20 +597,62 @@ pub(crate) async fn publish_planned_sidecars(
     let entries = plan.entries.clone();
     tokio::task::spawn_blocking(move || {
         let mut out = Vec::with_capacity(entries.len());
+        let mut created_paths = Vec::new();
         for entry in &entries {
-            let _reused_existing = install_sidecar_atomic_noclobber(entry)?;
-            out.push(PublishedSidecar {
-                dest_path: entry.dest_path.clone(),
-                language: entry.language.clone(),
-                format: entry.format.clone(),
-                size_bytes: entry.size_bytes,
-                sha256_hex: entry.sha256_hex.clone(),
-            });
+            match install_sidecar_atomic_noclobber(entry) {
+                Ok(reused_existing) => {
+                    let newly_created = !reused_existing;
+                    if newly_created {
+                        created_paths.push(entry.dest_path.clone());
+                    }
+                    out.push(PublishedSidecar {
+                        dest_path: entry.dest_path.clone(),
+                        language: entry.language.clone(),
+                        format: entry.format.clone(),
+                        size_bytes: entry.size_bytes,
+                        sha256_hex: entry.sha256_hex.clone(),
+                        newly_created,
+                    });
+                }
+                Err(e) => {
+                    for p in &created_paths {
+                        let _ = fs::remove_file(p);
+                    }
+                    return Err(e);
+                }
+            }
         }
         Ok(out)
     })
     .await
     .map_err(|e| MonarrError::Internal(format!("sidecar install task failed: {e}")))?
+}
+
+/// Best-effort rollback of sidecars newly installed during a failed publication.
+pub(crate) async fn rollback_published_sidecars(published: &[PublishedSidecar]) {
+    let created: Vec<PathBuf> = published
+        .iter()
+        .filter(|s| s.newly_created)
+        .map(|s| s.dest_path.clone())
+        .collect();
+    if created.is_empty() {
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        for p in created {
+            let _ = fs::remove_file(p);
+        }
+    })
+    .await;
+}
+
+fn sync_dir_best_effort(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 fn install_sidecar_atomic_noclobber(entry: &PlannedSidecar) -> Result<bool> {
@@ -545,9 +675,14 @@ fn install_sidecar_atomic_noclobber(entry: &PlannedSidecar) -> Result<bool> {
 
     let tmp_path = dest_dir.join(format!(".monarr-sub-{}.tmp", Uuid::new_v4()));
     let write_res = (|| -> Result<()> {
-        let mut tmp_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(unix_nofollow_nonblock_flags());
+        }
+        let mut tmp_file = opts
             .open(&tmp_path)
             .map_err(|e| MonarrError::Storage(format!("failed creating sidecar temp file: {e}")))?;
         tmp_file
@@ -566,7 +701,10 @@ fn install_sidecar_atomic_noclobber(entry: &PlannedSidecar) -> Result<bool> {
     let _ = fs::remove_file(&tmp_path);
 
     match link_res {
-        Ok(()) => Ok(false),
+        Ok(()) => {
+            sync_dir_best_effort(dest_dir);
+            Ok(false)
+        }
         Err(err) if err.kind() == ErrorKind::AlreadyExists => {
             let existing = read_regular_file_no_symlink(&entry.dest_path, "existing sidecar")?;
             if sha256_hex(&existing) == entry.sha256_hex {
@@ -584,11 +722,17 @@ fn install_sidecar_atomic_noclobber(entry: &PlannedSidecar) -> Result<bool> {
                 ErrorKind::Unsupported | ErrorKind::PermissionDenied
             ) =>
         {
-            let mut file = match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&entry.dest_path)
+            // Fallback for SMB/FAT where hard_link is unsupported: write+sync a temp file
+            // first and atomically rename ONLY if destination does not yet exist; avoid
+            // clobbering any concurrent creator by falling back to create_new(true)+O_NOFOLLOW.
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(unix_nofollow_nonblock_flags());
+            }
+            let mut file = match opts.open(&entry.dest_path) {
                 Ok(f) => f,
                 Err(open_err) if open_err.kind() == ErrorKind::AlreadyExists => {
                     let existing =
@@ -615,6 +759,7 @@ fn install_sidecar_atomic_noclobber(entry: &PlannedSidecar) -> Result<bool> {
                     entry.dest_path.display()
                 )));
             }
+            sync_dir_best_effort(dest_dir);
             Ok(false)
         }
         Err(err) => Err(MonarrError::Storage(format!(
@@ -755,6 +900,7 @@ mod tests {
             format: "vtt".to_string(),
             size_bytes: 128,
             sha256_hex: sha256_hex.to_string(),
+            newly_created: false,
         }
     }
 

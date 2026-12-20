@@ -663,73 +663,179 @@ impl AuthService {
                 )));
             }
             let base_name = normalize_username(&remote_username)?;
-            let username = self.allocate_unique_username(&base_name).await?;
-            // Do not collide on shared email across unrelated server instances: only attach
-            // email if it is not already claimed by another local user.
             let candidate_email = normalize_optional_email(input.email.as_deref())?;
-            let email = match candidate_email {
-                Some(ref em) => {
-                    let em_check = em.clone();
-                    let taken: bool = self
-                        .db
-                        .with_conn(move |conn| {
-                            conn.query_row(
-                                "SELECT EXISTS(SELECT 1 FROM users WHERE email = ?1)",
-                                params![em_check],
-                                |r| r.get(0),
-                            )
-                            .map_err(|e| MonarrError::Database(e.to_string()))
-                        })
-                        .await?;
-                    if taken {
-                        None
-                    } else {
-                        candidate_email
-                    }
-                }
-                None => None,
-            };
             let perms = PermissionFlags::default_for_role(default_role);
             let now = Utc::now();
-            let rec = SeerrUserRecord {
-                id: Uuid::new_v4().to_string(),
-                username,
-                email,
-                display_name: Some(
-                    input
-                        .display_name
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&remote_username)
-                        .to_string(),
-                ),
-                role: default_role,
-                permissions: perms,
-                auth_provider: input.provider.as_str().to_string(),
-                plex_user_id: None,
-                plex_username: None,
-                plex_thumb_url: input.thumb_url.clone(),
-                movie_quota_limit: None,
-                movie_quota_days: 7,
-                tv_quota_limit: None,
-                tv_quota_days: 7,
-                auto_approve_movies: perms.contains(Permission::AutoApprove),
-                auto_approve_tv: perms.contains(Permission::AutoApprove),
-                auto_approve_4k: perms.contains(Permission::AutoApprove4k),
-                allow_4k_requests: perms.contains(Permission::Request4k),
-                notify_prefs_json: json!({ "permissions": perms.bits() }),
-                enabled: true,
-                created_at: now,
-                updated_at: now,
-                last_login_at: Some(now),
+            let now_s = now.to_rfc3339();
+            let new_uid = Uuid::new_v4().to_string();
+            let sealed_token = match input.access_token.as_ref() {
+                Some(token) if !token.expose_secret().trim().is_empty() => {
+                    let key = monarr_core::validate_secret_key(&external_token_vault_key(
+                        &new_uid,
+                        input.provider,
+                        &server_instance,
+                        &remote_user_id,
+                    ))?;
+                    let (ct, nonce) = self.vault.seal(&key, token.expose_secret())?;
+                    Some((
+                        key,
+                        ct,
+                        nonce,
+                        monarr_core::mask_secret_hint(token.expose_secret()),
+                    ))
+                }
+                _ => None,
             };
-            let r_clone = rec.clone();
+            let display_name = Some(
+                input
+                    .display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&remote_username)
+                    .to_string(),
+            );
+            let thumb_url = input.thumb_url.clone();
+            let provider = input.provider;
+            let srv_inst = server_instance.clone();
+            let rem_uid = remote_user_id.clone();
+            let rem_uname = remote_username.clone();
+            // AS-105: Create user row and bind external identity atomically in one IMMEDIATE TX
+            // so concurrent first logins never leave orphaned unlinked user rows.
             self.db
-                .with_conn(move |conn| insert_user_row(conn, &r_clone, None))
-                .await?;
-            let (linked, _) = self.link_external_identity(&rec.id, input).await?;
-            linked
+                .with_conn(move |conn| {
+                    let tx = conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+                    let fwd_key = external_identity_kv_key(provider, &srv_inst, &rem_uid);
+                    if let Some(existing_val) = load_kv_json_tx(&tx, &fwd_key)? {
+                        let existing_b: ExternalIdentityBinding =
+                            serde_json::from_value(existing_val).map_err(|e| {
+                                MonarrError::Database(format!("corrupt external binding: {e}"))
+                            })?;
+                        let existing_user = tx
+                            .query_row(
+                                &format!("{USER_SELECT_SQL} WHERE id = ?1"),
+                                params![existing_b.user_id],
+                                map_user_row,
+                            )
+                            .optional()
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        if let Some(u) = existing_user {
+                            if !u.enabled {
+                                return Err(MonarrError::Policy("user account is disabled".into()));
+                            }
+                            tx.commit()
+                                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                            return Ok(u);
+                        }
+                    }
+
+                    let mut username = base_name.clone();
+                    let mut suffix = 1u32;
+                    loop {
+                        let taken: bool = tx
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM users WHERE username = ?1)",
+                                params![username],
+                                |r| r.get(0),
+                            )
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        if !taken {
+                            break;
+                        }
+                        let tag = format!("_{suffix}");
+                        let max_stem = 64usize.saturating_sub(tag.len());
+                        let stem: String = base_name.chars().take(max_stem).collect();
+                        username = format!("{stem}{tag}");
+                        suffix = suffix.saturating_add(1);
+                    }
+
+                    let email = match candidate_email {
+                        Some(ref em) => {
+                            let taken: bool = tx
+                                .query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM users WHERE email = ?1)",
+                                    params![em],
+                                    |r| r.get(0),
+                                )
+                                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                            if taken {
+                                None
+                            } else {
+                                candidate_email
+                            }
+                        }
+                        None => None,
+                    };
+
+                    let rec = SeerrUserRecord {
+                        id: new_uid.clone(),
+                        username,
+                        email,
+                        display_name,
+                        role: default_role,
+                        permissions: perms,
+                        auth_provider: provider.as_str().to_string(),
+                        plex_user_id: None,
+                        plex_username: None,
+                        plex_thumb_url: thumb_url,
+                        movie_quota_limit: None,
+                        movie_quota_days: 7,
+                        tv_quota_limit: None,
+                        tv_quota_days: 7,
+                        auto_approve_movies: perms.contains(Permission::AutoApprove),
+                        auto_approve_tv: perms.contains(Permission::AutoApprove),
+                        auto_approve_4k: perms.contains(Permission::AutoApprove4k),
+                        allow_4k_requests: perms.contains(Permission::Request4k),
+                        notify_prefs_json: json!({ "permissions": perms.bits() }),
+                        enabled: true,
+                        created_at: now,
+                        updated_at: now,
+                        last_login_at: Some(now),
+                    };
+                    insert_user_row(&tx, &rec, None)?;
+
+                    let binding = ExternalIdentityBinding {
+                        user_id: new_uid.clone(),
+                        provider,
+                        server_instance: srv_inst,
+                        remote_user_id: rem_uid,
+                        remote_username: rem_uname,
+                        linked_at: now,
+                    };
+                    let binding_val = serde_json::to_value(&binding)
+                        .map_err(|e| MonarrError::Internal(e.to_string()))?;
+                    upsert_kv_tx(&tx, &fwd_key, &binding_val, &now_s)?;
+                    let rev_key = user_external_ids_kv_key(&new_uid);
+                    let rev_val = serde_json::to_value(vec![binding])
+                        .map_err(|e| MonarrError::Internal(e.to_string()))?;
+                    upsert_kv_tx(&tx, &rev_key, &rev_val, &now_s)?;
+
+                    if let Some((key, ct, nonce, hint)) = sealed_token {
+                        Database::upsert_vault_secret_on_conn(
+                            &tx,
+                            &key,
+                            &ct,
+                            &nonce,
+                            &format!("Seerr User {} Token", provider.as_str()),
+                            &hint,
+                        )?;
+                    }
+
+                    let linked = tx
+                        .query_row(
+                            &format!("{USER_SELECT_SQL} WHERE id = ?1"),
+                            params![new_uid],
+                            map_user_row,
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    tx.commit()
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    Ok(linked)
+                })
+                .await?
         };
 
         let session = self.create_session(&user.id, user_agent, ip_hint).await?;
@@ -1088,19 +1194,20 @@ impl AuthService {
             .await
     }
 
-    /// Update per-user notification preferences while preserving the authoritative RBAC
-    /// `permissions` bitmask so callers cannot escalate privileges through notification settings.
+    /// Update per-user notification preferences while preserving authoritative reserved
+    /// RBAC/policy keys (`permissions`, `invite_scope`, `media_playback`) so callers cannot
+    /// erase or escalate privileges through notification settings.
     pub async fn update_user_notification_prefs(
         &self,
         user_id: &str,
         prefs: Value,
     ) -> Result<SeerrUserRecord> {
+        const RESERVED_KEYS: &[&str] = &["permissions", "invite_scope", "media_playback"];
         let Some(mut incoming) = prefs.as_object().cloned() else {
             return Err(MonarrError::Parse(
                 "notification preferences must be a JSON object".into(),
             ));
         };
-        incoming.remove("permissions");
         let uid = validate_scoped_component(user_id, "user_id", 128)?;
         let now_s = Utc::now().to_rfc3339();
 
@@ -1119,10 +1226,29 @@ impl AuthService {
                     .map_err(|e| MonarrError::Database(e.to_string()))?
                     .ok_or_else(|| MonarrError::NotFound(format!("user '{uid}' not found")))?;
 
+                // Reject direct injection of invite_scope / media_playback if absent or altered.
+                for key in ["invite_scope", "media_playback"] {
+                    if let Some(val) = incoming.get(key) {
+                        let existing_val = existing.notify_prefs_json.get(key);
+                        if existing_val != Some(val) {
+                            return Err(MonarrError::Policy(format!(
+                                "reserved notification preference key '{key}' cannot be modified directly"
+                            )));
+                        }
+                    }
+                }
+                for key in RESERVED_KEYS {
+                    incoming.remove(*key);
+                }
                 incoming.insert(
                     "permissions".to_string(),
                     json!(existing.permissions.bits()),
                 );
+                for key in ["invite_scope", "media_playback"] {
+                    if let Some(val) = existing.notify_prefs_json.get(key) {
+                        incoming.insert(key.to_string(), val.clone());
+                    }
+                }
                 let serialized = serde_json::to_string(&Value::Object(incoming))
                     .map_err(|e| MonarrError::Internal(e.to_string()))?;
                 tx.execute(
@@ -1143,6 +1269,48 @@ impl AuthService {
                 Ok(updated)
             })
             .await
+    }
+}
+
+/// Strip reserved internal keys (`permissions`, `invite_scope`, `media_playback`) and mask
+/// push/webhook secret tokens before exposing notification preferences to external callers.
+pub fn sanitize_public_notify_prefs(prefs: &Value) -> Value {
+    let Some(obj) = prefs.as_object() else {
+        return json!({});
+    };
+    let mut out = serde_json::Map::new();
+    for (k, v) in obj {
+        if matches!(
+            k.as_str(),
+            "permissions" | "invite_scope" | "media_playback"
+        ) {
+            continue;
+        }
+        let kl = k.to_ascii_lowercase();
+        let is_secret = kl.contains("token")
+            || kl.contains("secret")
+            || kl.contains("vapid")
+            || kl.contains("authkey")
+            || kl.contains("auth_key")
+            || kl.contains("pushbullet");
+        if is_secret {
+            if v.as_str().is_some_and(|s| !s.is_empty()) {
+                out.insert(k.clone(), json!("[REDACTED]"));
+            }
+            continue;
+        }
+        out.insert(k.clone(), sanitize_public_notify_prefs_value(v));
+    }
+    Value::Object(out)
+}
+
+fn sanitize_public_notify_prefs_value(v: &Value) -> Value {
+    match v {
+        Value::Object(_) => sanitize_public_notify_prefs(v),
+        Value::Array(arr) => {
+            Value::Array(arr.iter().map(sanitize_public_notify_prefs_value).collect())
+        }
+        other => other.clone(),
     }
 }
 
@@ -1636,5 +1804,74 @@ mod tests {
             updated.notify_prefs_json["permissions"],
             json!(original_bits)
         );
+    }
+
+    #[tokio::test]
+    async fn as55_preserves_reserved_keys_blocks_injection_and_sanitizes_public_prefs() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("as55.db")).unwrap();
+        let auth = test_auth(db.clone());
+        let user = auth
+            .create_user(CreateUserInput {
+                username: "as55_user".into(),
+                email: None,
+                display_name: None,
+                password: Some(SecretString::new("ValidPassword123!")),
+                role: UserRole::Requester,
+                permissions: None,
+                movie_quota_limit: None,
+                movie_quota_days: None,
+                tv_quota_limit: None,
+                tv_quota_days: None,
+                auto_approve_movies: false,
+                auto_approve_tv: false,
+                auto_approve_4k: false,
+                allow_4k_requests: false,
+                enabled: true,
+            })
+            .await
+            .unwrap();
+        let uid = user.id.clone();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE users SET notify_prefs_json = ?2 WHERE id = ?1",
+                params![
+                    uid,
+                    json!({
+                        "permissions": user.permissions.bits(),
+                        "invite_scope": {"server_id": "srv1"},
+                        "media_playback": false
+                    })
+                    .to_string()
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let err = auth
+            .update_user_notification_prefs(&user.id, json!({"media_playback": true}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MonarrError::Policy(_)));
+
+        let saved = auth
+            .update_user_notification_prefs(
+                &user.id,
+                json!({"emailEnabled": true, "push_token": "secret-tok"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved.notify_prefs_json["invite_scope"]["server_id"], "srv1");
+        assert_eq!(saved.notify_prefs_json["media_playback"], false);
+        assert_eq!(saved.notify_prefs_json["emailEnabled"], true);
+
+        let public = sanitize_public_notify_prefs(&saved.notify_prefs_json);
+        assert!(public.get("permissions").is_none());
+        assert!(public.get("invite_scope").is_none());
+        assert!(public.get("media_playback").is_none());
+        assert_eq!(public["push_token"], "[REDACTED]");
     }
 }

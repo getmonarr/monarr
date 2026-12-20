@@ -2,7 +2,6 @@ use crate::custom_formats::{CanonicalCustomFormat, CustomFormat};
 use crate::quality::{ArrQuality, Language, QualityDefinition, Revision};
 use crate::QualityProfile as LegacyQualityProfile;
 use monarr_core::MediaKind;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::cmp::Ordering;
@@ -30,7 +29,7 @@ impl PartialOrd for QualityIndex {
 }
 
 /// Quality entry or grouped qualities inside an `ArrQualityProfile`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QualityProfileItem {
     pub id: u32,
     pub name: Option<String>,
@@ -243,11 +242,14 @@ impl ArrQualityProfile {
     /// (`SeasonPack` / `MultiSeasonPack`) can never be matched by an individual
     /// on-disk episode file and inflate `cutoff_format_score` artificially.
     pub fn effective_disk_cutoff_format_score(&self, custom_formats: &[CustomFormat]) -> i32 {
+        // Pack-only release types (SeasonPack / MultiSeasonPack) are mutually exclusive,
+        // so take the maximum positive pack-only bonus rather than summing them.
         let pack_only_bonus: i32 = custom_formats
             .iter()
             .filter(|cf| cf.is_pack_only_release_type())
             .map(|cf| self.score_for_custom_format(cf, None).max(0))
-            .fold(0_i32, i32::saturating_add);
+            .max()
+            .unwrap_or(0);
         if pack_only_bonus > 0 && self.cutoff_format_score >= pack_only_bonus {
             self.cutoff_format_score - pack_only_bonus
         } else {
@@ -843,23 +845,41 @@ impl ArrQualityProfile {
                 }
             }
         }
-        // TRaSH profiles list items top-down (highest priority first) or bottom-up;
-        // preserve canonical ArrQualityProfile ordering (lowest -> highest) if needed?
-        // Note: TRaSH JSON quality profiles are ordered highest-first OR lowest-first depending on `quality_sort`;
-        // if first item is Remux-2160p and last is SDTV, reverse so higher index = better quality matching `get_index`.
+        // Canonical ArrQualityProfile ordering is lowest -> highest so higher index = better quality.
+        // Respect explicit `quality_sort` (`"top"` = highest-first, `"bottom"` = lowest-first);
+        // when absent on legacy TRaSH JSON, compare canonical ArrQuality rank (handles DVD/CAM/Unknown
+        // and same-resolution tiers like Remux-1080p > Bluray-1080p > WEB 1080p > HDTV-1080p).
         if items.len() >= 2 {
-            let first_res = items
-                .first()
-                .and_then(|it| it.quality.or_else(|| it.items.first().copied()))
-                .map(|q| q.resolution_px())
-                .unwrap_or(0);
-            let last_res = items
-                .last()
-                .and_then(|it| it.quality.or_else(|| it.items.first().copied()))
-                .map(|q| q.resolution_px())
-                .unwrap_or(0);
-            if first_res > last_res && last_res > 0 {
-                items.reverse();
+            let quality_sort = obj
+                .get("quality_sort")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase());
+            match quality_sort.as_deref() {
+                Some("bottom") => {}
+                Some("top") => items.reverse(),
+                _ => {
+                    let first_rank = items
+                        .first()
+                        .and_then(|it| {
+                            it.quality.or_else(|| {
+                                it.items.iter().copied().max_by_key(|q| q.canonical_rank())
+                            })
+                        })
+                        .map(|q| q.canonical_rank())
+                        .unwrap_or(0);
+                    let last_rank = items
+                        .last()
+                        .and_then(|it| {
+                            it.quality.or_else(|| {
+                                it.items.iter().copied().max_by_key(|q| q.canonical_rank())
+                            })
+                        })
+                        .map(|q| q.canonical_rank())
+                        .unwrap_or(0);
+                    if first_rank > last_rank {
+                        items.reverse();
+                    }
+                }
             }
         }
         if items.is_empty() {
@@ -1081,9 +1101,14 @@ impl Default for DelayProfile {
     }
 }
 
+/// Return true for canonical Usenet protocol aliases (`"usenet"` or `"nzb"`).
+pub fn is_usenet_protocol(protocol: &str) -> bool {
+    protocol.eq_ignore_ascii_case("usenet") || protocol.eq_ignore_ascii_case("nzb")
+}
+
 impl DelayProfile {
     pub fn protocol_allowed(&self, protocol: &str) -> bool {
-        if protocol.eq_ignore_ascii_case("usenet") {
+        if is_usenet_protocol(protocol) {
             self.enable_usenet
         } else {
             self.enable_torrent
@@ -1091,7 +1116,7 @@ impl DelayProfile {
     }
 
     pub fn delay_minutes(&self, protocol: &str) -> u32 {
-        if protocol.eq_ignore_ascii_case("usenet") {
+        if is_usenet_protocol(protocol) {
             self.usenet_delay_mins
         } else {
             self.torrent_delay_mins
@@ -1237,6 +1262,7 @@ impl ReleaseProfile {
     }
 
     /// Mirrors `TermMatcherService`: supports `/regex/i` or case-insensitive substring match.
+    /// Uses the cached, size-bounded regex compiler (with safe `fancy_regex` fallback for lookarounds).
     pub fn term_matches(term: &str, release_title: &str) -> bool {
         let t = term.trim();
         if t.is_empty() {
@@ -1246,14 +1272,12 @@ impl ReleaseProfile {
             if let Some(last_slash) = t[1..].rfind('/') {
                 let pat = &t[1..1 + last_slash];
                 let flags = &t[2 + last_slash..];
-                let regex_pat = if flags.contains('i') {
-                    format!("(?i){pat}")
+                let matched = if flags.contains('i') {
+                    crate::custom_formats::ci_regex_is_match(pat, release_title)
                 } else {
-                    pat.to_string()
+                    crate::custom_formats::ci_regex_is_match(&format!("(?-i:{pat})"), release_title)
                 };
-                if let Ok(re) = Regex::new(&regex_pat) {
-                    return re.is_match(release_title);
-                }
+                return matched;
             }
         }
         release_title
@@ -1533,5 +1557,95 @@ mod tests {
         qp.format_scores.insert("Season Pack".into(), -10_000);
         qp.cutoff_format_score = 1700;
         assert_eq!(qp.effective_disk_cutoff_format_score(&[sp]), 1700);
+    }
+
+    #[test]
+    fn as01_as33_as34_as39_profile_ordering_regex_nzb_and_pack_cutoff() {
+        let cf_map = HashMap::new();
+        let prof_same_res = json!({
+            "name": "SameRes + DVD",
+            "upgradeAllowed": true,
+            "cutoff": "Remux-1080p",
+            "items": [
+                { "name": "Remux-1080p", "allowed": true },
+                { "name": "Bluray-1080p", "allowed": true },
+                { "name": "WEBDL-1080p", "allowed": true },
+                { "name": "HDTV-1080p", "allowed": false },
+                { "name": "DVD", "allowed": false }
+            ]
+        });
+        let qp = ArrQualityProfile::from_trash_profile_json(
+            &prof_same_res,
+            MediaKind::Movie,
+            &cf_map,
+            None,
+        )
+        .unwrap();
+        assert!(
+            qp.get_index(ArrQuality::Remux1080p, false).index
+                > qp.get_index(ArrQuality::Hdtv1080p, false).index
+        );
+        assert!(
+            qp.get_index(ArrQuality::Remux1080p, false).index
+                > qp.get_index(ArrQuality::Dvd, false).index
+        );
+
+        // AS-33: lookaround in ReleaseProfile::term_matches
+        assert!(ReleaseProfile::term_matches(
+            "/(?!1080p)x265/i",
+            "Show.S01E01.720p.x265-GRP"
+        ));
+
+        // AS-34: nzb treated identically to usenet in DelayProfile
+        let dp = DelayProfile {
+            enable_usenet: true,
+            enable_torrent: false,
+            usenet_delay_mins: 15,
+            torrent_delay_mins: 60,
+            ..Default::default()
+        };
+        assert!(dp.protocol_allowed("nzb"));
+        assert_eq!(dp.delay_minutes("nzb"), 15);
+        let dp_tor = DelayProfile {
+            enable_usenet: false,
+            enable_torrent: true,
+            ..Default::default()
+        };
+        assert!(!dp_tor.protocol_allowed("nzb"));
+
+        // AS-39: mutually exclusive pack-only CFs take max instead of sum
+        let mut p = ArrQualityProfile::preset("HD-1080p", MediaKind::Tv);
+        let sp = CustomFormat {
+            id: "sp".into(),
+            name: "Season Pack".into(),
+            include_when_renaming: false,
+            default_score: None,
+            specifications: vec![CustomFormatSpecification {
+                name: "SP".into(),
+                negate: false,
+                required: true,
+                spec: CustomFormatSpecKind::ReleaseType {
+                    release_type: crate::parser::ReleaseType::SeasonPack,
+                },
+            }],
+        };
+        let msp = CustomFormat {
+            id: "msp".into(),
+            name: "Multi-Season Pack".into(),
+            include_when_renaming: false,
+            default_score: None,
+            specifications: vec![CustomFormatSpecification {
+                name: "MSP".into(),
+                negate: false,
+                required: true,
+                spec: CustomFormatSpecKind::ReleaseType {
+                    release_type: crate::parser::ReleaseType::MultiSeasonPack,
+                },
+            }],
+        };
+        p.format_scores.insert("Season Pack".into(), 5000);
+        p.format_scores.insert("Multi-Season Pack".into(), 5000);
+        p.cutoff_format_score = 10_000;
+        assert_eq!(p.effective_disk_cutoff_format_score(&[sp, msp]), 5000);
     }
 }

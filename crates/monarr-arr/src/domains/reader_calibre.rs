@@ -733,6 +733,25 @@ fn validate_local_path_shape(path: &Path, label: &str) -> Result<()> {
 fn validate_trusted_binary(path: &Path) -> Result<()> {
     validate_local_path_shape(path, "calibredb binary path")?;
     validate_regular_non_symlink_file(path, "calibredb binary path")?;
+    let canon = fs::canonicalize(path).map_err(|_| {
+        MonarrError::Policy("calibredb binary path could not be canonicalized".into())
+    })?;
+    if canon != path {
+        return Err(MonarrError::Policy(
+            "calibredb binary path must be canonical without symlink components".into(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::metadata(&canon)
+            .map_err(|_| MonarrError::Policy("calibredb binary metadata unavailable".into()))?;
+        if meta.permissions().mode() & 0o022 != 0 {
+            return Err(MonarrError::Policy(
+                "calibredb binary must not be group- or world-writable".into(),
+            ));
+        }
+    }
     Ok(())
 }
 

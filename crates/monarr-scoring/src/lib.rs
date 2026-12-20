@@ -591,11 +591,7 @@ impl QualityProfile {
                     continue;
                 };
 
-                let ci_pat = if raw_pat.starts_with("(?") {
-                    raw_pat.to_string()
-                } else {
-                    format!("(?i){raw_pat}")
-                };
+                let ci_pat = format!("(?i:{raw_pat})");
                 let valid_pat = if Regex::new(&ci_pat).is_ok() {
                     ci_pat
                 } else if Regex::new(raw_pat).is_ok() {
@@ -683,7 +679,17 @@ fn re_se() -> &'static Regex {
 pub fn parse_release(raw_title: &str) -> ParsedRelease {
     let ep_info = parse_episode_title(raw_title);
     let mv_info = parse_movie_title(raw_title);
-    let q_model = ep_info.quality.clone();
+    let looks_episodic = !ep_info.season_numbers.is_empty()
+        || !ep_info.episode_numbers.is_empty()
+        || !ep_info.absolute_episode_numbers.is_empty()
+        || ep_info.air_date.is_some()
+        || ep_info.full_season
+        || ep_info.is_partial_season;
+    let q_model = if looks_episodic {
+        ep_info.quality.clone()
+    } else {
+        mv_info.quality.clone()
+    };
 
     let season = ep_info
         .season_numbers
@@ -929,7 +935,11 @@ pub fn parse_release(raw_title: &str) -> ParsedRelease {
         absolute_episodes,
         air_date: ep_info.air_date,
         quality: Some(q_model),
-        languages: mv_info.languages,
+        languages: if looks_episodic {
+            ep_info.languages
+        } else {
+            mv_info.languages
+        },
         hardcoded_subs: mv_info.hardcoded_subs,
         release_type: ep_info.release_type,
         imdb_id: mv_info.imdb_id,

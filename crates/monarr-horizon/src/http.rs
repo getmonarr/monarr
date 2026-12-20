@@ -111,14 +111,68 @@ impl PoliteHttpClient {
         db: Option<&Database>,
         use_conditional: bool,
     ) -> Result<FetchOutcome> {
-        self.get_text_with_policy(source, url, db, use_conditional, IpScopePolicy::PublicOnly)
+        self.get_text_with_policy_and_auth(
+            source,
+            url,
+            None,
+            db,
+            use_conditional,
+            IpScopePolicy::PublicOnly,
+        )
+        .await
+    }
+
+    pub async fn get_text_with_bearer(
+        &self,
+        source: &str,
+        url: &str,
+        bearer: &str,
+        db: Option<&Database>,
+        use_conditional: bool,
+    ) -> Result<FetchOutcome> {
+        self.get_text_with_policy_and_auth(
+            source,
+            url,
+            Some(bearer),
+            db,
+            use_conditional,
+            IpScopePolicy::PublicOnly,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn get_text_with_policy_and_bearer_for_test(
+        &self,
+        source: &str,
+        url: &str,
+        bearer: Option<&str>,
+        db: Option<&Database>,
+        use_conditional: bool,
+        policy: IpScopePolicy,
+    ) -> Result<FetchOutcome> {
+        self.get_text_with_policy_and_auth(source, url, bearer, db, use_conditional, policy)
             .await
     }
 
+    #[cfg(test)]
     async fn get_text_with_policy(
         &self,
         source: &str,
         url: &str,
+        db: Option<&Database>,
+        use_conditional: bool,
+        policy: IpScopePolicy,
+    ) -> Result<FetchOutcome> {
+        self.get_text_with_policy_and_auth(source, url, None, db, use_conditional, policy)
+            .await
+    }
+
+    async fn get_text_with_policy_and_auth(
+        &self,
+        source: &str,
+        url: &str,
+        bearer: Option<&str>,
         db: Option<&Database>,
         use_conditional: bool,
         policy: IpScopePolicy,
@@ -157,6 +211,9 @@ impl PoliteHttpClient {
                 .get(current_url.as_str())
                 .header(USER_AGENT, &self.user_agent);
             if same_origin {
+                if let Some(tok) = bearer {
+                    req = req.bearer_auth(tok);
+                }
                 if let Some(ref etag) = cond_etag {
                     req = req.header(IF_NONE_MATCH, etag);
                 }
@@ -271,6 +328,90 @@ impl PoliteHttpClient {
             etag,
             last_modified,
         })
+    }
+
+    pub async fn post_json_bounded(
+        &self,
+        source: &str,
+        url: &str,
+        payload: &serde_json::Value,
+        max_bytes: usize,
+    ) -> Result<serde_json::Value> {
+        self.post_json_bounded_with_policy(
+            source,
+            url,
+            payload,
+            max_bytes,
+            IpScopePolicy::PublicOnly,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn post_json_bounded_with_policy_for_test(
+        &self,
+        source: &str,
+        url: &str,
+        payload: &serde_json::Value,
+        max_bytes: usize,
+        policy: IpScopePolicy,
+    ) -> Result<serde_json::Value> {
+        self.post_json_bounded_with_policy(source, url, payload, max_bytes, policy)
+            .await
+    }
+
+    async fn post_json_bounded_with_policy(
+        &self,
+        source: &str,
+        url: &str,
+        payload: &serde_json::Value,
+        max_bytes: usize,
+        policy: IpScopePolicy,
+    ) -> Result<serde_json::Value> {
+        let validated = validate_http_url_with_policy(url, policy)?;
+        let breaker = self.breaker_for(source);
+        if let Err(until) = breaker.check_ready() {
+            return Err(MonarrError::Network(format!(
+                "source '{source}' circuit open until {until}"
+            )));
+        }
+        self.bucket_for(source).acquire().await;
+        let resp = match self
+            .client
+            .post(validated)
+            .header(USER_AGENT, &self.user_agent)
+            .json(payload)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("{source} POST failed: {}", redact_error(&e));
+                breaker.record_failure(&msg);
+                return Err(MonarrError::Network(msg));
+            }
+        };
+        let status = resp.status();
+        if !status.is_success() {
+            let msg = format!("{source} HTTP {status}");
+            breaker.record_failure(&msg);
+            return Err(MonarrError::Network(msg));
+        }
+        let val = match monarr_kernel::http::read_bounded_json::<serde_json::Value>(
+            resp,
+            max_bytes.min(self.max_body_bytes),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!("{source} JSON decode failed: {e}");
+                breaker.record_failure(&msg);
+                return Err(MonarrError::Network(msg));
+            }
+        };
+        breaker.record_success();
+        Ok(val)
     }
 
     pub async fn record_source_result(

@@ -174,16 +174,112 @@ struct RetentionSafetyState {
 }
 
 const ACTIVE_MEDIA_REQUEST_MATCH_SQL: &str = "
-    lower(trim(r.status)) IN ('pending', 'approved')
+    (
+        lower(trim(r.status)) IN ('pending', 'approved', 'processing', 'partially_available')
+        OR (
+            lower(trim(r.status)) NOT IN ('declined', 'failed', 'available')
+            AND (
+                lower(trim(COALESCE(r.media_status, ''))) IN ('pending', 'processing', 'partially_available')
+                OR EXISTS (
+                    SELECT 1 FROM request_reservations rr
+                    WHERE rr.request_id = r.id AND rr.provision = 'pending'
+                )
+            )
+        )
+    )
     AND (
         r.catalog_item_id = c.id
         OR (
             r.catalog_item_id IS NULL
             AND r.kind = c.kind
-            AND r.external_id IS NOT NULL
-            AND trim(r.external_id) <> ''
-            AND c.external_id IS NOT NULL
-            AND r.external_id = c.external_id
+            AND (
+                (
+                    r.tmdb_id IS NOT NULL
+                    AND (
+                        lower(trim(COALESCE(c.external_id, ''))) IN (
+                            CAST(r.tmdb_id AS TEXT),
+                            'tmdb:' || CAST(r.tmdb_id AS TEXT)
+                        )
+                        OR (
+                            json_valid(c.metadata_json)
+                            AND json_extract(c.metadata_json, '$.tmdb_id') = r.tmdb_id
+                        )
+                        OR EXISTS (
+                            SELECT 1 FROM external_ids ei
+                            WHERE ei.catalog_item_id = c.id
+                              AND lower(ei.scheme) = 'tmdb'
+                              AND ei.value = CAST(r.tmdb_id AS TEXT)
+                        )
+                    )
+                )
+                OR (
+                    r.tvdb_id IS NOT NULL
+                    AND (
+                        lower(trim(COALESCE(c.external_id, ''))) IN (
+                            CAST(r.tvdb_id AS TEXT),
+                            'tvdb:' || CAST(r.tvdb_id AS TEXT)
+                        )
+                        OR (
+                            json_valid(c.metadata_json)
+                            AND json_extract(c.metadata_json, '$.tvdb_id') = r.tvdb_id
+                        )
+                        OR EXISTS (
+                            SELECT 1 FROM external_ids ei
+                            WHERE ei.catalog_item_id = c.id
+                              AND lower(ei.scheme) = 'tvdb'
+                              AND ei.value = CAST(r.tvdb_id AS TEXT)
+                        )
+                    )
+                )
+                OR (
+                    r.external_id IS NOT NULL
+                    AND trim(r.external_id) <> ''
+                    AND (
+                        (
+                            c.external_id IS NOT NULL
+                            AND trim(c.external_id) <> ''
+                            AND (
+                                lower(trim(r.external_id)) = lower(trim(c.external_id))
+                                OR (r.kind = 'movie' AND lower(trim(r.external_id)) = 'tmdb:' || lower(trim(c.external_id)))
+                                OR (r.kind = 'movie' AND lower(trim(c.external_id)) = 'tmdb:' || lower(trim(r.external_id)))
+                                OR (r.kind = 'tv' AND lower(trim(r.external_id)) = 'tvdb:' || lower(trim(c.external_id)))
+                                OR (r.kind = 'tv' AND lower(trim(c.external_id)) = 'tvdb:' || lower(trim(r.external_id)))
+                            )
+                        )
+                        OR (
+                            json_valid(c.metadata_json)
+                            AND (
+                                (json_extract(c.metadata_json, '$.tmdb_id') IS NOT NULL
+                                    AND lower(trim(r.external_id)) IN (
+                                        CAST(json_extract(c.metadata_json, '$.tmdb_id') AS TEXT),
+                                        'tmdb:' || CAST(json_extract(c.metadata_json, '$.tmdb_id') AS TEXT)
+                                    )
+                                    AND r.kind = 'movie')
+                                OR (json_extract(c.metadata_json, '$.tvdb_id') IS NOT NULL
+                                    AND lower(trim(r.external_id)) IN (
+                                        CAST(json_extract(c.metadata_json, '$.tvdb_id') AS TEXT),
+                                        'tvdb:' || CAST(json_extract(c.metadata_json, '$.tvdb_id') AS TEXT)
+                                    )
+                                    AND r.kind = 'tv')
+                            )
+                        )
+                        OR EXISTS (
+                            SELECT 1 FROM external_ids ei
+                            WHERE ei.catalog_item_id = c.id
+                              AND (
+                                  lower(ei.scheme || ':' || ei.value) = lower(trim(r.external_id))
+                                  OR (
+                                      lower(ei.value) = lower(trim(r.external_id))
+                                      AND (
+                                          (r.kind = 'movie' AND lower(ei.scheme) = 'tmdb')
+                                          OR (r.kind = 'tv' AND lower(ei.scheme) = 'tvdb')
+                                      )
+                                  )
+                              )
+                        )
+                    )
+                )
+            )
         )
     )";
 
@@ -597,9 +693,12 @@ impl RetentionEngine {
         let mut blocked_by_safety_count = 0usize;
 
         for item in available_items {
+            // AS-57: Use max(latest_watch, item.updated_at) so freshly upgraded/re-imported
+            // items are not immediately pruned based on an ancient pre-upgrade watch event.
             let last_activity = latest_watches
                 .get(&item.id)
                 .copied()
+                .map(|w| w.max(item.updated_at))
                 .unwrap_or(item.updated_at);
             let unwatched_days =
                 u32::try_from((now - last_activity).num_days().max(0)).unwrap_or(0);
@@ -608,6 +707,9 @@ impl RetentionEngine {
             }
 
             let paths = files_by_item.remove(&item.id).unwrap_or_default();
+            if paths.is_empty() {
+                continue;
+            }
             let root_path_check = item.root_path.clone();
             let recycle_check = cfg.recycle_dir.clone();
             let file_check_res = tokio::task::spawn_blocking(move || {
@@ -1005,9 +1107,12 @@ impl RetentionEngine {
                 continue;
             }
             let media = self.db.list_media_files(Some(item.id.clone())).await?;
+            if media.is_empty() {
+                continue;
+            }
             let cfg = self.current_cfg();
             let operation = Uuid::new_v4();
-            let files = tokio::task::spawn_blocking(move || -> Result<Vec<RecycleFile>> {
+            let files = match tokio::task::spawn_blocking(move || -> Result<Vec<RecycleFile>> {
                 media
                     .into_iter()
                     .map(|media| {
@@ -1029,7 +1134,14 @@ impl RetentionEngine {
                     .collect()
             })
             .await
-            .map_err(|e| MonarrError::Internal(e.to_string()))??;
+            .map_err(|e| MonarrError::Internal(e.to_string()))?
+            {
+                Ok(f) => f,
+                Err(err) => {
+                    warn!(catalog_item_id = %item.id, error = %err, "skipping retention candidate with missing/inaccessible file");
+                    continue;
+                }
+            };
             let item_id = item.id.clone();
             let coverage = self
                 .db
@@ -1219,7 +1331,13 @@ impl RetentionEngine {
                 return Err(hold("invalid restoration file ownership"));
             }
         }
-        let preview = self.preview_required(&plan, false)? || dry_run.unwrap_or(true);
+        // AS-57: Explicit live restore (dry_run == Some(false)) is exempt from emergency
+        // cfg.dry_run / rule.dry_run so operators are never locked out of restoring media.
+        let preview = if dry_run == Some(false) {
+            self.restore_preview_required(&plan)?
+        } else {
+            true
+        };
         let done = status == "restored";
         if !preview && !done {
             plan.check_movie_scope()?;
@@ -1254,7 +1372,7 @@ impl RetentionEngine {
                 tokio::task::spawn_blocking(move || -> Result<()> {
                     let _lease = lease;
                     let _permit = permit;
-                    if engine.preview_required(&snapshot, false)? {
+                    if engine.restore_preview_required(&snapshot)? {
                         return Err(hold("live restoration disabled"));
                     }
                     StorageEngine::restore_recycled_file(
@@ -1287,7 +1405,7 @@ impl RetentionEngine {
         step: Snapshot,
     ) -> Result<RestoreReceipt> {
         let item = &plan.files[0].media.catalog_item_id;
-        let bindings = self.checked_bindings(item, plan).await?;
+        let bindings = self.checked_bindings_inner(item, plan, true).await?;
         let catalog = self
             .db
             .get_catalog_item(item)
@@ -1370,7 +1488,7 @@ impl RetentionEngine {
             );
         }
         RecycleFile::confirm_set(observed).await?;
-        if self.preview_required(plan, false)? && step != Snapshot::Check {
+        if self.restore_preview_required(plan)? && step != Snapshot::Check {
             return Err(hold("live restoration disabled"));
         }
         let plan = plan.clone();
@@ -1498,6 +1616,8 @@ impl RetentionEngine {
         let now = Utc::now();
         let preview = auth.is_preview();
         let cfg = self.current_cfg();
+        let staging_forced = self.is_staging_preview_forced();
+        let effective_preview = preview || staging_forced || cfg.dry_run;
         let mut entries = Vec::new();
         let (mut pruned, mut would_prune, mut blocked, mut deferred_watched) = (0, 0, 0, 0);
         let mut due = self.list_queue(Some("staging")).await?;
@@ -1510,45 +1630,114 @@ impl RetentionEngine {
         );
         let current_policy_digest = monarr_core::compute_policy_digest(&policy_ctx, None);
         let mut batch_decisions = Vec::with_capacity(due_rows.len());
+        let recycle_dir_for_dev = cfg.recycle_dir.clone();
         for row in &due_rows {
             if let Ok(plan) =
                 serde_json::from_value::<RecycleProposal>(row.verdict_json["proposal"].clone())
             {
                 let rev = plan.rule.updated_at.to_rfc3339();
-                let mut observed = Vec::with_capacity(plan.files.len());
-                for file in &plan.files {
-                    let stat = StorageEngine::inspect_file(&file.media.path)
-                        .or_else(|_| StorageEngine::inspect_file(&file.destination));
-                    match stat {
-                        Ok(id) => observed.push(ObservedFileIdentity {
-                            path: file.media.path.to_string_lossy().into_owned(),
-                            dev: id.dev,
-                            ino: id.ino,
-                            nlink: id.nlink,
-                            size_bytes: id.size_bytes,
-                            revision: Some(rev.clone()),
-                            stat_ok: true,
-                            library_owned: true,
-                            uid: None,
-                            gid: None,
-                            mode: None,
-                        }),
-                        Err(_) => observed.push(ObservedFileIdentity {
-                            path: file.media.path.to_string_lossy().into_owned(),
-                            dev: file.identity.dev,
-                            ino: file.identity.ino,
-                            nlink: 0,
-                            size_bytes: file.identity.size_bytes,
-                            revision: Some(rev.clone()),
-                            stat_ok: false,
-                            library_owned: true,
-                            uid: None,
-                            gid: None,
-                            mode: None,
-                        }),
-                    }
-                }
-                let root_dev = observed.first().filter(|f| f.stat_ok).map(|f| f.dev);
+                let bindings = self
+                    .db
+                    .list_transfer_bindings_for_item(&row.catalog_item_id)
+                    .await
+                    .unwrap_or_default();
+                let guardian_available = if let Some(checker) = &self.safety_checker {
+                    checker.guardian_available().await
+                } else {
+                    bindings.is_empty()
+                };
+                let guardian_healthy =
+                    guardian_available && self.is_guardian_online(!bindings.is_empty()).await;
+                let legacy_hnr_protected = bindings.iter().any(|b| b.hnr_protected)
+                    || if let Some(checker) = &self.safety_checker {
+                        checker
+                            .is_hnr_protected(&row.catalog_item_id)
+                            .await
+                            .unwrap_or(true)
+                    } else {
+                        false
+                    };
+                let files_to_stat = plan.files.clone();
+                let root_path_stat = plan.root.clone();
+                let recycle_stat = recycle_dir_for_dev.clone();
+                let rev_stat = rev.clone();
+                let (observed, root_dev, staging_dev, all_same_mount) =
+                    tokio::task::spawn_blocking(move || {
+                        let mut observed = Vec::with_capacity(files_to_stat.len());
+                        let root_dev = std::fs::symlink_metadata(&root_path_stat).ok().map(|_m| {
+                            #[cfg(unix)]
+                            {
+                                _m.dev()
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                0u64
+                            }
+                        });
+                        let staging_dev = recycle_stat
+                            .as_ref()
+                            .filter(|p| p.exists())
+                            .and_then(|p| std::fs::symlink_metadata(p).ok())
+                            .map(|_m| {
+                                #[cfg(unix)]
+                                {
+                                    _m.dev()
+                                }
+                                #[cfg(not(unix))]
+                                {
+                                    0u64
+                                }
+                            });
+                        let mut all_same_mount = true;
+                        for file in &files_to_stat {
+                            let stat = StorageEngine::inspect_file(&file.media.path)
+                                .or_else(|_| StorageEngine::inspect_file(&file.destination));
+                            match stat {
+                                Ok(id) => {
+                                    if let Some(rd) = root_dev {
+                                        if id.dev != rd {
+                                            all_same_mount = false;
+                                        }
+                                    }
+                                    observed.push(ObservedFileIdentity {
+                                        path: file.media.path.to_string_lossy().into_owned(),
+                                        dev: id.dev,
+                                        ino: id.ino,
+                                        nlink: id.nlink,
+                                        size_bytes: id.size_bytes,
+                                        revision: Some(rev_stat.clone()),
+                                        stat_ok: true,
+                                        library_owned: file.media.path.starts_with(&root_path_stat),
+                                        uid: None,
+                                        gid: None,
+                                        mode: None,
+                                    });
+                                }
+                                Err(_) => {
+                                    all_same_mount = false;
+                                    observed.push(ObservedFileIdentity {
+                                        path: file.media.path.to_string_lossy().into_owned(),
+                                        dev: file.identity.dev,
+                                        ino: file.identity.ino,
+                                        nlink: 0,
+                                        size_bytes: file.identity.size_bytes,
+                                        revision: Some(rev_stat.clone()),
+                                        stat_ok: false,
+                                        library_owned: file.media.path.starts_with(&root_path_stat),
+                                        uid: None,
+                                        gid: None,
+                                        mode: None,
+                                    });
+                                }
+                            }
+                        }
+                        (observed, root_dev, staging_dev, all_same_mount)
+                    })
+                    .await
+                    .map_err(|e| MonarrError::Internal(e.to_string()))?;
+                let staging_same_mount =
+                    matches!((root_dev, staging_dev), (Some(a), Some(b)) if a == b);
+                let target_present = !observed.is_empty() && observed.iter().all(|f| f.stat_ok);
                 let facts = SafetyEvidenceFacts {
                     instance_id: Some("maintainerr".into()),
                     info_hash: row.id.clone(),
@@ -1559,10 +1748,10 @@ impl RetentionEngine {
                     files: observed,
                     total_bytes: plan.files.iter().map(|f| f.media.size_bytes).sum(),
                     is_private_metainfo: Some(false),
-                    legacy_hnr_protected: false,
+                    legacy_hnr_protected,
                     tracker_rule: None,
                     protected_tag_or_category: false,
-                    active_transfer_busy: false,
+                    active_transfer_busy: !bindings.is_empty() && !guardian_healthy,
                     siblings: Vec::new(),
                     offline_siblings: 0,
                     mirrored_instance_ambiguous: false,
@@ -1570,20 +1759,23 @@ impl RetentionEngine {
                         root_path: plan.root.to_string_lossy().into_owned(),
                         exists: root_dev.is_some(),
                         dev: root_dev,
-                        same_mount_for_all_files: true,
-                        staging_same_mount: true,
+                        same_mount_for_all_files: all_same_mount,
+                        staging_same_mount,
                     },
                     active_readers: ActiveReaderEvidence {
                         check_available: true,
-                        active_count: 0,
-                        blocks_detach: false,
+                        active_count: usize::from(self.is_stream_deferred()),
+                        blocks_detach: cfg.defer_during_active_streams && self.is_stream_deferred(),
                         sources: Vec::new(),
                     },
                     writer_lease: WriterLeaseEvidence::default(),
-                    guardian_enabled: true,
-                    guardian_healthy: true,
-                    caller_owns_catalog_item: true,
-                    target_present: true,
+                    guardian_enabled: guardian_available,
+                    guardian_healthy,
+                    caller_owns_catalog_item: plan
+                        .files
+                        .iter()
+                        .all(|f| f.media.catalog_item_id == row.catalog_item_id),
+                    target_present,
                     evidence_timestamp: Some(now),
                     observation_max_age_secs: 300,
                     policy_context: policy_ctx.clone(),
@@ -1613,21 +1805,27 @@ impl RetentionEngine {
                 ref policy_digest,
                 ref receipt,
             } => {
-                let consumed = self.review_store.validate_and_consume(
-                    monarr_core::ReviewScopeKind::RetentionExecute,
-                    principal,
-                    review_digest,
-                    policy_digest,
-                    &batch_decisions,
-                    &current_policy_digest,
-                    now,
-                )?;
-                if &consumed != receipt {
-                    return Err(MonarrError::Policy(
-                        "retention review_digest receipt mismatch; re-preview required".into(),
-                    ));
+                // AS-57: Check staging_preview_required / cfg.dry_run BEFORE consuming digest
+                // so a forced dry-run never burns the operator's review digest.
+                if effective_preview {
+                    receipt.clone()
+                } else {
+                    let consumed = self.review_store.validate_and_consume(
+                        monarr_core::ReviewScopeKind::RetentionExecute,
+                        principal,
+                        review_digest,
+                        policy_digest,
+                        &batch_decisions,
+                        &current_policy_digest,
+                        now,
+                    )?;
+                    if &consumed != receipt {
+                        return Err(MonarrError::Policy(
+                            "retention review_digest receipt mismatch; re-preview required".into(),
+                        ));
+                    }
+                    consumed
                 }
-                consumed
             }
             monarr_core::RemovalApplyAuth::AutomatedPolicy {
                 ref scheduler_owner,
@@ -1664,7 +1862,13 @@ impl RetentionEngine {
                 }
             }
             match self
-                .process_entry_with_gates(&row, preview, automatic, pre_stage_gate, &mut fence_hold)
+                .process_entry_with_gates(
+                    &row,
+                    effective_preview,
+                    automatic,
+                    pre_stage_gate,
+                    &mut fence_hold,
+                )
                 .await
             {
                 Ok(Decision::Preview(count)) => {
@@ -1694,12 +1898,28 @@ impl RetentionEngine {
             entries.push(entry);
         }
         Ok(json!({
-            "dry_run": preview,
+            "dry_run": effective_preview,
             "review_digest": receipt.review_digest,
             "policy_digest": receipt.policy_digest,
             "evaluated": entries.len(), "pruned": pruned, "would_prune": would_prune,
             "blocked": blocked, "deferred_watched": deferred_watched, "entries": entries,
         }))
+    }
+
+    fn restore_preview_required(&self, plan: &RecycleProposal) -> Result<bool> {
+        let cfg = self.current_cfg();
+        if self.is_mutation_locked() {
+            return Err(hold("library mutations are locked"));
+        }
+        if cfg.defer_during_active_streams && self.is_stream_deferred() {
+            return Err(hold("active stream"));
+        }
+        for file in &plan.files {
+            if destination(&cfg, plan.operation, &file.media.id)? != file.destination {
+                return Err(hold("recycle destination changed"));
+            }
+        }
+        Ok(false)
     }
 
     fn preview_required(&self, plan: &RecycleProposal, automatic: bool) -> Result<bool> {
@@ -1840,7 +2060,19 @@ impl RetentionEngine {
         item: &str,
         plan: &RecycleProposal,
     ) -> Result<Vec<monarr_core::TransferBinding>> {
+        self.checked_bindings_inner(item, plan, false).await
+    }
+
+    async fn checked_bindings_inner(
+        &self,
+        item: &str,
+        plan: &RecycleProposal,
+        is_restore: bool,
+    ) -> Result<Vec<monarr_core::TransferBinding>> {
         let bindings = self.db.list_transfer_bindings_for_item(item).await?;
+        if is_restore {
+            return Ok(bindings);
+        }
         if bindings
             .iter()
             .any(|b| b.hnr_protected || b.info_hash.is_empty())
@@ -2021,7 +2253,12 @@ impl RetentionEngine {
                 }
             }
             if last_activity.is_some_and(|time| time >= row.queued_at)
-                || (Utc::now() - last_activity.unwrap_or(plan.item_updated_at)).num_days() < i64::from(rule.min_unwatched_days)
+                || (Utc::now()
+                    - last_activity
+                        .map(|t| t.max(plan.item_updated_at))
+                        .unwrap_or(plan.item_updated_at))
+                .num_days()
+                    < i64::from(rule.min_unwatched_days)
             {
                 // A recorded intent may already have moved members. Never
                 // report that set as deferred. Hold it for explicit restore.
@@ -3416,6 +3653,7 @@ mod tests {
             .execute_due_queue_reviewed(Some(false), Some(&rd), Some(&pd))
             .await
             .unwrap();
+        assert_eq!(held_preview["dry_run"], json!(true));
         assert_eq!(held_preview["pruned"], json!(0));
         assert_eq!(held_preview["would_prune"], json!(1));
         assert!(files[0].path.exists());
@@ -3452,5 +3690,95 @@ mod tests {
             .unwrap();
         assert_eq!(retry_restore["status"], json!("restored"));
         assert_eq!(std::fs::read(&files[0].path).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn as12_as57_protects_processing_partial_and_normalized_requests_and_allows_dry_run_restore(
+    ) {
+        let (_dir, db, engine, lib) = setup_engine().await;
+        let old = Utc::now() - ChronoDuration::days(400);
+        let fresh = Utc::now();
+
+        let seed_movie =
+            |id: String, ext: String, updated_at: chrono::DateTime<Utc>, path: PathBuf| {
+                let db = db.clone();
+                async move {
+                    let bytes = format!("data-{id}");
+                    std::fs::write(&path, bytes.as_bytes()).unwrap();
+                    let meta = std::fs::metadata(&path).unwrap();
+                    db.upsert_catalog_item(&CatalogItem {
+                        id: id.clone(),
+                        kind: MediaKind::Movie,
+                        title: format!("Movie {id}"),
+                        year: Some(2024),
+                        external_id: Some(ext),
+                        monitored: true,
+                        quality_profile: "default".into(),
+                        root_path: path.parent().unwrap().to_path_buf(),
+                        status: "available".into(),
+                        metadata_json: json!({}),
+                        created_at: old,
+                        updated_at,
+                    })
+                    .await
+                    .unwrap();
+                    let mut mf = MediaFileEntry::discovered(&id, path, &meta);
+                    mf.id = format!("mf-{id}");
+                    db.insert_media_file(&mf).await.unwrap();
+                }
+            };
+
+        // 1) Protected via 'partially_available' request linked by catalog_item_id.
+        seed_movie(
+            "m-part".into(),
+            "tmdb:101".into(),
+            old,
+            lib.join("part.mkv"),
+        )
+        .await;
+        // 2) Protected via unlinked 'processing' request with "tmdb:550" vs catalog "550".
+        seed_movie("m-norm".into(), "550".into(), old, lib.join("norm.mkv")).await;
+        // 3) Recently updated item with 400d-old watch event must NOT be proposed.
+        seed_movie(
+            "m-fresh".into(),
+            "tmdb:202".into(),
+            fresh,
+            lib.join("fresh.mkv"),
+        )
+        .await;
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO media_requests (id, kind, title, external_id, requested_by, status, catalog_item_id, created_at, updated_at)
+                 VALUES ('r-part', 'movie', 'Part', 'tmdb:101', 'alice', 'partially_available', 'm-part', ?1, ?1)",
+                [old.to_rfc3339()],
+            )
+            .map_err(db_error)?;
+            conn.execute(
+                "INSERT INTO media_requests (id, kind, title, external_id, requested_by, status, catalog_item_id, created_at, updated_at)
+                 VALUES ('r-norm', 'movie', 'Norm', 'tmdb:550', 'alice', 'processing', NULL, ?1, ?1)",
+                [old.to_rfc3339()],
+            )
+            .map_err(db_error)?;
+            conn.execute(
+                "INSERT INTO watch_events (id, catalog_item_id, media_file_id, profile_name, position_secs, duration_secs, completed, watched_at)
+                 VALUES ('we-1', 'm-fresh', 'mf-m-fresh', 'default', 3600.0, 3600.0, 1, ?1)",
+                [old.to_rfc3339()],
+            )
+            .map_err(db_error)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let mut cfg = engine.current_cfg();
+        cfg.dry_run = true;
+        cfg.auto_execute_due = false;
+        engine.update_config(cfg);
+        let rule = create_rule(&engine, "rule-as12").await;
+        let queued = engine.queue_candidates(&rule.id).await.unwrap();
+        assert!(
+            queued.is_empty(),
+            "expected all 3 items protected/skipped, got {queued:?}"
+        );
     }
 }

@@ -119,7 +119,9 @@ pub fn parse_bluray_rss(xml: &str) -> Result<Vec<RawSighting>> {
     let mut pub_date = String::new();
     let mut item_poster: Option<String> = None;
 
-    let year_re = Regex::new(r"\b(19\d{2}|20\d{2})\b").expect("valid year regex");
+    let year_re = Regex::new(r"(?:\((19\d{2}|20\d{2})\)|\b(19\d{2}|20\d{2})\b)\s*$")
+        .expect("valid year regex");
+    let paren_year_re = Regex::new(r"\((19\d{2}|20\d{2})\)").expect("valid paren year regex");
     let img_re = Regex::new(r#"(?i)<img\b[^>]*\bsrc=['"]([^'"]+)['"]"#).expect("valid img regex");
 
     let append_field = |tag: &str,
@@ -221,6 +223,7 @@ pub fn parse_bluray_rss(xml: &str) -> Result<Vec<RawSighting>> {
                         &pub_date,
                         item_poster.take(),
                         &year_re,
+                        &paren_year_re,
                         &img_re,
                     ) {
                         out.push(sighting);
@@ -251,6 +254,7 @@ fn build_bluray_sighting(
     pub_date: &str,
     media_poster: Option<String>,
     year_re: &Regex,
+    paren_year_re: &Regex,
     img_re: &Regex,
 ) -> Option<RawSighting> {
     let raw = decode_html_entities(raw_title.trim());
@@ -288,9 +292,16 @@ fn build_bluray_sighting(
             .and_then(|c| sanitize_rss_poster(&c[1]))
     });
     let desc_clean = strip_html_tags(&desc_html);
-    let year = year_re
-        .captures(&desc_clean)
-        .and_then(|c| c[1].parse::<u16>().ok());
+    // Prefer a parenthesized production year in title/description (or a right-anchored year
+    // at the end of description) so sequel numbers like "Blade Runner 2049" or
+    // "2001: A Space Odyssey" do not collide with the release year.
+    let year = paren_year_re
+        .captures_iter(&clean_title)
+        .last()
+        .or_else(|| paren_year_re.captures_iter(&desc_clean).last())
+        .or_else(|| year_re.captures(&desc_clean))
+        .and_then(|c| c.get(1).or_else(|| c.get(2)))
+        .and_then(|m| m.as_str().parse::<u16>().ok());
 
     let observed_time_utc = parse_rfc2822_or_desc_date(pub_date.trim(), &desc_clean)?;
 

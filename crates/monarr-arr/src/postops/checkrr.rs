@@ -7,7 +7,7 @@ use monarr_core::{
     MonarrEvent, PostImportProcessor, Result, SafetyVerdict,
 };
 use monarr_db::rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use monarr_db::{Database, PostprocessJobRow, PostprocessJobV2Row};
+use monarr_db::{Database, PostprocessJobV2Row};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -16,6 +16,7 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -34,6 +35,8 @@ pub struct ContainerProbeResult {
     pub format_name: Option<String>,
     pub stream_count: Option<usize>,
     pub ffprobe_available: bool,
+    #[serde(default)]
+    pub inconclusive: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,7 +67,7 @@ pub struct IntegrityScanReport {
 /// FLAC, ZIP/EPUB/CBZ, RAR, MP3/ID3, Ogg, PDF) without mutating source files.
 #[derive(Clone)]
 pub struct IntegrityEngine {
-    cfg: IntegrityModuleConfig,
+    cfg: Arc<RwLock<IntegrityModuleConfig>>,
     db: Database,
     events: EventBus,
 }
@@ -106,6 +109,7 @@ struct IntegrityJobDetail {
 enum IntegrityClassification {
     Healthy { detail: String },
     Corrupt { detail: String },
+    Inconclusive { detail: String },
     UnavailableMount { detail: String },
     IdentityChanged { detail: String },
 }
@@ -127,6 +131,90 @@ fn file_identity(meta: &std::fs::Metadata) -> (u64, u64, u64) {
     #[cfg(not(unix))]
     {
         (0, 0, meta.len())
+    }
+}
+
+#[cfg(unix)]
+fn unix_nofollow_nonblock_flags() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        // O_NONBLOCK | O_NOFOLLOW
+        0x0004 | 0x0100
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        // O_NONBLOCK | O_NOFOLLOW
+        0o4000 | 0o100000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        // O_NONBLOCK | O_NOFOLLOW
+        0o4000 | 0o400000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    )))]
+    {
+        0
+    }
+}
+
+fn open_regular_file_nofollow(path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(unix_nofollow_nonblock_flags())
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "target is not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = path.symlink_metadata()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "target is not a regular file",
+            ));
+        }
+        File::open(path)
     }
 }
 
@@ -168,19 +256,31 @@ fn check_root_and_file_access(
             file_path.display()
         )
     })?;
-    if !meta.is_file() {
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(format!(
             "unavailable target '{}': not a regular file",
             file_path.display()
         ));
     }
-    if let Err(e) = File::open(file_path) {
-        return Err(format!(
+    let opened = open_regular_file_nofollow(file_path).map_err(|e| {
+        format!(
             "unavailable mount or unreadable file '{}': {e}",
+            file_path.display()
+        )
+    })?;
+    let fd_meta = opened.metadata().map_err(|e| {
+        format!(
+            "unavailable mount or unreadable metadata '{}': {e}",
+            file_path.display()
+        )
+    })?;
+    if !fd_meta.is_file() {
+        return Err(format!(
+            "unavailable target '{}': not a regular file",
             file_path.display()
         ));
     }
-    Ok(file_identity(&meta))
+    Ok(file_identity(&fd_meta))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -469,9 +569,119 @@ fn load_media_and_evidence(
     )))
 }
 
+fn verify_job_lease_active_conn(
+    conn: &Connection,
+    job: &PostprocessJobV2Row,
+    now: chrono::DateTime<Utc>,
+) -> Result<()> {
+    let Some(ref lease_owner) = job.lease_owner else {
+        return Ok(());
+    };
+    let row: Option<(String, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT status, lease_owner, lease_expires_at
+             FROM postprocess_jobs WHERE id = ?1",
+            params![job.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    let Some((status, db_owner, db_expires_raw)) = row else {
+        return Err(MonarrError::Policy("postprocess job lost its claim".into()));
+    };
+    if status != "running" || db_owner.as_deref() != Some(lease_owner.as_str()) {
+        return Err(MonarrError::Policy("postprocess job lost its claim".into()));
+    }
+    let Some(expires_raw) = db_expires_raw else {
+        return Err(MonarrError::Policy(
+            "postprocess job lost its claim (missing lease expiry)".into(),
+        ));
+    };
+    let expires_at = chrono::DateTime::parse_from_rfc3339(expires_raw.trim())
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|_| {
+            MonarrError::Policy("postprocess job lost its claim (invalid lease expiry)".into())
+        })?;
+    if expires_at <= now {
+        return Err(MonarrError::Policy(
+            "postprocess job lost its claim (lease expired)".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl IntegrityEngine {
     pub fn new(cfg: IntegrityModuleConfig, db: Database, events: EventBus) -> Self {
-        Self { cfg, db, events }
+        Self {
+            cfg: Arc::new(RwLock::new(cfg)),
+            db,
+            events,
+        }
+    }
+
+    pub fn update_cfg(&self, cfg: IntegrityModuleConfig) {
+        if let Ok(mut guard) = self.cfg.write() {
+            *guard = cfg;
+        } else {
+            // Recover poisoned lock so live dry-run/config updates never silently drop.
+            *self.cfg.write().unwrap_or_else(|e| e.into_inner()) = cfg;
+        }
+    }
+
+    fn current_cfg(&self) -> IntegrityModuleConfig {
+        self.cfg
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    async fn sort_files_least_recently_scanned(
+        &self,
+        files: &mut [monarr_db::MediaFileEntry],
+    ) -> Result<()> {
+        if files.len() <= 1 {
+            return Ok(());
+        }
+        let scanned_at: HashMap<String, String> = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT key, updated_at FROM kv_settings WHERE key LIKE ?1")
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let prefix_like = format!("{INTEGRITY_EVIDENCE_KEY_PREFIX}%");
+                let rows = stmt
+                    .query_map(params![prefix_like], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut out = HashMap::new();
+                for row in rows {
+                    let (key, updated_at) =
+                        row.map_err(|e| MonarrError::Database(e.to_string()))?;
+                    if let Some(mf_id) = key.strip_prefix(INTEGRITY_EVIDENCE_KEY_PREFIX) {
+                        out.insert(mf_id.to_string(), updated_at);
+                    }
+                }
+                Ok(out)
+            })
+            .await?;
+        files.sort_by(|a, b| {
+            let ta = scanned_at
+                .get(&a.id)
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            let tb = scanned_at
+                .get(&b.id)
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            match (ta, tb) {
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (Some(da), Some(db)) => da.cmp(&db).then_with(|| a.id.cmp(&b.id)),
+                (None, None) => a.id.cmp(&b.id),
+            }
+        });
+        Ok(())
     }
 
     async fn load_scan_context(
@@ -481,6 +691,9 @@ impl IntegrityEngine {
         HashMap<String, PathBuf>,
         HashMap<String, IntegrityJobDetail>,
     )> {
+        if selected.is_empty() {
+            return Ok((HashMap::new(), HashMap::new()));
+        }
         let mut item_ids: Vec<String> =
             selected.iter().map(|f| f.catalog_item_id.clone()).collect();
         item_ids.sort();
@@ -491,41 +704,123 @@ impl IntegrityEngine {
             .map(|item| (item.id, item.root_path))
             .collect();
 
-        let jobs = self.db.list_postprocess_jobs_v2(None).await?;
         let mut prev_details = HashMap::new();
-        for job in jobs {
-            if job.id.starts_with("checkrr:") {
+        if selected.len() <= 64 {
+            let job_ids: Vec<String> = selected
+                .iter()
+                .map(|f| format!("checkrr:{}", f.id))
+                .collect();
+            let kv_keys: Vec<String> = selected.iter().map(|f| evidence_key_for(&f.id)).collect();
+            let (legacy_rows, kv_entries) = self
+                .db
+                .with_conn(move |conn| {
+                    let job_placeholders = (1..=job_ids.len())
+                        .map(|i| format!("?{i}"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let job_sql = format!(
+                        "SELECT id, status, detail_json FROM postprocess_jobs WHERE id IN ({job_placeholders})"
+                    );
+                    let mut job_stmt = conn
+                        .prepare(&job_sql)
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let job_params: Vec<&dyn monarr_db::rusqlite::ToSql> = job_ids
+                        .iter()
+                        .map(|s| s as &dyn monarr_db::rusqlite::ToSql)
+                        .collect();
+                    let legacy_iter = job_stmt
+                        .query_map(job_params.as_slice(), |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                            ))
+                        })
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let mut legacy_rows = Vec::new();
+                    for row in legacy_iter {
+                        legacy_rows.push(row.map_err(|e| MonarrError::Database(e.to_string()))?);
+                    }
+
+                    let kv_placeholders = (1..=kv_keys.len())
+                        .map(|i| format!("?{i}"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let kv_sql = format!(
+                        "SELECT key, value_json FROM kv_settings WHERE key IN ({kv_placeholders})"
+                    );
+                    let mut kv_stmt = conn
+                        .prepare(&kv_sql)
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let kv_params: Vec<&dyn monarr_db::rusqlite::ToSql> = kv_keys
+                        .iter()
+                        .map(|s| s as &dyn monarr_db::rusqlite::ToSql)
+                        .collect();
+                    let kv_iter = kv_stmt
+                        .query_map(kv_params.as_slice(), |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let mut kv_entries = Vec::new();
+                    for row in kv_iter {
+                        kv_entries.push(row.map_err(|e| MonarrError::Database(e.to_string()))?);
+                    }
+                    Ok((legacy_rows, kv_entries))
+                })
+                .await?;
+            for (job_id, status, detail_raw) in legacy_rows {
+                let detail_val: serde_json::Value =
+                    serde_json::from_str(&detail_raw).unwrap_or_default();
                 let mut parsed: IntegrityJobDetail =
-                    serde_json::from_value(job.detail_json).unwrap_or_default();
+                    serde_json::from_value(detail_val).unwrap_or_default();
                 if parsed.status_kind.is_empty() {
-                    parsed.status_kind = job.status;
+                    parsed.status_kind = status;
                 }
-                prev_details.insert(job.id, parsed);
+                prev_details.insert(job_id, parsed);
             }
-        }
-        let kv_entries = self
-            .db
-            .with_conn(|conn| {
-                let mut stmt = conn
-                    .prepare("SELECT key, value_json FROM kv_settings WHERE key LIKE ?1")
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let prefix_like = format!("{INTEGRITY_EVIDENCE_KEY_PREFIX}%");
-                let rows = stmt
-                    .query_map(params![prefix_like], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let mut out = Vec::new();
-                for row in rows {
-                    out.push(row.map_err(|e| MonarrError::Database(e.to_string()))?);
+            for (key, value_json) in kv_entries {
+                if let Some(mf_id) = key.strip_prefix(INTEGRITY_EVIDENCE_KEY_PREFIX) {
+                    if let Ok(parsed) = serde_json::from_str::<IntegrityJobDetail>(&value_json) {
+                        prev_details.insert(format!("checkrr:{mf_id}"), parsed);
+                    }
                 }
-                Ok(out)
-            })
-            .await?;
-        for (key, value_json) in kv_entries {
-            if let Some(mf_id) = key.strip_prefix(INTEGRITY_EVIDENCE_KEY_PREFIX) {
-                if let Ok(parsed) = serde_json::from_str::<IntegrityJobDetail>(&value_json) {
-                    prev_details.insert(format!("checkrr:{mf_id}"), parsed);
+            }
+        } else {
+            let jobs = self.db.list_postprocess_jobs_v2(None).await?;
+            for job in jobs {
+                if job.id.starts_with("checkrr:") {
+                    let mut parsed: IntegrityJobDetail =
+                        serde_json::from_value(job.detail_json).unwrap_or_default();
+                    if parsed.status_kind.is_empty() {
+                        parsed.status_kind = job.status;
+                    }
+                    prev_details.insert(job.id, parsed);
+                }
+            }
+            let kv_entries = self
+                .db
+                .with_conn(|conn| {
+                    let mut stmt = conn
+                        .prepare("SELECT key, value_json FROM kv_settings WHERE key LIKE ?1")
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let prefix_like = format!("{INTEGRITY_EVIDENCE_KEY_PREFIX}%");
+                    let rows = stmt
+                        .query_map(params![prefix_like], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let mut out = Vec::new();
+                    for row in rows {
+                        out.push(row.map_err(|e| MonarrError::Database(e.to_string()))?);
+                    }
+                    Ok(out)
+                })
+                .await?;
+            for (key, value_json) in kv_entries {
+                if let Some(mf_id) = key.strip_prefix(INTEGRITY_EVIDENCE_KEY_PREFIX) {
+                    if let Ok(parsed) = serde_json::from_str::<IntegrityJobDetail>(&value_json) {
+                        prev_details.insert(format!("checkrr:{mf_id}"), parsed);
+                    }
                 }
             }
         }
@@ -540,9 +835,51 @@ impl IntegrityEngine {
         self.db
             .with_conn(move |conn| {
                 let tx = conn
-                    .unchecked_transaction()
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                 {
+                    let mut stmt = tx
+                        .prepare_cached(
+                            "INSERT INTO kv_settings (key, value_json, updated_at)
+                             VALUES (?1, ?2, ?3)
+                             ON CONFLICT(key) DO UPDATE SET
+                                value_json = excluded.value_json,
+                                updated_at = excluded.updated_at",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    for (mf_id, val) in items {
+                        let key = evidence_key_for(&mf_id);
+                        let raw = serde_json::to_string(&val)
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        stmt.execute(params![key, raw, now])
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    }
+                }
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await
+    }
+
+    async fn persist_evidence_batch_for_job(
+        &self,
+        job: &PostprocessJobV2Row,
+        items: Vec<(String, serde_json::Value)>,
+    ) -> Result<()> {
+        if job.dry_run {
+            return self.ensure_job_lease_active(job).await;
+        }
+        let job_snapshot = job.clone();
+        self.db
+            .with_conn(move |conn| {
+                let now_dt = Utc::now();
+                let now = now_dt.to_rfc3339();
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                verify_job_lease_active_conn(&tx, &job_snapshot, now_dt)?;
+                if !items.is_empty() {
                     let mut stmt = tx
                         .prepare_cached(
                             "INSERT INTO kv_settings (key, value_json, updated_at)
@@ -574,6 +911,7 @@ impl IntegrityEngine {
         cur_identity: Option<(u64, u64, u64)>,
         probe: Option<&ContainerProbeResult>,
     ) -> EvaluatedIntegrity {
+        let cfg = self.current_cfg();
         let (dev, ino, size_bytes) = match cur_identity {
             Some((d, i, s)) => (Some(d), Some(i), Some(s)),
             None => (
@@ -582,13 +920,32 @@ impl IntegrityEngine {
                 prev.and_then(|p| p.size_bytes),
             ),
         };
+        let same_identity = cur_identity.is_some_and(|(d, i, s)| {
+            prev.is_some_and(|p| p.dev == Some(d) && p.ino == Some(i) && p.size_bytes == Some(s))
+        });
         let sha256 = probe
             .and_then(|p| p.sha256.clone())
             .or_else(|| prev.and_then(|p| p.sha256.clone()));
-        let probe_method = probe.map(|p| p.probe_method.clone());
-        let format_name = probe.and_then(|p| p.format_name.clone());
-        let stream_count = probe.and_then(|p| p.stream_count);
-        let ffprobe_available = probe.map(|p| p.ffprobe_available);
+        let probe_method = probe.map(|p| p.probe_method.clone()).or_else(|| {
+            same_identity
+                .then(|| prev.and_then(|p| p.probe_method.clone()))
+                .flatten()
+        });
+        let format_name = probe.and_then(|p| p.format_name.clone()).or_else(|| {
+            same_identity
+                .then(|| prev.and_then(|p| p.format_name.clone()))
+                .flatten()
+        });
+        let stream_count = probe.and_then(|p| p.stream_count).or_else(|| {
+            same_identity
+                .then(|| prev.and_then(|p| p.stream_count))
+                .flatten()
+        });
+        let ffprobe_available = probe.map(|p| p.ffprobe_available).or_else(|| {
+            same_identity
+                .then(|| prev.and_then(|p| p.ffprobe_available))
+                .flatten()
+        });
 
         match classification {
             IntegrityClassification::Healthy { detail } => {
@@ -612,6 +969,32 @@ impl IntegrityEngine {
                 EvaluatedIntegrity {
                     healthy: true,
                     status: "healthy",
+                    detail,
+                    reacquire_recommended: false,
+                    detail_json: serde_json::to_value(job_detail).unwrap_or_default(),
+                }
+            }
+            IntegrityClassification::Inconclusive { detail } => {
+                let job_detail = IntegrityJobDetail {
+                    detail: detail.clone(),
+                    status_kind: "inconclusive".to_string(),
+                    dev,
+                    ino,
+                    size_bytes,
+                    sha256,
+                    confirmation_count: prev.map_or(0, |p| p.confirmation_count),
+                    confirmed_persistent: prev.is_some_and(|p| p.confirmed_persistent),
+                    sha256_confirmation_count: prev.map_or(0, |p| p.sha256_confirmation_count),
+                    reacquire_dispatched: prev.is_some_and(|p| p.reacquire_dispatched),
+                    reacquire_attempts: prev.map_or(0, |p| p.reacquire_attempts),
+                    probe_method,
+                    format_name,
+                    stream_count,
+                    ffprobe_available,
+                };
+                EvaluatedIntegrity {
+                    healthy: false,
+                    status: "inconclusive",
                     detail,
                     reacquire_recommended: false,
                     detail_json: serde_json::to_value(job_detail).unwrap_or_default(),
@@ -656,10 +1039,10 @@ impl IntegrityEngine {
                     sha256_confirmation_count: 0,
                     reacquire_dispatched: false,
                     reacquire_attempts: 0,
-                    probe_method,
-                    format_name,
-                    stream_count,
-                    ffprobe_available,
+                    probe_method: probe.map(|p| p.probe_method.clone()),
+                    format_name: probe.and_then(|p| p.format_name.clone()),
+                    stream_count: probe.and_then(|p| p.stream_count),
+                    ffprobe_available: probe.map(|p| p.ffprobe_available),
                 };
                 EvaluatedIntegrity {
                     healthy: false,
@@ -671,7 +1054,24 @@ impl IntegrityEngine {
             }
             IntegrityClassification::Corrupt { detail } => {
                 let prev_corrupt = prev.is_some_and(|p| p.status_kind == "corrupt");
-                let confirmation_count = if prev_corrupt {
+                let prev_reliable = prev.is_some_and(|p| {
+                    is_reliable_detailed_probe_fields(
+                        p.probe_method.as_deref(),
+                        &p.detail,
+                        p.sha256.as_deref(),
+                    )
+                });
+                let preserve_prev_detailed =
+                    probe.is_none() && prev_corrupt && same_identity && prev_reliable;
+                let effective_detail = if preserve_prev_detailed {
+                    prev.map(|p| p.detail.clone())
+                        .unwrap_or_else(|| detail.clone())
+                } else {
+                    detail.clone()
+                };
+                let confirmation_count = if preserve_prev_detailed {
+                    prev.map_or(1, |p| p.confirmation_count.max(1))
+                } else if prev_corrupt {
                     prev.map_or(1, |p| p.confirmation_count.saturating_add(1))
                 } else {
                     1
@@ -685,11 +1085,6 @@ impl IntegrityEngine {
                         p.sha256.as_deref(),
                     )
                 });
-                let same_identity = cur_identity.is_some_and(|(d, i, s)| {
-                    prev.is_some_and(|p| {
-                        p.dev == Some(d) && p.ino == Some(i) && p.size_bytes == Some(s)
-                    })
-                });
                 let sha256_confirmation_count = if probe_reliable {
                     if prev_corrupt
                         && same_identity
@@ -699,25 +1094,29 @@ impl IntegrityEngine {
                     } else {
                         1
                     }
+                } else if preserve_prev_detailed {
+                    // Header-only scans must not downgrade prior detailed SHA-256 confirmation counts.
+                    prev.map_or(0, |p| p.sha256_confirmation_count)
                 } else {
                     0
                 };
                 let prev_dispatched = prev.is_some_and(|p| p.reacquire_dispatched);
                 let prev_attempts = prev.map_or(0, |p| p.reacquire_attempts);
 
+                // Never mark reacquire_dispatched true until claim_replacement_search actually claims it.
                 let (reacquire_dispatched, reacquire_attempts, reacquire_recommended) =
-                    if confirmed_persistent && self.cfg.trigger_reacquire_on_corrupt {
+                    if confirmed_persistent && cfg.trigger_reacquire_on_corrupt {
                         if !prev_dispatched && prev_attempts == 0 {
-                            (true, 1, true)
+                            (prev_dispatched, 1, true)
                         } else {
-                            (true, prev_attempts, false)
+                            (prev_dispatched, prev_attempts, false)
                         }
                     } else {
                         (prev_dispatched, prev_attempts, confirmed_persistent)
                     };
 
                 let job_detail = IntegrityJobDetail {
-                    detail: detail.clone(),
+                    detail: effective_detail.clone(),
                     status_kind: "corrupt".to_string(),
                     dev,
                     ino,
@@ -736,7 +1135,7 @@ impl IntegrityEngine {
                 EvaluatedIntegrity {
                     healthy: false,
                     status: "corrupt",
-                    detail,
+                    detail: effective_detail,
                     reacquire_recommended,
                     detail_json: serde_json::to_value(job_detail).unwrap_or_default(),
                 }
@@ -745,7 +1144,7 @@ impl IntegrityEngine {
     }
 
     pub fn verify_file_header(path: &Path) -> (bool, String) {
-        let Ok(mut f) = File::open(path) else {
+        let Ok(mut f) = open_regular_file_nofollow(path) else {
             return (false, "file missing or unreadable".to_string());
         };
         let Ok(meta) = f.metadata() else {
@@ -793,7 +1192,7 @@ impl IntegrityEngine {
         if !hdr_ok {
             return (false, hdr_msg);
         }
-        let Ok(mut f) = File::open(path) else {
+        let Ok(mut f) = open_regular_file_nofollow(path) else {
             return (
                 false,
                 "file missing or unreadable for tail probe".to_string(),
@@ -853,8 +1252,11 @@ impl IntegrityEngine {
         time_budget_ms: Option<u64>,
     ) -> Result<IntegrityScanReport> {
         let started = Instant::now();
-        let files = self.db.list_media_files(None).await?;
+        let mut files = self.db.list_media_files(None).await?;
         let total_library_files = files.len();
+        if limit.is_some_and(|lim| lim < files.len()) || time_budget_ms.is_some() {
+            self.sort_files_least_recently_scanned(&mut files).await?;
+        }
         let target_count = match limit {
             Some(lim) => files.len().min(lim),
             None => files.len(),
@@ -912,6 +1314,21 @@ impl IntegrityEngine {
                                             f.size_bytes
                                         ),
                                     }
+                                } else if let Some(prev_corrupt) = prev.filter(|p| {
+                                    p.status_kind == "corrupt"
+                                        && p.dev == Some(dev)
+                                        && p.ino == Some(ino)
+                                        && p.size_bytes == Some(disk_size)
+                                        && is_reliable_detailed_probe_fields(
+                                            p.probe_method.as_deref(),
+                                            &p.detail,
+                                            p.sha256.as_deref(),
+                                        )
+                                }) {
+                                    // Header-only scan cannot refute a prior reliable detailed failure.
+                                    IntegrityClassification::Corrupt {
+                                        detail: prev_corrupt.detail.clone(),
+                                    }
                                 } else {
                                     IntegrityClassification::Healthy { detail: hdr_detail }
                                 }
@@ -930,7 +1347,6 @@ impl IntegrityEngine {
 
         let now = Utc::now();
         let mut results = Vec::with_capacity(probed.len());
-        let mut db_jobs = Vec::with_capacity(probed.len());
         let mut evidence_batch = Vec::with_capacity(probed.len());
         let mut healthy_cnt = 0usize;
         let mut corrupt_cnt = 0usize;
@@ -964,19 +1380,6 @@ impl IntegrityEngine {
             }
 
             evidence_batch.push((f.id.clone(), eval.detail_json.clone()));
-            db_jobs.push(PostprocessJobRow {
-                id: job_id,
-                module_id: ModuleId::Integrity.as_str().to_string(),
-                catalog_item_id: f.catalog_item_id,
-                media_file_id: Some(f.id.clone()),
-                job_kind: "integrity_check".to_string(),
-                status: eval.status.to_string(),
-                inode_lock_checked: true,
-                dry_run: true,
-                detail_json: eval.detail_json,
-                created_at: now,
-                updated_at: now,
-            });
 
             results.push(IntegrityCheckResult {
                 media_file_id: f.id,
@@ -987,7 +1390,7 @@ impl IntegrityEngine {
             });
         }
 
-        self.db.insert_postprocess_jobs_batch(&db_jobs).await?;
+        // Background scans persist evidence strictly in kv_settings (never non-canonical postprocess_jobs statuses).
         self.persist_evidence_batch(evidence_batch).await?;
         results.sort_by_key(|r| r.healthy);
         let scanned = results.len();
@@ -1041,8 +1444,11 @@ impl IntegrityEngine {
         include_sha256: bool,
     ) -> Result<DetailedIntegrityScanReport> {
         let started = Instant::now();
-        let files = self.db.list_media_files(None).await?;
+        let mut files = self.db.list_media_files(None).await?;
         let total_library_files = files.len();
+        if limit.is_some_and(|lim| lim < files.len()) || time_budget_ms.is_some() {
+            self.sort_files_least_recently_scanned(&mut files).await?;
+        }
         let target_count = match limit {
             Some(lim) => files.len().min(lim),
             None => files.len(),
@@ -1051,10 +1457,8 @@ impl IntegrityEngine {
         let (roots, prev_details) = self.load_scan_context(&selected).await?;
         let budget = time_budget_ms.map(Duration::from_millis);
 
-        let now = Utc::now();
         let mut entries = Vec::with_capacity(selected.len());
         let mut results = Vec::with_capacity(selected.len());
-        let mut db_jobs = Vec::with_capacity(selected.len());
         let mut evidence_batch = Vec::with_capacity(selected.len());
         let mut healthy_cnt = 0usize;
         let mut corrupt_cnt = 0usize;
@@ -1077,91 +1481,16 @@ impl IntegrityEngine {
             .await
             .map_err(|e| MonarrError::Internal(format!("integrity access check failed: {e}")))?;
 
-            let (probe, classification, cur_identity) = match access {
-                Err(unavail) => {
-                    let probe = ContainerProbeResult {
-                        healthy: false,
-                        probe_method: "mount_check".to_string(),
-                        detail: unavail.clone(),
-                        sha256: None,
-                        format_name: None,
-                        stream_count: None,
-                        ffprobe_available: false,
-                    };
-                    (
-                        probe,
-                        IntegrityClassification::UnavailableMount { detail: unavail },
-                        None,
-                    )
-                }
-                Ok((dev, ino, disk_size)) => {
-                    if let Some((pd, pi)) = prev
-                        .and_then(|p| p.dev.zip(p.ino))
-                        .filter(|&(pd, pi)| (pd, pi) != (dev, ino))
-                    {
-                        let detail =
-                            format!("file identity changed (inode {pd}:{pi} -> {dev}:{ino})");
-                        let probe = ContainerProbeResult {
-                            healthy: false,
-                            probe_method: "identity_check".to_string(),
-                            detail: detail.clone(),
-                            sha256: None,
-                            format_name: None,
-                            stream_count: None,
-                            ffprobe_available: false,
-                        };
-                        (
-                            probe,
-                            IntegrityClassification::IdentityChanged { detail },
-                            Some((dev, ino, disk_size)),
-                        )
-                    } else {
-                        let mut probe = probe_container_with_tools(
-                            &f.path,
-                            ffprobe_bin,
-                            ffmpeg_bin,
-                            include_sha256,
-                            None,
-                        )
-                        .await?;
-                        let sha_changed = prev
-                            .and_then(|p| p.sha256.as_deref())
-                            .zip(probe.sha256.as_deref())
-                            .is_some_and(|(old_sha, new_sha)| old_sha != new_sha);
-                        let classification = if sha_changed {
-                            probe.healthy = false;
-                            let detail = "file identity changed (sha256 mismatch)".to_string();
-                            probe.detail = detail.clone();
-                            IntegrityClassification::IdentityChanged { detail }
-                        } else if !probe.healthy {
-                            IntegrityClassification::Corrupt {
-                                detail: probe.detail.clone(),
-                            }
-                        } else if f.size_bytes > 0 && disk_size < f.size_bytes {
-                            probe.healthy = false;
-                            let detail = format!(
-                                "file truncated on disk ({disk_size} < {} expected bytes)",
-                                f.size_bytes
-                            );
-                            probe.detail = detail.clone();
-                            IntegrityClassification::Corrupt { detail }
-                        } else if f.size_bytes > 0 && disk_size != f.size_bytes {
-                            probe.healthy = false;
-                            let detail = format!(
-                                "file identity changed (size {} -> {disk_size} bytes)",
-                                f.size_bytes
-                            );
-                            probe.detail = detail.clone();
-                            IntegrityClassification::IdentityChanged { detail }
-                        } else {
-                            IntegrityClassification::Healthy {
-                                detail: probe.detail.clone(),
-                            }
-                        };
-                        (probe, classification, Some((dev, ino, disk_size)))
-                    }
-                }
-            };
+            let (probe, classification, cur_identity) = evaluate_file_probe(
+                &f,
+                prev,
+                access,
+                ffprobe_bin,
+                ffmpeg_bin,
+                include_sha256,
+                None,
+            )
+            .await?;
 
             let eval = self.evaluate_outcome(classification, prev, cur_identity, Some(&probe));
             match eval.status {
@@ -1171,19 +1500,6 @@ impl IntegrityEngine {
             }
 
             evidence_batch.push((f.id.clone(), eval.detail_json.clone()));
-            db_jobs.push(PostprocessJobRow {
-                id: job_id,
-                module_id: ModuleId::Integrity.as_str().to_string(),
-                catalog_item_id: f.catalog_item_id,
-                media_file_id: Some(f.id.clone()),
-                job_kind: "integrity_check".to_string(),
-                status: eval.status.to_string(),
-                inode_lock_checked: true,
-                dry_run: true,
-                detail_json: eval.detail_json,
-                created_at: now,
-                updated_at: now,
-            });
 
             let res = IntegrityCheckResult {
                 media_file_id: f.id,
@@ -1196,7 +1512,7 @@ impl IntegrityEngine {
             entries.push(DetailedIntegrityEntry { result: res, probe });
         }
 
-        self.db.insert_postprocess_jobs_batch(&db_jobs).await?;
+        // Background scans persist evidence strictly in kv_settings (never non-canonical postprocess_jobs statuses).
         self.persist_evidence_batch(evidence_batch).await?;
         let scanned = results.len();
         let truncated = scanned < total_library_files;
@@ -1220,7 +1536,7 @@ impl IntegrityEngine {
     /// corruption evidence for its current revision and has not yet been
     /// durably claimed for replacement search.
     pub async fn is_replacement_search_eligible(&self, media_file_id: &str) -> Result<bool> {
-        if !self.cfg.trigger_reacquire_on_corrupt {
+        if !self.current_cfg().trigger_reacquire_on_corrupt {
             return Ok(false);
         }
 
@@ -1248,7 +1564,7 @@ impl IntegrityEngine {
     }
 
     pub async fn claim_replacement_search(&self, media_file_id: &str) -> Result<Option<String>> {
-        if !self.cfg.trigger_reacquire_on_corrupt {
+        if !self.current_cfg().trigger_reacquire_on_corrupt {
             return Ok(None);
         }
 
@@ -1365,6 +1681,28 @@ impl IntegrityEngine {
                     return Ok(None);
                 }
 
+                // Mark evidence as dispatched only once the durable replacement claim is inserted.
+                let ev_key = evidence_key_for(&mf_id);
+                if let Some(ev_raw) = tx
+                    .query_row(
+                        "SELECT value_json FROM kv_settings WHERE key = ?1",
+                        params![ev_key],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?
+                {
+                    if let Ok(mut parsed) = serde_json::from_str::<IntegrityJobDetail>(&ev_raw) {
+                        parsed.reacquire_dispatched = true;
+                        if let Ok(updated) = serde_json::to_string(&parsed) {
+                            let _ = tx.execute(
+                                "UPDATE kv_settings SET value_json = ?2, updated_at = ?3 WHERE key = ?1",
+                                params![ev_key, updated, now],
+                            );
+                        }
+                    }
+                }
+
                 tx.commit()
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                 Ok(Some(cur_catalog_item_id))
@@ -1427,11 +1765,25 @@ impl IntegrityEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let files = self.db.list_media_files(None).await?;
-            let file = files
-                .into_iter()
-                .find(|f| f.id == mf_id)
-                .ok_or_else(|| MonarrError::NotFound(format!("active media file '{mf_id}'")))?;
+            let mf_id_check = mf_id.to_string();
+            let active: Option<bool> = self
+                .db
+                .with_conn(move |conn| {
+                    conn.query_row(
+                        "SELECT superseded = 0 FROM media_files WHERE id = ?1",
+                        params![mf_id_check],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+                })
+                .await?;
+            let file = if active == Some(true) {
+                self.db.get_media_file(mf_id).await?
+            } else {
+                None
+            }
+            .ok_or_else(|| MonarrError::NotFound(format!("active media file '{mf_id}'")))?;
             let (roots, prev_details) = self.load_scan_context(std::slice::from_ref(&file)).await?;
             let prev = prev_details.get(&format!("checkrr:{}", file.id));
             let root_opt = roots.get(&file.catalog_item_id).cloned();
@@ -1456,9 +1808,11 @@ impl IntegrityEngine {
             let parsed_detail: IntegrityJobDetail =
                 serde_json::from_value(eval.detail_json.clone()).unwrap_or_default();
 
-            self.ensure_job_lease_active(job).await?;
-            self.persist_evidence_batch(vec![(file.id.clone(), eval.detail_json.clone())])
-                .await?;
+            self.persist_evidence_batch_for_job(
+                job,
+                vec![(file.id.clone(), eval.detail_json.clone())],
+            )
+            .await?;
 
             let replacement_search_eligible = if job.dry_run {
                 false
@@ -1495,8 +1849,11 @@ impl IntegrityEngine {
             .get("time_budget_ms")
             .and_then(|v| v.as_u64())
             .map(Duration::from_millis);
-        let files = self.db.list_media_files(None).await?;
+        let mut files = self.db.list_media_files(None).await?;
         let total_library_files = files.len();
+        if limit.is_some_and(|lim| lim < files.len()) || budget.is_some() {
+            self.sort_files_least_recently_scanned(&mut files).await?;
+        }
         let target_count = match limit {
             Some(lim) => files.len().min(lim),
             None => files.len(),
@@ -1558,9 +1915,9 @@ impl IntegrityEngine {
             }));
         }
 
-        self.ensure_job_lease_active(job).await?;
         let scanned_ids: Vec<String> = evidence_batch.iter().map(|(id, _)| id.clone()).collect();
-        self.persist_evidence_batch(evidence_batch).await?;
+        self.persist_evidence_batch_for_job(job, evidence_batch)
+            .await?;
         if !job.dry_run {
             for id in scanned_ids {
                 if self.is_replacement_search_eligible(&id).await? {
@@ -1584,28 +1941,13 @@ impl IntegrityEngine {
     }
 
     async fn ensure_job_lease_active(&self, job: &PostprocessJobV2Row) -> Result<()> {
-        let Some(ref lease_owner) = job.lease_owner else {
+        if job.lease_owner.is_none() {
             return Ok(());
-        };
-        let job_id = job.id.clone();
-        let owner = lease_owner.clone();
-        let active: Option<bool> = self
-            .db
-            .with_conn(move |conn| {
-                conn.query_row(
-                    "SELECT status = 'running' AND lease_owner = ?2
-                     FROM postprocess_jobs WHERE id = ?1",
-                    params![job_id, owner],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| MonarrError::Database(e.to_string()))
-            })
-            .await?;
-        match active {
-            Some(true) => Ok(()),
-            _ => Err(MonarrError::Policy("postprocess job lost its claim".into())),
         }
+        let job_snapshot = job.clone();
+        self.db
+            .with_conn(move |conn| verify_job_lease_active_conn(conn, &job_snapshot, Utc::now()))
+            .await
     }
 }
 
@@ -1632,6 +1974,7 @@ async fn evaluate_file_probe(
                 format_name: None,
                 stream_count: None,
                 ffprobe_available: false,
+                inconclusive: false,
             };
             (
                 probe,
@@ -1653,6 +1996,7 @@ async fn evaluate_file_probe(
                     format_name: None,
                     stream_count: None,
                     ffprobe_available: false,
+                    inconclusive: false,
                 };
                 (
                     probe,
@@ -1672,7 +2016,18 @@ async fn evaluate_file_probe(
                     .and_then(|p| p.sha256.as_deref())
                     .zip(probe.sha256.as_deref())
                     .is_some_and(|(old_sha, new_sha)| old_sha != new_sha);
-                let classification = if sha_changed {
+                let prev_healthy = prev.is_some_and(|p| p.status_kind == "healthy");
+                let classification = if probe.inconclusive {
+                    IntegrityClassification::Inconclusive {
+                        detail: probe.detail.clone(),
+                    }
+                } else if sha_changed && prev_healthy && !probe.healthy {
+                    // Previously healthy file with identical (dev, ino, size) whose decode/probe now fails
+                    // is in-place bitrot rather than a benign replacement.
+                    IntegrityClassification::Corrupt {
+                        detail: probe.detail.clone(),
+                    }
+                } else if sha_changed {
                     probe.healthy = false;
                     let detail = "file identity changed (sha256 mismatch)".to_string();
                     probe.detail = detail.clone();
@@ -1710,7 +2065,7 @@ async fn evaluate_file_probe(
 
 /// Compute lowercase hex SHA-256 digest of `path` using a bounded 64 KiB read buffer.
 pub fn stream_sha256_file(path: &Path) -> Result<String> {
-    let mut f = File::open(path).map_err(|e| {
+    let mut f = open_regular_file_nofollow(path).map_err(|e| {
         MonarrError::Storage(format!(
             "failed opening '{}' for sha256: {e}",
             path.display()
@@ -1776,6 +2131,37 @@ fn parse_ffmpeg_out_time(value: &str) -> Option<f64> {
     (total.is_finite() && total >= 0.0).then_some(total)
 }
 
+fn parse_ffmpeg_progress_text(text: &str) -> FfmpegDecodeProgress {
+    let mut progress = FfmpegDecodeProgress::default();
+    for line in text.lines() {
+        if let Some((k, v)) = line.trim().split_once('=') {
+            let val = v.trim();
+            match k.trim() {
+                "out_time_us" => {
+                    if let Ok(us) = val.parse::<i64>() {
+                        if us >= 0 {
+                            progress.out_time_secs = Some(us as f64 / 1_000_000.0);
+                        }
+                    }
+                }
+                "out_time" => {
+                    if let Some(secs) = parse_ffmpeg_out_time(val) {
+                        // Overwrite on each progress update so out_time_us=N/A never freezes at frame 1.
+                        progress.out_time_secs = Some(secs);
+                    }
+                }
+                "progress" => {
+                    if val == "end" {
+                        progress.ended = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    progress
+}
+
 async fn read_decode_progress_bounded(
     mut stdout: tokio::process::ChildStdout,
 ) -> std::io::Result<FfmpegDecodeProgress> {
@@ -1794,34 +2180,8 @@ async fn read_decode_progress_bounded(
         }
         buf.extend_from_slice(&chunk[..n]);
     }
-    let mut progress = FfmpegDecodeProgress::default();
     let text = String::from_utf8_lossy(&buf);
-    for line in text.lines() {
-        if let Some((k, v)) = line.trim().split_once('=') {
-            let val = v.trim();
-            match k.trim() {
-                "out_time_us" => {
-                    if let Ok(us) = val.parse::<i64>() {
-                        if us >= 0 {
-                            progress.out_time_secs = Some(us as f64 / 1_000_000.0);
-                        }
-                    }
-                }
-                "out_time" => {
-                    if let Some(secs) = parse_ffmpeg_out_time(val) {
-                        progress.out_time_secs.get_or_insert(secs);
-                    }
-                }
-                "progress" => {
-                    if val == "end" {
-                        progress.ended = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(progress)
+    Ok(parse_ffmpeg_progress_text(&text))
 }
 
 async fn read_decode_stderr_bounded(
@@ -1836,13 +2196,36 @@ async fn read_decode_stderr_bounded(
     Ok(buf)
 }
 
+enum DecodeOutcome {
+    Ok,
+    Corrupt(String),
+    Inconclusive(String),
+}
+
 async fn verify_ffmpeg_decode(
     ffmpeg_bin: &Path,
     path: &Path,
     expected_duration: Option<f64>,
     cancel: Option<&CancellationToken>,
-) -> Result<std::result::Result<(), String>> {
+) -> Result<DecodeOutcome> {
     const DECODE_TIMEOUT_SECS: u64 = 120;
+    verify_ffmpeg_decode_with_timeout(
+        ffmpeg_bin,
+        path,
+        expected_duration,
+        Duration::from_secs(DECODE_TIMEOUT_SECS),
+        cancel,
+    )
+    .await
+}
+
+async fn verify_ffmpeg_decode_with_timeout(
+    ffmpeg_bin: &Path,
+    path: &Path,
+    expected_duration: Option<f64>,
+    timeout: Duration,
+    cancel: Option<&CancellationToken>,
+) -> Result<DecodeOutcome> {
     let abs_path = std::path::absolute(path)?;
     let mut child = match Command::new(ffmpeg_bin)
         .args([
@@ -1873,8 +2256,12 @@ async fn verify_ffmpeg_decode(
         .spawn()
     {
         Ok(c) => c,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Ok(())),
-        Err(e) => return Ok(Err(format!("ffmpeg decode launch error: {e}"))),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(DecodeOutcome::Ok),
+        Err(e) => {
+            return Ok(DecodeOutcome::Inconclusive(format!(
+                "ffmpeg decode launch error: {e}"
+            )))
+        }
     };
 
     let stdout = child
@@ -1886,7 +2273,7 @@ async fn verify_ffmpeg_decode(
         .take()
         .ok_or_else(|| MonarrError::Storage("missing ffmpeg decode stderr".into()))?;
 
-    let decode_fut = tokio::time::timeout(Duration::from_secs(DECODE_TIMEOUT_SECS), async {
+    let decode_fut = tokio::time::timeout(timeout, async {
         let (progress, stderr_bytes) = tokio::try_join!(
             read_decode_progress_bounded(stdout),
             read_decode_stderr_bounded(stderr)
@@ -1908,10 +2295,15 @@ async fn verify_ffmpeg_decode(
 
     let (progress, stderr_bytes, status) = match outcome {
         Ok(Ok(tuple)) => tuple,
-        Ok(Err(e)) => return Ok(Err(format!("ffmpeg decode I/O error: {e}"))),
+        Ok(Err(e)) => {
+            return Ok(DecodeOutcome::Inconclusive(format!(
+                "ffmpeg decode I/O error: {e}"
+            )))
+        }
         Err(_) => {
-            return Ok(Err(format!(
-                "ffmpeg decode timed out after {DECODE_TIMEOUT_SECS}s"
+            return Ok(DecodeOutcome::Inconclusive(format!(
+                "ffmpeg decode timed out after {}s",
+                timeout.as_secs()
             )))
         }
     };
@@ -1926,33 +2318,33 @@ async fn verify_ffmpeg_decode(
                 let decoded = progress.out_time_secs.unwrap_or(0.0);
                 let min_expected = (expected - 0.5).max(expected * 0.5);
                 if decoded < min_expected {
-                    return Ok(Err(format!(
+                    return Ok(DecodeOutcome::Corrupt(format!(
                         "ffmpeg decode truncated (decoded {decoded:.2}s < {expected:.2}s expected)"
                     )));
                 }
             }
         }
-        return Ok(Err(format!(
+        return Ok(DecodeOutcome::Corrupt(format!(
             "ffmpeg decode failed (exit {:?}): {}",
             status.code(),
             err_snip.trim()
         )));
     }
     if !progress.ended {
-        return Ok(Err(
-            "ffmpeg decode truncated (missing progress end)".to_string()
+        return Ok(DecodeOutcome::Corrupt(
+            "ffmpeg decode truncated (missing progress end)".to_string(),
         ));
     }
     if let Some(expected) = expected_duration.filter(|d| d.is_finite() && *d >= 1.0) {
         let decoded = progress.out_time_secs.unwrap_or(0.0);
         let min_expected = (expected - 0.5).max(expected * 0.5);
         if decoded < min_expected {
-            return Ok(Err(format!(
+            return Ok(DecodeOutcome::Corrupt(format!(
                 "ffmpeg decode truncated (decoded {decoded:.2}s < {expected:.2}s expected)"
             )));
         }
     }
-    Ok(Ok(()))
+    Ok(DecodeOutcome::Ok)
 }
 
 async fn probe_container_with_tools(
@@ -2001,19 +2393,34 @@ async fn probe_container_with_tools(
                     || format_name.as_deref().is_some_and(|s| !s.is_empty());
                 if healthy && has_av_stream {
                     if let Some(ffmpeg_path) = resolve_ffmpeg_bin(ffprobe_bin, ffmpeg_bin) {
-                        if let Err(decode_err) =
-                            verify_ffmpeg_decode(&ffmpeg_path, path, expected_duration, cancel)
-                                .await?
+                        match verify_ffmpeg_decode(&ffmpeg_path, path, expected_duration, cancel)
+                            .await?
                         {
-                            return Ok(ContainerProbeResult {
-                                healthy: false,
-                                probe_method: "ffmpeg_decode".to_string(),
-                                detail: decode_err,
-                                sha256,
-                                format_name,
-                                stream_count,
-                                ffprobe_available: true,
-                            });
+                            DecodeOutcome::Ok => {}
+                            DecodeOutcome::Corrupt(decode_err) => {
+                                return Ok(ContainerProbeResult {
+                                    healthy: false,
+                                    probe_method: "ffmpeg_decode".to_string(),
+                                    detail: decode_err,
+                                    sha256,
+                                    format_name,
+                                    stream_count,
+                                    ffprobe_available: true,
+                                    inconclusive: false,
+                                });
+                            }
+                            DecodeOutcome::Inconclusive(reason) => {
+                                return Ok(ContainerProbeResult {
+                                    healthy: false,
+                                    probe_method: "ffmpeg_decode".to_string(),
+                                    detail: reason,
+                                    sha256,
+                                    format_name,
+                                    stream_count,
+                                    ffprobe_available: true,
+                                    inconclusive: true,
+                                });
+                            }
                         }
                     }
                 }
@@ -2034,6 +2441,7 @@ async fn probe_container_with_tools(
                     format_name,
                     stream_count,
                     ffprobe_available: true,
+                    inconclusive: false,
                 })
             } else {
                 let err_snip: String = String::from_utf8_lossy(&out.stderr)
@@ -2052,6 +2460,7 @@ async fn probe_container_with_tools(
                     format_name: None,
                     stream_count: None,
                     ffprobe_available: true,
+                    inconclusive: false,
                 })
             }
         }
@@ -2074,6 +2483,7 @@ async fn probe_container_with_tools(
                 format_name: None,
                 stream_count: None,
                 ffprobe_available: false,
+                inconclusive: false,
             })
         }
         Err(e) => Ok(ContainerProbeResult {
@@ -2084,6 +2494,7 @@ async fn probe_container_with_tools(
             format_name: None,
             stream_count: None,
             ffprobe_available: true,
+            inconclusive: false,
         }),
     }
 }
@@ -2149,14 +2560,11 @@ impl Module for IntegrityEngine {
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
-        let secs = self.cfg.scan_interval_secs.max(300);
-        let mut interval = tokio::time::interval(Duration::from_secs(secs));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        interval.tick().await;
         loop {
+            let secs = self.current_cfg().scan_interval_secs.max(300);
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                _ = interval.tick() => {
+                _ = tokio::time::sleep(Duration::from_secs(secs)) => {
                     if let Ok(rep) = self.scan_all().await {
                         debug!(scanned = rep.scanned, corrupt = rep.corrupt, "integrity scan completed");
                     }
@@ -2264,9 +2672,20 @@ mod tests {
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].status, NodeStatus::Available);
 
-        let jobs = db.list_postprocess_jobs(None).await.unwrap();
-        assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].status, "unavailable_mount");
+        assert!(db.list_postprocess_jobs(None).await.unwrap().is_empty());
+        let ev_raw: String = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT value_json FROM kv_settings WHERE key = 'checkrr.evidence.v1:mf-offline'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+        let ev: serde_json::Value = serde_json::from_str(&ev_raw).unwrap();
+        assert_eq!(ev["status_kind"], "unavailable_mount");
     }
 
     /// Build a small, valid, decodable deterministic RIFF/WAVE PCM (16-bit mono, 8 kHz) fixture.
@@ -2348,9 +2767,20 @@ mod tests {
         assert!(!second.report.results[0].reacquire_recommended);
         assert!(second.report.results[0].detail.contains("identity changed"));
 
-        let jobs = db.list_postprocess_jobs(None).await.unwrap();
-        assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].status, "identity_changed");
+        assert!(db.list_postprocess_jobs(None).await.unwrap().is_empty());
+        let ev_raw: String = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT value_json FROM kv_settings WHERE key = 'checkrr.evidence.v1:mf-id'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+        let ev: serde_json::Value = serde_json::from_str(&ev_raw).unwrap();
+        assert_eq!(ev["status_kind"], "identity_changed");
     }
 
     #[tokio::test]
@@ -2405,9 +2835,20 @@ mod tests {
         assert!(!second.report.results[0].reacquire_recommended);
         assert!(second.report.results[0].detail.contains("sha256 mismatch"));
 
-        let jobs = db.list_postprocess_jobs(None).await.unwrap();
-        assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].status, "identity_changed");
+        assert!(db.list_postprocess_jobs(None).await.unwrap().is_empty());
+        let ev_raw: String = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT value_json FROM kv_settings WHERE key = 'checkrr.evidence.v1:mf-sha'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+        let ev: serde_json::Value = serde_json::from_str(&ev_raw).unwrap();
+        assert_eq!(ev["status_kind"], "identity_changed");
     }
 
     #[tokio::test]
@@ -2462,21 +2903,39 @@ mod tests {
         assert_eq!(scan2.report.corrupt, 1);
         assert!(scan2.report.results[0].reacquire_recommended);
 
-        let jobs_after_2 = db.list_postprocess_jobs(None).await.unwrap();
-        assert_eq!(jobs_after_2[0].status, "corrupt");
+        assert!(db.list_postprocess_jobs(None).await.unwrap().is_empty());
+        let ev_after_2: serde_json::Value = serde_json::from_str(
+            &db.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT value_json FROM kv_settings WHERE key = 'checkrr.evidence.v1:mf-corrupt'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ev_after_2["status_kind"], "corrupt");
         assert_eq!(
-            jobs_after_2[0]
-                .detail_json
+            ev_after_2
                 .get("confirmed_persistent")
                 .and_then(|v| v.as_bool()),
             Some(true)
         );
         assert_eq!(
-            jobs_after_2[0]
-                .detail_json
+            ev_after_2
                 .get("reacquire_attempts")
                 .and_then(|v| v.as_u64()),
             Some(1)
+        );
+        // Never prematurely mark reacquire_dispatched before claim_replacement_search runs.
+        assert_eq!(
+            ev_after_2
+                .get("reacquire_dispatched")
+                .and_then(|v| v.as_bool()),
+            Some(false)
         );
 
         // Third scan (subsequent replay): bounded retry does not re-dispatch.
@@ -2484,10 +2943,21 @@ mod tests {
         assert_eq!(scan3.report.corrupt, 1);
         assert!(!scan3.report.results[0].reacquire_recommended);
 
-        let jobs_after_3 = db.list_postprocess_jobs(None).await.unwrap();
+        let ev_after_3: serde_json::Value = serde_json::from_str(
+            &db.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT value_json FROM kv_settings WHERE key = 'checkrr.evidence.v1:mf-corrupt'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap(),
+        )
+        .unwrap();
         assert_eq!(
-            jobs_after_3[0]
-                .detail_json
+            ev_after_3
                 .get("reacquire_attempts")
                 .and_then(|v| v.as_u64()),
             Some(1)
@@ -3219,7 +3689,7 @@ mod tests {
         assert_eq!(detailed.report.scanned, 0);
         assert!(detailed.entries.is_empty());
 
-        let (claim_count, job_status, mf_superseded): (i64, String, i64) = db
+        let (claim_count, job_count, ev_status, mf_superseded): (i64, i64, String, i64) = db
             .with_conn(|conn| {
                 let claims: i64 = conn
                     .query_row(
@@ -3228,13 +3698,22 @@ mod tests {
                         |row| row.get(0),
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let status: String = conn
+                let jobs: i64 = conn
                     .query_row(
-                        "SELECT status FROM postprocess_jobs WHERE id = 'checkrr:mf-revoked'",
+                        "SELECT COUNT(*) FROM postprocess_jobs WHERE id = 'checkrr:mf-revoked'",
                         [],
                         |row| row.get(0),
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let ev_raw: String = conn
+                    .query_row(
+                        "SELECT value_json FROM kv_settings WHERE key = 'checkrr.evidence.v1:mf-revoked'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let ev_val: serde_json::Value = serde_json::from_str(&ev_raw).unwrap_or_default();
+                let status = ev_val["status_kind"].as_str().unwrap_or("").to_string();
                 let superseded: i64 = conn
                     .query_row(
                         "SELECT superseded FROM media_files WHERE id = 'mf-revoked'",
@@ -3242,12 +3721,13 @@ mod tests {
                         |row| row.get(0),
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                Ok((claims, status, superseded))
+                Ok((claims, jobs, status, superseded))
             })
             .await
             .unwrap();
         assert_eq!(claim_count, 0);
-        assert_eq!(job_status, "corrupt");
+        assert_eq!(job_count, 0);
+        assert_eq!(ev_status, "corrupt");
         assert_eq!(mf_superseded, 0);
     }
 
@@ -3485,5 +3965,343 @@ exit 1
                 "expected Policy error for {key}, got {err}"
             );
         }
+    }
+
+    async fn read_ev_json(db: &Database, mf_id: &str) -> Option<serde_json::Value> {
+        let key = evidence_key_for(mf_id);
+        let raw: Option<String> = db
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT value_json FROM kv_settings WHERE key = ?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+        raw.map(|s| serde_json::from_str(&s).unwrap())
+    }
+
+    #[tokio::test]
+    async fn as19_live_update_cfg_disables_reacquisition_without_rebuild() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("library");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let _target = setup_corrupt_media_file(
+            &db,
+            &root,
+            "tv-livecfg",
+            "mf-livecfg",
+            "LiveCfg.mkv",
+            &[0x1A, 0x45, 0xDF, 0xA3, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06],
+        )
+        .await;
+        let engine = IntegrityEngine::new(
+            IntegrityModuleConfig {
+                scan_interval_secs: 86400,
+                trigger_reacquire_on_corrupt: true,
+            },
+            db.clone(),
+            EventBus::default(),
+        );
+        let _ = engine.scan_detailed(None, None, None, true).await.unwrap();
+        let _ = engine.scan_detailed(None, None, None, true).await.unwrap();
+        assert!(engine
+            .is_replacement_search_eligible("mf-livecfg")
+            .await
+            .unwrap());
+
+        engine.update_cfg(IntegrityModuleConfig {
+            scan_interval_secs: 86400,
+            trigger_reacquire_on_corrupt: false,
+        });
+        assert!(!engine
+            .is_replacement_search_eligible("mf-livecfg")
+            .await
+            .unwrap());
+        assert_eq!(
+            engine.claim_replacement_search("mf-livecfg").await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn as87_header_scan_preserves_detailed_sha256_confirmation_and_no_postprocess_jobs() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("library");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let _target = setup_corrupt_media_file(
+            &db,
+            &root,
+            "tv-as87",
+            "mf-as87",
+            "As87.mkv",
+            &[0x1A, 0x45, 0xDF, 0xA3, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06],
+        )
+        .await;
+        let engine = IntegrityEngine::new(
+            IntegrityModuleConfig {
+                scan_interval_secs: 86400,
+                trigger_reacquire_on_corrupt: true,
+            },
+            db.clone(),
+            EventBus::default(),
+        );
+
+        let _ = engine.scan_detailed(None, None, None, true).await.unwrap();
+        let mid = read_ev_json(&db, "mf-as87").await.unwrap();
+        assert_eq!(mid["sha256_confirmation_count"], 1);
+        assert_eq!(mid["probe_method"], "magic_tail_fallback");
+
+        let _ = engine.scan_all().await.unwrap();
+        let after_header = read_ev_json(&db, "mf-as87").await.unwrap();
+        assert_eq!(after_header["sha256_confirmation_count"], 1);
+        assert_eq!(after_header["probe_method"], "magic_tail_fallback");
+
+        let _ = engine.scan_detailed(None, None, None, true).await.unwrap();
+        let after_second = read_ev_json(&db, "mf-as87").await.unwrap();
+        assert_eq!(after_second["sha256_confirmation_count"], 2);
+        assert!(engine
+            .is_replacement_search_eligible("mf-as87")
+            .await
+            .unwrap());
+        assert!(db.list_postprocess_jobs(None).await.unwrap().is_empty());
+
+        // Claiming replacement search flips reacquire_dispatched to true durably.
+        assert_eq!(
+            engine.claim_replacement_search("mf-as87").await.unwrap(),
+            Some("tv-as87".to_string())
+        );
+        let after_claim = read_ev_json(&db, "mf-as87").await.unwrap();
+        assert_eq!(after_claim["reacquire_dispatched"], true);
+    }
+
+    #[tokio::test]
+    async fn as88_dry_run_skips_kv_writes_and_expired_lease_fails_with_lost_claim() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("library");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let _target = setup_corrupt_media_file(
+            &db,
+            &root,
+            "tv-as88",
+            "mf-as88",
+            "As88.mkv",
+            &[0x1A, 0x45, 0xDF, 0xA3, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06],
+        )
+        .await;
+        let engine = IntegrityEngine::new(
+            IntegrityModuleConfig {
+                scan_interval_secs: 86400,
+                trigger_reacquire_on_corrupt: true,
+            },
+            db.clone(),
+            EventBus::default(),
+        );
+        let now = Utc::now();
+        let dry_job = PostprocessJobV2Row {
+            id: "job-as88-dry".into(),
+            module_id: "integrity".into(),
+            catalog_item_id: Some("tv-as88".into()),
+            media_file_id: Some("mf-as88".into()),
+            job_kind: "integrity_check".into(),
+            status: "running".into(),
+            priority: 1,
+            attempts: 1,
+            max_attempts: 1,
+            next_run_at: now,
+            started_at: Some(now),
+            finished_at: None,
+            lease_owner: Some("owner-1".into()),
+            lease_expires_at: Some(now + chrono::Duration::seconds(60)),
+            last_error: None,
+            inode_lock_checked: true,
+            dry_run: true,
+            detail_json: serde_json::json!({ "include_sha256": true }),
+            result_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        db.insert_postprocess_job_v2(&dry_job).await.unwrap();
+        let out = engine
+            .execute_claimed_postprocess_job_with_tools(
+                &dry_job,
+                None,
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["dry_run"], true);
+        assert!(read_ev_json(&db, "mf-as88").await.is_none());
+
+        // Expired lease must reject with "lost its claim" and make zero KV writes.
+        let mut expired_job = dry_job;
+        expired_job.id = "job-as88-exp".into();
+        expired_job.dry_run = false;
+        expired_job.lease_expires_at = Some(now - chrono::Duration::seconds(5));
+        db.insert_postprocess_job_v2(&expired_job).await.unwrap();
+        let err = engine
+            .execute_claimed_postprocess_job_with_tools(
+                &expired_job,
+                None,
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("lost its claim"),
+            "unexpected error: {err}"
+        );
+        assert!(read_ev_json(&db, "mf-as88").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn as89_progress_overwrites_out_time_bounded_scan_rotates_and_timeout_is_inconclusive() {
+        let parsed = parse_ffmpeg_progress_text(
+            "out_time=00:00:00.040000\nout_time_us=N/A\nout_time=00:00:10.000000\nprogress=end\n",
+        );
+        assert_eq!(parsed.out_time_secs, Some(10.0));
+        assert!(parsed.ended);
+
+        // Bounded scan must rotate least-recently-scanned files instead of starving tail files.
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("library");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let _a = setup_corrupt_media_file(
+            &db,
+            &root,
+            "tv-rot-a",
+            "mf-a",
+            "A.mkv",
+            &[0x1A, 0x45, 0xDF, 0xA3, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06],
+        )
+        .await;
+        let _b = setup_corrupt_media_file(
+            &db,
+            &root,
+            "tv-rot-b",
+            "mf-b",
+            "B.mkv",
+            &[0x1A, 0x45, 0xDF, 0xA3, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06],
+        )
+        .await;
+        let engine = IntegrityEngine::new(
+            IntegrityModuleConfig::default(),
+            db.clone(),
+            EventBus::default(),
+        );
+        let r1 = engine.scan_bounded(Some(1), None).await.unwrap();
+        let r2 = engine.scan_bounded(Some(1), None).await.unwrap();
+        assert_ne!(r1.results[0].media_file_id, r2.results[0].media_file_id);
+
+        // Decode timeout must classify as Inconclusive, never Corrupt.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin_dir = dir.path().join("bin");
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            let slow_ffmpeg = bin_dir.join("slow-ffmpeg");
+            std::fs::write(&slow_ffmpeg, "#!/bin/sh\nsleep 5\n").unwrap();
+            std::fs::set_permissions(&slow_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let outcome = verify_ffmpeg_decode_with_timeout(
+                &slow_ffmpeg,
+                &_a,
+                Some(10.0),
+                Duration::from_millis(100),
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(outcome, DecodeOutcome::Inconclusive(_)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn as120_in_place_bitrot_and_symlink_open_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("library");
+        std::fs::create_dir_all(&root).unwrap();
+        let symlink_path = root.join("sym.mkv");
+        let real_path = root.join("real.mkv");
+        std::fs::write(&real_path, valid_pcm_wav_bytes(64, 1000)).unwrap();
+        std::os::unix::fs::symlink(&real_path, &symlink_path).unwrap();
+        assert!(open_regular_file_nofollow(&symlink_path).is_err());
+
+        // Healthy WAV whose bytes are corrupted in-place (same inode/size, different SHA-256)
+        // must be classified Corrupt rather than masked as IdentityChanged.
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let mock_ffprobe = bin_dir.join("ffprobe");
+        std::fs::write(
+            &mock_ffprobe,
+            r#"#!/bin/sh
+last=""
+for arg in "$@"; do last="$arg"; done
+if head -c 4 "$last" | grep -q "RIFF"; then
+  printf '%s\n' '{"streams":[{"codec_type":"audio","codec_name":"pcm_s16le"}],"format":{"format_name":"wav","duration":"0.1"}}'
+  exit 0
+fi
+echo "Invalid data found when processing input" >&2
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_ffprobe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target = root.join("Bitrot.wav");
+        let good = valid_pcm_wav_bytes(64, 1000);
+        let len = good.len();
+        std::fs::write(&target, &good).unwrap();
+        let meta = std::fs::metadata(&target).unwrap();
+        let (dev, ino, size_bytes) = file_identity(&meta);
+
+        let db = Database::open_in_memory().unwrap();
+        let item = sample_tv_item("tv-bitrot", root);
+        db.upsert_catalog_item(&item).await.unwrap();
+        db.insert_media_file(&MediaFileEntry {
+            id: "mf-bitrot".into(),
+            catalog_item_id: item.id,
+            path: target.clone(),
+            size_bytes,
+            dev,
+            ino,
+            quality_label: "WEB-1080p".into(),
+            score: 1000,
+            source_info_hash: None,
+            imported_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+        let engine = IntegrityEngine::new(
+            IntegrityModuleConfig::default(),
+            db.clone(),
+            EventBus::default(),
+        );
+        let s1 = engine
+            .scan_detailed(None, None, Some(&mock_ffprobe), true)
+            .await
+            .unwrap();
+        assert_eq!(s1.report.healthy, 1);
+
+        // Overwrite in place keeping identical length + inode, corrupting container header.
+        let mut corrupt = vec![0xDEu8; len];
+        corrupt[0..4].copy_from_slice(b"BAD!");
+        std::fs::write(&target, &corrupt).unwrap();
+        let s2 = engine
+            .scan_detailed(None, None, Some(&mock_ffprobe), true)
+            .await
+            .unwrap();
+        assert_eq!(s2.report.corrupt, 1);
     }
 }

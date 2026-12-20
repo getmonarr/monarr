@@ -771,8 +771,16 @@ impl RequestsEngine {
             base_auto
         };
 
+        let (cat_lang, cat_genres, cat_keywords) =
+            extract_override_metadata(existing_catalog.as_ref().map(|c| &c.metadata_json));
         let matched_override = self
-            .match_override_rule(Some(&user.id), input.kind, None, &[], &[])
+            .match_override_rule(
+                Some(&user.id),
+                input.kind,
+                cat_lang.as_deref(),
+                &cat_genres,
+                &cat_keywords,
+            )
             .await?;
         let override_profile = matched_override
             .as_ref()
@@ -987,10 +995,28 @@ impl RequestsEngine {
             opts.quality_profile.as_deref(),
             opts.root_path.as_deref(),
         )?;
+        type OverrideMetaFill = (Option<i64>, Option<Vec<i64>>, Option<i64>);
+        let mut pending_meta_fill: Option<OverrideMetaFill> = None;
         if opts.quality_profile.is_none() || opts.root_path.is_none() {
             if let Some(existing) = self.get_request(request_id).await? {
+                let cat_meta = if let Some(cid) = existing.catalog_item_id.as_deref() {
+                    self.db
+                        .get_catalog_item(cid)
+                        .await?
+                        .map(|c| c.metadata_json)
+                } else {
+                    None
+                };
+                let (cat_lang, cat_genres, cat_keywords) =
+                    extract_override_metadata(cat_meta.as_ref());
                 if let Some(rule) = self
-                    .match_override_rule(existing.user_id.as_deref(), existing.kind, None, &[], &[])
+                    .match_override_rule(
+                        existing.user_id.as_deref(),
+                        existing.kind,
+                        cat_lang.as_deref(),
+                        &cat_genres,
+                        &cat_keywords,
+                    )
                     .await?
                 {
                     if opts.quality_profile.is_none() && existing.quality_profile.is_none() {
@@ -1028,14 +1054,7 @@ impl RequestsEngine {
                     };
                     if fill_server_id.is_some() || fill_tags.is_some() || fill_profile_id.is_some()
                     {
-                        let _ = self
-                            .set_request_edit_metadata_full(
-                                &existing.id,
-                                fill_server_id,
-                                fill_tags,
-                                fill_profile_id,
-                            )
-                            .await;
+                        pending_meta_fill = Some((fill_server_id, fill_tags, fill_profile_id));
                     }
                 }
             }
@@ -1043,6 +1062,16 @@ impl RequestsEngine {
         let override_exclusion = opts.override_exclusion;
         let approval =
             reservation::approve(&self.db, request_id, opts, self.prov.is_some()).await?;
+        if let Some((fill_server_id, fill_tags, fill_profile_id)) = pending_meta_fill {
+            let _ = self
+                .set_request_edit_metadata_full(
+                    &approval.record.id,
+                    fill_server_id,
+                    fill_tags,
+                    fill_profile_id,
+                )
+                .await;
+        }
         let rec = if approval.provision {
             let (settled, blocked) = self
                 .provision_reserved_with_override(&approval.record, override_exclusion)
@@ -1163,6 +1192,44 @@ impl RequestsEngine {
 
     pub async fn delete_request_safe(&self, request_id: &str) -> Result<DeleteRequestOutcome> {
         reservation::delete_preserving_shared_jobs(&self.db, request_id).await
+    }
+
+    /// Atomically delete a requester's own `pending` request inside a single IMMEDIATE
+    /// transaction so concurrent moderator approval cannot race with requester deletion.
+    pub async fn delete_own_pending_request(
+        &self,
+        request_id: &str,
+        user_id: &str,
+    ) -> Result<bool> {
+        let rid = request_id.trim().to_string();
+        let uid = user_id.trim().to_string();
+        if rid.is_empty() || uid.is_empty() {
+            return Ok(false);
+        }
+        self.db
+            .with_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(monarr_db::rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let changed = tx
+                    .execute(
+                        "DELETE FROM media_requests
+                         WHERE id = ?1 AND user_id = ?2 AND status = 'pending'
+                           AND NOT monarr_restricted_kind(kind)",
+                        params![rid, uid],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                if changed == 1 {
+                    let _ = tx.execute(
+                        "DELETE FROM request_reservations WHERE request_id = ?1",
+                        params![rid],
+                    );
+                }
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(changed == 1)
+            })
+            .await
     }
 
     pub async fn mark_fulfilled_for_item(&self, catalog_item_id: &str) -> Result<usize> {
@@ -1837,7 +1904,11 @@ fn find_matching_requests_for_slot_tx(
                    AND (
                        (?3 IS NOT NULL AND tmdb_id = ?3)
                     OR (?4 IS NOT NULL AND external_id = ?4)
-                    OR lower(trim(title)) = lower(?5)
+                    OR (
+                        (?3 IS NULL OR tmdb_id IS NULL)
+                        AND (?4 IS NULL OR external_id IS NULL)
+                        AND lower(trim(title)) = lower(?5)
+                    )
                    )
                  ORDER BY created_at DESC"
         ))
@@ -1874,12 +1945,70 @@ async fn find_catalog_id_by_external_scheme(
     .await
 }
 
+fn extract_override_metadata(meta: Option<&Value>) -> (Option<String>, Vec<String>, Vec<String>) {
+    let Some(m) = meta else {
+        return (None, Vec::new(), Vec::new());
+    };
+    let language = m
+        .get("original_language")
+        .or_else(|| m.get("language"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let read_list = |keys: &[&str]| -> Vec<String> {
+        for k in keys {
+            if let Some(val) = m.get(*k) {
+                match val {
+                    Value::Array(arr) => {
+                        let out: Vec<String> = arr
+                            .iter()
+                            .filter_map(|v| {
+                                v.as_str()
+                                    .or_else(|| v.get("name").and_then(Value::as_str))
+                                    .or_else(|| v.get("id").and_then(Value::as_str))
+                            })
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .collect();
+                        if !out.is_empty() {
+                            return out;
+                        }
+                    }
+                    Value::String(s) => {
+                        let out: Vec<String> = s
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())
+                            .map(ToOwned::to_owned)
+                            .collect();
+                        if !out.is_empty() {
+                            return out;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Vec::new()
+    };
+    let genres = read_list(&["genres", "genre"]);
+    let keywords = read_list(&["keywords", "keyword"]);
+    (language, genres, keywords)
+}
+
 fn validate_request_override_scope(
     is_privileged: bool,
     quality_profile: Option<&str>,
     root_path: Option<&str>,
 ) -> Result<()> {
     if let Some(qp) = quality_profile.map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_privileged {
+            return Err(MonarrError::Policy(
+                "quality_profile override requires manager or admin permission".into(),
+            ));
+        }
         if qp.len() > 128 || qp.chars().any(char::is_control) {
             return Err(MonarrError::Parse(
                 "quality_profile must be 1..=128 printable characters".into(),
@@ -3734,6 +3863,103 @@ mod tests {
             Err(MonarrError::Policy(_))
         ));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn as59_as60_remakes_allowed_unprivileged_profile_blocked_and_atomic_own_delete(
+    ) -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("as59.db"))?;
+        let auth = test_auth(db.clone());
+        let eng = RequestsEngine::new(Default::default(), db, EventBus::default());
+        let user = auth
+            .create_user(CreateUserInput {
+                username: "req_as59".into(),
+                email: None,
+                display_name: None,
+                password: Some(monarr_core::SecretString::new("Pass!123456")),
+                role: UserRole::Requester,
+                permissions: None,
+                movie_quota_limit: None,
+                movie_quota_days: None,
+                tv_quota_limit: None,
+                tv_quota_days: None,
+                auto_approve_movies: false,
+                auto_approve_tv: false,
+                auto_approve_4k: false,
+                allow_4k_requests: false,
+                enabled: true,
+            })
+            .await?;
+
+        // AS-59: distinct tmdb_ids with identical title "Dune" must both succeed.
+        let r1 = eng
+            .submit_user_request(
+                &user,
+                SubmitRichRequestInput {
+                    kind: MediaKind::Movie,
+                    title: "Dune".into(),
+                    year: None,
+                    tmdb_id: Some(841),
+                    tvdb_id: None,
+                    external_id: None,
+                    season_numbers: None,
+                    quality_profile: None,
+                    root_path: None,
+                    is_4k: false,
+                    note: None,
+                    poster_url: None,
+                },
+            )
+            .await?;
+        let r2 = eng
+            .submit_user_request(
+                &user,
+                SubmitRichRequestInput {
+                    kind: MediaKind::Movie,
+                    title: "Dune".into(),
+                    year: None,
+                    tmdb_id: Some(438631),
+                    tvdb_id: None,
+                    external_id: None,
+                    season_numbers: None,
+                    quality_profile: None,
+                    root_path: None,
+                    is_4k: false,
+                    note: None,
+                    poster_url: None,
+                },
+            )
+            .await?;
+        assert_ne!(r1.id, r2.id);
+
+        // AS-60: unprivileged quality_profile override rejected.
+        let err = eng
+            .submit_user_request(
+                &user,
+                SubmitRichRequestInput {
+                    kind: MediaKind::Movie,
+                    title: "Other".into(),
+                    year: None,
+                    tmdb_id: Some(999),
+                    tvdb_id: None,
+                    external_id: None,
+                    season_numbers: None,
+                    quality_profile: Some("remux".into()),
+                    root_path: None,
+                    is_4k: false,
+                    note: None,
+                    poster_url: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MonarrError::Policy(_)));
+
+        // AS-60: atomic delete_own_pending_request deletes pending own request once.
+        assert!(eng.delete_own_pending_request(&r1.id, &user.id).await?);
+        assert!(!eng.delete_own_pending_request(&r1.id, &user.id).await?);
         Ok(())
     }
 }

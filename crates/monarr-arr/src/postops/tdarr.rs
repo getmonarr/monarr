@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -28,7 +29,8 @@ mod crash_tests;
 mod publication;
 
 pub use publication::{
-    ReverseTranscodePublicationRequest, TranscodePublicationReceipt, TranscodeReverseOutcome,
+    ReverseTranscodePublicationRequest, RevertBackupGcEntry, RevertBackupGcPolicy,
+    RevertBackupGcReport, TranscodePublicationReceipt, TranscodeReverseOutcome,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,21 +262,36 @@ impl TranslationOutcome {
 /// or `hnr_locked == true`, requiring copy-on-write to a brand-new inode instead.
 #[derive(Clone)]
 pub struct TranscodeEngine {
-    cfg: TranscodeModuleConfig,
+    cfg: Arc<RwLock<TranscodeModuleConfig>>,
     db: Database,
     events: EventBus,
 }
 
 impl TranscodeEngine {
     pub fn new(cfg: TranscodeModuleConfig, db: Database, events: EventBus) -> Self {
-        Self { cfg, db, events }
+        Self {
+            cfg: Arc::new(RwLock::new(cfg)),
+            db,
+            events,
+        }
+    }
+
+    /// Update runtime transcode configuration live without restarting the engine.
+    pub fn update_cfg(&self, cfg: TranscodeModuleConfig) {
+        let mut g = self.cfg.write().unwrap_or_else(|e| e.into_inner());
+        *g = cfg;
+    }
+
+    fn current_cfg(&self) -> TranscodeModuleConfig {
+        self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub async fn plan_library_transcodes(
         &self,
         dry_run: Option<bool>,
     ) -> Result<TranscodePlanReport> {
-        let effective_dry_run = dry_run.unwrap_or(self.cfg.dry_run);
+        let cfg = self.current_cfg();
+        let effective_dry_run = dry_run.unwrap_or(cfg.dry_run);
         let files = self.db.list_media_files(None).await?;
         let catalog = self.db.list_catalog_items(None).await?;
         let video_ids: HashSet<String> = catalog
@@ -297,16 +314,60 @@ impl TranscodeEngine {
             }
         }
 
-        // Compute filesystem inspect & streaming content revisions completely outside SQLite locks.
+        // Reuse verified revisions already recorded in SQLite when (dev, ino, size_bytes) match
+        // so planning does not re-hash the entire media library from disk on every request.
+        let cached_revisions: HashMap<String, (u64, u64, u64, String)> = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT f.id, f.dev, f.ino, f.size_bytes, lower(hex(r.sha256))
+                         FROM media_files f
+                         JOIN media_file_revisions r ON r.media_file_id = f.id
+                         WHERE f.superseded = 0",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)? as u64,
+                            r.get::<_, i64>(2)? as u64,
+                            r.get::<_, i64>(3)? as u64,
+                            r.get::<_, String>(4)?,
+                        ))
+                    })
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut out = HashMap::new();
+                for row in rows {
+                    let (id, dev, ino, size_bytes, sha) =
+                        row.map_err(|e| MonarrError::Database(e.to_string()))?;
+                    out.insert(id, (dev, ino, size_bytes, sha));
+                }
+                Ok(out)
+            })
+            .await?;
+
+        // Compute filesystem inspect & fallback streaming content revisions completely outside SQLite locks.
         let inspected = tokio::task::spawn_blocking(move || {
             video_files
                 .into_iter()
                 .map(|f| {
                     let inspect_res = StorageEngine::inspect_file(&f.path);
-                    let src_rev = if inspect_res.is_ok() {
-                        stream_sha256_file_hex(&f.path).ok()
-                    } else {
-                        None
+                    let src_rev = match &inspect_res {
+                        Ok(id) => {
+                            if let Some((c_dev, c_ino, c_size, c_sha)) = cached_revisions.get(&f.id)
+                            {
+                                if (*c_dev, *c_ino, *c_size) == (id.dev, id.ino, id.size_bytes) {
+                                    Some(c_sha.clone())
+                                } else {
+                                    stream_sha256_file_hex(&f.path).ok()
+                                }
+                            } else {
+                                stream_sha256_file_hex(&f.path).ok()
+                            }
+                        }
+                        Err(_) => None,
                     };
                     (f, inspect_res, src_rev)
                 })
@@ -317,7 +378,7 @@ impl TranscodeEngine {
 
         let active_receipts = self.load_active_receipts_by_media_file().await?;
         let now = Utc::now();
-        let policy_rev = transcode_policy_revision(&self.cfg);
+        let policy_rev = transcode_policy_revision(&cfg);
         let verified_sha_by_id: HashMap<String, String> = inspected
             .iter()
             .filter_map(|(f, _, sha)| sha.as_ref().map(|s| (f.id.clone(), s.clone())))
@@ -366,7 +427,7 @@ impl TranscodeEngine {
                 // Unknown stat metadata fails closed: never infer safe in-place OR CoW.
                 SafetyDisposition::Unknown => TranscodeActionMode::Block,
                 SafetyDisposition::Protected => {
-                    if self.cfg.copy_on_write_on_hardlink {
+                    if cfg.copy_on_write_on_hardlink {
                         TranscodeActionMode::CopyOnWrite
                     } else {
                         TranscodeActionMode::Block
@@ -402,14 +463,14 @@ impl TranscodeEngine {
                 id: job_id.clone(),
                 media_file_id: f.id.clone(),
                 source_path: f.path.clone(),
-                target_codec: self.cfg.target_codec.clone(),
+                target_codec: cfg.target_codec.clone(),
                 copy_on_write_required: cow_required,
                 dry_run: effective_dry_run,
                 status: status.clone(),
             };
 
             let mut detail_json = serde_json::json!({
-                "target_codec": self.cfg.target_codec,
+                "target_codec": cfg.target_codec,
                 "copy_on_write_required": cow_required,
                 "execution_mode": mode,
                 "preview": effective_dry_run,
@@ -473,7 +534,7 @@ impl TranscodeEngine {
 
         Ok(TranscodePlanReport {
             dry_run: effective_dry_run,
-            target_codec: self.cfg.target_codec.clone(),
+            target_codec: cfg.target_codec.clone(),
             total_files: jobs.len(),
             jobs,
         })
@@ -493,12 +554,13 @@ impl TranscodeEngine {
         ffmpeg_bin: Option<&Path>,
         dry_run: Option<bool>,
     ) -> Result<TranscodeExecOutcome> {
+        let cfg = self.current_cfg();
         let ffmpeg = ffmpeg_bin.unwrap_or_else(|| Path::new("ffmpeg"));
         self.execute_transcode_job_with_tools(
             job,
             ffmpeg,
             &ffmpeg.with_file_name("ffprobe"),
-            dry_run.unwrap_or(self.cfg.dry_run || job.dry_run),
+            dry_run.unwrap_or(cfg.dry_run || job.dry_run) || cfg.dry_run,
             None,
         )
         .await
@@ -513,6 +575,8 @@ impl TranscodeEngine {
         effective_dry_run: bool,
         media_roots: Option<&[PathBuf]>,
     ) -> Result<TranscodeExecOutcome> {
+        let cfg = self.current_cfg();
+        let effective_dry_run = effective_dry_run || cfg.dry_run;
         let source_path = job.source_path.clone();
         let file = self
             .db
@@ -653,14 +717,14 @@ impl TranscodeEngine {
         };
 
         let safety = compute_safety_verdict(nlink, hnr_locked);
-        let hnr_blocks_in_place = self.cfg.respect_hnr_lock && safety.hnr_locked;
+        let hnr_blocks_in_place = cfg.respect_hnr_lock && safety.hnr_locked;
         let in_place_unsafe =
             !safety.safe_to_transcode_in_place || hnr_blocks_in_place || job.copy_on_write_required;
 
         let mode = if is_blocked_transcode_status(&job.status) {
             TranscodeActionMode::Block
         } else if in_place_unsafe {
-            if self.cfg.copy_on_write_on_hardlink {
+            if cfg.copy_on_write_on_hardlink {
                 TranscodeActionMode::CopyOnWrite
             } else {
                 TranscodeActionMode::Block
@@ -702,7 +766,7 @@ impl TranscodeEngine {
             )));
         }
 
-        let codec_lib = map_codec_to_ffmpeg(&job.target_codec);
+        let codec_lib = map_codec_to_ffmpeg(&job.target_codec)?;
         let cmd_target = if effective_dry_run {
             &output_path
         } else {
@@ -768,6 +832,11 @@ impl TranscodeEngine {
             .await?;
 
         let result: Result<(u64, String)> = async {
+            if self.current_cfg().dry_run {
+                return Err(MonarrError::Policy(
+                    "transcode aborted (cancelled): dry_run enabled".into(),
+                ));
+            }
             if mode == TranscodeActionMode::CopyOnWrite && output_path.try_exists()? {
                 return Err(MonarrError::Policy(
                     "transcoded sibling already exists".into(),
@@ -775,17 +844,13 @@ impl TranscodeEngine {
             }
             let input = probe_media(ffprobe_path, &source).await?;
             let staged = StagedOutput::new(staging_path)?;
-            let status = Command::new(ffmpeg_path)
-                .args(&command_args)
-                .kill_on_drop(true)
-                .stderr(std::process::Stdio::null())
-                .status()
-                .await?;
-            if !status.success() {
-                return Err(MonarrError::Internal(format!(
-                    "transcode failed ({status})"
-                )));
+            let encode_cancel = CancellationToken::new();
+            if self.current_cfg().dry_run {
+                return Err(MonarrError::Policy(
+                    "transcode aborted (cancelled): dry_run enabled".into(),
+                ));
             }
+            run_ffmpeg_cancellable(ffmpeg_path, &command_args, &encode_cancel).await?;
             let meta = tokio::fs::symlink_metadata(&staged.path).await?;
             if !meta.is_file() || meta.len() == 0 {
                 return Err(MonarrError::Storage(
@@ -794,11 +859,22 @@ impl TranscodeEngine {
             }
             let output = probe_media(ffprobe_path, &staged.path).await?;
             input.validate_conversion(&output, codec_lib)?;
-            validate_decoded_media(ffmpeg_path, &staged.path, &output).await?;
+            validate_decoded_media_cancellable(
+                ffmpeg_path,
+                &staged.path,
+                &output,
+                Some(&encode_cancel),
+            )
+            .await?;
             tokio::fs::File::open(&staged.path)
                 .await?
                 .sync_all()
                 .await?;
+            if self.current_cfg().dry_run {
+                return Err(MonarrError::Policy(
+                    "transcode aborted (cancelled): dry_run enabled".into(),
+                ));
+            }
             let pub_id = self
                 .publish_transcode(staged, file.clone(), source, inspected, mode)
                 .await?;
@@ -808,18 +884,29 @@ impl TranscodeEngine {
         let (output_bytes, publication_id) = match result {
             Ok(ok) => ok,
             Err(err) => {
-                self.update_postprocess_job_status(
-                    job,
-                    Some(&file.catalog_item_id),
-                    "dead_letter",
-                    false,
-                    serde_json::json!({
-                        "mode": mode,
-                        "execution_mode": mode,
-                        "reason": err.to_string(),
-                    }),
-                )
-                .await?;
+                let err_msg = err.to_string();
+                let is_retryable = err_msg.starts_with("inconclusive:")
+                    || err_msg.contains("cancelled")
+                    || err_msg.contains("dry_run enabled");
+                if !err_msg.contains("lost its claim") && !self.current_cfg().dry_run {
+                    let failure_status = if is_retryable {
+                        "retry_wait"
+                    } else {
+                        "dead_letter"
+                    };
+                    self.update_postprocess_job_status(
+                        job,
+                        Some(&file.catalog_item_id),
+                        failure_status,
+                        false,
+                        serde_json::json!({
+                            "mode": mode,
+                            "execution_mode": mode,
+                            "reason": err_msg,
+                        }),
+                    )
+                    .await?;
+                }
                 return Err(err);
             }
         };
@@ -881,11 +968,17 @@ impl TranscodeEngine {
         job: &PostprocessJobV2Row,
         cancel: &CancellationToken,
     ) -> Result<Value> {
-        for forbidden in ["ffmpeg_bin", "ffprobe_bin", "media_roots"] {
-            if job.detail_json.get(forbidden).is_some_and(|v| !v.is_null()) {
-                return Err(MonarrError::Policy(format!(
-                    "transcode job detail_json cannot override server setting '{forbidden}'"
-                )));
+        if let Some(obj) = job.detail_json.as_object() {
+            for (k, v) in obj {
+                if matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "ffmpeg_bin" | "ffprobe_bin" | "media_roots"
+                ) && !v.is_null()
+                {
+                    return Err(MonarrError::Policy(format!(
+                        "transcode job detail_json cannot override server setting '{k}'"
+                    )));
+                }
             }
         }
         let ffmpeg_bin = PathBuf::from("ffmpeg");
@@ -913,6 +1006,7 @@ impl TranscodeEngine {
         if cancel.is_cancelled() {
             return Err(MonarrError::Policy("transcode job cancelled".into()));
         }
+        let cfg = self.current_cfg();
 
         // 1. Translate and validate any attached Tdarr / Unmanic / FileFlows preset or
         //    local ConversionRecipe BEFORE touching disk or launching FFmpeg.
@@ -933,7 +1027,7 @@ impl TranscodeEngine {
                     "unrecognized_plugin": unrecognized_plugin,
                     "reason": reason,
                     "executed": false,
-                    "dry_run": self.cfg.dry_run || job.dry_run,
+                    "dry_run": cfg.dry_run || job.dry_run,
                 }));
             }
             Some(TranslationOutcome::Ready(r)) => Some(r),
@@ -1002,10 +1096,10 @@ impl TranscodeEngine {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(&self.cfg.target_codec);
-        let policy_rev = job_policy_revision(&self.cfg, target_codec, recipe.as_ref());
+            .unwrap_or(&cfg.target_codec);
+        let policy_rev = job_policy_revision(&cfg, target_codec, recipe.as_ref());
 
-        let effective_dry_run = self.cfg.dry_run || job.dry_run;
+        let effective_dry_run = cfg.dry_run || job.dry_run;
         if !effective_dry_run {
             self.ensure_job_lease_active(job).await?;
             if let Some(recovered) = self.recover_publication(&file, &source).await? {
@@ -1032,6 +1126,7 @@ impl TranscodeEngine {
                     "outcome": "completed",
                     "recovered": true,
                     "replayed": false,
+                    "installed_in_claim": true,
                     "reversible": pub_id.is_some(),
                     "executed": true,
                     "dry_run": false,
@@ -1041,6 +1136,8 @@ impl TranscodeEngine {
                 .check_claimed_job_replay_or_reversed(job, &file, &policy_rev)
                 .await?
             {
+                let reversible = replayed.mode == TranscodeActionMode::CopyOnWrite
+                    || replayed.backup_path.is_some();
                 return Ok(json!({
                     "job_id": job.id,
                     "media_file_id": file.id,
@@ -1055,7 +1152,8 @@ impl TranscodeEngine {
                     "outcome": "completed",
                     "recovered": false,
                     "replayed": true,
-                    "reversible": true,
+                    "installed_in_claim": replayed.mode == TranscodeActionMode::SafeInPlace,
+                    "reversible": reversible,
                     "executed": false,
                     "dry_run": false,
                 }));
@@ -1086,7 +1184,7 @@ impl TranscodeEngine {
             false
         };
         let safety = compute_safety_verdict(nlink, hnr_locked);
-        let hnr_blocks_in_place = self.cfg.respect_hnr_lock && safety.hnr_locked;
+        let hnr_blocks_in_place = cfg.respect_hnr_lock && safety.hnr_locked;
         let cow_requested = job
             .detail_json
             .get("copy_on_write_required")
@@ -1105,7 +1203,7 @@ impl TranscodeEngine {
             .is_some_and(|ext| source_ext.as_deref() != Some(ext));
 
         let mode = if in_place_unsafe || ext_changes {
-            if self.cfg.copy_on_write_on_hardlink || (!in_place_unsafe && ext_changes) {
+            if cfg.copy_on_write_on_hardlink || (!in_place_unsafe && ext_changes) {
                 TranscodeActionMode::CopyOnWrite
             } else {
                 TranscodeActionMode::Block
@@ -1187,12 +1285,17 @@ impl TranscodeEngine {
                             "safety": safety,
                             "ffmpeg_bin": ffmpeg_path.to_string_lossy(),
                             "command_args": plan.command_args,
-                            "recipe": rec,
+                            "conversion_recipe": rec,
                             "dry_run": true,
                             "executed": false,
                         }));
                     }
 
+                    if self.current_cfg().dry_run {
+                        return Err(MonarrError::Policy(
+                            "transcode aborted (cancelled): dry_run enabled".into(),
+                        ));
+                    }
                     if mode == TranscodeActionMode::CopyOnWrite && output_path.try_exists()? {
                         return Err(MonarrError::Policy(
                             "transcoded sibling already exists".into(),
@@ -1208,6 +1311,11 @@ impl TranscodeEngine {
                     )
                     .await?;
                     let staged = StagedOutput::new(staging_path)?;
+                    if self.current_cfg().dry_run {
+                        return Err(MonarrError::Policy(
+                            "transcode aborted (cancelled): dry_run enabled".into(),
+                        ));
+                    }
                     run_ffmpeg_cancellable(ffmpeg_path, &plan.command_args, cancel).await?;
                     let meta = tokio::fs::symlink_metadata(&staged.path).await?;
                     if !meta.is_file() || meta.len() == 0 {
@@ -1228,6 +1336,11 @@ impl TranscodeEngine {
                         .await?
                         .sync_all()
                         .await?;
+                    if self.current_cfg().dry_run {
+                        return Err(MonarrError::Policy(
+                            "transcode aborted (cancelled): dry_run enabled".into(),
+                        ));
+                    }
                     self.ensure_job_lease_active(job).await?;
                     let publication_id = self
                         .publish_transcode_with_options(
@@ -1256,6 +1369,7 @@ impl TranscodeEngine {
                         "outcome": "completed",
                         "reversible": true,
                         "replayed": false,
+                        "installed_in_claim": true,
                         "safety": safety,
                         "recipe_version": rec.version,
                         "ffmpeg_bin": ffmpeg_path.to_string_lossy(),
@@ -1268,7 +1382,7 @@ impl TranscodeEngine {
         }
 
         // Legacy codec-only conversion path (without a ConversionRecipe), executed claim-aware.
-        let codec_lib = map_codec_to_ffmpeg(target_codec);
+        let codec_lib = map_codec_to_ffmpeg(target_codec)?;
         let cmd_target = if effective_dry_run {
             &output_path
         } else {
@@ -1313,6 +1427,11 @@ impl TranscodeEngine {
             }));
         }
 
+        if self.current_cfg().dry_run {
+            return Err(MonarrError::Policy(
+                "transcode aborted (cancelled): dry_run enabled".into(),
+            ));
+        }
         if mode == TranscodeActionMode::CopyOnWrite && output_path.try_exists()? {
             return Err(MonarrError::Policy(
                 "transcoded sibling already exists".into(),
@@ -1329,6 +1448,11 @@ impl TranscodeEngine {
         .await?;
         let input = probe_media(ffprobe_path, &source).await?;
         let staged = StagedOutput::new(staging_path)?;
+        if self.current_cfg().dry_run {
+            return Err(MonarrError::Policy(
+                "transcode aborted (cancelled): dry_run enabled".into(),
+            ));
+        }
         run_ffmpeg_cancellable(ffmpeg_path, &command_args, cancel).await?;
         let meta = tokio::fs::symlink_metadata(&staged.path).await?;
         if !meta.is_file() || meta.len() == 0 {
@@ -1344,6 +1468,11 @@ impl TranscodeEngine {
             .await?
             .sync_all()
             .await?;
+        if self.current_cfg().dry_run {
+            return Err(MonarrError::Policy(
+                "transcode aborted (cancelled): dry_run enabled".into(),
+            ));
+        }
         self.ensure_job_lease_active(job).await?;
         let publication_id = self
             .publish_transcode_with_options(
@@ -1372,6 +1501,7 @@ impl TranscodeEngine {
             "outcome": "completed",
             "reversible": true,
             "replayed": false,
+            "installed_in_claim": true,
             "safety": safety,
             "ffmpeg_bin": ffmpeg_path.to_string_lossy(),
             "command_args": command_args,
@@ -1428,7 +1558,7 @@ impl TranscodeEngine {
         match active {
             Some(true) => Ok(()),
             _ => Err(MonarrError::Policy(
-                "postprocess job lost or expired its claim".into(),
+                "postprocess job lost its claim (expired or superseded)".into(),
             )),
         }
     }
@@ -1807,7 +1937,7 @@ fn apply_progress_line(progress: &mut DecodeProgress, line: &[u8]) -> Result<()>
             }
             "out_time" => {
                 if let Some(secs) = parse_ffmpeg_time(val) {
-                    progress.out_time_secs.get_or_insert(secs);
+                    progress.out_time_secs = Some(secs);
                 }
             }
             "progress" => {
@@ -1888,10 +2018,6 @@ async fn read_bounded_stderr(stderr: tokio::process::ChildStderr) -> Result<Vec<
     Ok(buf)
 }
 
-async fn validate_decoded_media(ffmpeg_path: &Path, path: &Path, probe: &MediaProbe) -> Result<()> {
-    validate_decoded_media_cancellable(ffmpeg_path, path, probe, None).await
-}
-
 async fn validate_decoded_media_cancellable(
     ffmpeg_path: &Path,
     path: &Path,
@@ -1951,21 +2077,26 @@ async fn validate_decoded_media_cancellable(
             }
             res = decode_fut => res.map_err(|_| {
                 MonarrError::Storage(format!(
-                    "ffmpeg decode validation timed out after {DECODE_TIMEOUT_SECS}s"
+                    "inconclusive: ffmpeg decode validation timed out after {DECODE_TIMEOUT_SECS}s"
                 ))
             })??,
         },
         None => decode_fut.await.map_err(|_| {
             MonarrError::Storage(format!(
-                "ffmpeg decode validation timed out after {DECODE_TIMEOUT_SECS}s"
+                "inconclusive: ffmpeg decode validation timed out after {DECODE_TIMEOUT_SECS}s"
             ))
         })??,
     };
 
     if !status.success() || !stderr_bytes.is_empty() {
-        return Err(MonarrError::Storage(format!(
-            "transcode decode validation failed ({status})"
-        )));
+        let err_snip = String::from_utf8_lossy(&stderr_bytes);
+        let trimmed = err_snip.trim();
+        let msg = if trimmed.is_empty() {
+            format!("transcode decode validation failed ({status})")
+        } else {
+            format!("transcode decode validation failed ({status}): {trimmed}")
+        };
+        return Err(MonarrError::Storage(msg));
     }
     if !progress.ended {
         return Err(MonarrError::Storage(
@@ -1996,14 +2127,43 @@ async fn validate_decoded_media_cancellable(
     Ok(())
 }
 
-fn map_codec_to_ffmpeg(codec: &str) -> &str {
+fn map_codec_to_ffmpeg(codec: &str) -> Result<&'static str> {
     match codec.trim().to_ascii_lowercase().as_str() {
-        "hevc" | "h265" | "x265" => "libx265",
-        "h264" | "avc" | "x264" => "libx264",
-        "av1" => "libsvtav1",
-        "vp9" => "libvpx-vp9",
-        _ => codec,
+        "hevc" | "h265" | "x265" | "libx265" => Ok("libx265"),
+        "h264" | "avc" | "x264" | "libx264" => Ok("libx264"),
+        "av1" | "libsvtav1" => Ok("libsvtav1"),
+        "vp9" | "libvpx-vp9" => Ok("libvpx-vp9"),
+        other => Err(MonarrError::Policy(format!(
+            "unsupported transcode target codec '{other}'"
+        ))),
     }
+}
+
+async fn read_stderr_capped(
+    mut stderr: tokio::process::ChildStderr,
+    max_bytes: usize,
+) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stderr.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(kept.len());
+                if remaining > 0 {
+                    let take = n.min(remaining);
+                    kept.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    (kept, truncated)
 }
 
 async fn run_ffmpeg_cancellable(
@@ -2011,6 +2171,12 @@ async fn run_ffmpeg_cancellable(
     command_args: &[String],
     cancel: &CancellationToken,
 ) -> Result<()> {
+    const ENCODE_TIMEOUT_SECS: u64 = 6 * 3600;
+    const MAX_ENCODE_STDERR_BYTES: usize = 64 * 1024;
+
+    if cancel.is_cancelled() {
+        return Err(MonarrError::Policy("transcode cancelled".into()));
+    }
     let mut cmd = Command::new(ffmpeg_path);
     cmd.args(command_args)
         .stdin(Stdio::null())
@@ -2019,25 +2185,33 @@ async fn run_ffmpeg_cancellable(
         .kill_on_drop(true);
     let mut child = cmd.spawn()?;
     let stderr = child.stderr.take();
-    let status_res = tokio::select! {
+    let run_fut = tokio::time::timeout(Duration::from_secs(ENCODE_TIMEOUT_SECS), async {
+        let stderr_fut = async {
+            match stderr {
+                Some(se) => read_stderr_capped(se, MAX_ENCODE_STDERR_BYTES).await,
+                None => (Vec::new(), false),
+            }
+        };
+        let (stderr_res, status_res) = tokio::join!(stderr_fut, child.wait());
+        let status = status_res?;
+        Ok::<_, MonarrError>((status, stderr_res.0, stderr_res.1))
+    });
+    let (status, stderr_bytes, truncated) = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
             return Err(MonarrError::Policy("transcode cancelled".into()));
         }
-        res = async {
-            let stderr_bytes = match stderr {
-                Some(se) => read_bounded_stderr(se).await.unwrap_or_default(),
-                None => Vec::new(),
-            };
-            let status = child.wait().await?;
-            Ok::<_, MonarrError>((status, stderr_bytes))
-        } => res?,
+        res = run_fut => res.map_err(|_| {
+            MonarrError::Storage(format!(
+                "inconclusive: transcode timed out after {ENCODE_TIMEOUT_SECS}s"
+            ))
+        })??,
     };
-    if !status_res.0.success() {
-        let err_snip = String::from_utf8_lossy(&status_res.1);
+    if !status.success() {
+        let err_snip = String::from_utf8_lossy(&stderr_bytes);
+        let suffix = if truncated { " [stderr truncated]" } else { "" };
         return Err(MonarrError::Internal(format!(
-            "transcode failed ({}): {}",
-            status_res.0,
+            "transcode failed ({status}): {}{suffix}",
             err_snip.trim()
         )));
     }
@@ -2314,6 +2488,90 @@ struct RecipeExecutionPlan {
     expected_stream_indices: Vec<usize>,
 }
 
+fn resolved_stream_index(pos: usize, stream: &DetailedProbeStream) -> usize {
+    if stream.index == 0 && pos > 0 {
+        pos
+    } else {
+        stream.index
+    }
+}
+
+fn is_valid_vaapi_device(dev: &str) -> bool {
+    let Some(name) = dev.strip_prefix("/dev/dri/") else {
+        return false;
+    };
+    if name.contains('/') || name.contains("..") || name.contains('\0') {
+        return false;
+    }
+    let digits = name
+        .strip_prefix("renderD")
+        .or_else(|| name.strip_prefix("card"));
+    digits.is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn validate_encode_preset(
+    preset: &str,
+    hw: &HardwareEncodeDescriptor,
+    encoder: &str,
+) -> Result<String> {
+    let trimmed = preset.trim().to_ascii_lowercase();
+    let allowed = match hw {
+        HardwareEncodeDescriptor::Cpu { .. } => match encoder {
+            "libsvtav1" => trimmed
+                .parse::<u8>()
+                .is_ok_and(|n| n <= 13 && trimmed == n.to_string()),
+            "libx264" | "libx265" => matches!(
+                trimmed.as_str(),
+                "ultrafast"
+                    | "superfast"
+                    | "veryfast"
+                    | "faster"
+                    | "fast"
+                    | "medium"
+                    | "slow"
+                    | "slower"
+                    | "veryslow"
+                    | "placebo"
+            ),
+            _ => false,
+        },
+        HardwareEncodeDescriptor::Nvenc { .. } => matches!(
+            trimmed.as_str(),
+            "p1" | "p2"
+                | "p3"
+                | "p4"
+                | "p5"
+                | "p6"
+                | "p7"
+                | "default"
+                | "slow"
+                | "medium"
+                | "fast"
+                | "hp"
+                | "hq"
+                | "bd"
+                | "ll"
+                | "llhq"
+                | "llhp"
+                | "lossless"
+                | "losslesshp"
+        ),
+        HardwareEncodeDescriptor::Qsv { .. } => matches!(
+            trimmed.as_str(),
+            "veryfast" | "faster" | "fast" | "medium" | "slow" | "slower" | "veryslow"
+        ),
+        HardwareEncodeDescriptor::Vaapi { .. } | HardwareEncodeDescriptor::VideoToolbox { .. } => {
+            false
+        }
+    };
+    if !allowed {
+        return Err(MonarrError::Policy(format!(
+            "unsupported encode preset '{preset}' for encoder '{encoder}'"
+        )));
+    }
+    Ok(trimmed)
+}
+
 impl RecipeExecutionPlan {
     fn validate_output(
         &self,
@@ -2333,7 +2591,14 @@ impl RecipeExecutionPlan {
         let expected_inputs: Vec<&DetailedProbeStream> = self
             .expected_stream_indices
             .iter()
-            .filter_map(|idx| input.streams.iter().find(|s| s.index == *idx))
+            .filter_map(|idx| {
+                input
+                    .streams
+                    .iter()
+                    .enumerate()
+                    .find(|(pos, s)| resolved_stream_index(*pos, s) == *idx)
+                    .map(|(_, s)| s)
+            })
             .collect();
 
         if expected_inputs.is_empty() || expected_inputs.len() != output.streams.len() {
@@ -2418,9 +2683,9 @@ fn resolve_encoder_and_hw_args(
         },
         HardwareEncodeDescriptor::Vaapi { device, .. } => {
             if let Some(dev) = device.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                if !dev.starts_with("/dev/dri/") {
+                if !is_valid_vaapi_device(dev) {
                     return Err(MonarrError::Policy(
-                        "vaapi device must reside under /dev/dri/".into(),
+                        "vaapi device must strictly match /dev/dri/(renderD|card)[0-9]+".into(),
                     ));
                 }
                 pre_input.push("-vaapi_device".to_string());
@@ -2546,11 +2811,7 @@ fn build_recipe_ffmpeg_plan(
     let mut kept_audio_indices: Vec<usize> = Vec::new();
 
     for (pos, stream) in probe.streams.iter().enumerate() {
-        let idx = if stream.index == 0 && pos > 0 {
-            pos
-        } else {
-            stream.index
-        };
+        let idx = resolved_stream_index(pos, stream);
         match stream.codec_type.as_str() {
             "video" => {
                 selected_indices.push(idx);
@@ -2647,13 +2908,7 @@ fn build_recipe_ffmpeg_plan(
             .streams
             .iter()
             .position(|s| std::ptr::eq(s, default_audio))
-            .map(|pos| {
-                if default_audio.index == 0 && pos > 0 {
-                    pos
-                } else {
-                    default_audio.index
-                }
-            })
+            .map(|pos| resolved_stream_index(pos, default_audio))
             .unwrap_or(default_audio.index);
         selected_indices.push(fallback_idx);
         selected_indices.sort_unstable();
@@ -2687,22 +2942,55 @@ fn build_recipe_ffmpeg_plan(
             "-threads".to_string(),
             hw.threads().to_string(),
         ]);
-        if let Some(crf_val) = crf {
-            command_args.push("-crf".to_string());
-            command_args.push(crf_val.clamp(0, 51).to_string());
+        if matches!(hw, HardwareEncodeDescriptor::Vaapi { .. }) {
+            command_args.push("-vf".to_string());
+            command_args.push("format=nv12,hwupload".to_string());
         }
-        if let Some(p) = preset.map(str::trim).filter(|s| !s.is_empty()) {
-            command_args.push("-preset".to_string());
-            command_args.push(p.to_string());
-        } else if let HardwareEncodeDescriptor::Nvenc {
-            preset: Some(ref p),
-            ..
-        } = hw
-        {
-            if !p.trim().is_empty() {
-                command_args.push("-preset".to_string());
-                command_args.push(p.trim().to_string());
+        if let Some(crf_val) = crf {
+            let clamped = crf_val.clamp(0, 51);
+            match hw {
+                HardwareEncodeDescriptor::Cpu { .. } => {
+                    command_args.push("-crf".to_string());
+                    command_args.push(clamped.to_string());
+                }
+                HardwareEncodeDescriptor::Vaapi { .. } => {
+                    command_args.push("-qp".to_string());
+                    command_args.push(clamped.to_string());
+                }
+                HardwareEncodeDescriptor::Nvenc { .. } => {
+                    command_args.push("-cq".to_string());
+                    command_args.push(clamped.to_string());
+                }
+                HardwareEncodeDescriptor::Qsv { .. } => {
+                    command_args.push("-global_quality".to_string());
+                    command_args.push(clamped.to_string());
+                }
+                HardwareEncodeDescriptor::VideoToolbox { .. } => {
+                    // VideoToolbox uses `-q:v` in 1..=100 where higher means better quality.
+                    let qv = (100u16.saturating_sub(u16::from(clamped) * 100 / 51)).clamp(1, 100);
+                    command_args.push("-q:v".to_string());
+                    command_args.push(qv.to_string());
+                }
             }
+        }
+        let requested_preset =
+            preset
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| match hw {
+                    HardwareEncodeDescriptor::Nvenc {
+                        preset: Some(ref p),
+                        ..
+                    } => {
+                        let t = p.trim();
+                        (!t.is_empty()).then_some(t)
+                    }
+                    _ => None,
+                });
+        if let Some(p) = requested_preset {
+            let valid_preset = validate_encode_preset(p, hw, encoder)?;
+            command_args.push("-preset".to_string());
+            command_args.push(valid_preset);
         }
         expected_video_codec = Some(norm_codec);
     } else {
@@ -2733,9 +3021,33 @@ fn build_recipe_ffmpeg_plan(
     }))
 }
 
+fn is_worker_recipe_spec(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if obj.get("source_kind").is_some() || obj.get("name").is_some() {
+        return false;
+    }
+    let Some(steps) = obj.get("steps").and_then(Value::as_array) else {
+        return false;
+    };
+    obj.get("version").is_some()
+        && steps.iter().all(|s| {
+            s.as_object()
+                .is_some_and(|so| so.get("op").is_none() && so.get("after").is_some())
+        })
+}
+
 fn extract_job_recipe(detail_json: &Value) -> Option<TranslationOutcome> {
-    if let Some(recipe_val) = detail_json.get("recipe") {
+    if let Some(recipe_val) = detail_json.get("conversion_recipe") {
         return Some(translate_flow_preset(recipe_val));
+    }
+    // Backwards compatibility for legacy ConversionRecipe/preset callers while avoiding
+    // collision with `monarr_postprocess::worker::RecipeSpec` stored at `detail_json["recipe"]`.
+    if let Some(recipe_val) = detail_json.get("recipe") {
+        if !is_worker_recipe_spec(recipe_val) {
+            return Some(translate_flow_preset(recipe_val));
+        }
     }
     if let Some(preset_val) = detail_json
         .get("preset")
@@ -2912,22 +3224,24 @@ fn parse_encode_step(
         return Err(format!("unsupported video codec '{raw_codec}'"));
     }
     let hardware = parse_hw_descriptor(inputs)?;
-    if resolve_encoder_and_hw_args(&norm, &hardware).is_err() {
-        return Err(format!(
-            "unsupported codec/hardware combination '{raw_codec}'"
-        ));
-    }
+    let (_, encoder, _) = resolve_encoder_and_hw_args(&norm, &hardware)
+        .map_err(|_| format!("unsupported codec/hardware combination '{raw_codec}'"))?;
     let crf = inputs
         .get("crf")
         .and_then(Value::as_u64)
         .and_then(|v| u8::try_from(v).ok())
         .map(|v| v.clamp(0, 51));
-    let preset = inputs
+    let preset = match inputs
         .get("preset")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+    {
+        Some(raw_preset) => Some(
+            validate_encode_preset(raw_preset, &hardware, encoder).map_err(|e| e.to_string())?,
+        ),
+        None => None,
+    };
     Ok(ConversionStep::EncodeVideo {
         id,
         codec: norm,
@@ -3625,14 +3939,50 @@ pub fn translate_flow_preset(preset: &Value) -> TranslationOutcome {
         for step in &mut recipe.steps {
             match step {
                 ConversionStep::EncodeVideo {
-                    codec, hardware, ..
+                    codec,
+                    hardware,
+                    preset,
+                    ..
                 } => {
-                    if let Err(err) = resolve_encoder_and_hw_args(codec, hardware) {
-                        return TranslationOutcome::Held {
-                            source_kind: recipe.source_kind,
-                            unrecognized_plugin: Some(codec.clone()),
-                            reason: err.to_string(),
-                        };
+                    let encoder = match resolve_encoder_and_hw_args(codec, hardware) {
+                        Ok((_, enc, _)) => enc,
+                        Err(err) => {
+                            return TranslationOutcome::Held {
+                                source_kind: recipe.source_kind,
+                                unrecognized_plugin: Some(codec.clone()),
+                                reason: err.to_string(),
+                            };
+                        }
+                    };
+                    if let Some(raw_preset) =
+                        preset.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        match validate_encode_preset(raw_preset, hardware, encoder) {
+                            Ok(valid) => *preset = Some(valid),
+                            Err(err) => {
+                                return TranslationOutcome::Held {
+                                    source_kind: recipe.source_kind,
+                                    unrecognized_plugin: Some(raw_preset.to_string()),
+                                    reason: err.to_string(),
+                                };
+                            }
+                        }
+                    }
+                    if let HardwareEncodeDescriptor::Nvenc {
+                        preset: Some(ref p),
+                        ..
+                    } = hardware
+                    {
+                        let trimmed = p.trim();
+                        if !trimmed.is_empty() {
+                            if let Err(err) = validate_encode_preset(trimmed, hardware, encoder) {
+                                return TranslationOutcome::Held {
+                                    source_kind: recipe.source_kind,
+                                    unrecognized_plugin: Some(trimmed.to_string()),
+                                    reason: err.to_string(),
+                                };
+                            }
+                        }
                     }
                     *hardware = match hardware.clone() {
                         HardwareEncodeDescriptor::Cpu { threads } => {
@@ -3823,24 +4173,66 @@ impl PostImportProcessor for TranscodeEngine {
         safety: &SafetyVerdict,
         dry_run: bool,
     ) -> Result<serde_json::Value> {
+        let cfg = self.current_cfg();
+        let effective_dry_run = dry_run || cfg.dry_run;
         let in_place_err = self.check_inode_safety(safety).err().map(|e| e.to_string());
-        if in_place_err.is_some() && !self.cfg.copy_on_write_on_hardlink {
+        if in_place_err.is_some() && !cfg.copy_on_write_on_hardlink {
             return Err(MonarrError::Policy(in_place_err.unwrap_or_default()));
         }
+        let file = self
+            .db
+            .list_media_files(Some(item.id.clone()))
+            .await?
+            .into_iter()
+            .find(|f| f.path == file_path)
+            .ok_or_else(|| {
+                MonarrError::NotFound(format!(
+                    "media file for item '{}' at '{}' not found",
+                    item.id,
+                    file_path.display()
+                ))
+            })?;
+        let mode = if in_place_err.is_some() {
+            TranscodeActionMode::CopyOnWrite
+        } else {
+            TranscodeActionMode::SafeInPlace
+        };
+        let operation = transcode_operation_name(mode);
+        let policy_rev = transcode_policy_revision(&cfg);
+        let file_id = file.id.clone();
+        let src_rev = self
+            .db
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT lower(hex(sha256)) FROM media_file_revisions WHERE media_file_id = ?1",
+                    params![file_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await?
+            .unwrap_or_else(|| format!("unverified:{}:{}:{}", file.dev, file.ino, file.size_bytes));
+        let dedup_key = Database::postprocess_dedup_key(&src_rev, operation, &policy_rev);
+        let job_id = if effective_dry_run {
+            format!("tdarr:{}:preview:{}", file.id, &dedup_key[..16])
+        } else {
+            format!("tdarr:{}:{}", file.id, &dedup_key[..16])
+        };
         let job = TranscodeJob {
-            id: Uuid::new_v4().to_string(),
-            media_file_id: item.id.clone(),
-            source_path: file_path.to_path_buf(),
-            target_codec: self.cfg.target_codec.clone(),
+            id: job_id,
+            media_file_id: file.id,
+            source_path: file.path,
+            target_codec: cfg.target_codec,
             copy_on_write_required: in_place_err.is_some(),
-            dry_run,
-            status: if in_place_err.is_some() {
-                "copy_on_write_required".to_string()
+            dry_run: effective_dry_run,
+            status: if effective_dry_run {
+                "planned".to_string()
             } else {
-                "safe_in_place".to_string()
+                "queued".to_string()
             },
         };
-        Ok(serde_json::to_value(job).unwrap_or_default())
+        serde_json::to_value(job).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 }
 
@@ -3859,7 +4251,8 @@ impl Module for TranscodeEngine {
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
-        debug!(target_codec = %self.cfg.target_codec, dry_run = self.cfg.dry_run, "transcode module active");
+        let cfg = self.current_cfg();
+        debug!(target_codec = %cfg.target_codec, dry_run = cfg.dry_run, "transcode module active");
         cancel.cancelled().await;
         Ok(())
     }
@@ -3910,5 +4303,611 @@ mod as16_tests {
                 "expected Policy error for {key}, got {err}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod audit_regression_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn sample_catalog_item(id: &str, root_path: PathBuf) -> CatalogItem {
+        let now = Utc::now();
+        CatalogItem {
+            id: id.into(),
+            kind: MediaKind::Movie,
+            title: "Audit Movie".into(),
+            year: Some(2025),
+            external_id: Some("tt9999999".into()),
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path,
+            status: "available".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[tokio::test]
+    async fn as19_live_update_cfg_dry_run_blocks_destructive_transcode() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let db = Database::open(&root.join("as19.db")).unwrap();
+        let source = root.join("Movie.mkv");
+        std::fs::write(&source, b"ORIGINAL-AS19-BYTES").unwrap();
+        let ident = StorageEngine::inspect_file(&source).unwrap();
+        let item = sample_catalog_item("mv-as19", root.clone());
+        let file = MediaFileEntry {
+            id: "mf-as19".into(),
+            catalog_item_id: item.id.clone(),
+            path: source.clone(),
+            size_bytes: ident.size_bytes,
+            dev: ident.dev,
+            ino: ident.ino,
+            quality_label: "1080p".into(),
+            score: 1000,
+            source_info_hash: None,
+            imported_at: Utc::now(),
+        };
+        db.register_verified_media(&[item.clone()], vec![file.clone()])
+            .await
+            .unwrap();
+
+        let canary_marker = root.join("ffmpeg_ran.canary");
+        let canary_ffmpeg = root.join("canary_ffmpeg");
+        std::fs::write(
+            &canary_ffmpeg,
+            format!(
+                "#!/bin/sh\nprintf 'ran' > \"{}\"\nexit 99\n",
+                canary_marker.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&canary_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Boot with dry_run = false, then live-patch dry_run = true.
+        let engine = TranscodeEngine::new(
+            TranscodeModuleConfig {
+                dry_run: false,
+                target_codec: "hevc".into(),
+                copy_on_write_on_hardlink: true,
+                respect_hnr_lock: true,
+            },
+            db.clone(),
+            EventBus::new(8),
+        );
+        engine.update_cfg(TranscodeModuleConfig {
+            dry_run: true,
+            target_codec: "hevc".into(),
+            copy_on_write_on_hardlink: true,
+            respect_hnr_lock: true,
+        });
+
+        let now = Utc::now();
+        let claimed = PostprocessJobV2Row {
+            id: "pp-as19".into(),
+            module_id: "transcode".into(),
+            catalog_item_id: Some(item.id.clone()),
+            media_file_id: Some(file.id.clone()),
+            job_kind: "transcode".into(),
+            status: "running".into(),
+            priority: 50,
+            attempts: 1,
+            max_attempts: 3,
+            next_run_at: now,
+            started_at: Some(now),
+            finished_at: None,
+            lease_owner: Some("boot#1".into()),
+            lease_expires_at: Some(now + chrono::Duration::seconds(60)),
+            last_error: None,
+            inode_lock_checked: true,
+            dry_run: false,
+            detail_json: json!({}),
+            result_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        db.insert_postprocess_job_v2(&claimed).await.unwrap();
+        let out = engine
+            .execute_claimed_postprocess_job_with_tools(
+                &claimed,
+                &canary_ffmpeg,
+                &canary_ffmpeg,
+                Some(std::slice::from_ref(&root)),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["dry_run"], true);
+        assert_eq!(out["executed"], false);
+        assert!(!canary_marker.exists());
+        assert_eq!(std::fs::read(&source).unwrap(), b"ORIGINAL-AS19-BYTES");
+
+        let direct_job = TranscodeJob {
+            id: format!("tdarr:{}", file.id),
+            media_file_id: file.id.clone(),
+            source_path: source.clone(),
+            target_codec: "hevc".into(),
+            copy_on_write_required: false,
+            dry_run: false,
+            status: "queued".into(),
+        };
+        let direct_out = engine
+            .execute_transcode_job_with_tools(
+                &direct_job,
+                &canary_ffmpeg,
+                &canary_ffmpeg,
+                false,
+                Some(std::slice::from_ref(&root)),
+            )
+            .await
+            .unwrap();
+        assert!(direct_out.dry_run);
+        assert!(!direct_out.executed);
+        assert!(!canary_marker.exists());
+        assert_eq!(std::fs::read(&source).unwrap(), b"ORIGINAL-AS19-BYTES");
+    }
+
+    #[tokio::test]
+    async fn as86_conversion_recipe_key_avoids_worker_collision_and_lease_error_says_lost_claim() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // 1. worker::RecipeSpec at detail_json["recipe"] must NOT be parsed as a tdarr recipe.
+        let worker_recipe = json!({
+            "recipe": {
+                "version": 1,
+                "steps": [
+                    { "type": "min_bytes", "id": "s1", "bytes": 1, "after": [] },
+                    { "type": "dispatch", "id": "s2", "after": ["s1"] }
+                ]
+            }
+        });
+        assert!(extract_job_recipe(&worker_recipe).is_none());
+
+        // 2. conversion_recipe takes precedence even when detail_json["recipe"] holds a worker spec.
+        let both = json!({
+            "recipe": {
+                "version": 1,
+                "steps": [
+                    { "type": "min_bytes", "id": "s1", "bytes": 1, "after": [] },
+                    { "type": "dispatch", "id": "s2", "after": ["s1"] }
+                ]
+            },
+            "conversion_recipe": {
+                "version": 1,
+                "name": "Local HEVC",
+                "source_kind": "local",
+                "steps": [
+                    {
+                        "op": "encode_video",
+                        "id": "enc",
+                        "codec": "hevc",
+                        "hardware": { "backend": "cpu", "threads": 2 },
+                        "crf": 22
+                    }
+                ]
+            }
+        });
+        let parsed = extract_job_recipe(&both)
+            .expect("expected conversion_recipe")
+            .recipe()
+            .expect("conversion_recipe should translate")
+            .clone();
+        assert_eq!(parsed.name, "Local HEVC");
+
+        // 3. Expired lease error contains "lost its claim" (and "expired").
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let db = Database::open(&root.join("as86.db")).unwrap();
+        let source = root.join("Standalone.mkv");
+        std::fs::write(&source, b"AS86-ORIGINAL-BYTES").unwrap();
+        let ident = StorageEngine::inspect_file(&source).unwrap();
+        let item = sample_catalog_item("mv-as86", root.clone());
+        let file = MediaFileEntry {
+            id: "mf-as86".into(),
+            catalog_item_id: item.id.clone(),
+            path: source.clone(),
+            size_bytes: ident.size_bytes,
+            dev: ident.dev,
+            ino: ident.ino,
+            quality_label: "1080p".into(),
+            score: 1000,
+            source_info_hash: None,
+            imported_at: Utc::now(),
+        };
+        db.register_verified_media(&[item.clone()], vec![file.clone()])
+            .await
+            .unwrap();
+
+        let past = Utc::now() - chrono::Duration::seconds(30);
+        let mut job = PostprocessJobV2Row {
+            id: "pp-as86-exp".into(),
+            module_id: "transcode".into(),
+            catalog_item_id: Some(item.id.clone()),
+            media_file_id: Some(file.id.clone()),
+            job_kind: "transcode".into(),
+            status: "running".into(),
+            priority: 50,
+            attempts: 1,
+            max_attempts: 3,
+            next_run_at: past,
+            started_at: Some(past),
+            finished_at: None,
+            lease_owner: Some("boot#1".into()),
+            lease_expires_at: Some(past),
+            last_error: None,
+            inode_lock_checked: true,
+            dry_run: false,
+            detail_json: json!({}),
+            result_json: json!({}),
+            created_at: past,
+            updated_at: past,
+        };
+        db.insert_postprocess_job_v2(&job).await.unwrap();
+        let engine = TranscodeEngine::new(
+            TranscodeModuleConfig {
+                dry_run: false,
+                target_codec: "hevc".into(),
+                copy_on_write_on_hardlink: true,
+                respect_hnr_lock: true,
+            },
+            db.clone(),
+            EventBus::new(8),
+        );
+        let err = engine.ensure_job_lease_active(&job).await.unwrap_err();
+        assert!(
+            err.to_string().contains("lost its claim") && err.to_string().contains("expired"),
+            "unexpected lease error: {err}"
+        );
+
+        // 4. SafeInPlace success sets installed_in_claim = true.
+        #[cfg(unix)]
+        {
+            let ffprobe_bin = root.join("ffprobe");
+            std::fs::write(
+                &ffprobe_bin,
+                r#"#!/bin/sh
+case "$*" in
+  *.monarr-transcode-*)
+    printf '%s\n' '{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc","width":1920,"height":1080}],"format":{"format_name":"matroska,webm","duration":"10.0"}}'
+    ;;
+  *)
+    printf '%s\n' '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080}],"format":{"format_name":"matroska,webm","duration":"10.0"}}'
+    ;;
+esac
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&ffprobe_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let ffmpeg_bin = root.join("ffmpeg");
+            std::fs::write(
+                &ffmpeg_bin,
+                "#!/bin/sh\ncase \"$*\" in *\"-f null -\"*) printf 'out_time_us=N/A\\nout_time=00:00:10.000000\\nprogress=end\\n'; exit 0;; esac\neval out=\\${$#}\nprintf 'AS86-HEVC-OUTPUT-BYTES' > \"$out\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&ffmpeg_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            job.id = "pp-as86-live".into();
+            job.lease_expires_at = Some(Utc::now() + chrono::Duration::seconds(60));
+            db.insert_postprocess_job_v2(&job).await.unwrap();
+            let out = engine
+                .execute_claimed_postprocess_job_with_tools(
+                    &job,
+                    &ffmpeg_bin,
+                    &ffprobe_bin,
+                    Some(std::slice::from_ref(&root)),
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(out["execution_mode"], "safe_in_place");
+            assert_eq!(out["installed_in_claim"], true);
+        }
+    }
+
+    #[test]
+    fn as89_progress_overwrites_out_time() {
+        let mut progress = DecodeProgress::default();
+        apply_progress_line(&mut progress, b"out_time_us=N/A").unwrap();
+        apply_progress_line(&mut progress, b"out_time=00:00:00.040000").unwrap();
+        assert_eq!(progress.out_time_secs, Some(0.04));
+        apply_progress_line(&mut progress, b"out_time_us=N/A").unwrap();
+        apply_progress_line(&mut progress, b"out_time=00:00:10.000000").unwrap();
+        apply_progress_line(&mut progress, b"progress=end").unwrap();
+        assert_eq!(progress.out_time_secs, Some(10.0));
+        assert!(progress.ended);
+    }
+
+    #[test]
+    fn as95_vaapi_validation_hwupload_quality_flags_allowlists_and_stream_index() {
+        for bad in [
+            "/dev/dri/../../tmp/x",
+            "/dev/dri/renderD128/../evil",
+            "/dev/dri/foo",
+            "/dev/dri/renderD",
+            "/dev/dri/card",
+            "/dev/null",
+        ] {
+            let err = resolve_encoder_and_hw_args(
+                "hevc",
+                &HardwareEncodeDescriptor::Vaapi {
+                    device: Some(bad.into()),
+                    threads: 2,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Policy(_)),
+                "expected Policy error for {bad}, got {err}"
+            );
+        }
+
+        let probe = DetailedMediaProbe {
+            streams: vec![
+                DetailedProbeStream {
+                    index: 0,
+                    codec_type: "video".into(),
+                    codec_name: "h264".into(),
+                    width: Some(1920),
+                    height: Some(1080),
+                    ..Default::default()
+                },
+                DetailedProbeStream {
+                    index: 0,
+                    codec_type: "audio".into(),
+                    codec_name: "aac".into(),
+                    ..Default::default()
+                },
+            ],
+            format: DetailedProbeFormat {
+                format_name: Some("matroska,webm".into()),
+                duration: "10.0".into(),
+                bit_rate: None,
+            },
+        };
+        let out_probe = DetailedMediaProbe {
+            streams: vec![
+                DetailedProbeStream {
+                    index: 0,
+                    codec_type: "video".into(),
+                    codec_name: "hevc".into(),
+                    width: Some(1920),
+                    height: Some(1080),
+                    ..Default::default()
+                },
+                DetailedProbeStream {
+                    index: 1,
+                    codec_type: "audio".into(),
+                    codec_name: "aac".into(),
+                    ..Default::default()
+                },
+            ],
+            format: DetailedProbeFormat {
+                format_name: Some("matroska,webm".into()),
+                duration: "10.0".into(),
+                bit_rate: None,
+            },
+        };
+
+        let make_plan = |hw: HardwareEncodeDescriptor, preset: Option<&str>| {
+            let recipe = ConversionRecipe {
+                version: CONVERSION_RECIPE_VERSION,
+                name: "HW test".into(),
+                source_kind: ConversionSourceKind::Local,
+                steps: vec![ConversionStep::EncodeVideo {
+                    id: "enc".into(),
+                    codec: "hevc".into(),
+                    hardware: hw,
+                    crf: Some(22),
+                    preset: preset.map(ToOwned::to_owned),
+                }],
+                distributed_execution: false,
+            };
+            build_recipe_ffmpeg_plan(
+                &recipe,
+                &probe,
+                1024,
+                Path::new("/tmp/in.mkv"),
+                Path::new("/tmp/out.mkv"),
+            )
+        };
+
+        // VAAPI emits -vf format=nv12,hwupload and -qp (never -crf).
+        let RecipePlanOutcome::Ready(vaapi_plan) = make_plan(
+            HardwareEncodeDescriptor::Vaapi {
+                device: Some("/dev/dri/renderD128".into()),
+                threads: 2,
+            },
+            None,
+        )
+        .unwrap() else {
+            panic!("expected ready vaapi plan");
+        };
+        assert!(vaapi_plan
+            .command_args
+            .windows(2)
+            .any(|w| w == ["-vf", "format=nv12,hwupload"]));
+        assert!(vaapi_plan
+            .command_args
+            .windows(2)
+            .any(|w| w == ["-qp", "22"]));
+        assert!(!vaapi_plan.command_args.iter().any(|a| a == "-crf"));
+        // Unified stream index resolver matches streams whose input index defaulted to 0.
+        vaapi_plan.validate_output(&probe, &out_probe).unwrap();
+
+        // NVENC uses -cq, QSV uses -global_quality, VideoToolbox uses -q:v, CPU uses -crf.
+        let RecipePlanOutcome::Ready(nvenc_plan) = make_plan(
+            HardwareEncodeDescriptor::Nvenc {
+                preset: Some("p5".into()),
+                threads: 2,
+            },
+            None,
+        )
+        .unwrap() else {
+            panic!("expected ready nvenc plan");
+        };
+        assert!(nvenc_plan
+            .command_args
+            .windows(2)
+            .any(|w| w == ["-cq", "22"]));
+        assert!(!nvenc_plan.command_args.iter().any(|a| a == "-crf"));
+
+        let RecipePlanOutcome::Ready(qsv_plan) =
+            make_plan(HardwareEncodeDescriptor::Qsv { threads: 2 }, Some("medium")).unwrap()
+        else {
+            panic!("expected ready qsv plan");
+        };
+        assert!(qsv_plan
+            .command_args
+            .windows(2)
+            .any(|w| w == ["-global_quality", "22"]));
+        assert!(!qsv_plan.command_args.iter().any(|a| a == "-crf"));
+
+        let RecipePlanOutcome::Ready(vt_plan) =
+            make_plan(HardwareEncodeDescriptor::VideoToolbox { threads: 2 }, None).unwrap()
+        else {
+            panic!("expected ready videotoolbox plan");
+        };
+        assert!(vt_plan.command_args.iter().any(|a| a == "-q:v"));
+        assert!(!vt_plan.command_args.iter().any(|a| a == "-crf"));
+
+        let RecipePlanOutcome::Ready(cpu_plan) =
+            make_plan(HardwareEncodeDescriptor::Cpu { threads: 2 }, Some("slow")).unwrap()
+        else {
+            panic!("expected ready cpu plan");
+        };
+        assert!(cpu_plan
+            .command_args
+            .windows(2)
+            .any(|w| w == ["-crf", "22"]));
+
+        // Allowlists reject bad codecs and presets.
+        assert!(matches!(
+            map_codec_to_ffmpeg("-filter_complex"),
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(matches!(
+            make_plan(
+                HardwareEncodeDescriptor::Cpu { threads: 2 },
+                Some("-filter_complex")
+            ),
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(matches!(
+            make_plan(
+                HardwareEncodeDescriptor::Vaapi {
+                    device: Some("/dev/dri/card0".into()),
+                    threads: 2
+                },
+                Some("slow")
+            ),
+            Err(MonarrError::Policy(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn as118_run_ffmpeg_captures_bounded_stderr_and_cancels() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let fail_script = root.join("fail_ffmpeg");
+        std::fs::write(
+            &fail_script,
+            "#!/bin/sh\necho 'synthetic-encode-boom' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fail_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = run_ffmpeg_cancellable(&fail_script, &[], &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("synthetic-encode-boom"),
+            "expected stderr snippet in error, got: {err}"
+        );
+
+        let sleep_script = root.join("sleep_ffmpeg");
+        std::fs::write(&sleep_script, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&sleep_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel_trigger.cancel();
+        });
+        let cerr = run_ffmpeg_cancellable(&sleep_script, &[], &cancel)
+            .await
+            .unwrap_err();
+        assert!(cerr.to_string().contains("cancelled"), "got: {cerr}");
+    }
+
+    #[tokio::test]
+    async fn as119_plan_action_produces_executable_job_format() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let db = Database::open(&root.join("as119.db")).unwrap();
+        let source = root.join("PlanAction.mkv");
+        std::fs::write(&source, b"AS119-BYTES").unwrap();
+        let ident = StorageEngine::inspect_file(&source).unwrap();
+        let item = sample_catalog_item("mv-as119", root.clone());
+        let file = MediaFileEntry {
+            id: "mf-as119".into(),
+            catalog_item_id: item.id.clone(),
+            path: source.clone(),
+            size_bytes: ident.size_bytes,
+            dev: ident.dev,
+            ino: ident.ino,
+            quality_label: "1080p".into(),
+            score: 1000,
+            source_info_hash: None,
+            imported_at: Utc::now(),
+        };
+        db.register_verified_media(&[item.clone()], vec![file.clone()])
+            .await
+            .unwrap();
+
+        let engine = TranscodeEngine::new(
+            TranscodeModuleConfig {
+                dry_run: true,
+                target_codec: "hevc".into(),
+                copy_on_write_on_hardlink: true,
+                respect_hnr_lock: true,
+            },
+            db,
+            EventBus::new(8),
+        );
+        let safety = compute_safety_verdict(1, false);
+        let planned_val = engine
+            .plan_action(&item, &source, &safety, true)
+            .await
+            .unwrap();
+        let job: TranscodeJob = serde_json::from_value(planned_val).unwrap();
+        assert_eq!(job.media_file_id, file.id);
+        assert!(
+            job.id.starts_with(&format!("tdarr:{}:preview:", file.id)),
+            "unexpected job id: {}",
+            job.id
+        );
+        let out = engine
+            .execute_transcode_job_with_tools(
+                &job,
+                Path::new("ffmpeg"),
+                Path::new("ffprobe"),
+                true,
+                Some(std::slice::from_ref(&root)),
+            )
+            .await
+            .unwrap();
+        assert!(out.dry_run);
+        assert!(!out.executed);
+        assert_eq!(out.media_file_id, file.id);
     }
 }
