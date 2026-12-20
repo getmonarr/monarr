@@ -3845,9 +3845,18 @@ mod tests {
         assert!(held_mount.hold_reason.is_some());
         assert!(dest_hold.exists());
 
-        // Simulate replaced parent dir (new ino) -> Held persisted & staged file untouched
-        std::fs::remove_dir(&hold_parent)?;
+        // Simulate replaced parent dir (new ino) -> Held persisted & staged file untouched.
+        // Rename rather than remove so ext4 cannot immediately recycle the freed inode.
+        std::fs::rename(&hold_parent, root.join("Hold.Parent.old"))?;
         std::fs::create_dir_all(&hold_parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_ne!(
+                Some(std::fs::symlink_metadata(&hold_parent)?.ino()),
+                rec_hold.parent_ino
+            );
+        }
         let parent_hold_err = TransferRouter::restore_staged_from_receipt(&rp_hold).unwrap_err();
         assert!(
             parent_hold_err.to_string().contains("held"),

@@ -7,7 +7,6 @@ FROM rust:${RUST_VERSION}-bookworm AS toolchain
 ARG TARGETARCH
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    binaryen \
     ca-certificates \
     curl \
     musl-tools \
@@ -20,20 +19,25 @@ RUN rustup target add wasm32-unknown-unknown \
          *) echo "ERROR: unsupported TARGETARCH '${TARGETARCH:-unknown}'" >&2; exit 1 ;; \
        esac
 
-# SHA-256-pinned prebuilt wasm-bindgen-cli 0.2.130 (matches crates/monarr-ui/Cargo.toml)
-# and static musl sccache v0.21.0 from official GitHub release assets.
+# SHA-256-pinned prebuilt wasm-bindgen-cli 0.2.130 (matches crates/monarr-ui/Cargo.toml),
+# Binaryen version_134.a (wasm-opt/wasm-split), and static musl sccache v0.21.0
+# from official GitHub release assets.
 RUN set -eux; \
     arch="$(uname -m)"; \
     case "$arch" in \
         x86_64) \
             wb_arch="x86_64-unknown-linux-musl"; \
             wb_sha="9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f"; \
+            bn_arch="x86_64-linux"; \
+            bn_sha="1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd"; \
             sc_arch="x86_64-unknown-linux-musl"; \
             sc_sha="178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80"; \
             ;; \
         aarch64|arm64) \
             wb_arch="aarch64-unknown-linux-musl"; \
             wb_sha="99ffc93ce80081b91632e2b539b782821a8f3439ab0fddc645287462b2f55d3d"; \
+            bn_arch="aarch64-linux"; \
+            bn_sha="9dee1c7735f4aaff2a18bd62b6087147f49dff66e709de436ffa7560a208c4df"; \
             sc_arch="aarch64-unknown-linux-musl"; \
             sc_sha="3665b29aa28a6bf40eb13cbc559a0597822d3cf6c868015de1dacd8372266918"; \
             ;; \
@@ -42,12 +46,19 @@ RUN set -eux; \
     curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-${wb_arch}.tar.gz" -o /tmp/wb.tgz; \
     echo "${wb_sha}  /tmp/wb.tgz" | sha256sum -c -; \
     tar -xzf /tmp/wb.tgz -C /usr/local/bin --strip-components=1 "wasm-bindgen-0.2.130-${wb_arch}/wasm-bindgen"; \
+    curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-${bn_arch}.tar.gz" -o /tmp/binaryen.tgz; \
+    echo "${bn_sha}  /tmp/binaryen.tgz" | sha256sum -c -; \
+    tar -xzf /tmp/binaryen.tgz -C /usr/local/bin --strip-components=2 \
+        "binaryen-version_134.a/bin/wasm-opt" \
+        "binaryen-version_134.a/bin/wasm-split"; \
     curl -fsSL "https://github.com/mozilla/sccache/releases/download/v0.21.0/sccache-v0.21.0-${sc_arch}.tar.gz" -o /tmp/sccache.tgz; \
     echo "${sc_sha}  /tmp/sccache.tgz" | sha256sum -c -; \
     tar -xzf /tmp/sccache.tgz -C /usr/local/bin --strip-components=1 "sccache-v0.21.0-${sc_arch}/sccache"; \
-    chmod 0755 /usr/local/bin/wasm-bindgen /usr/local/bin/sccache; \
-    rm -f /tmp/wb.tgz /tmp/sccache.tgz; \
+    chmod 0755 /usr/local/bin/wasm-bindgen /usr/local/bin/wasm-opt /usr/local/bin/wasm-split /usr/local/bin/sccache; \
+    rm -f /tmp/wb.tgz /tmp/binaryen.tgz /tmp/sccache.tgz; \
     wasm-bindgen --version; \
+    wasm-opt --version; \
+    wasm-split --version; \
     sccache --version
 
 FROM toolchain AS ui-builder

@@ -1,12 +1,6 @@
 #[allow(unused_imports)]
 use super::*;
 use std::collections::{HashMap, HashSet};
-#[cfg(any(
-    test,
-    feature = "media-library",
-    feature = "media-tv",
-    feature = "media-movies"
-))]
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 

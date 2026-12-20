@@ -324,6 +324,7 @@ async fn w05_constrained_256m_real_engines_overlap_pressure_and_recovery() {
 
     let budget = ContainerMemoryBudget::from_cgroup_limit(Some(256 * MIB));
     let adm = SharedAdmissionController::new(&budget);
+    adm.set_simulated_rss_bytes(Some(16 * MIB));
     assert_eq!(adm.snapshot().medium_capacity, 1);
 
     let auth = AuthService::new(db.clone(), SecretVault::ephemeral()).with_admission(adm.clone());

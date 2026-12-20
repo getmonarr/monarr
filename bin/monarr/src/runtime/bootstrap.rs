@@ -2139,6 +2139,8 @@ impl MonarrRuntime {
             #[cfg(test)]
             let _ = warm_intel;
         }
+        #[cfg(not(feature = "indexers"))]
+        let _ = warm_intel;
         Ok(true)
     }
 

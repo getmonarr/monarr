@@ -8949,8 +8949,17 @@ async fn w02_staging_receipt_recovery_across_restart_parents_and_holds() {
         &rec_rep,
     )
     .unwrap();
-    std::fs::remove_dir(&replaced_parent).unwrap();
+    // Keep the original parent directory inode allocated so ext4 cannot reuse it on mkdir.
+    std::fs::rename(&replaced_parent, dl_root.join("Replaced.Parent.old")).unwrap();
     std::fs::create_dir_all(&replaced_parent).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_ne!(
+            Some(std::fs::symlink_metadata(&replaced_parent).unwrap().ino()),
+            rec_rep.parent_ino
+        );
+    }
 
     // Restart runtime and verify recovery over both ControlPlane & Axum HTTP.
     let free_port = std::net::TcpListener::bind("127.0.0.1:0")

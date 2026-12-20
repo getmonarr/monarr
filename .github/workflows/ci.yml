@@ -124,8 +124,29 @@ jobs:
           workspaces: "crates/monarr-ui -> target-wasm"
           key: wasm-ui-bundle
 
-      - name: Install binaryen & python3
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends binaryen python3
+      - name: Install python3
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3
+
+      - name: Install pinned Binaryen (version_134.a)
+        shell: bash
+        env:
+          BINARYEN_TAG: "version_134.a"
+          BINARYEN_SHA256: "1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd"
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          archive="${tmp_dir}/binaryen.tar.gz"
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_TAG}/binaryen-${BINARYEN_TAG}-x86_64-linux.tar.gz" -o "$archive"
+          echo "${BINARYEN_SHA256}  ${archive}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/binaryen-bin"
+          tar -xzf "$archive" -C "${RUNNER_TEMP}/binaryen-bin" --strip-components=2 \
+            "binaryen-${BINARYEN_TAG}/bin/wasm-opt" \
+            "binaryen-${BINARYEN_TAG}/bin/wasm-split"
+          chmod 0755 "${RUNNER_TEMP}/binaryen-bin/wasm-opt" "${RUNNER_TEMP}/binaryen-bin/wasm-split"
+          echo "${RUNNER_TEMP}/binaryen-bin" >> "${GITHUB_PATH}"
+          "${RUNNER_TEMP}/binaryen-bin/wasm-opt" --version
+          "${RUNNER_TEMP}/binaryen-bin/wasm-split" --version
 
       - name: Install wasm-bindgen-cli (0.2.130)
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16

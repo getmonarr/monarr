@@ -3372,7 +3372,7 @@ mod tests {
         assert!(!worker.process_once(&cancel).await.unwrap());
 
         // Clear pressure: attempt 1 fails -> retry_wait, attempt 2 fails -> dead_letter.
-        worker.set_simulated_rss_bytes(None);
+        worker.set_simulated_rss_bytes(Some(16 * monarr_kernel::MIB));
         assert!(worker.process_once(&cancel).await.unwrap());
         let after_1 = get_postprocess_job(&db, "job-fail").await.unwrap().unwrap();
         assert_eq!(after_1.status, PostProcessJobStatus::RetryWait);

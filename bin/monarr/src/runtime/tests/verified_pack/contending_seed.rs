@@ -64,6 +64,7 @@ pub(super) async fn race_contending_observations_and_late_removal(
 ) -> Result<()> {
     let admission =
         SharedAdmissionController::new(&ContainerMemoryBudget::from_cgroup_limit(Some(256 * MIB)));
+    admission.set_simulated_rss_bytes(Some(16 * MIB));
     assert_all_r01_permits_released(&admission);
 
     // Hold a verified R09 range read open before and across the concurrent race.
@@ -431,6 +432,7 @@ async fn r01_shared_pressure_and_r09_verified_range_read_coordinate_without_leak
 
     let admission =
         SharedAdmissionController::new(&ContainerMemoryBudget::from_cgroup_limit(Some(256 * MIB)));
+    admission.set_simulated_rss_bytes(Some(16 * MIB));
     let (entry, mut handle) = db
         .open_verified_media_file(&media_file_id)
         .await?

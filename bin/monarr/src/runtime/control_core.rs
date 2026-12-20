@@ -5723,9 +5723,9 @@ fn ip_nonlocal_bind_enabled(ip: std::net::IpAddr) -> bool {
             std::net::IpAddr::V4(_) => "/proc/sys/net/ipv4/ip_nonlocal_bind",
             std::net::IpAddr::V6(_) => "/proc/sys/net/ipv6/ip_nonlocal_bind",
         };
-        return std::fs::read_to_string(path)
+        std::fs::read_to_string(path)
             .ok()
-            .is_some_and(|s| s.trim() == "1");
+            .is_some_and(|s| s.trim() == "1")
     }
     #[cfg(not(target_os = "linux"))]
     {
