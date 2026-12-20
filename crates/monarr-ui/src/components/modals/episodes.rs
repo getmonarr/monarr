@@ -131,7 +131,7 @@ fn matches_for_file(file: &Value) -> Vec<(String, String, usize, bool)> {
     matches.into_iter().collect()
 }
 
-fn link_buttons(file: &Value, actions: &mut Vec<AnyView>) {
+fn link_buttons(app: AppState, file: &Value, actions: &mut Vec<AnyView>) {
     let matches = matches_for_file(file);
     if matches.is_empty() {
         return;
@@ -140,6 +140,7 @@ fn link_buttons(file: &Value, actions: &mut Vec<AnyView>) {
     let buttons:Vec<_>=matches.into_iter().map(|(hash,client,index,source)|{
         let explain=if source {"Original download"} else {"Shared file"};
         let title=format!("{explain} · {client} · {}… · file {}", &hash[..8], index+1);
+        let tip_sv = StoredValue::new(title.clone());
         let open=RwSignal::new(false);
         let hash=StoredValue::new(hash);
         let client=StoredValue::new(client);
@@ -153,8 +154,9 @@ fn link_buttons(file: &Value, actions: &mut Vec<AnyView>) {
         let preview=k::show_if(Box::new(move||open.get()), Box::new(move||{
             crate::views::pipeline::inspection::transfer_preview(hash.get_value(),Some(client.get_value()),Some(index))
         }));
+        let btn_cls = if single { "btn xs" } else { "btn xs sensitive-text" };
         view!{
-            <button type="button" class="btn xs" node_ref=opener title=title.clone()
+            <button type="button" class=btn_cls node_ref=opener title=move || tip_sv.with_value(|t| crate::state::incognito_title(app, t))
                 on:click=move |_| {
                     if let Some(dialog)=target.get_untracked() {
                         if dialog.show_modal().is_ok() {open.set(true);}
@@ -163,7 +165,7 @@ fn link_buttons(file: &Value, actions: &mut Vec<AnyView>) {
             <dialog class="episode-inspection" node_ref=target aria-label="Episode torrent"
                 on:cancel=move|ev:web_sys::Event|{ev.prevent_default(); close();}
                 on:keydown=move|ev|ev.stop_propagation()>
-                <div class="flex wrap"><button class="btn sm" type="button" on:click=move |_|close()>"Back to episode"</button><strong>{title}</strong></div>
+                <div class="flex wrap"><button class="btn sm" type="button" on:click=move |_|close()>"Back to episode"</button><strong class="sensitive-text">{title}</strong></div>
                 {preview}
             </dialog>
         }
@@ -320,7 +322,7 @@ pub(super) fn entries(
                                 if let Some(updated) = files.get(s_field(&original, &["media_file_id"])) {
                                     if ["path", "dev", "ino", "size_bytes", "node_ids"].iter()
                                         .all(|key| updated.get(*key) == original.get(*key)) {
-                                        link_buttons(updated, &mut buttons);
+                                        link_buttons(app, updated, &mut buttons);
                                     }
                                 }
                             }
@@ -328,7 +330,7 @@ pub(super) fn entries(
                         buttons.into_any()
                     }));
                 } else {
-                    link_buttons(file,&mut actions);
+                    link_buttons(app, file, &mut actions);
                 }
             }
         }

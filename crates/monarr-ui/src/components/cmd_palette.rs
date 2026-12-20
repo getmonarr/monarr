@@ -4,8 +4,8 @@ use crate::api::{
 use crate::components::dom::{self, IconKind};
 use crate::json_lite::{json, Value};
 use crate::state::{
-    AppState, DetailTarget, LibraryTab, LiveTvSubTab, OpsTab, PipelineTab, RequestsTab, Route,
-    SettingsTab,
+    AppState, DangerConfirmReq, DetailTarget, LibraryTab, LiveTvSubTab, OpsTab, PipelineTab,
+    RequestsTab, Route, SettingsTab,
 };
 use leptos::prelude::*;
 use wasm_bindgen::closure::Closure;
@@ -69,6 +69,42 @@ enum CmdAction {
     SetUiScale(&'static str),
 }
 
+fn pause_all_confirm_req(
+    hashes: Vec<String>,
+    private_count: usize,
+    dry_count: Option<usize>,
+) -> DangerConfirmReq {
+    let cnt = dry_count.unwrap_or(hashes.len());
+    let subtitle = if private_count > 0 {
+        crate::api::sbuf!(
+            cnt,
+            " active transfer(s) · ",
+            private_count,
+            " private tracker"
+        )
+    } else {
+        crate::api::fmt_suf(&cnt, " active transfer(s)")
+    };
+    DangerConfirmReq {
+        title: "Pause All Transfers?".to_string(),
+        subtitle,
+        blast_summary: "Pausing active transfers stops uploads and downloads across all client backends. Pausing private-tracker torrents early may violate Hit-and-Run or seeding obligations."
+            .to_string(),
+        confirm_label: "Pause All Transfers".to_string(),
+        ack_label: Some(
+            "I reviewed the transfer count and want to pause all active transfers.".to_string(),
+        ),
+        endpoint: "/api/v1/transfers/batch".to_string(),
+        method: "POST".to_string(),
+        payload: json!({
+            "hashes": hashes,
+            "action": { "action": "pause" },
+            "dry_run": false
+        }),
+        on_done_msg: crate::api::sbuf!("Paused ", cnt, " transfer(s)"),
+    }
+}
+
 #[inline(never)]
 fn spawn_control_all_transfers(
     app: AppState,
@@ -85,24 +121,56 @@ fn spawn_control_all_transfers(
         err_verb,
         Box::new(move |v| {
             let want_paused = action == "resume";
-            let hashes: Vec<String> = arr_field(&v, &["transfers", "items"])
-                .iter()
-                .filter_map(|t| {
-                    let h = s_field(t, &["info_hash", "hash"]).trim();
-                    if h.is_empty() {
-                        return None;
+            let mut hashes = Vec::new();
+            let mut private_count = 0usize;
+            for t in arr_field(&v, &["transfers", "items"]) {
+                let h = s_field(t, &["info_hash", "hash"]).trim();
+                if h.is_empty() {
+                    continue;
+                }
+                let st = s_field(t, &["state"]).to_ascii_lowercase();
+                let cs = s_field(t, &["client_state"]).to_ascii_lowercase();
+                let is_paused = st.contains("pause")
+                    || st.contains("stop")
+                    || cs.contains("pause")
+                    || cs.contains("stop");
+                if is_paused == want_paused {
+                    if b_field(t, &["is_private", "private"]) {
+                        private_count += 1;
                     }
-                    let st = s_field(t, &["state"]).to_ascii_lowercase();
-                    let cs = s_field(t, &["client_state"]).to_ascii_lowercase();
-                    let is_paused = st.contains("pause")
-                        || st.contains("stop")
-                        || cs.contains("pause")
-                        || cs.contains("stop");
-                    (is_paused == want_paused).then(|| h.to_string())
-                })
-                .collect();
+                    hashes.push(h.to_string());
+                }
+            }
             if hashes.is_empty() {
                 app.toast("info", crate::api::fmt_pre("No transfers to ", &(action)));
+                return;
+            }
+            if action == "pause" {
+                let dry_hashes = hashes.clone();
+                spawn_req_cb(
+                    app,
+                    "POST",
+                    "/api/v1/transfers/batch".to_string(),
+                    Some(json!({
+                        "hashes": dry_hashes,
+                        "action": { "action": "pause" },
+                        "dry_run": true
+                    })),
+                    None,
+                    err_verb,
+                    Box::new(move |dry| {
+                        let dry_cnt = dry
+                            .get("affected_count")
+                            .or_else(|| dry.get("count"))
+                            .and_then(Value::as_u64)
+                            .map(|n| n as usize);
+                        app.danger_confirm.set(Some(pause_all_confirm_req(
+                            hashes,
+                            private_count,
+                            dry_cnt,
+                        )));
+                    }),
+                );
                 return;
             }
             let cnt = hashes.len();
@@ -348,6 +416,11 @@ pub fn cmd_palette() -> AnyView {
                     "Manage · Setup & Modules",
                     "Setup Guide, Modules & *arr Port",
                     Route::Settings(SettingsTab::Setup),
+                ),
+                (
+                    "Manage · Notifications",
+                    "Email, webhooks & alert channels",
+                    Route::Settings(SettingsTab::Notifications),
                 ),
                 (
                     "Manage · Migration",
@@ -639,7 +712,7 @@ pub fn cmd_palette() -> AnyView {
                                 {dom::icon(IconKind::Search, 16)}
                                 <input
                                     type="text"
-                                    class="cmd-input"
+                                    class="cmd-input sensitive-text"
                                     role="combobox"
                                     aria-expanded="true"
                                     aria-controls="command-list"
@@ -693,7 +766,7 @@ pub fn cmd_palette() -> AnyView {
                                         .enumerate()
                                         .map(|(idx, item)| {
                                             let cls = if idx == sel { "cmd-item selected" } else { "cmd-item" };
-                                            let is_sensitive = matches!(item.group, "Library" | "Transfer");
+                                            let is_sensitive = matches!(item.group, "Library" | "Transfer" | "Live TV" | "Find & Add");
                                             let title_cls = if is_sensitive { "trunc sensitive-text fw-600 fs-135" } else { "trunc fw-600 fs-135" };
                                             let sub_cls = if is_sensitive { "trunc field-hint sensitive-text" } else { "trunc field-hint" };
                                             let act = item.action.clone();
@@ -725,7 +798,7 @@ pub fn cmd_palette() -> AnyView {
                         <div class="modal-card narrow" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
                             <div class="modal-head">
                                 <h3>"Keyboard Shortcuts"</h3>
-                                <button class="btn sm ghost" type="button" on:click=move |_| app.shortcuts_open.set(false)>
+                                <button class="btn sm ghost" type="button" aria-label="Close keyboard shortcuts" on:click=move |_| app.shortcuts_open.set(false)>
                                     {dom::icon(IconKind::Close, 15)}
                                 </button>
                             </div>

@@ -253,7 +253,7 @@ pub fn text_s(s: String) -> AnyView {
 
 #[inline(never)]
 pub fn pre_code(content: String) -> AnyView {
-    view! { <pre class="code-block">{content}</pre> }.into_any()
+    view! { <pre class="code-block sensitive-text">{content}</pre> }.into_any()
 }
 
 #[inline(never)]

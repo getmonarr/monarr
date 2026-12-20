@@ -326,6 +326,21 @@ pub struct QbitFleetSummary {
     pub any_paused: bool,
 }
 
+pub fn parse_session_paused(ss: &Value) -> Option<bool> {
+    if let Some(b) = ss.get("session_paused").and_then(Value::as_bool) {
+        return Some(b);
+    }
+    match ss.get("session_state") {
+        Some(Value::Bool(b)) => Some(*b),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "paused" | "stopped" => Some(true),
+            "running" | "active" | "resumed" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub fn summarize_qbit_fleet(instances: &[Value]) -> QbitFleetSummary {
     let mut s = QbitFleetSummary {
         dl_bps: 0,
@@ -344,7 +359,7 @@ pub fn summarize_qbit_fleet(instances: &[Value]) -> QbitFleetSummary {
             if b_field(ss, &["use_alt_speed_limits"]) {
                 s.any_alt = true;
             }
-            if b_field(ss, &["session_paused", "session_state"]) {
+            if parse_session_paused(ss) == Some(true) {
                 s.any_paused = true;
             }
         }
@@ -983,6 +998,7 @@ fn open_events_socket(my_gen: u64, url: &str, used_ticket: bool) {
                 c.opened = true;
             }
         });
+        app.ws_last_live_ms.set(Some(js_sys::Date::now()));
         app.ws_state.set(WsConnState::Live);
 
         let stable_cb = Closure::once(move || {
@@ -1046,6 +1062,9 @@ fn open_events_socket(my_gen: u64, url: &str, used_ticket: bool) {
         if !app.auth.get_untracked().unlocked {
             stop_events_ws(app);
             return;
+        }
+        if was_opened {
+            app.ws_last_live_ms.set(Some(js_sys::Date::now()));
         }
         if !is_ws_online() {
             mark_ws_offline(my_gen);
@@ -2778,6 +2797,46 @@ mod api_ws_tests {
         assert_eq!(url_encode("-_.!~*'()"), "-_.!~*'()");
         assert_eq!(url_encode("café 🎬"), "caf%C3%A9%20%F0%9F%8E%AC");
         assert_eq!(url_encode("a+b=c&d?e#f"), "a%2Bb%3Dc%26d%3Fe%23f");
+    }
+
+    #[test]
+    fn parse_session_paused_handles_bool_and_string_state() {
+        use super::parse_session_paused;
+        use crate::json_lite::json;
+
+        assert_eq!(
+            parse_session_paused(&json!({ "session_paused": true })),
+            Some(true)
+        );
+        assert_eq!(
+            parse_session_paused(&json!({ "session_paused": false })),
+            Some(false)
+        );
+        assert_eq!(
+            parse_session_paused(&json!({ "session_state": "paused" })),
+            Some(true)
+        );
+        assert_eq!(
+            parse_session_paused(&json!({ "session_state": "Stopped" })),
+            Some(true)
+        );
+        assert_eq!(
+            parse_session_paused(&json!({ "session_state": "running" })),
+            Some(false)
+        );
+        assert_eq!(
+            parse_session_paused(&json!({ "session_state": "active" })),
+            Some(false)
+        );
+        assert_eq!(
+            parse_session_paused(&json!({ "session_state": true })),
+            Some(true)
+        );
+        assert_eq!(
+            parse_session_paused(&json!({ "session_state": "unknown" })),
+            None
+        );
+        assert_eq!(parse_session_paused(&json!({})), None);
     }
 
     #[test]

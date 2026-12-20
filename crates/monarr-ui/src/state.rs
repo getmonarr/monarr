@@ -406,6 +406,7 @@ pub struct AuthSession {
     pub unlocked: bool,
     pub auth_required: bool,
     pub is_admin: bool,
+    pub kind: String,
     pub role: String,
     pub username: String,
     pub portal_preview: bool,
@@ -421,13 +422,14 @@ impl AuthSession {
             .get("auth_required")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let session_user =
-            s_field(me, &["kind"]) == "session" && !s_field(me, &["user_id"]).is_empty();
+        let kind: String = s_field(me, &["kind"]).into();
+        let session_user = kind == "session" && !s_field(me, &["user_id"]).is_empty();
         Self {
             checked: true,
             unlocked: !required || b_field(me, &["authenticated"]),
             auth_required: required,
             is_admin: !required || b_field(me, &["is_admin"]),
+            kind,
             role: s_field(me, &["role"]).into(),
             username: s_field(me, &["username"]).into(),
             session_user,
@@ -438,6 +440,10 @@ impl AuthSession {
             ..Self::default()
         }
     }
+
+    pub fn can_lock_session(&self, has_token: bool) -> bool {
+        self.auth_required && self.kind != "lan_bypass" && (self.kind != "admin_token" || has_token)
+    }
 }
 
 impl Default for AuthSession {
@@ -447,6 +453,7 @@ impl Default for AuthSession {
             unlocked: false,
             auth_required: false,
             is_admin: true,
+            kind: String::new(),
             role: "admin".to_string(),
             username: "admin".to_string(),
             portal_preview: false,
@@ -454,6 +461,47 @@ impl Default for AuthSession {
             suggestions_available: false,
             logout_pending: false,
         }
+    }
+}
+
+/// Returns an empty tooltip while Incognito mode is active so native browser
+/// hover tooltips cannot leak sensitive titles, paths, trackers, or IPs.
+pub fn incognito_title(app: AppState, tip: &str) -> String {
+    if app.incognito.get() {
+        String::new()
+    } else {
+        tip.to_string()
+    }
+}
+
+/// Monotonic generation guard for async fetches so stale responses never
+/// overwrite newer state.
+#[derive(Clone, Copy)]
+pub struct FetchSeq(RwSignal<u64>);
+
+impl Default for FetchSeq {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FetchSeq {
+    pub fn new() -> Self {
+        Self(RwSignal::new(0))
+    }
+
+    pub fn next(&self) -> u64 {
+        let seq = self.0.get_untracked().wrapping_add(1);
+        let _ = self.0.try_set(seq);
+        seq
+    }
+
+    pub fn is_current(&self, seq: u64) -> bool {
+        self.0.try_get_untracked() == Some(seq)
+    }
+
+    pub fn invalidate(&self) {
+        let _ = self.0.try_update(|n| *n = n.wrapping_add(1));
     }
 }
 
@@ -622,6 +670,7 @@ pub struct AppState {
     pub rail_collapsed: RwSignal<bool>,
     pub mobile_rail_open: RwSignal<bool>,
     pub ws_state: RwSignal<WsConnState>,
+    pub ws_last_live_ms: RwSignal<Option<f64>>,
     pub status: RwSignal<Value>,
     pub modules: RwSignal<Vec<Value>>,
     pub module_change: RwSignal<Option<String>>,
@@ -712,6 +761,7 @@ impl AppState {
             rail_collapsed: RwSignal::new(false),
             mobile_rail_open: RwSignal::new(false),
             ws_state: RwSignal::new(WsConnState::Stopped),
+            ws_last_live_ms: RwSignal::new(None),
             status: RwSignal::new(Value::Null),
             modules: RwSignal::new(Vec::new()),
             module_change: RwSignal::new(None),
@@ -1061,5 +1111,44 @@ mod route_tests {
             Route::Library(LibraryTab::Schedule).to_path(),
             "/library/schedule"
         );
+    }
+
+    #[test]
+    fn can_lock_session_blocks_lan_bypass_and_open_auth() {
+        use super::AuthSession;
+        use crate::json_lite::json;
+
+        let lan = AuthSession::verified(&json!({
+            "authenticated": true,
+            "auth_required": true,
+            "kind": "lan_bypass",
+            "is_admin": true,
+        }));
+        assert!(!lan.can_lock_session(false));
+        assert!(!lan.can_lock_session(true));
+
+        let open = AuthSession::verified(&json!({
+            "authenticated": true,
+            "auth_required": true,
+            "kind": "admin_token",
+            "is_admin": true,
+        }));
+        assert!(!open.can_lock_session(false));
+        assert!(open.can_lock_session(true));
+
+        let no_req = AuthSession::verified(&json!({
+            "authenticated": true,
+            "auth_required": false,
+            "kind": "session",
+        }));
+        assert!(!no_req.can_lock_session(true));
+
+        let sess = AuthSession::verified(&json!({
+            "authenticated": true,
+            "auth_required": true,
+            "kind": "session",
+            "user_id": "u1",
+        }));
+        assert!(sess.can_lock_session(false));
     }
 }

@@ -68,9 +68,13 @@ fn App() -> impl IntoView {
                 if ev.default_prevented() || ev.is_composing() {
                     return;
                 }
+                let auth = app.auth.get_untracked();
+                let is_unlocked_admin = auth.unlocked && auth.is_admin;
                 if (ev.meta_key() || ev.ctrl_key()) && key.eq_ignore_ascii_case("k") {
-                    ev.prevent_default();
-                    app.cmd_open.update(|v| *v = !*v);
+                    if is_unlocked_admin {
+                        ev.prevent_default();
+                        app.cmd_open.update(|v| *v = !*v);
+                    }
                     return;
                 }
                 // shell.js handles the top layer first. Escape here is for
@@ -90,7 +94,15 @@ fn App() -> impl IntoView {
                     }
                 }
 
-                if ev.shift_key() && key.eq_ignore_ascii_case("i") {
+                if !is_unlocked_admin {
+                    return;
+                }
+                if ev.shift_key()
+                    && !ev.ctrl_key()
+                    && !ev.meta_key()
+                    && !ev.alt_key()
+                    && key.eq_ignore_ascii_case("i")
+                {
                     ev.prevent_default();
                     app.toggle_incognito();
                     return;
@@ -98,10 +110,6 @@ fn App() -> impl IntoView {
                 if key == "?" {
                     ev.prevent_default();
                     app.shortcuts_open.update(|v| *v = !*v);
-                    return;
-                }
-
-                if !app.auth.get_untracked().is_admin {
                     return;
                 }
                 if armed {
@@ -154,9 +162,8 @@ fn App() -> impl IntoView {
                             app.qbit_alt_speed
                                 .set(b_field(ss, &["use_alt_speed_limits"]));
                         }
-                        if ss.get("session_paused").is_some() || ss.get("session_state").is_some() {
-                            app.qbit_session_paused
-                                .set(b_field(ss, &["session_paused", "session_state"]));
+                        if let Some(paused) = api::parse_session_paused(ss) {
+                            app.qbit_session_paused.set(paused);
                         }
                     }
                 }
@@ -346,7 +353,7 @@ fn App() -> impl IntoView {
                 );
             }
             shell::services::provide(app);
-            components::dom::dyn_v(move || shell::admin_shell(route_body()))
+            shell::admin_shell(components::dom::dyn_v(route_body))
         }}
     }
 }

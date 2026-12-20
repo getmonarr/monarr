@@ -7,7 +7,7 @@ use crate::components::dom::{self, IconKind};
 use crate::components::overlays::safe_http_url;
 use crate::components::verification;
 use crate::json_lite::{json, Value};
-use crate::state::{AppState, DetailTarget, ISearchTarget};
+use crate::state::{AppState, DangerConfirmReq, DetailTarget, FetchSeq, ISearchTarget};
 use leptos::prelude::*;
 use ui_kit as k;
 use wasm_bindgen_futures::spawn_local;
@@ -1097,6 +1097,13 @@ fn detail_drawer(app: AppState) -> AnyView {
     let prov_err = dom::sig_str("");
     let title_lookup = StoredValue::new(None);
     let rename_out = dom::sig_null();
+    let rename_err = dom::sig_str("");
+    let rename_busy = dom::sig_bool(false);
+    let rename_seq = FetchSeq::new();
+    let quality_profiles = dom::sig_vals();
+    let qp_err = dom::sig_str("");
+    let qp_seq = FetchSeq::new();
+    let edit_busy = dom::sig_bool(false);
     let art_kind = dom::sig_str("poster");
     let current_id = dom::sig_str("");
     let tag_data = dom::sig_null();
@@ -1122,6 +1129,13 @@ fn detail_drawer(app: AppState) -> AnyView {
                 art_kind.set("poster".into());
                 prov.set(Value::Null);
                 rename_out.set(Value::Null);
+                rename_err.set(String::new());
+                rename_busy.set(false);
+                rename_seq.invalidate();
+                quality_profiles.set(Vec::new());
+                qp_err.set(String::new());
+                qp_seq.invalidate();
+                edit_busy.set(false);
                 loading.set(true);
             }
             if app.buckets.get_untracked().is_empty() {
@@ -1166,11 +1180,39 @@ fn detail_drawer(app: AppState) -> AnyView {
                                 let _ =
                                     bucket_edit.try_set(s_field(item, &["bucket_id"]).to_string());
                             }
-                            let field = if s_field(&v["item"], &["kind"]) == "movie" {
+                            let item_kind = s_field(&v["item"], &["kind"]);
+                            let field = if item_kind == "movie" {
                                 "movie_tags"
                             } else {
                                 "tv_tags"
                             };
+                            if matches!(item_kind, "tv" | "movie")
+                                && (changed || quality_profiles.with_untracked(Vec::is_empty))
+                            {
+                                let seq = qp_seq.next();
+                                let kind_q = item_kind.to_string();
+                                spawn_req_res(
+                                    "GET",
+                                    crate::api::fmt_pre("/api/v1/profiles/quality?kind=", &kind_q),
+                                    None,
+                                    Box::new(move |qp_res| {
+                                        if !qp_seq.is_current(seq) {
+                                            return;
+                                        }
+                                        match qp_res {
+                                            Ok(pv) => {
+                                                let _ = qp_err.try_set(String::new());
+                                                let _ = quality_profiles.try_set(
+                                                    arr_field(&pv, &["profiles", "items"]).to_vec(),
+                                                );
+                                            }
+                                            Err(e) => {
+                                                let _ = qp_err.try_set(e.to_string());
+                                            }
+                                        }
+                                    }),
+                                );
+                            }
                             tag_data.set(v.get(field).cloned().unwrap_or(Value::Null));
                             let _ = prov.try_set(v);
                             if offset > 0 {
@@ -1308,11 +1350,16 @@ fn detail_drawer(app: AppState) -> AnyView {
                 } else {
                     "Unmonitored"
                 };
-                let del_disabled = summary.delete_action_disabled;
-                let del_label = if del_disabled {
-                    "Delete Blocked"
+                let del_protected = summary.delete_action_disabled;
+                let del_label = if del_protected {
+                    "Untrack…"
                 } else {
                     "Delete"
+                };
+                let del_cls = if del_protected {
+                    "btn sm warning"
+                } else {
+                    "btn sm danger"
                 };
 
                 let id_for_search = item_id.clone();
@@ -1330,7 +1377,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                         if poster.is_empty() {
                             sk::empty()
                         } else {
-                            img_el("item-thumb", poster, display_title.clone())
+                            img_el("item-thumb sensitive-text", poster, display_title.clone())
                         },
                         dom::el(
                             "mw-0",
@@ -1362,11 +1409,11 @@ fn detail_drawer(app: AppState) -> AnyView {
                                     },
                                 ),
                                 dom::btn_icon_dis(
-                                    "btn sm danger",
+                                    del_cls,
                                     IconKind::Trash,
                                     14,
                                     Box::new(move || del_label.to_string()),
-                                    Box::new(move || del_disabled),
+                                    Box::new(move || is_loading),
                                     Box::new(move || {
                                         app.delete_target.set(Some(crate::state::DeleteTarget {
                                             ids: vec![id_for_del.clone()],
@@ -1384,27 +1431,43 @@ fn detail_drawer(app: AppState) -> AnyView {
                     ],
                 );
 
+                let fetch_rename = move || {
+                    if rename_busy.get_untracked() {
+                        return;
+                    }
+                    let seq = rename_seq.next();
+                    rename_busy.set(true);
+                    rename_err.set(String::new());
+                    spawn_req_res(
+                        "GET",
+                        crate::api::fmt_wrap(
+                            "/api/v1/library/",
+                            &(url_encode(&id_for_art.get_value())),
+                            "/rename-preview",
+                        ),
+                        None,
+                        Box::new(move |res| {
+                            if !rename_seq.is_current(seq) {
+                                return;
+                            }
+                            let _ = rename_busy.try_set(false);
+                            match res {
+                                Ok(v) => {
+                                    let _ = rename_err.try_set(String::new());
+                                    let _ = rename_out.try_set(v);
+                                }
+                                Err(e) => {
+                                    let _ = rename_err.try_set(e.to_string());
+                                }
+                            }
+                        }),
+                    );
+                };
+
                 let select_tab = move |tab: &'static str| {
                     active_tab.set(tab.to_string());
                     if tab == "files" && rename_out.get_untracked().is_null() {
-                        let epoch = request_epoch.get_untracked();
-                        spawn_req_res(
-                            "GET",
-                            crate::api::fmt_wrap(
-                                "/api/v1/library/",
-                                &(url_encode(&id_for_art.get_value())),
-                                "/rename-preview",
-                            ),
-                            None,
-                            Box::new(move |res| {
-                                if request_epoch.try_get_untracked() != Some(epoch) {
-                                    return;
-                                }
-                                if let Ok(v) = res {
-                                    let _ = rename_out.try_set(v);
-                                }
-                            }),
-                        );
+                        fetch_rename();
                     }
                 };
                 let overview = node_card_title(&kind);
@@ -1418,44 +1481,61 @@ fn detail_drawer(app: AppState) -> AnyView {
                 .into_iter()
                 .map(|(t, label)| {
                     let label = label.to_string();
-                    dom::btn_dyn(
-                        move || {
-                            if active_tab.get() == t {
-                                "subnav-tab active"
-                            } else {
-                                "subnav-tab"
+                    view! {
+                        <button
+                            type="button"
+                            role="tab"
+                            aria-selected=move || (active_tab.get() == t).to_string()
+                            class=move || {
+                                if active_tab.get() == t {
+                                    "subnav-tab active"
+                                } else {
+                                    "subnav-tab"
+                                }
                             }
-                        },
-                        || false,
-                        move || label.to_string(),
-                        move || select_tab(t),
-                    )
+                            on:click=move |_| select_tab(t)
+                        >{label}</button>
+                    }
+                    .into_any()
                 })
                 .collect();
 
                 tab_btns.push(k::show_if(
                     Box::new(move || app.is_module_compiled("media-subtitles")),
                     Box::new(move || {
-                        dom::btn_dyn(
-                            move || {
-                                if active_tab.get() == "subtitles" {
-                                    "subnav-tab active"
-                                } else {
-                                    "subnav-tab"
+                        view! {
+                            <button
+                                type="button"
+                                role="tab"
+                                aria-selected=move || (active_tab.get() == "subtitles").to_string()
+                                class=move || {
+                                    if active_tab.get() == "subtitles" {
+                                        "subnav-tab active"
+                                    } else {
+                                        "subnav-tab"
+                                    }
                                 }
-                            },
-                            || false,
-                            || "Subtitles".to_string(),
-                            move || active_tab.set("subtitles".to_string()),
-                        )
+                                on:click=move |_| active_tab.set("subtitles".to_string())
+                            >"Subtitles"</button>
+                        }
+                        .into_any()
                     }),
                 ));
 
-                let subnav = dom::el("subnav-bar p-8-20", vec![k::div("subnav-tabs", tab_btns)]);
+                let subnav = dom::el(
+                    "subnav-bar p-8-20",
+                    vec![dom::el_role(
+                        "subnav-tabs",
+                        "tablist",
+                        "Title detail sections".to_string(),
+                        false,
+                        tab_btns,
+                    )],
+                );
 
                 let protected = if !err_msg.is_empty() {
                     div_role("banner danger", "alert", vec![sk::sensitive(err_msg)])
-                } else if del_disabled && !is_loading {
+                } else if del_protected && !is_loading {
                     let reason = if summary.overall.hnr_locked {
                         "Deletion is blocked to protect seeding."
                     } else if summary.overall.kind == SafetyVerdictKind::Unknown {
@@ -1646,9 +1726,9 @@ fn detail_drawer(app: AppState) -> AnyView {
                                         sk::sensitive(
                                             s_field(g, &["release_title", "title"]).to_string(),
                                         ),
-                                        s_field(g, &["indexer_name", "indexer_id"])
-                                            .to_string()
-                                            .into_any(),
+                                        sk::sensitive(
+                                            s_field(g, &["indexer_name", "indexer_id"]).to_string(),
+                                        ),
                                         k::span("mono", i_field(g, &["score"]).to_string()),
                                         k::span(
                                             "mono",
@@ -1695,7 +1775,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                                     {cap_badge(is_loading,verdict.kind,verdict.safe_to_transcode_in_place,"Transcode · ")}
                                     <span class="badge">{if shared_count==1 {"1 shared file".to_string()} else {format!("{shared_count} shared files")}}</span>
                                 </div>
-                                <span class="field-hint brk-word">{reason}</span>
+                                <span class="field-hint brk-word sensitive-text">{reason}</span>
                                 <details><summary>"Technical details"</summary>
                                     <p class="sensitive-text brk-word">{technical}</p>
                                     <span>{format!("Highest file link count · {max_nlink}")}</span>
@@ -1767,14 +1847,34 @@ fn detail_drawer(app: AppState) -> AnyView {
                                 k::div(
                                     "card",
                                     vec![
-                                        k::div_text(
-                                            "card-title",
+                                        k::card_head(
                                             "Organizer Rename Preview".to_string(),
+                                            k::btn_dis(
+                                                "btn xs",
+                                                "Refresh Preview",
+                                                Box::new(move || rename_busy.get()),
+                                                "",
+                                                Box::new(fetch_rename),
+                                            ),
                                         ),
                                         k::dyn_v(Box::new(move || {
+                                            if rename_busy.get() {
+                                                return k::div_text(
+                                                    "field-hint",
+                                                    "Loading rename preview…".into(),
+                                                );
+                                            }
+                                            let err = rename_err.get();
+                                            if !err.is_empty() {
+                                                return div_role(
+                                                    "banner danger",
+                                                    "alert",
+                                                    vec![sk::sensitive(err)],
+                                                );
+                                            }
                                             sk::structured(
                                                 rename_out.get(),
-                                                "Click Preview Rename above to compute destination paths.",
+                                                "Rename preview loads automatically when opening Files.",
                                                 true,
                                             )
                                         })),
@@ -1845,14 +1945,72 @@ fn detail_drawer(app: AppState) -> AnyView {
                                     "Monitored for automated acquisition & upgrades",
                                     mon_edit,
                                 ),
-                                k::input("Quality Profile", "text", "", prof_edit),
+                                dom::el(
+                                    "field",
+                                    vec![
+                                        dom::label_for(
+                                            "detail-quality-profile",
+                                            "Quality Profile".to_string(),
+                                        ),
+                                        dom::select_ex(
+                                            "detail-quality-profile",
+                                            "input-sm",
+                                            "Quality Profile",
+                                            Box::new(move || prof_edit.get()),
+                                            Box::new(move |v| prof_edit.set(v)),
+                                            Box::new(move || {
+                                                let cur = prof_edit.get();
+                                                let mut opts: Vec<(String, String)> = Vec::new();
+                                                for p in quality_profiles.get() {
+                                                    let name = s_field(&p, &["name"]);
+                                                    let id = s_field(&p, &["id"]);
+                                                    let val =
+                                                        if !name.is_empty() { name } else { id };
+                                                    if !val.is_empty()
+                                                        && !opts.iter().any(|(v, _)| v == val)
+                                                    {
+                                                        opts.push((
+                                                            val.to_string(),
+                                                            val.to_string(),
+                                                        ));
+                                                    }
+                                                }
+                                                if !cur.is_empty()
+                                                    && !opts.iter().any(|(v, _)| v == &cur)
+                                                {
+                                                    opts.insert(0, (cur.clone(), cur));
+                                                }
+                                                opts
+                                            }),
+                                        ),
+                                        k::dyn_v(Box::new(move || {
+                                            let err = qp_err.get();
+                                            if err.is_empty() {
+                                                sk::empty()
+                                            } else {
+                                                k::div_text(
+                                                    "field-hint fg-warn",
+                                                    crate::api::fmt_pre(
+                                                        "Profile list unavailable: ",
+                                                        &err,
+                                                    ),
+                                                )
+                                            }
+                                        })),
+                                    ],
+                                ),
                                 bucket_sel,
                                 k::div(
                                     "flex",
-                                    vec![k::btn(
+                                    vec![k::btn_dis(
                                         "btn primary",
                                         "Save Changes",
+                                        Box::new(move || edit_busy.get()),
+                                        "",
                                         Box::new(move || {
+                                            if edit_busy.get_untracked() {
+                                                return;
+                                            }
                                             let id_s = id_for_save.get_value();
                                             let mon = mon_edit.get_untracked();
                                             let qp = prof_edit.get_untracked();
@@ -1874,7 +2032,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                                                     "quality_profile": qp,
                                                     "bucket_id": b_val
                                                 })),
-                                                None,
+                                                Some(edit_busy),
                                                 "Update failed",
                                                 Box::new(move |_| {
                                                     app.toast("ok", "Item updated");
@@ -2201,7 +2359,7 @@ pub(crate) mod ui_kit {
                     vec![
                         span("mono", crate::api::fmt_suf(&(score), "%")),
                         span("badge", flags),
-                        span("", prov),
+                        span("sensitive-text", prov),
                         span("trunc sensitive-text", rel),
                         dl_btn,
                     ]
@@ -2231,6 +2389,7 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
     let sel_prof = dom::sig_str("");
     let search_res = dom::sig_null();
     let searching = dom::sig_bool(false);
+    let assign_busy = dom::sig_bool(false);
     let up_file_id = dom::sig_str("");
     let video_filter = dom::sig_str("");
     let languages = dom::sig_vals();
@@ -2328,7 +2487,7 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
     };
     let file_selector = dom::select_ex(
         "subtitle-video",
-        "sub-video",
+        "sub-video sensitive-text",
         "Video for subtitles",
         Box::new(move || up_file_id.get()),
         Box::new(move |fid| {
@@ -2444,9 +2603,14 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
                     k::btn_dis(
                         "btn sm",
                         "Assign Profile",
-                        Box::new(move || !app.is_module_running("media-subtitles")),
+                        Box::new(move || {
+                            assign_busy.get() || !app.is_module_running("media-subtitles")
+                        }),
                         "",
                         Box::new(move || {
+                            if assign_busy.get_untracked() {
+                                return;
+                            }
                             let id = id_sv.get_value();
                             let chosen = sel_prof.get_untracked();
                             let body = match chosen.as_str() {
@@ -2456,7 +2620,7 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
                                 "" => json!({ "profile_id": Value::Null, "disabled": false }),
                                 pid => json!({ "profile_id": pid, "disabled": false }),
                             };
-                            spawn_mutation(
+                            spawn_req_cb(
                                 app,
                                 "PUT",
                                 crate::api::fmt_wrap(
@@ -2465,8 +2629,12 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
                                     "/profile",
                                 ),
                                 Some(body),
-                                "Subtitle profile updated",
-                                Some(local_tick),
+                                Some(assign_busy),
+                                "Subtitle profile update failed",
+                                Box::new(move |_| {
+                                    app.toast("ok", "Subtitle profile updated");
+                                    let _ = local_tick.try_update(|n| *n += 1);
+                                }),
                             );
                         }),
                     ),
@@ -2485,7 +2653,7 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
                         "banner warn",
                         vec![k::span(
                             "",
-                            "Subtitles module is disabled. Enable media-subtitles in Settings -> Setup.".to_string(),
+                            "Subtitles module is disabled. Enable media-subtitles in Manage → Setup & Modules.".to_string(),
                         )],
                     )
                 }),
@@ -2603,35 +2771,56 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
                                         " · ",
                                         if prov.is_empty() { "sidecar" } else { &prov }
                                     );
+                                    let sub_bl = sub_del.clone();
                                     let vp = fpath.clone();
                                     let sp = tpath;
+                                    let sync_busy = dom::sig_bool(false);
                                     let acts = k::div(
                                         "flex",
                                         vec![
-                                            k::btn("btn xs", "Sync", Box::new(move || {
-                                                let body = json!({ "video_path": vp, "sidecar_path": sp });
-                                                spawn_req_cb(
-                                                    app,
-                                                    "POST",
-                                                    crate::api::fmt_wrap("/api/v1/subtitles/tracks/", &(url_encode(&tid_sy)), "/sync"),
-                                                    Some(body),
-                                                    None,
-                                                    "Subtitle sync failed",
-                                                    Box::new(move |v| {
-                                                        if b_field(&v, &["synced"]) {
-                                                            let off = i_field(&v, &["offset_ms", "sync_offset_ms"]);
-                                                            let msg = if off != 0 { crate::api::fmt_wrap("Subtitle synced (", &(off), " ms)") } else { "Subtitle synced".to_string() };
-                                                            app.toast("ok", msg);
-                                                        } else {
-                                                            let err = s_field(&v, &["error", "message"]);
-                                                            app.toast("danger", if err.is_empty() { "Subtitle sync failed" } else { err });
-                                                        }
-                                                        local_tick.update(|n| *n += 1);
-                                                    }),
-                                                );
-                                            })),
+                                            k::btn_dis(
+                                                "btn xs",
+                                                "Sync",
+                                                Box::new(move || sync_busy.get()),
+                                                "",
+                                                Box::new(move || {
+                                                    if sync_busy.get_untracked() {
+                                                        return;
+                                                    }
+                                                    let body = json!({ "video_path": vp, "sidecar_path": sp });
+                                                    spawn_req_cb(
+                                                        app,
+                                                        "POST",
+                                                        crate::api::fmt_wrap("/api/v1/subtitles/tracks/", &(url_encode(&tid_sy)), "/sync"),
+                                                        Some(body),
+                                                        Some(sync_busy),
+                                                        "Subtitle sync failed",
+                                                        Box::new(move |v| {
+                                                            if b_field(&v, &["synced"]) {
+                                                                let off = i_field(&v, &["offset_ms", "sync_offset_ms"]);
+                                                                let msg = if off != 0 { crate::api::fmt_wrap("Subtitle synced (", &(off), " ms)") } else { "Subtitle synced".to_string() };
+                                                                app.toast("ok", msg);
+                                                            } else {
+                                                                let err = s_field(&v, &["error", "message"]);
+                                                                app.toast("danger", if err.is_empty() { "Subtitle sync failed" } else { err });
+                                                            }
+                                                            let _ = local_tick.try_update(|n| *n += 1);
+                                                        }),
+                                                    );
+                                                }),
+                                            ),
                                             k::btn("btn xs warning", "Blacklist", Box::new(move || {
-                                                spawn_mutation(app, "POST", crate::api::fmt_wrap("/api/v1/subtitles/tracks/", &(url_encode(&tid_bl)), "/blacklist"), Some(json!({ "reason": "blacklisted via UI" })), "Subtitle blacklisted", Some(local_tick));
+                                                app.danger_confirm.set(Some(DangerConfirmReq {
+                                                    title: "Blacklist Subtitle Track?".to_string(),
+                                                    subtitle: sub_bl.clone(),
+                                                    blast_summary: "Prevents Monarr from automatically re-downloading this subtitle track in future searches.".to_string(),
+                                                    confirm_label: "Blacklist Track".to_string(),
+                                                    ack_label: Some("I want to blacklist this subtitle track.".to_string()),
+                                                    endpoint: crate::api::fmt_wrap("/api/v1/subtitles/tracks/", &(url_encode(&tid_bl)), "/blacklist"),
+                                                    method: "POST".to_string(),
+                                                    payload: json!({ "reason": "blacklisted via UI" }),
+                                                    on_done_msg: "Subtitle blacklisted".to_string(),
+                                                }));
                                             })),
                                             k::btn("btn xs danger", "Delete", Box::new(move || {
                                                 app.confirm_delete(
@@ -2672,12 +2861,18 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
                     std::cell::RefCell<Option<(web_sys::HtmlInputElement, web_sys::File)>>,
                 > = std::rc::Rc::new(std::cell::RefCell::new(None));
                 let picked_btn = picked_file.clone();
+                let upload_busy = dom::sig_bool(false);
                 let upload_btn = k::btn_dis(
                     "btn sm primary",
                     "Upload Subtitle",
-                    Box::new(move || !app.is_module_running("media-subtitles")),
+                    Box::new(move || {
+                        upload_busy.get() || !app.is_module_running("media-subtitles")
+                    }),
                     "",
                     Box::new(move || {
+                        if upload_busy.get_untracked() {
+                            return;
+                        }
                         let fid = up_file_id.get_untracked();
                         if fid.is_empty() {
                             app.toast("warn", "Select a target media file");
@@ -2715,9 +2910,10 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
                                 "false"
                             },
                         );
+                        upload_busy.set(true);
                         let picked_done = picked_btn.clone();
                         spawn_local(async move {
-                            match api_post_form(
+                            let res = api_post_form(
                                 &crate::api::fmt_wrap(
                                     "/api/v1/subtitles/files/",
                                     &(url_encode(&fid)),
@@ -2725,13 +2921,14 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
                                 ),
                                 &form,
                             )
-                            .await
-                            {
+                            .await;
+                            let _ = upload_busy.try_set(false);
+                            match res {
                                 Ok(_) => {
                                     inp.set_value("");
                                     picked_done.borrow_mut().take();
                                     app.toast("ok", "Subtitle uploaded");
-                                    local_tick.update(|n| *n += 1);
+                                    let _ = local_tick.try_update(|n| *n += 1);
                                 }
                                 Err(e) => app.toast("danger", e.to_string()),
                             }
@@ -3085,7 +3282,7 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                     vec![
                         dom::enter_input(
                             Box::new(|| "search"),
-                            "f-240",
+                            "f-240 sensitive-text",
                             "Optional search terms",
                             query_input,
                             Box::new(trigger_retry),
@@ -3246,21 +3443,21 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                                 let alt = rep["source"].as_str() == Some("special_title");
                                 if youtube {
                                     out_kids.push(dom::div_t(
-                                        "field-hint",
+                                        "field-hint sensitive-text",
                                         format!("YouTube only · {}", s_field(&rep, &["query"])),
                                     ));
                                 } else {
                                     let diag_cls = if !errs.is_empty()
                                         || (active_idx == 0 && queried_idx.is_empty())
                                     {
-                                        "banner warn"
+                                        "banner warn sensitive-text"
                                     } else {
-                                        "banner info"
+                                        "banner info sensitive-text"
                                     };
                                     let mut parts: Vec<String> = Vec::new();
                                     if active_idx == 0 && queried_idx.is_empty() {
                                         parts.push(
-                                            "No eligible indexers responded. Check Settings → Indexers."
+                                            "No eligible indexers responded. Check Manage → Indexers & Scorer."
                                                 .to_string(),
                                         );
                                     } else if !queried_idx.is_empty() {
@@ -3290,7 +3487,7 @@ fn interactive_search_modal(app: AppState) -> AnyView {
 
                                 if alt {
                                     let possible = arr_field(&rep, &["possible"]);
-                                    out_kids.push(dom::div_t("field-hint",format!("{} possible standalone listings for “{}” {}{}. Review only. Nothing was queued.",possible.len(),s_field(&rep,&["query"]),s_field(&rep,&["year"]),rep["runtime"].as_u64().map(|n|format!(" · {n} min")).unwrap_or_default())));
+                                    out_kids.push(dom::div_t("field-hint sensitive-text",format!("{} possible standalone listings for “{}” {}{}. Review only. Nothing was queued.",possible.len(),s_field(&rep,&["query"]),s_field(&rep,&["year"]),rep["runtime"].as_u64().map(|n|format!(" · {n} min")).unwrap_or_default())));
                                     for candidate in possible {
                                         out_kids.push(dom::div_t(
                                             "subbox sensitive-text",
@@ -3327,7 +3524,7 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                                         "No torrent/usenet releases matched — see YouTube Matches below."
                                             .to_string()
                                     } else {
-                                        "No releases matched. Try refining the query above or verify indexers in Settings."
+                                        "No releases matched. Try refining the query above or verify indexers in Manage → Indexers & Scorer."
                                             .to_string()
                                     };
                                     out_kids.push(k::div_text("empty-state", msg));
@@ -3401,6 +3598,8 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                                                 grab["policy_revision"] = revision.clone();
                                             }
                                             let can_override = b_field(&r, &["can_override"]);
+                                            let r_title_confirm = r_title.clone();
+                                            let rejs_confirm = rejs.clone();
                                             let mut rel_kids =
                                                 vec![dom::div_t("sensitive-text fw-600", r_title)];
                                             let covered = arr_field(&r, &["target_node_ids"]).len();
@@ -3413,9 +3612,76 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                                                 ));
                                             }
                                             if !rejs.is_empty() {
-                                                rel_kids
-                                                    .push(dom::div_t("field-hint fg-danger", rejs));
+                                                rel_kids.push(dom::div_t(
+                                                    "field-hint fg-danger sensitive-text",
+                                                    rejs,
+                                                ));
                                             }
+                                            let grab_busy = dom::sig_bool(false);
+                                            let action_view = if !approved && !can_override {
+                                                sk::empty()
+                                            } else if approved {
+                                                k::btn_dis(
+                                                    "btn xs primary",
+                                                    "Grab",
+                                                    Box::new(move || grab_busy.get()),
+                                                    "",
+                                                    Box::new(move || {
+                                                        if grab_busy.get_untracked() {
+                                                            return;
+                                                        }
+                                                        spawn_req_cb(
+                                                            app,
+                                                            "POST",
+                                                            crate::api::fmt_wrap(
+                                                                "/api/v1/library/",
+                                                                &(url_encode(&id_g)),
+                                                                "/grab",
+                                                            ),
+                                                            Some(grab.clone()),
+                                                            Some(grab_busy),
+                                                            "Grab failed",
+                                                            Box::new(move |_| {
+                                                                app.toast(
+                                                                    "ok",
+                                                                    "Release grabbed & queued",
+                                                                );
+                                                            }),
+                                                        );
+                                                    }),
+                                                )
+                                            } else {
+                                                k::btn(
+                                                    "btn xs warning",
+                                                    "Override rules",
+                                                    Box::new(move || {
+                                                        let blast = if rejs_confirm.is_empty() {
+                                                            "Forcing this grab bypasses your quality and release rules.".to_string()
+                                                        } else {
+                                                            crate::api::fmt_wrap(
+                                                                "Rejections bypassed: ",
+                                                                &rejs_confirm,
+                                                                ". Forcing this grab skips quality, size, or custom-format rules.",
+                                                            )
+                                                        };
+                                                        app.danger_confirm.set(Some(DangerConfirmReq {
+                                                            title: "Override Release Rules?".to_string(),
+                                                            subtitle: r_title_confirm.clone(),
+                                                            blast_summary: blast,
+                                                            confirm_label: "Force Grab".to_string(),
+                                                            ack_label: Some("I reviewed the rejected rules and want to force-grab this release.".to_string()),
+                                                            endpoint: crate::api::fmt_wrap(
+                                                                "/api/v1/library/",
+                                                                &(url_encode(&id_g)),
+                                                                "/grab",
+                                                            ),
+                                                            method: "POST".to_string(),
+                                                            payload: grab.clone(),
+                                                            on_done_msg: "Release grabbed & queued".to_string(),
+                                                        }));
+                                                    }),
+                                                )
+                                            };
                                             vec![
                                                 dom::status_badge(
                                                     if approved { "ok" } else { "danger" },
@@ -3425,43 +3691,8 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                                                 k::div("", rel_kids),
                                                 k::span("badge", qual),
                                                 k::span("mono", score.to_string()),
-                                                k::span("mono", meta_str),
-                                                if !approved && !can_override {
-                                                    sk::empty()
-                                                } else {
-                                                    k::btn(
-                                                        if approved {
-                                                            "btn xs primary"
-                                                        } else {
-                                                            "btn xs warning"
-                                                        },
-                                                        if approved {
-                                                            "Grab"
-                                                        } else {
-                                                            "Override rules"
-                                                        },
-                                                        Box::new(move || {
-                                                            spawn_req_cb(
-                                                                app,
-                                                                "POST",
-                                                                crate::api::fmt_wrap(
-                                                                    "/api/v1/library/",
-                                                                    &(url_encode(&id_g)),
-                                                                    "/grab",
-                                                                ),
-                                                                Some(grab.clone()),
-                                                                None,
-                                                                "Grab failed",
-                                                                Box::new(move |_| {
-                                                                    app.toast(
-                                                                        "ok",
-                                                                        "Release grabbed & queued",
-                                                                    );
-                                                                }),
-                                                            );
-                                                        }),
-                                                    )
-                                                },
+                                                k::span("mono sensitive-text", meta_str),
+                                                action_view,
                                             ]
                                         })
                                         .collect();
@@ -3499,7 +3730,7 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                                                 )
                                             } else {
                                                 dom::img(
-                                                    "yt-search-thumb",
+                                                    "yt-search-thumb sensitive-text",
                                                     thumb_url,
                                                     String::new(),
                                                     true,
@@ -3562,7 +3793,10 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                                                                         "sensitive-text fw-600",
                                                                         title,
                                                                     ),
-                                                                    dom::div_t("field-hint", sub),
+                                                                    dom::div_t(
+                                                                        "field-hint sensitive-text",
+                                                                        sub,
+                                                                    ),
                                                                 ],
                                                             ),
                                                         ],
@@ -3602,10 +3836,7 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                         k::div(
                             "",
                             vec![
-                                h3_el(
-                                    "",
-                                    crate::api::fmt_pre("Interactive Search — ", &(target.title)),
-                                ),
+                                view! { <h3>"Interactive Search — "<span class="sensitive-text">{target.title.clone()}</span></h3> }.into_any(),
                                 k::div_text(
                                     "card-sub",
                                     "Release filters use your quality and download rules. YouTube videos are listed separately."
@@ -3882,7 +4113,7 @@ fn find_add_modal(app: AppState) -> AnyView {
                             dom::label_for("find-media", "Title, channel or feed URL".into()),
                             dom::input_ex(dom::InputCfg {
                                 id: "find-media",
-                                cls: "f-180",
+                                cls: "f-180 sensitive-text",
                                 min: "",
                                 step: "",
                                 ty: Box::new(|| "search"),
@@ -4023,11 +4254,16 @@ fn find_add_modal(app: AppState) -> AnyView {
 
                                     let thumb = if poster.is_empty() {
                                         dom::div_t(
-                                            "poster-fallback thumb-sm-ph",
+                                            "poster-fallback thumb-sm-ph sensitive-text",
                                             title.chars().take(8).collect(),
                                         )
                                     } else {
-                                        dom::img("thumb-sm", poster.clone(), title.clone(), true)
+                                        dom::img(
+                                            "thumb-sm sensitive-text",
+                                            poster.clone(),
+                                            title.clone(),
+                                            true,
+                                        )
                                     };
                                     let heading = if yr > 0 {
                                         crate::api::sbuf!(&title, " (", yr, ")")
@@ -4037,15 +4273,21 @@ fn find_add_modal(app: AppState) -> AnyView {
                                     let mut info_kids = vec![k::div(
                                         "flex wrap ai-c g-6",
                                         vec![
-                                            dom::strong_t(heading),
+                                            dom::strong_cls("sensitive-text", heading),
                                             dom::span_t(src_cls, src_lbl.to_string()),
                                         ],
                                     )];
                                     if !subtitle.is_empty() {
-                                        info_kids.push(dom::div_t("field-hint", subtitle));
+                                        info_kids.push(dom::div_t(
+                                            "field-hint sensitive-text",
+                                            subtitle,
+                                        ));
                                     }
                                     if !ov.is_empty() {
-                                        info_kids.push(dom::div_t("field-hint clamp-2", ov));
+                                        info_kids.push(dom::div_t(
+                                            "field-hint clamp-2 sensitive-text",
+                                            ov,
+                                        ));
                                     }
 
                                     let action = if in_lib && !existing_id.is_empty() {
@@ -4332,18 +4574,46 @@ fn help_assistant_modal(app: AppState) -> AnyView {
                                     run_assistant("/api/v1/assistant/repair", topic_r.clone())
                                 }),
                             ),
-                            k::btn(
+                            k::btn_dis(
                                 "btn",
                                 "Send TV Alert",
+                                Box::new(move || busy.get()),
+                                "",
                                 Box::new(move || {
+                                    if busy.get_untracked() {
+                                        return;
+                                    }
+                                    let msg = note.get_untracked().trim().to_string();
+                                    if msg.is_empty() {
+                                        app.toast(
+                                            "warn",
+                                            "Enter a note before sending a TV Alert.",
+                                        );
+                                        return;
+                                    }
+                                    busy.set(true);
                                     spawn_req_res(
                                         "POST",
                                         "/api/v1/tv-alerts".to_string(),
-                                        Some(
-                                            json!({ "title": topic_tv, "message": note.get_untracked() }),
-                                        ),
-                                        Box::new(move |_| {
-                                            app.toast("ok", "TV Alert sent");
+                                        Some(json!({ "title": topic_tv, "message": msg })),
+                                        Box::new(move |res| {
+                                            let _ = busy.try_set(false);
+                                            match res {
+                                                Ok(_) => {
+                                                    let _ = note.try_set(String::new());
+                                                    app.toast("ok", "TV Alert sent");
+                                                    app.trigger_refresh();
+                                                }
+                                                Err(e) => {
+                                                    app.toast(
+                                                        "danger",
+                                                        crate::api::fmt_pre(
+                                                            "TV Alert failed: ",
+                                                            &e,
+                                                        ),
+                                                    );
+                                                }
+                                            }
                                         }),
                                     );
                                 }),
@@ -4524,7 +4794,7 @@ fn pr_merge_modal(app: AppState) -> AnyView {
 
         let mut head_left = vec![h3_el("", modal_title.to_string())];
         if !branch.is_empty() {
-            head_left.push(k::div_text("card-sub", branch));
+            head_left.push(k::div_text("card-sub sensitive-text", branch));
         }
 
         let mut summary_badges = vec![k::span(status_badge_cls, status_lbl)];
@@ -4546,18 +4816,18 @@ fn pr_merge_modal(app: AppState) -> AnyView {
 
         let mut summary_kids = Vec::new();
         if !title.is_empty() {
-            summary_kids.push(k::strong(title));
+            summary_kids.push(dom::strong_cls("sensitive-text", title));
         }
         summary_kids.push(k::div("flex wrap", summary_badges));
         if !root_cause.is_empty() {
             summary_kids.push(k::div_text(
-                "field-hint",
+                "field-hint sensitive-text",
                 crate::api::fmt_pre("Root cause: ", &(root_cause)),
             ));
         }
         if !ver_summary.is_empty() {
             summary_kids.push(k::div_text(
-                "field-hint",
+                "field-hint sensitive-text",
                 crate::api::fmt_pre("Verification: ", &(ver_summary)),
             ));
         }
@@ -4668,10 +4938,16 @@ fn pr_merge_modal(app: AppState) -> AnyView {
             }),
             vec![
                 k::div("", head_left),
-                k::btn(
+                k::btn_dis(
                     "btn sm",
                     "Close",
-                    Box::new(move || app.pr_merge_target.set(None)),
+                    Box::new(move || busy.get()),
+                    "",
+                    Box::new(move || {
+                        if !busy.get_untracked() {
+                            app.pr_merge_target.set(None);
+                        }
+                    }),
                 ),
             ],
             body,
@@ -4797,10 +5073,16 @@ fn unified_delete_modal(app: AppState) -> AnyView {
                 ];
 
                 let foot = vec![
-                    k::btn(
+                    k::btn_dis(
                         "btn",
                         "Cancel",
-                        Box::new(move || app.delete_target.set(None)),
+                        Box::new(move || busy.get()),
+                        "",
+                        Box::new(move || {
+                            if !busy.get_untracked() {
+                                app.delete_target.set(None);
+                            }
+                        }),
                     ),
                     k::btn_dis(
                         "btn danger",
@@ -4830,15 +5112,20 @@ fn unified_delete_modal(app: AppState) -> AnyView {
                                 Some(busy),
                                 "Delete failed",
                                 Box::new(move |report| {
-                                    let _ = app.delete_target.try_set(None);
-                                    let _ = app.detail_target.try_set(None);
                                     if opt_i_field(&report, &["failed_count"]) == Some(0)
                                         && i_field(&report, &["deleted_count"]) == cnt as i64
                                     {
+                                        let _ = app.delete_target.try_set(None);
+                                        let _ = app.detail_target.try_set(None);
                                         app.toast("ok", "Deleted from library");
                                     } else {
+                                        let _ = ack.try_set(false);
+                                        let _ = preview_err.try_set(
+                                            "Removal incomplete. Review the library and reopen to refresh preview."
+                                                .to_string(),
+                                        );
                                         app.toast(
-                                            "error",
+                                            "danger",
                                             "Removal incomplete. Review the library.",
                                         );
                                     }
@@ -4853,22 +5140,32 @@ fn unified_delete_modal(app: AppState) -> AnyView {
                     "backdrop confirm-layer",
                     "modal-card narrow",
                     "",
-                    Box::new(move || app.delete_target.set(None)),
+                    Box::new(move || {
+                        if !busy.get_untracked() {
+                            app.delete_target.set(None);
+                        }
+                    }),
                     vec![
                         k::div(
                             "",
                             vec![
-                                h3_el("", crate::api::fmt_pre("Delete — ", &(label))),
+                                view! { <h3>"Delete — "<span class="sensitive-text">{label.clone()}</span></h3> }.into_any(),
                                 k::div_text(
                                     "card-sub",
                                     crate::api::fmt_suf(&(cnt), " catalog item(s) selected"),
                                 ),
                             ],
                         ),
-                        k::btn(
+                        k::btn_dis(
                             "btn sm",
                             "Close",
-                            Box::new(move || app.delete_target.set(None)),
+                            Box::new(move || busy.get()),
+                            "",
+                            Box::new(move || {
+                                if !busy.get_untracked() {
+                                    app.delete_target.set(None);
+                                }
+                            }),
                         ),
                     ],
                     body,
@@ -5259,10 +5556,16 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                 );
 
                 let foot = vec![
-                    k::btn(
+                    k::btn_dis(
                         "btn",
                         "Cancel",
-                        Box::new(move || app.transfer_remove_target.set(None)),
+                        Box::new(move || busy.get()),
+                        "",
+                        Box::new(move || {
+                            if !busy.get_untracked() {
+                                app.transfer_remove_target.set(None);
+                            }
+                        }),
                     ),
                     dom::btn_dyn_boxed(
                         Box::new(|| "btn danger"),
@@ -5355,7 +5658,11 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                     "backdrop confirm-layer",
                     "modal-card narrow",
                     "Remove Transfer Confirmation",
-                    Box::new(move || app.transfer_remove_target.set(None)),
+                    Box::new(move || {
+                        if !busy.get_untracked() {
+                            app.transfer_remove_target.set(None);
+                        }
+                    }),
                     vec![
                         dom::el(
                             "mw-0",
@@ -5383,10 +5690,16 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                                 ),
                             ],
                         ),
-                        k::btn(
+                        k::btn_dis(
                             "btn sm",
                             "Close",
-                            Box::new(move || app.transfer_remove_target.set(None)),
+                            Box::new(move || busy.get()),
+                            "",
+                            Box::new(move || {
+                                if !busy.get_untracked() {
+                                    app.transfer_remove_target.set(None);
+                                }
+                            }),
                         ),
                     ],
                     vec![policy_box, safety_ctx, phase2],

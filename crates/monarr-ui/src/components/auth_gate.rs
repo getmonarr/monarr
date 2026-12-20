@@ -56,25 +56,76 @@ fn finish_unlock(
 
 pub const LOGOUT_PENDING: &str = "monarr_logout_pending";
 
-fn sign_out_gate(app: AppState) -> AnyView {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LogoutOutcome {
+    SignedOut,
+    BypassOrOpen,
+    Pending,
+}
+
+fn classify_logout_me(me: &crate::json_lite::Value) -> LogoutOutcome {
+    use crate::json_lite::Value;
+    let auth_req = me
+        .get("auth_required")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let authed = me.get("authenticated").and_then(Value::as_bool);
+    let kind = s_field(me, &["kind"]);
+    if authed == Some(false) {
+        LogoutOutcome::SignedOut
+    } else if !auth_req || kind == "lan_bypass" || (authed == Some(true) && kind == "admin_token") {
+        LogoutOutcome::BypassOrOpen
+    } else {
+        LogoutOutcome::Pending
+    }
+}
+
+fn is_safe_plex_auth_url(raw: &str) -> bool {
+    let t = raw.trim();
+    let Some(rest) = t.strip_prefix("https://") else {
+        return false;
+    };
+    !rest.is_empty() && !t.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn plex_poll_delay_ms(attempt: u32) -> i32 {
+    const DELAYS: [i32; 5] = [3000, 3500, 4000, 4500, 5000];
+    DELAYS[(attempt as usize).min(DELAYS.len() - 1)]
+}
+
+fn sign_out_gate(app: AppState, on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView {
     let busy = RwSignal::new(false);
     let retry = move || {
         if busy.get_untracked() {
             return;
         }
         busy.set(true);
+        let cb = on_unlocked.clone();
         spawn_local(async move {
-            let logged_out = api_post("/api/v1/auth/logout", json!({})).await.is_ok()
-                && api_get("/api/v1/auth/me").await.is_ok_and(|me| {
-                    me.get("authenticated")
-                        .and_then(crate::json_lite::Value::as_bool)
-                        == Some(false)
-                });
-            if logged_out {
-                crate::api::remove_stored(LOGOUT_PENDING);
-                app.auth.update(|auth| auth.logout_pending = false);
+            let outcome = if api_post("/api/v1/auth/logout", json!({})).await.is_ok() {
+                match api_get("/api/v1/auth/me").await {
+                    Ok(me) => (classify_logout_me(&me), Some(me)),
+                    Err(_) => (LogoutOutcome::Pending, None),
+                }
             } else {
-                let _ = busy.try_set(false);
+                (LogoutOutcome::Pending, None)
+            };
+            match outcome {
+                (LogoutOutcome::SignedOut, _) => {
+                    crate::api::remove_stored(LOGOUT_PENDING);
+                    app.auth.update(|auth| auth.logout_pending = false);
+                }
+                (LogoutOutcome::BypassOrOpen, Some(me)) => {
+                    crate::api::remove_stored(LOGOUT_PENDING);
+                    finish_unlock(app, &cb, me);
+                    app.for_session().toast(
+                        "info",
+                        "Session lock is unavailable in LAN-bypass or open-auth mode.",
+                    );
+                }
+                _ => {
+                    let _ = busy.try_set(false);
+                }
             }
         });
     };
@@ -97,7 +148,7 @@ fn sign_out_gate(app: AppState) -> AnyView {
                                     "Sign-out was not confirmed. Retry before leaving this device."
                                         .into(),
                                 ),
-                                dom::btn("btn primary", "Retry sign-out", retry),
+                                dom::btn("btn primary", "Retry sign-out", retry.clone()),
                             ],
                         )
                     }
@@ -111,7 +162,7 @@ fn sign_out_gate(app: AppState) -> AnyView {
 pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView {
     let app = expect_context::<AppState>();
     if app.auth.get_untracked().logout_pending {
-        return sign_out_gate(app);
+        return sign_out_gate(app, on_unlocked);
     }
     let initial_invite = parse_invite_query();
     let invite_prefilled = RwSignal::new(initial_invite.is_some());
@@ -125,7 +176,7 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
     );
     let token_in = RwSignal::new(String::new());
     let reveal_tok = RwSignal::new(false);
-    let remember = RwSignal::new(true);
+    let remember = RwSignal::new(false);
 
     let user_in = RwSignal::new(String::new());
     let pass_in = RwSignal::new(String::new());
@@ -163,6 +214,8 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
                         && s_field(&v, &["kind"]) == "admin_token" =>
                 {
                     set_token(&tok, persist);
+                    let _ = token_in.try_set(String::new());
+                    let _ = reveal_tok.try_set(false);
                     finish_unlock(app, &cb, v);
                 }
                 Ok(_) => error_msg.set("Invalid access token.".to_string()),
@@ -201,6 +254,7 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
                 Ok(me)
                     if b_field(&me, &["authenticated"]) && s_field(&me, &["kind"]) == "session" =>
                 {
+                    let _ = pass_in.try_set(String::new());
                     finish_unlock(app, &cb, me)
                 }
                 Ok(_) => error_msg.set("Sign-in succeeded, but session check failed.".to_string()),
@@ -232,30 +286,81 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
                         &(code),
                         " at plex.tv/link — polling...",
                     ));
-                    if !url.is_empty() {
-                        let _ = crate::api::window().open_with_url_and_target(&url, "_blank");
+                    if !url.is_empty() && is_safe_plex_auth_url(&url) {
+                        let _ = crate::api::window().open_with_url_and_target_and_features(
+                            &url,
+                            "_blank",
+                            "noopener,noreferrer",
+                        );
                     }
-                    for _ in 0..40 {
-                        gloo_wait_ms(2500).await;
+                    let mut transient_errs = 0u8;
+                    for attempt in 0..30u32 {
+                        gloo_wait_ms(plex_poll_delay_ms(attempt)).await;
                         if mode.try_get_untracked().as_deref() != Some("plex")
                             || plex_code.try_get_untracked().as_ref() != Some(&code)
                         {
                             return;
                         }
-                        if let Ok(chk) =
-                            api_get(&crate::api::fmt_pre("/api/v1/auth/plex/pin/", &(id))).await
+                        let poll =
+                            api_get(&crate::api::fmt_pre("/api/v1/auth/plex/pin/", &(id))).await;
+                        if mode.try_get_untracked().as_deref() != Some("plex")
+                            || plex_code.try_get_untracked().as_ref() != Some(&code)
                         {
-                            if b_field(&chk, &["authenticated", "authorized"]) {
-                                if let Ok(me) = api_get("/api/v1/auth/me").await {
-                                    if b_field(&me, &["authenticated"]) {
-                                        finish_unlock(app, &cb, me);
-                                        return;
+                            return;
+                        }
+                        match poll {
+                            Ok(chk) => {
+                                transient_errs = 0;
+                                if b_field(&chk, &["authenticated", "authorized"]) {
+                                    match api_get("/api/v1/auth/me").await {
+                                        Ok(me) if b_field(&me, &["authenticated"]) => {
+                                            finish_unlock(app, &cb, me);
+                                            return;
+                                        }
+                                        Ok(_) => {
+                                            let _ = plex_status.try_set(String::new());
+                                            let _ = error_msg.try_set(
+                                                "Plex authorized, but session check failed."
+                                                    .to_string(),
+                                            );
+                                            return;
+                                        }
+                                        Err(e) => {
+                                            let _ = plex_status.try_set(String::new());
+                                            let _ = error_msg.try_set(e.message);
+                                            return;
+                                        }
                                     }
                                 }
                             }
+                            Err(e) if e.status == 429 => {
+                                let _ = plex_status.try_set(String::new());
+                                let _ = error_msg.try_set(
+                                    "Too many Plex PIN checks (HTTP 429). Wait briefly and try again."
+                                        .to_string(),
+                                );
+                                return;
+                            }
+                            Err(e) if (400..500).contains(&e.status) => {
+                                let _ = plex_status.try_set(String::new());
+                                let _ = error_msg.try_set(e.message);
+                                return;
+                            }
+                            Err(e) => {
+                                transient_errs = transient_errs.saturating_add(1);
+                                if transient_errs >= 3 {
+                                    let _ = plex_status.try_set(String::new());
+                                    let _ = error_msg.try_set(e.message);
+                                    return;
+                                }
+                                let _ = plex_status.try_set(
+                                    "Temporary connection issue checking Plex PIN — retrying..."
+                                        .to_string(),
+                                );
+                            }
                         }
                     }
-                    plex_status.set("Plex PIN timed out. Try again.".to_string());
+                    let _ = plex_status.try_set("Plex PIN timed out. Try again.".to_string());
                 }
                 Err(e) => {
                     busy.set(false);
@@ -290,6 +395,7 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
             let me = match res {
                 Ok(_) => {
                     invite_code.set(String::new());
+                    invite_pass.set(String::new());
                     invite_prefilled.set(false);
                     api_get("/api/v1/auth/me").await
                 }
@@ -484,4 +590,65 @@ async fn gloo_wait_ms(ms: i32) {
             .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
     });
     let _ = wasm_bindgen_futures::JsFuture::from(p).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{classify_logout_me, is_safe_plex_auth_url, plex_poll_delay_ms, LogoutOutcome};
+    use crate::json_lite::json;
+
+    #[test]
+    fn classify_logout_me_avoids_lan_bypass_and_open_auth_lockout() {
+        assert_eq!(
+            classify_logout_me(&json!({ "authenticated": false, "auth_required": true })),
+            LogoutOutcome::SignedOut
+        );
+        assert_eq!(
+            classify_logout_me(&json!({
+                "authenticated": true,
+                "auth_required": true,
+                "kind": "lan_bypass"
+            })),
+            LogoutOutcome::BypassOrOpen
+        );
+        assert_eq!(
+            classify_logout_me(&json!({
+                "authenticated": true,
+                "auth_required": true,
+                "kind": "admin_token"
+            })),
+            LogoutOutcome::BypassOrOpen
+        );
+        assert_eq!(
+            classify_logout_me(&json!({
+                "authenticated": true,
+                "auth_required": false,
+                "kind": "session"
+            })),
+            LogoutOutcome::BypassOrOpen
+        );
+        assert_eq!(
+            classify_logout_me(&json!({
+                "authenticated": true,
+                "auth_required": true,
+                "kind": "session"
+            })),
+            LogoutOutcome::Pending
+        );
+    }
+
+    #[test]
+    fn plex_auth_url_validation_and_backoff() {
+        assert!(is_safe_plex_auth_url(
+            "https://app.plex.tv/auth#!?code=ABCD"
+        ));
+        assert!(is_safe_plex_auth_url("https://plex.tv/link"));
+        assert!(!is_safe_plex_auth_url("http://app.plex.tv/auth"));
+        assert!(!is_safe_plex_auth_url("javascript:alert(1)"));
+        assert!(!is_safe_plex_auth_url("https://"));
+        assert!(!is_safe_plex_auth_url("https://plex.tv/link foo"));
+        assert_eq!(plex_poll_delay_ms(0), 3000);
+        assert_eq!(plex_poll_delay_ms(2), 4000);
+        assert_eq!(plex_poll_delay_ms(20), 5000);
+    }
 }

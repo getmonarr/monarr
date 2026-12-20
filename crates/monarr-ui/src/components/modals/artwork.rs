@@ -156,6 +156,7 @@ impl Picker {
             <div class="artwork-option">
                 <div class="artwork-preview">
                     <img src=choice.preview.clone() alt=alt node_ref=image referrerpolicy="no-referrer"
+                      class="sensitive-text"
                       class:art-failed=move ||failed.get()
                       on:load=move |_|{
                         let ok=image.get_untracked().is_some_and(|img|img.natural_width()>0&&img.natural_height()>0);
@@ -241,6 +242,7 @@ pub(super) fn render(
             cards.push(
                 view! {<div class="artwork-option current-art"><div class="artwork-preview">
                     <img src=current alt="Current choice" referrerpolicy="no-referrer"
+                        class="sensitive-text"
                         class:art-failed=move ||failed.get() on:error=move |_|failed.set(true)/>
                     {move|| failed.get().then_some("Current preview unavailable")}
                     </div><strong>"Current"</strong>

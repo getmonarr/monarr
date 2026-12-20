@@ -214,7 +214,7 @@ pub(super) fn actions(
     } else {
         if let Some(link) = links.first() {
             youtube.push(k::div_text(
-                "field-hint",
+                "field-hint sensitive-text",
                 format!("Linked YouTube video · {link}"),
             ));
         } else {

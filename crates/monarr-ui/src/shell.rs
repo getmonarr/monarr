@@ -11,8 +11,8 @@ use crate::components::modals::global_modals;
 use crate::components::overlays::{danger_confirm_modal, toast_stack, tv_nag_banner};
 use crate::json_lite::{json, Value};
 use crate::state::{
-    parse_module_status, AppState, HelpContext, LibraryTab, PipelineTab, RequestsTab, Route,
-    SettingsTab,
+    incognito_title, parse_module_status, AppState, FetchSeq, HelpContext, LibraryTab, PipelineTab,
+    RequestsTab, Route, SettingsTab, WsConnState,
 };
 use crate::views::settings::SETTINGS_SECTIONS;
 use leptos::prelude::*;
@@ -35,6 +35,43 @@ fn backend_short_badge(kind: &str) -> &str {
         "usenet" => "NZB",
         other if !other.is_empty() => other,
         _ => "BT",
+    }
+}
+
+fn parse_kib_limit(raw: &str, label: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    let kib = trimmed.parse::<u64>().map_err(|_| {
+        crate::api::fmt_suf(
+            &label,
+            " must be a whole number >= 0 (or blank for Unlimited).",
+        )
+    })?;
+    kib.checked_mul(1024)
+        .filter(|&bps| bps <= i64::MAX as u64)
+        .ok_or_else(|| crate::api::fmt_suf(&label, " is out of range."))
+}
+
+fn use_qbit_v2_limits(default_backend: &str, has_qbit_inst: bool) -> bool {
+    let def = default_backend.trim();
+    has_qbit_inst && (def.is_empty() || def.eq_ignore_ascii_case("qbittorrent"))
+}
+
+fn format_staleness_age(last_live_ms: Option<f64>, now_ms: f64) -> String {
+    let Some(last) = last_live_ms else {
+        return "Live stream unavailable".to_string();
+    };
+    let age_secs = ((now_ms - last).max(0.0) / 1000.0) as u64;
+    if age_secs < 5 {
+        "Last live <5s ago".to_string()
+    } else if age_secs < 60 {
+        crate::api::fmt_wrap("Last live ", &age_secs, "s ago")
+    } else if age_secs < 3600 {
+        crate::api::fmt_wrap("Last live ", &(age_secs / 60), "m ago")
+    } else {
+        crate::api::fmt_wrap("Last live ", &(age_secs / 3600), "h ago")
     }
 }
 
@@ -215,8 +252,10 @@ pub fn spawn_qbit_session_toggle(
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn spawn_routing_and_limits_refresh(
     app: AppState,
+    refresh_seq: FetchSeq,
     inst_id: String,
     routing_info: RwSignal<Value>,
     dl_lim_kib: RwSignal<String>,
@@ -224,6 +263,7 @@ fn spawn_routing_and_limits_refresh(
     alt_dl_kib: RwSignal<String>,
     alt_up_kib: RwSignal<String>,
 ) {
+    let seq = refresh_seq.next();
     spawn_req_cb(
         app,
         "GET",
@@ -232,36 +272,52 @@ fn spawn_routing_and_limits_refresh(
         None,
         "",
         Box::new(move |r| {
+            if !refresh_seq.is_current(seq) {
+                return;
+            }
+            let def_be = s_field(&r, &["default_backend"]).to_string();
             let _ = routing_info.try_set(r);
-        }),
-    );
-    let qid = resolve_qbit_target_id(app, &inst_id);
-    if !qid.is_empty() {
-        spawn_req_cb(
-            app,
-            "GET",
-            crate::api::fmt_wrap(
-                "/api/v1/qbit/instances/",
-                &url_encode(&qid),
-                "/speed-limits",
-            ),
-            None,
-            None,
-            "",
-            Box::new(move |v| {
-                apply_speed_limits_v2(&v, dl_lim_kib, ul_lim_kib, alt_dl_kib, alt_up_kib);
-            }),
-        );
-    }
-    spawn_req_cb(
-        app,
-        "GET",
-        limits_endpoint(&inst_id),
-        None,
-        None,
-        "",
-        Box::new(move |v| {
-            apply_limits_value(&v, dl_lim_kib, ul_lim_kib, app.qbit_alt_speed);
+            let qid = resolve_qbit_target_id(app, &inst_id);
+            if use_qbit_v2_limits(&def_be, !qid.is_empty()) {
+                spawn_req_cb(
+                    app,
+                    "GET",
+                    crate::api::fmt_wrap(
+                        "/api/v1/qbit/instances/",
+                        &url_encode(&qid),
+                        "/speed-limits",
+                    ),
+                    None,
+                    None,
+                    "",
+                    Box::new(move |v| {
+                        if refresh_seq.is_current(seq) {
+                            apply_speed_limits_v2(
+                                &v, dl_lim_kib, ul_lim_kib, alt_dl_kib, alt_up_kib,
+                            );
+                        }
+                    }),
+                );
+            } else {
+                let lim_inst = if def_be.is_empty() || def_be.eq_ignore_ascii_case("qbittorrent") {
+                    inst_id.as_str()
+                } else {
+                    ""
+                };
+                spawn_req_cb(
+                    app,
+                    "GET",
+                    limits_endpoint(lim_inst),
+                    None,
+                    None,
+                    "",
+                    Box::new(move |v| {
+                        if refresh_seq.is_current(seq) {
+                            apply_limits_value(&v, dl_lim_kib, ul_lim_kib, app.qbit_alt_speed);
+                        }
+                    }),
+                );
+            }
         }),
     );
 }
@@ -397,12 +453,14 @@ fn qbit_topbar_summary(insts: &[Value]) -> Option<(&'static str, IconKind, Strin
 fn route_matches_group(cur: &Route, target: &Route) -> bool {
     fn destination(r: &Route) -> &'static str {
         match r {
-            Route::Overview | Route::Library(LibraryTab::Schedule) => "Home",
+            Route::Overview => "Home",
             Route::Requests(RequestsTab::Discover) => "Discover",
+            Route::Library(LibraryTab::Schedule) => "Calendar",
             Route::Library(_) => "Library",
-            Route::Pipeline(_)
-            | Route::Globe
-            | Route::Requests(RequestsTab::Requests | RequestsTab::Issues) => "Activity",
+            Route::Globe => "Swarm Globe",
+            Route::Pipeline(_) | Route::Requests(RequestsTab::Requests | RequestsTab::Issues) => {
+                "Activity"
+            }
             Route::Settings(_) | Route::Ops(_) | Route::Requests(RequestsTab::Users) => "Manage",
         }
     }
@@ -411,7 +469,19 @@ fn route_matches_group(cur: &Route, target: &Route) -> bool {
 
 #[inline(never)]
 fn lock_or_logout(app: AppState) {
+    if !app
+        .auth
+        .get_untracked()
+        .can_lock_session(crate::api::get_token().is_some())
+    {
+        app.toast(
+            "info",
+            "Session lock is unavailable in LAN-bypass or open-auth mode.",
+        );
+        return;
+    }
     app.end_session_notifications();
+    app.ws_last_live_ms.set(None);
     clear_token();
     stop_events_ws(app);
     globe_disconnect();
@@ -742,6 +812,8 @@ struct SpeedPopoverCtx {
     alt_speed: RwSignal<bool>,
     lim_busy: RwSignal<bool>,
     route_busy: RwSignal<bool>,
+    lim_err: RwSignal<String>,
+    refresh_seq: FetchSeq,
 }
 
 #[inline(never)]
@@ -774,14 +846,40 @@ fn speed_client_btn(
                     .await;
                     match res {
                         Ok(updated) => {
+                            let seq = ctx.refresh_seq.next();
                             ctx.routing_info.set(updated);
-                            if let Ok(lim) = api_get("/api/v1/transfers/limits").await {
-                                apply_limits_value(
-                                    &lim,
-                                    ctx.dl_lim_kib,
-                                    ctx.ul_lim_kib,
-                                    ctx.alt_speed,
-                                );
+                            ctx.lim_err.set(String::new());
+                            let qid = resolve_qbit_target_id(
+                                ctx.app,
+                                &ctx.speed_inst.get_untracked(),
+                            );
+                            if use_qbit_v2_limits(&next_kind, !qid.is_empty()) {
+                                if let Ok(lim) = api_get(&crate::api::fmt_wrap(
+                                    "/api/v1/qbit/instances/",
+                                    &url_encode(&qid),
+                                    "/speed-limits",
+                                ))
+                                .await
+                                {
+                                    if ctx.refresh_seq.is_current(seq) {
+                                        apply_speed_limits_v2(
+                                            &lim,
+                                            ctx.dl_lim_kib,
+                                            ctx.ul_lim_kib,
+                                            ctx.alt_dl_kib,
+                                            ctx.alt_up_kib,
+                                        );
+                                    }
+                                }
+                            } else if let Ok(lim) = api_get("/api/v1/transfers/limits").await {
+                                if ctx.refresh_seq.is_current(seq) {
+                                    apply_limits_value(
+                                        &lim,
+                                        ctx.dl_lim_kib,
+                                        ctx.ul_lim_kib,
+                                        ctx.alt_speed,
+                                    );
+                                }
                             }
                             ctx.route_busy.set(false);
                             ctx.app.toast("ok", crate::api::fmt_pre("Default BT client set to ", &(next_label)));
@@ -855,38 +953,46 @@ fn speed_cap_row(id: &'static str, label: &'static str, sig: RwSignal<String>) -
 
 #[inline(never)]
 fn apply_speed_limits(ctx: SpeedPopoverCtx) {
-    let dl = ctx
-        .dl_lim_kib
-        .get_untracked()
-        .trim()
-        .parse::<u64>()
-        .unwrap_or(0)
-        .saturating_mul(1024);
-    let ul = ctx
-        .ul_lim_kib
-        .get_untracked()
-        .trim()
-        .parse::<u64>()
-        .unwrap_or(0)
-        .saturating_mul(1024);
-    let alt_dl = ctx
-        .alt_dl_kib
-        .get_untracked()
-        .trim()
-        .parse::<u64>()
-        .unwrap_or(0)
-        .saturating_mul(1024);
-    let alt_ul = ctx
-        .alt_up_kib
-        .get_untracked()
-        .trim()
-        .parse::<u64>()
-        .unwrap_or(0)
-        .saturating_mul(1024);
+    let dl = match parse_kib_limit(&ctx.dl_lim_kib.get_untracked(), "DL Cap") {
+        Ok(v) => v,
+        Err(msg) => {
+            ctx.lim_err.set(msg.clone());
+            ctx.app.toast("danger", msg);
+            return;
+        }
+    };
+    let ul = match parse_kib_limit(&ctx.ul_lim_kib.get_untracked(), "UL Cap") {
+        Ok(v) => v,
+        Err(msg) => {
+            ctx.lim_err.set(msg.clone());
+            ctx.app.toast("danger", msg);
+            return;
+        }
+    };
     let alt = ctx.alt_speed.get_untracked();
     let raw_inst = ctx.speed_inst.get_untracked();
+    let def_be = ctx
+        .routing_info
+        .with_untracked(|r| s_field(r, &["default_backend"]).to_string());
     let qid = resolve_qbit_target_id(ctx.app, &raw_inst);
-    if !qid.is_empty() {
+    if use_qbit_v2_limits(&def_be, !qid.is_empty()) {
+        let alt_dl = match parse_kib_limit(&ctx.alt_dl_kib.get_untracked(), "Alt DL") {
+            Ok(v) => v,
+            Err(msg) => {
+                ctx.lim_err.set(msg.clone());
+                ctx.app.toast("danger", msg);
+                return;
+            }
+        };
+        let alt_ul = match parse_kib_limit(&ctx.alt_up_kib.get_untracked(), "Alt UL") {
+            Ok(v) => v,
+            Err(msg) => {
+                ctx.lim_err.set(msg.clone());
+                ctx.app.toast("danger", msg);
+                return;
+            }
+        };
+        ctx.lim_err.set(String::new());
         spawn_req_cb(
             ctx.app,
             "PUT",
@@ -916,10 +1022,16 @@ fn apply_speed_limits(ctx: SpeedPopoverCtx) {
             }),
         );
     } else {
+        ctx.lim_err.set(String::new());
+        let lim_inst = if def_be.is_empty() || def_be.eq_ignore_ascii_case("qbittorrent") {
+            raw_inst.as_str()
+        } else {
+            ""
+        };
         spawn_req_cb(
             ctx.app,
             "PUT",
-            limits_endpoint(&raw_inst),
+            limits_endpoint(lim_inst),
             Some(json!({
                 "download_limit_bps": dl,
                 "upload_limit_bps": ul,
@@ -982,7 +1094,6 @@ fn speed_popover_view(ctx: SpeedPopoverCtx) -> AnyView {
             dom::el(
                 "speed-section",
                 vec![
-                    target_instance_row(app, speed_inst),
                     dom::el(
                         "row",
                         vec![
@@ -1060,7 +1171,8 @@ fn speed_popover_view(ctx: SpeedPopoverCtx) -> AnyView {
                             return dom::empty();
                         }
                         let (summary, full_tip) = format_tracker_pins_summary(&r);
-                        dom::div_t_title("field-hint", full_tip, summary)
+                        let tip = incognito_title(app, &full_tip);
+                        dom::div_t_title("field-hint sensitive-text", tip, summary)
                     })),
                 ],
             ),
@@ -1222,6 +1334,14 @@ fn speed_popover_view(ctx: SpeedPopoverCtx) -> AnyView {
                             ),
                         ],
                     ),
+                    dom::dyn_v_boxed(Box::new(move || {
+                        let msg = ctx.lim_err.get();
+                        if msg.is_empty() {
+                            dom::empty()
+                        } else {
+                            dom::div_t("banner danger", msg)
+                        }
+                    })),
                     dom::el(
                         "row",
                         vec![
@@ -1294,6 +1414,8 @@ pub fn admin_shell(children: AnyView) -> AnyView {
     let speed_inst = RwSignal::new(String::new());
     let lim_busy = RwSignal::new(false);
     let route_busy = RwSignal::new(false);
+    let lim_err = RwSignal::new(String::new());
+    let refresh_seq = FetchSeq::new();
     let routing_info = RwSignal::new(Value::Null);
     let last_esc = RwSignal::new(app.escape_tick.get_untracked());
 
@@ -1315,6 +1437,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
         fetch_qbit_instances(app);
         spawn_routing_and_limits_refresh(
             app,
+            refresh_seq,
             speed_inst.get_untracked(),
             routing_info,
             dl_lim_kib,
@@ -1326,8 +1449,10 @@ pub fn admin_shell(children: AnyView) -> AnyView {
 
     Effect::new(move |_| {
         if app.speed_popover_open.get() && app.module_active("bt-external") {
+            lim_err.set(String::new());
             spawn_routing_and_limits_refresh(
                 app,
+                refresh_seq,
                 speed_inst.get(),
                 routing_info,
                 dl_lim_kib,
@@ -1407,7 +1532,9 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                             (Route::Overview, IconKind::Overview, "Home"),
                             (Route::Requests(RequestsTab::Discover), IconKind::Search, "Discover"),
                             (Route::Library(LibraryTab::All), IconKind::Library, "Library"),
+                            (Route::Library(LibraryTab::Schedule), IconKind::Schedule, "Calendar"),
                             (Route::Pipeline(PipelineTab::Transfers), IconKind::Pipeline, "Activity"),
+                            (Route::Globe, IconKind::Globe, "Swarm Globe"),
                             (Route::Settings(SettingsTab::Setup), IconKind::Settings, "Manage"),
                         ],
                     )}
@@ -1418,13 +1545,11 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                 </nav>
 
                 <div class="rail-footer">
-                    <div class="ws-status" title=move || app.ws_state.get().label()>
-                        <div class="flex mw-0 g-4">
-                            <span class=move || app.ws_state.get().dot_class()></span>
-                            <span class="rail-footer-text flex mw-0 g-4">
-                                {move || dom::icon(app.ws_state.get().icon_kind(), 12)}
-                                <span class="trunc">{move || app.ws_state.get().label()}</span>
-                            </span>
+                    <div class="ws-status" role="status" aria-label=move || app.ws_state.get().label() title=move || app.ws_state.get().label()>
+                        <div class="flex mw-0 g-4 ai-c">
+                            <span class=move || app.ws_state.get().dot_class() aria-hidden="true"></span>
+                            <span aria-hidden="true">{move || dom::icon(app.ws_state.get().icon_kind(), 12)}</span>
+                            <span class="rail-footer-text trunc">{move || app.ws_state.get().label()}</span>
                         </div>
                         <div class="flex g-2 shrink-0">
                             {move || {
@@ -1442,7 +1567,21 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                             <button
                                 class="btn xs ghost rail-footer-text"
                                 type="button"
-                                title="Lock session"
+                                disabled=move || !app.auth.get().can_lock_session(crate::api::get_token().is_some())
+                                aria-label=move || {
+                                    if app.auth.get().can_lock_session(crate::api::get_token().is_some()) {
+                                        "Lock session"
+                                    } else {
+                                        "Lock session unavailable in LAN-bypass or open-auth mode"
+                                    }
+                                }
+                                title=move || {
+                                    if app.auth.get().can_lock_session(crate::api::get_token().is_some()) {
+                                        "Lock session"
+                                    } else {
+                                        "Session lock is unavailable in LAN-bypass or open-auth mode"
+                                    }
+                                }
                                 on:click=move |_| lock_or_logout(app)
                             >
                                 {dom::icon(IconKind::Lock, 13)}
@@ -1640,7 +1779,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                                     .map(|(tone, icon, lbl, tip)| {
                                         dom::btn_kids(
                                             "qbit-fleet-btn desktop-only",
-                                            tip,
+                                            incognito_title(app, &tip),
                                             "Open qBittorrent Fleet, VPN & Preferences".to_string(),
                                             Box::new(move || {
                                                 app.qbit_drawer_open.set(true);
@@ -1735,6 +1874,8 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                         alt_speed,
                         lim_busy,
                         route_busy,
+                        lim_err,
+                        refresh_seq,
                     })
                 }),
             )}
@@ -1745,6 +1886,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
             )}
 
             <main class="app-main">
+                {ws_disconnect_banner(app)}
                 {shell_sync_banner(app)}
                 {tv_nag_banner()}
                 {children}
@@ -1780,7 +1922,7 @@ pub fn portal_shell(children: AnyView) -> AnyView {
                     <span class="brand-badge">{dom::icon(IconKind::Brand, 18)}</span>
                     <div>
                         <div class="brand-title">"MONARR REQUESTS"</div>
-                        <div class="field-hint">{move || crate::api::fmt_pre("Signed in as ", &(app.auth.get().username))}</div>
+                        <div class="field-hint sensitive-text">{move || crate::api::fmt_pre("Signed in as ", &(app.auth.get().username))}</div>
                     </div>
                 </div>
                 <div class="segmented desktop-only">
@@ -1814,6 +1956,61 @@ pub fn portal_shell(children: AnyView) -> AnyView {
         </div>
     }
     .into_any()
+}
+
+#[inline(never)]
+fn ws_disconnect_banner(app: AppState) -> AnyView {
+    dom::dyn_v_boxed(Box::new(move || {
+        let st = app.ws_state.get();
+        let last_live = app.ws_last_live_ms.get();
+        if st.is_live() || (matches!(st, WsConnState::Connecting) && last_live.is_none()) {
+            return dom::empty();
+        }
+        let is_auth = matches!(st, WsConnState::AuthPaused);
+        let is_alert = matches!(st, WsConnState::AuthPaused | WsConnState::Offline);
+        let cls = if is_alert {
+            "banner danger banner-flush ws-disconnect-banner"
+        } else {
+            "banner warn banner-flush ws-disconnect-banner"
+        };
+        let role = if is_alert { "alert" } else { "status" };
+        let age = format_staleness_age(last_live, js_sys::Date::now());
+        let detail = if is_auth {
+            "Live updates paused — sign in again to resume real-time telemetry.".to_string()
+        } else {
+            crate::api::sbuf!(st.label(), " · ", age)
+        };
+        let can_reauth = is_auth
+            && app
+                .auth
+                .get()
+                .can_lock_session(crate::api::get_token().is_some());
+        let cta = if can_reauth {
+            dom::btn("btn xs primary", "Sign in again", move || {
+                lock_or_logout(app)
+            })
+        } else {
+            dom::btn("btn xs primary", "Reconnect now", move || {
+                reconnect_events_ws(app)
+            })
+        };
+        dom::el_role(
+            cls,
+            role,
+            String::new(),
+            false,
+            vec![
+                dom::el(
+                    "flex wrap mw-0 g-6 ai-c",
+                    vec![
+                        dom::badge_icon(st.badge_tone(), st.label(), st.icon_kind()),
+                        dom::span_t("fs-12", detail),
+                    ],
+                ),
+                dom::el("flex g-6 shrink-0", vec![cta]),
+            ],
+        )
+    }))
 }
 
 #[inline(never)]
@@ -1937,7 +2134,10 @@ pub fn hydrate_shell(app: AppState) {
 
 #[cfg(test)]
 mod shell_sync_tests {
-    use super::{format_mib_preview, format_shell_sync_errors, route_matches_group};
+    use super::{
+        format_mib_preview, format_shell_sync_errors, format_staleness_age, parse_kib_limit,
+        route_matches_group, use_qbit_v2_limits,
+    };
     use crate::state::{LibraryTab, OpsTab, PipelineTab, RequestsTab, Route, SettingsTab};
 
     #[test]
@@ -1977,9 +2177,17 @@ mod shell_sync_tests {
             &Route::Ops(OpsTab::Guardian),
             &Route::Settings(SettingsTab::Setup)
         ));
-        assert!(route_matches_group(
+        assert!(!route_matches_group(
             &Route::Library(LibraryTab::Schedule),
             &Route::Overview
+        ));
+        assert!(route_matches_group(
+            &Route::Library(LibraryTab::Schedule),
+            &Route::Library(LibraryTab::Schedule)
+        ));
+        assert!(!route_matches_group(
+            &Route::Globe,
+            &Route::Pipeline(PipelineTab::Transfers)
         ));
         assert!(route_matches_group(
             &Route::Pipeline(PipelineTab::History),
@@ -2005,5 +2213,37 @@ mod shell_sync_tests {
         assert_eq!(format_mib_preview("0"), "Unlimited");
         assert_eq!(format_mib_preview("5120"), "5.00 MiB/s");
         assert_eq!(format_mib_preview("abc"), "Invalid");
+    }
+
+    #[test]
+    fn speed_limit_validation_and_backend_selection() {
+        assert_eq!(parse_kib_limit("", "DL Cap"), Ok(0));
+        assert_eq!(parse_kib_limit("0", "DL Cap"), Ok(0));
+        assert_eq!(parse_kib_limit("1024", "DL Cap"), Ok(1_048_576));
+        assert!(parse_kib_limit("abc", "DL Cap").is_err());
+        assert!(parse_kib_limit("-5", "DL Cap").is_err());
+        assert!(parse_kib_limit("1.5", "DL Cap").is_err());
+
+        assert!(use_qbit_v2_limits("qbittorrent", true));
+        assert!(use_qbit_v2_limits("", true));
+        assert!(!use_qbit_v2_limits("transmission", true));
+        assert!(!use_qbit_v2_limits("qbittorrent", false));
+
+        assert_eq!(
+            format_staleness_age(None, 10_000.0),
+            "Live stream unavailable"
+        );
+        assert_eq!(
+            format_staleness_age(Some(8_000.0), 10_000.0),
+            "Last live <5s ago"
+        );
+        assert_eq!(
+            format_staleness_age(Some(10_000.0), 42_000.0),
+            "Last live 32s ago"
+        );
+        assert_eq!(
+            format_staleness_age(Some(0.0), 180_000.0),
+            "Last live 3m ago"
+        );
     }
 }
