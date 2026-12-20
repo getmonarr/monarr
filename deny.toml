@@ -20,6 +20,7 @@ ignore = [
     { id = "RUSTSEC-2026-0429", reason = "Non-applicable to Monarr: affects infallible Vec::with_capacity(file.size()) on S_IFLNK inside ZipArchive::extract(); monarr-postprocess never calls extract(), rejects entry.size() > 4 MiB, and bounds reads with .take(MAX_SUBTITLE_BYTES + 1) (providers.rs:2161-2208). Tracked for zip >= 9.0.5 upgrade." },
     { id = "RUSTSEC-2026-0545", reason = "Non-applicable to Monarr: affects WinZip AES HMAC verification under the aes-crypto feature (by_name_decrypt); Cargo.toml:108 compiles zip with default-features = false, features = [\"deflate\"] only (aes-crypto compiled out). Tracked for zip >= 9.0.5 upgrade." },
     { id = "RUSTSEC-2026-0548", reason = "Non-applicable to Monarr: affects local-header vs central-directory filename mismatch in ZipStreamReader/read_zipfile_from_stream; monarr-postprocess uses ZipArchive::by_index solely in memory and never extracts using archive filenames. Tracked for zip >= 9.0.5 upgrade." },
+    { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15 unmaintained informational advisory (non-optional transitive dep of leptos 0.8.23 -> reactive_graph/tachys in monarr-ui); tracked for upstream Leptos migration." },
 ]
 
 [licenses]
@@ -37,7 +38,9 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
-exceptions = []
+exceptions = [
+    { allow = ["CC0-1.0"], crate = "base16@0.2.1" },
+]
 
 [licenses.private]
 ignore = false
