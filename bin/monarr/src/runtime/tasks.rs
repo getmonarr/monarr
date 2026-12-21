@@ -99,6 +99,30 @@ impl MonarrRuntime {
                     },
                 );
                 core_tasks.push(("library_storage", handle));
+
+                // This worker only checks already published replacements. It
+                // has no search or torrent detach step, even in cleanup-only mode.
+                let worker = Arc::clone(self);
+                let handle = scheduler.spawn_job(
+                    monarr_kernel::PeriodicJobSpec {
+                        name: "library_local_cleanup",
+                        module_id: Some(ModuleId::Guardian),
+                        cadence: std::time::Duration::from_secs(60),
+                        initial_delay: std::time::Duration::from_secs(30),
+                        jitter_pct: 10,
+                        admission: None,
+                        timeout: std::time::Duration::from_secs(900),
+                    },
+                    move || {
+                        let worker = Arc::clone(&worker);
+                        async move {
+                            if let Err(error) = Box::pin(worker.video_local_cleanup_tick()).await {
+                                warn!(%error, "replaced local file cleanup held");
+                            }
+                        }
+                    },
+                );
+                core_tasks.push(("library_local_cleanup", handle));
             }
             #[cfg(all(
                 feature = "guardian",

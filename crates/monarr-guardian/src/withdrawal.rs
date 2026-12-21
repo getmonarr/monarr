@@ -434,11 +434,16 @@ impl GuardianEngine {
         self.storage_mutation_allowed(policy.enabled)
     }
 
-    fn storage_mutation_allowed(&self, resolution_replacement: bool) -> bool {
+    /// Independent opt-in for previously superseded, proven local imports.
+    /// This grants no authority over active files, torrents or general pruning.
+    pub fn replaced_local_cleanup_allowed(&self, policy: &StoragePolicy) -> bool {
+        policy.cleanup_replaced && self.storage_mutation_allowed(true)
+    }
+
+    fn storage_mutation_allowed(&self, reviewed_opt_in: bool) -> bool {
         let c = self.config();
         !c.dry_run
-            && (!c.general_cleanup_locked()
-                || (resolution_replacement && c.effective_withdrawal_repair()))
+            && (!c.general_cleanup_locked() || (reviewed_opt_in && c.effective_withdrawal_repair()))
             && c.enforce_hnr
             && c.automation_enabled
             && !self.mutation_policy().lock_runtime_mutations
@@ -463,7 +468,10 @@ impl GuardianEngine {
         let d = client.inspect_transfer(hash).await?;
         self.set_rule_set(self.store().load_rule_set().await?);
         let statuses = self.storage_seed_status(&d, policy);
-        if d.info.info_hash != hash
+        // Standalone cleanup preserves active seeds even when the separately
+        // reviewed resolution policy would otherwise permit retirement.
+        if (policy.cleanup_replaced && d.info.state == monarr_core::TransferState::Seeding)
+            || d.info.info_hash != hash
             || d.info.instance_id != client.instance_id()
             || d.verified_seed_routes().is_none()
             || d.info.tracker_domain.as_deref().is_none_or(str::is_empty)

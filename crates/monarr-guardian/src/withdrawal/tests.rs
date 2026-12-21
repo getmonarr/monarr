@@ -71,7 +71,7 @@ struct ClientState {
     torrent: Value,
     seeders: Arc<AtomicUsize>,
     deletes: Arc<Mutex<Vec<String>>>,
-    alias: Option<std::path::PathBuf>,
+    alias: Arc<Mutex<Option<std::path::PathBuf>>>,
 }
 
 fn trackers(storage: bool, seeders: usize) -> Value {
@@ -88,7 +88,7 @@ fn files() -> Value {
 async fn info(State(s): State<ClientState>, uri: Uri) -> Json<Value> {
     let mut row = s.torrent;
     if !s.deletes.lock().unwrap().is_empty() {
-        let Some(alias) = s.alias else {
+        let Some(alias) = s.alias.lock().unwrap().clone() else {
             return Json(json!([]));
         };
         row["hash"] = json!("d".repeat(40));
@@ -148,6 +148,7 @@ async fn exercise(scenario: Scenario) -> Result<()> {
         )
     );
     let seeders = Arc::new(AtomicUsize::new(if permanent { 7 } else { 6 }));
+    let alias = Arc::new(Mutex::new(alias));
     let server_state = ClientState {
         seeders: seeders.clone(),
         torrent: json!({
@@ -158,7 +159,7 @@ async fn exercise(scenario: Scenario) -> Result<()> {
             "tracker":if storage {"https://tracker.example/announce"} else {""},"has_tracker_error":!storage
         }),
         deletes: deletes.clone(),
-        alias,
+        alias: alias.clone(),
     };
     let app = Router::new()
         .route("/api/v2/auth/login", post(|| async { "Ok." }))
@@ -260,7 +261,13 @@ async fn exercise(scenario: Scenario) -> Result<()> {
         if permanent {
             let cfg = g.config();
             assert!(cfg.general_cleanup_locked() && !cfg.effective_auto_prune());
-            assert!(!g.storage_recycling_allowed(&StoragePolicy::default()));
+            let local_only = StoragePolicy {
+                cleanup_replaced: true,
+                ..Default::default()
+            };
+            assert!(!g.storage_recycling_allowed(&local_only));
+            assert!(g.replaced_local_cleanup_allowed(&local_only));
+            assert!(!g.replaced_local_cleanup_allowed(&policy));
             for change in [
                 (|c: &mut GuardianConfig| c.lock_dry_run = true) as fn(&mut GuardianConfig),
                 |c| c.dry_run = true,
@@ -273,8 +280,15 @@ async fn exercise(scenario: Scenario) -> Result<()> {
                 change(&mut gated);
                 g.update_config(gated);
                 assert!(!g.storage_recycling_allowed(&policy));
+                assert!(!g.replaced_local_cleanup_allowed(&local_only));
             }
             g.update_config(cfg);
+            let mutations = g.mutation_policy();
+            let mut locked = mutations.clone();
+            locked.lock_runtime_mutations = true;
+            g.set_mutation_policy(locked);
+            assert!(!g.replaced_local_cleanup_allowed(&local_only));
+            g.set_mutation_policy(mutations);
             assert!(g.storage_recycling_allowed(&policy));
         }
         db.set_kv(STORAGE_POLICY_KEY, &json!(policy)).await?;
@@ -383,6 +397,21 @@ esac
                 assert_eq!(StorageEngine::inspect_file(&library)?, identity);
                 assert_eq!(StorageEngine::inspect_file(seed)?, identity);
                 seeders.store(7, Ordering::SeqCst);
+                // Even with enough peers and all tracker goals met, the
+                // combined policy cannot detach a currently seeding file.
+                let combined = StoragePolicy {
+                    cleanup_replaced: true,
+                    ..policy.clone()
+                };
+                db.set_kv(STORAGE_POLICY_KEY, &json!(combined)).await?;
+                assert!(matches!(
+                    g.recycle_for_resolution(&combined, &hash, "old", "new", &probe)
+                        .await,
+                    Err(MonarrError::Policy(_))
+                ));
+                assert!(deletes.lock().unwrap().is_empty());
+                assert_eq!(StorageEngine::inspect_file(seed)?, identity);
+                db.set_kv(STORAGE_POLICY_KEY, &json!(policy)).await?;
             }
             let result = g
                 .recycle_for_resolution(&policy, &hash, "old", "new", &probe)
@@ -480,7 +509,7 @@ esac
         let active = db.list_media_files(Some("movie".into())).await?;
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].id, "new");
-        standalone(&g, &base, &probe, &policy, original_px).await?;
+        standalone(&g, &base, &probe, &policy, original_px, &alias).await?;
         assert_eq!(deletes.lock().unwrap().len(), 1);
         server.abort();
         return Ok(());
@@ -767,6 +796,7 @@ async fn standalone(
     probe: &Path,
     policy: &StoragePolicy,
     original_px: u32,
+    client_alias: &Mutex<Option<std::path::PathBuf>>,
 ) -> Result<()> {
     let g = g.clone().with_playback_hold(Arc::new(|| false));
     let db = &g.db;
@@ -811,6 +841,20 @@ async fn standalone(
         })
         .await?;
     }
+    // A matching active pair without a hash cannot prove local origin.
+    assert!(!g.local_pair_eligible("local-old", "local-new").await?);
+    assert!(
+        !g.recycle_local_resolution(policy, "local-old", "local-new", probe)
+            .await?
+    );
+    assert_eq!(fs::read(root.join("old.mkv"))?, b"old");
+    db.with_conn(|c| {
+        c.execute_batch("INSERT INTO import_effects(media_file_id,catalog_item_id,kind,revision,imported_at,state)
+            SELECT m.id,m.catalog_item_id,'movie',r.sha256,m.imported_at,'done'
+            FROM media_files m JOIN media_file_revisions r ON r.media_file_id=m.id WHERE m.id='local-old';").unwrap();
+        Ok(())
+    }).await?;
+    assert!(g.local_pair_eligible("local-old", "local-new").await?);
     let alias = base.join("alias");
     fs::hard_link(root.join("old.mkv"), &alias)?;
     assert!(!g.local_pair_eligible("local-old", "local-new").await?);
@@ -908,26 +952,91 @@ async fn standalone(
         !g.reclaim_replaced_local(policy, "prior", "local-new", probe)
             .await?
     );
-    if policy.permanent_delete {
-        // The withdrawal-repair exception is scoped to resolution replacements.
-        let both = StoragePolicy {
-            cleanup_replaced: true,
-            ..policy.clone()
-        };
-        db.set_kv(STORAGE_POLICY_KEY, &json!(both)).await?;
-        assert!(g.storage_recycling_allowed(&both));
-        assert!(
-            !g.reclaim_replaced_local(&both, "prior", "local-new", probe)
-                .await?
-        );
-        assert_eq!(fs::read(&path)?, b"prior");
-        return Ok(());
-    }
+    // Exercise both the combined production policy and cleanup without a
+    // resolution search. Withdrawal mode never grants permission by itself.
     let cleanup = StoragePolicy {
         cleanup_replaced: true,
-        ..StoragePolicy::default()
+        ..if policy.permanent_delete {
+            policy.clone()
+        } else {
+            StoragePolicy::default()
+        }
     };
+    assert!(g.replaced_local_cleanup_allowed(&cleanup));
+    assert!(
+        !g.reclaim_replaced_local(&cleanup, "prior", "local-new", probe)
+            .await?
+    );
     db.set_kv(STORAGE_POLICY_KEY, &json!(cleanup)).await?;
+    if policy.permanent_delete {
+        // Notification delivery may be disabled on successful imports.
+        // Only known terminal reasons satisfy the publication checks.
+        for (reason, eligible) in [("unknown", false), ("email_disabled", true)] {
+            db.with_conn(move |c| {
+                c.execute("UPDATE import_effects SET state='suppressed',reason=?1 WHERE media_file_id='prior'", [reason]).unwrap();
+                c.execute("UPDATE import_effects SET state='suppressed',reason='no_matching_channel' WHERE media_file_id='local-new'", []).unwrap();
+                Ok(())
+            }).await?;
+            assert_eq!(
+                g.replaced_local_eligible("prior", "local-new").await?,
+                eligible
+            );
+        }
+    }
+    let playing = g.clone().with_playback_hold(Arc::new(|| true));
+    assert!(
+        !playing
+            .reclaim_replaced_local(&cleanup, "prior", "local-new", probe)
+            .await?
+    );
+    // A transfer reference disqualifies a standalone original even when it
+    // currently has a single link and no client is reporting that transfer.
+    db.with_conn(|c| {
+        c.execute(
+            "UPDATE media_files SET source_info_hash=?1 WHERE id='prior'",
+            ["a".repeat(40)],
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await?;
+    assert!(
+        !g.reclaim_replaced_local(&cleanup, "prior", "local-new", probe)
+            .await?
+    );
+    db.with_conn(|c| {
+        c.execute_batch(
+            "UPDATE media_files SET source_info_hash=NULL WHERE id='prior';
+            UPDATE import_effects SET hardlinked=1 WHERE media_file_id='prior';",
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await?;
+    assert!(!g.replaced_local_eligible("prior", "local-new").await?);
+    db.with_conn(|c| {
+        c.execute(
+            "UPDATE import_effects SET hardlinked=0 WHERE media_file_id='prior'",
+            [],
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await?;
+    // A different hash via a symlink can be visible only in the live client.
+    let other_mount = base.join("local-client");
+    fs::create_dir(&other_mount)?;
+    std::os::unix::fs::symlink(&path, other_mount.join("old.mkv"))?;
+    *client_alias.lock().unwrap() = Some(other_mount.clone());
+    assert!(g.replaced_local_eligible("prior", "local-new").await?);
+    assert!(matches!(
+        g.reclaim_replaced_local(&cleanup, "prior", "local-new", probe)
+            .await,
+        Err(MonarrError::Policy(_))
+    ));
+    assert_eq!(fs::read(other_mount.join("old.mkv"))?, b"prior");
+    *client_alias.lock().unwrap() = None;
+    fs::remove_file(other_mount.join("old.mkv"))?;
     fs::hard_link(&path, &alias)?;
     assert!(
         !g.reclaim_replaced_local(&cleanup, "prior", "local-new", probe)
@@ -971,6 +1080,13 @@ async fn standalone(
             .await?
     );
     assert!(!path.exists());
+    let reclaimed: u64 = db.with_conn(|c| {
+        c.query_row("SELECT json_extract(value_json,'$.freed_bytes') FROM kv_settings
+          WHERE key LIKE 'library.storage.obsolete.v1.%' AND json_extract(value_json,'$.old')='prior'
+            AND json_extract(value_json,'$.state')='reclaimed'", [], |r| r.get(0))
+            .map_err(|e| MonarrError::Database(e.to_string()))
+    }).await?;
+    assert_eq!(reclaimed, id.size_bytes);
     assert_eq!(fs::read(root.join("new.mkv"))?, b"new");
     assert!(
         !g.reclaim_replaced_local(&cleanup, "prior", "local-new", probe)

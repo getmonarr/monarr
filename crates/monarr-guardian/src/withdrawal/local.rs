@@ -48,9 +48,9 @@ fn languages(raw: &str) -> Option<std::collections::HashSet<Language>> {
         .collect()
 }
 
-// A staged resolution replacement is checked against the active pair from
-// this operation. A previously superseded file instead requires both import
-// receipts and a separately recorded upgrade.
+// Every local original requires its own import receipt. A previously
+// superseded file also requires a later, recorded upgrade. Disabled or
+// unrouted notifications are terminal delivery outcomes for a published file.
 #[derive(Clone, Copy, PartialEq)]
 enum Original {
     Active,
@@ -79,14 +79,16 @@ async fn lookup(
          JOIN media_file_details j ON j.media_file_id=k.id AND j.node_ids_json=d.node_ids_json
          LEFT JOIN catalog_nodes n ON n.catalog_item_id=c.id AND n.id=json_extract(d.node_ids_json,'$[0]')
          WHERE f.id=?1 AND f.id<>k.id AND f.superseded=?3 AND k.superseded=0
+           AND EXISTS (SELECT 1 FROM import_effects o WHERE o.media_file_id=f.id
+              AND o.catalog_item_id=c.id AND o.kind=c.kind AND o.imported_at=f.imported_at
+              AND o.revision=r.sha256 AND o.hardlinked=0
+              AND (o.state='done' OR (o.state='suppressed' AND o.reason IN ('email_disabled','no_matching_channel'))))
            AND (?4=0 OR (
              julianday(k.imported_at)>julianday(f.imported_at)
-             AND EXISTS (SELECT 1 FROM import_effects o WHERE o.media_file_id=f.id
-                AND o.catalog_item_id=c.id AND o.kind=c.kind AND o.imported_at=f.imported_at
-                AND o.revision=r.sha256 AND o.hardlinked=0 AND o.state='done')
              AND EXISTS (SELECT 1 FROM import_effects u WHERE u.media_file_id=k.id
                 AND u.catalog_item_id=c.id AND u.kind=c.kind AND u.imported_at=k.imported_at
-                AND u.revision=s.sha256 AND u.is_upgrade=1 AND u.state='done')
+                AND u.revision=s.sha256 AND u.is_upgrade=1
+                AND (u.state='done' OR (u.state='suppressed' AND u.reason IN ('email_disabled','no_matching_channel'))))
            ))
            AND NOT EXISTS (SELECT 1 FROM transfer_file_bindings WHERE relative_path=f.path)
            AND NOT EXISTS (SELECT 1 FROM inode_index i WHERE i.dev=f.dev AND i.ino=f.ino
@@ -251,7 +253,9 @@ impl GuardianEngine {
             "permanent_delete":policy.permanent_delete,"freed_bytes":if state=="deleted" {identity.size_bytes} else {0},
             "destination":dest,"identity":identity,"at":Utc::now()})
         };
-        self.transfers.verify_unseeded_payload(&identity).await?;
+        self.transfers
+            .verify_unseeded_payload_at(&identity, &a.path)
+            .await?;
         self.check_storage_authority(&gate, p.kind, policy).await?;
         self.db.ensure_catalog_acquisition_allowed(&p.item).await?;
         if self.transfers.qbit_backends().await.is_empty()
@@ -279,7 +283,9 @@ impl GuardianEngine {
                 return Ok("recycled");
             }
             self.db.set_kv(&key, &receipt("delete_pending")).await?;
-            self.transfers.verify_unseeded_payload(&identity).await?;
+            self.transfers
+                .verify_unseeded_staged_payload(&identity, &dest, &a.path)
+                .await?;
             self.db.ensure_catalog_acquisition_allowed(&p.item).await?;
             if self.transfers.qbit_backends().await.is_empty()
                 || lookup(&self.db, old, new, Original::Staged).await?.as_ref() != Some(&p)
@@ -332,8 +338,7 @@ impl GuardianEngine {
     ) -> Result<bool> {
         let _lock = self.audit_lock.lock().await;
         let permitted = || {
-            policy.cleanup_replaced
-                && self.storage_mutation_allowed(false)
+            self.replaced_local_cleanup_allowed(policy)
                 && self.playback_hold().is_some_and(|playing| !playing())
         };
         if !permitted()
@@ -405,7 +410,10 @@ impl GuardianEngine {
         {
             return Ok(false);
         }
-        self.transfers.verify_unseeded_payload(&identity).await?;
+        self.transfers
+            .verify_unseeded_payload_at(&identity, &a.path)
+            .await?;
+        let _commit = self.lock_storage_policy().await;
         gate.check_write_authority("library_storage", Some(p.kind))
             .await?;
         self.db.ensure_catalog_acquisition_allowed(&p.item).await?;
@@ -425,7 +433,8 @@ impl GuardianEngine {
         }
         let receipt = |state: &str| {
             json!({"state":state,"old":old,"replacement":new,
-            "identity":identity,"at":Utc::now()})
+            "identity":identity,"freed_bytes":if state=="reclaimed" {identity.size_bytes} else {0},
+            "at":Utc::now()})
         };
         self.db.set_kv(&key, &receipt("pending")).await?;
         rb.check_current(&b)?;

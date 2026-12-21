@@ -123,6 +123,90 @@ fn local_path(backend: &dyn TransferBackend, remote: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// qBittorrent lists planned file names before creating their directories.
+/// ENOENT is meaningful only *beneath* an accessible, disjoint download
+/// root on the library device. Never follow symlinks, including dangling ones.
+#[cfg(unix)]
+fn missing_planned_file(
+    transfer: &ScopedTransfer,
+    file: &monarr_core::TransferFile,
+    path: &Path,
+    local: &(PathBuf, PathBuf),
+    dev: u64,
+) -> bool {
+    use monarr_core::{TransferBackendKind, TransferState};
+    use rustix::fs::{fstat, openat, Mode, OFlags, CWD};
+    use rustix::io::Errno;
+    let row = &transfer.info;
+    let root = &row.save_path;
+    if row.backend != TransferBackendKind::Qbittorrent
+        || transfer.backend.kind() != row.backend
+        || !matches!(
+            (row.state, row.client_state.as_deref()),
+            (TransferState::Queued, Some("queuedDL"))
+                | (
+                    TransferState::Downloading,
+                    Some("stalledDL" | "downloading")
+                )
+        )
+        || row.completed_at.is_some()
+        || row.seed_time_secs != 0
+        || row.super_seeding == Some(true)
+        || row.has_metadata == Some(false)
+        || row.download_path.is_some()
+        || !(0.0..1.0).contains(&row.progress)
+        || row
+            .amount_left
+            .is_none_or(|left| left == 0 || left > row.total_bytes)
+        || file.size_bytes == 0
+        || file.progress != 0.0
+        || file.verified_bytes != 0
+        || path.as_os_str() != file.path.as_os_str()
+        || !root.is_absolute()
+        || local.0.starts_with(root)
+        || local.1.starts_with(root)
+        || !path.starts_with(root)
+        || path == root
+        || path.components().collect::<PathBuf>().as_os_str() != path.as_os_str()
+        || !matches!(transfer.backend.translate_remote_to_local(root), Ok(p) if p == *root)
+    {
+        return false;
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let Ok(mut dir) = openat(CWD, "/", flags, Mode::empty()) else {
+        return false;
+    };
+    // A missing component in the save root may mean a lost mount. Pin
+    // the full chain before treating ENOENT as an uncreated download.
+    for part in root.components().skip(1) {
+        let std::path::Component::Normal(name) = part else {
+            return false;
+        };
+        let Ok(next) = openat(&dir, name, flags, Mode::empty()) else {
+            return false;
+        };
+        dir = next;
+    }
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    for part in relative.components() {
+        let std::path::Component::Normal(name) = part else {
+            return false;
+        };
+        #[allow(clippy::unnecessary_cast)]
+        if !matches!(fstat(&dir), Ok(s) if s.st_dev as u64 == dev) {
+            return false;
+        }
+        match openat(&dir, name, flags, Mode::empty()) {
+            Ok(next) => dir = next,
+            Err(Errno::NOENT) => return true,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 type MountAndIds = (u64, Option<u32>, Option<u32>, Option<u32>);
 type QueuedFile = (
     PathBuf,
@@ -926,25 +1010,53 @@ impl TransferRouter {
         original: &TransferInfo,
         expected: &FileIdentity,
     ) -> Result<()> {
-        self.verify_absent_payload(Some(original), expected).await
+        self.verify_absent_payload(Some(original), expected, None)
+            .await
     }
 
     /// For independent catalog files, require a configured, reachable client
     /// fleet and a complete file inventory. No hash-based clearance is assumed.
     pub async fn verify_unseeded_payload(&self, expected: &FileIdentity) -> Result<()> {
-        if self.active_backends().await.is_empty() || expected.nlink != 1 {
-            return Err(MonarrError::Policy(
-                "Independent file ownership unverified".into(),
-            ));
-        }
-        self.verify_absent_payload(None, expected).await
+        self.verify_absent_payload(None, expected, None).await
+    }
+
+    /// Only a path-bound, independent local file can be cleared in the
+    /// presence of unrelated downloads that have yet to create a file.
+    pub async fn verify_unseeded_payload_at(
+        &self,
+        expected: &FileIdentity,
+        path: &Path,
+    ) -> Result<()> {
+        self.verify_unseeded_staged_payload(expected, path, path)
+            .await
+    }
+
+    /// Keep both names protected after a local file moves into recovery.
+    pub async fn verify_unseeded_staged_payload(
+        &self,
+        expected: &FileIdentity,
+        current: &Path,
+        original: &Path,
+    ) -> Result<()> {
+        self.verify_absent_payload(
+            None,
+            expected,
+            Some((current.to_owned(), original.to_owned())),
+        )
+        .await
     }
 
     async fn verify_absent_payload(
         &self,
         original: Option<&TransferInfo>,
         expected: &FileIdentity,
+        local: Option<(PathBuf, PathBuf)>,
     ) -> Result<()> {
+        if original.is_none() && (self.active_backends().await.is_empty() || expected.nlink != 1) {
+            return Err(MonarrError::Policy(
+                "Independent file ownership unverified".into(),
+            ));
+        }
         let rows = self.scoped_inventory(true).await?;
         let (dev, ino) = (expected.dev, expected.ino);
         let conflict = || MonarrError::Policy("withdrawn payload still in use or uncertain".into());
@@ -968,12 +1080,45 @@ impl TransferRouter {
         {
             return Err(conflict());
         }
+        let expected = expected.clone();
         tokio::task::spawn_blocking(move || {
+            if let Some((current, original)) = &local {
+                if expected.dev == 0
+                    || expected.size_bytes == 0
+                    || current.canonicalize()? != *current
+                    || !std::fs::symlink_metadata(current)?.is_file()
+                    || StorageEngine::inspect_file(current)? != expected
+                {
+                    return Err(conflict());
+                }
+                if current != original {
+                    let parent = original.parent().ok_or_else(conflict)?;
+                    if parent.canonicalize()? != parent
+                        || current.parent() != Some(parent.join(".monarr-recycle").as_path())
+                        || !matches!(std::fs::symlink_metadata(original), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        return Err(conflict());
+                    }
+                }
+            }
             for sibling in rows {
-                for file in sibling.info.files {
+                for file in &sibling.info.files {
                     let path = local_path(sibling.backend.as_ref(), &file.path)?;
                     // stat follows aliases, including a symlink in a parent directory.
-                    let id = StorageEngine::inspect_file(&path)?;
+                    let id = if let Some(names) = &local {
+                        if path == names.0 || path == names.1 {
+                            return Err(conflict());
+                        }
+                        match std::fs::metadata(&path) {
+                            Ok(meta) if meta.is_file() => file_identity_from_meta(&meta),
+                            #[cfg(unix)]
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                                && missing_planned_file(&sibling, file, &path, names, dev) => continue,
+                            _ => return Err(conflict()),
+                        }
+                    } else {
+                        StorageEngine::inspect_file(&path)?
+                    };
                     if id.ino == 0 || (id.dev, id.ino) == (dev, ino) {
                         return Err(conflict());
                     }
@@ -2370,6 +2515,125 @@ mod tests {
         detail.info.has_tracker_error = Some(false);
         detail.info.tracker_domain = Some("different.example".into());
         assert!(detail.verified_seed_routes().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn standalone_cleanup_distinguishes_uncreated_files_from_missing_payloads() -> Result<()>
+    {
+        use monarr_core::TransferState;
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let library = root.join("library");
+        let downloads = root.join("downloads");
+        std::fs::create_dir(&library)?;
+        std::fs::create_dir(&downloads)?;
+        let old = library.join("old.mkv");
+        std::fs::write(&old, b"keep")?;
+        let id = StorageEngine::inspect_file(&old)?;
+        let row = TransferInfo {
+            info_hash: "e".repeat(40),
+            backend: TransferBackendKind::Qbittorrent,
+            instance_id: "qb".into(),
+            client_state: Some("queuedDL".into()),
+            state: TransferState::Queued,
+            save_path: downloads.clone(),
+            total_bytes: 100,
+            amount_left: Some(100),
+            files: vec![TransferFile {
+                path: downloads.join("pack/other.mkv"),
+                size_bytes: 100,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        async fn router(row: TransferInfo) -> TransferRouter {
+            let r = TransferRouter::new(Default::default());
+            r.register_backend(Arc::new(RemovalClient {
+                row,
+                replaced: AtomicBool::new(false),
+                seeders: AtomicUsize::new(0),
+                acknowledged: AtomicBool::new(false),
+                after_remove: AfterRemove::Absent,
+                link_on_detach: None,
+            }))
+            .await;
+            r
+        }
+        let r = router(row.clone()).await;
+        r.verify_unseeded_payload_at(&id, &old).await?;
+        assert!(r.verify_unseeded_payload(&id).await.is_err());
+        assert!(r
+            .verify_detached_payload(&TransferInfo::default(), &id)
+            .await
+            .is_err());
+        let mut stalled = row.clone();
+        stalled.state = TransferState::Downloading;
+        stalled.client_state = Some("stalledDL".into());
+        stalled.progress = 0.2;
+        stalled.amount_left = Some(80);
+        router(stalled)
+            .await
+            .verify_unseeded_payload_at(&id, &old)
+            .await?;
+
+        for change in [
+            (|r: &mut TransferInfo| r.completed_at = Some(Utc::now())) as fn(&mut TransferInfo),
+            |r| r.seed_time_secs = 1,
+            |r| r.state = TransferState::Seeding,
+            |r| r.client_state = Some("stalledUP".into()),
+            |r| r.progress = 1.,
+            |r| r.amount_left = None,
+            |r| r.amount_left = Some(0),
+            |r| r.files[0].progress = f64::NAN,
+            |r| r.files[0].progress = 0.5,
+            |r| r.files[0].verified_bytes = 1,
+            |r| r.files[0].size_bytes = 0,
+            |r| r.files[0].path = r.save_path.join("../other.mkv"),
+            |r| r.files[0].path = r.save_path.join("pack/other.mkv/"),
+            |r| r.files[0].path = r.save_path.with_file_name("outside.mkv"),
+            |r| r.save_path = r.save_path.join("pack"),
+            |r| r.download_path = Some(r.save_path.join("partial")),
+        ] {
+            let mut held = row.clone();
+            change(&mut held);
+            assert!(router(held)
+                .await
+                .verify_unseeded_payload_at(&id, &old)
+                .await
+                .is_err());
+        }
+        symlink(&library, downloads.join("pack"))?;
+        assert!(r.verify_unseeded_payload_at(&id, &old).await.is_err());
+        std::fs::remove_file(downloads.join("pack"))?;
+        std::fs::create_dir(downloads.join("pack"))?;
+        let path = &row.files[0].path;
+        symlink(library.join("absent"), path)?;
+        assert!(r.verify_unseeded_payload_at(&id, &old).await.is_err());
+        std::fs::remove_file(path)?;
+        symlink(&old, path)?;
+        assert!(r.verify_unseeded_payload_at(&id, &old).await.is_err());
+        std::fs::remove_file(path)?;
+        std::fs::hard_link(&old, path)?;
+        assert!(r.verify_unseeded_payload_at(&id, &old).await.is_err());
+        std::fs::remove_file(path)?;
+        let recycle = library.join(".monarr-recycle");
+        std::fs::create_dir(&recycle)?;
+        let dest = recycle.join("token");
+        std::fs::rename(&old, &dest)?;
+        assert!(r.verify_unseeded_payload_at(&id, &old).await.is_err());
+        r.verify_unseeded_staged_payload(&id, &dest, &old).await?;
+        let mut bound = row;
+        bound.save_path = library;
+        bound.files[0].path = old.clone();
+        assert!(router(bound)
+            .await
+            .verify_unseeded_staged_payload(&id, &dest, &old)
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(dest)?, b"keep");
+        Ok(())
     }
 
     #[tokio::test]

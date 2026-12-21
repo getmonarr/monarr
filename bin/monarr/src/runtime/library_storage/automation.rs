@@ -69,6 +69,7 @@ impl Video {
         (self.superseded
             && self.counted
             && self.monitored
+            && !self.episode_reference
             && self.standalone
             && self.exact
             && self.edition.is_none()
@@ -105,6 +106,9 @@ impl Video {
                 "Check episode coverage or edition. No automatic removal.",
             );
         }
+        if self.episode_reference && self.hash.is_none() && self.replacement.is_some() {
+            return status("review", "The episode still points to this original. Keep it until the replacement is linked and verified.");
+        }
         if self.superseded {
             if self.hash.is_some() && seeds.is_empty() {
                 return status(
@@ -122,7 +126,13 @@ impl Video {
                 let Some(new) = self.cleanup_target() else {
                     return status("review", "No unique active replacement for this original.");
                 };
-                if !recycling_available || guardian.config().general_cleanup_locked() {
+                if !policy.cleanup_replaced {
+                    return status(
+                        "review",
+                        "Cleanup of previously replaced local files is off.",
+                    );
+                }
+                if !recycling_available {
                     return status(
                         "review",
                         "Cleanup blocked by Guardian, client access or automation settings.",
@@ -161,6 +171,13 @@ impl Video {
             .find_map(|s| s.storage_hold(policy.permanent_delete))
         {
             return status("waiting", reason);
+        }
+        if self.replacement.is_some() && policy.cleanup_replaced && seeds.iter().any(|s| s.seeding)
+        {
+            return status(
+                "waiting",
+                "The original is still seeding. Local cleanup never stops an active seed.",
+            );
         }
         if !recycling_available {
             return status("review", "Automation unavailable. Check client access, Guardian and media automation settings.");
@@ -257,11 +274,12 @@ impl MonarrRuntime {
             SeedInventory::default()
         };
         let guardian_ready = self.guardian.storage_recycling_allowed(&policy);
-        if policy.cleanup_replaced && self.guardian.config().general_cleanup_locked() {
-            warnings.push("Guardian blocks separate cleanup of previously replaced local files.");
+        let local_ready = self.guardian.replaced_local_cleanup_allowed(&policy);
+        if policy.cleanup_replaced && !local_ready {
+            warnings.push("Guardian paused local cleanup. Check automation, dry run, withdrawal safeguards and hit-and-run enforcement.");
         }
-        if !guardian_ready {
-            warnings.push("Removal is blocked by Guardian settings. Check dry run, automation, withdrawal safeguards and hit-and-run enforcement.");
+        if policy.enabled && !guardian_ready {
+            warnings.push("Guardian paused resolution changes. Check automation, dry run, withdrawal safeguards and hit-and-run enforcement.");
         }
         let cfg = self.config.read().await.clone();
         if cfg.general.lock_runtime_mutations {
@@ -303,7 +321,7 @@ impl MonarrRuntime {
             }
         }
         let target = policy.target_resolution;
-        let videos = self.video_inventory(true, target).await?;
+        let videos = self.video_inventory(Inventory::Full, target).await?;
         let mut files = Vec::with_capacity(videos.len());
         let mut library = 0u64;
         let mut potential = 0u64;
@@ -332,7 +350,12 @@ impl MonarrRuntime {
             .collect();
         for f in &videos {
             let seeds = f.seeds(&inventory);
-            let available = guardian_ready
+            let permitted = if f.superseded && f.hash.is_none() {
+                local_ready
+            } else {
+                guardian_ready
+            };
+            let available = permitted
                 && verified_clients > 0
                 && (f.hash.is_none() || verified_clients == 1)
                 && f.in_scope(&cfg);
@@ -390,6 +413,7 @@ impl MonarrRuntime {
         }
         let mut report = json!({"library_bytes":library,"potential_bytes":potential,
             "ready_bytes":ready,"cleanup_ready_bytes":cleanup_ready,"waiting_bytes":waiting,"awaiting_bytes":awaiting,
+            "local_cleanup_allowed":local_ready && verified_clients > 0 && !cfg.general.lock_runtime_mutations,
             "policy":policy,"off_target_count":off_target_count,"trackers":trackers,"seeds":inventory.all(),"warnings":warnings});
         report["files"] = Value::Array(files);
         if let Some(change) = change {
@@ -436,11 +460,87 @@ impl MonarrRuntime {
         Ok(report)
     }
 
-    /// Keep each pass small. Independent cursors prevent a rare or permanently
-    /// protected release from starving later entries. A search is never a delete.
+    /// Poll published replacements independently from resolution searches.
+    /// Held rows must not consume a whole pass. Bound both cheap reviews and
+    /// the expensive full-file checks, resuming at the next candidate.
+    pub(in crate::runtime) async fn video_local_cleanup_tick(&self) -> Result<()> {
+        let policy = StoragePolicy::load(&self.db).await?;
+        if !self.guardian.replaced_local_cleanup_allowed(&policy)
+            || self.core_cancel.is_cancelled()
+            || self.guardian.playback_hold().is_none_or(|check| check())
+        {
+            return Ok(());
+        }
+        self.gate(ModuleId::Guardian)?;
+        self.gate(ModuleId::BtExternal)?;
+        self.ensure_mutations_allowed("library_storage").await?;
+        if self.transfers.qbit_backends().await.is_empty() {
+            return Ok(());
+        }
+        let videos = self
+            .video_inventory(Inventory::Replaced, policy.target_resolution)
+            .await?;
+        let cfg = self.config.read().await;
+        let cleanup: Vec<_> = videos
+            .iter()
+            .filter(|f| f.in_scope(&cfg))
+            .filter_map(|f| f.cleanup_target().map(|new| (f, new)))
+            .collect();
+        drop(cfg);
+        if cleanup.is_empty() {
+            return Ok(());
+        }
+        let key = "library.storage.cleanup.cursor";
+        let start = self.storage_offset(key, cleanup.len()).await?;
+        let mut inventory = None;
+        let mut attempts = 0;
+        for (n, &(f, new)) in cleanup
+            .iter()
+            .cycle()
+            .skip(start)
+            .take(cleanup.len().min(32))
+            .enumerate()
+        {
+            if self.core_cancel.is_cancelled()
+                || self.guardian.playback_hold().is_none_or(|check| check())
+            {
+                break;
+            }
+            let next = (start + n + 1) % cleanup.len();
+            if !self.guardian.replaced_local_eligible(&f.id, new).await? {
+                if n + 1 == 32 && cleanup.len() > 32 {
+                    self.db.set_kv(key, &json!(next)).await?;
+                }
+                continue;
+            }
+            let seeds = match &inventory {
+                Some(s) => s,
+                None => inventory.insert(self.guardian.storage_seed_inventory(&policy).await?),
+            };
+            self.db.set_kv(key, &json!(next)).await?;
+            if !f.seeds(seeds).is_empty() {
+                continue;
+            }
+            self.ensure_mutations_allowed_for_kind(f.kind, "library_storage_cleanup")
+                .await?;
+            let bin = self.config.read().await.media.ffprobe_bin.clone();
+            attempts += 1;
+            if self
+                .guardian
+                .reclaim_replaced_local(&policy, &f.id, new, Path::new(&bin))
+                .await?
+                || attempts == 2
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolution searches retain their original cadence and opt-in.
     pub(in crate::runtime) async fn video_storage_tick(&self) -> Result<()> {
         let policy = StoragePolicy::load(&self.db).await?;
-        if (!policy.enabled && !policy.cleanup_replaced) || self.core_cancel.is_cancelled() {
+        if !policy.enabled || self.core_cancel.is_cancelled() {
             return Ok(());
         }
         self.gate(ModuleId::Guardian)?;
@@ -451,26 +551,13 @@ impl MonarrRuntime {
             return Ok(());
         }
         let target = policy.target_resolution;
-        let videos = self.video_inventory(true, target).await?;
+        let videos = self.video_inventory(Inventory::Full, target).await?;
         let cfg = self.config.read().await;
-        let cleanup: Vec<_> = videos
-            .iter()
-            .filter_map(|f| {
-                if policy.cleanup_replaced
-                    && !self.guardian.config().general_cleanup_locked()
-                    && f.in_scope(&cfg)
-                {
-                    f.cleanup_target().map(|new| (f, new))
-                } else {
-                    None
-                }
-            })
-            .collect();
         let candidates: Vec<_> = videos
             .iter()
             .filter(|f| {
-                policy.enabled
-                    && (!f.superseded || f.hash.is_some())
+                (!f.superseded || f.hash.is_some())
+                    && !(f.episode_reference && f.hash.is_none() && f.replacement.is_some())
                     && f.candidate(target)
                     && f.monitored
                     && f.in_scope(&cfg)
@@ -479,50 +566,48 @@ impl MonarrRuntime {
             })
             .collect();
         drop(cfg);
-        if candidates.is_empty() && cleanup.is_empty() {
+        if candidates.is_empty() {
             return Ok(());
         }
         // Avoid acquiring a second copy while the first is protected or owed
         // to a tracker. Repeat the live checks independently before any move.
         let inventory = self.guardian.storage_seed_inventory(&policy).await?;
-        if !cleanup.is_empty() {
-            let key = "library.storage.cleanup.cursor";
-            let index = self.storage_offset(key, cleanup.len()).await?;
-            let (f, new) = cleanup[index];
-            self.db.set_kv(key, &json!(index + 1)).await?;
-            if f.seeds(&inventory).is_empty() && !self.core_cancel.is_cancelled() {
-                self.ensure_mutations_allowed_for_kind(f.kind, "library_storage_cleanup")
-                    .await?;
-                let bin = self.config.read().await.media.ffprobe_bin.clone();
-                self.guardian
-                    .reclaim_replaced_local(&policy, &f.id, new, Path::new(&bin))
-                    .await?;
-            }
-        }
-        if !policy.enabled {
-            return Ok(());
-        }
         let candidates: Vec<_> = candidates
             .into_iter()
             .filter(|f| {
                 let seeds = f.seeds(&inventory);
                 f.owns_seeds(&seeds)
+                    && !(policy.cleanup_replaced
+                        && f.replacement.is_some()
+                        && seeds.iter().any(|s| s.seeding))
                     && seeds
                         .iter()
                         .all(|s| s.storage_hold(policy.permanent_delete).is_none())
             })
             .collect();
-        if candidates.iter().any(|f| f.replacement.is_some()) {
+        let paired: Vec<_> = candidates
+            .iter()
+            .filter_map(|f| f.replacement.as_deref().map(|new| (*f, new)))
+            .collect();
+        if !paired.is_empty() {
             let cursor = "library.storage.recycle.cursor";
-            let start = self.storage_offset(cursor, candidates.len()).await?;
-            for (n, f) in candidates
+            let start = self.storage_offset(cursor, paired.len()).await?;
+            for (n, &(f, new)) in paired
                 .iter()
                 .cycle()
                 .skip(start)
-                .take(candidates.len())
+                .take(paired.len().min(32))
                 .enumerate()
             {
-                let Some(new) = &f.replacement else { continue };
+                if self.core_cancel.is_cancelled() {
+                    return Ok(());
+                }
+                if f.hash.is_none() && !self.guardian.local_pair_eligible(&f.id, new).await? {
+                    if n + 1 == 32 && paired.len() > 32 {
+                        self.db.set_kv(cursor, &json!(start + n + 1)).await?;
+                    }
+                    continue;
+                }
                 self.ensure_mutations_allowed_for_kind(f.kind, "library_storage_recycle")
                     .await?;
                 self.db.set_kv(cursor, &json!(start + n + 1)).await?;

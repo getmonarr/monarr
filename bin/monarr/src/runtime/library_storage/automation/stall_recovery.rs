@@ -93,7 +93,9 @@ impl MonarrRuntime {
         if policy.enabled {
             // Reuse the storage worker's original-file protections. No
             // permission to detach or recycle is required or implied here.
-            let originals = self.video_inventory(true, policy.target_resolution).await?;
+            let originals = self
+                .video_inventory(super::Inventory::Full, policy.target_resolution)
+                .await?;
             let clients = self.transfers.qbit_backends().await.len();
             let inventory = self.guardian.storage_seed_inventory(&policy).await?;
             let cfg = self.config.read().await;

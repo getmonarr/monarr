@@ -31,6 +31,7 @@ struct Video {
     // Exact active successor, independent of the optional resolution search feature.
     successor: Option<String>,
     standalone: bool,
+    episode_reference: bool,
     duplicate: bool,
     replacement: Option<String>,
     counted: bool,
@@ -105,6 +106,7 @@ impl Video {
             superseded: row.get(19)?,
             successor: None,
             standalone: false,
+            episode_reference: row.get(20)?,
             duplicate: false,
             replacement: None,
             counted: true,
@@ -164,13 +166,30 @@ fn group(files: &mut [Video], target: StorageResolution) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Inventory {
+    Summary,
+    #[cfg(feature = "guardian")]
+    Full,
+    #[cfg(feature = "guardian")]
+    Replaced,
+}
+
 async fn inventory(
     db: &Database,
     tv: bool,
     movies: bool,
-    include_retired: bool,
+    scope: Inventory,
     target: StorageResolution,
 ) -> Result<Vec<Video>> {
+    let include_retired = scope != Inventory::Summary;
+    // Select whole titles so that competing local versions remain visible.
+    // This is only an inexpensive filter for the frequent local pass. Guardian
+    // proves the exact import, new publication and ownership before deletion.
+    #[cfg(feature = "guardian")]
+    let local_only = scope == Inventory::Replaced;
+    #[cfg(not(feature = "guardian"))]
+    let local_only = false;
     let mut files = db.with_conn_background(move |conn| {
         let mut stmt = conn.prepare_cached(
             "SELECT f.id,c.id,c.title,f.path,c.kind,
@@ -181,7 +200,11 @@ async fn inventory(
              (d.media_file_id IS NULL OR d.node_ids_json='[]'),f.size_bytes,f.dev,f.ino,f.source_info_hash,
              CAST(max(0,julianday('now')-julianday(f.imported_at)) AS INTEGER),
              (c.monitored=1 AND c.status NOT IN ('unmonitored','retired') AND coalesce(n.monitored,1)=1),
-             f.superseded
+             f.superseded,
+             CASE WHEN json_valid(n.domain_meta_json) THEN
+               coalesce(json_extract(n.domain_meta_json,'$.episode_file_id')=f.id,0)
+               OR coalesce(json_extract(n.domain_meta_json,'$.dated_tv_file_id')=f.id,0)
+             ELSE 0 END
              FROM catalog_items c JOIN media_files f ON c.id=f.catalog_item_id
              LEFT JOIN media_file_details d ON d.media_file_id=f.id
              LEFT JOIN catalog_nodes n ON n.catalog_item_id=c.id AND c.kind='tv'
@@ -189,11 +212,15 @@ async fn inventory(
                   THEN CASE WHEN json_type(d.node_ids_json)='array' AND json_array_length(d.node_ids_json)=1
                     AND json_type(d.node_ids_json,'$[0]')='text' THEN json_extract(d.node_ids_json,'$[0]') END END
              WHERE ((?1 AND c.kind='tv') OR (?2 AND c.kind='movie')) AND NOT monarr_restricted_kind(c.kind)
+               AND (NOT ?4 OR c.id IN (
+                    SELECT o.catalog_item_id FROM media_files o
+                    JOIN import_effects v ON v.media_file_id=o.id
+                    WHERE o.superseded=1 AND o.source_info_hash IS NULL AND v.hardlinked=0))
                AND (?3 OR f.superseded=0 OR (f.superseded=1 AND f.source_info_hash IS NOT NULL
                     AND EXISTS (SELECT 1 FROM transfer_bindings b WHERE b.info_hash=f.source_info_hash
                                  AND b.catalog_item_id=c.id AND b.state='seeding')))
              ORDER BY c.id,f.superseded,f.id").map_err(db_err)?;
-        let rows = stmt.query_map(params![tv,movies,include_retired], Video::from_row).map_err(db_err)?;
+        let rows = stmt.query_map(params![tv,movies,include_retired,local_only], Video::from_row).map_err(db_err)?;
         rows.filter_map(|row| match row {
             Ok(f) if monarr_core::is_restricted_catalog_path(Path::new(&f.path)) => None,
             other => Some(other.map_err(db_err))
@@ -275,7 +302,7 @@ fn summary(files: &[Video], target: StorageResolution) -> Value {
 impl MonarrRuntime {
     async fn video_inventory(
         &self,
-        include_retired: bool,
+        scope: Inventory,
         target: StorageResolution,
     ) -> Result<Vec<Video>> {
         self.gate_media_kind(None)?;
@@ -283,7 +310,7 @@ impl MonarrRuntime {
             &self.db,
             self.registry.is_enabled_sync(ModuleId::MediaTv),
             self.registry.is_enabled_sync(ModuleId::MediaMovies),
-            include_retired,
+            scope,
             target,
         )
         .await
@@ -296,7 +323,10 @@ impl MonarrRuntime {
             .target_resolution;
         #[cfg(not(feature = "guardian"))]
         let target = StorageResolution::default();
-        Ok(summary(&self.video_inventory(false, target).await?, target))
+        Ok(summary(
+            &self.video_inventory(Inventory::Summary, target).await?,
+            target,
+        ))
     }
 }
 
@@ -552,6 +582,38 @@ mod tests {
                 params![dir.to_string_lossy(),identity.dev as i64,identity.ino as i64]).map_err(db_err)?;
             Ok(())
         }).await?;
+        // The fast pass excludes unknown imports, then loads the entire
+        // title once it has a potential local original. It cannot lose a
+        // competing version or select the former episode pointer.
+        let scope = Inventory::Replaced;
+        assert!(rt
+            .video_inventory(scope, StorageResolution::default())
+            .await?
+            .is_empty());
+        rt.db.with_conn(|c| {
+            c.execute_batch(
+                "INSERT INTO import_effects(media_file_id,catalog_item_id,kind,revision,imported_at,state)
+                 VALUES('c','tv1','tv',zeroblob(32),'1','done');
+                 UPDATE catalog_nodes SET domain_meta_json=json_object('episode_file_id','c') WHERE id='ep1';"
+            ).map_err(db_err)
+        }).await?;
+        let originals = rt
+            .video_inventory(scope, StorageResolution::default())
+            .await?;
+        assert!(originals.iter().all(|f| f.item == "tv1"));
+        let prior = originals.iter().find(|f| f.id == "c").unwrap();
+        assert!(prior.episode_reference && prior.standalone);
+        assert_eq!(prior.successor.as_deref(), Some("a"));
+        let mut g = rt.guardian.config();
+        g.dry_run = false;
+        g.lock_dry_run = false;
+        g.auto_prune = false;
+        g.auto_replace_unregistered = true;
+        g.exhaustive_client_audit = true;
+        g.enforce_hnr = true;
+        g.automation_enabled = true;
+        assert!(g.general_cleanup_locked() && g.effective_withdrawal_repair());
+        rt.guardian.update_config(g);
         let cleanup = json!({"enabled":false,"cleanup_replaced":true,"rules":[]});
         let report = rt
             .library_storage("A", Some(json!({"policy":cleanup})))
@@ -566,6 +628,15 @@ mod tests {
         assert_eq!(retired["successor_id"], "a");
         assert_eq!(retired["status"], "review");
         assert_eq!(report["cleanup_ready_bytes"], 0);
+        // Client access is disabled in this fixture. Withdrawal repair must
+        // not be shown as an additional blanket local cleanup block.
+        assert_eq!(report["local_cleanup_allowed"], false);
+        assert!(!report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s.as_str().unwrap().starts_with("Guardian paused")));
+
         assert!(rt.library_storage("A",Some(json!({"policy":{"enabled":true,"cleanup_replaced":true,"rules":[]},"review_digest":report["review_digest"]}))).await.is_err());
         Ok(())
     }
