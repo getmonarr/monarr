@@ -3361,6 +3361,10 @@ impl TransferBackend for QbittorrentBackend {
             .await
     }
 
+    async fn confirmed_never_started(&self, expected: &TransferInfo) -> Result<bool> {
+        self.confirmed_never_started_impl(expected).await
+    }
+
     fn validate_removal(&self, transfer: &TransferInfo) -> Result<()> {
         retained::check_write(&transfer.info_hash)?;
         let cfg = self.cfg();

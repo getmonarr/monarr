@@ -285,7 +285,7 @@ impl MonarrRuntime {
         let Some(action_val) = req.get("action").cloned() else {
             return Ok(());
         };
-        let Ok(monarr_core::QbitBatchTransferAction::Remove { .. }) =
+        let Ok(monarr_core::QbitBatchTransferAction::Remove { delete_policy }) =
             serde_json::from_value::<monarr_core::QbitBatchTransferAction>(action_val)
         else {
             return Ok(());
@@ -321,7 +321,7 @@ impl MonarrRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let check = self.check_remove_targets(&hashes, instance_id, dry_run);
+        let check = self.check_remove_targets(&hashes, instance_id, dry_run, delete_policy);
         if !dry_run {
             return check.await;
         }
@@ -341,6 +341,7 @@ impl MonarrRuntime {
         hashes: &[String],
         instance_id: Option<&str>,
         dry_run: bool,
+        _delete_policy: monarr_core::DeletePolicy,
     ) -> Result<()> {
         // This scope can veto, never approve. Drop the reader before
         // remove_attempts_reviewed takes publication and repeats visibility.
@@ -383,7 +384,10 @@ impl MonarrRuntime {
         // the reason for a veto. A listing can never authorize a removal.
         #[cfg(feature = "guardian")]
         if dry_run && self.gate(ModuleId::Guardian).is_ok() {
-            use monarr_guardian::share_limits::{removal_preflight, RemovalPreflight};
+            use monarr_guardian::share_limits::{removal_preflight_for_request, RemovalPreflight};
+            let single_detach = _delete_policy == monarr_core::DeletePolicy::TorrentOnly
+                && instance_id.is_some()
+                && hashes.len() == 1;
             let cfg = self.guardian.config();
             let rules = self.guardian.store().load_rule_set().await?;
             let now = Utc::now();
@@ -393,7 +397,8 @@ impl MonarrRuntime {
                         "ambiguous transfer, specify a unique instance_id".into(),
                     ));
                 };
-                let mut check = removal_preflight(row, &cfg, &rules, now, false);
+                let mut check =
+                    removal_preflight_for_request(row, &cfg, &rules, now, false, single_detach);
                 if matches!(check, RemovalPreflight::NeedsFileCount) {
                     let owner = self
                         .transfers
@@ -411,7 +416,14 @@ impl MonarrRuntime {
                             "Could not verify the transfer's file list. Reopen the preview.".into(),
                         ));
                     }
-                    check = removal_preflight(&detail, &cfg, &rules, now, true);
+                    check = removal_preflight_for_request(
+                        &detail,
+                        &cfg,
+                        &rules,
+                        now,
+                        true,
+                        single_detach,
+                    );
                 }
                 if let RemovalPreflight::Blocked(reason) = check {
                     // Imports can refresh file bindings during client I/O.

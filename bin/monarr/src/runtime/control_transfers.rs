@@ -497,6 +497,8 @@ impl MonarrRuntime {
             }
         }
         let mut attempts = std::collections::HashMap::new();
+        #[cfg(feature = "guardian")]
+        let mut empty_detach = None;
         let mut legacy_hnr_hashes = std::collections::HashSet::new();
         let mut mixed_binding_hashes = std::collections::HashSet::new();
         for raw in hashes {
@@ -691,6 +693,17 @@ impl MonarrRuntime {
                     .backend_for_instance(&tr.instance_id)
                     .await
                     .ok_or_else(|| MonarrError::Policy("transfer owner unavailable".into()))?;
+                #[cfg(feature = "guardian")]
+                if policy == DeletePolicy::TorrentOnly
+                    && hashes.len() == 1
+                    && instance_id.is_some_and(|s| !s.trim().is_empty())
+                    && !legacy_hnr_hashes.contains(&key)
+                    && !mixed_binding_hashes.contains(&key)
+                    && monarr_guardian::share_limits::needs_empty_queue_proof(&tr, &g_cfg, &g_rules)
+                    && backend.confirmed_never_started(&tr).await?
+                {
+                    empty_detach = Some(key.clone());
+                }
                 for file in &mut tr.files {
                     file.path = backend.translate_remote_to_local(&file.path)?;
                 }
@@ -713,6 +726,7 @@ impl MonarrRuntime {
                         .get(&key)
                         .and_then(|a| i64::try_from(a.generation).ok());
                     ctx.delete_policy = Some(policy);
+                    ctx.confirmed_never_started = empty_detach.as_ref() == Some(&key);
                     ctx.legacy_hnr_protected = legacy_hnr_hashes.contains(&key);
                     ctx.guardian_enabled = guardian_enabled();
                     ctx.guardian_healthy = guardian_healthy;
@@ -871,6 +885,8 @@ impl MonarrRuntime {
                     let guardian_enabled = &guardian_enabled;
                     #[cfg(feature = "guardian")]
                     let guardian_policy = &guardian_policy;
+                    #[cfg(feature = "guardian")]
+                    let recheck_empty = empty_detach.as_ref() == Some(&key);
                     async move {
                         self.ensure_mutations_allowed("transfer_remove_authority_recheck")
                             .await?;
@@ -901,6 +917,21 @@ impl MonarrRuntime {
                             .await?
                             .into_iter()
                             .filter(|a| a.instance_id.eq_ignore_ascii_case(&t.instance_id));
+                        #[cfg(feature = "guardian")]
+                        if recheck_empty {
+                            let backend = self
+                                .transfers
+                                .backend_for_instance(&t.instance_id)
+                                .await
+                                .ok_or_else(|| {
+                                    MonarrError::Policy("transfer owner unavailable".into())
+                                })?;
+                            if !backend.confirmed_never_started(&t).await? {
+                                return Err(MonarrError::Policy(
+                                    "Empty transfer proof changed. Reopen the preview.".into(),
+                                ));
+                            }
+                        }
                         match (expected, rows.next(), rows.next()) {
                             (None, None, None) => Ok(()),
                             (Some(expected), Some(current), None)
