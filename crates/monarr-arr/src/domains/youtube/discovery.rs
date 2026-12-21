@@ -6,6 +6,7 @@ use super::*;
 use identity::{split_locale, Identity};
 use monarr_core::ExternalIdRef;
 use monarr_kernel::LruCache;
+use youtube_native_extractor::VerifiedChannel;
 
 pub(super) mod identity;
 mod tvdb;
@@ -26,6 +27,33 @@ pub(super) struct Candidate {
     pub lang: String,
     pub language_name: String,
     original: bool,
+    subscriber_count: Option<u64>,
+    subscriber_text: Option<String>,
+}
+
+impl Candidate {
+    pub(super) fn linked(id: String, name: String) -> Self {
+        Self {
+            id,
+            name,
+            ..Self::default()
+        }
+    }
+
+    // Only presentation data may be shared between results for the same ID.
+    // None of these fields establishes an association with a catalog item.
+    pub(super) fn annotate(&self, row: &mut Value) {
+        if !self.lang.is_empty() {
+            row["language"] = json!(self.lang);
+        }
+        if !self.language_name.is_empty() {
+            row["language_name"] = json!(self.language_name);
+        }
+        if let Some(count) = self.subscriber_count {
+            row["subscriber_count"] = json!(count);
+            row["subscriber_text"] = json!(self.subscriber_text);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -65,7 +93,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> Cache<K, V> {
 
 pub(super) struct Discovery {
     directory: Cache<Lookup, Vec<Candidate>>,
-    verified: Cache<String, Option<String>>,
+    verified: Cache<String, Option<VerifiedChannel>>,
     permits: Semaphore,
     cooldown: Mutex<Option<Instant>>,
 }
@@ -164,7 +192,7 @@ impl YouTubeEngine {
         mode: Mode,
     ) -> Result<Option<Candidate>> {
         let cached = self.discovery.verified.get(&candidate.id, mode);
-        let title = match (mode, cached) {
+        let channel = match (mode, cached) {
             (Mode::Cached, found) => found.flatten(),
             (Mode::Search, Some(found)) => found,
             _ => {
@@ -174,9 +202,9 @@ impl YouTubeEngine {
                     .acquire()
                     .await
                     .expect("discovery pool is never closed");
-                let title = tokio::time::timeout(
+                let channel = tokio::time::timeout(
                     Duration::from_secs(4),
-                    youtube_native_extractor::verified_channel_title(
+                    youtube_native_extractor::verified_channel(
                         &self.http,
                         &candidate.id,
                         self.discovery_test_base(),
@@ -186,13 +214,17 @@ impl YouTubeEngine {
                 .map_err(|_| {
                     MonarrError::Network("YouTube channel verification timed out.".into())
                 })??;
-                self.discovery
-                    .verified
-                    .store(candidate.id.clone(), title.clone(), title.is_some());
-                title
+                self.discovery.verified.store(
+                    candidate.id.clone(),
+                    channel.clone(),
+                    channel.is_some(),
+                );
+                channel
             }
         };
-        let Some(title) = title else { return Ok(None) };
+        let Some(channel) = channel else {
+            return Ok(None);
+        };
         // A different verified publisher is still a mismatch. TVDB's direct
         // reference identifies a channel, but does not supply a publisher name.
         let expected = if candidate.name.is_empty() {
@@ -200,10 +232,12 @@ impl YouTubeEngine {
         } else {
             &candidate.name
         };
-        if !expected.is_empty() && channel_name(&title) != channel_name(expected) {
+        if !expected.is_empty() && channel_name(&channel.title) != channel_name(expected) {
             return Ok(None);
         }
-        candidate.name = title;
+        candidate.name = channel.title;
+        candidate.subscriber_count = channel.subscriber_count;
+        candidate.subscriber_text = channel.subscriber_text;
         Ok(Some(candidate))
     }
 
@@ -241,17 +275,26 @@ impl YouTubeEngine {
         item: &CatalogItem,
         ids: &[ExternalIdRef],
     ) -> Option<String> {
+        self.cached_youtube_channel_details(item, ids).await?["channel_id"]
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    pub async fn cached_youtube_channel_details(
+        &self,
+        item: &CatalogItem,
+        ids: &[ExternalIdRef],
+    ) -> Option<Value> {
         if ids
             .iter()
             .any(|id| id.scheme == monarr_core::ExternalIdScheme::YouTubeChannel)
         {
             return None;
         }
-        self.discover_series(item, ids, Mode::Cached)
-            .await
-            .ok()
-            .flatten()
-            .map(|c| c.id)
+        let channel = self.discover_series(item, ids, Mode::Cached).await.ok()??;
+        let mut row = json!({"channel_id":channel.id,"title":channel.name});
+        channel.annotate(&mut row);
+        Some(row)
     }
 
     pub(super) async fn discover_feeds(

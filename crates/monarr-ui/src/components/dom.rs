@@ -42,6 +42,43 @@ pub fn empty() -> AnyView {
     ().into_any()
 }
 
+/// TMDB sends ISO codes, TVMaze and the channel directory also send names.
+/// Use the browser's language tables without loading an admin-only catalog.
+pub fn language_name(raw: &str) -> String {
+    let raw = raw.trim();
+    if matches!(
+        raw.to_ascii_lowercase().as_str(),
+        "" | "und" | "xx" | "unknown"
+    ) {
+        return String::new();
+    }
+    if !(2..=3).contains(&raw.len()) || !raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return raw.to_owned();
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use js_sys::Intl::{DisplayNames, DisplayNamesOptions, DisplayNamesType};
+        thread_local! {
+            static LANGUAGES: DisplayNames = {
+                let options = DisplayNamesOptions::new();
+                options.set_type(DisplayNamesType::Language);
+                DisplayNames::new(&js_sys::Array::of1(&"en".into()), &options)
+            };
+        }
+        if let Some(name) = LANGUAGES.with(|names| names.of(raw)) {
+            return name.into();
+        }
+    }
+    raw.to_ascii_uppercase()
+}
+
+pub fn original_language(row: &Value) -> String {
+    language_name(crate::api::s_field(
+        row,
+        &["original_language", "originalLanguage", "language"],
+    ))
+}
+
 /// Display hints only. Never infer a subtitle language or a download preference
 /// from a country. Explicit regions win, and shared flags retain a short code.
 pub fn language_symbol(code: &str, tag: &str) -> String {

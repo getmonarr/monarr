@@ -198,6 +198,15 @@ pub(super) fn resolve_external_ids(
 // Provider namespaces are independent. A TVDB number cannot identify a TMDB record.
 type LookupIds = Vec<(ExternalIdScheme, String)>;
 
+// TMDB supplies a language code while TVMaze supplies a name.
+fn lookup_language(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 fn lookup_ids(
     tmdb: Option<u64>,
     tvdb: Option<u64>,
@@ -950,6 +959,7 @@ impl MediaManager {
                                 kind: "tv".to_string(),
                                 title,
                                 year: yr,
+                                original_language: lookup_language(&show["language"]),
                                 overview,
                                 network_or_studio: network,
                                 poster_url,
@@ -980,6 +990,9 @@ impl MediaManager {
                             t.tvmaze_id = m.tvmaze_id;
                             t.tvdb_id = t.tvdb_id.or(m.tvdb_id);
                             t.imdb_id = t.imdb_id.clone().or_else(|| m.imdb_id.clone());
+                            if t.original_language.is_none() {
+                                t.original_language = m.original_language.clone();
+                            }
                             t.network_or_studio = t
                                 .network_or_studio
                                 .clone()
@@ -2797,6 +2810,7 @@ mod tests {
                             "id": 329865,
                             "title": "Arrival",
                             "release_date": "2016-11-11",
+                            "original_language": "en",
                             "overview": "First contact linguistics.",
                             "poster_path": "/arrival-poster.jpg",
                             "backdrop_path": "/arrival-fanart.jpg"
@@ -3245,6 +3259,7 @@ mod tests {
             kind: kind.to_string(),
             title: title.to_string(),
             year,
+            original_language: None,
             overview: None,
             network_or_studio: None,
             poster_url: None,
@@ -3513,6 +3528,7 @@ mod tests {
         let cands = lookup["candidates"].as_array().unwrap();
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0]["tmdb_id"], 329865);
+        assert_eq!(cands[0]["original_language"], "en");
         assert!(!cands[0]["in_library"].as_bool().unwrap());
 
         // 2. Add movie with TMDB hint -> hydrates full metadata, collection, external_ids, artwork rows
@@ -4352,7 +4368,13 @@ mod tests {
                             "results": [{
                                 "id": 95396,
                                 "name": "Severance",
+                                "original_language": "en",
                                 "first_air_date": "2022-02-18"
+                            }, {
+                                "id": 12345,
+                                "name": "Another Show",
+                                "original_language": " ",
+                                "first_air_date": "2022-04-01"
                             }]
                         }))
                     }
@@ -4368,7 +4390,15 @@ mod tests {
                             "show": {
                                 "id": 44933,
                                 "name": "Severance",
+                                "language": "English",
                                 "premiered": "2022-02-18"
+                            }
+                        }, {
+                            "show": {
+                                "id": 54321,
+                                "name": "Another Show",
+                                "language": "French",
+                                "premiered": "2022-04-01"
                             }
                         }]))
                     }
@@ -4456,7 +4486,8 @@ mod tests {
             .metadata_lookup(MediaKind::Tv, "Severance", Some(2022))
             .await
             .unwrap();
-        assert!(!tv_res["candidates"].as_array().unwrap().is_empty());
+        assert_eq!(tv_res["candidates"][0]["original_language"], "en");
+        assert_eq!(tv_res["candidates"][1]["original_language"], "French");
         let tv_reqs = requests.lock().unwrap().clone();
         assert!(tv_reqs.contains(&"/3/search/tv".to_string()));
         assert!(tv_reqs.contains(&"/search/shows".to_string()));

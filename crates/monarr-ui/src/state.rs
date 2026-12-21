@@ -541,6 +541,12 @@ impl YouTubeTarget {
 }
 
 #[derive(Clone, Debug)]
+pub struct FindAddTarget {
+    pub query: String,
+    pub source: &'static str,
+}
+
+#[derive(Clone, Debug)]
 pub struct ISearchTarget {
     pub prefer_youtube: bool,
     pub youtube_target: YouTubeTarget,
@@ -718,7 +724,7 @@ pub struct AppState {
     pub display_popover_open: RwSignal<bool>,
     pub detail_target: RwSignal<Option<DetailTarget>>,
     pub isearch_target: RwSignal<Option<ISearchTarget>>,
-    pub find_add_open: RwSignal<Option<String>>,
+    pub find_add_open: RwSignal<Option<FindAddTarget>>,
     pub buckets: RwSignal<Vec<Value>>,
     pub active_bucket: RwSignal<String>,
     pub danger_confirm: RwSignal<Option<DangerConfirmReq>>,
@@ -1006,7 +1012,17 @@ impl AppState {
     }
 
     pub fn open_find_add(&self, initial_query: impl Into<String>) {
-        self.find_add_open.set(Some(initial_query.into()));
+        self.find_add_open.set(Some(FindAddTarget {
+            query: initial_query.into(),
+            source: "all",
+        }));
+    }
+
+    pub fn find_youtube_channels(&self, title: &str) {
+        self.find_add_open.set(Some(FindAddTarget {
+            query: title.to_owned(),
+            source: "youtube",
+        }));
     }
 
     pub fn refresh_buckets(&self) {

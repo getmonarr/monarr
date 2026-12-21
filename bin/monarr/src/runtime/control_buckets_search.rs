@@ -481,6 +481,7 @@ impl MonarrRuntime {
                                 "imdb_id": hints.imdb_id,
                                 "title": title,
                                 "subtitle": subtitle,
+                                "original_language": c.get("original_language"),
                                 "year": year,
                                 "poster_url": c.get("poster_url").cloned().unwrap_or(Value::Null),
                                 "overview": c.get("overview").cloned().unwrap_or(Value::Null),
@@ -598,6 +599,7 @@ impl MonarrRuntime {
                                 "imdb_id": hints.imdb_id,
                                 "title": title,
                                 "subtitle": subtitle,
+                                "original_language": c.get("original_language"),
                                 "year": year,
                                 "poster_url": c.get("poster_url").cloned().unwrap_or(Value::Null),
                                 "overview": c.get("overview").cloned().unwrap_or(Value::Null),
@@ -684,6 +686,11 @@ impl MonarrRuntime {
                                 "source": "youtube",
                                 "external_id": cid,
                                 "official": r.get("official") == Some(&Value::Bool(true)),
+                                "language": r.get("language"),
+                                "language_name": r.get("language_name"),
+                                "subscriber_count": r.get("subscriber_count"),
+                                "subscriber_text": r.get("subscriber_text"),
+                                "handle": r.get("handle"),
                                 "title": title,
                                 "subtitle": r.get("subtitle").cloned().unwrap_or_else(|| json!("YouTube Channel")),
                                 "year": Value::Null,
@@ -1281,6 +1288,10 @@ impl MonarrRuntime {
                     video_id,
                     title,
                     channel,
+                    language: v["language"].as_str().map(str::to_owned),
+                    language_name: v["language_name"].as_str().map(str::to_owned),
+                    subscriber_count: v["subscriber_count"].as_u64(),
+                    subscriber_text: v["subscriber_text"].as_str().map(str::to_owned),
                     channel_id: v
                         .get("channel_id")
                         .and_then(Value::as_str)

@@ -73,6 +73,14 @@ pub struct YouTubeSearchCandidate {
     pub channel: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscriber_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscriber_text: Option<String>,
     pub duration_secs: Option<u64>,
     pub thumbnail_url: Option<String>,
     pub url: String,

@@ -26,10 +26,11 @@ impl MonarrRuntime {
             if channels.is_empty() && kind == MediaKind::Tv {
                 if let Some(channel) = self
                     .youtube
-                    .cached_youtube_channel(&prov.item, &prov.external_ids)
+                    .cached_youtube_channel_details(&prov.item, &prov.external_ids)
                     .await
                 {
-                    val["discovered_youtube_channel"] = json!(channel);
+                    val["discovered_youtube_channel"] = channel["channel_id"].clone();
+                    val["discovered_youtube_channel_details"] = channel;
                 }
             }
             val["official_youtube_channels"] = json!(channels);
@@ -2794,6 +2795,13 @@ impl MonarrRuntime {
             "in_library": true,
             "monarr_status": cat.status,
         });
+        if let Some(language) = cat.metadata_json["original_language"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            val["original_language"] = json!(language);
+        }
         if kind == MediaKind::Tv {
             if let Ok(nodes) = self.db.list_catalog_nodes(&cat.id).await {
                 let mut seasons = std::collections::BTreeSet::new();
@@ -4272,6 +4280,7 @@ mod tests {
                 json!({
                     "poster_url": "https://image.example/inception.jpg",
                     "imdb_id": "tt1375666",
+                    "original_language": "English",
                 }),
             ))
             .await
@@ -4287,6 +4296,7 @@ mod tests {
         );
         assert_eq!(valid_detail["imdb_id"], "tt1375666");
         assert_eq!(valid_detail["external_ids"]["imdb_id"], "tt1375666");
+        assert_eq!(valid_detail["original_language"], "English");
 
         rt.shutdown(std::time::Duration::from_secs(3)).await;
     }

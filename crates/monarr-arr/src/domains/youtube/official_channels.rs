@@ -1,4 +1,4 @@
-use super::discovery::Mode;
+use super::discovery::{Candidate, Mode};
 use super::*;
 
 /// yt-dlp writes its cookie jar back on exit, including during metadata reads.
@@ -40,7 +40,7 @@ impl YouTubeEngine {
         &self,
         item: &CatalogItem,
         mode: Mode,
-    ) -> Result<(Vec<String>, Option<String>)> {
+    ) -> Result<(Vec<String>, Option<Candidate>)> {
         let ids = self.db.list_external_ids(&item.id).await?;
         let channels = official_channels(item, &ids)?;
         if !channels.is_empty() {
@@ -54,7 +54,7 @@ impl YouTubeEngine {
         .map_err(|_| {
             MonarrError::Network("Channel discovery timed out. Try again later.".into())
         })?? {
-            return Ok((vec![channel.id], Some(channel.name)));
+            return Ok((vec![channel.id.clone()], Some(channel)));
         }
         Err(MonarrError::Policy(
             "No official YouTube channel could be confirmed. You can link one in the title overview.".into(),
@@ -71,20 +71,29 @@ impl YouTubeEngine {
         // The English directory name of a dubbed edition rarely produces
         // results on the localized channel. Keep any episode/search suffix.
         let localized = publisher
+            .as_ref()
             .filter(|_| discovery::identity::split_locale(&item.title).1.is_some())
-            .and_then(|title| {
+            .and_then(|channel| {
                 query
                     .strip_prefix(&item.title)
-                    .map(|rest| format!("{title}{rest}"))
+                    .map(|rest| format!("{}{rest}", channel.name))
             });
-        youtube_native_extractor::search_videos_innertube_at(
+        let mut videos = youtube_native_extractor::search_videos_innertube_at(
             &self.http,
             localized.as_deref().unwrap_or(query),
             limit,
             &allowed,
             self.discovery_test_base(),
         )
-        .await
+        .await?;
+        if let Some(channel) = publisher {
+            for video in &mut videos {
+                if video["channel_id"] == channel.id {
+                    channel.annotate(video);
+                }
+            }
+        }
+        Ok(videos)
     }
 
     /// True when the native player identified the uploader. When it was
@@ -380,13 +389,14 @@ mod tests {
                 Json(json!({
                     "metadata":{"channelMetadataRenderer":{"externalId":id,"title":name}},
                     "header":{"c4TabbedHeaderRenderer":{"channelId":id,"title":name,
+                    "subscriberCountText":{"simpleText": if id == EN {"21.5M subscribers"} else {"@other"}},
                     "badges":[{"metadataBadgeRenderer":{"style":"BADGE_STYLE_TYPE_VERIFIED"}}]}}
                 }))
             }))
             .route("/youtubei/v1/search", post(|Json(req): Json<Value>| async move {
                 if req.get("params").is_some() {
                     return Json(json!({"contents":[
-                        {"channelRenderer":{"channelId":OTHER}},
+                        {"channelRenderer":{"channelId":OTHER,"subscriberCountText":{"simpleText":"89K subscribers"}}},
                         {"channelRenderer":{"channelId":EN}}
                     ]}));
                 }
@@ -423,6 +433,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows[0]["channel_id"], EN);
+        assert_eq!(rows[0]["language_name"], "English");
+        assert_eq!(rows[0]["subscriber_text"], "21.5M subscribers");
         assert_eq!(
             engine.cached_youtube_channel(&item, &[]).await.as_deref(),
             Some(EN)
@@ -441,6 +453,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows[0]["channel_id"], RU);
+        assert_eq!(rows[0]["language"], "ru");
+        assert!(rows[0]["subscriber_count"].is_null());
         assert_eq!(count.load(Ordering::Relaxed), 1);
         dubbed.root_path = PathBuf::from("/elsewhere").join(&dubbed.title);
         assert!(engine
@@ -514,6 +528,9 @@ mod tests {
             .iter()
             .all(|c| c["official"] == true && c["channel_id"] != OTHER));
         assert_eq!(partial[0]["channel_id"], EN);
+        assert_eq!(partial[0]["subscriber_count"], 21_500_000);
+        assert_eq!(partial[0]["subscriber_text"], "21.5M subscribers");
+        assert_eq!(partial[0]["language"], "en");
         assert_eq!(
             engine.confirm_feed("masha", RU).await.unwrap().channel_id,
             RU
@@ -560,6 +577,10 @@ mod tests {
         assert_ne!(all[0]["official"], true);
         assert_eq!(all[1]["channel_id"], EN);
         assert_eq!(all[1]["official"], true);
+        assert_eq!(all[0]["subscriber_count"], 89_000);
+        assert!(all[0]["language"].is_null());
+        assert_eq!(all[1]["subscriber_count"], 21_500_000);
+        assert_eq!(all[1]["language_name"], "English");
         assert_eq!(search("Masha y el Oso").await.unwrap().len(), 3);
         assert_eq!(
             search("https://www.youtube.com/channel/UCu59yAFE8fM0sVNTipR4edw")

@@ -1002,10 +1002,25 @@ fn discover_card(app: AppState, st: ReqState, mut it: Value, source: &'static st
     let kind = norm_kind(&it);
     let media = if kind == "tv" { "TV series" } else { "Movie" };
     let year = extract_year(&it);
-    let context = if year > 0 {
-        format!("{media} · {year}")
+    let language = d::original_language(&it);
+    // The section heading already gives the type. Keep the date and language
+    // together on narrow cards and include the type in the accessible name.
+    let (context, name) = if language.is_empty() {
+        let context = if year > 0 {
+            format!("{media} · {year}")
+        } else {
+            media.to_owned()
+        };
+        let name = format!("{title}, {context}");
+        (context, name)
     } else {
-        media.to_string()
+        let date = if year > 0 {
+            format!("{year} · ")
+        } else {
+            String::new()
+        };
+        let name = format!("{title}, {media}, {date}original language {language}");
+        (format!("{date}{language}"), name)
     };
     let poster = tmdb_img(s_field(&it, &["poster_url", "poster_path"]), "w342");
     let art = if poster.is_empty() {
@@ -1019,7 +1034,6 @@ fn discover_card(app: AppState, st: ReqState, mut it: Value, source: &'static st
     } else {
         modal_status_label(&status)
     };
-    let name = format!("{title}, {context}");
     let key = request_key(&it).filter(|_| !title.trim().is_empty() && can_quick_request(&status));
     let row = StoredValue::new(it);
     let mut meta = vec![
@@ -2139,6 +2153,25 @@ fn merge_detail_json(base: &Value, detail: &Value) -> Value {
     Value::Object(out)
 }
 
+fn spoken_languages(item: &Value, original: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for key in ["spoken_languages", "languages"] {
+        for entry in arr_field(item, &[key]) {
+            let raw = entry
+                .as_str()
+                .unwrap_or_else(|| s_field(entry, &["english_name", "iso_639_1", "name"]));
+            let name = d::language_name(raw);
+            if !name.is_empty()
+                && !name.eq_ignore_ascii_case(original)
+                && !names.iter().any(|s| s.eq_ignore_ascii_case(&name))
+            {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
 fn valid_imdb_id(raw: &str) -> Option<String> {
     let t = raw.trim();
     if t.starts_with("tt") && t.len() >= 4 && t[2..].bytes().all(|b| b.is_ascii_digit()) {
@@ -2431,6 +2464,10 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                         if !runtime_lbl.is_empty() {
                             meta_badges.push(d::span_t("badge", runtime_lbl));
                         }
+                        let original = d::original_language(&it);
+                        if !original.is_empty() {
+                            meta_badges.push(d::span_t("badge", format!("Original · {original}")));
+                        }
                         if !tmdb_status.is_empty() {
                             meta_badges.push(d::span_t("badge", tmdb_status));
                         }
@@ -2506,6 +2543,23 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                                 "pending" | "approved" | "processing"
                             );
                         let mut link_kids = Vec::new();
+                        if kind == "tv"
+                            && is_admin(app)
+                            && app.module_active("media-feeds")
+                            && !title_req.trim().is_empty()
+                        {
+                            let title = title_req.clone();
+                            link_kids.push(d::btn_dis_fn(
+                                "btn xs",
+                                "Find YouTube channels",
+                                Box::new(move || st.req_submitting.get()),
+                                "",
+                                Box::new(move || {
+                                    st.close_detail();
+                                    app.find_youtube_channels(&title);
+                                }),
+                            ));
+                        }
                         if tmdb_id > 0 {
                             link_kids.push(d::ext_link(
                                 "btn xs",
@@ -2550,20 +2604,29 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                             };
                             link_kids.push(d::p_t("request-destination", destination.into()));
                         }
-                        d::el(
-                            "stack",
-                            vec![
-                                d::p_t(
-                                    "req-detail-overview sensitive-text",
-                                    if overview.is_empty() {
-                                        "No synopsis available.".to_string()
-                                    } else {
-                                        overview
-                                    },
-                                ),
-                                d::el("req-detail-links", link_kids),
-                            ],
-                        )
+                        let mut body = vec![d::p_t(
+                            "req-detail-overview sensitive-text",
+                            if overview.is_empty() {
+                                "No synopsis available.".to_string()
+                            } else {
+                                overview
+                            },
+                        )];
+                        let original = d::original_language(&it);
+                        let spoken = spoken_languages(&it, &original);
+                        if !spoken.is_empty() {
+                            let label = if original.is_empty() {
+                                "Spoken languages"
+                            } else {
+                                "Also spoken"
+                            };
+                            body.push(d::p_t(
+                                "field-hint brk-word",
+                                format!("{label} · {}", spoken.join(", ")),
+                            ));
+                        }
+                        body.push(d::el("req-detail-links", link_kids));
+                        d::el("stack", body)
                     }));
 
                     let seasons_field = d::show_if_boxed(
@@ -3808,6 +3871,19 @@ mod tests {
     use crate::api::{arr_field, s_field};
     use crate::json_lite::json;
     use crate::state::AuthSession;
+
+    #[test]
+    fn details_keep_the_original_language_and_deduplicate_other_spoken_languages() {
+        let item = super::merge_detail_json(
+            &json!({"original_language":"Russian"}),
+            &json!({"original_language":null, "spoken_languages":[
+                {"english_name":"Russian"}, {"english_name":"Spanish"}, {"english_name":"Spanish"}
+            ], "languages":["Spanish","und"]}),
+        );
+        let original = super::d::original_language(&item);
+        assert_eq!(original, "Russian");
+        assert_eq!(super::spoken_languages(&item, &original), ["Spanish"]);
+    }
 
     #[test]
     fn tracking_instructions_respect_workspace_access_and_verified_plex_availability() {
