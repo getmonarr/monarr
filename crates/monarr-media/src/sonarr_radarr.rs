@@ -1491,13 +1491,33 @@ impl MediaManager {
         }
         let meta = SonarrSeriesMeta::from_catalog_item(&item);
         #[cfg_attr(not(feature = "tv"), allow(unused_variables))]
-        let nodes = self.db.list_catalog_nodes(item_id).await?;
+        let mut nodes = self.db.list_catalog_nodes(item_id).await?;
         let files = self.db.list_media_files(Some(item_id.to_string())).await?;
         let details = self.db.list_media_file_details_for_item(item_id).await?;
         let external_ids = self.db.list_external_ids(item_id).await?;
         let tags = self.db.list_item_tags(item_id).await.unwrap_or_default();
-        let stats = SonarrDomain::compute_series_stats(&nodes, &files);
         let dated = self.dated_tv_aliases(&nodes).await?;
+        let mut has_alias = false;
+        for node in &mut nodes {
+            if node.domain_meta[crate::dated_tv::KEY].as_str().is_none() {
+                continue;
+            }
+            has_alias = true;
+            if !dated.contains_key(&node.id)
+                && node.status == NodeStatus::Available
+                && node.domain_meta["episode_file_id"].is_null()
+                && !details.iter().any(|d| d.node_ids.contains(&node.id))
+            {
+                // Match the calendar's treatment of an unavailable dated file
+                // during the interval before the next reconciliation.
+                node.status = NodeStatus::Missing;
+                node.cutoff_met = false;
+            }
+        }
+        let mut stats = SonarrDomain::compute_series_stats(&nodes, &files);
+        if has_alias {
+            stats.episode_file_count = stats.seasons.iter().map(|s| s.available_count).sum();
+        }
 
         let mut season_rows = Vec::new();
         for s_node in nodes.iter().filter(|n| {

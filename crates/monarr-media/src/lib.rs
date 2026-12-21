@@ -274,7 +274,7 @@ pub struct MediaManager {
     arr_sources: Arc<std::sync::RwLock<Vec<ArrSourceConfig>>>,
     boot_discovered: Arc<AtomicBool>,
     #[cfg(feature = "tv")]
-    dated_tv_scan: Arc<tokio::sync::Mutex<Option<Instant>>>,
+    dated_tv_scan: Arc<tokio::sync::Mutex<Option<dated_tv::Scan>>>,
     #[cfg(feature = "tv")]
     paired_tv_scan: Arc<tokio::sync::Mutex<Option<Instant>>>,
     shared_runtime: Arc<tokio::sync::Mutex<MediaSharedRuntime>>,
@@ -6866,7 +6866,10 @@ pub(crate) fn is_youtube_origin(root_path: &Path, meta: &Value) -> bool {
     if meta
         .get("feed_type")
         .and_then(Value::as_str)
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("youtube"))
+        .is_some_and(|s| {
+            s.trim().eq_ignore_ascii_case("youtube")
+                || s.trim().eq_ignore_ascii_case("youtube premium")
+        })
     {
         return true;
     }
@@ -6880,7 +6883,10 @@ pub(crate) fn is_youtube_origin(root_path: &Path, meta: &Value) -> bool {
     if meta
         .get("network")
         .and_then(Value::as_str)
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("youtube"))
+        .is_some_and(|s| {
+            s.trim().eq_ignore_ascii_case("youtube")
+                || s.trim().eq_ignore_ascii_case("youtube premium")
+        })
     {
         return true;
     }

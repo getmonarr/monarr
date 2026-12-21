@@ -492,8 +492,53 @@ pub(super) async fn fetch_video_owner_at(
     .await
 }
 
+/// No streams or signatures are required to verify a catalog candidate.
+pub(super) async fn episode_video_details(
+    http: &reqwest::Client,
+    video_id: &str,
+    player_url: Option<&str>,
+) -> Result<(String, String, String, u64)> {
+    fetch_player_data(
+        http,
+        player_url.unwrap_or(INNERTUBE_PLAYER_URL),
+        video_id,
+        |id, _, val| {
+            let (owner, _) = parse_video_owner(id, val)?;
+            let details = &val["videoDetails"];
+            if details["isLive"] == true || details["isUpcoming"] == true {
+                return Err(MonarrError::Policy(
+                    "YouTube video has not finished airing.".into(),
+                ));
+            }
+            let metadata = &val["microformat"]["playerMicroformatRenderer"];
+            let date = ["uploadDate", "publishDate"]
+                .into_iter()
+                .filter_map(|field| metadata[field].as_str().and_then(parse_upload_date_str))
+                .next()
+                .map(|dt| dt.format("%Y%m%d").to_string())
+                .unwrap_or_default();
+            let duration = details["lengthSeconds"]
+                .as_u64()
+                .or_else(|| details["lengthSeconds"].as_str()?.parse().ok())
+                .unwrap_or_default();
+            Ok((
+                owner,
+                details["title"].as_str().unwrap_or_default().to_owned(),
+                date,
+                duration,
+            ))
+        },
+    )
+    .await
+}
+
 fn parse_video_owner(video_id: &str, val: &Value) -> Result<(String, String)> {
     let details = &val["videoDetails"];
+    if details["videoId"].as_str().is_some_and(|id| id != video_id) {
+        return Err(MonarrError::Policy(
+            "YouTube returned a different video.".into(),
+        ));
+    }
     if details["videoId"].as_str() != Some(video_id) {
         return Err(MonarrError::Network(
             "YouTube did not identify the selected video".into(),
@@ -502,9 +547,17 @@ fn parse_video_owner(video_id: &str, val: &Value) -> Result<(String, String)> {
     let metadata = &val["microformat"]["playerMicroformatRenderer"];
     let owner = details["channelId"].as_str();
     let external = metadata["externalChannelId"].as_str();
+    if owner.zip(external).is_some_and(|(a, b)| a != b)
+        || owner
+            .or(external)
+            .is_some_and(|id| !is_valid_channel_id(id))
+    {
+        return Err(MonarrError::Policy(
+            "YouTube returned conflicting or invalid uploader details.".into(),
+        ));
+    }
     let channel_id = owner
         .or(external)
-        .filter(|id| is_valid_channel_id(id) && external.is_none_or(|other| other == *id))
         .ok_or_else(|| MonarrError::Network("YouTube did not identify a unique channel".into()))?;
     let name = [
         details["author"].as_str(),
@@ -565,6 +618,7 @@ async fn fetch_player_data<T>(
             };
         match parse(video_id, profile.user_agent, &val) {
             Ok(meta) => return Ok(meta),
+            Err(e @ MonarrError::Policy(_)) => return Err(e),
             Err(e) => errors.push(format!("{}: {e}", profile.name)),
         }
     }

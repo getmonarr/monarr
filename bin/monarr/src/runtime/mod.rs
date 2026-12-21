@@ -161,6 +161,8 @@ mod w07_exit_tests;
     any(feature = "guardian", feature = "retention", feature = "policy-sync")
 ))]
 mod w10_crossseed_recovery_tests;
+#[cfg(all(feature = "media-tv", feature = "media-feeds"))]
+mod youtube_tv;
 
 #[allow(unused_imports)]
 use self::adapters::*;

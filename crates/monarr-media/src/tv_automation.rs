@@ -593,6 +593,28 @@ impl MediaManager {
         self.notify_plex_refresh(MediaKind::Tv, dest_path).await;
     }
 
+    /// YouTube series use the TV episode tree, never an indiscriminate channel import.
+    #[cfg(feature = "tv")]
+    pub fn youtube_series(item: &CatalogItem) -> bool {
+        item.kind == MediaKind::Tv && crate::is_youtube_origin(&item.root_path, &item.metadata_json)
+    }
+
+    #[cfg(feature = "tv")]
+    pub async fn youtube_tv_reservations(
+        &self,
+        item: &CatalogItem,
+    ) -> Result<Option<HashSet<String>>> {
+        if !Self::youtube_series(item)
+            || self.is_stream_deferred()
+            || !self.failed_search_root_available(item).await
+        {
+            return Ok(None);
+        }
+        self.verify_automation_guard(self.automation_guard(MediaKind::Tv), &item.id, &[])
+            .await?;
+        self.tv_rss_reserved(&item.id).await
+    }
+
     /// A pending submission may have no binding yet, and an identity hold
     /// disappears from ordinary disk snapshots. Unknown scope holds the item.
     #[cfg(feature = "tv")]
@@ -661,6 +683,7 @@ impl MediaManager {
         let all_tv = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
         let monitored_items: Vec<CatalogItem> = all_tv
             .into_iter()
+            .filter(|i| !cfg.youtube_tv_auto_download || !Self::youtube_series(i))
             .filter(|i| i.monitored && (!canary_only || canary_ids.contains(&i.id)))
             .collect();
 
@@ -1457,6 +1480,9 @@ impl MediaManager {
                 release = %title,
                 "skipping live IRC announce grab (TV automation disabled or dry-run)"
             );
+            return Ok(None);
+        }
+        if cfg.youtube_tv_auto_download && Self::youtube_series(item) {
             return Ok(None);
         }
         self.ensure_domain_mutation_allowed(MediaKind::Tv, "handle_irc_announce_tv")?;
@@ -5423,7 +5449,10 @@ impl MediaManager {
         let canary_ids = crate::wanted_search::normalized_canary_ids(&cfg.tv_canary_item_ids);
         let canary_only = !canary_ids.is_empty();
         let matched = items.into_iter().find(|it| {
-            if !it.monitored || (canary_only && !canary_ids.contains(&it.id)) {
+            if !it.monitored
+                || (cfg.youtube_tv_auto_download && Self::youtube_series(it))
+                || (canary_only && !canary_ids.contains(&it.id))
+            {
                 return false;
             }
             let meta = SonarrSeriesMeta::from_catalog_item(it);
@@ -11229,8 +11258,16 @@ impl MediaManager {
                 .or_default()
                 .push(node_id.to_owned());
         }
+        // Include local aliases in the read-only provenance view without transferring ownership.
+        let episodes = self.db.list_catalog_nodes(item_id).await?;
+        for (node_id, file) in self.dated_tv_aliases(&episodes).await? {
+            if file.catalog_item_id == item_id {
+                nodes.entry(file.id).or_default().push(node_id);
+            }
+        }
         for ids in nodes.values_mut() {
             ids.sort();
+            ids.dedup();
         }
         Ok(nodes)
     }
@@ -11944,8 +11981,10 @@ impl MediaManager {
         };
         let mut recovery_targets = HashMap::new();
         let mut prepared_items = Vec::new();
+        let official_only = self.media_cfg().youtube_tv_auto_download;
         for item in items.into_iter().filter(|i| {
             i.monitored
+                && (!official_only || !Self::youtube_series(i))
                 && (!canary_only || canary_ids.contains(&i.id))
                 && scope.is_none_or(|(id, _)| i.id == id)
         }) {

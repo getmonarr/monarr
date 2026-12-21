@@ -331,6 +331,13 @@
 .item-entry.season-heading strong {font-size:var(--text-base);color:var(--ink-1)}
 .item-matches[open] summary {margin-bottom:10px}
 .item-matches .stack {min-width:0}
+.item-youtube {overflow-wrap:anywhere}
+.item-youtube input {min-width:0;max-width:100%}
+.item-youtube summary {cursor:pointer;font-weight:600;color:var(--accent-fg)}
+@media (max-width:900px),(pointer:coarse) {
+  .item-youtube :is(.btn,input,summary) {min-height:44px;min-width:44px}
+  .item-youtube summary {padding-block:10px}
+}
 .item-protection {padding:8px 12px;border-left:3px solid var(--warn);background:var(--bg-elevated)}
 .episode-inspection {background:var(--bg-surface);color:var(--ink-1);border:1px solid var(--border-strong);border-radius:var(--radius-lg);padding:1rem;max-height:85dvh;overflow:auto;width:min(95vw,850px);margin:auto;white-space:normal}
 .episode-inspection::backdrop {background:var(--bg-backdrop)}

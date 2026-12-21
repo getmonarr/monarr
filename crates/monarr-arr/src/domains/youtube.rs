@@ -12,6 +12,7 @@ mod publication;
 #[cfg(test)]
 mod recovery_tests;
 mod sidecar_publication;
+mod wanted;
 use crate::domains::feeds::{poll_inventory, FeedsDomain, YouTubeAtomEntry};
 use crate::domains::{youtube_native_extractor, youtube_native_muxer, youtube_qr};
 use crate::sanitize_path_segment;
@@ -288,6 +289,7 @@ pub struct YouTubeEngine {
     memory_budget: ContainerMemoryBudget,
     queue_notify: Arc<Notify>,
     poll_lock: Arc<tokio::sync::Mutex<()>>,
+    acquisition_claims: wanted::Claims,
     pending_web_oauth: Arc<Mutex<HashMap<String, PendingWebOAuth>>>,
     tv_oauth_cache: Arc<RwLock<Option<CachedTvIdentity>>>,
     binary_cache: Arc<Mutex<Option<BinaryProbeCache>>>,
@@ -501,6 +503,7 @@ impl YouTubeEngine {
             memory_budget,
             queue_notify: Arc::new(Notify::new()),
             poll_lock: Arc::new(tokio::sync::Mutex::new(())),
+            acquisition_claims: wanted::Claims::default(),
             pending_web_oauth: Arc::new(Mutex::new(HashMap::new())),
             tv_oauth_cache: Arc::new(RwLock::new(None)),
             binary_cache: Arc::new(Mutex::new(None)),
@@ -3898,7 +3901,25 @@ impl YouTubeEngine {
         node_id: Option<&str>,
         video_url: &str,
     ) -> Result<Value> {
+        self.grab_wanted_inner(catalog_item_id, node_id, video_url, false)
+            .await
+    }
+
+    async fn grab_wanted_inner(
+        &self,
+        catalog_item_id: &str,
+        node_id: Option<&str>,
+        video_url: &str,
+        monitored: bool,
+    ) -> Result<Value> {
         let (canonical_url, video_id) = validate_wanted_youtube_url(video_url)?;
+        let clean_node_id = node_id.map(str::trim).filter(|s| !s.is_empty());
+        let _claim = self
+            .acquisition_claims
+            .acquire(&video_id, clean_node_id)?
+            .ok_or_else(|| {
+                MonarrError::Policy("This episode or video is already being acquired.".into())
+            })?;
         let item = self
             .db
             .get_catalog_item(catalog_item_id)
@@ -3913,7 +3934,6 @@ impl YouTubeEngine {
         }
         validate_catalog_root_path(&item.root_path)?;
 
-        let clean_node_id = node_id.map(str::trim).filter(|s| !s.is_empty());
         let target_node = match clean_node_id {
             Some(nid) => {
                 let nodes = self.db.list_catalog_nodes(&item.id).await?;
@@ -3959,9 +3979,26 @@ impl YouTubeEngine {
         .await?
         {
             publication::Recovery::Fresh => {
-                // Check before staging or selecting an engine so an ownership
-                // failure can never trigger the external downloader fallback.
-                self.verify_catalog_video(&item, &video_id).await?;
+                // Do not hold a queue slot for an already present or claimed target.
+                self.check_wanted_duplicate(&video_id, target_node.as_ref())
+                    .await?;
+                let permit = self.dl_sem.clone().acquire_owned().await.map_err(|e| {
+                    MonarrError::Internal(format!("download semaphore closed: {e}"))
+                })?;
+                let _admission_permit = self.admission.acquire(AdmissionKind::Ytdlp).await?;
+                if monitored {
+                    self.check_monitored_target(&item, target_node.as_ref())
+                        .await?;
+                }
+                // Verify the uploader before creating staging files. Never use a
+                // stream download to discover whether the channel is authorized.
+                let native_available = self.verify_catalog_video(&item, &video_id).await?;
+                if monitored {
+                    self.check_monitored_target(&item, target_node.as_ref())
+                        .await?;
+                }
+                self.check_wanted_duplicate(&video_id, target_node.as_ref())
+                    .await?;
                 tokio::fs::create_dir_all(&staging_dir).await.map_err(|e| {
                     MonarrError::Storage(format!("failed creating staging dir: {e}"))
                 })?;
@@ -3998,10 +4035,6 @@ impl YouTubeEngine {
                     audio_codec: None,
                 };
 
-                let permit = self.dl_sem.clone().acquire_owned().await.map_err(|e| {
-                    MonarrError::Internal(format!("download semaphore closed: {e}"))
-                })?;
-                let _admission_permit = self.admission.acquire(AdmissionKind::Ytdlp).await?;
                 if let Ok(mut guard) = self.active_downloads.lock() {
                     guard.insert(video_id.clone());
                 }
@@ -4019,15 +4052,20 @@ impl YouTubeEngine {
                     .clone()
                     .unwrap_or_else(CancellationToken::new);
                 let timeout_secs = cfg.download_timeout_secs.max(60);
-                let native_res = self
-                    .download_single_video_native(
+                let native_res = if native_available {
+                    self.download_single_video_native(
                         &synth_video,
                         &spec,
                         &staging_dir,
                         timeout_secs,
                         cancel.clone(),
                     )
-                    .await;
+                    .await
+                } else {
+                    Err(MonarrError::Network(
+                        "Native YouTube player unavailable during uploader verification.".into(),
+                    ))
+                };
 
                 let stream_res = match native_res {
                     Ok(meta) => Ok(meta),
@@ -4046,15 +4084,25 @@ impl YouTubeEngine {
                                 .join("%(id)s.%(ext)s")
                                 .to_string_lossy()
                                 .to_string();
-                            let args = presets::build_yt_dlp_args_from_spec(
+                            let epoch = self.auth_revocation_epoch.load(Ordering::Acquire);
+                            let mut cookies = ScopedStagingCookieGuard(
+                                self.materialize_cookies_in_staging(&staging_dir).await,
+                            );
+                            if self.auth_revocation_epoch.load(Ordering::Acquire) != epoch {
+                                cookies.clear_now();
+                            }
+                            let mut args = presets::build_yt_dlp_args_from_spec(
                                 &cfg,
                                 &spec,
                                 &output_tpl,
                                 &canonical_url,
-                                None,
+                                cookies
+                                    .path()
+                                    .or_else(|| cfg.cookies_file.as_deref().filter(|p| p.exists())),
                                 false,
                                 true,
                             )?;
+                            args.insert(0, "--ignore-config".into());
                             self.run_yt_dlp_streaming(
                                 &helper.bin,
                                 &args,
@@ -4368,7 +4416,7 @@ impl YouTubeEngine {
         let sidecar_mf_id = media_file_id.clone();
         let sidecars_for_tx = published_sidecars.clone();
         let cutoff_node_id = updated_node.as_ref().map(|n| n.id.clone());
-        let is_youtube_item_id = item.id.clone();
+        let original_path = dest_path.to_string_lossy().into_owned();
         let policy_rev = youtube_policy_revision(spec);
         let required_jobs = build_youtube_postprocess_v2_jobs(
             &item.id,
@@ -4393,19 +4441,32 @@ impl YouTubeEngine {
                 &required_jobs,
                 claim.as_ref(),
                 move |conn| {
-                    // AS-75 / YT-09: persist is_youtube and cutoff_met atomically in the same TX
-                    // alongside commit_youtube_occurrence_publication_bundle (pending monarr-db SQL update).
-                    conn.execute(
-                        "UPDATE catalog_items
-                         SET metadata_json = json_set(COALESCE(NULLIF(metadata_json, ''), '{}'), '$.is_youtube', json('true'))
-                         WHERE id = ?1",
-                        params![is_youtube_item_id],
-                    )
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    // The bundle has already set is_youtube and the node status.
                     if let Some(ref nid) = cutoff_node_id {
                         conn.execute(
                             "UPDATE catalog_nodes SET cutoff_met = 1 WHERE id = ?1",
                             params![nid],
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        // Availability, file inspection and future duplicate checks
+                        // must see the same episode binding on the first read.
+                        conn.execute(
+                            "INSERT INTO media_file_details
+                               (media_file_id, node_ids_json, release_group, updated_at, original_file_path)
+                             VALUES (?1, json_array(?2), 'YouTube', ?3, ?4)",
+                            params![sidecar_mf_id, nid, now.to_rfc3339(), original_path],
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        conn.execute(
+                            "WITH coverage AS (
+                                 SELECT count(*) AS total,
+                                        count(*) FILTER(WHERE status='available') AS present
+                                   FROM catalog_nodes WHERE catalog_item_id=?1 AND node_kind='episode')
+                             UPDATE catalog_items SET metadata_json=json_set(metadata_json,
+                                 '$.episode_count',total, '$.episode_file_count',present,
+                                 '$.percent_of_episodes',100.0*present/total)
+                             FROM coverage WHERE id=?1 AND kind='tv' AND total>0",
+                            params![sidecar_item_id],
                         )
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
                     }
@@ -4626,6 +4687,19 @@ impl YouTubeEngine {
                 drop(permit);
                 break;
             };
+            let Some(claim) = self.acquisition_claims.acquire(&video.video_id, None)? else {
+                // A wanted episode got here before the feed worker. Retry on
+                // the next tick, once publication or failure is known.
+                let id = video.video_id.clone();
+                self.db.with_conn(move |conn| {
+                    conn.execute(
+                        "UPDATE youtube_videos SET status = 'queued' WHERE video_id = ?1 AND status = 'downloading'",
+                        params![id],
+                    ).map_err(|e| MonarrError::Database(e.to_string()))?;
+                    Ok(())
+                }).await?;
+                break;
+            };
             processed += 1;
             let vid = video.video_id.clone();
             if let Ok(mut guard) = self.active_downloads.lock() {
@@ -4634,6 +4708,7 @@ impl YouTubeEngine {
             let engine = self.clone();
             join_set.spawn(async move {
                 let _permit = permit;
+                let _claim = claim;
                 let _active_guard = YouTubeActiveDownloadGuard {
                     active_tokens: Arc::clone(&engine.active_download_tokens),
                     active_downloads: Arc::clone(&engine.active_downloads),
@@ -4809,6 +4884,14 @@ impl YouTubeEngine {
         {
             (src, None, Some(dest), Some(cid))
         } else {
+            if is_valid_youtube_video_id(&video.video_id)
+                && self.already_owned(&video.video_id, None).await?
+            {
+                self.db
+                    .mark_youtube_video_skipped(&video.video_id, "already_in_library")
+                    .await?;
+                return Ok(DownloadOutcome::Skipped);
+            }
             let (engine, yt_dlp, _) = self.probe_engine_and_binaries().await;
             let fallback_helper = authorized_external_fallback(&cfg, &engine, &yt_dlp);
             let prefer_native = should_prefer_native_youtube_download(
@@ -6130,7 +6213,14 @@ impl YouTubeEngine {
                     source,
                     destination,
                 } => {
-                    if let Some(mut video) = self.db.get_youtube_video(&video_id).await? {
+                    // A channel poll may have discovered this ID since the
+                    // restart. A TV receipt must still replay to its own node.
+                    let feed = if node_id.is_none() {
+                        self.db.get_youtube_video(&video_id).await?
+                    } else {
+                        None
+                    };
+                    if let Some(mut video) = feed {
                         if matches!(video.status.as_str(), "queued" | "downloading") {
                             if video.status == "queued" {
                                 let vid_clone = video.video_id.clone();
@@ -6156,7 +6246,7 @@ impl YouTubeEngine {
                             }
                         }
                     } else if let Ok(Some(item)) = self.db.get_catalog_item(&owner).await {
-                        // AS-77: reconcile pending grab_wanted_video receipts that have no youtube_videos row.
+                        // Reconcile wanted receipts without touching feed ownership.
                         let target_node = if let Some(ref nid) = node_id {
                             self.db
                                 .list_catalog_nodes(&item.id)
@@ -10347,7 +10437,7 @@ pub mod presets {
                     .to_string(),
             );
             args.push("--print".to_string());
-            args.push("after_move:MONARR_META|%(title,id,duration,vcodec,acodec,width,height,fps,tbr,asr,audio_channels,language,upload_date,description)j".to_string());
+            args.push("after_move:MONARR_META|%(.{title,id,duration,vcodec,acodec,width,height,fps,tbr,asr,audio_channels,language,upload_date,description})j".to_string());
         } else {
             args.push("--print-json".to_string());
         }

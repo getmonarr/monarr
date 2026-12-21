@@ -1,0 +1,393 @@
+//! Cross-path exclusion for TV episodes, manual grabs and the feed worker.
+//! The exclusive DB has one writer process. The in-memory claim bridges the
+//! gap before the first durable publication receipt exists, including waits
+//! for the shared download semaphore. Cancellation releases both keys.
+
+use super::*;
+use monarr_core::CatalogNodeKind;
+
+#[derive(Default, Clone)]
+pub(super) struct Claims(Arc<Mutex<HashSet<String>>>);
+
+pub(super) struct Claim {
+    claims: Claims,
+    keys: Vec<String>,
+}
+
+impl Claims {
+    pub(super) fn acquire(&self, video: &str, node: Option<&str>) -> Result<Option<Claim>> {
+        let mut keys = vec![format!("video:{video}")];
+        if let Some(id) = node {
+            keys.push(format!("episode:{id}"));
+        }
+        let mut active = self
+            .0
+            .lock()
+            .map_err(|_| MonarrError::Internal("YouTube acquisition lock poisoned".into()))?;
+        if keys.iter().any(|key| active.contains(key)) {
+            return Ok(None);
+        }
+        active.extend(keys.iter().cloned());
+        Ok(Some(Claim {
+            claims: self.clone(),
+            keys,
+        }))
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.claims.0.lock() {
+            for key in &self.keys {
+                active.remove(key);
+            }
+        }
+    }
+}
+
+impl YouTubeEngine {
+    /// Called only after local reconciliation and official source selection.
+    pub async fn grab_monitored_episode(
+        &self,
+        item_id: &str,
+        node_id: &str,
+        video_url: &str,
+    ) -> Result<Value> {
+        self.grab_wanted_inner(item_id, Some(node_id), video_url, true)
+            .await
+    }
+
+    /// Refresh the series and episode after any wait for admission. A change to
+    /// identity, numbering or air date invalidates the scheduler's selection.
+    pub(super) async fn check_monitored_target(
+        &self,
+        item: &CatalogItem,
+        node: Option<&CatalogNode>,
+    ) -> Result<()> {
+        let held = || {
+            MonarrError::Policy(
+                "The selected episode is no longer monitored, released and missing.".into(),
+            )
+        };
+        let node = node.ok_or_else(held)?;
+        let current = self.db.get_catalog_item(&item.id).await?.ok_or_else(held)?;
+        if current.kind != MediaKind::Tv
+            || !current.monitored
+            || matches!(current.status.as_str(), "retired" | "unmonitored")
+            || current.root_path != item.root_path
+            || current.title != item.title
+        {
+            return Err(held());
+        }
+        let nodes = self.db.list_catalog_nodes(&item.id).await?;
+        let ep = nodes.iter().find(|n| n.id == node.id).ok_or_else(held)?;
+        if ep.node_kind != CatalogNodeKind::Episode
+            || !ep.monitored
+            || ep.air_or_release_at.is_none_or(|at| at > Utc::now())
+            || !matches!(ep.status, NodeStatus::Wanted | NodeStatus::Missing)
+            || ep.title != node.title
+            || ep.index_number.is_none()
+            || ep.secondary_index.is_none()
+            || ep.index_number != node.index_number
+            || ep.secondary_index != node.secondary_index
+            || ep.air_or_release_at != node.air_or_release_at
+            || !ep.domain_meta["dated_tv_file_id"].is_null()
+            || !ep.domain_meta["episode_file_id"].is_null()
+            || ep.parent_node_id.as_ref().is_some_and(|id| {
+                !nodes.iter().any(|n| {
+                    &n.id == id
+                        && n.monitored
+                        && matches!(
+                            n.node_kind,
+                            CatalogNodeKind::Season | CatalogNodeKind::Special
+                        )
+                        && n.status != NodeStatus::Unmonitored
+                })
+            })
+        {
+            return Err(held());
+        }
+        Ok(())
+    }
+
+    /// Also check unbound legacy files (exact, case-sensitive YouTube ID)
+    /// and outstanding receipts in *other* staging directories. The caller
+    /// first attempts recovery of its own staging directory.
+    pub(super) async fn already_owned(&self, video: &str, node: Option<&str>) -> Result<bool> {
+        let video = video.to_owned();
+        let node = node.map(str::to_owned);
+        self.db
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT EXISTS (
+                    SELECT 1 FROM media_files
+                    WHERE superseded=0 AND instr(path, '[' || ?1 || ']') > 0
+                 ) OR EXISTS (
+                    SELECT 1 FROM media_file_details d
+                    JOIN media_files f ON f.id=d.media_file_id
+                    WHERE f.superseded=0 AND d.release_group='YouTube'
+                      AND instr(d.original_file_path, '[' || ?1 || ']') > 0
+                 ) OR EXISTS (
+                    SELECT 1 FROM kv_settings
+                    WHERE key GLOB 'publication.youtube.v1.*'
+                      AND (json_extract(value_json,'$.video_id')=?1
+                        OR json_extract(value_json,'$.node_id')=?2)
+                 ) OR (?2 IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM media_file_details d
+                    JOIN media_files f ON f.id=d.media_file_id
+                    JOIN catalog_nodes n ON n.catalog_item_id=f.catalog_item_id
+                    JOIN json_each(d.node_ids_json) b
+                    WHERE f.superseded=0 AND n.id=?2 AND b.value=n.id
+                 ))",
+                    params![video, node],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+    }
+
+    /// Preflight for the scheduler. The actual grab takes a claim and repeats
+    /// these checks after waiting, so this result is not a grant to download.
+    pub async fn youtube_video_held(&self, video_id: &str) -> Result<bool> {
+        if !is_valid_youtube_video_id(video_id) {
+            return Err(MonarrError::Parse("Invalid YouTube video ID".into()));
+        }
+        if self
+            .acquisition_claims
+            .0
+            .lock()
+            .map_err(|_| MonarrError::Internal("YouTube acquisition lock poisoned".into()))?
+            .contains(&format!("video:{video_id}"))
+        {
+            return Ok(true);
+        }
+        self.video_or_target_held(video_id, None).await
+    }
+
+    async fn video_or_target_held(&self, video: &str, node: Option<&str>) -> Result<bool> {
+        if self.db.get_youtube_video(video).await?.is_some_and(|v| {
+            matches!(v.status.as_str(), "queued" | "downloading" | "downloaded")
+                || v.media_file_id.is_some()
+                || v.file_path.is_some()
+        }) {
+            return Ok(true);
+        }
+        self.already_owned(video, node).await
+    }
+
+    pub(super) async fn check_wanted_duplicate(
+        &self,
+        video: &str,
+        node: Option<&CatalogNode>,
+    ) -> Result<()> {
+        if node.is_some_and(|n| {
+            n.node_kind == CatalogNodeKind::Episode
+                && (matches!(
+                    n.status,
+                    NodeStatus::Available
+                        | NodeStatus::Upgradeable
+                        | NodeStatus::Downloading
+                        | NodeStatus::Importing
+                        | NodeStatus::Snatched
+                ) || !n.domain_meta["dated_tv_file_id"].is_null()
+                    || !n.domain_meta["episode_file_id"].is_null())
+        }) || self
+            .video_or_target_held(video, node.map(|n| n.id.as_str()))
+            .await?
+        {
+            return Err(MonarrError::Policy(
+                "This episode or video is already in the library, queued or being imported.".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use axum::{routing::post, Json, Router};
+    use monarr_core::{ExternalIdRef, ExternalIdScheme};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn monitored_fallback_verifies_before_download_binds_once_and_excludes_feeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let item = CatalogItem {
+            id: "show".into(),
+            kind: MediaKind::Tv,
+            title: "Local Test".into(),
+            year: None,
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: dir.path().join("show"),
+            status: "wanted".into(),
+            metadata_json: json!({"network":"YouTube"}),
+            created_at: now,
+            updated_at: now,
+        };
+        let mut episode = CatalogNode {
+            id: "episode".into(),
+            node_kind: CatalogNodeKind::Episode,
+            catalog_item_id: item.id.clone(),
+            parent_node_id: Some("specials".into()),
+            index_number: Some(0),
+            secondary_index: Some(1),
+            title: "The first test".into(),
+            monitored: true,
+            air_or_release_at: Some(now + ChronoDuration::days(1)),
+            status: NodeStatus::Missing,
+            cutoff_met: false,
+            domain_meta: json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        let mut specials = CatalogNode {
+            id: "specials".into(),
+            node_kind: CatalogNodeKind::Special,
+            parent_node_id: None,
+            secondary_index: None,
+            monitored: false,
+            ..episode.clone()
+        };
+        db.upsert_catalog_item(&item).await.unwrap();
+        db.upsert_external_id(&ExternalIdRef {
+            catalog_item_id: item.id.clone(),
+            scheme: ExternalIdScheme::YouTubeChannel,
+            value: "UCG2CL6EUjG8TVT1Tpl9nJdg".into(),
+        })
+        .await
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route("/youtubei/v1/player", post(|Json(req): Json<Value>| async move {
+            match req["videoId"].as_str() {
+                Some("native00001") => Json(json!({
+                    "videoDetails": {"videoId":req["videoId"],"channelId":"UCG2CL6EUjG8TVT1Tpl9nJdg", "title":"Native", "lengthSeconds":"42"},
+                    "microformat":{"playerMicroformatRenderer":{"uploadDate":"2024-02-29"}}
+                })),
+                Some("conflict001") => Json(json!({"videoDetails":{"videoId":"wrongID0001","channelId":"UCG2CL6EUjG8TVT1Tpl9nJdg"}})),
+                _ => Json(json!({"playabilityStatus":{"status":"UNPLAYABLE"}})),
+            }
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let helper = dir.path().join("helper");
+        let log = dir.path().join("calls");
+        std::fs::write(&helper, r#"#!/bin/sh
+set -eu
+if [ "$1" = "--version" ]; then echo "2026.12.12"; exit; fi
+log="$(dirname "$0")/calls"
+[ "$1" = "--ignore-config" ]
+case "$*" in
+  *--simulate*--skip-download*'%(.{id,channel_id,title,upload_date,duration,live_status})j'*)
+    echo "lookup" >> "$log"
+    case "$*" in
+      *wrongOwn001) echo '{"id":"wrongOwn001","channel_id":"UC5PYHgAzJ1wLEidB58SK6Xw"}' ;;
+      *) echo '{"id":"verified001","channel_id":"UCG2CL6EUjG8TVT1Tpl9nJdg","title":"The first test","duration":123,"upload_date":"20230415"}' ;;
+    esac
+    ;;
+  *'after_move:MONARR_META|%(.{'*'verified001')
+    echo "download" >> "$log"
+    while [ "$1" != "-o" ]; do shift; done
+    echo "synthetic payload" > "$(dirname "$2")/verified001.mp4"
+    echo 'MONARR_META|{"id":"verified001","title":"The first test","duration":123}'
+    ;;
+  *) exit 1 ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = FeedsDomainConfig {
+            root_path: dir.path().to_path_buf(),
+            yt_dlp_bin: helper.to_string_lossy().into_owned(),
+            ffmpeg_bin: String::new(),
+            sleep_between_downloads_secs: 0,
+            ..Default::default()
+        };
+        let engine = YouTubeEngine::new(cfg, db.clone(), EventBus::default())
+            .with_test_endpoints(&base, &base);
+        let grab = |url| engine.grab_monitored_episode("show", "episode", url);
+        let url = "https://youtu.be/verified001";
+        let native = engine.episode_video_details("native00001").await.unwrap();
+        assert_eq!(native.1, "Native");
+        assert_eq!(native.2, "20240229");
+        assert_eq!(native.3, 42);
+        assert!(engine.episode_video_details("conflict001").await.is_err());
+        db.upsert_catalog_nodes_batch(&[specials.clone(), episode.clone()])
+            .await
+            .unwrap();
+        assert!(matches!(grab(url).await, Err(MonarrError::Policy(_))));
+        episode.air_or_release_at = Some(now - ChronoDuration::days(1));
+        db.upsert_catalog_nodes_batch(std::slice::from_ref(&episode))
+            .await
+            .unwrap();
+        assert!(matches!(grab(url).await, Err(MonarrError::Policy(_))));
+        specials.monitored = true;
+        db.upsert_catalog_nodes_batch(&[specials]).await.unwrap();
+
+        let claim = engine
+            .acquisition_claims
+            .acquire("verified001", Some("episode"))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            grab("https://youtu.be/different01").await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(matches!(
+            engine.grab_wanted_video("show", None, url).await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(engine.youtube_video_held("verified001").await.unwrap());
+        drop(claim);
+        assert!(!engine.youtube_video_held("verified001").await.unwrap());
+        assert!(!log.exists());
+
+        assert!(matches!(
+            grab("https://youtu.be/wrongOwn001").await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(matches!(
+            grab("https://youtu.be/mismatch001").await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(!item.root_path.join(".staging").exists());
+        let helper_details = engine.episode_video_details("verified001").await.unwrap();
+        assert_eq!(helper_details.2, "20230415");
+        assert_eq!(helper_details.3, 123);
+        let published = grab(url).await.unwrap();
+        assert_eq!(published["node_id"], "episode");
+        assert_eq!(published["node_status"], "available");
+        let fresh = db.get_catalog_item("show").await.unwrap().unwrap();
+        assert_eq!(fresh.metadata_json["episode_file_count"], 1);
+        assert_eq!(fresh.metadata_json["percent_of_episodes"], 100.0);
+        let rows = db.list_media_file_details_for_item("show").await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].node_ids, ["episode"]);
+        assert_eq!(rows[0].media_file_id, published["media_file_id"]);
+        assert!(engine.youtube_video_held("verified001").await.unwrap());
+        assert!(engine
+            .already_owned("different01", Some("episode"))
+            .await
+            .unwrap());
+        assert!(matches!(grab(url).await, Err(MonarrError::Policy(_))));
+        assert!(matches!(
+            engine.grab_wanted_video("show", None, url).await,
+            Err(MonarrError::Policy(_))
+        ));
+        // Simulate a channel discovering the same video after the TV import.
+        engine
+            .grab_video_or_url(serde_json::from_value(json!({"url":url})).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(engine.process_queue_batch(1).await.unwrap()["skipped"], 1);
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(calls.lines().filter(|line| *line == "download").count(), 1);
+        assert_eq!(db.list_media_files(Some(item.id)).await.unwrap().len(), 1);
+        server.abort();
+    }
+}

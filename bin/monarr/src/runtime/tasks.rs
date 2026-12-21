@@ -35,6 +35,13 @@ impl MonarrRuntime {
                 core_tasks.push(("verified_labels", handle));
             }
         }
+        #[cfg(all(feature = "media-tv", feature = "media-feeds"))]
+        if serving {
+            core_tasks.push((
+                "youtube_tv",
+                tokio::spawn(Arc::clone(self).run_youtube_tv()),
+            ));
+        }
         let runtime = Arc::clone(self);
         let heartbeat_events = triage_events.clone();
         let heartbeat_data_dir = cfg.general.data_dir.clone();

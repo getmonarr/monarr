@@ -10,11 +10,111 @@ use monarr_db::{
     rusqlite::{params, Error},
     MediaFileEntry, MediaRevision,
 };
+use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub(crate) const KEY: &str = "dated_tv_file_id";
+const OBSERVED: &str = "dated_tv_observation";
+// Bound both failed reads and successes. The scheduler can resume a full batch
+// after ten seconds. An idle library keeps the slower periodic inventory cadence.
+const PROOF_BATCH: usize = 16;
+pub(super) struct Scan {
+    next: Instant,
+    after: Option<String>,
+}
+
+fn numbered(path: &Path, owner: &CatalogItem) -> Option<(i32, i32)> {
+    if !MediaManager::youtube_series(owner)
+        || !path.starts_with(&owner.root_path)
+        || !matches!(path.extension()?.to_str()?, "mp4" | "mkv" | "webm")
+    {
+        return None;
+    }
+    let stem = path.file_stem()?.to_str()?;
+    if words(stem).split_whitespace().any(|w| {
+        matches!(
+            w,
+            "trailer" | "sample" | "preview" | "teaser" | "promo" | "shorts"
+        )
+    }) {
+        return None;
+    }
+    let parsed = monarr_scoring::parse_episode_title(stem);
+    match (
+        parsed.season_numbers.as_slice(),
+        parsed.episode_numbers.as_slice(),
+    ) {
+        ([season], [episode]) if !parsed.is_split_episode => Some((*season, *episode)),
+        _ => None,
+    }
+}
+
+fn number(n: &CatalogNode) -> Option<(i32, i32)> {
+    Some((n.index_number?, n.secondary_index?))
+}
+
+fn airing(n: &CatalogNode) -> Option<(NaiveDate, String)> {
+    let title = words(&n.title);
+    if title.is_empty() || n.node_kind != CatalogNodeKind::Episode {
+        return None;
+    }
+    Some((n.air_or_release_at?.date_naive(), title))
+}
+
+// A numbered file's episode identity comes from its own series. Aliases may
+// have a different sequence number but must have the same title and air date.
+fn numbered_source(nodes: &[CatalogNode], pair: (i32, i32)) -> Option<&CatalogNode> {
+    let mut rows = nodes
+        .iter()
+        .filter(|n| n.node_kind == CatalogNodeKind::Episode && number(n) == Some(pair));
+    rows.next().filter(|_| rows.next().is_none())
+}
+
+// Stat-bound observation of a complete read for legacy files with no independently
+// trusted digest. This is strictly local episode availability. Never synthesize a
+// media_file_revisions row, playback grant or verified badge from scanned bytes.
+#[cfg(unix)]
+fn observation(file: &MediaFileEntry) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.path.symlink_metadata().ok()?;
+    if !meta.is_file()
+        || !file.path.is_absolute()
+        || crate::is_restricted_catalog_path(&file.path)
+        || (meta.dev(), meta.ino(), meta.len()) != (file.dev, file.ino, file.size_bytes)
+        || meta.len() == 0
+        || meta.dev() == 0
+        || meta.ino() == 0
+        || meta.ctime_nsec() == 0
+        || file.path.parent()?.is_symlink()
+    {
+        return None;
+    }
+    Some(format!(
+        "{}:{}:{}:{}:{}:{}:{}",
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+        meta.mtime(),
+        meta.mtime_nsec()
+    ))
+}
+
+#[cfg(not(unix))]
+fn observation(_: &MediaFileEntry) -> Option<String> {
+    None
+}
+
+#[derive(Clone)]
+struct Proof {
+    file: MediaFileEntry,
+    revision: MediaRevision,
+    observation: Option<String>,
+    bound_node: Option<(String, String)>,
+}
 
 fn db_err(e: Error) -> MonarrError {
     MonarrError::Database(e.to_string())
@@ -121,11 +221,75 @@ fn title_matches(video: &str, node: &CatalogNode) -> bool {
                 && format!(" {video} ").contains(&format!(" {title} "))))
 }
 
+// Provider dates can straddle midnight. Only an exact, descriptive title
+// can bridge one day. Partial titles and numbered files stay on the same day.
+fn neighboring_dates(day: NaiveDate) -> impl Iterator<Item = NaiveDate> {
+    [Some(day), day.pred_opt(), day.succ_opt()]
+        .into_iter()
+        .flatten()
+}
+
+fn dated_match(day: NaiveDate, title: &str, node: &CatalogNode) -> bool {
+    let Some(airing) = node.air_or_release_at.map(|t| t.date_naive()) else {
+        return false;
+    };
+    match (day - airing).num_days() {
+        0 => title_matches(title, node),
+        -1 | 1 => title.split_whitespace().count() >= 4 && words(&node.title) == title,
+        _ => false,
+    }
+}
+
 fn marker(n: &CatalogNode) -> Option<&str> {
     n.domain_meta.get(KEY)?.as_str()
 }
 
 impl MediaManager {
+    /// Handle only the absence of a baseline. A failed, changed or held native
+    /// revision must never fall through to this display-only path.
+    async fn legacy_observations(
+        &self,
+        ids: &[String],
+    ) -> Result<HashMap<String, (MediaFileEntry, String)>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let requested = json!(ids).to_string();
+        let files = self.db.with_conn(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "WITH blocked AS MATERIALIZED (
+                    SELECT x.root_path, xf.dev, xf.ino, xf.path FROM catalog_items x
+                    LEFT JOIN media_files xf ON xf.catalog_item_id=x.id WHERE monarr_restricted_kind(x.kind))
+                 SELECT f.id,f.catalog_item_id,f.path,f.size_bytes,f.dev,f.ino,f.quality_label,f.score,f.imported_at
+                 FROM media_files f JOIN catalog_items c ON c.id=f.catalog_item_id
+                 WHERE f.id IN (SELECT value FROM json_each(?1)) AND c.kind='tv' AND f.superseded=0
+                 AND f.source_info_hash IS NULL AND NOT EXISTS
+                   (SELECT 1 FROM media_file_revisions r WHERE r.media_file_id=f.id)
+                 AND NOT EXISTS (SELECT 1 FROM blocked x WHERE
+                       (x.dev=f.dev AND x.ino=f.ino) OR x.path=f.path
+                        OR (x.root_path!='' AND instr(f.path,rtrim(x.root_path,'/')||'/')=1))"
+            ).map_err(db_err)?;
+            let rows = stmt.query_map([requested], |r| Ok(MediaFileEntry {
+                id:r.get(0)?,catalog_item_id:r.get(1)?,path:r.get::<_,String>(2)?.into(),
+                size_bytes:r.get::<_,i64>(3)? as u64,dev:r.get::<_,i64>(4)? as u64,ino:r.get::<_,i64>(5)? as u64,
+                quality_label:r.get(6)?,score:r.get(7)?,source_info_hash:None,
+                imported_at:r.get::<_,String>(8)?.parse().unwrap_or_default()
+            })).map_err(db_err)?;
+            rows.collect::<std::result::Result<Vec<_>,_>>().map_err(db_err)
+        }).await?;
+        tokio::task::spawn_blocking(move || {
+            files
+                .into_iter()
+                .filter_map(|file| {
+                    let stamp = observation(&file)?;
+                    Some((file.id.clone(), (file, stamp)))
+                })
+                .collect()
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
     /// Read-only resolution. A stale or manually forged marker alone is not proof.
     pub(crate) async fn dated_tv_aliases(
         &self,
@@ -136,11 +300,20 @@ impl MediaManager {
             return Ok(HashMap::new());
         }
         let files = self.db.monarr_revision_badges(&ids).await?;
+        let missing: Vec<_> = nodes
+            .iter()
+            .filter(|n| n.domain_meta[OBSERVED].is_object())
+            .filter_map(marker)
+            .filter(|id| !files.contains_key(*id))
+            .map(str::to_owned)
+            .collect();
+        let legacy = self.legacy_observations(&missing).await?;
         let series: HashSet<_> = nodes
             .iter()
             .filter(|n| marker(n).is_some())
             .map(|n| n.catalog_item_id.clone())
             .chain(files.values().map(|f| f.catalog_item_id.clone()))
+            .chain(legacy.values().map(|(f, _)| f.catalog_item_id.clone()))
             .collect();
         let items: HashMap<_, _> = self
             .db
@@ -149,36 +322,164 @@ impl MediaManager {
             .into_iter()
             .map(|it| (it.id.clone(), it))
             .collect();
+        let mut numbered_airings = HashMap::new();
+        let mut source_nodes = HashMap::new();
+        for file in files.values().chain(legacy.values().map(|(f, _)| f)) {
+            let Some(owner) = items.get(&file.catalog_item_id) else {
+                continue;
+            };
+            if dated_title(&file.path, owner).is_some() {
+                continue;
+            }
+            let Some(pair) = numbered(&file.path, owner) else {
+                continue;
+            };
+            if !source_nodes.contains_key(&owner.id) {
+                source_nodes.insert(
+                    owner.id.clone(),
+                    self.db.list_catalog_nodes(&owner.id).await?,
+                );
+            }
+            if let Some(key) = numbered_source(&source_nodes[&owner.id], pair).and_then(airing) {
+                numbered_airings.insert(&file.id, key);
+            }
+        }
         Ok(nodes
             .iter()
             .filter_map(|n| {
-                let f = files.get(marker(n)?)?;
+                let id = marker(n)?;
+                let f = files.get(id).or_else(|| {
+                    let (f, stamp) = legacy.get(id)?;
+                    (n.domain_meta[OBSERVED]["file_id"] == id
+                        && n.domain_meta[OBSERVED]["stamp"] == *stamp
+                        && n.domain_meta[OBSERVED]["sha256"].as_str()?.len() == 64)
+                        .then_some(f)
+                })?;
                 let owner = items.get(&f.catalog_item_id)?;
-                let (date, title) = dated_title(&f.path, owner)?;
+                let matches = if let Some((date, title)) = dated_title(&f.path, owner) {
+                    dated_match(date, &title, n)
+                } else {
+                    numbered_airings.get(&f.id) == Some(&airing(n)?)
+                };
                 (n.node_kind == CatalogNodeKind::Episode
+                    && n.status == NodeStatus::Available
                     && f.source_info_hash.is_none()
-                    && date == n.air_or_release_at?.date_naive()
                     && same_series(owner, items.get(&n.catalog_item_id)?)
-                    && title_matches(&title, n))
-                .then(|| (n.id.clone(), f.clone()))
+                    && matches)
+                    .then(|| (n.id.clone(), f.clone()))
             })
             .collect())
     }
 
-    pub(crate) async fn reconcile_dated_tv_files(&self) -> Result<usize> {
+    /// Exclusion only. Ambiguity, a pending integrity read, and an unbound file
+    /// all prevent another grab. None of them establish episode availability.
+    pub async fn youtube_local_coverage(
+        &self,
+        item: &CatalogItem,
+        nodes: &[CatalogNode],
+    ) -> Result<HashSet<String>> {
+        if item.kind != MediaKind::Tv {
+            return Ok(HashSet::new());
+        }
+        let owners: HashMap<_, _> = self
+            .db
+            .list_catalog_items(Some(MediaKind::Tv))
+            .await?
+            .into_iter()
+            .filter(|source| same_series(source, item))
+            .map(|source| (source.id.clone(), source))
+            .collect();
+        let ids: Vec<_> = owners.keys().cloned().collect();
+        let files = self.db.list_media_files_for_items(&ids).await?;
+        let links = self.db.list_media_file_details_for_items(&ids).await?;
+        let mut held: HashSet<_> = links
+            .values()
+            .flatten()
+            .flat_map(|d| d.node_ids.iter().cloned())
+            .collect();
+        let mut matched = HashSet::new();
+        let mut dates = HashMap::<NaiveDate, Vec<_>>::new();
+        let mut numbers = HashMap::<String, HashSet<_>>::new();
+        for f in files {
+            let Some(owner) = owners.get(&f.catalog_item_id) else {
+                continue;
+            };
+            if let Some((date, title)) = dated_title(&f.path, owner) {
+                dates.entry(date).or_default().push(title);
+            } else if let Some(pair) = numbered(&f.path, owner) {
+                numbers.entry(owner.id.clone()).or_default().insert(pair);
+            }
+        }
+        for id in ids {
+            let siblings;
+            let eps = if id == item.id {
+                nodes
+            } else {
+                siblings = self.db.list_catalog_nodes(&id).await?;
+                &siblings
+            };
+            for n in eps
+                .iter()
+                .filter(|n| n.catalog_item_id == id && n.node_kind == CatalogNodeKind::Episode)
+            {
+                if n.status == NodeStatus::Available
+                    || marker(n).is_some()
+                    || !n.domain_meta["episode_file_id"].is_null()
+                    || held.contains(&n.id)
+                    || number(n)
+                        .is_some_and(|pair| numbers.get(&id).is_some_and(|set| set.contains(&pair)))
+                    || n.air_or_release_at.is_some_and(|d| {
+                        neighboring_dates(d.date_naive()).any(|day| {
+                            dates.get(&day).is_some_and(|rows| {
+                                rows.iter().any(|title| dated_match(day, title, n))
+                            })
+                        })
+                    })
+                {
+                    held.insert(n.id.clone());
+                    if let Some(key) = airing(n) {
+                        matched.insert(key);
+                    }
+                }
+            }
+        }
+        Ok(nodes
+            .iter()
+            .filter(|n| {
+                n.catalog_item_id == item.id
+                    && n.node_kind == CatalogNodeKind::Episode
+                    && (held.contains(&n.id) || airing(n).is_some_and(|key| matched.contains(&key)))
+            })
+            .map(|n| n.id.clone())
+            .collect())
+    }
+
+    /// A first scan, a scan holding the lock, and an unfinished batch all
+    /// suspend acquisition. Recheck coverage per target even after a full pass.
+    pub async fn youtube_matching_pending(&self) -> bool {
+        let Ok(scan) = self.dated_tv_scan.try_lock() else {
+            return true;
+        };
+        scan.as_ref().is_none_or(|state| state.after.is_some())
+    }
+
+    pub async fn reconcile_dated_tv_files(&self) -> Result<usize> {
         let guard = self.automation_guard(MediaKind::Tv);
         let cfg = self.media_cfg();
         if !cfg.tv_automation_enabled || cfg.tv_automation_dry_run {
             return Ok(0);
         }
         self.ensure_domain_mutation_allowed(MediaKind::Tv, "match dated TV files")?;
-        let Ok(mut last) = self.dated_tv_scan.try_lock() else {
+        let Ok(mut next_scan) = self.dated_tv_scan.try_lock() else {
             return Ok(0);
         };
-        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(15 * 60)) {
+        if next_scan
+            .as_ref()
+            .is_some_and(|scan| Instant::now() < scan.next)
+        {
             return Ok(0);
         }
-        *last = Some(Instant::now());
+        let after = next_scan.take().and_then(|scan| scan.after);
         let canary = crate::wanted_search::normalized_canary_ids(&cfg.tv_canary_item_ids);
         let items: HashMap<_, _> = self
             .db
@@ -188,26 +489,34 @@ impl MediaManager {
             .filter(|i| i.monitored && !matches!(i.status.as_str(), "retired" | "unmonitored"))
             .map(|it| (it.id.clone(), it))
             .collect();
+        let youtube_owners = json!(items
+            .values()
+            .filter(|c| Self::youtube_series(c))
+            .map(|c| &c.id)
+            .collect::<Vec<_>>())
+        .to_string();
         let (videos, mut targets) = self
             .db
-            .with_conn(|conn| {
+            .with_conn(move |conn| {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT f.id, f.catalog_item_id, f.path FROM media_files f
+                        "SELECT f.id, f.catalog_item_id, f.path, r.media_file_id IS NOT NULL, d.node_ids_json FROM media_files f
                  JOIN catalog_items c ON c.id=f.catalog_item_id
-                 JOIN media_file_revisions r ON r.media_file_id=f.id
+                 LEFT JOIN media_file_revisions r ON r.media_file_id=f.id
                  LEFT JOIN media_file_details d ON d.media_file_id=f.id
                  WHERE c.kind='tv' AND f.superseded=0 AND f.source_info_hash IS NULL
-                   AND f.path GLOB '*/Season ????/s????.e?????? - *'
-                   AND (d.media_file_id IS NULL OR d.node_ids_json='[]')",
+                   AND (f.path GLOB '*/Season ????/s????.e?????? - *'
+                        OR f.catalog_item_id IN (SELECT value FROM json_each(?1)))",
                     )
                     .map_err(db_err)?;
                 let files = stmt
-                    .query_map([], |r| {
+                    .query_map([youtube_owners], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
                             r.get::<_, String>(2)?,
+                            r.get::<_, bool>(3)?,
+                            r.get::<_, Option<String>>(4)?,
                         ))
                     })
                     .map_err(db_err)?
@@ -230,13 +539,48 @@ impl MediaManager {
             .await?;
         let mut by_date = HashMap::<NaiveDate, Vec<_>>::new();
         let mut owners = HashSet::new();
-        for (fid, owner, path) in videos {
+        let mut source_nodes = HashMap::new();
+        let mut native = HashSet::new();
+        let mut bindings = HashMap::new();
+        for (fid, owner, path, has_revision, linked) in videos {
             let Some(source) = items.get(&owner) else {
                 continue;
             };
-            let Some((date, title)) = dated_title(Path::new(&path), source) else {
+            let bound = linked.filter(|raw| raw != "[]");
+            let (date, title, pair) = if let Some((date, title)) =
+                dated_title(Path::new(&path), source)
+            {
+                if bound.is_some() {
+                    continue;
+                }
+                (date, title, None)
+            } else if let Some(pair) = numbered(Path::new(&path), source) {
+                // Interpret SxxExx in the owning series first. A sibling may
+                // reuse it only for the same title and air date.
+                if !source_nodes.contains_key(&owner) {
+                    source_nodes.insert(owner.clone(), self.db.list_catalog_nodes(&owner).await?);
+                }
+                let Some(n) = numbered_source(&source_nodes[&owner], pair) else {
+                    continue;
+                };
+                if let Some(ids) = bound {
+                    if serde_json::from_str::<Vec<String>>(&ids).ok().as_deref()
+                        != Some(std::slice::from_ref(&n.id))
+                    {
+                        continue;
+                    }
+                    bindings.insert(fid.clone(), (n.id.clone(), n.updated_at.to_rfc3339()));
+                }
+                let Some((date, title)) = airing(n) else {
+                    continue;
+                };
+                (date, title, Some(pair))
+            } else {
                 continue;
             };
+            if has_revision {
+                native.insert(fid.clone());
+            }
             if owners.insert(owner) {
                 targets.extend(
                     items
@@ -248,10 +592,10 @@ impl MediaManager {
             by_date
                 .entry(date)
                 .or_default()
-                .push((fid, source, title, path));
+                .push((fid, source, title, path, pair));
         }
         let mut proposals = Vec::new();
-        let mut used = HashSet::new();
+        let mut used = HashMap::new();
         let mut ambiguous = HashSet::new();
         let now = Utc::now();
         for target in targets {
@@ -273,17 +617,33 @@ impl MediaManager {
                 let mut matches = node
                     .air_or_release_at
                     .filter(|d| *d <= now)
-                    .and_then(|d| by_date.get(&d.date_naive()))
                     .into_iter()
-                    .flatten()
-                    .filter(|(_, source, title, _)| {
-                        same_series(source, item) && title_matches(title, &node)
+                    .flat_map(|d| neighboring_dates(d.date_naive()))
+                    .flat_map(|day| {
+                        by_date
+                            .get(&day)
+                            .into_iter()
+                            .flatten()
+                            .map(move |v| (day, v))
+                    })
+                    .filter_map(|(day, candidate)| {
+                        let (_, source, title, _, pair) = candidate;
+                        (same_series(source, item)
+                            && match pair {
+                                Some(_) => airing(&node)
+                                    .is_some_and(|(aired, text)| aired == day && text == *title),
+                                None => dated_match(day, title, &node),
+                            })
+                        .then_some(candidate)
                     });
                 let matched = matches.next().filter(|_| matches.next().is_none());
-                if let Some((id, _, _, _)) = matched {
-                    let pair = (&item.id, id);
-                    if !used.insert(pair) {
-                        ambiguous.insert(pair);
+                if let Some((id, ..)) = matched {
+                    let key = airing(&node);
+                    if used
+                        .insert(id, key.clone())
+                        .is_some_and(|prior| prior != key)
+                    {
+                        ambiguous.insert(id);
                     }
                 }
                 if old.is_some() || matched.is_some() {
@@ -291,23 +651,27 @@ impl MediaManager {
                 }
             }
         }
-        proposals.sort_by_key(|(n, _, _)| std::cmp::Reverse(n.air_or_release_at));
+        // Keep aliases contiguous and advance past attempted proofs even if a
+        // source is inaccessible or rejected at commit. Retry them next pass.
+        proposals.sort_by_key(|(_, _, candidate)| candidate.map(|(id, ..)| id));
         let ids: HashSet<_> = proposals
             .iter()
             .filter_map(|(_, _, candidate)| candidate.map(|(id, ..)| id.clone()))
             .collect();
         // Cheap revision stamps filter missing/changed files before assigning the
         // bounded full-proof budget. One proof serves all aliases for that video.
-        let valid = self
-            .db
-            .monarr_revision_badges(&ids.into_iter().collect::<Vec<_>>())
-            .await?;
+        let (native_ids, legacy_ids): (Vec<_>, Vec<_>) =
+            ids.into_iter().partition(|id| native.contains(id));
+        let valid = self.db.monarr_revision_badges(&native_ids).await?;
+        let legacy = self.legacy_observations(&legacy_ids).await?;
         let mut proofs = HashMap::new();
+        let mut attempts = HashSet::new();
+        let mut pending = false;
         let mut changed = 0;
         for (node, item, candidate) in proposals {
             let old = marker(&node);
-            let candidate = candidate.filter(|(id, _, _, _)| {
-                !ambiguous.contains(&(&item.id, id))
+            let candidate = candidate.filter(|(id, ..)| {
+                !ambiguous.contains(id)
                     && node.domain_meta["episode_file_id"].is_null()
                     && matches!(
                         node.status,
@@ -315,9 +679,10 @@ impl MediaManager {
                     )
             });
             let mut proof = None;
-            if let Some((id, src, _, path)) = candidate {
+            if let Some((id, src, _, path, _)) = candidate {
                 let file = Path::new(path);
-                if !valid.contains_key(id) {
+                let previous = &node.domain_meta[OBSERVED];
+                if !valid.contains_key(id) && !legacy.contains_key(id) {
                     // An offline mount is not a deletion. Release only a missing
                     // file whose parent directory remains accessible.
                     if old != Some(id)
@@ -329,24 +694,68 @@ impl MediaManager {
                         continue;
                     }
                 } else {
-                    if old == Some(id) && node.status == NodeStatus::Available {
+                    if old == Some(id)
+                        && node.status == NodeStatus::Available
+                        && (valid.contains_key(id)
+                            || legacy
+                                .get(id)
+                                .is_some_and(|(_, stamp)| previous["stamp"] == *stamp))
+                    {
                         continue;
                     }
                     if !proofs.contains_key(id) {
-                        if proofs.len() >= 6 {
+                        if after.as_ref().is_some_and(|start| id <= start) || attempts.contains(id)
+                        {
                             continue;
                         }
-                        match self.db.verified_media_file_revision(id).await {
-                            Ok(Some(pair))
-                                if pair.0.catalog_item_id == src.id && pair.0.path == file =>
+                        if attempts.len() >= PROOF_BATCH {
+                            pending = true;
+                            continue;
+                        }
+                        attempts.insert(id);
+                        let result = if let Some((entry, stamp)) = legacy.get(id) {
+                            self.db.capture_file_revision(entry).await.map(|revision| {
+                                Some(Proof {
+                                    file: entry.clone(),
+                                    revision,
+                                    observation: Some(stamp.clone()),
+                                    bound_node: bindings.get(id).cloned(),
+                                })
+                            })
+                        } else {
+                            self.db.verified_media_file_revision(id).await.map(|pair| {
+                                pair.map(|(file, revision)| Proof {
+                                    file,
+                                    revision,
+                                    observation: None,
+                                    bound_node: bindings.get(id).cloned(),
+                                })
+                            })
+                        };
+                        match result {
+                            Ok(Some(p))
+                                if p.file.catalog_item_id == src.id && p.file.path == file =>
                             {
-                                proofs.insert(id, pair);
+                                proofs.insert(id, p);
                             }
                             Ok(_) | Err(MonarrError::Io(_)) => continue,
+                            Err(MonarrError::Policy(reason))
+                                if reason == "media revision unavailable" =>
+                            {
+                                continue
+                            }
                             Err(err) => return Err(err),
                         }
                     }
                     proof = proofs.get(id).cloned();
+                    // Never silently accept an in-place replacement of observed bytes.
+                    if previous["file_id"] == *id
+                        && previous["sha256"].as_str().is_some_and(|prior| {
+                            proof.as_ref().is_some_and(|p| p.revision.sha256() != prior)
+                        })
+                    {
+                        proof = None;
+                    }
                 }
             }
             if proof.is_none() && old.is_none() {
@@ -357,14 +766,18 @@ impl MediaManager {
                 .await?;
             changed += self.publish_dated_match(node, proof).await?;
         }
+        *next_scan = Some(Scan {
+            next: Instant::now() + Duration::from_secs(if pending { 10 } else { 15 * 60 }),
+            after: if pending {
+                attempts.into_iter().max().cloned()
+            } else {
+                None
+            },
+        });
         Ok(changed)
     }
 
-    async fn publish_dated_match(
-        &self,
-        node: CatalogNode,
-        proof: Option<(MediaFileEntry, MediaRevision)>,
-    ) -> Result<usize> {
+    async fn publish_dated_match(&self, node: CatalogNode, proof: Option<Proof>) -> Result<usize> {
         self.db.with_conn(move |conn| {
             let tx = conn.transaction().map_err(db_err)?;
             let active:bool = tx.query_row(
@@ -375,30 +788,44 @@ impl MediaManager {
             ).map_err(db_err)?;
             let mut meta = node.domain_meta.clone();
             let Some(obj) = meta.as_object_mut() else {return Ok(0);};
-            let status = if let Some((file, revision)) = proof.filter(|_| !active) {
+            let status = if let Some(Proof {file, revision,observation,bound_node}) = proof.filter(|_| !active) {
                 // Only the episode receives an availability link. No transfer or file
                 // owner is created, reassigned, or made eligible for a delete.
                 let admitted:bool = tx.query_row(
                     "SELECT EXISTS (SELECT 1 FROM media_files f
                      JOIN catalog_items c ON c.id=f.catalog_item_id
-                     JOIN media_file_revisions r ON r.media_file_id=f.id
+                     LEFT JOIN media_file_revisions r ON r.media_file_id=f.id
                      LEFT JOIN media_file_details d ON d.media_file_id=f.id
                      WHERE f.id=?1 AND f.catalog_item_id=?2 AND f.path=?3 AND f.superseded=0
                        AND f.source_info_hash IS NULL AND c.kind='tv' AND c.monitored=1
-                       AND lower(hex(r.sha256))=?4 AND (d.media_file_id IS NULL OR d.node_ids_json='[]')
+                       AND ((?6 AND r.media_file_id IS NULL) OR (NOT ?6 AND lower(hex(r.sha256))=?4))
+                       AND f.dev=?7 AND f.ino=?8 AND f.size_bytes=?9
+                       AND ((?10 IS NULL AND (d.media_file_id IS NULL OR d.node_ids_json='[]')) OR
+                         EXISTS(SELECT 1 FROM catalog_nodes n JOIN json_each(d.node_ids_json) j ON j.value=n.id
+                         WHERE n.catalog_item_id=?2 AND n.node_kind='episode' AND json_array_length(d.node_ids_json)=1
+                             AND n.id=?10 AND n.updated_at=?11))
                        AND NOT EXISTS (SELECT 1 FROM external_ids a
                            JOIN external_ids b ON a.scheme=b.scheme
-                           WHERE a.catalog_item_id=?2 AND b.catalog_item_id=?5
-                             AND a.scheme IN ('tvdb','imdb','tmdb','tv_maze') AND a.value!=b.value))",
+                           WHERE a.catalog_item_id=?2 AND b.catalog_item_id=?5 AND ?2!=?5
+                             AND a.scheme IN ('tvdb','imdb','tmdb','tv_maze') AND a.value!=b.value
+                             AND NOT EXISTS (SELECT 1 FROM external_ids x JOIN external_ids y
+                               ON x.scheme=y.scheme AND x.value=y.value WHERE x.catalog_item_id=?2
+                               AND y.catalog_item_id=?5 AND x.scheme=a.scheme)))",
                     params![file.id, file.catalog_item_id, file.path.to_string_lossy(),
-                            revision.sha256(), node.catalog_item_id],
+                            revision.sha256(), node.catalog_item_id, observation.is_some(),
+                            file.dev as i64, file.ino as i64,file.size_bytes as i64, bound_node.as_ref().map(|p|&p.0),bound_node.as_ref().map(|p|&p.1)],
                     |r| r.get(0)
                 ).map_err(db_err)?;
                 if !admitted || revision.check_current(&file).is_err() {return Ok(0);}
+                if let Some(stamp) = observation {
+                    obj.insert(OBSERVED.into(),json!({"file_id":file.id,"stamp":stamp,"sha256":revision.sha256()}));
+                } else {obj.remove(OBSERVED);}
                 obj.insert(KEY.into(), file.id.into());
                 "available"
             } else {
                 if obj.remove(KEY).is_none() {return Ok(0);}
+                // Keep the last digest for an in-place replacement, even after a
+                // missing-file interval. This never grants playback permission.
                 if !active && node.status == NodeStatus::Available && node.domain_meta["episode_file_id"].is_null() {
                     "wanted"
                 } else {
@@ -413,6 +840,24 @@ impl MediaManager {
                 params![meta.to_string(), status, Utc::now().to_rfc3339(), node.id,
                         node.catalog_item_id, node.status.as_str(), node.updated_at.to_rfc3339()]
             ).map_err(db_err)?;
+            if count > 0 {
+                // Wall and detail views consume both cached metadata and live
+                // episode rows. Count episodes, not files or ownership aliases.
+                tx.execute(
+                    "WITH coverage AS (
+                         SELECT count(*) AS total, count(*) FILTER(WHERE status='available') AS present,
+                                count(*) FILTER(WHERE monitored=1 AND julianday(air_or_release_at)<=julianday('now')) AS aired,
+                                count(*) FILTER(WHERE monitored=1 AND julianday(air_or_release_at)<=julianday('now') AND status!='available') AS missing
+                         FROM catalog_nodes WHERE catalog_item_id=?1 AND node_kind='episode')
+                     UPDATE catalog_items SET
+                        metadata_json=json_set(metadata_json,'$.episode_count',total,'$.episode_file_count',present,
+                                               '$.percent_of_episodes',100.0*present/total),
+                        status=CASE WHEN aired>0 AND missing=0 THEN 'available' WHEN present>0 THEN 'partial' ELSE 'wanted' END,
+                        updated_at=?2
+                     FROM coverage WHERE id=?1 AND total>0 AND status NOT IN ('retired','unmonitored')",
+                    params![node.catalog_item_id,Utc::now().to_rfc3339()]
+                ).map_err(db_err)?;
+            }
             tx.commit().map_err(db_err)?;
             Ok(count)
         }).await
@@ -432,9 +877,7 @@ mod tests {
     use monarr_storage::StorageEngine;
     use serde_json::json;
 
-    #[tokio::test]
-    async fn dated_tv_matches_verified_sibling_and_duplicates_without_changing_ownership(
-    ) -> Result<()> {
+    fn manager() -> Result<(tempfile::TempDir, Database, MediaManager)> {
         let tmp = tempfile::tempdir()?;
         let db = Database::open_in_memory()?;
         let bus = EventBus::default();
@@ -453,12 +896,47 @@ mod tests {
             TransferRouter::new(ExternalClientsConfig::default()),
             bus,
         );
+        Ok((tmp, db, mgr))
+    }
+    fn owned(item: &CatalogItem, title: &str) -> Result<MediaFileEntry> {
+        let season = item.root_path.join("Season 2020");
+        std::fs::create_dir_all(&season)?;
+        let path = season.join(format!("s2020.e121701 - {title} [Z0Qu4mje6YE].mp4"));
+        std::fs::write(&path, b"dated video")?;
+        Ok(MediaFileEntry::discovered(
+            &item.id,
+            path.clone(),
+            &path.metadata()?,
+        ))
+    }
+
+    fn episode(item: &CatalogItem, title: &str) -> CatalogNode {
         let now = Utc::now();
-        let show = |title: &str, meta| CatalogItem {
+        CatalogNode {
+            id: format!("{}-episode", item.id),
+            catalog_item_id: item.id.clone(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(7),
+            secondary_index: Some(11),
+            title: title.to_owned(),
+            monitored: true,
+            air_or_release_at: Some("2020-12-17T00:00:00Z".parse().unwrap()),
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: json!({"runtime":7}),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn show(root: &Path, title: &str, meta: serde_json::Value) -> CatalogItem {
+        let now = Utc::now();
+        CatalogItem {
             id: title.to_owned(),
             kind: MediaKind::Tv,
             title: title.to_owned(),
-            root_path: tmp.path().join(title),
+            root_path: root.join(title),
             year: None,
             external_id: None,
             monitored: true,
@@ -467,23 +945,22 @@ mod tests {
             metadata_json: meta,
             created_at: now,
             updated_at: now,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn dated_tv_matches_verified_sibling_and_duplicates_without_changing_ownership(
+    ) -> Result<()> {
+        let (tmp, db, mgr) = manager()?;
+        let show = |title, meta| show(tmp.path(), title, meta);
         let ru = show("Masha and the Bear (RU)", json!({}));
         let original = show("Masha and the Bear", json!({"tvdb_id":136401}));
-        let ms = show("Ms Rachel", json!({"tvdb_id":433067,"tmdb_id":255552}));
+        let ms = show(
+            "Ms Rachel",
+            json!({"tvdb_id":433067,"tmdb_id":255552,"network":"YouTube"}),
+        );
         let duplicate = show("Ms Rachel - Songs for Littles", ms.metadata_json.clone());
         let conflict = show("Another show", json!({"tvdb_id":1,"tmdb_id":255552}));
-        let owned = |item: &CatalogItem, title: &str| -> Result<MediaFileEntry> {
-            let season = item.root_path.join("Season 2020");
-            std::fs::create_dir_all(&season)?;
-            let path = season.join(format!("s2020.e121701 - {title} [Z0Qu4mje6YE].mp4"));
-            std::fs::write(&path, b"dated video")?;
-            Ok(MediaFileEntry::discovered(
-                &item.id,
-                path.clone(),
-                &path.metadata()?,
-            ))
-        };
         let a = owned(
             &ru,
             "Маша и Медведь 💥 Как снег на голову (Серия １９４) Masha and the Bear",
@@ -507,22 +984,6 @@ mod tests {
             vec![a.clone(), b.clone(), teaser],
         )
         .await?;
-        let episode = |item: &CatalogItem, title: &str| CatalogNode {
-            id: format!("{}-episode", item.id),
-            catalog_item_id: item.id.clone(),
-            parent_node_id: None,
-            node_kind: CatalogNodeKind::Episode,
-            index_number: Some(7),
-            secondary_index: Some(11),
-            title: title.to_owned(),
-            monitored: true,
-            air_or_release_at: Some("2020-12-17T00:00:00Z".parse().unwrap()),
-            status: NodeStatus::Wanted,
-            cutoff_met: false,
-            domain_meta: json!({"runtime":7}),
-            created_at: now,
-            updated_at: now,
-        };
         let title = "Educational Videos for Toddlers - Farm Animals & Colors";
         let mut wrong_date = episode(&original, "Как снег на голову");
         wrong_date.id = "other-date".into();
@@ -535,10 +996,31 @@ mod tests {
             episode(&conflict, title),
         ])
         .await?;
-        assert_eq!(mgr.reconcile_dated_tv_files().await?, 3);
+        // An imported title may retain an extra provider alias in external_ids.
+        db.with_conn(|conn| {
+            conn.execute_batch("INSERT INTO external_ids(id,catalog_item_id,scheme,value) VALUES
+               ('r1','Ms Rachel','tvdb','433067'),('r2','Ms Rachel - Songs for Littles','tvdb','433067'),
+               ('r3','Ms Rachel - Songs for Littles','tvdb','888888')").map_err(db_err)
+        }).await?;
+        let mut same_airing = episode(&ms, title);
+        same_airing.id = "same-airing".into();
+        same_airing.secondary_index = Some(12);
+        db.upsert_catalog_nodes_batch(&[same_airing]).await?;
+        let held = mgr
+            .youtube_local_coverage(&ms, &db.list_catalog_nodes(&ms.id).await?)
+            .await?;
+        assert_eq!(held.len(), 2);
+        assert!(mgr
+            .youtube_local_coverage(&conflict, &db.list_catalog_nodes(&conflict.id).await?)
+            .await?
+            .is_empty());
+        assert!(mgr.youtube_matching_pending().await);
+        assert_eq!(mgr.reconcile_dated_tv_files().await?, 4);
+        assert!(!mgr.youtube_matching_pending().await);
         let nodes = db.list_catalog_nodes_for_kind(MediaKind::Tv).await?;
         let aliases = mgr.dated_tv_aliases(&nodes).await?;
-        assert_eq!(aliases.len(), 3);
+        assert_eq!(aliases.len(), 4);
+        assert_eq!(aliases["same-airing"].id, b.id);
         assert_eq!(aliases["Masha and the Bear-episode"].id, a.id);
         assert_eq!(aliases["Ms Rachel-episode"].id, b.id);
         assert_eq!(aliases["Ms Rachel - Songs for Littles-episode"].id, b.id);
@@ -558,6 +1040,156 @@ mod tests {
         *mgr.dated_tv_scan.lock().await = None;
         assert_eq!(mgr.reconcile_dated_tv_files().await?, 1);
         assert_eq!(db.list_wanted_missing_tv_nodes().await?.len(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn numbered_legacy_observations_are_local_only_and_drop_on_drift() -> Result<()> {
+        let (tmp, db, mgr) = manager()?;
+        let ms = show(
+            tmp.path(),
+            "Ms Rachel",
+            json!({"network":"YouTube","tvdb_id":433067}),
+        );
+        let duplicate = show(tmp.path(), "Songs for Littles", ms.metadata_json.clone());
+        db.upsert_catalog_items_batch(&[ms.clone(), duplicate.clone()])
+            .await?;
+        let mut fresh = episode(&ms, "The red train song");
+        fresh.id = "ms-fresh".into();
+        fresh.secondary_index = Some(13);
+        fresh.status = NodeStatus::Available;
+        let mut sibling = fresh.clone();
+        sibling.id = "ms-sibling".into();
+        sibling.catalog_item_id = duplicate.id.clone();
+        sibling.status = NodeStatus::Wanted;
+        let mut alternate = fresh.clone();
+        alternate.id = "ms-alternate".into();
+        alternate.status = NodeStatus::Missing;
+        alternate.secondary_index = Some(14);
+        db.upsert_catalog_nodes_batch(&[fresh, sibling, alternate])
+            .await?;
+        let held = mgr
+            .youtube_local_coverage(&duplicate, &db.list_catalog_nodes(&duplicate.id).await?)
+            .await?;
+        assert!(
+            held.contains("ms-sibling"),
+            "a just-imported airing blocks a duplicate grab"
+        );
+        let season = ms.root_path.join("Season 07");
+        std::fs::create_dir_all(&season)?;
+        let path = season.join("Ms Rachel - S07E13 - The red train song.mp4");
+        std::fs::write(&path, b"legacy video")?;
+        let numbered = MediaFileEntry::discovered(&ms.id, path.clone(), &path.metadata()?);
+        db.register_discovered_media(&[], vec![numbered.clone()])
+            .await?;
+        let legacy_id = numbered.id.clone();
+        db.with_conn(move |conn| {
+            conn.execute("INSERT INTO media_file_details(media_file_id,node_ids_json,updated_at) VALUES (?1, json_array('ms-fresh'), ?2)",params![legacy_id,Utc::now().to_rfc3339()]).map_err(db_err)?;
+            conn.execute(
+                "DELETE FROM media_file_revisions WHERE media_file_id=?1",
+                [legacy_id],
+            )
+            .map_err(db_err)
+        })
+        .await?;
+        *mgr.dated_tv_scan.lock().await = None;
+        assert_eq!(mgr.reconcile_dated_tv_files().await?, 2);
+        let detail = mgr.series_detail(&duplicate.id).await?;
+        assert_eq!(detail["stats"]["seasons"][0]["available_count"], 1);
+        assert_eq!(
+            mgr.list_wanted_missing(Some(MediaKind::Tv)).await?["count"],
+            0
+        );
+        assert!(
+            db.verified_media_file(&numbered.id).await?.is_none(),
+            "availability must not bless legacy files"
+        );
+        let eps = db.list_catalog_nodes(&duplicate.id).await?;
+        assert_eq!(
+            mgr.dated_tv_aliases(&eps).await?["ms-sibling"].id,
+            numbered.id
+        );
+        std::fs::write(&path, b"changed file")?;
+        assert!(!mgr.dated_tv_aliases(&eps).await?.contains_key("ms-sibling"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn neighboring_upload_day_requires_an_exact_unique_descriptive_title() -> Result<()> {
+        let (tmp, db, mgr) = manager()?;
+        let item = show(tmp.path(), "Blippi", json!({"network":"YouTube"}));
+        let title = "Explore A Backhoe with Blippi";
+        let file = owned(&item, title)?;
+        db.register_discovered_media(std::slice::from_ref(&item), vec![file])
+            .await?;
+        let mut n = episode(&item, title);
+        n.air_or_release_at = Some("2020-12-16T00:00:00Z".parse().unwrap());
+        let mut partial = n.clone();
+        partial.title = "Explore A Backhoe with".into();
+        partial.id = "partial".into();
+        partial.secondary_index = Some(12);
+        db.upsert_catalog_nodes_batch(&[n.clone(), partial]).await?;
+        let before = db.list_catalog_nodes(&item.id).await?;
+        assert_eq!(
+            mgr.youtube_local_coverage(&item, &before).await?,
+            HashSet::from([n.id.clone()])
+        );
+        assert_eq!(mgr.reconcile_dated_tv_files().await?, 1);
+        assert!(mgr
+            .dated_tv_aliases(&db.list_catalog_nodes(&item.id).await?)
+            .await?
+            .contains_key(&n.id));
+        // A second, different airing of the same title makes the first match ambiguous.
+        let mut second = n;
+        second.id = "another-day".into();
+        second.secondary_index = Some(13);
+        second.air_or_release_at = Some("2020-12-18T00:00:00Z".parse().unwrap());
+        db.upsert_catalog_nodes_batch(&[second]).await?;
+        *mgr.dated_tv_scan.lock().await = None;
+        assert_eq!(mgr.reconcile_dated_tv_files().await?, 1);
+        let after = db.list_catalog_nodes(&item.id).await?;
+        assert!(mgr.dated_tv_aliases(&after).await?.is_empty());
+        assert_eq!(mgr.youtube_local_coverage(&item, &after).await?.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn matching_yields_and_ambiguous_local_candidates_stay_unavailable_but_held() -> Result<()>
+    {
+        let (tmp, db, mgr) = manager()?;
+        let item = show(tmp.path(), "Blippi", json!({"network":"YouTube"}));
+        let mut files = Vec::new();
+        let mut eps = Vec::new();
+        for i in 0..PROOF_BATCH + 2 {
+            let title = format!("Farm animals and colors number {i}");
+            let mut n = episode(&item, &title);
+            n.id = format!("ep-{i}");
+            n.secondary_index = Some(i as i32 + 1);
+            files.push(owned(&item, &title)?);
+            if i == 0 {
+                files.push(owned(&item, &format!("Alternate - {title}"))?);
+            }
+            eps.push(n);
+        }
+        db.register_discovered_media(std::slice::from_ref(&item), files)
+            .await?;
+        db.upsert_catalog_nodes_batch(&eps).await?;
+        assert_eq!(
+            mgr.youtube_local_coverage(&item, &eps).await?.len(),
+            eps.len()
+        );
+        assert_eq!(mgr.reconcile_dated_tv_files().await?, PROOF_BATCH);
+        assert!(mgr.youtube_matching_pending().await);
+        mgr.dated_tv_scan.lock().await.as_mut().unwrap().next = Instant::now();
+        assert_eq!(mgr.reconcile_dated_tv_files().await?, 1);
+        assert!(!mgr.youtube_matching_pending().await);
+        let wanted = db.list_wanted_missing_tv_nodes().await?;
+        assert_eq!(wanted.len(), 1);
+        assert_eq!(wanted[0].node_id, "ep-0");
+        let current = db.get_catalog_item(&item.id).await?.unwrap();
+        assert_eq!(current.metadata_json["episode_file_count"], eps.len() - 1);
+        assert_eq!(current.metadata_json["episode_count"], eps.len());
+        assert_eq!(current.status, "partial");
         Ok(())
     }
 }

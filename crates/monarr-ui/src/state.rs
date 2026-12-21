@@ -518,9 +518,27 @@ pub struct DetailTarget {
     pub initial_tab: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YouTubeTarget {
+    Episode,
+    Series,
+    Video,
+}
+
+impl YouTubeTarget {
+    pub fn for_item(kind: &str, episode: bool) -> Self {
+        match kind {
+            "tv" | "series" | "show" | "shows" if episode => Self::Episode,
+            "tv" | "series" | "show" | "shows" => Self::Series,
+            _ => Self::Video,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ISearchTarget {
     pub prefer_youtube: bool,
+    pub youtube_target: YouTubeTarget,
     pub special_episode: bool,
     pub item_id: String,
     pub title: String,

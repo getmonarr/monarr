@@ -5564,12 +5564,12 @@ fn is_youtube_wanted(v: &Value) -> bool {
     if kind.eq_ignore_ascii_case("channel_feed") || kind.eq_ignore_ascii_case("youtube") {
         return true;
     }
-    if s_field(v, &["network"]).eq_ignore_ascii_case("youtube") {
+    if crate::views::library::youtube_network(s_field(v, &["network"])) {
         return true;
     }
     if let Some(meta) = v.get("metadata_json") {
         if b_field(meta, &["is_youtube"])
-            || s_field(meta, &["network"]).eq_ignore_ascii_case("youtube")
+            || crate::views::library::youtube_network(s_field(meta, &["network"]))
         {
             return true;
         }
@@ -6111,12 +6111,17 @@ fn wanted_workspace(app: AppState) -> AnyView {
                             title.clone()
                         };
                         let nid_s = nid.clone();
+                        let youtube_target = crate::state::YouTubeTarget::for_item(
+                            s_field(&r, &["kind"]),
+                            nid_s.is_some(),
+                        );
                         act_kids.push(k::btn(
                             if is_yt { "btn xs" } else { "btn xs primary" },
                             "Search",
                             Box::new(move || {
                                 app.isearch_target.set(Some(ISearchTarget {
                                     prefer_youtube: is_yt,
+                                    youtube_target,
                                     special_episode: false,
                                     item_id: id_s.clone(),
                                     title: t_s.clone(),

@@ -191,14 +191,19 @@ fn item_is_podcast(it: &Value) -> bool {
     k.eq_ignore_ascii_case("podcast") || ft.eq_ignore_ascii_case("podcast")
 }
 
-fn item_is_youtube(it: &Value) -> bool {
+pub(crate) fn youtube_network(name: &str) -> bool {
+    let name = name.trim();
+    name.eq_ignore_ascii_case("youtube") || name.eq_ignore_ascii_case("youtube premium")
+}
+
+pub(crate) fn item_is_youtube(it: &Value) -> bool {
     let k = s_field(it, &["kind", "media_kind"]);
     let meta = it.get("metadata_json");
     let explicit = k.eq_ignore_ascii_case("youtube")
         || b_field(it, &["is_youtube"])
         || meta.is_some_and(|m| b_field(m, &["is_youtube"]))
-        || s_field(it, &["network"]).eq_ignore_ascii_case("youtube")
-        || meta.is_some_and(|m| s_field(m, &["network"]).eq_ignore_ascii_case("youtube"))
+        || youtube_network(s_field(it, &["network"]))
+        || meta.is_some_and(|m| youtube_network(s_field(m, &["network"])))
         || path_has_yt(s_field(it, &["root_path"]))
         || meta.is_some_and(|m| path_has_yt(s_field(m, &["root_folder_path"])));
     explicit || (k.eq_ignore_ascii_case("channel_feed") && !item_is_podcast(it))

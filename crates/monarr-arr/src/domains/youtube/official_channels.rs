@@ -71,32 +71,120 @@ impl YouTubeEngine {
         youtube_native_extractor::search_videos_innertube(&self.http, query, limit, &allowed).await
     }
 
+    /// True when the native player identified the uploader. When it was
+    /// unavailable the caller can go directly to the authorized helper.
     pub(super) async fn verify_catalog_video(
         &self,
         item: &CatalogItem,
         video_id: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let allowed = self.catalog_channels(item).await?;
-        let (owner, _) = self.catalog_video_owner(video_id).await?;
-        if !allowed.contains(&owner) {
+        let (owner, native) = match self.native_episode_details(video_id).await {
+            Ok(details) => (details.0, true),
+            Err(MonarrError::Network(_)) => (self.helper_episode_details(video_id).await?.0, false),
+            Err(e) => return Err(e),
+        };
+        if !allowed.contains(&owner) || !self.catalog_channels(item).await?.contains(&owner) {
             return Err(MonarrError::Policy(
                 "This video is not from an official YouTube channel for this title.".into(),
             ));
         }
-        Ok(())
+        Ok(native)
     }
 
-    async fn catalog_video_owner(&self, video_id: &str) -> Result<(String, String)> {
-        #[cfg(test)]
-        if let Some(base) = &self.test_innertube_base {
-            return youtube_native_extractor::fetch_video_owner_at(
-                &self.http,
-                video_id,
-                &format!("{base}/youtubei/v1/player"),
-            )
-            .await;
+    /// Channel ID, title, UTC upload date (YYYYMMDD) and duration in seconds.
+    /// A missing date or duration remains empty or zero, never inferred from search rank.
+    pub async fn episode_video_details(
+        &self,
+        video_id: &str,
+    ) -> Result<(String, String, String, u64)> {
+        match self.native_episode_details(video_id).await {
+            Ok(details)
+                if details.1.trim().is_empty() || details.2.is_empty() || details.3 == 0 =>
+            {
+                match self.helper_episode_details(video_id).await {
+                    Ok(more) if more.0 != details.0 => Err(MonarrError::Policy(
+                        "YouTube sources disagree on the uploader.".into(),
+                    )),
+                    Ok(more) => Ok(more),
+                    Err(MonarrError::Network(_)) => Ok(details),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(MonarrError::Network(_)) => self.helper_episode_details(video_id).await,
+            other => other,
         }
-        youtube_native_extractor::fetch_video_owner(&self.http, video_id).await
+    }
+
+    async fn native_episode_details(
+        &self,
+        video_id: &str,
+    ) -> Result<(String, String, String, u64)> {
+        if !is_valid_youtube_video_id(video_id) {
+            return Err(MonarrError::Parse("Invalid YouTube video ID".into()));
+        }
+        #[cfg(test)]
+        let url = self
+            .test_innertube_base
+            .as_ref()
+            .map(|base| format!("{base}/youtubei/v1/player"));
+        #[cfg(not(test))]
+        let url: Option<String> = None;
+        youtube_native_extractor::episode_video_details(&self.http, video_id, url.as_deref()).await
+    }
+
+    async fn helper_episode_details(
+        &self,
+        video_id: &str,
+    ) -> Result<(String, String, String, u64)> {
+        let cfg = self.cfg.read().await.clone();
+        let (engine, yt_dlp, _) = self.probe_engine_and_binaries().await;
+        let helper = authorized_external_fallback(&cfg, &engine, &yt_dlp)
+            .ok_or_else(|| MonarrError::Network("Could not verify the YouTube uploader.".into()))?;
+        // No local config, postprocessing, playlist expansion or download.
+        let url = format!("https://www.youtube.com/watch?v={video_id}");
+        let stdout = run_bounded_yt_dlp_json(
+            &helper.bin,
+            &[
+                "--ignore-config",
+                "--no-playlist",
+                "--simulate",
+                "--skip-download",
+                "--no-cache-dir",
+                "--no-warnings",
+                "--print",
+                "%(.{id,channel_id,title,upload_date,duration,live_status})j",
+                "--",
+                &url,
+            ],
+            30,
+        )
+        .await
+        .map_err(|_| MonarrError::Network("Could not verify the YouTube uploader.".into()))?;
+        let details: Value = serde_json::from_slice(&stdout)
+            .map_err(|_| MonarrError::Network("Invalid YouTube metadata.".into()))?;
+        let owner = details["channel_id"].as_str().unwrap_or_default();
+        if details["id"] != video_id
+            || !is_valid_channel_id(owner)
+            || matches!(
+                details["live_status"].as_str(),
+                Some("is_live" | "is_upcoming" | "post_live")
+            )
+        {
+            return Err(MonarrError::Policy(
+                "Cannot verify the requested YouTube video and channel.".into(),
+            ));
+        }
+        let date = details["upload_date"]
+            .as_str()
+            .filter(|s| s.len() == 8 && NaiveDate::parse_from_str(s, "%Y%m%d").is_ok())
+            .unwrap_or_default();
+        Ok((
+            owner.to_string(),
+            details["title"].as_str().unwrap_or_default().to_string(),
+            date.to_string(),
+            details["duration"].as_f64().unwrap_or_default().round() as u64,
+        ))
     }
 }
 

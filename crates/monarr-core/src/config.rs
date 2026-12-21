@@ -1721,6 +1721,9 @@ pub struct MediaConfig {
     pub tv_automation_enabled: bool,
     /// Safe default: simulate TV RSS grabs until ready for canary/cutover.
     pub tv_automation_dry_run: bool,
+    /// Fetch released monitored YouTube episodes only from linked official channels.
+    /// File matching runs independently so a deployment can be checked before enabling.
+    pub youtube_tv_auto_download: bool,
     /// When non-empty, restrict automated TV RSS grabs and unbound TV completion imports to these item IDs.
     pub tv_canary_item_ids: Vec<String>,
     /// Category assigned to TV downloads in qBittorrent (e.g. `"tv"` or `"tv-sonarr"`).
@@ -2017,6 +2020,7 @@ impl Default for MediaConfig {
             auto_import_on_complete: true,
             tv_automation_enabled: false,
             tv_automation_dry_run: true,
+            youtube_tv_auto_download: false,
             tv_canary_item_ids: Vec::new(),
             tv_download_category: "tv".to_string(),
             tv_torrent_instance: None,
