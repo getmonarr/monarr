@@ -2053,7 +2053,16 @@ pub(super) fn classify_torrent_stall(info: &TransferInfo, detail: Option<&Value>
     let peers = detail
         .and_then(|d| d.get("peers"))
         .and_then(Value::as_array);
-    let peer_count = peers.map(|p| p.len() as u64).unwrap_or(0);
+    // qBittorrent can return an empty list when its peer lookup fails.
+    // For a stalled download, corroborate that result with the queue counts.
+    let peer_count = match peers {
+        Some(rows) if !rows.is_empty() || client_state_lc != "stalleddl" => Some(rows.len() as u64),
+        _ => info
+            .num_seeds
+            .zip(info.num_leechs)
+            .filter(|&(seeds, leechs)| seeds >= 0 && leechs >= 0)
+            .map(|(seeds, leechs)| seeds as u64 + leechs as u64),
+    };
     let dl_limit = detail
         .and_then(|d| d.get("download_limit_bps"))
         .and_then(Value::as_i64)
@@ -2077,7 +2086,7 @@ pub(super) fn classify_torrent_stall(info: &TransferInfo, detail: Option<&Value>
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                st == "error"
+                matches!(st.as_str(), "error" | "tracker_error" | "unreachable")
                     || msg.contains("unregistered")
                     || msg.contains("rejected")
                     || msg.contains("forbidden")
@@ -2111,6 +2120,16 @@ pub(super) fn classify_torrent_stall(info: &TransferInfo, detail: Option<&Value>
             "disk_full_auto_paused",
             "Transfer auto-paused or stopped due to low free disk space or disk write fault.",
         )
+    } else if info.state == TransferState::Error && info.backend == TransferBackendKind::Usenet {
+        (
+            "usenet_error",
+            "The Usenet job failed. Check its status before retrying.",
+        )
+    } else if client_state_lc == "missingfiles" {
+        (
+            "missing_files",
+            "The client cannot find files in the save folder.",
+        )
     } else if info.state == TransferState::Paused
         || matches!(
             client_state_lc.as_str(),
@@ -2122,7 +2141,8 @@ pub(super) fn classify_torrent_stall(info: &TransferInfo, detail: Option<&Value>
         || matches!(client_state_lc.as_str(), "queueddl" | "queuedup")
     {
         ("queued", "Transfer is queued waiting for an active slot.")
-    } else if (info.state == TransferState::Error
+    } else if (info.has_tracker_error == Some(true)
+        || info.has_other_announce_error == Some(true)
         || tracker_status_lc.contains("unregistered")
         || tracker_status_lc.contains("rejected")
         || tracker_status_lc.contains("error")
@@ -2132,10 +2152,9 @@ pub(super) fn classify_torrent_stall(info: &TransferInfo, detail: Option<&Value>
         || tracker_err_in_detail)
         && info.download_rate_bps == 0
     {
-        (
-            "tracker_rejected",
-            "Tracker returned an error, rejection, unregistered status, or dormant announce state.",
-        )
+        ("tracker_rejected", "The client reported a tracker error.")
+    } else if info.state == TransferState::Error {
+        ("transfer_error", "The download client reported an error.")
     } else if (dl_limit > 0
         && info.state == TransferState::Downloading
         && info.download_rate_bps as i64 >= (dl_limit * 85 / 100))
@@ -2150,7 +2169,8 @@ pub(super) fn classify_torrent_stall(info: &TransferInfo, detail: Option<&Value>
     } else if matches!(
         info.state,
         TransferState::Downloading | TransferState::FetchingMetadata
-    ) && peer_count == 0
+    ) && peer_count == Some(0)
+        && info.backend != TransferBackendKind::Usenet
         && info.download_rate_bps == 0
     {
         (
@@ -2158,9 +2178,8 @@ pub(super) fn classify_torrent_stall(info: &TransferInfo, detail: Option<&Value>
             "Transfer has zero connected peers while attempting to download.",
         )
     } else if info.state == TransferState::Downloading
-        && peer_count > 0
+        && peers.is_some_and(|rows| !rows.is_empty())
         && info.download_rate_bps == 0
-        && peers.is_some()
         && !any_unchoking
         && any_interested
     {
@@ -2169,15 +2188,19 @@ pub(super) fn classify_torrent_stall(info: &TransferInfo, detail: Option<&Value>
             "Connected peers have needed pieces, but every peer is currently choking us.",
         )
     } else if info.state == TransferState::Downloading
-        && peer_count > 0
+        && peers.is_some_and(|rows| !rows.is_empty())
         && info.download_rate_bps == 0
-        && peers.is_some()
         && !any_unchoking
         && !any_interested
     {
         (
             "no_needed_pieces_available",
             "Connected peers do not advertise any pieces needed by this transfer.",
+        )
+    } else if client_state_lc == "stalleddl" && info.download_rate_bps == 0 {
+        (
+            "stalled",
+            "The download has stalled. Check peers and tracker responses.",
         )
     } else {
         ("healthy", "No active stall or fault detected.")
@@ -2195,7 +2218,7 @@ pub(super) fn classify_torrent_stall(info: &TransferInfo, detail: Option<&Value>
             "download_rate_bps": info.download_rate_bps,
             "upload_rate_bps": info.upload_rate_bps,
             "progress": info.progress,
-            "connected_peers": peer_count,
+            "connected_peers": peer_count.unwrap_or_default(),
             "any_peer_unchoking": any_unchoking,
             "any_peer_interested": any_interested,
             "tracker_status": info.tracker_status,

@@ -1,3 +1,4 @@
+mod attention;
 mod layout;
 mod widgets;
 
@@ -11,7 +12,7 @@ use crate::components::modals::ui_kit::effect;
 use crate::components::modals::{incident_has_pr, is_reviewable_pr};
 use crate::json_lite::{json, Value};
 use crate::shell::services::{Indexers, Reports};
-use crate::state::{AppState, LibraryTab, OpsTab, PipelineTab, Route, SettingsTab};
+use crate::state::{AppState, LibraryTab, OpsTab, PipelineTab, Route, SettingsTab, TransferFocus};
 use layout::Widget;
 use leptos::prelude::*;
 pub(crate) use widgets::pin_action;
@@ -85,6 +86,7 @@ pub fn overview_view() -> AnyView {
     let reports = expect_context::<RwSignal<Reports>>();
     let readiness = sig_null();
     let attention = sig_null();
+    let peer_requests = attention::PeerRequests::new();
     let queue_read = RwSignal::new(0u64);
     let queue_time = sig_str("");
 
@@ -121,6 +123,7 @@ pub fn overview_view() -> AnyView {
 
     effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
+        peer_requests.refresh.track();
         queue_read.update(|n| *n = n.wrapping_add(1));
         let epoch = queue_read.get_untracked();
         if !app.module_active("bt-external") && !app.module_active("usenet") {
@@ -142,6 +145,7 @@ pub fn overview_view() -> AnyView {
                     let ul = v.get("upload_rate_bps")?.as_u64()?;
                     let _ = app.dl_rate_bps.try_set(dl);
                     let _ = app.ul_rate_bps.try_set(ul);
+                    peer_requests.reconcile(arr_field(v, &["attention"]));
                     Some((total, active, dl, ul))
                 });
                 if counts.is_some() {
@@ -156,15 +160,8 @@ pub fn overview_view() -> AnyView {
 
     let banners = dyn_v(move || {
         let st = app.status.get();
-        let read_only = b_field(
-            &st,
-            &[
-                "runtime_mutations_locked",
-                "mutations_locked",
-                "shadow_read_only",
-                "read_only",
-            ],
-        );
+        let read_only = (!st.is_null() && super::settings_setup::runtime_locked(&st))
+            || readiness.with(|v| b_field(v, &["lock_runtime_mutations"]));
         let pending_prunes = reports.get().guardian.map_or(0, |audit| audit.pending);
         let pending_prunes = pending_prunes.max(i_field(
             &st,
@@ -234,7 +231,7 @@ pub fn overview_view() -> AnyView {
         }
         let setup = list;
         let mut list = Vec::new();
-        if read_only || b_field(&readiness.get(), &["lock_runtime_mutations"]) {
+        if read_only {
             list.push(el(
                 "banner warn",
                 vec![
@@ -339,39 +336,13 @@ pub fn overview_view() -> AnyView {
                 ],
             ));
         }
-        for row in arr_field(&queue, &["attention"]) {
-            let hash = s_field(row, &["info_hash"]).to_string();
-            let state = s_field(row, &["state"]);
-            let name = s_field(row, &["name"]).to_string();
-            list.push(el(
-                "banner warn",
-                vec![
-                    el(
-                        "mw-0 f-1",
-                        vec![
-                            div_t("fw-600 sensitive-text", name),
-                            div_t(
-                                "field-hint",
-                                format!("{state} · Checked at {}", queue_time.get()),
-                            ),
-                        ],
-                    ),
-                    btn("btn sm", "Inspect transfer", move || {
-                        app.focus_transfer_hash.set(Some(hash.clone()));
-                        open_workspace(app, Route::Pipeline(PipelineTab::Transfers));
-                    }),
-                ],
-            ));
-        }
-        let blocked = i_field(&queue, &["blocked"]);
-        if blocked > 3 {
-            list.push(btn_s(
-                "btn sm",
-                format!("View queue · {blocked} need attention"),
-                move || {
-                    open_workspace(app, Route::Pipeline(PipelineTab::Transfers));
-                },
-            ));
+        let rows = arr_field(&queue, &["attention"]);
+        let can_request = !st.is_null()
+            && !read_only
+            && app.auth.with(|auth| auth.is_admin)
+            && app.module_active("bt-external");
+        for row in rows {
+            list.push(attention::card(app, row, can_request, peer_requests));
         }
         list.extend(setup);
         let current = incidents.get();
@@ -394,7 +365,25 @@ pub fn overview_view() -> AnyView {
         if list.is_empty() && matches!(current, None | Some(Ok(_))) {
             return empty();
         }
-        list.insert(0, h3_t("card-title", "Needs attention".into()));
+        let mut heading = vec![h3_t("card-title", "Needs attention".into())];
+        if !rows.is_empty() {
+            heading.push(span_t(
+                "field-hint",
+                format!("Transfers checked at {}", queue_time.get()),
+            ));
+            let blocked = i_field(&queue, &["blocked"]);
+            if blocked > rows.len() as i64 {
+                heading.push(btn_aria(
+                    "btn sm",
+                    format!("View all {blocked}"),
+                    format!("View all {blocked} transfers needing attention"),
+                    String::new(),
+                    false,
+                    move || attention::open_queue(app),
+                ));
+            }
+        }
+        list.insert(0, el("flex wrap alert-heading", heading));
         el("overview-alerts", list)
     });
 

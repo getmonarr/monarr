@@ -4523,6 +4523,32 @@ fn classify_torrent_stall_deterministically_attributes_all_causes() {
         "tracker_rejected"
     );
 
+    // An error alone is not evidence of a tracker failure.
+    let mut t = base_transfer(TransferState::Error);
+    assert_eq!(classify_torrent_stall(&t, None)["cause"], "transfer_error");
+    t.has_tracker_error = Some(true);
+    assert_eq!(
+        classify_torrent_stall(&t, None)["cause"],
+        "tracker_rejected"
+    );
+    t.has_tracker_error = Some(false);
+    t.has_other_announce_error = Some(true);
+    assert_eq!(
+        classify_torrent_stall(&t, None)["cause"],
+        "tracker_rejected"
+    );
+    t.client_state = Some("missingFiles".into());
+    assert_eq!(classify_torrent_stall(&t, None)["cause"], "missing_files");
+    let mut t = base_transfer(TransferState::Error);
+    t.backend = TransferBackendKind::Usenet;
+    t.tracker_status = Some("article download error".into());
+    assert_eq!(classify_torrent_stall(&t, None)["cause"], "usenet_error");
+    t.tracker_status = Some("ENOSPC".into());
+    assert_eq!(
+        classify_torrent_stall(&t, None)["cause"],
+        "disk_full_auto_paused"
+    );
+
     // 5. rate_limited
     let mut t = base_transfer(TransferState::Downloading);
     t.download_rate_bps = 950_000;
@@ -4539,6 +4565,19 @@ fn classify_torrent_stall_deterministically_attributes_all_causes() {
         classify_torrent_stall(&t, Some(&zp_detail))["cause"],
         "zero_peers"
     );
+
+    let mut t = base_transfer(TransferState::Downloading);
+    t.client_state = Some("stalledDL".into());
+    let unknown = classify_torrent_stall(&t, None);
+    assert_eq!(unknown["cause"], "stalled");
+    assert_eq!(unknown["evidence"]["connected_peers"], 0);
+    t.num_seeds = Some(0);
+    t.num_leechs = Some(3);
+    let partial = classify_torrent_stall(&t, Some(&zp_detail));
+    assert_eq!(partial["cause"], "stalled");
+    assert_eq!(partial["evidence"]["connected_peers"], 3);
+    t.num_leechs = Some(0);
+    assert_eq!(classify_torrent_stall(&t, None)["cause"], "zero_peers");
 
     // 7. all_peers_choked
     let t = base_transfer(TransferState::Downloading);

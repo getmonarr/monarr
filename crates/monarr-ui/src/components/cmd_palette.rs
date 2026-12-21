@@ -5,7 +5,7 @@ use crate::components::dom::{self, IconKind};
 use crate::json_lite::{json, Value};
 use crate::state::{
     AppState, DangerConfirmReq, DetailTarget, LibraryTab, LiveTvSubTab, OpsTab, PipelineTab,
-    RequestsTab, Route, SettingsTab,
+    RequestsTab, Route, SettingsTab, TransferFocus,
 };
 use leptos::prelude::*;
 use wasm_bindgen::closure::Closure;
@@ -627,7 +627,10 @@ pub fn cmd_palette() -> AnyView {
                 initial_tab: "overview".to_string(),
             })),
             CmdAction::TransferInspect(hash) => {
-                app.focus_transfer_hash.set(Some(hash));
+                app.transfer_focus.set(Some(TransferFocus::Inspect {
+                    hash,
+                    tab: "general",
+                }));
                 app.navigate(Route::Pipeline(PipelineTab::Transfers));
             }
             CmdAction::LiveTvChannel(id) => {

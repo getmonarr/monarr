@@ -153,15 +153,20 @@ fn cell(row: &TransferRow, id: &'static str, incog: bool) -> AnyView {
 }
 
 impl Queue {
-    fn inspect(self, hash: String, tab: &'static str) {
-        open_inspector(
+    #[inline(never)]
+    pub(super) fn inspect(self, hash: String, tab: &'static str) {
+        if self.inspected_hash.try_set(Some(hash.clone())).is_some() {
+            return;
+        }
+        self.inspect_data.set(Value::Null);
+        self.inspect_diag.set(Value::Null);
+        self.inspect_tab.set(tab.into());
+        refresh_inspector(
             hash,
             self.inspected_hash,
             self.inspect_data,
             self.inspect_diag,
-            self.inspect_tab,
         );
-        self.inspect_tab.set(tab.into());
     }
 
     fn controls(self, key: String, hash: String) -> AnyView {

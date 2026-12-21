@@ -2025,11 +2025,27 @@ async fn dashboard_summaries_count_visible_matches_before_paging_without_sending
     busy.upload_rate_bps = 29;
     let mut stalled = make_transfer("3", "Three", None, &[], "downloading", None);
     stalled.client_state = Some("stalledDL".into());
+    stalled.num_seeds = Some(0);
+    stalled.num_leechs = Some(2);
+    let mut missing = make_transfer("5", "Five", None, &[], "error", None);
+    missing.client_state = Some("missingFiles".into());
+    missing.num_seeds = Some(5);
+    missing.error_message = Some("private file path".into());
+    let mut tracker = make_transfer("6", "Six", None, &[], "downloading", None);
+    tracker.client_state = Some("stalledDL".into());
+    tracker.num_seeds = Some(-1);
+    tracker.has_tracker_error = Some(false);
+    tracker.has_other_announce_error = Some(true);
+    let mut failed = make_transfer("7", "Seven", None, &[], "error", None);
+    failed.backend = monarr_core::TransferBackendKind::Usenet;
     *tc.transfers.write().await = vec![
         seed,
         busy,
         stalled,
         make_transfer("4", "Four", None, &[], "paused", None),
+        missing,
+        tracker,
+        failed,
     ];
     let app = build_router(
         WebAppState {
@@ -2051,16 +2067,34 @@ async fn dashboard_summaries_count_visible_matches_before_paging_without_sending
         ),
         (
             "/api/v1/transfers?summary=true",
-            json!({"total": 4, "active": 3, "download_rate_bps": 100, "upload_rate_bps": 100}),
+            json!({"total": 7, "active": 4, "download_rate_bps": 100, "upload_rate_bps": 100}),
         ),
         (
             "/api/v1/transfers?summary=true&attention=true",
-            json!({"total": 4, "active": 3, "download_rate_bps": 100, "upload_rate_bps": 100,
-                "blocked": 1, "attention": [{"info_hash":"3","name":"Three","state":"Stalled"}]}),
+            json!({
+                "total": 7, "active": 4, "download_rate_bps": 100, "upload_rate_bps": 100,
+                "blocked": 4, "attention": [
+                    {"info_hash":"3","name":"Three","state":"Stalled","backend":"qbittorrent",
+                        "num_seeds":0,"num_leechs":2},
+                    {"info_hash":"5","name":"Five","state":"Error","backend":"qbittorrent",
+                        "missing_files":true},
+                    {"info_hash":"6","name":"Six","state":"Stalled","backend":"qbittorrent",
+                        "tracker_error":true}
+                ]
+            }),
+        ),
+        (
+            "/api/v1/transfers?summary=true&attention=true&q=seven",
+            json!({
+                "total": 1, "active": 0, "download_rate_bps": 0, "upload_rate_bps": 0,
+                "blocked": 1, "attention": [
+                    {"info_hash":"7","name":"Seven","state":"Error","backend":"usenet"}
+                ]
+            }),
         ),
         (
             "/api/v1/transfers?summary=true&state=downloading&limit=1",
-            json!({"total": 2, "active": 2, "download_rate_bps": 100, "upload_rate_bps": 29}),
+            json!({"total": 3, "active": 3, "download_rate_bps": 100, "upload_rate_bps": 29}),
         ),
     ] {
         let response = app
@@ -2069,7 +2103,10 @@ async fn dashboard_summaries_count_visible_matches_before_paging_without_sending
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK, "{uri}");
-        let bytes = axum::body::to_bytes(response.into_body(), 256)
+        // Allow 128 bytes per extra preview in the three-row response.
+        let previews = expected["attention"].as_array().map_or(0, Vec::len);
+        let limit = 256 + 128 * previews.saturating_sub(1);
+        let bytes = axum::body::to_bytes(response.into_body(), limit)
             .await
             .unwrap();
         assert_eq!(

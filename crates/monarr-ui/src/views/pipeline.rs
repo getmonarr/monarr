@@ -14,7 +14,7 @@ use crate::json_lite::{json, Value};
 use crate::shell::spawn_qbit_session_toggle;
 use crate::state::{
     AppState, DetailTarget, ISearchTarget, ModuleStatus, PipelineTab, Route, SettingsTab,
-    TransferRemoveTarget,
+    TransferFocus, TransferRemoveTarget,
 };
 use crate::views::qbit_drawers::{
     render_create_torrent_modal, render_qbit_cats_drawer, render_qbit_fleet_drawer,
@@ -310,6 +310,7 @@ fn transfer_matches_state(t: &TransferRow, filter: &str) -> bool {
     let b = transfer_bucket(&t.state, &t.client_state);
     match filter {
         "all" => true,
+        "attention" => needs_attention(t),
         "active" => t.dl > 0 || t.ul > 0,
         "downloading" => matches!(b, TransferBucket::Downloading | TransferBucket::StalledDl),
         "seeding" => b == TransferBucket::Seeding,
@@ -325,6 +326,11 @@ fn transfer_matches_state(t: &TransferRow, filter: &str) -> bool {
                 || t.client_state.to_ascii_lowercase().contains(other)
         }
     }
+}
+
+// Match Home exactly. An idle seed (stalledUP) does not need attention.
+fn needs_attention(t: &TransferRow) -> bool {
+    t.state.eq_ignore_ascii_case("error") || t.client_state.eq_ignore_ascii_case("stalledDL")
 }
 
 fn transfer_status_visual(state: &str, client_state: &str) -> (&'static str, IconKind, String) {
@@ -416,6 +422,7 @@ fn prio_options() -> Vec<(String, String)> {
 fn state_filter_options() -> Vec<(String, String)> {
     [
         ("all", "All"),
+        ("attention", "Needs attention"),
         ("active", "Active"),
         ("downloading", "Downloading"),
         ("seeding", "Seeding"),
@@ -461,7 +468,7 @@ fn split_csv(s: &str) -> Vec<String> {
 }
 
 #[inline(never)]
-fn transfer_ep(hash: &str, suffix: &str) -> String {
+pub(super) fn transfer_ep(hash: &str, suffix: &str) -> String {
     crate::api::fmt_wrap("/api/v1/transfers/", &(url_encode(hash)), suffix)
 }
 
@@ -872,23 +879,6 @@ fn refresh_inspector(
             }
         }),
     );
-}
-
-#[inline(never)]
-fn open_inspector(
-    hash: String,
-    inspected_hash: RwSignal<Option<String>>,
-    inspect_data: RwSignal<Value>,
-    inspect_diag: RwSignal<Value>,
-    inspect_tab: RwSignal<String>,
-) {
-    if inspected_hash.try_set(Some(hash.clone())).is_some() {
-        return;
-    }
-    let _ = inspect_data.try_set(Value::Null);
-    let _ = inspect_diag.try_set(Value::Null);
-    let _ = inspect_tab.try_set("general".to_string());
-    refresh_inspector(hash, inspected_hash, inspect_data, inspect_diag);
 }
 
 fn read_transfer_file(
@@ -2464,20 +2454,6 @@ fn transfers_workspace(app: AppState) -> AnyView {
         });
     }));
 
-    // Focus transfer requested by Command Palette (⌘K)
-    k::effect(Box::new(move || {
-        if let Some(hash) = app.focus_transfer_hash.get() {
-            app.focus_transfer_hash.set(None);
-            open_inspector(
-                hash,
-                inspected_hash,
-                inspect_data,
-                inspect_diag,
-                inspect_tab,
-            );
-        }
-    }));
-
     // Close local inspector/popovers when global Escape fires
     let last_esc = RwSignal::new(app.escape_tick.get_untracked());
     k::effect(Box::new(move || {
@@ -2635,6 +2611,18 @@ fn transfers_workspace(app: AppState) -> AnyView {
         inspect_diag,
         inspect_tab,
     };
+    // Consume a Home or Command Palette deep link once.
+    k::effect(Box::new(move || {
+        let Some(target) = app.transfer_focus.get() else {
+            return;
+        };
+        app.transfer_focus.set(None);
+        match target {
+            TransferFocus::Inspect { hash, tab } => queue.inspect(hash, tab),
+            TransferFocus::Attention => filters.state.set("attention".into()),
+        }
+    }));
+
     // Set the row height from the same value used to calculate spacer heights.
     let row_height = move || {
         if cards.get() {
@@ -2763,13 +2751,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
                             if let Some(idx) = position.get_untracked() {
                                 if let Some(row) = list.get(idx) {
                                     ev.prevent_default();
-                                    open_inspector(
-                                        row.hash.clone(),
-                                        inspected_hash,
-                                        inspect_data,
-                                        inspect_diag,
-                                        inspect_tab,
-                                    );
+                                    queue.inspect(row.hash.clone(), "general");
                                 }
                             }
                         }
@@ -3884,6 +3866,21 @@ fn transfer_inspector_drawer(
                 "Check free space and write access before resuming.",
                 Some(("Check save path", "limits")),
             ),
+            "missing_files" => (
+                "banner danger",
+                "Restore the missing files to the save folder, then choose Recheck under Transfer actions.",
+                Some(("View files", "files")),
+            ),
+            "transfer_error" => (
+                "banner danger",
+                "Check the save folder, free space and write access before retrying.",
+                Some(("Check save path", "limits")),
+            ),
+            "usenet_error" => (
+                "banner danger",
+                "Check the job history and provider status before retrying.",
+                None,
+            ),
             "tracker_rejected" => (
                 "banner danger",
                 "Check the tracker response before retrying.",
@@ -3894,9 +3891,9 @@ fn transfer_inspector_drawer(
                 "Check VPN connectivity in the fleet console.",
                 None,
             ),
-            "zero_peers" | "all_peers_choked" | "no_needed_pieces_available" => (
+            "stalled" | "zero_peers" | "all_peers_choked" | "no_needed_pieces_available" => (
                 "banner warn",
-                "Check peer availability.",
+                "Check for peers with the missing pieces. Reannounce under Transfer actions asks the tracker for more peers.",
                 Some(("View peers", "peers")),
             ),
             "rate_limited" => ("banner info", "", Some(("Review limits", "limits"))),
