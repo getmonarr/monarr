@@ -2,6 +2,9 @@ use super::*;
 
 #[cfg(all(feature = "media-tv", feature = "bt-external", feature = "indexers"))]
 mod stall_recovery;
+
+#[cfg(feature = "media-tv")]
+mod preference;
 use chrono::Utc;
 use monarr_core::{BatchReviewReceipt, ReviewScopeKind};
 use monarr_guardian::{
@@ -106,7 +109,7 @@ impl Video {
                 "Check episode coverage or edition. No automatic removal.",
             );
         }
-        if self.episode_reference && self.hash.is_none() && self.replacement.is_some() {
+        if self.superseded && self.episode_reference && self.replacement.is_some() {
             return status("review", "The episode still points to this original. Keep it until the replacement is linked and verified.");
         }
         if self.superseded {
@@ -179,6 +182,9 @@ impl Video {
                 "The original is still seeding. Local cleanup never stops an active seed.",
             );
         }
+        if self.episode_reference && self.replacement.is_some() {
+            return status("review", "The episode still points to this original. Keep it until the replacement is linked and verified.");
+        }
         if !recycling_available {
             return status("review", "Automation unavailable. Check client access, Guardian and media automation settings.");
         }
@@ -202,7 +208,10 @@ impl Video {
                     "Standalone copy. All clients and both files must pass final checks.",
                 );
             }
-            return status("review", "No verified source transfer");
+            return status(
+                "review",
+                "Local import history or ownership is unverified. Keep the original.",
+            );
         };
         if !guardian
             .storage_pair_eligible(hash, &self.id, replacement, target)
@@ -322,6 +331,7 @@ impl MonarrRuntime {
         }
         let target = policy.target_resolution;
         let videos = self.video_inventory(Inventory::Full, target).await?;
+        let preferences = self.db.verified_episode_preferences(None).await?;
         let mut files = Vec::with_capacity(videos.len());
         let mut library = 0u64;
         let mut potential = 0u64;
@@ -399,13 +409,15 @@ impl MonarrRuntime {
                         f.replacement,
                         f.successor,
                         f.standalone,
+                        f.episode_reference,
                         status
                     ])
                     .to_string()
                     .as_bytes(),
                 );
             }
-            files.push(json!({"id":f.id,"item_id":f.item,"title":f.title,"path":f.path,
+            let preferred = f.node.as_ref().and_then(|n| preferences.get(n));
+            files.push(json!({"id":f.id,"episode_reference":f.episode_reference,"preferred_episode_file_id":preferred,"item_id":f.item,"title":f.title,"path":f.path,
                 "episode":f.episode,"edition":f.edition,"resolution":resolution(f.px),"bytes":f.bytes,"off_target":off_target,
                 "potential_bytes":if f.replacement.is_some() { f.bytes } else { 0 },
                 "counted":f.counted,"monitored":f.monitored,"replacement_id":f.replacement,"superseded":f.superseded,"successor_id":f.successor,
@@ -557,7 +569,7 @@ impl MonarrRuntime {
             .iter()
             .filter(|f| {
                 (!f.superseded || f.hash.is_some())
-                    && !(f.episode_reference && f.hash.is_none() && f.replacement.is_some())
+                    && !(f.episode_reference && f.replacement.is_some())
                     && f.candidate(target)
                     && f.monitored
                     && f.in_scope(&cfg)

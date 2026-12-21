@@ -3766,6 +3766,12 @@ impl MediaManager {
         }
 
         #[cfg(feature = "tv")]
+        let preferences = if kind == MediaKind::Tv && include_episode && !nodes_by_item.is_empty() {
+            self.db.verified_episode_preferences(None).await?
+        } else {
+            HashMap::new()
+        };
+        #[cfg(feature = "tv")]
         let series_json_by_item: HashMap<String, Value> = if kind == MediaKind::Tv && include_item {
             let profiles = self.db.list_quality_profiles(Some(MediaKind::Tv)).await?;
             let tags_rows = self.db.list_tags().await.unwrap_or_default();
@@ -3913,7 +3919,12 @@ impl MediaManager {
                         let details = all_details.get(&it.id).map(Vec::as_slice).unwrap_or(&[]);
                         if let Some(ep_json) =
                             crate::tv_automation::sonarr_compat_episode_json_for_node(
-                                it, item_cid, node, files_map, details,
+                                it,
+                                item_cid,
+                                node,
+                                files_map,
+                                details,
+                                &preferences,
                             )
                         {
                             entry["episode"] = ep_json;

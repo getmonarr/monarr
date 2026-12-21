@@ -40,14 +40,14 @@ struct Changes {
 }
 
 #[cfg(unix)]
-fn change_time(path: &Path) -> Option<(i64, i64)> {
+pub(super) fn change_time(path: &Path) -> Option<(i64, i64)> {
     use std::os::unix::fs::MetadataExt;
     let m = path.symlink_metadata().ok()?;
     (m.is_file() && m.ctime() > 0 && m.ctime_nsec() > 0).then(|| (m.ctime(), m.ctime_nsec()))
 }
 
 #[cfg(not(unix))]
-fn change_time(_: &Path) -> Option<(i64, i64)> {
+pub(super) fn change_time(_: &Path) -> Option<(i64, i64)> {
     None
 }
 
@@ -115,6 +115,7 @@ struct Published {
     category: String,
     item: String,
     kind: MediaKind,
+    episode: Option<crate::withdrawal::episode::Episode>,
     nodes: Vec<String>,
     root: PathBuf,
     profile: String,
@@ -155,6 +156,8 @@ fn published(conn: &Connection, hash: &str) -> Result<Option<Published>> {
                 AND min(release_title)=b.release_title),
            'instance',t.instance_id,'category',t.category,'v2',t.v2_hash,
            'item',c.id,'kind',c.kind,'nodes',json(d.node_ids_json),'root',c.root_path,
+           'episode',iif(c.kind='tv', json_object('series',c.title,'season',n.index_number,
+               'number',n.secondary_index,'title',n.title), NULL),
            'profile',c.quality_profile,'file',m.id,'relative',s.relative_path,
            'video',json_extract(k.value_json,'$.video'),'quality',json(d.quality_json),
            'label',m.quality_label,'edition',d.edition,'languages',json(d.languages_json),
@@ -308,6 +311,12 @@ fn evidence(
             || (target.is_none() && !new.upgrade)
             || new.item != old.item
             || new.nodes != old.nodes
+            || new.episode != old.episode
+            || (old.kind == MediaKind::Tv
+                && old.episode.as_ref().is_none_or(|e| {
+                    !e.can_retire(&old.video.destination, &new.video.destination)
+                        || !e.can_retire(&old.video.source, &new.video.source)
+                }))
             || new.edition != old.edition
             || new.languages != old.languages
             || new.root != old.root
@@ -639,6 +648,13 @@ pub(super) async fn streams_match(
 }
 
 pub(super) async fn stream(bin: &Path, path: &Path) -> Option<(u32, f64)> {
+    let (px, duration, _) = probed_stream(bin, path).await?;
+    Some((px, duration))
+}
+
+// Keep the same integrity checks for episode selection and file retirement.
+// Selection additionally compares the audio streams in each probe.
+pub(super) async fn probed_stream(bin: &Path, path: &Path) -> Option<(u32, f64, Value)> {
     let output = monarr_probe::ffprobe(bin, path, monarr_probe::Profile::Integrity)
         .await
         .ok()?;
@@ -668,7 +684,7 @@ pub(super) async fn stream(bin: &Path, path: &Path) -> Option<(u32, f64)> {
         Path::new(""),
     );
     let duration = report["format"]["duration"].as_str()?.parse::<f64>().ok()?;
-    (duration.is_finite() && duration > 0.).then_some((px, duration))
+    (duration.is_finite() && duration > 0.).then_some((px, duration, report))
 }
 
 impl WithdrawalProof {

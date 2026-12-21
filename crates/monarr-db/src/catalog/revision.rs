@@ -589,6 +589,72 @@ impl Database {
         .await
     }
 
+    /// Verify only the proposed episode pair. Unlike opening a managed file,
+    /// reviewing a preference may never change an owner or create a baseline.
+    pub async fn check_episode_preference_revision(
+        &self,
+        file: &MediaFileEntry,
+        expected: Option<&str>,
+    ) -> Result<Option<Revision>> {
+        let row = file.clone();
+        let baseline = self
+            .with_conn_background(move |conn| {
+                let scope = super::RestrictedInodeScope::load(conn)?;
+                let Some(path) = row.path.to_str() else {
+                    return Ok(None);
+                };
+                if scope.is_restricted(path, row.dev as i64, row.ino as i64) {
+                    return Ok(None);
+                }
+                conn.query_row(
+                    "SELECT r.sha256, r.stat_token FROM media_files f
+                 JOIN catalog_items c ON c.id=f.catalog_item_id
+                 LEFT JOIN media_file_revisions r ON r.media_file_id=f.id
+                 WHERE f.id=?1 AND f.catalog_item_id=?2 AND f.path=?3
+                 AND f.dev=?4 AND f.ino=?5 AND f.size_bytes=?6
+                 AND f.superseded=0 AND c.kind='tv'",
+                    params![
+                        row.id,
+                        row.catalog_item_id,
+                        path,
+                        row.dev as i64,
+                        row.ino as i64,
+                        row.size_bytes as i64
+                    ],
+                    |r| match r.get::<_, Option<Vec<u8>>>(0)? {
+                        Some(digest) => Ok(Some(Revision {
+                            digest,
+                            token: r.get(1)?,
+                        })),
+                        None => Ok(None),
+                    },
+                )
+                .optional()
+                .map_err(db_error)
+            })
+            .await?;
+        let Some(baseline) = baseline else {
+            return Ok(None);
+        };
+        if baseline.as_ref().map(Revision::sha256).as_deref() != expected {
+            return Ok(None);
+        }
+        let file = file.clone();
+        let recent = self.actor.recent_revisions.clone();
+        run_byte_verify_blocking(self.byte_verify_admission_arc(), false, move |cancelled| {
+            let check = baseline.as_ref().map_or(Check::Full, Check::Verified);
+            match observe_cancellable(&file, cancelled, check, Some(&recent)) {
+                Some(Observation::Present(proof, _))
+                    if baseline.is_none_or(|r| r.digest == proof.digest) =>
+                {
+                    Some(proof)
+                }
+                _ => None,
+            }
+        })
+        .await
+    }
+
     async fn capture_revision_with_gate(
         file: &MediaFileEntry,
         gate: Arc<dyn monarr_core::ByteVerificationAdmission>,

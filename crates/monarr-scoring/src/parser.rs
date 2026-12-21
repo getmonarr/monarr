@@ -79,6 +79,18 @@ pub struct ParsedEpisodeInfo {
 }
 
 impl ParsedEpisodeInfo {
+    /// Keep episode title evidence separate from the series prefix. Only
+    /// literal single-episode coordinates qualify, never packs or split parts.
+    pub fn single_episode_suffix(&self) -> Option<&str> {
+        if self.episode_numbers.len() != 1 || self.is_split_episode {
+            return None;
+        }
+        let token = re_se_single()
+            .find(&self.release_title)
+            .or_else(|| re_nxnn_multi().find(&self.release_title))?;
+        self.release_title.get(token.end()..)
+    }
+
     /// Text following the same multi-episode token used to parse the episode numbers.
     /// This excludes the series prefix so it cannot be mistaken for a story title.
     pub fn multi_episode_suffix(&self) -> Option<&str> {

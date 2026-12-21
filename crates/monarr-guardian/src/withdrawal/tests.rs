@@ -1094,3 +1094,118 @@ async fn standalone(
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn episode_preference_verifies_streams_revisions_and_reader_without_retiring_files(
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let probe = root.join("probe");
+    let db = Database::open_in_memory()?;
+    let dir = root.clone();
+    db.with_conn(move |c|{
+        c.execute("INSERT INTO catalog_items(id,kind,title,root_path,status,created_at,updated_at)
+            VALUES('series','tv','Example',?1,'available','1','1')",[dir.to_str()]).unwrap();
+        c.execute_batch("INSERT INTO catalog_nodes(id,catalog_item_id,node_kind,index_number,
+            secondary_index,title,status,domain_meta_json,created_at,updated_at)
+            VALUES('ep1','series','episode',1,1,'One','available',json_object('episode_file_id','prior'),'1','1')").unwrap();
+        Ok(())
+    }).await?;
+    let filename = |name: &str| {
+        root.join(format!(
+            "Example.S01E01.One.{}.mkv",
+            if name == "prior" { "1080p" } else { "720p" }
+        ))
+    };
+    for (id, label) in [("prior", "1080p"), ("new", "720p")] {
+        let path = filename(id);
+        fs::write(&path, id)?;
+        fs::hard_link(&path, root.join(format!("{id}.seed")))?;
+        let st = StorageEngine::inspect_file(&path)?;
+        db.insert_media_file(&monarr_db::MediaFileEntry {
+            id: id.into(),
+            catalog_item_id: "series".into(),
+            quality_label: label.into(),
+            imported_at: Utc::now(),
+            score: 0,
+            path,
+            size_bytes: st.size_bytes,
+            dev: st.dev,
+            ino: st.ino,
+            source_info_hash: None,
+        })
+        .await?;
+    }
+    db.with_conn(|c| {
+        c.execute_batch(
+            "INSERT INTO media_file_details(media_file_id,node_ids_json,languages_json,updated_at)
+            VALUES('prior',json_array('ep1'),json_array(json_object('id',1,'name','English')),'1'),
+            ('new',json_array('ep1'),json_array('english'),'1');",
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await?;
+    let policy = StoragePolicy {
+        enabled: true,
+        cleanup_replaced: true,
+        permanent_delete: true,
+        ..Default::default()
+    };
+    db.set_kv(STORAGE_POLICY_KEY, &json!(policy)).await?;
+    let guardian = GuardianEngine::new(
+        GuardianConfig {
+            dry_run: false,
+            auto_replace_unregistered: true,
+            exhaustive_client_audit: true,
+            ..Default::default()
+        },
+        vec![],
+        db.clone(),
+        TransferRouter::new(ExternalClientsConfig::default()),
+        EventBus::default(),
+    )
+    .with_scheduled_write_gate(Some(Arc::new(Permit(None, Scenario::Normal))));
+    let prefer =
+        |guard| guardian.prefer_episode_replacement(&policy, "ep1", "prior", "new", &probe, guard);
+    let idle = || Arc::new(|| false) as Arc<dyn Fn() -> bool + Send + Sync>;
+    let set_stream = |duration, language: &str| -> Result<()> {
+        let report = |height, seconds: i32, lang: &str| {
+            json!({
+                "format":{"duration":seconds.to_string()},
+                "streams":[{"codec_type":"video","height":height,"width":height*16/9},
+                    {"codec_type":"audio","tags":{"language":lang}}]
+            })
+        };
+        fs::write(
+            &probe,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n*720p.mkv) echo '{}' ;;\n*) echo '{}' ;;\nesac\n",
+                report(720, duration, language),
+                report(1080, 3600, "eng")
+            ),
+        )?;
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    };
+    set_stream(3519, "eng")?;
+    assert!(!prefer(idle()).await?);
+    set_stream(3600, "rus")?;
+    assert!(!prefer(idle()).await?);
+    set_stream(3597, "und")?;
+    assert!(!prefer(Arc::new(|| true)).await?);
+    let new = filename("new");
+    fs::write(&new, b"bad")?;
+    assert!(!prefer(idle()).await?);
+    fs::write(&new, b"new")?;
+    assert!(prefer(idle()).await?);
+    assert!(!prefer(idle()).await?);
+    assert_eq!(db.list_media_files(Some("series".into())).await?.len(), 2);
+    for name in ["prior", "new"] {
+        let file = filename(name);
+        assert_eq!(fs::read(&file)?, name.as_bytes());
+        assert_eq!(StorageEngine::inspect_file(&file)?.nlink, 2);
+    }
+    Ok(())
+}

@@ -2246,29 +2246,19 @@ impl MediaManager {
                     .list_media_file_node_links_for_kind(MediaKind::Tv)
                     .await
                     .unwrap_or_default();
-                let mut file_by_node: HashMap<String, String> = HashMap::new();
-                for (_item_id, item_links) in links_by_item {
-                    for (fid, node_ids) in item_links {
-                        let Some(cand) = files_by_id.get(&fid) else {
-                            continue;
-                        };
-                        for nid in node_ids {
-                            let replace = match file_by_node
-                                .get(&nid)
-                                .and_then(|cur_id| files_by_id.get(cur_id))
-                            {
-                                None => true,
-                                Some(cur) => {
-                                    (cand.imported_at, cand.score, cand.id.as_str())
-                                        > (cur.imported_at, cur.score, cur.id.as_str())
-                                }
-                            };
-                            if replace {
-                                file_by_node.insert(nid, fid.clone());
-                            }
-                        }
-                    }
-                }
+                let preferences = self.db.verified_episode_preferences(None).await?;
+                let file_by_node: HashMap<String, String> =
+                    crate::tv_automation::index_node_to_file_ids(
+                        links_by_item
+                            .values()
+                            .flatten()
+                            .map(|(fid, node_ids)| (fid.as_str(), node_ids.as_slice())),
+                        &files_by_id,
+                        &preferences,
+                    )
+                    .into_iter()
+                    .map(|(node, file)| (node.to_owned(), file.to_owned()))
+                    .collect();
                 (compat_map, files_by_id, file_by_node)
             } else {
                 (HashMap::new(), HashMap::new(), HashMap::new())

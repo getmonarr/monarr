@@ -375,6 +375,7 @@ mod tests {
         assert_eq!(first["items"][1]["resolution"], "mixed");
         assert_eq!(first["items"][1]["duplicate_count"], 0);
         rt.db.with_conn(|c| c.execute("UPDATE media_file_details SET node_ids_json='[\"ep1\"]' WHERE media_file_id='c'",[]).map_err(db_err)).await?;
+        rt.db.with_conn(|c| c.execute(r#"UPDATE catalog_nodes SET domain_meta_json='{"episode_file_id":"c"}' WHERE id='ep1'"#,[]).map_err(db_err)).await?;
         let q = rt.library_quality().await?;
         assert_eq!(q["items"][1]["duplicate_count"], 2);
         assert_eq!(q["items"][1]["potential_bytes"], 30);
@@ -388,14 +389,18 @@ mod tests {
         assert_eq!(preview["policy"]["permanent_delete"], false);
         assert_eq!(preview["ready_bytes"], 0);
         assert_eq!(preview["potential_bytes"], 30);
+        let original = preview["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == "c")
+            .unwrap();
+        assert_eq!(original["status"], "review");
+        assert_eq!(original["episode_reference"], true);
+        assert_eq!(original["replacement_id"], "a");
         assert_eq!(
-            preview["files"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|f| f["id"] == "c")
-                .unwrap()["status"],
-            "review"
+            original.get("preferred_episode_file_id"),
+            Some(&Value::Null)
         );
         assert!(rt.db.get_kv(STORAGE_POLICY_KEY).await?.is_none());
         let apply = json!({"policy":policy,"review_digest":preview["review_digest"]});

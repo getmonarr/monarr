@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+mod episode_preference;
+pub use episode_preference::EpisodePreference;
 mod revision;
 pub(crate) use revision::Recent;
 pub use revision::{InodeWatch, Revision as MediaRevision};
@@ -2362,7 +2364,41 @@ impl Database {
         air_or_release_at = excluded.air_or_release_at,
         status = excluded.status,
         cutoff_met = excluded.cutoff_met,
-        domain_meta_json = excluded.domain_meta_json,
+        -- A stale provider refresh can carry the previous legacy file ID
+        -- or no ID. Keep a verified selection only on the same episode.
+        domain_meta_json = CASE
+          WHEN excluded.node_kind='episode' AND catalog_nodes.node_kind='episode'
+            AND excluded.parent_node_id IS catalog_nodes.parent_node_id
+            AND excluded.index_number=catalog_nodes.index_number
+            AND excluded.secondary_index=catalog_nodes.secondary_index
+            AND excluded.title=catalog_nodes.title
+            AND json_type(excluded.domain_meta_json)='object'
+            AND json_valid(catalog_nodes.domain_meta_json)
+            AND EXISTS (
+                SELECT 1 FROM kv_settings k JOIN media_files f ON f.id=k.value_json->>'file_id'
+                JOIN media_file_revisions r ON r.media_file_id=f.id
+                JOIN media_file_details d ON d.media_file_id=f.id
+                JOIN kv_settings p ON p.key=?15
+                WHERE k.key='library.storage.episode_preference.v1.'||excluded.id
+                  AND json_type(p.value_json,'$.enabled')='true'
+                  AND coalesce(p.value_json->>'target_resolution',720)=k.value_json->>'target_resolution'
+                  AND k.value_json->>'node_id'=excluded.id
+                  AND k.value_json->>'item_id'=excluded.catalog_item_id
+                  AND k.value_json->>'episode_title'=excluded.title
+                  AND k.value_json->>'season'=excluded.index_number
+                  AND k.value_json->>'episode'=excluded.secondary_index
+                  AND f.id=catalog_nodes.domain_meta_json->>'episode_file_id'
+                  AND f.catalog_item_id=excluded.catalog_item_id AND f.superseded=0
+                  AND json_array(f.dev,f.ino,f.size_bytes)=k.value_json->>'identity'
+                  AND lower(hex(r.sha256))=k.value_json->>'sha256'
+                  AND CASE WHEN json_valid(d.node_ids_json) THEN json(d.node_ids_json) END=json_array(excluded.id)
+                  AND (excluded.domain_meta_json->>'dated_tv_file_id' IS NULL OR
+                       excluded.domain_meta_json->>'dated_tv_file_id'=k.value_json->>'prior_id')
+                  AND (excluded.domain_meta_json->>'episode_file_id' IS NULL OR
+                       excluded.domain_meta_json->>'episode_file_id'=k.value_json->>'prior_id'))
+          THEN json_set(json_remove(excluded.domain_meta_json,'$.dated_tv_file_id','$.dated_tv_observation'),
+                        '$.episode_file_id',catalog_nodes.domain_meta_json->>'episode_file_id')
+          ELSE excluded.domain_meta_json END,
         updated_at = excluded.updated_at
      WHERE catalog_nodes.catalog_item_id = excluded.catalog_item_id
        AND NOT EXISTS (SELECT 1 FROM catalog_items WHERE id = catalog_nodes.catalog_item_id
@@ -2409,6 +2445,7 @@ impl Database {
                 n.meta_s,
                 n.created_at,
                 n.updated_at,
+                monarr_core::STORAGE_POLICY_KEY,
             ])
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         if written != 1 {
@@ -3767,6 +3804,24 @@ impl TvActiveFileResolver {
                         Some(_) => {
                             item_idx.native_by_node.insert(node_id, None);
                         }
+                    }
+                }
+            }
+        }
+        // Two native file links are intentionally ambiguous. Only a verified,
+        // current replacement can resolve that tie, never an imported pointer.
+        if by_item
+            .values()
+            .any(|item| item.native_by_node.values().any(Option::is_none))
+        {
+            let choices = episode_preference::verified(conn, Some(item_ids))?;
+            for item in by_item.values_mut() {
+                for (node, link) in &mut item.native_by_node {
+                    if link.is_none() {
+                        *link = choices
+                            .get(node)
+                            .filter(|id| item.files_by_id.contains_key(*id))
+                            .cloned();
                     }
                 }
             }

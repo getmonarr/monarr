@@ -4242,6 +4242,14 @@ impl MediaManager {
             return Ok(Vec::new());
         }
 
+        let preferences = self
+            .db
+            .verified_episode_preferences(
+                series_id
+                    .and_then(|_| target_items.first())
+                    .map(|it| it.id.clone()),
+            )
+            .await?;
         let all_files = if let Some(single) = series_id.and_then(|_| target_items.first()) {
             self.db
                 .list_media_files(Some(single.id.clone()))
@@ -4348,6 +4356,7 @@ impl MediaManager {
                             .map(|(fid, node_ids)| (fid.as_str(), node_ids.as_slice())),
                     ),
                 &files_by_id,
+                &preferences,
             );
 
             for n in &nodes {
@@ -4382,6 +4391,14 @@ impl MediaManager {
         include_episode_file: bool,
     ) -> Result<tokio::sync::mpsc::Receiver<Result<Vec<u8>>>> {
         let (target_items, compat_ids) = self.resolve_sonarr_target_series(series_id).await?;
+        let preferences = self
+            .db
+            .verified_episode_preferences(
+                series_id
+                    .and_then(|_| target_items.first())
+                    .map(|it| it.id.clone()),
+            )
+            .await?;
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>>>(4);
         let db = self.db.clone();
         tokio::spawn(async move {
@@ -4455,6 +4472,7 @@ impl MediaManager {
                             .iter()
                             .map(|d| (d.media_file_id.as_str(), d.node_ids.as_slice())),
                         &files_by_id,
+                        &preferences,
                     );
                     let mut matched_ef_in_series = false;
 
@@ -6265,12 +6283,13 @@ fn index_details_by_file_id(
 /// Map each episode `node_id` to its current verified output.
 ///
 /// Only file IDs present in the active `files_by_id` set qualify, so superseded or unknown
-/// rows never win. When several active files claim one episode, such as a retained pack
-/// and a newer single episode upgrade, the newest output wins regardless of row order.
+/// rows never win. A verified resolution choice wins only on its own episode.
+/// In its absence, keep the ordinary newest-output rule for upgrades and packs.
 #[cfg(feature = "tv")]
-fn index_node_to_file_ids<'a>(
+pub(crate) fn index_node_to_file_ids<'a>(
     links: impl IntoIterator<Item = (&'a str, &'a [String])>,
     files_by_id: &HashMap<String, MediaFileEntry>,
+    preferences: &HashMap<String, String>,
 ) -> HashMap<&'a str, &'a str> {
     let mut file_id_by_node_id: HashMap<&'a str, &'a str> = HashMap::new();
     for (fid, node_ids) in links {
@@ -6281,9 +6300,12 @@ fn index_node_to_file_ids<'a>(
             file_id_by_node_id
                 .entry(nid.as_str())
                 .and_modify(|held| {
-                    if files_by_id
-                        .get(*held)
-                        .is_none_or(|current| is_newer_episode_output(file, current))
+                    let preferred = preferences.get(nid).map(String::as_str);
+                    if preferred == Some(fid)
+                        || (preferred != Some(*held)
+                            && files_by_id
+                                .get(*held)
+                                .is_none_or(|current| is_newer_episode_output(file, current)))
                     {
                         *held = fid;
                     }
@@ -6519,6 +6541,7 @@ pub(crate) fn sonarr_compat_episode_json_for_node(
     node: &CatalogNode,
     files_by_id: &HashMap<String, MediaFileEntry>,
     details: &[MediaFileDetailsRow],
+    preferences: &HashMap<String, String>,
 ) -> Option<Value> {
     if node.node_kind != CatalogNodeKind::Episode || node.catalog_item_id != item.id {
         return None;
@@ -6529,6 +6552,7 @@ pub(crate) fn sonarr_compat_episode_json_for_node(
             .iter()
             .map(|d| (d.media_file_id.as_str(), d.node_ids.as_slice())),
         files_by_id,
+        preferences,
     );
     let empty_mediainfo = HashMap::new();
     let (_, dto) = resolve_matching_episode_dto(
@@ -11346,11 +11370,16 @@ impl MediaManager {
             .map(|file| (file.id.clone(), file))
             .collect();
         let details = self.db.list_media_file_details_for_item(item_id).await?;
+        let preferences = self
+            .db
+            .verified_episode_preferences(Some(item_id.to_owned()))
+            .await?;
         let links = index_node_to_file_ids(
             details
                 .iter()
                 .map(|d| (d.media_file_id.as_str(), d.node_ids.as_slice())),
             &files,
+            &preferences,
         );
         let mut nodes = HashMap::<String, Vec<String>>::new();
         for (node_id, file_id) in links {
@@ -17934,6 +17963,56 @@ mod tests {
             ino: actual.ino,
             ..mf.clone()
         }
+    }
+
+    #[test]
+    fn verified_episode_preference_wins_only_while_active_and_linked() {
+        let preferred = MediaFileEntry {
+            id: "preferred".into(),
+            catalog_item_id: "tv".into(),
+            path: "/tv/S01E01-720p.mkv".into(),
+            size_bytes: 100,
+            dev: 1,
+            ino: 7,
+            quality_label: "WEBDL-720p".into(),
+            score: 80,
+            source_info_hash: None,
+            imported_at: Utc::now(),
+        };
+        let newer = MediaFileEntry {
+            id: "newer".into(),
+            path: "/tv/S01E01-1080p.mkv".into(),
+            ino: 8,
+            quality_label: "WEBDL-1080p".into(),
+            score: 120,
+            imported_at: preferred.imported_at + Duration::hours(1),
+            ..preferred.clone()
+        };
+        let mut files =
+            HashMap::from([(preferred.id.clone(), preferred), (newer.id.clone(), newer)]);
+        let preferences = HashMap::from([("episode".to_string(), "preferred".to_string())]);
+        let nodes = ["episode".to_string()];
+        let a = ("preferred", nodes.as_slice());
+        let b = ("newer", nodes.as_slice());
+        for links in [[a, b], [b, a]] {
+            assert_eq!(
+                index_node_to_file_ids(links, &files, &HashMap::new())["episode"],
+                "newer"
+            );
+            assert_eq!(
+                index_node_to_file_ids(links, &files, &preferences)["episode"],
+                "preferred"
+            );
+        }
+        assert_eq!(
+            index_node_to_file_ids([b], &files, &preferences)["episode"],
+            "newer"
+        );
+        files.remove("preferred");
+        assert_eq!(
+            index_node_to_file_ids([a, b], &files, &preferences)["episode"],
+            "newer"
+        );
     }
 
     #[tokio::test]

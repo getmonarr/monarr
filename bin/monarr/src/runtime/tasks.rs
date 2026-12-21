@@ -100,6 +100,35 @@ impl MonarrRuntime {
                 );
                 core_tasks.push(("library_storage", handle));
 
+                #[cfg(feature = "media-tv")]
+                {
+                    let worker = Arc::clone(self);
+                    let retry = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+                    let handle = scheduler.spawn_job(
+                        monarr_kernel::PeriodicJobSpec {
+                            name: "episode_preferences",
+                            module_id: Some(ModuleId::Guardian),
+                            cadence: std::time::Duration::from_secs(45),
+                            initial_delay: std::time::Duration::from_secs(20),
+                            jitter_pct: 10,
+                            admission: None,
+                            timeout: std::time::Duration::from_secs(900),
+                        },
+                        move || {
+                            let worker = Arc::clone(&worker);
+                            let retry = Arc::clone(&retry);
+                            async move {
+                                if let Err(error) =
+                                    Box::pin(worker.episode_preference_tick(&retry)).await
+                                {
+                                    warn!(%error, "episode reference review held");
+                                }
+                            }
+                        },
+                    );
+                    core_tasks.push(("episode_preferences", handle));
+                }
+
                 // This worker only checks already published replacements. It
                 // has no search or torrent detach step, even in cleanup-only mode.
                 let worker = Arc::clone(self);

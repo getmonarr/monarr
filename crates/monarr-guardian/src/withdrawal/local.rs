@@ -16,6 +16,7 @@ use std::path::PathBuf;
 struct LocalPair {
     item: String,
     kind: MediaKind,
+    episode: Option<episode::Episode>,
     root: PathBuf,
     original: PathBuf,
     kept: PathBuf,
@@ -25,7 +26,7 @@ struct LocalPair {
 }
 
 // Sonarr and Radarr persist {id,name} objects. Native imports use names.
-fn languages(raw: &str) -> Option<std::collections::HashSet<Language>> {
+pub(super) fn languages(raw: &str) -> Option<std::collections::HashSet<Language>> {
     let values = serde_json::from_str::<Vec<serde_json::Value>>(raw).ok()?;
     if values.is_empty() {
         return None;
@@ -70,7 +71,8 @@ async fn lookup(
         c.query_row("SELECT c.id,c.kind,c.root_path,f.path,k.path,
             json_array(c.metadata_json,c.updated_at,c.quality_profile,n.updated_at,n.domain_meta_json,
                f.imported_at,f.dev,f.ino,f.size_bytes,hex(r.sha256),d.updated_at,
-               k.imported_at,k.dev,k.ino,k.size_bytes,hex(s.sha256),j.updated_at,d.node_ids_json),d.languages_json,j.languages_json,lower(hex(r.sha256))
+               k.imported_at,k.dev,k.ino,k.size_bytes,hex(s.sha256),j.updated_at,d.node_ids_json),d.languages_json,j.languages_json,lower(hex(r.sha256)),
+            c.title,n.index_number,n.secondary_index,n.title
          FROM media_files f JOIN catalog_items c ON c.id=f.catalog_item_id
          JOIN media_files k ON k.catalog_item_id=c.id AND k.id=?2
          JOIN media_file_revisions r ON r.media_file_id=f.id
@@ -129,12 +131,16 @@ async fn lookup(
            AND NOT EXISTS(SELECT 1 FROM kv_settings WHERE key IN ('publication.rename.v1.'||f.id,'publication.rename.v1.'||k.id))",
          params![old,new,original != Original::Active,original == Original::Replaced], |r| Ok(LocalPair {
             original_digest:r.get(8)?,
+            episode: if r.get::<_,String>(1)? == "tv" { Some(episode::Episode {
+                series:r.get(9)?, season:r.get(10)?, number:r.get(11)?, title:r.get(12)?,
+            }) } else { None },
             item:r.get(0)?,kind:if r.get::<_,String>(1)?=="movie" {MediaKind::Movie} else {MediaKind::Tv},
             root:PathBuf::from(r.get::<_,String>(2)?),original:PathBuf::from(r.get::<_,String>(3)?),
             kept:PathBuf::from(r.get::<_,String>(4)?),revision:r.get(5)?,languages:(r.get(6)?,r.get(7)?)
          })).optional().map_err(|e| MonarrError::Database(e.to_string()))
     }).await.map(|p| p.filter(|item| {
         owner.is_none_or(|o|o.item_id!=item.item)
+            && item.episode.as_ref().is_none_or(|e|e.can_retire(&item.original, &item.kept))
             && languages(&item.languages.0).is_some_and(|old| Some(old)==languages(&item.languages.1))
     }))
 }
