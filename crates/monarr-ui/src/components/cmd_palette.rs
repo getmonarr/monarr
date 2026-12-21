@@ -288,6 +288,11 @@ pub fn cmd_palette() -> AnyView {
                     Route::Library(LibraryTab::Movies),
                 ),
                 (
+                    "Library · Storage & seeding",
+                    "720p, duplicates, cleanup, tracker rules, ratio, rare seeds and bonuses",
+                    Route::Library(LibraryTab::Storage),
+                ),
+                (
                     "Library · YouTube & Feeds",
                     "Channels, Playlists, Quick Grab",
                     Route::Library(LibraryTab::Youtube),

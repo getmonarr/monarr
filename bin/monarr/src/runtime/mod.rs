@@ -127,6 +127,8 @@ mod control_transfers;
 mod helpers;
 #[cfg(feature = "web")]
 mod incidents;
+#[cfg(feature = "media-library")]
+mod library_storage;
 #[cfg(feature = "media-music")]
 mod lidarr;
 #[cfg(feature = "bt-external")]

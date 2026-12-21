@@ -1,6 +1,7 @@
 mod automation;
 mod guardian;
 mod plex;
+pub(super) mod storage;
 
 use crate::api::{b_field, s_field};
 use crate::components::dom;

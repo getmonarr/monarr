@@ -1609,6 +1609,7 @@ impl MediaManager {
         dry_run_override: Option<bool>,
     ) -> Result<MovieRssSyncReport> {
         let guard = self.automation_guard(MediaKind::Movie);
+        let storage = self.storage_720p_enabled().await?;
         let _rss = self.rss_locks[1].lock().await;
         let started = Instant::now();
         let domain_cfg = self.media_cfg().domain_automation(MediaKind::Movie);
@@ -1732,12 +1733,15 @@ impl MediaManager {
 
             let file_details = details_by_item.remove(&item.id).unwrap_or_default();
             let item_tags = tags_by_item.remove(&item.id).unwrap_or_default();
-            let profile = Self::resolve_arr_quality_profile_from_rows(
+            let mut profile = Self::resolve_arr_quality_profile_from_rows(
                 MediaKind::Movie,
                 &item.quality_profile,
                 &movie_profiles,
                 &movie_qdefs,
             );
+            if storage {
+                crate::wanted_search::storage::prefer_720p(&mut profile);
+            }
             let delay_profile = DelayProfile::best_for_tags(&delay_profiles, &item_tags).clone();
 
             let existing_queue: Vec<ExistingMediaSnapshot> = all_bindings
@@ -2074,8 +2078,8 @@ impl MediaManager {
         let release_profiles = self.load_release_profiles_for(MediaKind::Movie).await;
         let item_tags = self.db.list_item_tags(&item.id).await.unwrap_or_default();
         let profile = self
-            .resolve_arr_quality_profile(MediaKind::Movie, &item.quality_profile)
-            .await;
+            .search_quality_profile(MediaKind::Movie, &item.quality_profile)
+            .await?;
         let delay_profile = DelayProfile::best_for_tags(&delay_profiles, &item_tags).clone();
 
         let file_details = self
@@ -6836,8 +6840,8 @@ impl MediaManager {
         };
 
         let profile = self
-            .resolve_arr_quality_profile(MediaKind::Movie, &item.quality_profile)
-            .await;
+            .search_quality_profile(MediaKind::Movie, &item.quality_profile)
+            .await?;
         let custom_formats = self.load_custom_formats_for(MediaKind::Movie).await;
         let delay_profiles = self.load_delay_profiles_for(MediaKind::Movie).await;
         let item_tags = self.db.list_item_tags(&item.id).await.unwrap_or_default();

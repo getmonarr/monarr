@@ -154,6 +154,7 @@ pub enum Route {
 pub enum LibraryTab {
     Tv,
     Movies,
+    Storage,
     Youtube,
     All,
     Collections,
@@ -212,6 +213,7 @@ impl Route {
             Route::Library(t) => match t {
                 LibraryTab::Tv => "/library/tv",
                 LibraryTab::Movies => "/library/movies",
+                LibraryTab::Storage => "/library/storage",
                 LibraryTab::Youtube => "/library/youtube",
                 LibraryTab::All => "/library/all",
                 LibraryTab::Collections => "/library/collections",
@@ -297,6 +299,8 @@ impl Route {
             Route::Library(LibraryTab::Tv)
         } else if p == "/library/movies" {
             Route::Library(LibraryTab::Movies)
+        } else if p == "/library/storage" {
+            Route::Library(LibraryTab::Storage)
         } else if p == "/library/youtube" {
             Route::Library(LibraryTab::Youtube)
         } else if p == "/library/all" {
@@ -365,6 +369,7 @@ impl Route {
             Route::Overview => "Home",
             Route::Library(LibraryTab::Tv) => "Library · TV Series",
             Route::Library(LibraryTab::Movies) => "Library · Movies",
+            Route::Library(LibraryTab::Storage) => "Library · Storage & seeding",
             Route::Library(LibraryTab::Youtube) => "Library · YouTube & Feeds",
             Route::Library(LibraryTab::All) => "Library · All Media",
             Route::Library(LibraryTab::Collections) => "Library · Collections & Overlays",

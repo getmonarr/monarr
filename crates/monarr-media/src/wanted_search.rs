@@ -1,4 +1,6 @@
 mod repair;
+#[cfg(any(feature = "tv", feature = "movies"))]
+pub(crate) mod storage;
 
 #[cfg(any(feature = "tv", feature = "movies"))]
 use crate::sonarr_radarr::InteractiveSearchRequest;
@@ -323,6 +325,23 @@ fn wanted_targets(listed: &Value, canary_ids: &[String]) -> Vec<WantedTarget> {
 }
 
 impl MediaManager {
+    pub(crate) async fn storage_720p_enabled(&self) -> Result<bool> {
+        Ok(self
+            .db
+            .get_kv("library.storage.v1")
+            .await?
+            .is_some_and(|value| value["enabled"].as_bool() == Some(true)))
+    }
+
+    #[cfg(not(any(feature = "tv", feature = "movies")))]
+    pub async fn search_720p_replacement(
+        &self,
+        _item_id: &str,
+        _node_id: Option<&str>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Rotate through released, missing movies. The cursor is independent of explicit
     /// Wanted previews, but both paths share the atomic 24-hour claim and dispatch lock.
     #[cfg(feature = "movies")]
@@ -1434,7 +1453,7 @@ mod tests {
                 _ => format!("{idx:040x}"),
             };
             let info = TransferInfo {
-                id: format!("tr-{idx}"),
+                id: info_hash.clone(),
                 info_hash,
                 name: "Mock.Transfer".into(),
                 backend: TransferBackendKind::Qbittorrent,
@@ -1510,6 +1529,11 @@ mod tests {
     #[cfg(all(feature = "tv", feature = "movies"))]
     mod repair_tests {
         include!("wanted_search/repair_tests.rs");
+    }
+
+    #[cfg(all(feature = "tv", feature = "movies"))]
+    mod storage_tests {
+        include!("wanted_search/storage_tests.rs");
     }
 
     #[tokio::test]

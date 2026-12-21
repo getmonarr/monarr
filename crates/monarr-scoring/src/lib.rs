@@ -1,3 +1,5 @@
+mod library_resolution;
+pub use library_resolution::library_resolution;
 pub mod btn_taxonomy;
 mod catalog;
 pub mod custom_formats;

@@ -17,6 +17,8 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 
+mod quality;
+
 const MAX_UPLOAD_BYTES: f64 = 2.0 * 1024.0 * 1024.0;
 
 fn read_text_file_bounded(
@@ -769,6 +771,7 @@ fn poster_card_view(
     let mut meta = vec![
         library_title("poster-title sensitive-text", title),
         div_t("poster-sub", sub_txt),
+        quality::badges(&it),
     ];
     if !mass_edit.get() {
         meta.push(tag_index.row_editor(app, &it));
@@ -846,6 +849,7 @@ pub fn library_view(tab: Signal<LibraryTab>) -> AnyView {
         (LibraryTab::All, "All Media", IconKind::Library),
         (LibraryTab::Tv, "Series", IconKind::Tv),
         (LibraryTab::Movies, "Movies", IconKind::Movie),
+        (LibraryTab::Storage, "Storage & seeding", IconKind::Shield),
         (LibraryTab::Youtube, "YouTube & Feeds", IconKind::Youtube),
         (
             LibraryTab::Collections,
@@ -868,6 +872,7 @@ pub fn library_view(tab: Signal<LibraryTab>) -> AnyView {
             dyn_v(move || match tab.get() {
                 LibraryTab::Tv => catalog_workspace("tv", app),
                 LibraryTab::Movies => catalog_workspace("movie", app),
+                LibraryTab::Storage => super::ops::storage::workspace(app),
                 LibraryTab::All => catalog_workspace("all", app),
                 LibraryTab::Youtube => youtube_workspace(app),
                 LibraryTab::Collections => collections_workspace(app),
@@ -884,6 +889,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
     let search = sig_str("");
     let mon_filter = sig_str("all");
     let kind_filter = sig_str("all");
+    let quality = quality::CatalogQuality::new();
     let view_mode = sig_str("posters");
     let active_letter = sig_str("");
     let mass_edit = sig_bool(false);
@@ -925,6 +931,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         epoch.set(id);
         loading.set(true);
         error.set(String::new());
+        quality.load(epoch, id);
         crate::api::spawn_req_res(
             "GET",
             "/api/v1/library".into(),
@@ -964,6 +971,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
             || !tag_filter.get().is_empty()
             || mon_filter.get() != "all"
             || kind_filter.get() != "all"
+            || quality.active()
             || !app.active_bucket.get().is_empty()
             || !active_letter.get().is_empty()
     };
@@ -972,6 +980,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         tag_filter.set(String::new());
         mon_filter.set("all".into());
         kind_filter.set("all".into());
+        quality.clear();
         app.active_bucket.set(String::new());
         active_letter.set(String::new());
     };
@@ -982,6 +991,9 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         let mf = mon_filter.get();
         let kf = kind_filter.get();
         let bf = app.active_bucket.get();
+        let resolution = quality.resolution.get();
+        let copies = quality.copies.get();
+        let summaries = quality.summaries.read();
         let let_f = if letter_filter {
             active_letter.get()
         } else {
@@ -1015,7 +1027,17 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     }
                     true
                 })
-                .cloned()
+                .filter_map(|it| {
+                    let summary = summaries.get(s_field(it, &["id"]));
+                    if !quality::matches(it, summary, &resolution, &copies) {
+                        return None;
+                    }
+                    let mut item = it.clone();
+                    if let Some(summary) = summary {
+                        item["video_quality"] = summary.clone();
+                    }
+                    Some(item)
+                })
                 .collect()
         })
     };
@@ -1358,7 +1380,19 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
             ],
         )
     });
-    let mut page_kids = vec![heading, notice, filters, tools];
+    let mut page_kids = vec![
+        heading,
+        notice,
+        filters,
+        el(
+            "library-filters",
+            vec![
+                tools,
+                show_if(move || total.get() != 0, move || quality.controls()),
+            ],
+        ),
+        quality.notice(),
+    ];
     let main_section = dyn_v(move || {
         let catalog_body = dyn_v(move || {
             if loading.get() {
@@ -1385,9 +1419,14 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                 );
             }
             let mut list = filtered(true);
+            let sort = quality.sort.get();
             list.sort_by_cached_key(|it| {
                 let title = s_field(it, &["title"]).trim();
-                (catalog_initial(title), title.to_lowercase())
+                (
+                    quality::rank(it, &sort),
+                    catalog_initial(title),
+                    title.to_lowercase(),
+                )
             });
             let clear = move || btn("btn", "Clear filters", clear_filters);
             if list.is_empty() {
@@ -1482,6 +1521,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                                     ),
                                 ),
                                 td_v("", span_t(k_cls, k_lbl.to_string())),
+                                td_v("", quality::badges(&it)),
                                 td_v("", b_cell),
                                 td_t(
                                     "mono",
@@ -1514,6 +1554,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     &[
                         "Title",
                         "Kind",
+                        "Resolution",
                         "Bucket",
                         "Year",
                         "Monitored",
@@ -1547,7 +1588,8 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     .into_any(),
                 );
             }
-            let index = alpha_btns.len() > 2 || !active_letter.get().is_empty();
+            let index =
+                sort.is_empty() && (alpha_btns.len() > 2 || !active_letter.get().is_empty());
             let mut body = vec![el("", vec![main_view])];
             if index {
                 body.push(el_role(

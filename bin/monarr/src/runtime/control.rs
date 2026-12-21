@@ -1226,6 +1226,16 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(feature = "media-library")]
+    async fn library_quality(&self) -> Result<Value> {
+        self.video_quality_summary().await
+    }
+
+    #[cfg(all(feature = "media-library", feature = "guardian"))]
+    async fn library_storage(&self, principal: &str, request: Option<Value>) -> Result<Value> {
+        self.video_storage_report(principal, request).await
+    }
+
+    #[cfg(feature = "media-library")]
     async fn list_library(&self, kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
         self.gate_media_kind(kind)?;
         let mut items = self.media.list_items(kind).await?;

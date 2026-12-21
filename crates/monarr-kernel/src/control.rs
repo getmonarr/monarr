@@ -274,6 +274,12 @@ pub trait ControlPlane: Send + Sync {
         Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
 
+    async fn library_quality(&self) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
+    }
+    async fn library_storage(&self, _principal: &str, _request: Option<Value>) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
+    }
     async fn list_library(&self, _kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }

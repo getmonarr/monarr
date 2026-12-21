@@ -1,0 +1,433 @@
+use super::*;
+use chrono::Utc;
+use monarr_core::{BatchReviewReceipt, ReviewScopeKind};
+use monarr_guardian::{
+    seeding::{SeedInventory, SeedStatus},
+    StoragePolicy, STORAGE_POLICY_KEY,
+};
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Change {
+    policy: StoragePolicy,
+    review_digest: Option<String>,
+}
+
+impl Video {
+    fn in_scope(&self, cfg: &MonarrConfig) -> bool {
+        let (enabled, dry_run, canary) = if self.kind == MediaKind::Movie {
+            (
+                cfg.media.movie_automation_enabled,
+                cfg.media.movie_automation_dry_run,
+                &cfg.media.movie_canary_item_ids,
+            )
+        } else {
+            (
+                cfg.media.tv_automation_enabled,
+                cfg.media.tv_automation_dry_run,
+                &cfg.media.tv_canary_item_ids,
+            )
+        };
+        enabled
+            && !dry_run
+            && (canary.iter().all(|id| id.trim().is_empty())
+                || canary.iter().any(|id| id.trim() == self.item))
+            && cfg
+                .general
+                .mutation_policy()
+                .ensure_allowed(self.kind, "library_storage")
+                .is_ok()
+    }
+
+    fn owns_seeds(&self, seeds: &[SeedStatus]) -> bool {
+        match &self.hash {
+            Some(hash) => {
+                !seeds.is_empty() && seeds.iter().all(|s| s.info_hash.eq_ignore_ascii_case(hash))
+            }
+            None => seeds.is_empty(),
+        }
+    }
+
+    fn seeds(&self, inventory: &SeedInventory) -> Vec<SeedStatus> {
+        let mut statuses = self
+            .hash
+            .as_deref()
+            .map(|h| inventory.by_hash(h))
+            .unwrap_or_default();
+        for row in inventory.for_identity(self.inode.0, self.inode.1) {
+            if !statuses.contains(&row) {
+                statuses.push(row);
+            }
+        }
+        statuses
+    }
+
+    fn search_target(&self) -> bool {
+        self.candidate()
+            && self.monitored
+            && !self.superseded
+            && self.edition.is_none()
+            && self.replacement.is_none()
+            && !self.duplicate
+            && !self
+                .episode
+                .as_deref()
+                .is_some_and(|e| e.starts_with("S00"))
+    }
+
+    async fn disposition(
+        &self,
+        guardian: &GuardianEngine,
+        seeds: &[SeedStatus],
+        recycling_available: bool,
+    ) -> (&'static str, String) {
+        let status = |key, message: &str| (key, message.to_string());
+        if !self.exact {
+            return status(
+                "review",
+                "Check episode coverage or edition. No automatic removal.",
+            );
+        }
+        if self.px == 0 {
+            return status("review", "Resolution unknown");
+        }
+        if self.px == 720 && !self.superseded {
+            return status("keep", "Preferred 720p copy");
+        }
+        if !self.candidate() || !self.monitored {
+            return status("keep", "Outside automatic replacement scope");
+        }
+        if self.replacement.is_none() && !self.search_target() {
+            return status("review", "No unique matching 720p copy");
+        }
+        if let Some(s) = seeds.iter().find(|s| !s.satisfied) {
+            return status("waiting", &s.reason);
+        }
+        if !recycling_available {
+            return status("review", "Automation unavailable. Check client access, Guardian and media automation settings.");
+        }
+        if !self.owns_seeds(seeds) {
+            return status("review", "Missing or shared transfer ownership");
+        }
+        let Some(replacement) = &self.replacement else {
+            return status("awaiting", "Keep until a matching 720p release is verified");
+        };
+        let Some(hash) = &self.hash else {
+            if guardian
+                .local_pair_eligible(&self.id, replacement)
+                .await
+                .unwrap_or(false)
+            {
+                return status(
+                    "ready",
+                    "Standalone copy. All clients and both files must pass final checks.",
+                );
+            }
+            return status("review", "No verified source transfer");
+        };
+        if !guardian
+            .storage_pair_eligible(hash, &self.id, replacement)
+            .await
+            .unwrap_or(false)
+        {
+            return status(
+                "review",
+                "Check ownership, file identity, language, profile or sidecars",
+            );
+        }
+        status("ready","Seed goals met. Live client, streams and file integrity will be checked before recycling.")
+    }
+}
+
+impl MonarrRuntime {
+    pub(in crate::runtime) async fn video_storage_report(
+        &self,
+        principal: &str,
+        request: Option<Value>,
+    ) -> Result<Value> {
+        let saved = StoragePolicy::load(&self.db).await?;
+        let change = request
+            .map(serde_json::from_value::<Change>)
+            .transpose()
+            .map_err(|_| {
+                MonarrError::Parse("Expected a storage policy and optional preview receipt".into())
+            })?;
+        let mut policy = change
+            .as_ref()
+            .map(|c| c.policy.clone())
+            .unwrap_or_else(|| saved.clone());
+        policy.validate()?;
+        let mut warnings = vec![];
+        let live = self.registry.is_enabled_sync(ModuleId::Guardian)
+            && self.registry.is_enabled_sync(ModuleId::BtExternal);
+        let mut verified_clients = 0;
+        let inventory = if live {
+            match self.guardian.seed_inventory(&policy.rules).await {
+                Ok(inv) => {
+                    verified_clients = self.transfers.qbit_backends().await.len();
+                    if verified_clients == 0 {
+                        warnings.push("Connect qBittorrent to verify file ownership.");
+                    } else if verified_clients > 1 {
+                        warnings.push("Automatic recycling of seeding torrents requires a single qBittorrent client.");
+                    }
+                    inv
+                }
+                Err(_) => {
+                    warnings.push(
+                        "Transfer inventory unavailable. Seeding clearance cannot be verified.",
+                    );
+                    SeedInventory::default()
+                }
+            }
+        } else {
+            warnings.push("Guardian and an external torrent client must be enabled to check seeds and recycle files.");
+            SeedInventory::default()
+        };
+        let guardian_ready = self.guardian.storage_recycling_allowed();
+        if !guardian_ready {
+            warnings.push("Recycling is blocked by Guardian settings. Check dry run, automation, withdrawal-only mode and hit-and-run enforcement.");
+        }
+        let cfg = self.config.read().await.clone();
+        if cfg.general.lock_runtime_mutations {
+            warnings.push("Runtime changes are locked.");
+        }
+        if !cfg.media.movie_automation_enabled || cfg.media.movie_automation_dry_run {
+            warnings.push("Movie automation is disabled or in dry run.");
+        }
+        if !cfg.media.tv_automation_enabled || cfg.media.tv_automation_dry_run {
+            warnings.push("TV automation is disabled or in dry run.");
+        }
+        let mut trackers = BTreeSet::new();
+        for host in inventory
+            .all()
+            .iter()
+            .map(|s| &s.tracker_domain)
+            .chain(
+                self.guardian
+                    .config()
+                    .tracker_rules
+                    .iter()
+                    .map(|r| &r.tracker_domain),
+            )
+            .chain(
+                self.guardian
+                    .rule_set()
+                    .tracker_rules
+                    .iter()
+                    .map(|r| &r.tracker_domain),
+            )
+            .chain(policy.rules.iter().map(|r| &r.tracker_domain))
+        {
+            if !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            {
+                trackers.insert(monarr_guardian::canonical_tracker_group(host));
+            }
+        }
+        let videos = self.video_inventory().await?;
+        let mut files = Vec::with_capacity(videos.len());
+        let mut library = 0u64;
+        let mut potential = 0u64;
+        let mut ready = 0u64;
+        let mut waiting = 0u64;
+        let mut awaiting = 0u64;
+        let mut review = ring::digest::Context::new(&ring::digest::SHA256);
+        review.update(
+            json!([STORAGE_POLICY_KEY, saved, policy])
+                .to_string()
+                .as_bytes(),
+        );
+        for f in videos {
+            let seeds = f.seeds(&inventory);
+            let available = guardian_ready
+                && verified_clients > 0
+                && (f.hash.is_none() || verified_clients == 1)
+                && f.in_scope(&cfg);
+            let (status, reason) = f.disposition(&self.guardian, &seeds, available).await;
+            if f.counted {
+                library = library.saturating_add(f.bytes);
+            }
+            if f.replacement.is_some() {
+                potential = potential.saturating_add(f.bytes);
+            }
+            match status {
+                "ready" => ready = ready.saturating_add(f.bytes),
+                "waiting" => waiting = waiting.saturating_add(f.bytes),
+                "awaiting" => awaiting = awaiting.saturating_add(f.bytes),
+                _ => {}
+            }
+            if change.is_some() && policy.enabled && f.candidate() {
+                review.update(
+                    json!([f.id, f.inode, f.bytes, f.hash, f.replacement, status])
+                        .to_string()
+                        .as_bytes(),
+                );
+            }
+            files.push(json!({"id":f.id,"item_id":f.item,"title":f.title,"path":f.path,
+                "episode":f.episode,"edition":f.edition,"resolution":resolution(f.px),"bytes":f.bytes,
+                "potential_bytes":if f.replacement.is_some() { f.bytes } else { 0 },
+                "counted":f.counted,"monitored":f.monitored,"replacement_id":f.replacement,
+                "age_days":f.age_days,"duplicate":f.duplicate,"status":status,"reason":reason,"seed":seeds}));
+        }
+        let mut report = json!({"library_bytes":library,"potential_bytes":potential,
+            "ready_bytes":ready,"waiting_bytes":waiting,"awaiting_bytes":awaiting,
+            "policy":policy,"trackers":trackers,"seeds":inventory.all(),"warnings":warnings});
+        report["files"] = Value::Array(files);
+        if let Some(change) = change {
+            let digest = hex::encode(review.finish().as_ref());
+            let now = Utc::now();
+            let store = &self.transfers.review_store;
+            let scope = ReviewScopeKind::LibraryStorage;
+            if let Some(receipt) = change.review_digest {
+                let _guard = self.config_patch_lock.lock().await;
+                let _transition =
+                    self.try_acquire_transition_read_gate("library_storage_policy")?;
+                self.ensure_mutations_allowed("library_storage_policy")
+                    .await?;
+                if StoragePolicy::load(&self.db).await? != saved {
+                    return Err(MonarrError::Policy(
+                        "Storage policy changed. Preview again.".into(),
+                    ));
+                }
+                store.validate_and_consume(
+                    scope,
+                    principal,
+                    &receipt,
+                    &digest,
+                    &[],
+                    &digest,
+                    Utc::now(),
+                )?;
+                self.db.set_kv(STORAGE_POLICY_KEY, &json!(policy)).await?;
+                report["confirmed"] = json!(true);
+            } else {
+                let receipt = BatchReviewReceipt::from_decisions_for_principal(
+                    &digest,
+                    principal,
+                    &[],
+                    now,
+                    300,
+                );
+                let receipt = store.issue(scope, principal, receipt, now);
+                report["review_digest"] = json!(receipt.review_digest);
+                report["confirmed"] = json!(false);
+            }
+        }
+        Ok(report)
+    }
+
+    /// Keep each pass small. Independent cursors prevent a rare or permanently
+    /// protected release from starving later entries. A search is never a delete.
+    pub(in crate::runtime) async fn video_storage_tick(&self) -> Result<()> {
+        let policy = StoragePolicy::load(&self.db).await?;
+        if !policy.enabled || self.core_cancel.is_cancelled() {
+            return Ok(());
+        }
+        self.gate(ModuleId::Guardian)?;
+        self.gate(ModuleId::BtExternal)?;
+        self.ensure_mutations_allowed("library_storage").await?;
+        let clients = self.transfers.qbit_backends().await.len();
+        if !self.guardian.storage_recycling_allowed() || clients == 0 {
+            return Ok(());
+        }
+        let videos = self.video_inventory().await?;
+        let cfg = self.config.read().await;
+        let candidates: Vec<_> = videos
+            .iter()
+            .filter(|f| {
+                f.candidate()
+                    && f.monitored
+                    && f.in_scope(&cfg)
+                    && (f.hash.is_none() || clients == 1)
+                    && (f.replacement.is_some() || f.search_target())
+            })
+            .collect();
+        drop(cfg);
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        // Avoid acquiring a second copy while the first is protected or owed
+        // to a tracker. Repeat the live checks independently before any move.
+        let inventory = self.guardian.seed_inventory(&policy.rules).await?;
+        let candidates: Vec<_> = candidates
+            .into_iter()
+            .filter(|f| {
+                let seeds = f.seeds(&inventory);
+                f.owns_seeds(&seeds) && seeds.iter().all(|s| s.satisfied)
+            })
+            .collect();
+        if candidates.iter().any(|f| f.replacement.is_some()) {
+            let cursor = "library.storage.recycle.cursor";
+            let start = self.storage_offset(cursor, candidates.len()).await?;
+            for (n, f) in candidates
+                .iter()
+                .cycle()
+                .skip(start)
+                .take(candidates.len())
+                .enumerate()
+            {
+                let Some(new) = &f.replacement else { continue };
+                self.ensure_mutations_allowed_for_kind(f.kind, "library_storage_recycle")
+                    .await?;
+                self.db.set_kv(cursor, &json!(start + n + 1)).await?;
+                let bin = self.config.read().await.media.ffprobe_bin.clone();
+                let attempt = if let Some(hash) = &f.hash {
+                    self.guardian
+                        .recycle_for_720p(&policy, hash, &f.id, new, Path::new(&bin))
+                        .await
+                } else {
+                    self.guardian
+                        .recycle_local_720p(&policy, &f.id, new, Path::new(&bin))
+                        .await
+                };
+                if let Err(e) = attempt {
+                    warn!(error=%e,"720p recycle held. Check Guardian before retrying.");
+                }
+                break;
+            }
+        }
+        let targets: Vec<_> = candidates
+            .into_iter()
+            .filter(|f| f.search_target())
+            .collect();
+        if !targets.is_empty() {
+            self.gate(ModuleId::Indexers)?;
+            let cursor = "library.storage.search.cursor";
+            let start = self.storage_offset(cursor, targets.len()).await?;
+            for (n, target) in targets
+                .iter()
+                .cycle()
+                .skip(start)
+                .take(targets.len().min(3))
+                .enumerate()
+            {
+                if self.core_cancel.is_cancelled() || StoragePolicy::load(&self.db).await? != policy
+                {
+                    break;
+                }
+                self.ensure_mutations_allowed_for_kind(target.kind, "library_storage_search")
+                    .await?;
+                self.db.set_kv(cursor, &json!(start + n + 1)).await?;
+                if self
+                    .media
+                    .search_720p_replacement(&target.item, target.node.as_deref())
+                    .await?
+                {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+    async fn storage_offset(&self, key: &str, len: usize) -> Result<usize> {
+        Ok(self
+            .db
+            .get_kv(key)
+            .await?
+            .and_then(|v| v.as_u64())
+            .unwrap_or_default() as usize
+            % len)
+    }
+}

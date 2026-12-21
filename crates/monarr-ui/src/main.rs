@@ -300,6 +300,7 @@ fn App() -> impl IntoView {
         if matches!(
             r,
             Route::Pipeline(_)
+                | Route::Library(LibraryTab::Storage)
                 | Route::Ops(_)
                 | Route::Settings(_)
                 | Route::Requests(RequestsTab::Users)

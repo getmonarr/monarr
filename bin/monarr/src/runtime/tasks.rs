@@ -76,6 +76,30 @@ impl MonarrRuntime {
                 runtime.admission.clone(),
                 runtime.core_cancel.child_token(),
             );
+            #[cfg(all(feature = "guardian", feature = "media-library"))]
+            if serving {
+                let worker = Arc::clone(self);
+                let handle = scheduler.spawn_job(
+                    monarr_kernel::PeriodicJobSpec {
+                        name: "library_storage",
+                        module_id: Some(ModuleId::Guardian),
+                        cadence: std::time::Duration::from_secs(600),
+                        initial_delay: std::time::Duration::from_secs(90),
+                        jitter_pct: 10,
+                        admission: None,
+                        timeout: std::time::Duration::from_secs(900),
+                    },
+                    move || {
+                        let worker = Arc::clone(&worker);
+                        async move {
+                            if let Err(error) = Box::pin(worker.video_storage_tick()).await {
+                                warn!(%error, "library storage pass held");
+                            }
+                        }
+                    },
+                );
+                core_tasks.push(("library_storage", handle));
+            }
             let maint_db = runtime.db.clone();
             let maint_tel = runtime.telemetry_db.clone();
             let maint_cfg = Arc::clone(&runtime.config);

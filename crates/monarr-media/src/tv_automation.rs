@@ -670,6 +670,7 @@ impl MediaManager {
         dry_run_override: Option<bool>,
     ) -> Result<TvRssSyncReport> {
         let guard = self.automation_guard(MediaKind::Tv);
+        let storage = self.storage_720p_enabled().await?;
         let _rss = self.rss_locks[0].lock().await;
         let started = Instant::now();
         let cfg = self.media_cfg();
@@ -869,12 +870,15 @@ impl MediaManager {
             // any episodes outside the release that affect season-pack coverage.
             let nodes = self.db.list_catalog_nodes(&item.id).await?;
             let item_tags = self.db.list_item_tags(&item.id).await?;
-            let profile = Self::resolve_arr_quality_profile_from_rows(
+            let mut profile = Self::resolve_arr_quality_profile_from_rows(
                 MediaKind::Tv,
                 &item.quality_profile,
                 &tv_profiles,
                 &tv_qdefs,
             );
+            if storage {
+                crate::wanted_search::storage::prefer_720p(&mut profile);
+            }
             let delay_profile = DelayProfile::best_for_tags(&delay_profiles, &item_tags).clone();
             let meta = SonarrSeriesMeta::from_catalog_item(item);
             let scene_mappings: Vec<_> = meta
@@ -1517,8 +1521,8 @@ impl MediaManager {
             self.load_release_profiles_for(MediaKind::Tv).await;
         let item_tags = self.db.list_item_tags(&item.id).await.unwrap_or_default();
         let profile = self
-            .resolve_arr_quality_profile(MediaKind::Tv, &item.quality_profile)
-            .await;
+            .search_quality_profile(MediaKind::Tv, &item.quality_profile)
+            .await?;
         let delay_profile = DelayProfile::best_for_tags(&delay_profiles, &item_tags).clone();
 
         let files = self
@@ -5571,8 +5575,8 @@ impl MediaManager {
 
         let nodes = self.db.list_catalog_nodes(&item.id).await?;
         let profile = self
-            .resolve_arr_quality_profile(MediaKind::Tv, &item.quality_profile)
-            .await;
+            .search_quality_profile(MediaKind::Tv, &item.quality_profile)
+            .await?;
         let custom_formats = self.load_custom_formats_for(MediaKind::Tv).await;
         let delay_profiles = self.load_delay_profiles_for(MediaKind::Tv).await;
         let item_tags = self.db.list_item_tags(&item.id).await.unwrap_or_default();
@@ -12015,6 +12019,7 @@ impl MediaManager {
 
         let now = Utc::now();
         let eff_limit = batch_limit.clamp(1, 50);
+        let storage = self.storage_720p_enabled().await?;
         let mut items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
         items.sort_by(|a, b| a.id.cmp(&b.id));
         let canary_ids =
@@ -12093,9 +12098,12 @@ impl MediaManager {
                 None
             };
             let nodes = self.db.list_catalog_nodes(&item.id).await?;
-            let profile = self
+            let mut profile = self
                 .resolve_arr_quality_profile(MediaKind::Tv, &item.quality_profile)
                 .await;
+            if storage {
+                crate::wanted_search::storage::prefer_720p(&mut profile);
+            }
             let files = self.db.list_media_files(Some(item.id.clone())).await?;
             let file_details = self.db.list_media_file_details_for_item(&item.id).await?;
             let (existing_by_node, queue_by_node) = Self::build_tv_item_snapshots(
@@ -12142,6 +12150,13 @@ impl MediaManager {
                     if scope.is_some() {
                         return matches!(node.status, NodeStatus::Wanted | NodeStatus::Missing)
                             .then(|| node.clone());
+                    }
+                    // Storage owns existing HD versions. Do not spend the
+                    // regular missing-episode budget on them as well.
+                    if storage && matches!(node.status, NodeStatus::Available | NodeStatus::Upgradeable)
+                        && existing_by_node.get(&node.id).is_some_and(|disk| disk.quality.quality.resolution_px() >= 720)
+                    {
+                        return None;
                     }
                     match node.status {
                         NodeStatus::Wanted

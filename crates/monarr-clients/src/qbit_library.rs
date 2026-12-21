@@ -2,8 +2,11 @@
 //! must not cancel the one expensive request and make the next poll start over.
 //! Badge display may share recent manifests. Never cache verification verdicts
 //! or use a display manifest to authorize a mutation.
-use super::{QbitFileJson, QbittorrentBackend};
-use monarr_core::TransferInfo;
+use super::{
+    qbit_sync::parse_qbit_tracker_rows, QbitFileJson, QbitTorrentJson, QbittorrentBackend,
+    TransferRouter,
+};
+use monarr_core::{MonarrError, TransferBackend, TransferDetailView, TransferInfo};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     path::{Component, Path, PathBuf},
@@ -324,6 +327,76 @@ impl QbittorrentBackend {
     }
 }
 
+impl QbittorrentBackend {
+    /// One uncached read for the storage preview, including every tracker.
+    /// Clients omitting inline data leave gaps. Never visit each torrent
+    /// separately or substitute a synthetic content_path for a real file.
+    async fn seed_listing(&self) -> monarr_core::Result<Vec<TransferDetailView>> {
+        self.ensure_auth().await?;
+        let body = self
+            .get_json_or_text_with_retry(
+                "/api/v2/torrents/info?includeTrackers=true&includeFiles=true",
+            )
+            .await?;
+        let instance = self.instance_id().to_owned();
+        tokio::task::spawn_blocking(move || {
+            let rows = serde_json::from_str::<Vec<QbitTorrentJson>>(&body)
+                .map_err(|_| MonarrError::Network("Invalid seeding inventory".into()))?;
+            Ok(rows
+                .into_iter()
+                .map(|mut row| {
+                    let trackers = parse_qbit_tracker_rows(row.trackers.take().unwrap_or_default());
+                    if row.files.as_ref().is_none_or(Vec::is_empty) {
+                        row.content_path.clear();
+                    }
+                    TransferDetailView {
+                        info: Self::to_transfer_info(row, &instance),
+                        trackers,
+                        ..Default::default()
+                    }
+                })
+                .collect())
+        })
+        .await
+        .map_err(|_| MonarrError::Network("Seeding inventory interrupted".into()))?
+    }
+}
+
+impl TransferRouter {
+    /// Display evidence only. Missing tracker lists cannot establish clearance.
+    /// Do not silently lose an offline sibling or mix client mount namespaces.
+    pub async fn list_seed_details(&self) -> monarr_core::Result<Vec<TransferDetailView>> {
+        let clients = self.qbit_backends().await;
+        let mut inventory = Vec::new();
+        for backend in self.active_backends().await {
+            let mut rows = if let Some(qb) = clients
+                .iter()
+                .find(|qb| backend.kind() == qb.kind() && backend.instance_id() == qb.instance_id())
+            {
+                qb.seed_listing().await?
+            } else {
+                backend
+                    .removal_inventory(false)
+                    .await?
+                    .into_iter()
+                    .map(|info| TransferDetailView {
+                        info,
+                        ..Default::default()
+                    })
+                    .collect()
+            };
+            for row in &mut rows {
+                row.info.instance_id = backend.instance_id().to_owned();
+                for file in &mut row.info.files {
+                    file.path = backend.translate_remote_to_local(&file.path)?;
+                }
+            }
+            inventory.append(&mut rows);
+        }
+        Ok(inventory)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,6 +420,30 @@ mod tests {
     fn manifest(hash: &str) -> serde_json::Value {
         json!({"name":"movie", "hash":hash, "state":"uploading", "save_path":"/data",
                "files":[{"name":"movie.mkv","index":1,"size":42,"progress":1}]})
+    }
+
+    #[tokio::test]
+    async fn seed_listing_keeps_tracker_counts_and_avoids_synthetic_files() {
+        let qb = client(Router::new().route("/api/v2/torrents/info", get(
+            |Query(q): Query<HashMap<String, String>>| async move {
+                assert_eq!(q["includeTrackers"], "true");
+                assert_eq!(q["includeFiles"], "true");
+                let mut full = manifest(&"a".repeat(40));
+                full["trackers"] = json!([
+                    {"url":"**[DHT]**", "tier":-1},
+                    {"url":"https://a.example/announce", "status":2, "num_seeds":1},
+                    {"url":"https://b.example/announce", "status":2, "num_seeds":12}
+                ]);
+                axum::Json(json!([full, {"hash":"b".repeat(40), "name":"pack", "state":"uploading", "content_path":"/data/pack"}]))
+            }
+        ))).await;
+        let rows = qb.seed_listing().await.unwrap();
+        assert_eq!(rows[0].info.files[0].path, Path::new("/data/movie.mkv"));
+        assert_eq!(rows[0].trackers.len(), 2);
+        assert_eq!(rows[0].trackers[0].num_seeds, Some(1));
+        assert_eq!(rows[0].trackers[1].num_seeds, Some(12));
+        assert!(rows[1].info.files.is_empty());
+        assert!(rows[1].trackers.is_empty());
     }
 
     #[tokio::test]

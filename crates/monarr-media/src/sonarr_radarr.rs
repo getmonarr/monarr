@@ -1059,7 +1059,7 @@ impl MediaManager {
         (all_candidates, errors, queried_indexers)
     }
 
-    async fn interactive_search_inner(
+    pub(crate) async fn interactive_search_inner(
         &self,
         item_id: &str,
         req: InteractiveSearchRequest,
@@ -1091,9 +1091,7 @@ impl MediaManager {
         #[cfg(any(feature = "tv", feature = "movies"))]
         let profile_name = req.profile.as_deref().unwrap_or(&item.quality_profile);
         #[cfg(any(feature = "tv", feature = "movies"))]
-        let profile = self
-            .resolve_arr_quality_profile(item.kind, profile_name)
-            .await;
+        let profile = self.search_quality_profile(item.kind, profile_name).await?;
         #[cfg(any(feature = "tv", feature = "movies"))]
         let custom_formats = self.load_custom_formats_for(item.kind).await;
         #[cfg(any(feature = "tv", feature = "movies"))]
@@ -3674,6 +3672,9 @@ impl MediaManager {
         if next_px == 0 || (item.kind == MediaKind::Tv && incoming.node_ids.is_empty()) {
             return Ok(covered);
         }
+        // The storage workflow needs both copies visible until the separate
+        // cleanup pass has verified the replacement and all seeding obligations.
+        let storage = self.storage_720p_enabled().await?;
         let protects = |key: &str| {
             item.metadata_json
                 .get(key)
@@ -3719,6 +3720,9 @@ impl MediaManager {
                 || (dual && (old_px >= 2160) != (next_px >= 2160))
                 || !verified_file(&file)
             {
+                continue;
+            }
+            if storage && ((next_px == 720 && old_px > 720) || (old_px == 720 && next_px > 720)) {
                 continue;
             }
             let rank = profile.compare_quality(next.quality, current.quality);

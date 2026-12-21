@@ -621,6 +621,15 @@ impl TransferAutomation {
             }
         }
 
+        let holds = if rules
+            .share_limit_rules
+            .iter()
+            .any(|r| r.enabled && r.cleanup)
+        {
+            crate::seeding::SeedHolds::load(self.store.database(), &self.transfers).await?
+        } else {
+            crate::seeding::SeedHolds::default()
+        };
         let inode_ctx = self.store.load_protected_inode_context().await?;
         let lib_paths: Vec<std::path::PathBuf> = inode_ctx.library_paths.iter().cloned().collect();
         let lib_inodes: Vec<(u64, u64)> = inode_ctx.library_inodes.iter().copied().collect();
@@ -749,7 +758,9 @@ impl TransferAutomation {
             }
 
             let mut cleanup_action = None;
-            if has_cleanup && !dry_run {
+            if let Some(reason) = holds.reason(&t.info_hash).filter(|_| sl_eval.limit_reached) {
+                cleanup_action = Some(format!("Seed protection ({reason})"));
+            } else if has_cleanup && !dry_run {
                 let _permit = match monarr_core::ScheduledWritePermit::acquire(
                     self.scheduled_write_gate.as_deref(),
                     "guardian_automation_cleanup",
@@ -1225,12 +1236,24 @@ pub(super) async fn detach_with_final_check(
         }
         Ok(())
     };
+    let recheck_seeds = evidence.is_some()
+        && withdrawal
+            .as_ref()
+            .is_none_or(|guard| !guard.storage_checked());
     let authority = move |current: TransferInfo| {
         let store = store.clone();
         let initial = initial.clone();
         let reader_check_late = reader_check_late.clone();
         let withdrawal = withdrawal.clone();
         async move {
+            if recheck_seeds {
+                Box::pin(crate::seeding::recheck_detach(
+                    store.database(),
+                    transfers,
+                    &current,
+                ))
+                .await?;
+            }
             if let Some(guard) = withdrawal {
                 Box::pin(guard.before_detach(&current)).await?;
             }

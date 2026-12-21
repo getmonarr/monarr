@@ -249,6 +249,39 @@ fn classify_movie_availability(
     monarr_core::classify_movie_availability_state(item, now)
 }
 
+pub(crate) async fn api_library_quality(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.library_quality().await)
+}
+
+pub(crate) async fn api_library_storage(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let principal = crate::handlers_transfers::derive_web_principal(&st.cfg, &headers);
+    json_control_result(st.control.library_storage(&principal, None).await)
+}
+
+pub(crate) async fn api_library_storage_review(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(request): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let principal = crate::handlers_transfers::derive_web_principal(&st.cfg, &headers);
+    json_control_result(st.control.library_storage(&principal, Some(request)).await)
+}
+
 pub(crate) async fn api_library_list(
     State(st): State<WebAppState>,
     Extension(cache): Extension<Arc<WebReadCache>>,

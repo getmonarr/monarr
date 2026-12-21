@@ -53,12 +53,16 @@ fn change_time(_: &Path) -> Option<(i64, i64)> {
 
 impl WithdrawalProof {
     pub(super) async fn recheck(&self, db: &Database, t: &TransferInfo) -> Result<bool> {
-        Ok(inspect(db, t, Some(self)).await?.as_ref() == Some(self))
+        Ok(inspect(db, t, Some(self), self.evidence.storage)
+            .await?
+            .as_ref()
+            == Some(self))
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Evidence {
+    storage: bool,
     old: Published,
     replacement: Option<Published>,
 }
@@ -221,7 +225,7 @@ fn published(conn: &Connection, hash: &str) -> Result<Option<Published>> {
 
 // Select the only active movie or overlapping episode BEFORE filtering on
 // eligibility. A second, incomplete row must not silently disappear.
-fn evidence(conn: &Connection, hash: &str) -> Result<Option<Evidence>> {
+fn evidence(conn: &Connection, hash: &str, storage: bool) -> Result<Option<Evidence>> {
     let Some(old) = published(conn, hash)? else {
         return Ok(None);
     };
@@ -229,7 +233,7 @@ fn evidence(conn: &Connection, hash: &str) -> Result<Option<Evidence>> {
         .prepare_cached(
             "SELECT m.id,m.source_info_hash FROM media_files m
          LEFT JOIN media_file_details d ON d.media_file_id=m.id
-         WHERE m.catalog_item_id=?1 AND m.superseded<>1
+         WHERE m.catalog_item_id=?1 AND m.superseded<>1 AND (?3 IS NULL OR m.id<>?3)
            AND (?2 IS NULL OR CASE WHEN json_valid(d.node_ids_json) THEN
                json_type(d.node_ids_json)<>'array' OR json_array_length(d.node_ids_json)=0
                OR EXISTS(SELECT 1 FROM json_each(d.node_ids_json) WHERE value=?2) ELSE 1 END)
@@ -240,7 +244,11 @@ fn evidence(conn: &Connection, hash: &str) -> Result<Option<Evidence>> {
         .then(|| old.nodes.first())
         .flatten();
     let mut rows = stmt
-        .query(rusqlite::params![old.item, node])
+        .query(rusqlite::params![
+            old.item,
+            node,
+            storage.then_some(&old.file)
+        ])
         .map_err(db_error)?;
     let Some(row) = rows.next().map_err(db_error)? else {
         return Ok(None);
@@ -252,7 +260,7 @@ fn evidence(conn: &Connection, hash: &str) -> Result<Option<Evidence>> {
     if rows.next().map_err(db_error)?.is_some() {
         return Ok(None);
     }
-    let replacement = if old.superseded {
+    let replacement = if old.superseded || storage {
         if active == hash {
             return Ok(None);
         }
@@ -261,7 +269,7 @@ fn evidence(conn: &Connection, hash: &str) -> Result<Option<Evidence>> {
         };
         if new.file != id
             || new.superseded
-            || !new.upgrade
+            || (!storage && !new.upgrade)
             || new.item != old.item
             || new.nodes != old.nodes
             || new.edition != old.edition
@@ -283,7 +291,35 @@ fn evidence(conn: &Connection, hash: &str) -> Result<Option<Evidence>> {
         }
         None
     };
-    Ok(Some(Evidence { old, replacement }))
+    if storage
+        && (!storage_eligible(conn, &old)?
+            || replacement
+                .as_ref()
+                .is_none_or(|new| new.quality.quality.resolution_px() != 720)
+            || old.quality.quality.resolution_px() < 1080)
+    {
+        return Ok(None);
+    }
+    Ok(Some(Evidence {
+        storage,
+        old,
+        replacement,
+    }))
+}
+
+// For a quality change, the original may still be actively published.
+// Respect keep-both flags and subtitle files even in that case.
+fn storage_eligible(conn: &Connection, old: &Published) -> Result<bool> {
+    conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM subtitle_tracks WHERE media_file_id=?1)
+        AND NOT EXISTS(SELECT 1 FROM catalog_items WHERE id=?2 AND
+              coalesce(json_type(metadata_json,'$.allow_dual_version'),'false')<>'false')
+        AND NOT EXISTS(SELECT 1 FROM catalog_nodes WHERE id=?3 AND
+              coalesce(json_type(domain_meta_json,'$.allow_dual_version'),'false')<>'false')
+        AND NOT EXISTS(SELECT 1 FROM tracker_snatches WHERE info_hash=?4 AND (hnr_active<>0 OR satisfied<>1))
+        AND EXISTS(SELECT 1 FROM kv_settings WHERE key='publication.import.v1.'||json_array(?2,?5,?4,?6)
+              AND json_extract(value_json,'$.companions')='[]')",
+        rusqlite::params![old.file,old.item,old.nodes.first(),old.hash,old.binding,old.video.source.to_str()],
+        |r| r.get(0)).map_err(db_error)
 }
 
 impl Published {
@@ -454,20 +490,20 @@ impl Evidence {
             let next = &other.quality;
             let old_px = current.quality.resolution_px();
             let px = next.quality.resolution_px();
-            if (px >= 2160) != (old_px >= 2160)
-                || px < old_px
+            if (!self.storage && ((px >= 2160) != (old_px >= 2160) || px < old_px))
                 || !profile.is_quality_allowed(next.quality)
                 || (current.quality == next.quality && next.revision < current.revision)
                 || new_score < profile.min_format_score
-                || UpgradableSpecification::is_upgradable(
-                    &profile,
-                    ProperDownloadTypes::PreferAndUpgrade,
-                    current,
-                    old_score,
-                    next,
-                    new_score,
-                )
-                .is_err()
+                || (!self.storage
+                    && UpgradableSpecification::is_upgradable(
+                        &profile,
+                        ProperDownloadTypes::PreferAndUpgrade,
+                        current,
+                        old_score,
+                        next,
+                        new_score,
+                    )
+                    .is_err())
             {
                 return Ok(None);
             }
@@ -499,7 +535,7 @@ impl Evidence {
 
 // The sibling check is deliberately non-recursive. Reject an
 // oversized/unreadable directory rather than assuming a sidecar is absent.
-fn no_sidecars(video: &Path) -> Option<bool> {
+pub(super) fn no_sidecars(video: &Path) -> Option<bool> {
     let prefix = format!("{}.", video.file_stem()?.to_str()?.to_lowercase());
     for (i, entry) in fs::read_dir(video.parent()?).ok()?.enumerate() {
         let entry = entry.ok()?;
@@ -518,13 +554,113 @@ fn no_sidecars(video: &Path) -> Option<bool> {
 }
 
 pub(super) async fn proof(db: &Database, t: &TransferInfo) -> Result<Option<WithdrawalProof>> {
-    inspect(db, t, None).await
+    inspect(db, t, None, false).await
+}
+
+pub(super) async fn storage_proof(
+    db: &Database,
+    t: &TransferInfo,
+    bin: &Path,
+) -> Result<Option<WithdrawalProof>> {
+    let Some(proof) = inspect(db, t, None, true).await? else {
+        return Ok(None);
+    };
+    let Some(new) = &proof.evidence.replacement else {
+        return Ok(None);
+    };
+    // Reject incomplete, mislabelled or wrong-cut replacements, even if the
+    // release name and the downloaded bytes agree. No transcoder is involved.
+    let Some((old_px, old_duration)) = stream(bin, &proof.evidence.old.video.source).await else {
+        return Ok(None);
+    };
+    let Some((px, duration)) = stream(bin, &new.video.destination).await else {
+        return Ok(None);
+    };
+    if old_px < 1080 || px != 720 || (duration / old_duration - 1.).abs() > 0.02 {
+        return Ok(None);
+    }
+    Ok(Some(proof))
+}
+
+pub(super) async fn stream(bin: &Path, path: &Path) -> Option<(u32, f64)> {
+    let output = monarr_probe::ffprobe(bin, path, monarr_probe::Profile::Integrity)
+        .await
+        .ok()?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return None;
+    }
+    let report: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let streams = report["streams"].as_array()?;
+    let mut videos = streams
+        .iter()
+        .filter(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1);
+    let video = videos.next()?;
+    if videos.next().is_some() || !streams.iter().any(|s| s["codec_type"] == "audio") {
+        return None;
+    }
+    let width = video["width"].as_u64()?;
+    let height = video["height"].as_u64()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let px = monarr_scoring::library_resolution(
+        Some(&serde_json::json!({
+            "video_width":width, "video_height":height
+        })),
+        &Value::Null,
+        "",
+        Path::new(""),
+    );
+    let duration = report["format"]["duration"].as_str()?.parse::<f64>().ok()?;
+    (duration.is_finite() && duration > 0.).then_some((px, duration))
+}
+
+impl WithdrawalProof {
+    pub(super) fn kind(&self) -> MediaKind {
+        self.evidence.old.kind
+    }
+}
+
+/// A read-only estimate. A background pass repeats all evidence checks and
+/// additionally verifies the replacement digest, both streams and the client.
+pub(super) async fn storage_pair(
+    db: &Database,
+    hash: &str,
+    old: &str,
+    replacement: &str,
+) -> Result<bool> {
+    let hash = hash.to_owned();
+    let Some(pair) = db
+        .with_conn_background(move |conn| evidence(conn, &hash, true))
+        .await?
+    else {
+        return Ok(false);
+    };
+    if (pair.old.protected
+        && pair
+            .old
+            .satisfied_domain
+            .as_deref()
+            .is_none_or(str::is_empty))
+        || pair.old.file != old
+        || pair
+            .replacement
+            .as_ref()
+            .is_none_or(|p| p.file != replacement)
+        || pair.policy(db).await?.is_none()
+    {
+        return Ok(false);
+    }
+    tokio::task::spawn_blocking(move || pair.stamps().is_some())
+        .await
+        .map_err(|e| MonarrError::Internal(e.to_string()))
 }
 
 async fn inspect(
     db: &Database,
     t: &TransferInfo,
     previous: Option<&WithdrawalProof>,
+    storage: bool,
 ) -> Result<Option<WithdrawalProof>> {
     let [f] = t.files.as_slice() else {
         return Ok(None);
@@ -553,7 +689,7 @@ async fn inspect(
     }
     let read = || {
         let hash = t.info_hash.clone();
-        db.with_conn_background(move |conn| evidence(conn, &hash))
+        db.with_conn_background(move |conn| evidence(conn, &hash, storage))
     };
     let Some(before) = read().await? else {
         return Ok(None);
@@ -592,7 +728,7 @@ async fn inspect(
         generation: before.old.generation,
         media_file_id: before.old.file.clone(),
         replacement_id: before.replacement.as_ref().map(|p| p.file.clone()),
-        old_library: (before.old.superseded && old_identity.nlink == 2)
+        old_library: ((before.old.superseded || storage) && old_identity.nlink == 2)
             .then(|| before.old.video.destination.clone()),
         old_identity,
         evidence: before,
@@ -616,7 +752,18 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn publish(db: &Database, base: &Path, upgrade: bool) -> Result<TransferInfo> {
-        let (id, hash, quality, bytes) = if upgrade {
+        publish_quality(db, base, upgrade, false).await
+    }
+
+    pub(crate) async fn publish_quality(
+        db: &Database,
+        base: &Path,
+        upgrade: bool,
+        storage: bool,
+    ) -> Result<TransferInfo> {
+        let (id, hash, quality, bytes) = if storage {
+            ("new", "b".repeat(40), ArrQuality::Webdl720p, "small")
+        } else if upgrade {
             (
                 "new",
                 "b".repeat(40),

@@ -5,11 +5,13 @@ mod duplicates;
 pub mod orphans;
 mod pack_custody;
 mod removal_custody;
+pub mod seeding;
 pub mod share_limits;
 pub mod store;
 pub mod tagging;
 mod withdrawal;
 mod withdrawal_proof;
+pub use withdrawal::{StoragePolicy, STORAGE_POLICY_KEY};
 
 pub use cleanuperr::{
     CleanuperrActionOutcome, CleanuperrExecutionSummary, CleanuperrPolicyConfig, CleanuperrRunner,
@@ -1297,6 +1299,21 @@ impl GuardianEngine {
             }
         }
 
+        // Apply retention only after counting the full unregistered wave so
+        // a protected seed cannot hide a tracker-wide outage.
+        let holds = seeding::SeedHolds::load(&self.db, &self.transfers).await?;
+        for entry in &mut entries {
+            if matches!(
+                entry.classification,
+                GuardianClassification::EligibleForPrune | GuardianClassification::Unregistered
+            ) {
+                if let Some(reason) = holds.reason(&entry.info_hash) {
+                    entry.classification = GuardianClassification::ProtectedHnR;
+                    entry.reason = reason.into();
+                    entry.recommended_action = "keep_seeding".into();
+                }
+            }
+        }
         let total_transfers = entries.len();
         let mut protected_hnr_count = 0usize;
         let mut protected_tag_count = 0usize;
@@ -2631,7 +2648,7 @@ pub fn btn_bonus_points_per_day(
 ) -> (f64, Vec<String>) {
     let months = (seeding_age_days / 30.0).max(0.0);
     let size_gb = size_bytes as f64 / 1_073_741_824.0;
-    let rarity_multiplier = (5.0 / (seeders.max(1) as f64)).max(1.0);
+    let rarity_multiplier = btn_rarity_multiplier(seeders);
     let internal_multiplier = if is_internal { 2.0 } else { 1.0 };
     let bp_per_day = months * rarity_multiplier * size_gb * 15.0 * internal_multiplier;
 
@@ -2651,6 +2668,10 @@ pub fn btn_bonus_points_per_day(
         notes.push("BTN Internal release (2.0x Bonus Points multiplier)".to_string());
     }
     (bp_per_day, notes)
+}
+
+fn btn_rarity_multiplier(seeders: u32) -> f64 {
+    (5.0 / f64::from(seeders.max(1))).max(1.0)
 }
 
 /// Passive reminder if last interactive BTN website login is `>= 75` days old (account prunes at ~90d).

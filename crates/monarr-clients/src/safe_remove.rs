@@ -869,6 +869,25 @@ impl TransferRouter {
         original: &TransferInfo,
         expected: &FileIdentity,
     ) -> Result<()> {
+        self.verify_absent_payload(Some(original), expected).await
+    }
+
+    /// For independent catalog files, require a configured, reachable client
+    /// fleet and a complete file inventory. No hash-based clearance is assumed.
+    pub async fn verify_unseeded_payload(&self, expected: &FileIdentity) -> Result<()> {
+        if self.active_backends().await.is_empty() || expected.nlink != 1 {
+            return Err(MonarrError::Policy(
+                "Independent file ownership unverified".into(),
+            ));
+        }
+        self.verify_absent_payload(None, expected).await
+    }
+
+    async fn verify_absent_payload(
+        &self,
+        original: Option<&TransferInfo>,
+        expected: &FileIdentity,
+    ) -> Result<()> {
         let rows = self.scoped_inventory(true).await?;
         let (dev, ino) = (expected.dev, expected.ino);
         let conflict = || MonarrError::Policy("withdrawn payload still in use or uncertain".into());
@@ -876,17 +895,18 @@ impl TransferRouter {
             || rows.iter().any(|s| {
                 let row = &s.info;
                 row.files.is_empty()
-                    || (row.id == original.id && row.instance_id == original.instance_id)
-                    || [Some(row.info_hash.as_str()), row.info_hash_v2.as_deref()]
-                        .into_iter()
-                        .flatten()
-                        .any(|h| {
-                            h.eq_ignore_ascii_case(&original.info_hash)
-                                || original
-                                    .info_hash_v2
-                                    .as_ref()
-                                    .is_some_and(|v| !v.is_empty() && v.eq_ignore_ascii_case(h))
-                        })
+                    || original.is_some_and(|original| {
+                        (row.id == original.id && row.instance_id == original.instance_id)
+                            || [Some(row.info_hash.as_str()), row.info_hash_v2.as_deref()]
+                                .into_iter()
+                                .flatten()
+                                .any(|h| {
+                                    h.eq_ignore_ascii_case(&original.info_hash)
+                                        || original.info_hash_v2.as_ref().is_some_and(|v| {
+                                            !v.is_empty() && v.eq_ignore_ascii_case(h)
+                                        })
+                                })
+                    })
             })
         {
             return Err(conflict());

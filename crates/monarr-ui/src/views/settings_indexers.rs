@@ -2495,6 +2495,9 @@ pub fn indexers_workspace() -> AnyView {
                         false,
                         Box::new(move || form.open_add()),
                     ),
+                    d::btn("btn", "Tracker seeding rules", move || {
+                        app.navigate(Route::Library(crate::state::LibraryTab::Storage))
+                    }),
                     d::btn_busy_lbl(
                         "btn",
                         "Sync from *arr",

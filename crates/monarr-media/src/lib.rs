@@ -240,6 +240,8 @@ pub(crate) struct AutomationGuard {
     kind: MediaKind,
     cfg_generation: u64,
     reviewed_movie: bool,
+    #[cfg(any(feature = "tv", feature = "movies"))]
+    storage_replacement_bytes: Option<u64>,
 }
 
 #[async_trait]
@@ -565,6 +567,8 @@ impl MediaManager {
             kind,
             cfg_generation: *self.cfg_watch.borrow(),
             reviewed_movie: false,
+            #[cfg(any(feature = "tv", feature = "movies"))]
+            storage_replacement_bytes: None,
         }
     }
 
@@ -641,6 +645,10 @@ impl MediaManager {
                 }
             }
         }
+
+        #[cfg(any(feature = "tv", feature = "movies"))]
+        Box::pin(self.check_storage_automation(&item, node_ids, guard.storage_replacement_bytes))
+            .await?;
 
         if *self.cfg_watch.borrow() != guard.cfg_generation {
             return Err(MonarrError::Policy(
@@ -1453,6 +1461,12 @@ impl MediaManager {
             release_transfer_source(&candidate.protocol, payload.bytes)?
         };
 
+        #[cfg(any(feature = "tv", feature = "movies"))]
+        if guard.is_some_and(|g| g.storage_replacement_bytes.is_some())
+            && matches!(source, TransferSource::NzbBytes(_))
+        {
+            return Err(MonarrError::Policy("720p replacement requires a torrent".into()));
+        }
         let mut add_req = AddTransferRequest::from_source(source);
         add_req.category = category;
         if let Some(o) = pilot {
@@ -1518,6 +1532,12 @@ impl MediaManager {
                     self.transfers.prepare_transfer(&add_req).await?
                 }
             };
+            #[cfg(any(feature = "tv", feature = "movies"))]
+            if guard.is_some_and(|g| g.storage_replacement_bytes.is_some())
+                && backend.kind() != TransferBackendKind::Qbittorrent
+            {
+                return Err(MonarrError::Policy("720p replacement needs a managed qBittorrent route".into()));
+            }
             binding.info_hash = hash;
             binding.indexer_id = Some(effective_indexer_id.clone());
             if let Some(guard) = guard {
@@ -2315,6 +2335,10 @@ impl MediaManager {
             None
         };
         let mut grab_explanation = serde_json::to_value(eval).unwrap_or_default();
+        #[cfg(any(feature = "tv", feature = "movies"))]
+        if guard.is_some_and(|g| g.storage_replacement_bytes.is_some()) {
+            grab_explanation[wanted_search::storage::REPLACEMENT_MARKER] = Value::Bool(true);
+        }
         #[cfg(feature = "tv")]
         if let Some(ref gate) = replay_gate {
             let obj = grab_explanation.as_object_mut().ok_or_else(|| {
@@ -4138,6 +4162,23 @@ impl MediaManager {
                         completion_candidates(catalog_kind, binding_detail.map(|d| &d.info));
                     (&live_candidates.0, live_candidates.1)
                 };
+
+            #[cfg(any(feature = "tv", feature = "movies"))]
+            if binding.grab_explanation[wanted_search::storage::REPLACEMENT_MARKER] == true
+                && (missing_files
+                    || !wanted_search::storage::matches_downloaded_video(
+                        item.kind,
+                        &binding.release_title,
+                        candidates,
+                    ))
+            {
+                warn!(binding_id = %binding.id, "720p download disagrees with the selected release, holding for review");
+                self.db
+                    .update_transfer_import_state(&binding, TransferBindingState::ReadyToImport)
+                    .await?;
+                incomplete_import = true;
+                continue;
+            }
 
             // A transfer hash represents the whole pack. Only skip the exact
             // sources already imported, including copies with a different inode.
