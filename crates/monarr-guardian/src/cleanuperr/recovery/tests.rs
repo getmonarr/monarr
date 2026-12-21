@@ -310,6 +310,14 @@ async fn observes_owned_btn_pack_without_cleanup_or_release() -> Result<()> {
     assert_eq!(results.len(), 1);
     let expected = &results[0];
     assert_eq!(expected.files.len(), 9);
+    runner
+        .guardian
+        .set_active_reader_check(Some(Arc::new(|_| true)));
+    assert!(!runner.recheck_recovery_source(expected).await?);
+    advance().await?;
+    assert!(runner.recovery_candidates().await?.is_empty());
+    runner.guardian.set_active_reader_check(None);
+    // The same unchanged job is still eligible once playback ends.
     let saved = db.get_kv(SAMPLE_KEY).await?;
     assert!(runner.recheck_recovery_source(expected).await?);
     assert_eq!(saved, db.get_kv(SAMPLE_KEY).await?);

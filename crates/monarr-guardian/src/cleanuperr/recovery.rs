@@ -292,7 +292,6 @@ impl CleanuperrRunner {
                 || (row.pieces_have.is_some() && row.pieces_have != detail.pieces_have)
                 || !stalled(current, &cfg, now)
                 || !healthy_source(&detail, &guardian, &rules, now)
-                || self.guardian.is_transfer_actively_read(current)
                 || expected
                     .is_some_and(|e| e.pieces_have != detail.pieces_have || !same_files(e, current))
             {
@@ -343,6 +342,15 @@ impl CleanuperrRunner {
         )
         .into_iter()
         .filter(|cand| cand.verdict == "stalled_candidate_for_swap")
+        // Playback is a dispatch veto. The global reader check can cover
+        // unrelated sessions. It must not erase a verified stall observation.
+        .filter(|cand| {
+            let held = self.guardian.is_transfer_actively_read(cand.transfer);
+            if held && expected.is_none() {
+                info!("Cleanuperr held the alternate search during a playback hold");
+            }
+            !held
+        })
         .map(|cand| cand.transfer.clone())
         .collect();
         if expected.is_none() {
