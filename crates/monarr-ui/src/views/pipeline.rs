@@ -30,6 +30,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 
 mod columns;
+mod connection;
 mod filters;
 mod grid;
 mod metrics;
@@ -139,7 +140,7 @@ mod pk {
         view! {
             <div class="drawer-backdrop" on:click=move |_| on_close()>
                 <aside
-                    class="drawer-panel wide"
+                    class="drawer-panel wide transfer-inspector"
                     role="dialog"
                     aria-modal="true"
                     aria-label=aria_label
@@ -631,7 +632,7 @@ fn row_edit_rm_btns(on_edit: Box<dyn Fn()>, on_rm: Box<dyn Fn()>) -> AnyView {
         "flex g-4 shrink-0",
         vec![
             k::btn("btn xs", "Edit", on_edit),
-            k::btn("btn xs danger", "Rm", on_rm),
+            k::btn("btn xs danger", "Remove", on_rm),
         ],
     )
 }
@@ -862,7 +863,9 @@ fn refresh_inspector(
                 && inspected_hash.try_get_untracked().flatten().as_deref() == Some(h1.as_str())
             {
                 let value = inspection::checked_transfer(res, &h1, None);
-                let _ = inspect_data.try_set(value);
+                if inspect_data.with_untracked(|previous| *previous != value) {
+                    inspect_data.set(value);
+                }
             }
         }),
     );
@@ -874,8 +877,10 @@ fn refresh_inspector(
             if INSPECT_SEQ.load(std::sync::atomic::Ordering::Relaxed) == my_seq
                 && inspected_hash.try_get_untracked().flatten().as_deref() == Some(hash.as_str())
             {
-                let _ =
-                    inspect_diag.try_set(res.unwrap_or_else(|_| json!({"cause":"unavailable"})));
+                let value = res.unwrap_or_else(|_| json!({"cause":"unavailable"}));
+                if inspect_diag.with_untracked(|previous| *previous != value) {
+                    inspect_diag.set(value);
+                }
             }
         }),
     );
@@ -2355,11 +2360,10 @@ fn transfers_workspace(app: AppState) -> AnyView {
     let focused_key = RwSignal::new(Option::<String>::None);
     let batch_busy = hk::sig_bool(false);
 
-    // Inspector signals
-    let inspected_hash = RwSignal::new(Option::<String>::None);
-    let inspect_data = hk::sig_null();
-    let inspect_diag = hk::sig_null();
-    let inspect_tab = hk::sig_str("general");
+    let inspector = inspection::Inspector::new(inspection::PeerRequests::new(app, None));
+    let inspected_hash = inspector.hash;
+    let inspect_data = inspector.data;
+    let inspect_diag = inspector.diag;
 
     // Add Transfer modal signals
     let magnet_in = hk::sig_str("");
@@ -2606,10 +2610,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
         scroll: scroll_top,
         selection,
         focus: focused_key,
-        inspected_hash,
-        inspect_data,
-        inspect_diag,
-        inspect_tab,
+        inspector,
     };
     // Consume a Home or Command Palette deep link once.
     k::effect(Box::new(move || {
@@ -2618,7 +2619,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
         };
         app.transfer_focus.set(None);
         match target {
-            TransferFocus::Inspect { hash, tab } => queue.inspect(hash, tab),
+            TransferFocus::Inspect { hash, tab } => inspector.open(hash, tab),
             TransferFocus::Attention => filters.state.set("attention".into()),
         }
     }));
@@ -2751,7 +2752,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
                             if let Some(idx) = position.get_untracked() {
                                 if let Some(row) = list.get(idx) {
                                     ev.prevent_default();
-                                    queue.inspect(row.hash.clone(), "general");
+                                    inspector.open(row.hash.clone(), "general");
                                 }
                             }
                         }
@@ -3562,17 +3563,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
     let inspector_drawer = k::dyn_v(Box::new(move || {
         inspected_hash
             .get()
-            .map(|hash| {
-                transfer_inspector_drawer(
-                    app,
-                    hash,
-                    transfers,
-                    inspected_hash,
-                    inspect_data,
-                    inspect_diag,
-                    inspect_tab,
-                )
-            })
+            .map(|hash| transfer_inspector_drawer(app, hash, Some(transfers), inspector))
             .unwrap_or_else(sk::empty)
     }));
 
@@ -3619,12 +3610,22 @@ fn transfers_workspace(app: AppState) -> AnyView {
 fn transfer_inspector_drawer(
     app: AppState,
     hash: String,
-    transfers: RwSignal<Vec<TransferRow>>,
-    inspected_hash: RwSignal<Option<String>>,
-    inspect_data: RwSignal<Value>,
-    inspect_diag: RwSignal<Value>,
-    inspect_tab: RwSignal<String>,
+    transfers: Option<RwSignal<Vec<TransferRow>>>,
+    inspector: inspection::Inspector,
 ) -> AnyView {
+    let inspection::Inspector {
+        hash: inspected_hash,
+        data: inspect_data,
+        diag: inspect_diag,
+        tab: inspect_tab,
+        requests,
+    } = inspector;
+    if transfers.is_some() {
+        // A fresh queue inspection can request peers again. Keep any in-flight
+        // request across closes. Home manages its own state from attention rows.
+        requests.reconcile(&[]);
+    }
+    refresh_inspector(hash.clone(), inspected_hash, inspect_data, inspect_diag);
     let selected_files = RwSignal::new(BTreeSet::<usize>::new());
     let batch_prio = hk::sig_str("1");
     let file_policy_err = RwSignal::new(Option::<String>::None);
@@ -3664,7 +3665,9 @@ fn transfer_inspector_drawer(
     {
         let h_fetch = hash.clone();
         k::effect(Box::new(move || {
-            if inspect_data.with(|v| v.get("info").is_none()) {
+            if inspect_tab.with(|tab| tab != "general")
+                || inspect_data.with(|v| v.get("info").is_none())
+            {
                 return;
             }
             let seq = sub_fetch_seq.get_untracked().wrapping_add(1);
@@ -3850,80 +3853,7 @@ fn transfer_inspector_drawer(
         )
     };
 
-    let reannounce_hash = hash.clone();
-    let diagnosis = d::dyn_v(move || {
-        let diag = inspect_diag.get();
-        let cause = s_field(&diag, &["cause", "stall_cause"]);
-        let (tone, hint, tab) = match cause {
-            "" => ("banner info", "Checking transfer…", None),
-            "unavailable" => (
-                "banner warn",
-                "Diagnosis unavailable. Retrying automatically.",
-                None,
-            ),
-            "disk_full_auto_paused" => (
-                "banner danger",
-                "Check free space and write access before resuming.",
-                Some(("Check save path", "limits")),
-            ),
-            "missing_files" => (
-                "banner danger",
-                "Restore the missing files to the save folder, then choose Recheck under Transfer actions.",
-                Some(("View files", "files")),
-            ),
-            "transfer_error" => (
-                "banner danger",
-                "Check the save folder, free space and write access before retrying.",
-                Some(("Check save path", "limits")),
-            ),
-            "usenet_error" => (
-                "banner danger",
-                "Check the job history and provider status before retrying.",
-                None,
-            ),
-            "tracker_rejected" => (
-                "banner danger",
-                "Check the tracker response before retrying.",
-                Some(("View trackers", "trackers")),
-            ),
-            "vpn_kill_switch_blocked" => (
-                "banner danger",
-                "Check VPN connectivity in the fleet console.",
-                None,
-            ),
-            "stalled" | "zero_peers" | "all_peers_choked" | "no_needed_pieces_available" => (
-                "banner warn",
-                "Check for peers with the missing pieces. Reannounce under Transfer actions asks the tracker for more peers.",
-                Some(("View peers", "peers")),
-            ),
-            "rate_limited" => ("banner info", "", Some(("Review limits", "limits"))),
-            "healthy" => ("banner ok", "", None),
-            "paused" | "queued" => ("banner info", "", None),
-            _ => ("banner warn", "", None),
-        };
-        let summary = s_field(&diag, &["summary"]);
-        let action = s_field(&diag, &["suggested_action", "recommended_action", "action"]);
-        let mut body = Vec::new();
-        if !summary.is_empty() {
-            body.push(d::strong_t(summary.into()));
-        } else if hint.is_empty() {
-            body.push(d::strong_t(cause.replace('_', " ")));
-        }
-        let guidance = if action.is_empty() { hint } else { action };
-        if !guidance.is_empty() {
-            body.push(d::div_t("sensitive-text", guidance.into()));
-        }
-        if let Some((label, target)) = tab {
-            body.push(d::btn("btn", label, move || inspect_tab.set(target.into())));
-        }
-        hk::div_role(
-            tone,
-            "",
-            "status",
-            "",
-            vec![d::el("stack g-6 sensitive-text", body)],
-        )
-    });
+    let diagnosis = connection::diagnosis(inspector, hash.clone());
     let action_row = k::div(
         "flex wrap",
         vec![
@@ -3935,7 +3865,7 @@ fn transfer_inspector_drawer(
                 "Pause failed",
             ),
             ctrl_btn(
-                "btn sm primary",
+                "btn sm",
                 "Resume",
                 "resume",
                 "Transfer resumed",
@@ -3948,54 +3878,12 @@ fn transfer_inspector_drawer(
                 "Recheck started",
                 "Recheck failed",
             ),
-            d::btn("btn sm", "Reannounce", move || {
-                spawn_inspect_ep(
-                    app,
-                    false,
-                    "/reannounce",
-                    json!({}),
-                    "Reannounce sent",
-                    "Reannounce failed",
-                    false,
-                    reannounce_hash.clone(),
-                    inspected_hash,
-                    inspect_data,
-                    inspect_diag,
-                );
+            d::btn("btn sm", "Fleet & VPN", move || {
+                app.qbit_drawer_open.set(true);
+                if transfers.is_none() {
+                    app.navigate(Route::Pipeline(PipelineTab::Transfers));
+                }
             }),
-            d::btn("btn sm", "Fleet & VPN Console", move || {
-                app.qbit_drawer_open.set(true)
-            }),
-            prio_btn("Top", "top"),
-            {
-                let h = hash.clone();
-                view! {
-                    <button type="button" class="btn xs" aria-label="Increase queue priority" title="Increase queue priority"
-                        on:click=move |_| {
-                            spawn_inspect_ep(
-                                app, false, "/priority", json!({ "op": "increase" }),
-                                "Queue priority updated", "Queue priority failed", true,
-                                h.clone(), inspected_hash, inspect_data, inspect_diag,
-                            );
-                        }
-                    >"▲"</button>
-                }.into_any()
-            },
-            {
-                let h = hash.clone();
-                view! {
-                    <button type="button" class="btn xs" aria-label="Decrease queue priority" title="Decrease queue priority"
-                        on:click=move |_| {
-                            spawn_inspect_ep(
-                                app, false, "/priority", json!({ "op": "decrease" }),
-                                "Queue priority updated", "Queue priority failed", true,
-                                h.clone(), inspected_hash, inspect_data, inspect_diag,
-                            );
-                        }
-                    >"▼"</button>
-                }.into_any()
-            },
-            prio_btn("Bot", "bottom"),
             k::btn(
                 "btn sm",
                 "Export .torrent",
@@ -4012,6 +3900,30 @@ fn transfer_inspector_drawer(
                     });
                 }),
             ),
+            k::btn(
+                "btn sm",
+                "Globe",
+                Box::new(move || {
+                    app.globe_hash_filter.set(Some(h_g.clone()));
+                    inspected_hash.set(None);
+                    app.navigate(Route::Globe);
+                }),
+            ),
+        ],
+    );
+    let priority_row = k::div(
+        "flex wrap ai-c g-6",
+        vec![
+            d::span_t("field-label", "Queue position".into()),
+            prio_btn("Top", "top"),
+            prio_btn("Move up", "increase"),
+            prio_btn("Move down", "decrease"),
+            prio_btn("Bottom", "bottom"),
+        ],
+    );
+    let danger_row = k::div(
+        "flex wrap inspector-danger",
+        vec![
             k::btn(
                 "btn sm danger",
                 "Remove",
@@ -4056,37 +3968,57 @@ fn transfer_inspector_drawer(
                     }));
                 }),
             ),
-            k::btn(
-                "btn sm",
-                "Globe",
-                Box::new(move || {
-                    app.globe_hash_filter.set(Some(h_g.clone()));
-                    inspected_hash.set(None);
-                    app.navigate(Route::Globe);
-                }),
-            ),
         ],
     );
 
     let tab_bar = hk::div_role(
-        "segmented",
+        "inspect-tabs",
         "",
         "tablist",
         "Transfer Inspector Sections",
         [
-            ("general", "General & Diagnosis"),
-            ("files", "Files & Priorities"),
+            ("general", "Overview"),
+            ("files", "Files"),
             ("peers", "Peers"),
             ("trackers", "Trackers"),
-            ("limits", "Limits & Relocate"),
+            ("limits", "Limits"),
         ]
         .into_iter()
         .map(|(id, lbl)| d::tab_btn(inspect_tab, id, lbl))
         .collect(),
     );
 
+    // A rate tick must not reset an expanded tracker address or interrupt
+    // edits. Only refresh the reports for changes to the tracker list or flags.
+    let tracker_data = Memo::new(move |_| {
+        if inspect_tab.with(|tab| tab != "trackers") {
+            return None;
+        }
+        inspect_data.with(|data| {
+            let info = data.get("info")?;
+            let mut snapshot = Value::Null;
+            for key in [
+                "is_private",
+                "has_tracker_error",
+                "has_tracker_warning",
+                "has_other_announce_error",
+            ] {
+                snapshot["info"][key] = info[key].clone();
+            }
+            let mut trackers = arr_field(data, &["trackers"]).to_vec();
+            for row in &mut trackers {
+                if let Some(obj) = row.as_object_mut() {
+                    obj.remove("next_announce");
+                    obj.remove("min_announce");
+                }
+            }
+            snapshot["trackers"] = Value::Array(trackers);
+            Some(snapshot)
+        })
+    });
+
     let tab_body = k::dyn_v(Box::new(move || {
-        let d = inspect_data.get();
+        let d = tracker_data.get().unwrap_or_else(|| inspect_data.get());
         if d.is_null() {
             return k::div_text("field-hint", "Loading transfer details...".to_string());
         }
@@ -4409,11 +4341,11 @@ fn transfer_inspector_drawer(
                 let add_peer_bar = inline_action_bar(
                     "flex wrap g-6 ai-c",
                     None,
-                    "Add peers (ip:port or [ipv6]:port, comma/space sep)",
+                    "IP:port or [IPv6]:port, separated by commas",
                     "input-sm mono sensitive-text f-1",
                     add_peers_in,
-                    "btn xs primary",
-                    "Add Peers",
+                    "btn sm",
+                    "Add peers",
                     Box::new(move || {
                         let list: Vec<String> = add_peers_in
                             .get_untracked()
@@ -4443,13 +4375,25 @@ fn transfer_inspector_drawer(
                         );
                     }),
                 );
+                let add_peer_bar = if requests.writable.get() {
+                    d::details_box("", "", d::text("Add peers manually"), vec![add_peer_bar])
+                } else {
+                    d::empty()
+                };
                 if peers.is_empty() {
+                    let message = match connection::connections(&d) {
+                        Some(0) => "No connected peers",
+                        _ => "Peer details unavailable",
+                    };
                     return k::div(
                         "stack g-8",
-                        vec![add_peer_bar, sk::empty_state("No connected peers", "")],
+                        vec![sk::empty_state(message, ""), add_peer_bar],
                     );
                 }
-                let count_lbl = crate::api::fmt_suf(&(peers.len()), " connected peer(s)");
+                let count_lbl = match peers.len() {
+                    1 => "1 connected peer".to_string(),
+                    n => format!("{n} connected peers"),
+                };
                 let rows: Vec<AnyView> = peers
                     .into_iter()
                     .map(|p| {
@@ -4644,77 +4588,26 @@ fn transfer_inspector_drawer(
             }
             "trackers" => {
                 let trackers = arr_field(&d, &["trackers"]).to_vec();
-                let h_re = h_tab.clone();
                 let h_add = h_tab.clone();
                 let h_ed = h_tab.clone();
-                let mut left = vec![k::span(
-                    "field-label",
-                    crate::api::fmt_suf(&(trackers.len()), " tracker(s)"),
-                )];
-                let inf_tr = d.get("info").unwrap_or(&d);
-                if b_field(inf_tr, &["has_tracker_error"]) {
-                    left.push(hk::badge_icon(
-                        "danger",
-                        "Tracker Error".to_string(),
-                        IconKind::Alert,
-                    ));
-                }
-                if b_field(inf_tr, &["has_tracker_warning"]) {
-                    left.push(hk::badge_icon(
-                        "warn",
-                        "Tracker Warning".to_string(),
-                        IconKind::Warn,
-                    ));
-                }
-                if b_field(inf_tr, &["has_other_announce_error"]) {
-                    left.push(d::status_badge("warn", "Announce Error".to_string()));
-                }
-                if is_private {
-                    left.push(hk::badge_icon(
-                        "violet",
-                        "BEP-27 Private Lock".to_string(),
-                        IconKind::Shield,
-                    ));
-                }
-                let mut stack = vec![k::div(
-                    "row",
-                    vec![
-                        k::div("flex wrap", left),
-                        k::btn(
-                            "btn sm primary",
-                            "Reannounce",
-                            Box::new(move || {
-                                spawn_inspect_ep(
-                                    app,
-                                    false,
-                                    "/reannounce",
-                                    json!({}),
-                                    "Tracker reannounce triggered",
-                                    "Reannounce failed",
-                                    false,
-                                    h_re.clone(),
-                                    inspected_hash,
-                                    inspect_data,
-                                    inspect_diag,
-                                );
-                            }),
-                        ),
-                    ],
-                )];
-                if is_private {
+                let writable = !is_private && requests.writable.get();
+                let mut stack = vec![connection::tracker_heading(inf, is_private)];
+                if trackers.is_empty() {
                     stack.push(d::div_t(
-                        "banner warn fs-12",
-                        "BEP-27 private torrent lock active: adding or injecting unauthorized trackers is blocked to protect private tracker compliance.".to_string(),
+                        "tracker-empty",
+                        "The client returned no tracker reports.".into(),
                     ));
-                } else {
-                    stack.push(inline_action_bar(
+                }
+                let mut tools = Vec::new();
+                if writable {
+                    tools.push(inline_action_bar(
                         "flex wrap g-6",
                         None,
                         "Add tracker URL (https://... or udp://...)",
                         "input-sm sensitive-text f-1",
                         add_tracker_in,
-                        "btn xs primary",
-                        "Add Tracker",
+                        "btn",
+                        "Add tracker",
                         Box::new(move || {
                             let u = add_tracker_in.get_untracked().trim().to_string();
                             if u.is_empty() {
@@ -4740,8 +4633,8 @@ fn transfer_inspector_drawer(
                         }),
                     ));
                 }
-                stack.push(d::show_if_boxed(
-                    Box::new(move || !edit_tracker_orig.get().is_empty()),
+                tools.push(d::show_if_boxed(
+                    Box::new(move || writable && !edit_tracker_orig.get().is_empty()),
                     Box::new(move || {
                         let h_save = h_ed.clone();
                         d::el(
@@ -4803,51 +4696,28 @@ fn transfer_inspector_drawer(
                         )
                     }),
                 ));
-                let rows: Vec<AnyView> = trackers
-                    .into_iter()
-                    .map(|tr| {
-                        let tier = tr
-                            .get("tier")
-                            .and_then(Value::as_i64)
-                            .map(|x| x.to_string())
-                            .unwrap_or_else(|| "—".to_string());
-                        let url = s_field(&tr, &["url"]).to_string();
-                        let status = s_field(&tr, &["status"]).to_string();
-                        let msg = s_field(&tr, &["msg"]).to_string();
-                        let s = tr.get("num_seeds").and_then(Value::as_i64).unwrap_or(0);
-                        let l = tr.get("num_leeches").and_then(Value::as_i64).unwrap_or(0);
-                        let p = tr.get("num_peers").and_then(Value::as_i64).unwrap_or(0);
-                        let tone = match status.to_ascii_lowercase().as_str() {
-                            st if st.contains("work") || st.contains("ok") => "ok",
-                            st if st.contains("err")
-                                || st.contains("fail")
-                                || st.contains("unreach") =>
-                            {
-                                "danger"
-                            }
-                            st if st.contains("warn") => "warn",
-                            _ => "info",
-                        };
-                        let tier_ed = if tier == "—" {
-                            String::new()
-                        } else {
-                            tier.clone()
-                        };
-                        let u_ed = url.clone();
-                        let u_rm = url.clone();
-                        let h_rm_t = h_tab.clone();
-                        let is_http = url.starts_with("http://")
-                            || url.starts_with("https://")
-                            || url.starts_with("udp://");
-                        let act_cell = if is_http && !is_private {
-                            row_edit_rm_btns(
-                                Box::new(move || {
-                                    edit_tracker_orig.set(u_ed.clone());
-                                    edit_tracker_new.set(u_ed.clone());
-                                    edit_tracker_tier.set(tier_ed.clone());
-                                }),
-                                Box::new(move || {
-                                    app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
+                for tr in trackers {
+                    let tier_ed = tr
+                        .get("tier")
+                        .and_then(Value::as_u64)
+                        .map(|n| n.to_string())
+                        .unwrap_or_default();
+                    let url = s_field(&tr, &["url"]).to_string();
+                    let u_ed = url.clone();
+                    let u_rm = url.clone();
+                    let h_rm_t = h_tab.clone();
+                    let is_http = url.starts_with("http://")
+                        || url.starts_with("https://")
+                        || url.starts_with("udp://");
+                    let act_cell = if is_http && writable {
+                        row_edit_rm_btns(
+                            Box::new(move || {
+                                edit_tracker_orig.set(u_ed.clone());
+                                edit_tracker_new.set(u_ed.clone());
+                                edit_tracker_tier.set(tier_ed.clone());
+                            }),
+                            Box::new(move || {
+                                app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
                                         title: "Remove Tracker?".to_string(),
                                         subtitle: u_rm.clone(),
                                         blast_summary: format!(
@@ -4860,39 +4730,15 @@ fn transfer_inspector_drawer(
                                         payload: json!({ "remove": [u_rm.clone()] }),
                                         on_done_msg: "Tracker removed".to_string(),
                                     }));
-                                }),
-                            )
-                        } else {
-                            d::span_t("field-hint", "—".to_string())
-                        };
-                        sk::tr_cells(vec![
-                            sk::td_t("mono", tier),
-                            hk::td_t_ex(
-                                "sensitive-text",
-                                "word-break:break-all;",
-                                String::new(),
-                                url,
-                            ),
-                            sk::td_v("", sk::status_badge(tone, status)),
-                            sk::td_t("mono nowrap", crate::api::sbuf!(s, " / ", l, " / ", p)),
-                            sk::td_t("sensitive-text field-hint", msg),
-                            sk::td_v("", act_cell),
-                        ])
-                    })
-                    .collect();
-                stack.push(d::table_wrap(
-                    &[
-                        "Tier",
-                        "Tracker URL",
-                        "Status",
-                        "S / L / P",
-                        "Message",
-                        "Action",
-                    ],
-                    "fill-scroll",
-                    rows,
-                ));
-                k::div("stack fill-pane", stack)
+                            }),
+                        )
+                    } else {
+                        d::empty()
+                    };
+                    stack.push(connection::tracker_row(&tr, act_cell));
+                }
+                stack.extend(tools);
+                k::div("tracker-reports", stack)
             }
             "limits" => {
                 let h_tune = h_tab.clone();
@@ -5512,44 +5358,46 @@ fn transfer_inspector_drawer(
         }
     }));
 
+    let technical = d::details_box(
+        "inspect-technical",
+        "",
+        d::text("Release details"),
+        vec![
+            d::dyn_v(move || {
+                inspect_data
+                    .with(|v| d::div_t("sensitive-text", s_field(&v["info"], &["name"]).into()))
+            }),
+            d::div_t(
+                "mono sensitive-text transfer-hash",
+                format!("Info hash · {hash}"),
+            ),
+            d::dyn_v(move || {
+                inspect_diag.with(|v| d::div_t("sensitive-text", s_field(v, &["summary"]).into()))
+            }),
+        ],
+    );
     pk::drawer(
         "Transfer Inspector",
         Box::new(move || inspected_hash.set(None)),
-        vec![
-            k::dyn_v(Box::new(move || {
-                let n = inspect_data
-                    .get()
-                    .get("info")
-                    .map(|i| s_field(i, &["name"]).to_string())
-                    .unwrap_or_default();
-                d::h3_t(
-                    "sensitive-text trunc",
-                    if n.is_empty() {
-                        "Transfer Inspector".to_string()
-                    } else {
-                        n
-                    },
-                )
-            })),
-            k::div_text("mono field-hint sensitive-text transfer-hash", hash),
-        ],
-        k::btn(
-            "btn sm",
-            "Close",
-            Box::new(move || inspected_hash.set(None)),
-        ),
+        vec![connection::header(inspector)],
+        d::btn_icon("btn ghost", IconKind::Close, 17, "Close", move || inspected_hash.set(None)),
         vec![
             view! {
                 <div hidden=move || inspect_data.with(|v| v.get("info").is_none())>
-                    <div class="stack">
-                        {diagnosis}
-                        {usenet_retry::panel(inspected_hash, inspect_data, inspect_tab, transfers)}
-                        {d::details_box("queue-tools", "", d::text("Transfer actions"), vec![action_row])}
+                    {diagnosis}
+                    {transfers.map(|rows| usenet_retry::panel(inspected_hash, inspect_data, inspect_tab, rows))}
+                    <div class="inspect-navigation">
                         {tab_bar}
+                        {d::details_box("inspect-actions", "", d::text("Transfer actions"), vec![action_row, priority_row, danger_row])}
                     </div>
                 </div>
             }.into_any(),
             tab_body,
+            view! {
+                <div hidden=move || inspect_data.with(|v| v.get("info").is_none())>
+                    {technical}
+                </div>
+            }.into_any(),
         ],
     )
 }

@@ -1,79 +1,5 @@
 use super::*;
-use crate::views::pipeline::transfer_ep;
-use std::collections::BTreeMap;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Request {
-    Sending,
-    Sent,
-    Unconfirmed,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct PeerRequests {
-    // Home banners rebuild as unrelated widgets finish loading. Keep the request
-    // attached to the transfer across refreshes and changes in queue order.
-    by_hash: RwSignal<BTreeMap<String, Request>>,
-    pub refresh: RwSignal<()>,
-}
-
-impl PeerRequests {
-    pub fn new() -> Self {
-        Self {
-            by_hash: RwSignal::new(BTreeMap::new()),
-            refresh: RwSignal::new(()),
-        }
-    }
-
-    pub fn reconcile(self, rows: &[Value]) {
-        self.by_hash.update(|m| {
-            m.retain(|hash, request| {
-                *request == Request::Sending
-                    || rows.iter().any(|row| {
-                        s_field(row, &["info_hash"]) == hash
-                            && s_field(row, &["state"]) == "Stalled"
-                    })
-            });
-        });
-    }
-
-    fn send(self, hash: &str) {
-        if self
-            .by_hash
-            .with_untracked(|m| matches!(m.get(hash), Some(Request::Sending | Request::Sent)))
-        {
-            return;
-        }
-        let hash = hash.to_string();
-        self.by_hash.update(|m| {
-            m.insert(hash.clone(), Request::Sending);
-        });
-        spawn_req_res(
-            "POST",
-            transfer_ep(&hash, "/reannounce"),
-            Some(json!({})),
-            Box::new(move |result| {
-                let confirmed = result.is_ok_and(|v| {
-                    b_field(&v, &["ok"]) && s_field(&v, &["info_hash"]).eq_ignore_ascii_case(&hash)
-                });
-                let state = if confirmed {
-                    Request::Sent
-                } else {
-                    Request::Unconfirmed
-                };
-                let _ = self.by_hash.try_update(|m| m.insert(hash, state));
-                // Let the four-second queue cache expire. Only a new snapshot
-                // can tell us whether the download has actually resumed.
-                set_timeout(
-                    move || {
-                        let _ = self.refresh.try_set(());
-                    },
-                    std::time::Duration::from_secs(5),
-                );
-            }),
-        );
-    }
-}
+use crate::views::pipeline::inspection::{valid_hash, Inspector, PeerRequests, Request};
 
 #[derive(Clone, Copy)]
 struct Guidance {
@@ -87,7 +13,7 @@ fn guidance(row: &Value) -> Guidance {
     let backend = s_field(row, &["backend"]);
     if backend == "usenet" {
         return Guidance {
-            hint: "Check the Usenet job history and provider status before retrying.",
+            hint: "Check the Usenet job history and provider status.",
             label: "Review job",
             tab: "general",
             ask_tracker: false,
@@ -95,7 +21,7 @@ fn guidance(row: &Value) -> Guidance {
     }
     if b_field(row, &["missing_files"]) {
         return Guidance {
-            hint: "Restore the missing files to the save folder, then choose Recheck under Transfer actions.",
+            hint: "Files are missing. Restore them to the save folder, then recheck.",
             label: "Check save path",
             tab: "limits",
             ask_tracker: false,
@@ -103,15 +29,15 @@ fn guidance(row: &Value) -> Guidance {
     }
     if b_field(row, &["tracker_error"]) {
         return Guidance {
-            hint: "A tracker reported an error. Check its response before retrying.",
-            label: "Check trackers",
+            hint: "A tracker reported an error.",
+            label: "View trackers",
             tab: "trackers",
             ask_tracker: false,
         };
     }
     if s_field(row, &["state"]) != "Stalled" {
         return Guidance {
-            hint: "Check the client diagnosis and save folder before retrying.",
+            hint: "Check the download client and save folder.",
             label: "Diagnose error",
             tab: "general",
             ask_tracker: false,
@@ -120,26 +46,14 @@ fn guidance(row: &Value) -> Guidance {
     let seeds = row.get("num_seeds").and_then(Value::as_u64);
     let peers = row.get("num_leechs").and_then(Value::as_u64);
     let (hint, label, tab) = match (seeds, peers) {
-        (Some(0), Some(0)) => (
-            "No peers are connected. Check whether the tracker is reachable.",
-            "Check trackers",
-            "trackers",
-        ),
-        (Some(0), _) => (
-            "No seeders are connected. Other peers may have the pieces you need.",
-            "View peers",
-            "peers",
-        ),
+        (Some(0), Some(0)) => ("No peers are connected.", "View trackers", "trackers"),
+        (Some(0), _) => ("No seeders are connected.", "View peers", "peers"),
         (Some(1..), _) | (_, Some(1..)) => (
-            "Peers are connected but aren’t sending data. Check their progress.",
+            "Peers are connected, but no data is arriving.",
             "View peers",
             "peers",
         ),
-        _ => (
-            "No data is arriving. Check peer availability or request more peers.",
-            "View peers",
-            "peers",
-        ),
+        _ => ("No data is arriving.", "View peers", "peers"),
     };
     Guidance {
         hint,
@@ -159,11 +73,7 @@ pub(super) fn card(
     let state = s_field(row, &["state"]);
     let error = state == "Error";
     let guide = guidance(row);
-    let (hint, actions) = if can_request
-        && guide.ask_tracker
-        && matches!(hash.len(), 40 | 64)
-        && hash.bytes().all(|c| c.is_ascii_hexdigit())
-    {
+    let (hint, actions) = if can_request && guide.ask_tracker && valid_hash(&hash) {
         peer_actions(app, requests, hash, guide)
     } else {
         let action = if hash.is_empty() {
@@ -173,24 +83,51 @@ pub(super) fn card(
         };
         (div_t("field-hint", guide.hint.into()), action)
     };
+    let name = s_field(row, &["name"]);
+    let title = transfer_title(name);
+    let release = if name.is_empty() || title == name {
+        strong_cls("sensitive-text", title)
+    } else {
+        details_box(
+            "transfer-release",
+            "",
+            span_kids(
+                "",
+                vec![
+                    strong_cls("sensitive-text", title),
+                    span_t("sr-only", "Original release name".into()),
+                    icon(IconKind::ChevronRight, 16),
+                ],
+            ),
+            vec![div_t("sensitive-text mono", name.into())],
+        )
+    };
     el(
         if error {
-            "banner danger transfer-alert"
+            "transfer-alert danger"
         } else {
-            "banner warn transfer-alert"
+            "transfer-alert warn"
         },
         vec![
+            span_kids(
+                "transfer-symbol",
+                vec![icon(
+                    if error {
+                        IconKind::Alert
+                    } else {
+                        IconKind::Warn
+                    },
+                    20,
+                )],
+            ),
             el(
-                "f-1 stack g-4",
+                "transfer-reason",
                 vec![
+                    release,
                     el(
-                        "flex wrap",
-                        vec![
-                            status_badge(if error { "danger" } else { "warn" }, state.into()),
-                            strong_cls("sensitive-text fg-1", s_field(row, &["name"]).into()),
-                        ],
+                        "transfer-status",
+                        vec![span_t("transfer-state", state.into()), hint],
                     ),
-                    hint,
                 ],
             ),
             el("flex wrap transfer-actions", vec![actions]),
@@ -204,8 +141,7 @@ fn peer_actions(
     hash: String,
     guide: Guidance,
 ) -> (AnyView, AnyView) {
-    let key = hash.clone();
-    let request = Memo::new(move |_| requests.by_hash.with(|m| m.get(&key).copied()));
+    let request = requests.status(hash.clone());
     let hint = el_role(
         "field-hint",
         "status",
@@ -213,12 +149,10 @@ fn peer_actions(
         false,
         vec![dyn_v(move || {
             text(match request.get() {
-                Some(Request::Sending) => "Asking the tracker for more peers…",
-                Some(Request::Sent) => {
-                    "Peer request sent. If the download stays stalled, check the tracker response."
-                }
+                Some(Request::Sending) => "Contacting the tracker…",
+                Some(Request::Sent) => "Peer request sent. Waiting for the download to resume.",
                 Some(Request::Unconfirmed) => {
-                    "Couldn’t confirm the peer request. Check the tracker response before retrying."
+                    "Request unconfirmed. Check the tracker before retrying."
                 }
                 None => guide.hint,
             })
@@ -230,12 +164,12 @@ fn peer_actions(
             btn(class, label, move || requests.send(&target))
         };
         let details = || inspect(app, &hash, guide.label, guide.tab);
-        let trackers = || inspect(app, &hash, "Check trackers", "trackers");
+        let trackers = || inspect(app, &hash, "View trackers", "trackers");
         let buttons = match request.get() {
-            None => vec![send("btn sm primary", "Ask tracker for peers"), details()],
+            None => vec![send("btn sm primary", "Request peers"), details()],
             Some(Request::Sending) => vec![
                 btn_dis("btn sm", "Requesting…".into(), true, || {}),
-                details(),
+                trackers(),
             ],
             Some(Request::Sent) => vec![inspect(app, &hash, "View peers", "peers"), trackers()],
             Some(Request::Unconfirmed) => vec![send("btn sm", "Retry request"), trackers()],
@@ -251,8 +185,13 @@ pub(super) fn open_queue(app: AppState) {
 }
 
 fn inspect(app: AppState, hash: &str, label: &'static str, tab: &'static str) -> AnyView {
+    let inspector = expect_context::<Inspector>();
     let hash = hash.to_string();
     btn("btn sm", label, move || {
+        if matches!(tab, "peers" | "trackers") {
+            inspector.open(hash.clone(), tab);
+            return;
+        }
         app.transfer_focus.set(Some(TransferFocus::Inspect {
             hash: hash.clone(),
             tab,
@@ -264,6 +203,16 @@ fn inspect(app: AppState, hash: &str, label: &'static str, tab: &'static str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_titles_keep_season_and_quality_without_guessing_unstructured_names() {
+        assert_eq!(
+            transfer_title("A.Series.S03.720p.WEB.H264-GROUP"),
+            "A Series S03 · 720p"
+        );
+        assert_eq!(transfer_title("Mr. Robot (2015)"), "Mr. Robot (2015)");
+        assert_eq!(transfer_title("archive.2026.12.zip"), "archive.2026.12.zip");
+    }
 
     #[test]
     fn only_stalled_torrents_without_known_faults_offer_peer_discovery() {

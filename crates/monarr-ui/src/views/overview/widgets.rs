@@ -81,10 +81,10 @@ impl Dashboard {
 
     pub(super) fn customize(self) -> AnyView {
         view! {
-            <button class="btn" type="button" aria-controls="home-editor"
+            <button class="btn ghost" type="button" aria-controls="home-editor" aria-label="Customize Home"
                 aria-expanded=move || self.editing.get().to_string()
                 on:click=move |_| self.editing.update(|open| *open = !*open)>
-                {icon(IconKind::Sliders, 16)} "Customize Home"
+                {icon(IconKind::Sliders, 16)} "Customize"
             </button>
         }
         .into_any()

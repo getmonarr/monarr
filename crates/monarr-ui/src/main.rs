@@ -21,6 +21,53 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
+// The queue and Home inspector share one lazy module and in-flight load.
+#[derive(Clone, Copy)]
+struct AdminViews {
+    ready: RwSignal<Option<bool>>,
+    loading: RwSignal<bool>,
+}
+
+impl AdminViews {
+    fn pending(self) -> Option<AnyView> {
+        let Self {
+            ready: admin_ready,
+            loading: admin_loading,
+        } = self;
+        let status = admin_ready.get();
+        if status == Some(false) {
+            return Some(view! {
+                <div class="card stack" role="alert">
+                    <p>"Couldn’t load the administration tools. Refresh to get the latest version."</p>
+                    <button class="btn" on:click=move |_| { let _ = window().location().reload(); }>"Refresh"</button>
+                </div>
+            }.into_any());
+        }
+        if status.is_none() {
+            if let Ok(load) = js_sys::Reflect::get(&window(), &"monarrLoadAdmin".into())
+                .and_then(|v| v.dyn_into::<js_sys::Function>())
+            {
+                if !admin_loading.get_untracked() {
+                    admin_loading.set(true);
+                    spawn_local(async move {
+                        let ok = match load.call0(&JsValue::UNDEFINED) {
+                            Ok(promise) => wasm_bindgen_futures::JsFuture::from(
+                                js_sys::Promise::resolve(&promise),
+                            )
+                            .await
+                            .is_ok(),
+                            Err(_) => false,
+                        };
+                        let _ = admin_ready.try_set(Some(ok));
+                    });
+                }
+                return Some(view! { <p role="status">"Loading workspace…"</p> }.into_any());
+            }
+        }
+        None
+    }
+}
+
 #[component]
 fn App() -> impl IntoView {
     let initial = resolve_route_and_canonicalize();
@@ -241,8 +288,11 @@ fn App() -> impl IntoView {
 
     // The release loader links the administrative views into this instance's
     // function table on first use. Development builds have a single module.
-    let admin_ready = RwSignal::new(None::<bool>);
-    let admin_loading = RwSignal::new(false);
+    let admin = AdminViews {
+        ready: RwSignal::new(None),
+        loading: RwSignal::new(false),
+    };
+    provide_context(admin);
     let route_body = move || {
         let r = app.route.get();
         // Pipeline also calls shared controls that the optimizer can fold into
@@ -254,35 +304,8 @@ fn App() -> impl IntoView {
                 | Route::Settings(_)
                 | Route::Requests(RequestsTab::Users)
         ) {
-            let status = admin_ready.get();
-            if status == Some(false) {
-                return view! {
-                    <div class="card stack" role="alert">
-                        <p>"Couldn’t load the administration tools. Refresh to get the latest version."</p>
-                        <button class="btn" on:click=move |_| { let _ = window().location().reload(); }>"Refresh"</button>
-                    </div>
-                }.into_any();
-            }
-            if status.is_none() {
-                if let Ok(load) = js_sys::Reflect::get(&window(), &"monarrLoadAdmin".into())
-                    .and_then(|v| v.dyn_into::<js_sys::Function>())
-                {
-                    if !admin_loading.get_untracked() {
-                        admin_loading.set(true);
-                        spawn_local(async move {
-                            let ok = match load.call0(&JsValue::UNDEFINED) {
-                                Ok(promise) => wasm_bindgen_futures::JsFuture::from(
-                                    js_sys::Promise::resolve(&promise),
-                                )
-                                .await
-                                .is_ok(),
-                                Err(_) => false,
-                            };
-                            let _ = admin_ready.try_set(Some(ok));
-                        });
-                    }
-                    return view! { <p role="status">"Loading workspace…"</p> }.into_any();
-                }
+            if let Some(pending) = admin.pending() {
+                return pending;
             }
         }
         match r {

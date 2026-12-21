@@ -118,7 +118,7 @@ pub(super) fn button(app: AppState) -> AnyView {
     let warning =
         move || counts.get().2 > 0 || reports.get().indexers.is_some_and(|i| i.issues > 0);
     view! {
-        <button class="btn sm service-status" class:warning=warning type="button"
+        <button class="btn sm ghost service-status" class:warning=warning type="button"
             title="Service status" aria-haspopup="dialog"
             aria-expanded=move || app.modules_popover_open.get().to_string()
             on:click=move |_| {
@@ -145,13 +145,11 @@ pub(super) fn button(app: AppState) -> AnyView {
                     None => "—".into(),
                 };
                 let protected = guardian.map_or_else(|| "—".into(), |g| g.total().to_string());
+                let label = if warning() { "Service issues" } else { "Service status" };
                 view! {
                     <span class=tone>{dom::icon(icon, 15)}</span>
-                    <span class="sr-only">{format!("Service status · {modules} modules running · {access} indexers without issues · {protected} protected")}</span>
-                    <span aria-hidden="true" class="service-label">"Status"</span>
-                    <span aria-hidden="true" class="service-count">"Modules "<strong>{modules}</strong></span>
-                    <span aria-hidden="true" class="service-count">"Indexers "<strong>{access}</strong></span>
-                    <span aria-hidden="true" class="service-count"><strong>{protected}</strong>" protected"</span>
+                    <span class="sr-only">{format!("{label} · {modules} modules running · {access} indexers without issues · {protected} protected")}</span>
+                    <span aria-hidden="true" class="service-label">{label}</span>
                 }
             }}
             <span aria-hidden="true">"▾"</span>
@@ -192,11 +190,11 @@ pub(crate) fn details(app: AppState) -> AnyView {
                 app,
                 "Modules",
                 move || {
-                    let (running, _, degraded, _) = app.module_counts();
+                    let (running, compiled, degraded, _) = app.module_counts();
                     if app.modules.with(Vec::is_empty) {
                         "Status unavailable".into()
                     } else {
-                        format!("{running} running · {degraded} degraded or failed")
+                        format!("{running} of {compiled} running · {degraded} degraded or failed")
                     }
                 },
                 "Open setup",

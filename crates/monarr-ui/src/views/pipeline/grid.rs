@@ -34,10 +34,7 @@ pub(super) struct Queue {
     pub(super) scroll: RwSignal<f64>,
     pub(super) selection: RwSignal<BTreeSet<String>>,
     pub(super) focus: RwSignal<Option<String>>,
-    pub(super) inspected_hash: RwSignal<Option<String>>,
-    pub(super) inspect_data: RwSignal<Value>,
-    pub(super) inspect_diag: RwSignal<Value>,
-    pub(super) inspect_tab: RwSignal<String>,
+    pub(super) inspector: inspection::Inspector,
 }
 
 fn cell(row: &TransferRow, id: &'static str, incog: bool) -> AnyView {
@@ -154,21 +151,6 @@ fn cell(row: &TransferRow, id: &'static str, incog: bool) -> AnyView {
 
 impl Queue {
     #[inline(never)]
-    pub(super) fn inspect(self, hash: String, tab: &'static str) {
-        if self.inspected_hash.try_set(Some(hash.clone())).is_some() {
-            return;
-        }
-        self.inspect_data.set(Value::Null);
-        self.inspect_diag.set(Value::Null);
-        self.inspect_tab.set(tab.into());
-        refresh_inspector(
-            hash,
-            self.inspected_hash,
-            self.inspect_data,
-            self.inspect_diag,
-        );
-    }
-
     fn controls(self, key: String, hash: String) -> AnyView {
         let pause_key = key.clone();
         let inspect = hash.clone();
@@ -215,7 +197,7 @@ impl Queue {
                     Box::new(|| false),
                     Box::new(move || {
                         self.focus.set(Some(key.clone()));
-                        self.inspect(inspect.clone(), "general");
+                        self.inspector.open(inspect.clone(), "general");
                     }),
                 ),
                 toggle,
@@ -258,7 +240,7 @@ impl Queue {
             ] {
                 let hash = hash.clone();
                 tabs.push(d::btn("btn sm ghost", title, move || {
-                    self.inspect(hash.clone(), id)
+                    self.inspector.open(hash.clone(), id)
                 }));
             }
             let summary = d::dyn_v(move || {
@@ -396,7 +378,7 @@ impl Queue {
                 on:click=move |ev| {
                     self.focus.set(Some(key.clone()));
                     if self.layout.cards.get_untracked() || ev.detail() == 2 {
-                        self.inspect(hash.clone(), "general");
+                        self.inspector.open(hash.clone(), "general");
                     }
                 }>
                 {check}{cells}{controls}

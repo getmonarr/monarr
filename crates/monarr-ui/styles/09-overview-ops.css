@@ -3,31 +3,12 @@
   display: grid;
   grid-template-columns: repeat(3,minmax(0,1fr));
 }
-.overview-stat {
-  display: grid;
-  gap: .35rem;
-  min-width: 0;
-  justify-items: start;
-  padding: clamp(1rem,2vw,1.55rem);
-}
-.overview-label, .guard-summary, .guard-off {
+.guard-summary, .guard-off {
   display: flex;
   align-items: center;
   gap: .65rem;
 }
-.overview-label { color: var(--ink-2); font-weight: 550; }
-.overview-label svg, .guard-summary svg, .guard-off svg { color: var(--accent-fg); flex: none; }
-.overview-value {
-  font-size: clamp(1.8rem,3vw,2.35rem);
-  font-variant-numeric: tabular-nums;
-  line-height: 1.2;
-  letter-spacing: -.03em;
-}
-.overview-stat .btn.ghost {
-  color: var(--accent-fg);
-  margin: .25rem 0 -.35rem -.55rem;
-  padding-inline: .55rem;
-}
+.guard-summary svg, .guard-off svg { color: var(--accent-fg); flex: none; }
 .overview-detail, .overview-page .field-hint, .overview-page .card-sub {
   color: var(--ink-2);
   font-size: .9rem;
@@ -395,7 +376,15 @@
 .overview-cal-body .cal-week-col-dow { color: var(--ink-2); }
 .overview-cal-body .cal-week-col-num { font-size: .95rem; }
 .overview-cal-body .cal-week-empty { margin: 0; border: 0; padding: 12px 4px; color: var(--ink-2); }
+.overview-cal-body .cal-week-col.weekend { background: var(--bg-rail); }
+.overview-cal-body .cal-week-card { padding: .5rem; gap: .3rem; }
+.overview-cal-body .cal-week-card.scheduled { background: var(--info-bg); }
+.overview-cal-body .cal-week-card:hover { background: var(--bg-hover); }
 .overview-cal-body .cal-week-card-title { font-size: .875rem; }
+.overview-cal-body .cal-week-card-meta { font-size: .75rem; line-height: 1.4; }
+.overview-cal-body .cal-week-card-foot { font-size: .75rem; color: var(--ink-2); }
+.overview-cal-body .cal-week-card-foot .trunc { white-space: normal; }
+.overview-cal-body .cal-week-card-foot .badge { font-size: .75rem; background: transparent; border: 0; padding: 0; }
 .overview-cal-body .cal-day-count { display: inline-flex; color: var(--ink-2); }
 .overview-cal-body .cal-agenda-day-head { top: 0; }
 .overview-cal-body .cal-agenda-row, .overview-cal-body .cal-premieres-wrap > .row > .flex { flex-wrap: wrap; }
@@ -501,7 +490,7 @@
 .home-preview select { min-height: var(--ctrl-h-sm); padding-block: 2px; font-size: var(--text-xs); }
 .home-available { border-top: 1px solid var(--border-subtle); padding-top: 12px; }
 .home-available strong { margin-right: 8px; font-size: var(--text-sm); }
-.overview-sessions { width: 100%; margin-top: .5rem; gap: .35rem; border-top: 1px solid var(--border-subtle); padding-top: .5rem; }
+.overview-sessions { gap: .35rem; padding: .5rem var(--pad-card); }
 .overview-sessions .subbox { padding: .35rem 0; background: transparent; border: 0; }
 @container home (max-width: 45rem) {
   .home-grid > [data-width="third"] { grid-column: span 3; }
@@ -520,19 +509,131 @@
   .home-preview > .flex { flex-wrap: wrap; }
 }
 
+.overview-page .home-find, .overview-calendar > .card-head .btn.primary {
+  background: var(--bg-surface);
+  color: var(--accent-fg);
+  border-color: var(--accent-border);
+}
+.overview-page .home-find:hover, .overview-calendar > .card-head .btn.primary:hover {
+  background: var(--accent-bg);
+  color: var(--accent-fg);
+}
+
+/* Each summary is one navigation target, including its value and detail. */
+.home-widget:has(> .overview-stat) { container: stat / inline-size; }
+.overview-stat, .transfer-alert {
+  display: grid;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+  gap: .15rem .75rem;
+  padding: var(--pad-card);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.overview-stat {
+  grid-template-columns: auto minmax(0,1fr) auto auto;
+  font-variant-numeric: tabular-nums;
+}
+.overview-stat:hover { border-color: var(--accent-border); background: var(--bg-rail); }
+.overview-symbol, .transfer-symbol {
+  display: grid;
+  place-items: center;
+  width: 2.4rem;
+  height: 2.4rem;
+  border-radius: var(--radius-md);
+  color: var(--accent-fg);
+  background: var(--accent-bg);
+}
+.overview-symbol { grid-area: 1 / 1 / 3; }
+.overview-label { grid-area: 1 / 2; font-weight: 600; font-size: var(--text-base); }
+.overview-value {
+  grid-area: 1 / 3 / 3;
+  font-size: 1.6rem;
+  line-height: 1.15;
+  letter-spacing: -.03em;
+}
+.overview-stat > .ic { grid-area: 1 / 4 / 3; color: var(--ink-3); }
+.overview-stat .overview-detail { grid-area: 2 / 2; font-size: var(--text-sm); }
+.home-rates { display: none; }
+@container home (max-width: 68rem) {
+  .home-rates { display: block; }
+  .home-widget:has(> .overview-stat) { align-self: stretch; }
+  .overview-stat { height: 100%; align-content: center; }
+}
+@container stat (max-width: 22rem) {
+  .overview-stat { column-gap: .5rem; padding: .75rem; }
+  .overview-value { grid-row: 1; font-size: 1.25rem; justify-self: end; }
+  .overview-symbol { width: 1.9rem; height: 1.9rem; }
+  .overview-stat .overview-detail { grid-column: 2 / 4; }
+}
+@container stat (max-width: 16rem) {
+  .overview-stat { grid-template-columns: 0 minmax(0,1fr) auto auto; }
+  .overview-symbol { display: none; }
+}
+
 /* Keep safety messages visible independently of widget choices. */
 .overview-attention, .overview-alerts, .home-shelf { display:grid; gap:12px; min-width:0; }
 .overview-attention:empty { display:none; }
 .overview-attention .banner { gap:12px; padding:14px 16px; }
 .overview-attention .banner .f-1 { min-width:min(100%,13rem); }
 .overview-alerts .overview-detail:only-child { margin:0; }
-.alert-heading .btn { margin-inline-start:auto; }
-.overview-alerts .transfer-alert { background:var(--bg-surface); }
-.transfer-alert strong { font-weight:600; overflow-wrap:anywhere; }
-.transfer-alert .transfer-actions { max-width:100%; }
-.transfer-actions .btn { white-space:normal; }
-@media (min-width:701px) {
-  .transfer-actions .btn:last-child { min-width:7.25rem; }
+.alert-heading .field-hint { margin-inline-start: auto; font-size: var(--text-xs); color: var(--ink-3); }
+.transfer-alert {
+  grid-template-columns: auto minmax(0,1fr) auto;
+  --alert-ink: var(--warn-fg);
+  --alert-fill: var(--warn-bg);
+}
+.transfer-alert.danger { --alert-ink: var(--danger-fg); --alert-fill: var(--danger-bg); }
+.transfer-symbol { background: var(--alert-fill); color: var(--alert-ink); }
+.transfer-reason strong { font-size: var(--text-md); font-weight: 600; }
+.transfer-release > summary {
+  display: flex;
+  width: fit-content;
+  align-items: center;
+  min-height: 26px;
+  padding: 0;
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+}
+.transfer-release > summary::-webkit-details-marker { display: none; }
+.transfer-release > summary > span { display: flex; align-items: center; gap: .3rem; min-width: 0; }
+.transfer-release > summary:hover { color: var(--accent-fg); }
+.transfer-release .ic { color: var(--ink-3); flex: none; }
+.transfer-release[open] .ic { transform: rotate(90deg); }
+.transfer-release .mono { padding-block: .25rem; font-size: var(--text-xs); color: var(--ink-2); }
+.transfer-status { display: flex; align-items: baseline; gap: .5rem; }
+.transfer-state { flex: none; white-space: nowrap; color: var(--alert-ink); font-weight: 600; font-size: .9rem; }
+.transfer-state::after { content: "·"; margin-inline-start: .5rem; color: var(--ink-3); }
+.transfer-actions .btn {
+  white-space: normal;
+  min-height: var(--ctrl-h);
+  padding-inline: .8rem;
+  font-size: var(--text-sm);
+}
+.transfer-actions .btn:not(.primary):not(:disabled):not(:hover) { background: transparent; }
+@container home (max-width: 44rem) {
+  .transfer-alert { grid-template-columns: auto minmax(0,1fr); row-gap: .65rem; }
+  .transfer-symbol { align-self: start; }
+  .transfer-actions { grid-column: 1 / -1; }
+  .transfer-actions .btn { flex: 1 1 auto; padding-inline: .35rem; }
+}
+@container home (max-width: 31rem) {
+  .overview-page .workspace-heading > .flex { width: 100%; gap: .25rem; }
+  .overview-page .workspace-heading .btn { flex: 1 1 auto; padding-inline: .35rem; }
+  .overview-page .workspace-heading .ic { display: none; }
+  .alert-heading { row-gap: .2rem; }
+  .transfer-reason strong { text-wrap: balance; }
+  .transfer-alert { column-gap: .55rem; padding: .75rem; }
+  .transfer-symbol { width: 1.9rem; height: 1.9rem; }
+}
+@container home (max-width: 19rem) {
+  .transfer-status { flex-wrap: wrap; row-gap: 0; margin-top: .3rem; }
+  .transfer-state::after { content: none; }
+  .alert-heading .field-hint { margin-left: 0; }
 }
 .resume-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr)); gap:12px; }
 .resume-title {
@@ -543,22 +644,7 @@
 .resume-title svg { flex:none; color:var(--accent-fg); }
 .resume-title .field-hint { display:block; margin-top:4px; }
 .resume-title:hover { background:var(--bg-active); border-color:var(--accent-border); }
-.overview-page .overview-stat { padding:1rem 1.25rem; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:6px 12px; }
-.overview-page .overview-stat .overview-label { grid-column:1; grid-row:1; }
-.overview-page .overview-stat .overview-value { grid-column:2; grid-row:1; font-size:1.3rem; }
-.overview-page .overview-stat .overview-detail { grid-column:1/-1; grid-row:2; }
-.overview-page .overview-stat .btn.ghost { grid-column:1/-1; grid-row:3; margin:0 0 0 -.55rem; }
 @media (max-width:700px), (pointer:coarse) {
-  .overview-page .workspace-heading .btn, .overview-page .overview-stat .btn.ghost, .overview-attention .btn { min-height:44px; }
-  .overview-page .workspace-heading > .flex { width:100%; }
-  .overview-page .workspace-heading > .flex .btn { flex:1 1 auto; }
-}
-@media (max-width:700px) {
-  .alert-heading .field-hint { order:1; flex-basis:100%; }
-  .transfer-alert .transfer-actions { width:100%; }
-  .transfer-actions .btn { flex:1 1 auto; padding-inline:.36rem; }
-  .overview-page .overview-stat { padding:12px 14px; }
-  .overview-page .overview-stat .overview-detail { grid-column:1; }
-  .overview-page .overview-stat .btn.ghost { grid-column:2; grid-row:2; margin:0; padding:0; }
-  .overview-page .overview-stat .overview-value { justify-self:end; }
+  .overview-page .workspace-heading .btn, .overview-attention .btn,
+  .transfer-release > summary, .overview-calendar > .card-head .btn { min-height: 44px; }
 }
