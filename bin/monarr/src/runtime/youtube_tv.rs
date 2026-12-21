@@ -1,5 +1,7 @@
 //! Monitored TV acquisition. Channel subscriptions are deliberately independent:
 //! only an aired catalog episode can dispatch a video, never an arbitrary upload.
+mod dub;
+mod localized;
 use super::*;
 use chrono::{DateTime, Utc};
 use monarr_arr::domains::youtube::{official_channels, validate_wanted_youtube_url, AutomaticLink};
@@ -21,6 +23,7 @@ pub(super) struct CompletedRequest {
     observed: Instant,
     issued: Instant,
     matched: bool,
+    automatic: bool,
 }
 
 impl CompletedRequest {
@@ -358,10 +361,16 @@ impl MonarrRuntime {
         &self,
         item: &CatalogItem,
         node: &CatalogNode,
+        automatic: bool,
     ) -> Result<CompletedRequest> {
+        let cfg = self.media.media_cfg();
         let observed = self.completed_playback().filter(|_| {
-            enabled(&self.media.media_cfg(), item)
-                && MediaManager::russian_youtube_edition(&item.title)
+            enabled(&cfg, item)
+                && (if automatic {
+                    cfg.youtube_tv_auto_link && !MediaManager::youtube_series(item)
+                } else {
+                    MediaManager::russian_youtube_edition(&item.title)
+                })
                 && node.catalog_item_id == item.id
                 && node.node_kind == CatalogNodeKind::Episode
                 && node.monitored
@@ -375,7 +384,42 @@ impl MonarrRuntime {
             observed,
             issued: Instant::now(),
             matched: false,
+            automatic,
         })
+    }
+
+    /// Schedule one existing gap under the same observed completed player.
+    /// No provider, feed, video or replacement episode data comes from the request.
+    pub(super) async fn queue_completed_lookup(
+        &self,
+        item: &CatalogItem,
+        id: &str,
+    ) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
+        self.gate(ModuleId::MediaTv)?;
+        self.ensure_tv_mutations_allowed("youtube_tv_auto_link")
+            .await?;
+        let node = self
+            .db
+            .list_catalog_nodes(&item.id)
+            .await?
+            .into_iter()
+            .find(|n| n.id == id)
+            .ok_or_else(|| MonarrError::NotFound("Episode not found.".into()))?;
+        let request = self.youtube_completion_request(item, &node, true)?;
+        let mut pending = self
+            .youtube_completed_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if pending.as_ref().is_some_and(|r| {
+            r.observed == request.observed && r.issued.elapsed() < Duration::from_secs(600)
+        }) {
+            return Err(MonarrError::Policy(
+                "A completed-playback episode check is already pending.".into(),
+            ));
+        }
+        *pending = Some(request);
+        Ok(json!({"queued":true,"catalog_item_id":item.id,"node_id":node.id}))
     }
 
     fn completed_request(&self) -> Option<CompletedRequest> {
@@ -588,6 +632,20 @@ impl MonarrRuntime {
             {
                 warn!(error = %e, "YouTube TV reconciliation deferred");
             }
+            // Consume an explicit automatic check even if there was no match.
+            // A failed lookup must not become a standing playback exemption.
+            if let Some(request) = scoped.filter(|r| r.automatic) {
+                let mut pending = self
+                    .youtube_completed_request
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if pending
+                    .as_ref()
+                    .is_some_and(|r| r.issued == request.issued && r.automatic)
+                {
+                    *pending = None;
+                }
+            }
         }
     }
 
@@ -603,7 +661,36 @@ impl MonarrRuntime {
         }
         let mut shows = if let Some(request) = scoped {
             if !request.matched {
-                if !self
+                if request.automatic {
+                    // Regular TV retains the complete local coverage check, including
+                    // paired releases and pending transfers. Never reconcile siblings
+                    // or run global scans during a completed-session request.
+                    let Some(item) = self.db.get_catalog_item(&request.item).await? else {
+                        return Ok(());
+                    };
+                    if !cfg.youtube_tv_auto_link
+                        || !enabled(&cfg, &item)
+                        || !self.media.is_stream_deferred()
+                        || self.completed_playback() != Some(request.observed)
+                        || !official_channels(&item, &self.db.list_external_ids(&item.id).await?)?
+                            .is_empty()
+                    {
+                        return Ok(());
+                    }
+                    let nodes = self.db.list_catalog_nodes(&item.id).await?;
+                    let local = self.media.youtube_local_coverage(&item, &nodes).await?;
+                    if select_episode(
+                        &nodes,
+                        &local,
+                        &Retries::new(),
+                        Utc::now(),
+                        Some(&request.node),
+                    )
+                    .is_none()
+                    {
+                        return Ok(());
+                    }
+                } else if !self
                     .media
                     .reconcile_youtube_episode_files(&request.item, &request.node)
                     .await?
@@ -639,14 +726,39 @@ impl MonarrRuntime {
         let now = Utc::now();
         let cooling = self.youtube_provider_hold(now).await?.is_some();
         let mut automatic = HashSet::new();
-        if cfg.youtube_tv_auto_link && scoped.is_none() && !shows.is_empty() {
-            if let Err(e) = self
-                .youtube
-                .recover_automatic_episodes(
-                    |item| async move { self.media.lock_item_dispatch(&item).await },
-                    |item, node| async move { self.check_automatic_coverage(&item, &node).await },
+        if let Some(request) = scoped.filter(|r| r.automatic) {
+            let [item] = shows.as_slice() else {
+                return Ok(());
+            };
+            if cooling
+                || !cfg.youtube_tv_auto_link
+                || !self.completed_match(&item.id, &request.node)
+            {
+                return Ok(());
+            }
+            let Some(link) = self.youtube.refresh_automatic_link(item).await? else {
+                self.youtube_tv_state(
+                    &item.id,
+                    "needs_channel",
+                    "Could not verify this edition and publisher.",
                 )
-                .await
+                .await?;
+                return Ok(());
+            };
+            if link.language != "en" || !self.completed_match(&item.id, &request.node) {
+                return Ok(());
+            }
+            automatic.insert(item.id.clone());
+        } else if cfg.youtube_tv_auto_link && scoped.is_none() && !shows.is_empty() {
+            if let Err(e) =
+                self.youtube
+                    .recover_automatic_episodes(
+                        |item| async move { self.media.lock_item_dispatch(&item).await },
+                        |item, node| async move {
+                            self.check_automatic_coverage(&item, &node, false).await
+                        },
+                    )
+                    .await
             {
                 warn!(error=%e,"Automatic YouTube recovery deferred");
             }
@@ -714,6 +826,9 @@ impl MonarrRuntime {
             } else {
                 None
             };
+            if scoped.is_some_and(|r| r.automatic != auto.is_some()) {
+                continue;
+            }
             let allowed = match &auto {
                 Some(link) => vec![link.channel_id.clone()],
                 None if allowed.is_empty() => continue,
@@ -880,8 +995,14 @@ impl MonarrRuntime {
         Ok(())
     }
 
-    async fn check_automatic_coverage(&self, item: &str, node: &str) -> Result<()> {
-        if !self.media.media_cfg().youtube_tv_auto_link || self.media.is_stream_deferred() {
+    async fn check_automatic_coverage(&self, item: &str, node: &str, scoped: bool) -> Result<()> {
+        let allowed = if scoped {
+            self.completed_request()
+                .is_some_and(|r| r.automatic && r.matched && r.item == item && r.node == node)
+        } else {
+            !self.media.is_stream_deferred()
+        };
+        if !self.media.media_cfg().youtube_tv_auto_link || !allowed {
             return Err(MonarrError::Policy(
                 "Automatic YouTube linking is paused.".into(),
             ));
@@ -898,10 +1019,24 @@ impl MonarrRuntime {
         auto: Option<&AutomaticLink>,
         scoped: bool,
     ) -> Result<bool> {
-        if scoped && (auto.is_some() || !self.completed_match(&item.id, &node.id)) {
+        if scoped
+            && !self.completed_request().is_some_and(|r| {
+                r.matched && r.automatic == auto.is_some() && r.item == item.id && r.node == node.id
+            })
+        {
             return Ok(false);
         }
-        let results = if let Some(link) = auto {
+        let localized = if let Some(link) = auto.filter(|a| localized::english_dub(a, node)) {
+            let Some(release) = self.localized_episode(item, node, link).await? else {
+                return Ok(false);
+            };
+            Some(release)
+        } else {
+            None
+        };
+        let results = if localized.is_some() {
+            Vec::new()
+        } else if let Some(link) = auto {
             self.youtube
                 .search_automatic_episode(item, link, &node.title)
                 .await?
@@ -911,7 +1046,7 @@ impl MonarrRuntime {
                 .search_youtube_candidates(item, &query, 10)
                 .await?
         };
-        let mut found = None;
+        let mut found = localized.as_ref().map(|release| release.url.clone());
         let mut checked = HashSet::new();
         for r in results {
             let (Some(url), Some(channel), Some(title)) = (
@@ -984,6 +1119,9 @@ impl MonarrRuntime {
             return Ok(false);
         };
         if target.updated_at != node.updated_at
+            || target.domain_meta["absolute_episode_number"]
+                != node.domain_meta["absolute_episode_number"]
+            || target.domain_meta["runtime"] != node.domain_meta["runtime"]
             || airing(target) != airing(node)
             || select_episode(&nodes, &held, &Retries::new(), Utc::now(), Some(&node.id)).is_none()
         {
@@ -1003,8 +1141,16 @@ impl MonarrRuntime {
                 true,
                 auto.map(|a| (a.channel_id.as_str(), a.language.as_str())),
                 || async {
+                    if let Some(release) = &localized {
+                        if self.dub_on_disk(&item.id, release).await? {
+                            return Err(MonarrError::Policy(
+                                "A local copy of this dubbed episode already exists.".into(),
+                            ));
+                        }
+                    }
                     if auto.is_some() {
-                        self.check_automatic_coverage(&item.id, &node.id).await
+                        self.check_automatic_coverage(&item.id, &node.id, scoped)
+                            .await
                     } else {
                         self.check_youtube_episode_coverage(&item.id, Some(&node.id), true)
                             .await
@@ -1050,6 +1196,7 @@ mod tests {
             observed: now,
             issued: now,
             matched: true,
+            automatic: false,
         };
         assert!(request.applies("show", "episode", Some(now)));
         assert!(!request.applies("other", "episode", Some(now)));

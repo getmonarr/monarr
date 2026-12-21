@@ -4214,17 +4214,31 @@ impl YouTubeEngine {
                                 if let Some(pin) = &source {
                                     pin.recheck(self, &item).await?;
                                 }
-                                let result = self
-                                    .run_yt_dlp_streaming(
-                                        &helper.bin,
-                                        &args,
-                                        &video_id,
-                                        None,
-                                        &synth_title,
-                                        timeout_secs,
-                                        cancel.clone(),
-                                    )
-                                    .await;
+                                // A scoped playback grant may expire during the transfer.
+                                // Cancel only this helper, never the shared runtime token.
+                                let transfer = cancel.child_token();
+                                let download = self.run_yt_dlp_streaming(
+                                    &helper.bin,
+                                    &args,
+                                    &video_id,
+                                    None,
+                                    &synth_title,
+                                    timeout_secs,
+                                    transfer.clone(),
+                                );
+                                tokio::pin!(download);
+                                let result = loop {
+                                    tokio::select! {
+                                        result=&mut download => break result,
+                                        _=tokio::time::sleep(Duration::from_secs(5)), if expected.is_some() => {
+                                            if let Err(err)=check_local().await {
+                                                transfer.cancel();
+                                                let _ = download.await;
+                                                break Err(err);
+                                            }
+                                        }
+                                    }
+                                };
                                 if audio.is_some()
                                     && matches!(&result, Err(MonarrError::Network(message))
                                     if message == "yt-dlp: The requested format is not available.")

@@ -384,6 +384,13 @@ mod tests {
     async fn directory_fixture(
         db: Database,
     ) -> (YouTubeEngine, Arc<AtomicU64>, tokio::task::JoinHandle<()>) {
+        directory_with_original(db, None).await
+    }
+
+    async fn directory_with_original(
+        db: Database,
+        original: Option<&'static str>,
+    ) -> (YouTubeEngine, Arc<AtomicU64>, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let count = Arc::new(AtomicU64::new(0));
@@ -411,7 +418,7 @@ mod tests {
                 let mut rows: Vec<_> = CHANNELS.iter().map(|(id, name, lang, language)| json!({
                     "item":{"value":"http://www.wikidata.org/entity/Q2667119"},
                     "channel":{"value":id}, "name":{"value":name}, "label":{"value":"Masha and the Bear"},
-                    "lang":{"value":lang}, "languageName":{"value":language},
+                    "lang":{"value":lang}, "languageName":{"value":language}, "original":{"value":original},
                     "P4835":{"value":"136401"}, "P345":{"value":"tt1884856"},
                     "series":{"value":"true"}
                 })).collect();
@@ -562,13 +569,25 @@ echo '{"streams":[{"codec_type":"video"},{"codec_type":"audio","tags":{"language
     #[tokio::test]
     async fn automatic_links_require_independent_evidence_and_are_not_manual_or_feed_links() {
         let db = Database::open_in_memory().unwrap();
-        let (engine, _, server) = directory_fixture(db.clone()).await;
+        let (engine, _, server) = directory_with_original(db.clone(), Some("ru")).await;
         let mut item = series();
         item.title = "Masha and the Bear".into();
         item.metadata_json = json!({"tvdb_id":136401,"imdb_id":"tt1884856"});
         db.upsert_catalog_item(&item).await.unwrap();
         let auto = engine.refresh_automatic_link(&item).await.unwrap().unwrap();
         assert_eq!((&*auto.channel_id, &*auto.language), (EN, "en"));
+        let (original, rows) = engine
+            .verified_original_uploads(&item, &auto, "Оригинал")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((&*original.channel_id, &*original.language), (RU, "ru"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["channel_id"], RU);
+        assert_eq!(
+            engine.automatic_link(&item).await.unwrap().as_ref(),
+            Some(&auto)
+        );
         assert_eq!(
             engine.automatic_link_schedule().await.unwrap().get("show"),
             Some(&true)

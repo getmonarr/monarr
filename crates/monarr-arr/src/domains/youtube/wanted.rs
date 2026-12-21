@@ -328,6 +328,9 @@ impl YouTubeEngine {
             || ep.index_number != node.index_number
             || ep.secondary_index != node.secondary_index
             || ep.air_or_release_at != node.air_or_release_at
+            || ep.domain_meta["absolute_episode_number"]
+                != node.domain_meta["absolute_episode_number"]
+            || ep.domain_meta["runtime"] != node.domain_meta["runtime"]
             || !ep.domain_meta["dated_tv_file_id"].is_null()
             || !ep.domain_meta["episode_file_id"].is_null()
             || ep.parent_node_id.as_ref().is_some_and(|id| {

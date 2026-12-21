@@ -455,10 +455,26 @@ impl MonarrRuntime {
             return serde_json::to_value(saved).map_err(|e| MonarrError::Internal(e.to_string()));
         }
         if item.kind == MediaKind::Tv {
+            #[cfg(all(feature = "media-tv", feature = "media-feeds"))]
+            if let Some(id) = req.get("check_existing_episode_id") {
+                let id = id
+                    .as_str()
+                    .filter(|id| {
+                        !id.trim().is_empty()
+                            && req["youtube_after_completed_playback"] == true
+                            && req.as_object().is_some_and(|o| o.len() == 2)
+                    })
+                    .ok_or_else(|| {
+                        MonarrError::Parse(
+                            "Expected only an episode ID and completed-playback flag.".into(),
+                        )
+                    })?;
+                return self.queue_completed_lookup(&item, id).await;
+            }
             let node = parse_tv_library_node(item_id, &req)?;
             #[cfg(all(feature = "media-tv", feature = "media-feeds"))]
             let completion = if req["youtube_after_completed_playback"] == true {
-                Some(self.youtube_completion_request(&item, &node)?)
+                Some(self.youtube_completion_request(&item, &node, false)?)
             } else {
                 None
             };

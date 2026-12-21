@@ -250,6 +250,16 @@ impl YouTubeEngine {
     /// Local read only. A persisted hint never substitutes for checking the
     /// exact publisher and uploader at dispatch.
     pub async fn automatic_link(&self, item: &CatalogItem) -> Result<Option<AutomaticLink>> {
+        Ok(self
+            .stored_automatic_target(item)
+            .await?
+            .map(|(link, _)| link))
+    }
+
+    async fn stored_automatic_target(
+        &self,
+        item: &CatalogItem,
+    ) -> Result<Option<(AutomaticLink, Target)>> {
         let Some(record) = self.db.get_kv(&key(&item.id)).await? else {
             return Ok(None);
         };
@@ -265,15 +275,71 @@ impl YouTubeEngine {
         };
         if !is_valid_channel_id(&link.channel_id)
             || !wanted::supported_audio_language(&link.language)
-            || match self.automatic_target(item).await {
-                Ok(Some(target)) => target.identity != record["identity"],
-                Ok(None) | Err(MonarrError::Policy(_)) => true,
-                Err(err) => return Err(err),
-            }
         {
             return Ok(None);
         }
-        Ok(Some(link))
+        match self.automatic_target(item).await {
+            Ok(Some(target)) if target.identity == record["identity"] => Ok(Some((link, target))),
+            Ok(_) | Err(MonarrError::Policy(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn current_automatic_target_matches(
+        &self,
+        id: &str,
+        link: &AutomaticLink,
+        identity: &Value,
+    ) -> Result<bool> {
+        let Some(current) = self.db.get_catalog_item(id).await? else {
+            return Ok(false);
+        };
+        Ok(self
+            .stored_automatic_target(&current)
+            .await?
+            .is_some_and(|(saved, active)| saved == *link && active.identity == *identity))
+    }
+
+    /// Check for an original-language release while waiting for an English dub.
+    /// This lookup never changes the linked edition or authorizes a download.
+    pub async fn verified_original_uploads(
+        &self,
+        item: &CatalogItem,
+        link: &AutomaticLink,
+        episode: &str,
+    ) -> Result<Option<(AutomaticLink, Vec<Value>)>> {
+        if link.language != "en" || episode.trim().is_empty() {
+            return Ok(None);
+        }
+        let Some(mut target) = self.automatic_target(item).await? else {
+            return Ok(None);
+        };
+        if !self
+            .current_automatic_target_matches(&item.id, link, &target.identity)
+            .await?
+        {
+            return Ok(None);
+        }
+        target.preference = Preference::Original;
+        let Some(original) = self
+            .verified_link(item, &target)
+            .await?
+            .filter(|original| original.language == "ru" && original.channel_id != link.channel_id)
+        else {
+            return Ok(None);
+        };
+        let videos = youtube_native_extractor::search_videos_innertube_at(
+            &self.http,
+            &format!("{} {episode}", original.title),
+            10,
+            std::slice::from_ref(&original.channel_id),
+            self.discovery_test_base(),
+        )
+        .await?;
+        Ok(self
+            .current_automatic_target_matches(&item.id, link, &target.identity)
+            .await?
+            .then_some((original, videos)))
     }
 
     pub(in crate::domains::youtube) async fn recheck_automatic_link(
