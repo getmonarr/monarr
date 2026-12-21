@@ -99,6 +99,9 @@ fn reserved(
     }
     // A hash alone cannot authorize an exception. Require the original job,
     // receipt, generation and binding to agree, even on a default client.
+    // Older clients closed the reservation lease in the same transaction
+    // that accepted the torrent. Recognize only that exact timestamp and
+    // release key. The accepted torrent attempt must still be open.
     let owned: bool = conn.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM torrent_attempts a
@@ -112,7 +115,10 @@ fn reserved(
               AND a.driver='qbittorrent' AND a.submission_state='accepted' AND a.ended_at IS NULL
               AND trim(a.remote_id)<>'' AND trim(a.instance_id)<>'' AND trim(a.category)<>''
               AND (?4 IS NULL OR a.instance_id=?4) AND (?5 IS NULL OR a.category=?5)
-              AND r.state='accepted' AND r.ended_at IS NULL AND r.source_kind<>'stall_recovery'
+              AND r.state='accepted' AND r.source_kind<>'stall_recovery'
+              AND (r.ended_at IS NULL OR (r.ended_at=a.accepted_at AND r.updated_at=a.accepted_at
+                   AND r.lease_until_ms=0 AND a.lease_until_ms=0 AND a.end_reason IS NULL
+                   AND r.canonical_release_key=a.canonical_release_key))
               AND b.blocklisted=0 AND b.state IN ('snatched','downloading','stalled')
               AND b.release_title=?6 AND json(b.node_ids_json)=?7
               AND json_extract(a.target_json,'$.node_ids')=?7

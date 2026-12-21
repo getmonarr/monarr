@@ -170,6 +170,24 @@ async fn stall_recovery_serializes_pack_and_single_claims_and_retains_source() -
         .await?
         .unwrap()
         .is_empty());
+    // Legacy leases ended at acceptance. Later closures cannot authorize
+    // recovery, even when the rest of the reservation still matches.
+    db.with_conn(|conn| {
+        conn.execute_batch("UPDATE release_reservations SET ended_at='2026-01-01T00:00:00Z'")
+            .map_err(|e| MonarrError::Database(e.to_string()))
+    })
+    .await?;
+    assert!(db.stall_recovery_reserved_nodes(&source).await?.is_none());
+    db.with_conn(|conn| {
+        conn.execute_batch("UPDATE release_reservations SET ended_at=updated_at")
+            .map_err(|e| MonarrError::Database(e.to_string()))
+    })
+    .await?;
+    assert!(db
+        .stall_recovery_reserved_nodes(&source)
+        .await?
+        .unwrap()
+        .is_empty());
     // Same target still blocks an ordinary dispatch. A paired reservation
     // covers the exact season until the client *confirms* rejection.
     assert!(db
