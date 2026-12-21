@@ -1215,6 +1215,25 @@ impl MediaManager {
                 MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
             })?;
 
+        // Release labels distinguish editions on disk. They are not a
+        // provider identity and must not trigger a title-only rematch.
+        if item.kind == MediaKind::Tv
+            && item.external_id.is_none()
+            && item.metadata_json["local_release_title"].is_string()
+        {
+            return Ok(MetadataRefreshItemReport {
+                catalog_item_id: item.id,
+                title: item.title,
+                kind: item.kind.as_str().into(),
+                provider_used: None,
+                updated: false,
+                poster_updated: false,
+                fanart_updated: false,
+                error: Some(
+                    "Link this local release to a series ID before refreshing metadata.".into(),
+                ),
+            });
+        }
         let now = Utc::now();
         let prev_sync = self
             .db

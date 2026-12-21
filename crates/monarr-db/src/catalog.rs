@@ -18,6 +18,7 @@ mod revision;
 pub(crate) use revision::Recent;
 pub use revision::{InodeWatch, Revision as MediaRevision};
 mod tv_consolidation;
+mod tv_editions;
 mod tv_identity;
 mod youtube_publication;
 

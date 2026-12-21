@@ -8,6 +8,8 @@ mod catalog_runtime;
 #[cfg(feature = "tv")]
 mod dated_tv;
 pub mod domain_automation;
+#[cfg(feature = "tv")]
+mod edition_identity;
 pub mod import_arr;
 pub mod metadata;
 mod movie_owner_import;
@@ -5619,7 +5621,14 @@ impl MediaManager {
             .await
             .map_err(|e| MonarrError::Storage(e.to_string()))?;
         }
-        let count = self.db.consolidate_tv_series_excluding(protected).await?;
+        #[cfg(feature = "tv")]
+        let parser = Some(
+            edition_identity::release_parts
+                as fn(&str) -> Option<(String, String, u32, Option<u32>)>,
+        );
+        #[cfg(not(feature = "tv"))]
+        let parser = None;
+        let count = self.db.consolidate_tv_locations(protected, parser).await?;
         #[cfg(feature = "tv")]
         if count > 0 {
             *self.dated_tv_scan.lock().await = None;

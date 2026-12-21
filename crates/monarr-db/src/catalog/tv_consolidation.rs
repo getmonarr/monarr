@@ -43,6 +43,14 @@ impl Database {
         &self,
         protected: HashSet<String>,
     ) -> Result<usize> {
+        self.consolidate_tv_locations(protected, None).await
+    }
+
+    pub async fn consolidate_tv_locations(
+        &self,
+        protected: HashSet<String>,
+        parse: Option<super::tv_editions::ReleaseParser>,
+    ) -> Result<usize> {
         self.with_conn(move |conn| {
             let mut tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -52,12 +60,15 @@ impl Database {
                 if protected.contains(&old) || protected.contains(&owner) {
                     continue;
                 }
-                if eligible(&tx, &old, &owner).map_err(db_err)? {
+                if eligible(&tx, &old, &owner, false).map_err(db_err)? {
                     combine(&tx, &old, &owner).map_err(db_err)?;
                     count += 1;
                 }
             }
             count += retire_empty_scan_rows(&mut tx, &protected).map_err(db_err)?;
+            if let Some(parse) = parse {
+                count += super::tv_editions::collect(&tx, &protected, parse).map_err(db_err)?;
+            }
             tx.commit().map_err(db_err)?;
             Ok(count)
         })
@@ -131,7 +142,7 @@ fn retire_empty_scan_rows(
     Ok(count)
 }
 
-fn safe_path(root: &Path) -> bool {
+pub(super) fn safe_path(root: &Path) -> bool {
     root.is_absolute()
         && root.parent().is_some()
         && !root.components().any(|c| matches!(c, Component::ParentDir))
@@ -139,7 +150,12 @@ fn safe_path(root: &Path) -> bool {
         && movie_owner::current().is_ok_and(|o| o.is_none_or(|o| !o.overlaps(root)))
 }
 
-fn eligible(c: &Connection, old: &str, owner: &str) -> rusqlite::Result<bool> {
+pub(super) fn eligible(
+    c: &Connection,
+    old: &str,
+    owner: &str,
+    single_file: bool,
+) -> rusqlite::Result<bool> {
     let (from, to): (String, String) = c.query_row(
         "SELECT a.root_path,b.root_path FROM catalog_items a,catalog_items b
         WHERE a.id=?1 AND b.id=?2 AND a.kind='tv' AND b.kind='tv'",
@@ -231,14 +247,14 @@ fn eligible(c: &Connection, old: &str, owner: &str) -> rusqlite::Result<bool> {
     let mut paths = c.prepare_cached("SELECT path FROM media_files WHERE catalog_item_id=?1")?;
     for p in paths.query_map([old], |r| r.get::<_, String>(0))? {
         let p = PathBuf::from(p?);
-        if !p.starts_with(root) || p == root || !safe_path(&p) {
+        if !p.starts_with(root) || (!single_file && p == root) || !safe_path(&p) {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-fn combine(c: &Connection, old: &str, owner: &str) -> rusqlite::Result<()> {
+pub(super) fn combine(c: &Connection, old: &str, owner: &str) -> rusqlite::Result<()> {
     let now = chrono::Utc::now().to_rfc3339();
     // Snapshot source metadata and old mappings so conflicts are reviewable. The
     // durable ID-to-location mapping is independent of editable item metadata.

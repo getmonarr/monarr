@@ -1863,6 +1863,7 @@ impl MediaManager {
                            AND monitored = 1
                            AND COALESCE(json_extract(metadata_json, '$.metadata_refreshed_at'), '') < ?1
                            AND COALESCE(json_extract(metadata_json, '$.episode_tvdb_conflict_at'), '') < ?1
+                           AND (external_id IS NOT NULL OR json_extract(metadata_json,'$.local_release_title') IS NULL)
                          ORDER BY
                            CASE WHEN COALESCE(json_extract(metadata_json, '$.series_status'), 'continuing') = 'continuing' THEN 0 ELSE 1 END ASC,
                            COALESCE(json_extract(metadata_json, '$.metadata_refreshed_at'), '') ASC,
@@ -2122,6 +2123,11 @@ impl MediaManager {
 
     #[cfg(feature = "tv")]
     pub(crate) async fn refresh_single_tv_show_tvmaze(&self, item: &CatalogItem) -> Result<usize> {
+        if item.external_id.is_none() && item.metadata_json["local_release_title"].is_string() {
+            return Err(MonarrError::Policy(
+                "Link this local release to a series ID before refreshing episodes.".into(),
+            ));
+        }
         let ext_ids = self.db.list_external_ids(&item.id).await?;
         self.check_episode_tvdb_ids(item, &ext_ids).await?;
         let (tmdb_id, tvdb_id, mut tvmaze_id, imdb) =
