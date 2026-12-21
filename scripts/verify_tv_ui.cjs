@@ -1058,10 +1058,10 @@ async function verifyTvPlayback({
   createExclusiveVttBesideMp4(realRoot, filePath);
 
   setStage('playback_open');
-  await drawer.getByRole('button', { name: 'Files & Rename' }).click();
+  await drawer.getByRole('tab', { name: 'Files', exact: true }).click();
   const playBtn = drawer.locator('button[data-play][data-file]', { hasText: 'Play' });
   await playBtn.waitFor({ state: 'visible' });
-  assert.equal(await playBtn.count(), 1, 'expected single Play button in Files & Rename tab');
+  assert.equal(await playBtn.count(), 1, 'expected single Play button in Files tab');
 
   const playerJsRespPromise = observePendingPromise(
     page.waitForResponse(resp => isPlayerAssetUrl(resp.url(), base))
@@ -1544,21 +1544,23 @@ async function runTvPilot() {
       const epProvResp = await epProvReload;
       assert.equal(epProvResp.status(), 200, 'drawer provenance reload after episode create failed');
 
-      const epRow = drawer.locator('tr', { hasText: 'S01E01' });
+      const epRow = drawer.locator('.episode-row', { hasText: 'S01E01' });
       await epRow.waitFor({ state: 'visible' });
       await epRow.getByText('Missing').waitFor({ state: 'visible' });
-      await epRow.getByRole('button', { name: 'Unmonitor' }).waitFor({ state: 'visible' });
+      await epRow.locator('.episode-summary[aria-expanded="false"]').click();
+      await epRow.getByRole('button', { name: 'Unmonitor S01E01', exact: true }).waitFor({ state: 'visible' });
     }
 
     setStage('interactive_search');
     const isearchReqPromise = waitLibraryRequest(page, base, 'api_library_interactive_search', 'POST');
     const isearchPost = safeWaitLibraryResponse('api_library_interactive_search', 'POST');
     await drawer.getByRole('button', { name: 'Interactive Search' }).click();
+    const isearchModal = page.locator('.modal-card[role="dialog"]', { hasText: 'Interactive Search' });
+    await isearchModal.getByRole('button', { name: 'Search', exact: true }).click();
     const isearchReq = await isearchReqPromise;
     validateInteractiveSearchRequest(isearchReq, token, { movie: movieMode });
     const isearchResp = await isearchPost;
     assert.equal(isearchResp.status(), 200, 'POST interactive-search failed');
-    const isearchModal = page.locator('.modal-card[role="dialog"]', { hasText: 'Interactive Search' });
     await isearchModal.waitFor({ state: 'visible' });
 
     setStage('review_approved_release');
@@ -1622,7 +1624,7 @@ async function runTvPilot() {
     await drawer.waitFor({ state: 'visible' });
     await drawer.getByRole('heading', { name: targetTitle }).waitFor({ state: 'visible' });
     if (!movieMode) {
-      await drawer.locator('tr', { hasText: 'S01E01' }).waitFor({ state: 'visible' });
+      await drawer.locator('.episode-row', { hasText: 'S01E01' }).waitFor({ state: 'visible' });
     }
 
     if (playbackOptIn) {

@@ -17,6 +17,7 @@ use wasm_bindgen_futures::spawn_local;
 mod artwork;
 mod captions;
 mod catalog_entry;
+mod channels;
 mod episodes;
 mod interactive_search;
 mod removal;
@@ -42,7 +43,7 @@ fn drawer_shell(on_close: Box<dyn Fn()>, kids: Vec<AnyView>) -> AnyView {
     view! {
         <div class="drawer-backdrop" on:click=move |_| on_close()>
             <aside
-                class="drawer-panel wide"
+                class="drawer-panel wide title-drawer"
                 aria-label="Title details"
                 role="dialog"
                 aria-modal="true"
@@ -947,9 +948,17 @@ fn format_node_label(item_kind: &str, node: &Value) -> String {
     }
 }
 
+fn video_kind(kind: &str) -> Option<&'static str> {
+    match kind {
+        "tv" | "series" | "show" | "shows" => Some("tv"),
+        "movie" | "movies" | "film" | "films" => Some("movie"),
+        _ => None,
+    }
+}
+
 fn node_card_title(item_kind: &str) -> String {
     match item_kind.trim().to_ascii_lowercase().as_str() {
-        "movie" => "Overview".to_string(),
+        "movie" | "movies" | "film" | "films" => "Overview".to_string(),
         "tv" | "series" | "show" | "shows" => "Seasons & Episodes".to_string(),
         "music" => "Albums & Tracks".to_string(),
         "book" => "Works & Editions".to_string(),
@@ -994,7 +1003,7 @@ fn node_status_badge(node: &Value, covered_by_coverage: bool) -> (&'static str, 
 fn drawer_scroll() -> Option<web_sys::Element> {
     crate::api::window()
         .document()?
-        .query_selector(".drawer-panel .drawer-body")
+        .query_selector(".title-drawer .drawer-body")
         .ok()?
 }
 
@@ -1016,7 +1025,11 @@ fn drawer_item(data: &Value) -> Value {
 
 // Catalog coverage, file inventory and transfer state describe different things.
 // A partial season may already be playable while another episode is on hold.
-fn title_availability(data: &Value, nodes: &[Value], files: usize) -> String {
+fn title_availability(
+    data: &Value,
+    nodes: &[Value],
+    files: usize,
+) -> (String, Option<(usize, usize)>) {
     let item = &data["item"];
     if let Some(matched) = data["youtube_automation"]["matched"].as_u64() {
         let total = nodes
@@ -1024,36 +1037,45 @@ fn title_availability(data: &Value, nodes: &[Value], files: usize) -> String {
             .filter(|n| s_field(n, &["node_kind"]) == "episode")
             .count();
         if total > 0 {
-            return format!("{matched} of {total} episodes available");
+            return (
+                format!("{matched} of {total} episodes available"),
+                Some((matched as usize, total)),
+            );
         }
     }
-    if let Some(coverage) = data.get("coverage") {
-        let have = arr_field(coverage, &["covered"]).len();
-        let total = have + arr_field(coverage, &["missing"]).len();
-        if total > 0 {
-            return format!("{have} of {total} entries available");
-        }
+    let covered = arr_field(&data["coverage"], &["covered"]);
+    let total = covered.len() + arr_field(&data["coverage"], &["missing"]).len();
+    if total > 0 {
+        let have = covered.len();
+        return (
+            format!("{have} of {total} entries available"),
+            Some((have, total)),
+        );
     }
     let mut total = 0;
     let mut have = 0;
     for node in nodes {
         if s_field(node, &["node_kind"]) == "episode" {
             total += 1;
-            if node_status_badge(node, false).1 == "Available" {
+            if episodes::available(node, false) {
                 have += 1;
             }
         }
     }
     if total > 0 {
-        return format!("{have} of {total} episodes available");
+        return (
+            format!("{have} of {total} episodes available"),
+            Some((have, total)),
+        );
     }
-    match s_field(item, &["status"]) {
+    let label = match s_field(item, &["status"]) {
         "available" => "Available".into(),
         "partial" | "partially_available" => "Partially available".into(),
         _ if files == 0 => "No linked files".into(),
         _ if files == 1 => "1 linked file".into(),
         _ => format!("{files} linked files"),
-    }
+    };
+    (label, None)
 }
 
 fn title_next_step(
@@ -1118,7 +1140,7 @@ fn drawer_separates_episode_coverage_from_active_holds() {
     });
     let summary = parse_provenance_summary(&data, None, false);
     assert_eq!(
-        title_availability(&data, arr_field(&data, &["nodes"]), 1),
+        title_availability(&data, arr_field(&data, &["nodes"]), 1).0,
         "1 of 2 episodes available"
     );
     assert_eq!(
@@ -1144,7 +1166,8 @@ fn detail_drawer(app: AppState) -> AnyView {
     let tag_data = dom::sig_null();
     let request_epoch = RwSignal::new(0u64);
     let loading = dom::sig_bool(false);
-    let node_mon_busy = dom::sig_opt_str();
+    let episode_panel = episodes::PanelState::default();
+    let can_play = Memo::new(move |_| app.module_active("media-server"));
     let active_tab = dom::sig_str("overview");
     let mon_edit = dom::sig_bool(true);
     let prof_edit = dom::sig_str("default");
@@ -1159,6 +1182,7 @@ fn detail_drawer(app: AppState) -> AnyView {
             if changed {
                 active_tab.set(target.initial_tab.clone());
                 title_lookup.set_value(None);
+                episode_panel.clear();
                 current_id.set(target.item_id.clone());
                 tag_data.set(Value::Null);
                 art_kind.set("poster".into());
@@ -1178,7 +1202,6 @@ fn detail_drawer(app: AppState) -> AnyView {
             }
             if changed {
                 prov_err.set(String::new());
-                node_mon_busy.set(None);
             }
             let id = target.item_id.clone();
             spawn_req_res(
@@ -1216,6 +1239,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                                     bucket_edit.try_set(s_field(item, &["bucket_id"]).to_string());
                             }
                             let item_kind = s_field(&v["item"], &["kind"]);
+                            let item_kind = video_kind(item_kind).unwrap_or(item_kind);
                             let field = if item_kind == "movie" {
                                 "movie_tags"
                             } else {
@@ -1334,7 +1358,8 @@ fn detail_drawer(app: AppState) -> AnyView {
                 } else {
                     title
                 };
-                let kind = s_field(&item, &["kind"]).to_string();
+                let kind = s_field(&item, &["kind"]);
+                let kind = video_kind(kind).unwrap_or(kind).to_owned();
                 let year = i_field(&item, &["year"]);
                 let poster = item_poster_url(&item);
                 let fanart = item_fanart_url(&item);
@@ -1354,7 +1379,11 @@ fn detail_drawer(app: AppState) -> AnyView {
                 let ext_ids = arr_field(&data, &["external_ids"]).to_vec();
                 let official_channels = StoredValue::new(data["official_youtube_channels"].clone());
                 let automation = StoredValue::new(data["youtube_automation"].clone());
-                let nodes = arr_field(&data, &["nodes"]).to_vec();
+                // A video root represents the title already shown in the header.
+                let mut nodes = arr_field(&data, &["nodes"]).to_vec();
+                if video_kind(&kind).is_some() {
+                    nodes.retain(|node| s_field(node, &["node_kind"]) != "root");
+                }
                 let grabs = arr_field(&data, &["grab_history"]).to_vec();
                 let raw_transfers = data
                     .get("transfers")
@@ -1404,69 +1433,84 @@ fn detail_drawer(app: AppState) -> AnyView {
                 let youtube_target = YouTubeTarget::for_item(&kind, false);
                 let is_series = youtube_target == YouTubeTarget::Series;
                 let youtube_series = is_series && prefer_youtube;
-                let id_for_del = item_id.clone();
-                let title_for_del = display_title.clone();
+                let title_for_del = StoredValue::new(display_title.clone());
                 let id_for_art = StoredValue::new(item_id.clone());
                 let id_for_save = StoredValue::new(item_id.clone());
                 let ext_ids_sv = StoredValue::new(ext_ids.clone());
 
+                let mut identity = vec![
+                    h2_cls("item-title", vec![dom::sensitive(display_title.clone())]),
+                    dom::el(
+                        "item-meta",
+                        vec![
+                            dom::span_t("card-sub", year_label),
+                            dom::span_kids(
+                                "item-watch",
+                                vec![
+                                    dom::icon(
+                                        if monitored {
+                                            IconKind::Eye
+                                        } else {
+                                            IconKind::EyeOff
+                                        },
+                                        15,
+                                    ),
+                                    dom::text(watching),
+                                ],
+                            ),
+                        ],
+                    ),
+                ];
+                if !item.is_null() {
+                    let (label, progress) = title_availability(&data, &nodes, raw_files.len());
+                    let mut summary = vec![dom::strong_t(label)];
+                    if let Some((have, total)) = progress {
+                        // The adjacent text is the accessible equivalent of the bar.
+                        summary.push(
+                            view! {
+                                <progress aria-hidden="true" class:complete=have==total
+                                    value=have.to_string() max=total.to_string()></progress>
+                            }
+                            .into_any(),
+                        );
+                    }
+                    identity.push(dom::el("item-availability", summary));
+                }
                 let head = k::div(
                     "drawer-head item-head",
                     vec![
                         if poster.is_empty() {
                             sk::empty()
                         } else {
-                            img_el("item-thumb sensitive-text", poster, display_title.clone())
+                            img_el("item-thumb sensitive-text", poster, String::new())
                         },
-                        dom::el(
-                            "mw-0",
+                        dom::el("item-identity", identity),
+                        dom::btn_kids(
+                            "btn primary item-search",
+                            "Interactive Search".into(),
+                            "Interactive Search".into(),
+                            Box::new(move || {
+                                app.isearch_target.set(Some(ISearchTarget {
+                                    prefer_youtube,
+                                    youtube_target,
+                                    special_episode: false,
+                                    item_id: id_for_search.clone(),
+                                    title: title_for_search.clone(),
+                                    query: title_for_search.clone(),
+                                    node_id: None,
+                                }));
+                            }),
                             vec![
-                                h2_cls("fs-17", vec![dom::sensitive(display_title.clone())]),
-                                k::div_text(
-                                    "card-sub",
-                                    crate::api::sbuf!(year_label, " · ", watching),
-                                ),
+                                dom::icon(IconKind::Search, 17),
+                                dom::span_t("", "Interactive Search".into()),
                             ],
                         ),
-                        k::div(
-                            "flex wrap",
-                            vec![
-                                dom::btn_icon(
-                                    "btn sm primary",
-                                    IconKind::Search,
-                                    14,
-                                    "Interactive Search",
-                                    move || {
-                                        app.isearch_target.set(Some(ISearchTarget {
-                                            prefer_youtube,
-                                            youtube_target,
-                                            special_episode: false,
-                                            item_id: id_for_search.clone(),
-                                            title: title_for_search.clone(),
-                                            query: title_for_search.clone(),
-                                            node_id: None,
-                                        }));
-                                    },
-                                ),
-                                dom::btn_icon_dis(
-                                    del_cls,
-                                    IconKind::Trash,
-                                    14,
-                                    Box::new(move || del_label.to_string()),
-                                    Box::new(move || is_loading),
-                                    Box::new(move || {
-                                        app.delete_target.set(Some(crate::state::DeleteTarget {
-                                            ids: vec![id_for_del.clone()],
-                                            label: title_for_del.clone(),
-                                        }));
-                                    }),
-                                ),
-                                k::btn(
-                                    "btn sm",
-                                    "Close",
-                                    Box::new(move || app.detail_target.set(None)),
-                                ),
-                            ],
+                        dom::btn_kids(
+                            "btn ghost item-close",
+                            "Close".into(),
+                            "Close".into(),
+                            Box::new(move || app.detail_target.set(None)),
+                            vec![dom::icon(IconKind::Close, 20)],
                         ),
                     ],
                 );
@@ -1505,7 +1549,12 @@ fn detail_drawer(app: AppState) -> AnyView {
                 };
 
                 let select_tab = move |tab: &'static str| {
-                    active_tab.set(tab.to_string());
+                    if active_tab.get_untracked() != tab {
+                        if let Some(scroll) = drawer_scroll() {
+                            scroll.set_scroll_top(0);
+                        }
+                        active_tab.set(tab.to_string());
+                    }
                     if tab == "files" && rename_out.get_untracked().is_null() {
                         fetch_rename();
                     }
@@ -1521,10 +1570,17 @@ fn detail_drawer(app: AppState) -> AnyView {
                 .into_iter()
                 .map(|(t, label)| {
                     let label = label.to_string();
+                    let caption = if label == "Seasons & Episodes" {
+                        view! {<span><span class="tab-prefix">"Seasons & "</span>"Episodes"</span>}
+                            .into_any()
+                    } else {
+                        dom::text_s(label.clone())
+                    };
                     view! {
                         <button
                             type="button"
                             role="tab"
+                            aria-label=label
                             aria-selected=move || (active_tab.get() == t).to_string()
                             class=move || {
                                 if active_tab.get() == t {
@@ -1534,7 +1590,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                                 }
                             }
                             on:click=move |_| select_tab(t)
-                        >{label}</button>
+                        >{caption}</button>
                     }
                     .into_any()
                 })
@@ -1555,7 +1611,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                                         "subnav-tab"
                                     }
                                 }
-                                on:click=move |_| active_tab.set("subtitles".to_string())
+                                on:click=move |_| select_tab("subtitles")
                             >"Subtitles"</button>
                         }
                         .into_any()
@@ -1603,10 +1659,11 @@ fn detail_drawer(app: AppState) -> AnyView {
                     .iter()
                     .filter_map(|v| v.as_str().map(ToOwned::to_owned))
                     .collect();
-                let availability =
-                    StoredValue::new(title_availability(&data, &nodes, raw_files.len()));
                 let (stage, action, destination) = title_next_step(&summary, &item);
                 let show_status = !item.is_null();
+                let movie = video_kind(&kind) == Some("movie");
+                let has_source = data["youtube_automation"].is_object()
+                    || !arr_field(&data, &["official_youtube_channels"]).is_empty();
                 let nodes_sv = StoredValue::new(nodes);
                 let covered_sv = StoredValue::new(covered_ids);
                 let item_id_sv = StoredValue::new(item_id);
@@ -1624,35 +1681,58 @@ fn detail_drawer(app: AppState) -> AnyView {
                         let iid = item_id_sv.get_value();
                         let item_kind = kind_sv.get_value().to_ascii_lowercase();
                         let mut pane_kids = vec![];
+                        let source = || {
+                            channels::panel(
+                                app,
+                                &iid,
+                                &official_channels.get_value(),
+                                &automation.get_value(),
+                                is_series,
+                            )
+                        };
+                        let mut file_action = None;
                         if show_status {
-                            pane_kids.push(
-                                ext_ids_sv.with_value(|ids| {
-                                    title_info::panel(item_sv, ids, title_lookup)
-                                }),
-                            );
-                            let mut status = vec![dom::strong_t(availability.get_value())];
+                            let mut status = Vec::new();
                             if !stage.is_empty() && (!youtube_series || !destination.is_empty()) {
-                                status.push(dom::span_t("field-hint", stage.into()));
+                                status.push(dom::icon(
+                                    match destination {
+                                        "transfers" => IconKind::Pipeline,
+                                        "files" => IconKind::Shield,
+                                        _ => IconKind::Info,
+                                    },
+                                    17,
+                                ));
+                                status.push(dom::span_t("", stage.into()));
                             }
                             if !destination.is_empty() {
-                                status.push(dom::btn("btn sm", action, move || {
+                                let button = dom::btn("btn sm ghost", action, move || {
                                     select_tab(destination)
-                                }));
+                                });
+                                if movie && destination == "files" && stage.is_empty() {
+                                    file_action = Some(button);
+                                } else {
+                                    status.push(button);
+                                }
                             }
-                            pane_kids.push(dom::el("item-lifecycle", status));
+                            let info = ext_ids_sv
+                                .with_value(|ids| title_info::panel(item_sv, ids, title_lookup));
+                            if destination == "transfers" {
+                                pane_kids.push(dom::el("item-lifecycle activity", status));
+                                pane_kids.push(info);
+                            } else {
+                                pane_kids.push(info);
+                                if !status.is_empty() {
+                                    pane_kids.push(dom::el("item-lifecycle", status));
+                                }
+                            }
                         }
-                        if is_series {
-                            let status = automation.get_value();
-                            if official_channels.with_value(Value::is_array) {
-                                pane_kids.push(official_channels_panel(
-                                    app,
-                                    &iid,
-                                    official_channels.get_value(),
-                                    Some(&status),
-                                ));
-                            } else if status.is_object() {
-                                pane_kids.push(youtube_activity(&status));
-                            }
+                        if has_source {
+                            pane_kids.push(source());
+                        }
+                        if movie {
+                            pane_kids.push(files_sv.with_value(|files| {
+                                title_info::movie_files(can_play.get(), files, file_action)
+                            }));
                         }
                         if !ns.is_empty() {
                             pane_kids.push(files_sv.with_value(|files| {
@@ -1662,25 +1742,23 @@ fn detail_drawer(app: AppState) -> AnyView {
                                     &ns,
                                     files,
                                     &cov,
-                                    node_mon_busy,
-                                    pending_links,
+                                    episodes::List {
+                                        panel: episode_panel,
+                                        can_play: can_play.get(),
+                                        links: pending_links,
+                                    },
                                 )
                             }));
-                        } else if show_status && item_kind != "movie" {
+                        } else if show_status && !movie {
                             pane_kids.push(k::div_text(
                                 "field-hint",
                                 "No entries recorded for this title.".into(),
                             ));
                         }
-                        pane_kids.push(episodes::matches_panel(app, &ext_ids_sv.get_value()));
-                        if !is_series && official_channels.with_value(Value::is_array) {
-                            pane_kids.push(official_channels_panel(
-                                app,
-                                &iid,
-                                official_channels.get_value(),
-                                None,
-                            ));
+                        if !has_source {
+                            pane_kids.push(source());
                         }
+                        pane_kids.push(episodes::matches_panel(app, &ext_ids_sv.get_value()));
                         if !catalog_entry::child_node_kinds_for_item(&item_kind).is_empty() {
                             pane_kids.push(catalog_entry::native_node_add_disclosure(
                                 app, iid, item_kind, ns,
@@ -2099,6 +2177,19 @@ fn detail_drawer(app: AppState) -> AnyView {
                                     )],
                                 ),
                                 tags,
+                                dom::el("item-removal", vec![
+                                    dom::div_t("field-hint", if del_protected {
+                                        "Review untracking options. File deletion is blocked."
+                                    } else {
+                                        "Review the files and protection checks before removing this title."
+                                    }.into()),
+                                    dom::btn_icon(del_cls, IconKind::Trash, 15, del_label, move || {
+                                        app.delete_target.set(Some(crate::state::DeleteTarget {
+                                            ids: vec![id_for_save.get_value()],
+                                            label: title_for_del.get_value(),
+                                        }));
+                                    }),
+                                ]),
                             ],
                         )
                     }),
@@ -3119,44 +3210,6 @@ fn valid_channel_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
-fn youtube_activity(status: &Value) -> AnyView {
-    let (tone, label) = match s_field(status, &["state"]) {
-        "matching" => ("info", "Checking local files"),
-        "needs_channel" => ("warn", "Channel required"),
-        "paused" => ("warn", "Paused"),
-        "ready" => ("ok", "Ready"),
-        "searching" => ("info", "Searching"),
-        "downloading" => ("accent", "Downloading"),
-        "waiting" => ("info", "Waiting"),
-        "error" => ("danger", "Download issue"),
-        "current" => ("ok", "Up to date"),
-        _ => ("info", "Status unavailable"),
-    };
-    let mut rows = vec![k::div(
-        "flex wrap",
-        vec![
-            dom::strong_t("Automatic YouTube downloads".into()),
-            dom::status_badge(tone, label.into()),
-        ],
-    )];
-    let message = s_field(status, &["message"]);
-    if !message.is_empty() {
-        rows.push(dom::div_t("field-hint sensitive-text", message.into()));
-    }
-    let unmatched = i_field(status, &["unmatched_files"]);
-    if unmatched > 0 {
-        rows.push(dom::div_t(
-            "field-hint",
-            if unmatched == 1 {
-                "1 local video has no episode match.".into()
-            } else {
-                format!("{unmatched} local videos have no episode match.")
-            },
-        ));
-    }
-    div_role("stack g-4", "status", rows)
-}
-
 fn channel_input_id(input: &str) -> Option<&str> {
     let input = input.trim();
     let id = input
@@ -3165,125 +3218,6 @@ fn channel_input_id(input: &str) -> Option<&str> {
         .map(|s| s.trim_end_matches('/'))
         .unwrap_or(input);
     valid_channel_id(id).then_some(id)
-}
-
-fn official_channels_panel(
-    app: AppState,
-    item_id: &str,
-    channels: Value,
-    series: Option<&Value>,
-) -> AnyView {
-    let input = dom::sig_str("");
-    let busy = dom::sig_bool(false);
-    let path = crate::api::fmt_wrap("/api/v1/library/", &url_encode(item_id), "/external-ids");
-    let mut rows = vec![dom::div_t(
-        "field-hint",
-        if series.is_some() {
-            "Linking makes YouTube the source for this series. With automation enabled, Monarr checks local files first, then downloads missing and newly released monitored episodes only from linked channels. Use a channel confirmed by the creator."
-        } else {
-            "Only link channel IDs confirmed by the creator. YouTube searches and downloads for this title are limited to these channels."
-        }.into(),
-    )];
-    let mut linked = Vec::new();
-    for id in channels
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
-        if valid_channel_id(id) {
-            linked.push(id.to_owned());
-            rows.push(k::div(
-                "flex wrap",
-                vec![
-                    k::span("mono sensitive-text brk-word", id.to_string()),
-                    dom::ext_link(
-                        "btn xs",
-                        format!("https://www.youtube.com/channel/{id}"),
-                        "View channel",
-                    ),
-                ],
-            ));
-        }
-    }
-    let count = linked.len();
-    let linked = StoredValue::new(linked);
-    let valid = move || {
-        input.with(|s| {
-            channel_input_id(s)
-                .is_some_and(|id| linked.with_value(|ids| ids.iter().all(|v| v != id)))
-        })
-    };
-    rows.push(k::div(
-        "flex wrap g-8",
-        vec![
-            dom::input_aria(
-                "text",
-                "f-240 sensitive-text",
-                "Channel ID (UC…) or /channel/ URL",
-                "Official YouTube channel ID or URL",
-                input,
-                None,
-            ),
-            dom::btn_busy_dis(
-                "btn sm",
-                "Link channel",
-                "Linking…",
-                Box::new(move || busy.get()),
-                Box::new(move || busy.get() || !valid()),
-                Box::new(move || {
-                    let value = input.get_untracked();
-                    let Some(id) = channel_input_id(&value) else {
-                        return;
-                    };
-                    spawn_req_cb(
-                        app,
-                        "POST",
-                        path.clone(),
-                        Some(json!({"scheme": "youtube_channel", "value": id})),
-                        Some(busy),
-                        "Could not link channel",
-                        Box::new(move |_| {
-                            app.toast("ok", "Official channel linked");
-                            app.trigger_refresh();
-                        }),
-                    );
-                }),
-            ),
-        ],
-    ));
-    rows.push(dom::dyn_v(move || {
-        if input.with(|s| s.trim().is_empty()) || valid() {
-            return sk::empty();
-        }
-        let message = if input.with(|s| channel_input_id(s).is_some()) {
-            "This channel is already linked."
-        } else {
-            "Use the 24-character ID starting with UC or the full youtube.com/channel/ URL."
-        };
-        div_role("field-hint", "status", vec![dom::text(message)])
-    }));
-    let expanded = series.is_some_and(Value::is_object) && count == 0;
-    let summary = if series.is_some() && count == 0 {
-        "Link an official YouTube channel".to_owned()
-    } else if series.is_some() {
-        format!("Official YouTube channels ({count})")
-    } else {
-        "Official YouTube channels".to_owned()
-    };
-    let details = view! {
-        <details class="item-matches" open=expanded>
-            <summary>{summary}</summary>
-            <div class="stack">{rows}</div>
-        </details>
-    }
-    .into_any();
-    let mut content = Vec::new();
-    if let Some(status) = series.filter(|s| s.is_object()) {
-        content.push(youtube_activity(status));
-    }
-    content.push(details);
-    k::div("card stack item-youtube", content)
 }
 
 fn confirm_channel_grab(app: AppState, channel_id: &str, name: &str) {
@@ -5246,7 +5180,7 @@ mod interactive_search_tests {
         ];
         assert_eq!(
             title_availability(&data, &nodes, 7),
-            "1 of 2 episodes available"
+            ("1 of 2 episodes available".into(), Some((1, 2)))
         );
     }
     #[test]
