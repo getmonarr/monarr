@@ -78,6 +78,20 @@ pub struct ParsedEpisodeInfo {
     pub release_type: ReleaseType,
 }
 
+impl ParsedEpisodeInfo {
+    /// Text following the same multi-episode token used to parse the episode numbers.
+    /// This excludes the series prefix so it cannot be mistaken for a story title.
+    pub fn multi_episode_suffix(&self) -> Option<&str> {
+        if self.episode_numbers.len() < 2 || self.is_split_episode {
+            return None;
+        }
+        let token = re_multi_episode()
+            .find(&self.release_title)
+            .or_else(|| re_nxnn_multi().find(&self.release_title))?;
+        self.release_title.get(token.end()..)
+    }
+}
+
 /// Radarr-faithful parsed movie information mirroring `ParsedMovieInfo`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedMovieInfo {

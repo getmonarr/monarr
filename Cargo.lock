@@ -1763,6 +1763,7 @@ dependencies = [
  "monarr-core",
  "monarr-db",
  "monarr-kernel",
+ "monarr-scoring",
  "quick-xml",
  "reqwest",
  "ring",

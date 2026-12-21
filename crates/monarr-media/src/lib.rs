@@ -12,6 +12,8 @@ pub mod import_arr;
 pub mod metadata;
 mod movie_owner_import;
 mod music_automation;
+#[cfg(feature = "tv")]
+mod paired_tv;
 // Music and reading automation also persist delayed candidates.
 mod pending_releases;
 mod recovery;
@@ -273,6 +275,8 @@ pub struct MediaManager {
     boot_discovered: Arc<AtomicBool>,
     #[cfg(feature = "tv")]
     dated_tv_scan: Arc<tokio::sync::Mutex<Option<Instant>>>,
+    #[cfg(feature = "tv")]
+    paired_tv_scan: Arc<tokio::sync::Mutex<Option<Instant>>>,
     shared_runtime: Arc<tokio::sync::Mutex<MediaSharedRuntime>>,
     // Serialize completion, blocklist and recovery writes across event and polling paths.
     completion_lock: Arc<tokio::sync::Mutex<()>>,
@@ -427,6 +431,8 @@ impl MediaManager {
             boot_discovered: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "tv")]
             dated_tv_scan: Default::default(),
+            #[cfg(feature = "tv")]
+            paired_tv_scan: Default::default(),
             shared_runtime: Arc::new(tokio::sync::Mutex::new(MediaSharedRuntime::default())),
             completion_lock: Arc::new(tokio::sync::Mutex::new(())),
             transfer_visibility: Arc::new(tokio::sync::RwLock::new(())),

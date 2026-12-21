@@ -11706,6 +11706,17 @@ impl MediaManager {
         // merely because the scheduler saw the outage first.
         if !cfg.tv_automation_dry_run
             && self
+                .ensure_domain_mutation_allowed(MediaKind::Tv, "reconcile_paired_tv_files")
+                .is_ok()
+        {
+            match self.reconcile_paired_tv_files().await {
+                Ok(0) => {}
+                Ok(updated) => info!(updated, "Reconciled paired TV episode files"),
+                Err(err) => warn!(error = %err, "Paired TV file reconciliation failed"),
+            }
+        }
+        if !cfg.tv_automation_dry_run
+            && self
                 .ensure_domain_mutation_allowed(MediaKind::Tv, "reconcile_dated_tv_files")
                 .is_ok()
         {
@@ -11800,14 +11811,15 @@ impl MediaManager {
     }
 
     // A combined broadcast is safe only if the parsed release names exactly two
-    // adjacent episodes matching both resolved IDs, including the queried one.
-    fn explicit_recovery_pair(
+    // adjacent missing episodes matching the requested episode or season.
+    fn eligible_episode_pair(
         title: &str,
         ids: &[String],
         requested: &CatalogNode,
         nodes: &[CatalogNode],
+        missing: &HashSet<String>,
     ) -> bool {
-        if ids.len() != 2 || ids[0] == ids[1] || !ids.contains(&requested.id) {
+        if ids.len() != 2 || ids[0] == ids[1] || !ids.iter().all(|id| missing.contains(id)) {
             return false;
         }
         let parsed = parse_episode_title(title);
@@ -11818,6 +11830,12 @@ impl MediaManager {
             return false;
         };
         parsed.release_type == monarr_scoring::ReleaseType::MultiEpisode
+            && !parsed.is_split_episode
+            && match requested.node_kind {
+                CatalogNodeKind::Episode => ids.contains(&requested.id),
+                CatalogNodeKind::Season => requested.index_number == Some(*season),
+                _ => false,
+            }
             && a.abs_diff(*b) == 1
             && [a, b].iter().all(|number| {
                 nodes.iter().any(|n| {
@@ -11856,6 +11874,7 @@ impl MediaManager {
             profile: ArrQualityProfile,
             existing_by_node: HashMap<String, monarr_scoring::ExistingMediaSnapshot>,
             queue_by_node: HashMap<String, monarr_scoring::ExistingMediaSnapshot>,
+            missing: HashSet<String>,
             hunt_targets: Vec<TvHuntTarget>,
         }
 
@@ -11923,7 +11942,6 @@ impl MediaManager {
         } else {
             Vec::new()
         };
-        // Keep eligible pairs together even if one leg has already had a clean miss.
         let mut recovery_targets = HashMap::new();
         let mut prepared_items = Vec::new();
         for item in items.into_iter().filter(|i| {
@@ -12017,6 +12035,21 @@ impl MediaManager {
                         _ => None,
                     }
                 })
+                .collect();
+            // Keep the eligible set across pack grouping and priority passes.
+            // A release may satisfy a second gap even if it was last searched
+            // separately, but must never drag an upgrade or queued file along.
+            let missing = wanted
+                .iter()
+                .filter(|node| {
+                    node.node_kind == CatalogNodeKind::Episode
+                        && node.monitored
+                        && matches!(node.status, NodeStatus::Wanted | NodeStatus::Missing)
+                        && node.air_or_release_at.is_some_and(|air| air <= now)
+                        && !existing_by_node.contains_key(&node.id)
+                        && !queue_by_node.contains_key(&node.id)
+                })
+                .map(|node| node.id.clone())
                 .collect();
             let mut hunt_targets = Vec::new();
             if scope.is_none() {
@@ -12122,6 +12155,7 @@ impl MediaManager {
                 profile,
                 existing_by_node,
                 queue_by_node,
+                missing,
                 hunt_targets,
             });
         }
@@ -12457,26 +12491,28 @@ impl MediaManager {
                         &prep.queue_by_node,
                         false,
                     );
+                    // A series-page pair is a gap fill, even when found during
+                    // a season hunt whose targets also include quality upgrades.
+                    let needs_pair_check =
+                        |d: &monarr_arr::domains::sonarr::SonarrCandidateDecision| {
+                            d.target_node_ids.iter().any(|id| !node_ids.contains(id))
+                                || (d.target_node_ids.len() == 2
+                                    && d.candidate.extra.contains_key("btn_series_fallback")
+                                    && !parse_episode_title(&d.candidate.title).full_season)
+                        };
                     let best = decisions.iter().find(|d| {
                         d.decision.approved
                             && !d.decision.temporarily_rejected
                             && !d.target_node_ids.is_empty()
                             && !d.target_node_ids.iter().any(|id| submitted.contains(id))
-                            && (d.target_node_ids.iter().all(|id| node_ids.contains(id))
-                                || (recovery.is_some()
-                                    && d.target_node_ids.iter().all(|id| {
-                                        recovery_targets.get(id).is_some_and(|windows| {
-                                            windows
-                                                .iter()
-                                                .any(|w| w.indexer_id == d.candidate.indexer_id)
-                                        })
-                                    })
-                                    && Self::explicit_recovery_pair(
-                                        &d.candidate.title,
-                                        &d.target_node_ids,
-                                        target_node,
-                                        &prep.nodes,
-                                    )))
+                            && (!needs_pair_check(d)
+                                || Self::eligible_episode_pair(
+                                    &d.candidate.title,
+                                    &d.target_node_ids,
+                                    target_node,
+                                    &prep.nodes,
+                                    &prep.missing,
+                                ))
                     });
                     if recovery.is_some() {
                         let mut reasons = BTreeMap::new();
@@ -12509,12 +12545,13 @@ impl MediaManager {
                             {
                                 continue;
                             }
-                            if recovery.is_some() {
+                            if recovery.is_some() || needs_pair_check(best) {
                                 let fresh = self.db.list_catalog_nodes(&prep.item.id).await?;
                                 if !best.target_node_ids.iter().all(|id| {
                                     fresh.iter().any(|n| {
                                         &n.id == id
                                             && n.monitored
+                                            && n.air_or_release_at.is_some_and(|at| at <= now)
                                             && matches!(
                                                 n.status,
                                                 NodeStatus::Wanted | NodeStatus::Missing
@@ -16875,7 +16912,18 @@ mod tests {
             "/",
             post(move |Json(req): Json<Value>| {
                 calls.lock().unwrap().push(req["params"][1].clone());
-                async move { Json(json!({"id":req["id"], "result":{"results":0}, "error":null})) }
+                async move {
+                    let result = if req["params"][1] == json!({"tvdb": 1002}) {
+                        json!({"results":1,"torrents":{"12":{
+                            "Series":"Studio's Example Series", "Category":"Episode",
+                            "ReleaseName":"Studios.Example.Series.S05E21E22.1080p.WEB-DL-GRP",
+                            "Size":1253752981, "Seeders":11
+                        }}})
+                    } else {
+                        json!({"results":0})
+                    };
+                    Json(json!({"id":req["id"], "result":result, "error":null}))
+                }
             }),
         );
         let server = tokio::spawn(async move {
@@ -17040,15 +17088,58 @@ mod tests {
             ("S04E23E24", false),
         ] {
             assert_eq!(
-                MediaManager::explicit_recovery_pair(
+                MediaManager::eligible_episode_pair(
                     &format!("Example.Series.{release}.720p.WEB-DL"),
                     &pair,
                     ep,
-                    &nodes
+                    &nodes,
+                    &HashSet::from(pair.clone())
                 ),
                 accept,
                 "{release}"
             );
+        }
+        assert!(!MediaManager::eligible_episode_pair(
+            "Example.Series.S05E23E24.720p.WEB-DL",
+            &pair,
+            ep,
+            &nodes,
+            &HashSet::from([ep.id.clone()]),
+        ));
+        // Ordinary (non-recovery) paired broadcasts must survive the provider,
+        // title check, profile scoring, and the same backlog scope check.
+        let paired = CatalogItem {
+            id: "paired".into(),
+            metadata_json: json!({"tvdb_id":1002,"runtime":12}),
+            ..item
+        };
+        db.upsert_catalog_item(&paired).await?;
+        mgr.sync_tv_episodes_from_tvmaze_array(&paired, &episodes)
+            .await?;
+        let nodes = db.list_catalog_nodes(&paired.id).await?;
+        let expected = ["paired:s05e21".to_owned(), "paired:s05e22".to_owned()];
+        for id in &expected {
+            clock.advance_secs(60);
+            let report = mgr
+                .backlog_search(
+                    &paired.id,
+                    InteractiveSearchRequest {
+                        node_id: Some(id.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            assert_eq!(report.total_results, 1, "{:?}", report.errors);
+            let row = &report.results[0];
+            assert!(row.approved, "{:?}", row.rejections);
+            assert_eq!(row.target_node_ids, expected);
+            assert!(MediaManager::eligible_episode_pair(
+                &row.candidate.title,
+                &row.target_node_ids,
+                nodes.iter().find(|n| n.id == *id).unwrap(),
+                &nodes,
+                &HashSet::from(expected.clone())
+            ));
         }
         server.abort();
         Ok(())

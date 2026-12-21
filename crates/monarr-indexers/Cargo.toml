@@ -18,6 +18,7 @@ hyper-util = { version = "0.1.21", features = ["client-legacy", "client-proxy", 
 monarr-core.workspace = true
 monarr-db.workspace = true
 monarr-kernel.workspace = true
+monarr-scoring.workspace = true
 quick-xml.workspace = true
 reqwest = { workspace = true, features = ["socks"] }
 serde.workspace = true
