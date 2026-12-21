@@ -4087,7 +4087,14 @@ impl YouTubeEngine {
                     .clone()
                     .unwrap_or_else(CancellationToken::new);
                 let timeout_secs = cfg.download_timeout_secs.max(60);
-                let native_res = if native_available {
+                // Native selection loses audioTrack identity. Never let a
+                // Russian edition take the highest bitrate or default dub.
+                let russian = wanted::russian_edition(&item);
+                let native_res = if russian {
+                    Err(MonarrError::Policy(
+                        "Russian audio selection requires the configured YouTube helper.".into(),
+                    ))
+                } else if native_available {
                     self.download_single_video_native(
                         &synth_video,
                         &spec,
@@ -4107,13 +4114,15 @@ impl YouTubeEngine {
                     Err(native_err) if !cancel.is_cancelled() => {
                         let (engine, yt_dlp, _) = self.probe_engine_and_binaries().await;
                         if let Some(helper) = authorized_external_fallback(&cfg, &engine, &yt_dlp) {
-                            warn!(
-                                video_id = %video_id,
-                                helper_bin = %helper.bin,
-                                helper_version = %helper.version,
-                                error = %native_err,
-                                "built-in wanted grab failed; retrying via authorized external fallback"
-                            );
+                            if !russian {
+                                warn!(
+                                    video_id = %video_id,
+                                    helper_bin = %helper.bin,
+                                    helper_version = %helper.version,
+                                    error = %native_err,
+                                    "built-in wanted grab failed; retrying via authorized external fallback"
+                                );
+                            }
                             clean_staging_media_preserving_cookies(&staging_dir, None).await;
                             let output_tpl = staging_dir
                                 .join("%(id)s.%(ext)s")
@@ -4146,6 +4155,9 @@ impl YouTubeEngine {
                                     true,
                                 )?;
                                 args.insert(0, "--ignore-config".into());
+                                if russian {
+                                    wanted::require_russian_audio(&mut args)?;
+                                }
                                 let result = self
                                     .run_yt_dlp_streaming(
                                         &helper.bin,
@@ -4157,6 +4169,14 @@ impl YouTubeEngine {
                                         cancel.clone(),
                                     )
                                     .await;
+                                if russian
+                                    && matches!(&result, Err(MonarrError::Network(message))
+                                    if message == "yt-dlp: The requested format is not available.")
+                                {
+                                    break Err(MonarrError::Policy(
+                                        "No Russian audio stream matched the selected video format.".into(),
+                                    ));
+                                }
                                 // yt-dlp requests captions before the media streams. If
                                 // only optional captions were throttled, try the same
                                 // video once without them. Never ignore media errors.
@@ -4379,6 +4399,18 @@ impl YouTubeEngine {
             return Err(MonarrError::Policy(
                 "wanted destination path escaped catalog item root_path".into(),
             ));
+        }
+
+        // Include pending receipts replayed after restart. Never publish or
+        // mark the episode available on the strength of selector text alone.
+        if wanted::russian_edition(&item) {
+            let ffmpeg = self.cfg.read().await.ffmpeg_bin.clone();
+            let media = if recovered_dest.is_some() && !tokio::fs::try_exists(src_file).await? {
+                &dest_path
+            } else {
+                src_file
+            };
+            wanted::verify_russian_audio(&ffmpeg, media).await?;
         }
 
         let durable_pub = publication::reserve_publication(

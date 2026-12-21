@@ -6,6 +6,84 @@
 use super::*;
 use monarr_core::CatalogNodeKind;
 
+pub(super) fn russian_edition(item: &CatalogItem) -> bool {
+    item.kind == MediaKind::Tv
+        && discovery::identity::split_locale(&item.title).1.as_deref() == Some("ru")
+}
+
+/// Preserve the existing quality and codec filters. Each alternative
+/// must end in an audio-only stream or a muxed stream. An arbitrary
+/// custom expression could bind the language filter to the wrong track.
+pub(super) fn require_russian_audio(args: &mut Vec<String>) -> Result<()> {
+    let unsupported = || {
+        MonarrError::Policy(
+            "Russian audio requires a supported video and audio format selector.".into(),
+        )
+    };
+    let index = args
+        .iter()
+        .position(|arg| arg == "-f")
+        .ok_or_else(unsupported)?
+        + 1;
+    let selector = args.get(index).ok_or_else(unsupported)?;
+    let supported = Regex::new(
+        r"^(?:(?:bestvideo|bv)(?:\[[^\[\]]+\])*\+(?:bestaudio|ba)|best|b)(?:\[[^\[\]]+\])*$",
+    )
+    .expect("valid audio selector pattern");
+    let mut choices = Vec::new();
+    for branch in selector.split('/') {
+        if !supported.is_match(branch) {
+            return Err(unsupported());
+        }
+        for lang in ["ru", "ru-RU", "rus", "ru-orig"] {
+            choices.push(format!("{branch}[language={lang}]"));
+        }
+    }
+    args[index] = choices.join("/");
+    // Have yt-dlp carry the selected format metadata into the output.
+    // Do not force a language tag onto bytes of unknown origin.
+    args.insert(0, "--embed-metadata".into());
+    Ok(())
+}
+
+fn russian_audio_only(probe: &Value) -> bool {
+    let Some(streams) = probe["streams"].as_array() else {
+        return false;
+    };
+    let mut audio = streams
+        .iter()
+        .filter(|stream| stream["codec_type"] == "audio");
+    let Some(track) = audio.next() else {
+        return false;
+    };
+    audio.next().is_none()
+        && track["tags"]["language"].as_str().is_some_and(|tag| {
+            ["ru", "ru-RU", "rus"]
+                .iter()
+                .any(|lang| tag.eq_ignore_ascii_case(lang))
+        })
+        && streams.iter().any(|stream| {
+            stream["codec_type"] == "video" && stream["disposition"]["attached_pic"] != 1
+        })
+}
+
+pub(super) async fn verify_russian_audio(ffmpeg: &str, path: &Path) -> Result<()> {
+    let bin = Path::new(ffmpeg).with_file_name("ffprobe");
+    let unavailable = || MonarrError::Policy("Could not verify Russian audio with ffprobe.".into());
+    let output = monarr_probe::ffprobe(&bin, path, monarr_probe::Profile::Metadata)
+        .await
+        .map_err(|_| unavailable())?;
+    if !output.status.success() {
+        return Err(unavailable());
+    }
+    if !russian_audio_only(&serde_json::from_slice(&output.stdout).map_err(|_| unavailable())?) {
+        return Err(MonarrError::Policy(
+            "The selected episode must have video and exactly one Russian audio track.".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Default, Clone)]
 pub(super) struct Claims(Arc<Mutex<HashSet<String>>>);
 
@@ -301,6 +379,59 @@ mod tests {
     use axum::{routing::post, Json, Router};
     use monarr_core::{ExternalIdRef, ExternalIdScheme};
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn russian_audio_has_no_unfiltered_selector_fallback() {
+        let cfg = FeedsDomainConfig::default();
+        let mut spec = presets::ResolvedDownloadSpec::resolve(&cfg, &[], None);
+        spec.container = "mp4".into();
+        spec.video_codec = "avc1".into();
+        spec.quality = "720p".into();
+        let mut args = presets::build_yt_dlp_args_from_spec(
+            &cfg,
+            &spec,
+            "/staging/%(id)s.%(ext)s",
+            "https://www.youtube.com/watch?v=verified001",
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        require_russian_audio(&mut args).unwrap();
+        let selector = &args[args.iter().position(|a| a == "-f").unwrap() + 1];
+        assert!(selector.contains("bestvideo[height<=720][vcodec^=avc1]+bestaudio"));
+        assert!(selector.contains("[language=ru-RU]"));
+        assert!(selector.contains("[language=ru]"));
+        assert!(selector
+            .split('/')
+            .all(|branch| ["ru", "ru-RU", "rus", "ru-orig"]
+                .iter()
+                .any(|lang| branch.ends_with(&format!("[language={lang}]")))));
+        assert!(args.iter().any(|a| a == "--embed-metadata"));
+        for custom in ["bv*+ba/b", "bestaudio/best", "137+140", "(bv+ba)/best"] {
+            assert!(require_russian_audio(&mut vec!["-f".into(), custom.into()]).is_err());
+        }
+    }
+
+    #[test]
+    fn russian_audio_checks_the_output_audio_track_not_subtitles_or_cover_art() {
+        let mut data = json!({"streams":[{"codec_type":"video"},
+            {"codec_type":"audio"},{"codec_type":"subtitle","tags":{"language":"rus"}}]});
+        assert!(!russian_audio_only(&data));
+        for tag in ["en", "eng", "und", "", "ru+en"] {
+            data["streams"][1]["tags"]["language"] = json!(tag);
+            assert!(!russian_audio_only(&data));
+        }
+        for tag in ["ru", "ru-RU", "rus"] {
+            data["streams"][1]["tags"]["language"] = json!(tag);
+            assert!(russian_audio_only(&data));
+        }
+        data["streams"][0]["disposition"]["attached_pic"] = json!(1);
+        assert!(!russian_audio_only(&data));
+        data["streams"][0]["disposition"]["attached_pic"] = json!(0);
+        data["streams"][2] = json!({"codec_type":"audio","tags":{"language":"eng"}});
+        assert!(!russian_audio_only(&data));
+    }
 
     #[test]
     fn helper_failures_distinguish_stream_limits_without_exposing_diagnostics() {

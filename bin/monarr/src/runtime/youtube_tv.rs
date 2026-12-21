@@ -78,7 +78,43 @@ fn title_agrees(episode: &str, upload: &str) -> bool {
         && !video.ends_with(" more")
 }
 
-fn upload_matches(series: &str, node: &CatalogNode, title: &str, date: &str) -> bool {
+fn episode_query(series: &str, episode: &str) -> String {
+    if MediaManager::russian_youtube_edition(series) {
+        // The directory's language tag isn't part of the series name.
+        format!("{} {episode}", series.trim_end_matches(" (RU)"))
+    } else if words(episode).contains(&words(series)) {
+        episode.to_owned()
+    } else {
+        format!("{series} {episode}")
+    }
+}
+
+enum ListedEpisode {
+    Standard,
+    Russian(u32),
+}
+
+fn listed_episode(series: &str, node: &CatalogNode, title: &str) -> Option<ListedEpisode> {
+    if MediaManager::russian_youtube_edition(series) {
+        return MediaManager::russian_youtube_episode(series, node, title)
+            .map(ListedEpisode::Russian);
+    }
+    (title_agrees(&node.title, title)
+        || MediaManager::branded_youtube_episode(series, &node.title, title))
+    .then_some(ListedEpisode::Standard)
+}
+
+fn upload_matches(
+    series: &str,
+    node: &CatalogNode,
+    listed: ListedEpisode,
+    title: &str,
+    date: &str,
+    seconds: u64,
+) -> bool {
+    if seconds == 0 {
+        return false;
+    }
     let (Some(air), Ok(upload)) = (
         node.air_or_release_at,
         chrono::NaiveDate::parse_from_str(date, "%Y%m%d"),
@@ -86,6 +122,20 @@ fn upload_matches(series: &str, node: &CatalogNode, title: &str, date: &str) -> 
         return false;
     };
     let days = (air.date_naive() - upload).num_days().abs();
+    if let ListedEpisode::Russian(number) = listed {
+        // Premiere uploads can include additional material. Bound it by the
+        // catalog runtime in minutes and exclude shorts and long collections.
+        let runtime = &node.domain_meta["runtime"];
+        let limit = if runtime.is_null() {
+            3600
+        } else {
+            let minutes = runtime.as_u64().unwrap_or_default().min(15);
+            (minutes * 4 * 60 + 30).min(3600)
+        };
+        return days == 0
+            && (181..=limit).contains(&seconds)
+            && MediaManager::russian_youtube_episode(series, node, title) == Some(number);
+    }
     // UTC and the catalog's local broadcast day can differ across midnight.
     if days <= 1 && MediaManager::branded_youtube_episode(series, &node.title, title) {
         return true;
@@ -626,11 +676,7 @@ impl MonarrRuntime {
         node: &CatalogNode,
         allowed: &[String],
     ) -> Result<bool> {
-        let query = if words(&node.title).contains(&words(&item.title)) {
-            node.title.clone()
-        } else {
-            format!("{} {}", item.title, node.title)
-        };
+        let query = episode_query(&item.title, &node.title);
         let results = self
             .youtube
             .search_youtube_candidates(item, &query, 10)
@@ -645,12 +691,12 @@ impl MonarrRuntime {
             ) else {
                 continue;
             };
-            if !allowed.iter().any(|c| c == channel)
-                || !(title_agrees(&node.title, title)
-                    || MediaManager::branded_youtube_episode(&item.title, &node.title, title))
-            {
+            if !allowed.iter().any(|c| c == channel) {
                 continue;
             }
+            let Some(listed) = listed_episode(&item.title, node, title) else {
+                continue;
+            };
             let (url, video) = validate_wanted_youtube_url(url)?;
             if r["video_id"] != video || !checked.insert(video.clone()) {
                 continue;
@@ -660,8 +706,7 @@ impl MonarrRuntime {
             }
             let (owner, actual, date, seconds) = self.youtube.episode_video_details(&video).await?;
             if owner != channel
-                || seconds == 0
-                || !upload_matches(&item.title, node, &actual, &date)
+                || !upload_matches(&item.title, node, listed, &actual, &date, seconds)
             {
                 continue;
             }
@@ -816,28 +861,100 @@ mod tests {
 
     #[test]
     fn upload_day_tolerance_requires_an_exact_distinctive_title() {
+        let matches = |node: &CatalogNode, title: &str, date: &str| {
+            upload_matches(
+                "Other Series",
+                node,
+                ListedEpisode::Standard,
+                title,
+                date,
+                420,
+            )
+        };
         let ep = episode("a", "How to drive a tractor", 0);
-        assert!(upload_matches("Other Series", &ep, &ep.title, "20231115"));
-        assert!(upload_matches(
-            "Other Series",
+        assert!(matches(&ep, &ep.title, "20231115"));
+        assert!(matches(
             &ep,
             "How to drive a tractor | Farm school",
             "20231114"
         ));
-        assert!(!upload_matches(
-            "Other Series",
+        assert!(!matches(
             &ep,
             "How to drive a tractor | Farm school",
             "20231115"
         ));
-        assert!(!upload_matches("Other Series", &ep, &ep.title, "20231116"));
-        assert!(!upload_matches("Other Series", &ep, &ep.title, ""));
-        assert!(!upload_matches(
-            "Other Series",
+        assert!(!matches(&ep, &ep.title, "20231116"));
+        assert!(!matches(&ep, &ep.title, ""));
+        assert!(!matches(
             &episode("b", "Penguins", 0),
             "Penguins",
             "20231115"
         ));
+    }
+
+    #[test]
+    fn russian_premieres_require_the_same_number_day_and_bounded_duration() {
+        let series = "Masha and the Bear (RU)";
+        let title = "Маша и Медведь 💥 НОВАЯ СЕРИЯ 2026💥 Городские джунгли 📦🤪🏙️ (Серия 172) Masha and the Bear";
+        let mut node = episode("a", "Городские джунгли", 0);
+        node.air_or_release_at = Some("2026-04-23T00:00:00Z".parse().unwrap());
+        node.domain_meta = json!({"runtime":7});
+        assert_eq!(
+            episode_query(series, &node.title),
+            "Masha and the Bear Городские джунгли"
+        );
+        let matches = |actual: &str, day: &str, duration| {
+            let listed = listed_episode(series, &node, title).unwrap();
+            upload_matches(series, &node, listed, actual, day, duration)
+        };
+        assert!(matches(&title.replace("172", "１７２"), "20260423", 839));
+        assert!(!matches(&title.replace("172", "173"), "20260423", 839));
+        assert!(!matches(title, "20260424", 839));
+        for seconds in [0, 180, 1800, 3900] {
+            assert!(!matches(title, "20260423", seconds));
+        }
+        node.domain_meta["absolute_episode_number"] = json!(172);
+        assert!(listed_episode(series, &node, title).is_some());
+        node.domain_meta["absolute_episode_number"] = json!(171);
+        assert!(listed_episode(series, &node, title).is_none());
+        node.domain_meta["absolute_episode_number"] = json!("unknown");
+        assert!(listed_episode(series, &node, title).is_none());
+        assert!(listed_episode("Masha and the Bear", &node, title).is_none());
+        assert_eq!(episode_query("Series (ES)", "Otro"), "Series (ES) Otro");
+    }
+
+    #[test]
+    fn russian_titles_do_not_fall_back_to_a_phrase_inside_a_compilation() {
+        let series = "Masha and the Bear (RU)";
+        let title = "Маша и Медведь 💥НОВАЯ СЕРИЯ 2026💥 Сказка о потерянном времени 🐻🕰️❌ (Серия 163) Masha and the Bear";
+        let mut node = episode("b", "Сказка о потерянном времени", 0);
+        node.air_or_release_at = Some("2026-01-15T00:00:00Z".parse().unwrap());
+        let listed = listed_episode(series, &node, title).unwrap();
+        assert!(upload_matches(
+            series, &node, listed, title, "20260115", 420
+        ));
+        for rejected in [
+            title.replace("Сказка", "Другая сказка"),
+            title.replace("Серия 163", "Серия 163-165"),
+            title.replace("Серия 163", "Серия 163 и Серия 164"),
+            title.replace("Серия 163", "Серия 0"),
+            title.replace("Серия 163", ""),
+            format!("Сборник {title}"),
+            format!("ПРЯМОЙ ЭФИР {title}"),
+            format!("Тизер {title}"),
+            format!("{title} LIVE"),
+            format!("{title} и другие серии"),
+        ] {
+            assert!(
+                listed_episode(series, &node, &rejected).is_none(),
+                "{rejected}"
+            );
+        }
+        let old = "Маша и Медведь 💥 Как снег на голову (Серия １９４) Masha and the Bear";
+        let mut node = episode("c", "Как снег на голову", 0);
+        node.domain_meta = json!({"runtime":7, "absolute_episode_number":194});
+        let listed = listed_episode(series, &node, old).unwrap();
+        assert!(upload_matches(series, &node, listed, old, "20231114", 1628));
     }
 
     #[test]

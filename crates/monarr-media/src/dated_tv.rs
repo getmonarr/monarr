@@ -15,6 +15,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod russian;
+
 pub(crate) const KEY: &str = "dated_tv_file_id";
 const OBSERVED: &str = "dated_tv_observation";
 // Bound both failed reads and successes. The scheduler can resume a full batch
@@ -54,6 +56,16 @@ impl SeriesLocations {
     }
 }
 
+fn russian_archive(item: &CatalogItem) -> bool {
+    MediaManager::youtube_series(item) && MediaManager::russian_youtube_edition(&item.title)
+}
+
+// A linked dub has its own schedule. Revalidate legacy aliases, but do not
+// create new cross-edition aliases or use another edition to suppress a grab.
+fn separate_editions(owner: &CatalogItem, target: &CatalogItem) -> bool {
+    owner.id != target.id && (russian_archive(owner) || russian_archive(target))
+}
+
 fn numbered(path: &Path, owner: &CatalogItem, locations: &SeriesLocations) -> Option<(i32, i32)> {
     if !MediaManager::youtube_series(owner)
         || crate::has_parent_dir_component(path)
@@ -66,11 +78,16 @@ fn numbered(path: &Path, owner: &CatalogItem, locations: &SeriesLocations) -> Op
         return None;
     }
     let stem = path.file_stem()?.to_str()?;
+    let russian = russian_archive(owner);
     if words(stem).split_whitespace().any(|w| {
         matches!(
             w,
             "trailer" | "sample" | "preview" | "teaser" | "promo" | "shorts"
-        )
+        ) || (russian
+            && matches!(
+                w,
+                "трейлер" | "анонс" | "тизер" | "сборник" | "коллекция" | "эфир"
+            ))
     }) {
         return None;
     }
@@ -174,7 +191,7 @@ fn words(text: &str) -> String {
         .collect()
 }
 
-// Require the date in the actual channel naming scheme, including the ordinal,
+// Require the date in the actual channel naming scheme, including the optional ordinal,
 // source video ID and year directory. An ordinary SxxExx cannot enter this path.
 fn dated_title(
     path: &Path,
@@ -195,7 +212,7 @@ fn dated_title(
     let (year, day) = stamp.split_once(".e")?;
     let (title, video) = title.strip_suffix(']')?.rsplit_once(" [")?;
     if year.len() != 4
-        || day.len() != 6
+        || !(day.len() == 6 || (day.len() == 4 && russian_archive(owner)))
         || !day.bytes().all(|b| b.is_ascii_digit())
         || parent.file_name()?.to_str()? != format!("Season {year}")
         || video.len() != 11
@@ -464,6 +481,10 @@ fn dated_match(day: NaiveDate, raw: &str, owner: &CatalogItem, node: &CatalogNod
     let Some(airing) = node.air_or_release_at.map(|t| t.date_naive()) else {
         return false;
     };
+    if owner.id == node.catalog_item_id && russian_archive(owner) {
+        return day == airing
+            && MediaManager::russian_youtube_episode(&owner.title, node, raw).is_some();
+    }
     let title = words(raw);
     match (day - airing).num_days() {
         -1..=1
@@ -822,7 +843,9 @@ impl MediaManager {
             .list_catalog_items(Some(MediaKind::Tv))
             .await?
             .into_iter()
-            .filter(|source| same_series(source, item, &aliases))
+            .filter(|source| {
+                same_series(source, item, &aliases) && !separate_editions(source, item)
+            })
             .map(|source| (source.id.clone(), source))
             .collect();
         let ids: Vec<_> = owners.keys().cloned().collect();
@@ -837,6 +860,7 @@ impl MediaManager {
         let mut dates = HashMap::<NaiveDate, Vec<_>>::new();
         let mut archives = HashMap::<String, Vec<_>>::new();
         let mut numbers = HashMap::<String, HashSet<_>>::new();
+        let russian = russian_archive(item);
         for f in files {
             let Some(owner) = owners.get(&f.catalog_item_id) else {
                 continue;
@@ -895,6 +919,15 @@ impl MediaManager {
                             })
                         })
                     });
+                // A repeat may use a new video ID and upload day. An exact
+                // title and known episode number can hold the acquisition,
+                // but cannot grant availability without the dated proof.
+                if !covered && russian && n.domain_meta["absolute_episode_number"].is_u64() {
+                    covered = dates.values().flatten().any(|(title, owner)| {
+                        owner.id == item.id
+                            && Self::russian_youtube_episode(&item.title, n, title).is_some()
+                    });
+                }
                 // Suppress a duplicate grab even before the archive's full
                 // integrity check. A shifted date still requires sidecar proof.
                 if !covered && !archives.is_empty() {
@@ -1154,7 +1187,10 @@ impl MediaManager {
                                 .map(move |v| (day, v))
                         })
                         .filter_map(|(day, candidate)| {
-                            let (_, source, title, _, pair) = candidate;
+                            let (file_id, source, title, _, pair) = candidate;
+                            if separate_editions(source, item) && old != Some(file_id.as_str()) {
+                                return None;
+                            }
                             (same_series(source, item, &aliases)
                                 && match pair {
                                     Some(_) => airing(&node).is_some_and(|(aired, text)| {
@@ -1194,10 +1230,10 @@ impl MediaManager {
                 // uploads of the same title by looking at the sidecar.
                 if no_direct_match && node.air_or_release_at.is_some_and(|t| t <= now) {
                     if let Some(rows) = archives.get(&words(&node.title)) {
-                        let mut related = rows
-                            .iter()
-                            .copied()
-                            .filter(|v| same_series(v.1, item, &aliases));
+                        let mut related = rows.iter().copied().filter(|v| {
+                            same_series(v.1, item, &aliases)
+                                && (!separate_editions(v.1, item) || old == Some(v.0.as_str()))
+                        });
                         if let (Some(candidate), None) = (related.next(), related.next()) {
                             if self
                                 .archive_evidence(
@@ -1616,6 +1652,73 @@ mod tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    #[tokio::test]
+    async fn linked_russian_episode_is_held_once_and_never_added_to_the_other_edition() -> Result<()>
+    {
+        let (tmp, db, mgr) = manager()?;
+        let ru = show(
+            tmp.path(),
+            "Masha and the Bear (RU)",
+            json!({"is_youtube":true}),
+        );
+        let original = show(tmp.path(), "Masha and the Bear", json!({"tvdb_id":136401}));
+        let title = "Городские джунгли";
+        let mut node = episode(&ru, title);
+        node.domain_meta["absolute_episode_number"] = json!(172);
+        let upload = "Маша и Медведь 💥 НОВАЯ СЕРИЯ 2020 💥 Городские джунгли (Серия １７２) Masha and the Bear";
+        let file = owned(&ru, upload)?;
+        let alternate = file
+            .path
+            .with_file_name(format!("s2020.e1217 - {upload} [abcdefghijk].mp4"));
+        let (day, label) = dated_title(&alternate, &ru, &SeriesLocations::default()).unwrap();
+        assert!(dated_match(day, &label, &ru, &node));
+        assert!(!dated_match(
+            day,
+            &format!("{upload} Коллекция"),
+            &ru,
+            &node
+        ));
+        assert!(!dated_match(
+            day,
+            &upload.replace("１７２", "１７３"),
+            &ru,
+            &node
+        ));
+        db.register_discovered_media(&[ru.clone(), original.clone()], vec![file.clone()])
+            .await?;
+        let sibling = episode(&original, title);
+        db.upsert_catalog_nodes_batch(&[node.clone(), sibling.clone()])
+            .await?;
+        let mut shifted = node.clone();
+        shifted.air_or_release_at = Some("2020-12-14T00:00:00Z".parse().unwrap());
+        assert!(!dated_match(day, &label, &ru, &shifted));
+        assert!(mgr
+            .youtube_local_coverage(&ru, &[shifted])
+            .await?
+            .contains(&node.id));
+        assert_eq!(
+            mgr.youtube_local_coverage(&ru, std::slice::from_ref(&node))
+                .await?,
+            HashSet::from([node.id.clone()])
+        );
+        assert!(mgr
+            .youtube_local_coverage(&original, &[sibling])
+            .await?
+            .is_empty());
+        assert_eq!(mgr.reconcile_dated_tv_files().await?, 1);
+        assert_eq!(
+            db.list_catalog_nodes(&original.id).await?[0].status,
+            NodeStatus::Wanted
+        );
+        assert_eq!(
+            marker(&db.list_catalog_nodes(&ru.id).await?[0]),
+            Some(file.id.as_str())
+        );
+        *mgr.dated_tv_scan.lock().await = None;
+        assert_eq!(mgr.reconcile_dated_tv_files().await?, 0);
+        Ok(())
     }
 
     #[tokio::test]

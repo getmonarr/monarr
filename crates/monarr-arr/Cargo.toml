@@ -28,7 +28,7 @@ all = [
 ]
 sonarr = []
 radarr = []
-feeds = []
+feeds = ["dep:monarr-probe"]
 media-music = []
 media-books = []
 media-illustrated = []
