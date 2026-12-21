@@ -4318,7 +4318,7 @@ impl MediaManager {
             }
             #[cfg(feature = "tv")]
             let tv_resolution = if catalog_kind == MediaKind::Tv
-                && !other_installed_nodes.is_empty()
+                && (!other_installed_nodes.is_empty() || binding.node_ids.len() > 1)
             {
                 let nodes = self.db.list_catalog_nodes(&binding.catalog_item_id).await?;
                 let meta = monarr_arr::domains::sonarr::SonarrSeriesMeta::from_catalog_item(&item);
@@ -4422,41 +4422,48 @@ impl MediaManager {
                             }
                         })
                 };
-                if catalog_kind == MediaKind::Tv
-                    && (ambiguous_other_installed || !other_installed_nodes.is_empty())
+                #[cfg(feature = "tv")]
+                let target_nodes = if let Some((ref tv_nodes, ref scene_mappings, use_scene)) =
+                    tv_resolution
                 {
-                    #[cfg(feature = "tv")]
-                    let covered_nodes = if let Some((ref tv_nodes, ref scene_mappings, use_scene)) =
-                        tv_resolution
+                    let parsed = monarr_scoring::parse_episode_title(release_hint);
+                    let by_file =
+                        monarr_arr::domains::sonarr::SonarrDomain::resolve_file_to_episodes(
+                            &parsed,
+                            tv_nodes,
+                            scene_mappings,
+                            use_scene,
+                        );
+                    // A file slot records just one episode, even for S01E01E02.
+                    // Resolve each file independently within its approved transfer.
+                    // A manual selection remains a strict per-file scope.
+                    if matched_slot
+                        .is_some_and(|s| s.match_source == BindingMatchSource::ManualOverride)
+                        || (by_file.is_empty() && parsed.episode_numbers.len() <= 1)
                     {
-                        let parsed = monarr_scoring::parse_episode_title(release_hint);
-                        let by_file =
-                            monarr_arr::domains::sonarr::SonarrDomain::resolve_file_to_episodes(
-                                &parsed,
-                                tv_nodes,
-                                scene_mappings,
-                                use_scene,
-                            );
-                        if by_file.is_empty() {
-                            target_nodes.clone()
-                        } else {
-                            by_file
-                        }
+                        target_nodes
+                    } else if target_nodes.iter().all(|id| by_file.contains(id)) {
+                        by_file
                     } else {
-                        target_nodes.clone()
-                    };
-                    #[cfg(not(feature = "tv"))]
-                    let covered_nodes = target_nodes.clone();
-
-                    if ambiguous_other_installed
-                        || covered_nodes.is_empty()
-                        || other_installed_nodes.iter().any(|installed| {
-                            installed.iter().any(|nid| covered_nodes.contains(nid))
-                        })
-                    {
+                        warn!(binding_id = %binding.id, "TV file disagrees with transfer episode scope");
                         incomplete = true;
                         continue;
                     }
+                } else {
+                    target_nodes
+                };
+                if catalog_kind == MediaKind::Tv
+                    && (ambiguous_other_installed
+                        || (!other_installed_nodes.is_empty() && target_nodes.is_empty())
+                        || (!binding.node_ids.is_empty()
+                            && (target_nodes.is_empty()
+                                || target_nodes.iter().any(|id| !binding.node_ids.contains(id))))
+                        || other_installed_nodes.iter().any(|installed| {
+                            installed.iter().any(|nid| target_nodes.contains(nid))
+                        }))
+                {
+                    incomplete = true;
+                    continue;
                 }
                 if let Some(attempt) = &torrent {
                     self.db.active_attempt(&attempt.reference()?).await?;
@@ -9347,7 +9354,90 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
-        assert_eq!(db.list_media_files(Some(show.id)).await.unwrap().len(), 2);
+        assert_eq!(
+            db.list_media_files(Some(show.id.clone()))
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // One slot can represent two episodes. The scalar first-episode hint
+        // must neither narrow a valid pair nor admit an unapproved sibling.
+        #[cfg(feature = "tv")]
+        {
+            let mut episode = nodes[0].clone();
+            episode.status = NodeStatus::Wanted;
+            let mut ids = Vec::new();
+            for number in 3..=5 {
+                episode.id = format!("sev-s02e{number:02}");
+                episode.secondary_index = Some(number);
+                episode.title = format!("Story {number}");
+                db.upsert_catalog_node(&episode).await.unwrap();
+                ids.push(episode.id.clone());
+            }
+            let name = "Severance.S02E03E04.Story.3.-.Story.4.720p.WEB-DL.mkv";
+            let path = dl_dir.join(name);
+            std::fs::write(&path, vec![0xEF; 4096]).unwrap();
+            let mut binding = db
+                .find_transfer_bindings_by_hash("hash1111")
+                .await
+                .unwrap()
+                .remove(0);
+            binding.id = Uuid::new_v4().to_string();
+            binding.info_hash = "hash3333".into();
+            binding.node_ids = vec![ids[0].clone(), ids[2].clone()];
+            binding.release_title = "Severance.S02E03E04.720p.WEB-DL".into();
+            binding.state = TransferBindingState::ReadyToImport;
+            db.upsert_transfer_binding(&binding).await.unwrap();
+            let slots = mgr
+                .sync_target_file_bindings(
+                    Some(&binding.id),
+                    &binding.info_hash,
+                    &show.id,
+                    &binding.node_ids,
+                    &[TransferFile {
+                        path,
+                        ..detail.info.files[0].clone()
+                    }],
+                    BindingMatchSource::MetainfoSlot,
+                )
+                .await
+                .unwrap();
+            assert_eq!(slots[0].catalog_node_id.as_ref(), Some(&ids[0]));
+            assert!(mgr
+                .process_completed_transfer("hash3333", &dl_dir)
+                .await
+                .unwrap()
+                .is_empty());
+            binding.node_ids = ids[..2].to_vec();
+            db.upsert_transfer_binding(&binding).await.unwrap();
+            let results = mgr
+                .process_completed_transfer("hash3333", &dl_dir)
+                .await
+                .unwrap();
+            assert_eq!(results.len(), 1);
+            let linked = db
+                .get_media_file_details(&results[0].media_file_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(linked.node_ids, binding.node_ids);
+            let nodes = db.list_catalog_nodes(&show.id).await.unwrap();
+            for id in &ids {
+                let node = nodes.iter().find(|n| &n.id == id).unwrap();
+                assert_eq!(
+                    node.status == NodeStatus::Available,
+                    binding.node_ids.contains(id)
+                );
+            }
+            assert!(mgr
+                .process_completed_transfer("hash3333", &dl_dir)
+                .await
+                .unwrap()
+                .is_empty());
+            assert_eq!(db.list_media_files(Some(show.id)).await.unwrap().len(), 3);
+        }
     }
 
     #[tokio::test]
