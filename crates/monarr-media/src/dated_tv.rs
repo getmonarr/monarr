@@ -7,7 +7,7 @@ use monarr_core::{
     CatalogItem, CatalogNode, CatalogNodeKind, MediaKind, MonarrError, NodeStatus, Result,
 };
 use monarr_db::{
-    rusqlite::{params, Error},
+    rusqlite::{params, Connection, Error},
     MediaFileEntry, MediaRevision,
 };
 use serde_json::json;
@@ -156,8 +156,7 @@ fn dated_title(path: &Path, owner: &CatalogItem) -> Option<(NaiveDate, String)> 
         return None;
     }
     let date = NaiveDate::parse_from_str(&format!("{year}{}", &day[..4]), "%Y%m%d").ok()?;
-    let title = words(title);
-    if title.split_whitespace().any(|w| {
+    if words(title).split_whitespace().any(|w| {
         matches!(
             w,
             "trailer" | "preview" | "teaser" | "promo" | "shorts" | "трейлер" | "анонс" | "тизер"
@@ -165,10 +164,68 @@ fn dated_title(path: &Path, owner: &CatalogItem) -> Option<(NaiveDate, String)> 
     }) {
         return None;
     }
-    Some((date, title))
+    Some((date, title.to_owned()))
 }
 
-fn same_series(owner: &CatalogItem, target: &CatalogItem) -> bool {
+// Only an explicit, shared TVDB alias can reconcile different primary TVDB
+// numbers. Require one common channel, TMDB and IMDb identity, and no dissenting
+// metadata or external IDs. Run the same check inside the publication transaction.
+type TvdbAliases = HashMap<String, HashSet<String>>;
+
+fn tvdb_aliases(conn: &Connection, pair: Option<(&str, &str)>) -> Result<TvdbAliases> {
+    let mut stmt = conn.prepare_cached(
+        "WITH linked AS MATERIALIZED (
+           SELECT c.id, c.metadata_json AS meta, e.value AS channel,
+                  CAST(json_extract(c.metadata_json,'$.tvdb_id') AS TEXT) AS tvdb
+           FROM external_ids e JOIN catalog_items c ON c.id=e.catalog_item_id
+           WHERE c.kind='tv' AND e.scheme='youtube_channel' AND (?1 IS NULL OR c.id IN (?1,?2))
+           GROUP BY c.id HAVING count(*)=1 AND length(e.value)=24
+             AND e.value GLOB 'UC*' AND e.value NOT GLOB '*[^A-Za-z0-9_-]*'
+         ), evidence AS (
+           SELECT l.id, CASE WHEN e.scheme='tv_maze' THEN 'tvmaze' ELSE e.scheme END AS scheme,e.value
+           FROM linked l JOIN external_ids e ON e.catalog_item_id=l.id
+           WHERE e.scheme IN ('imdb','tmdb','tvmaze','tv_maze')
+           UNION SELECT id,'tmdb',CAST(json_extract(meta,'$.tmdb_id') AS TEXT) FROM linked
+           UNION SELECT id,'imdb',CAST(json_extract(meta,'$.imdb_id') AS TEXT) FROM linked
+           UNION SELECT id,'tvmaze',CAST(json_extract(meta,'$.tvmaze_id') AS TEXT) FROM linked
+         ), identity AS (
+           SELECT id,max(value) FILTER(WHERE scheme='tmdb') AS tmdb,
+                     max(value) FILTER(WHERE scheme='imdb') AS imdb,
+                     max(value) FILTER(WHERE scheme='tvmaze') AS tvmaze
+           FROM evidence WHERE value NOT IN ('','0') GROUP BY id
+           HAVING count(*) FILTER(WHERE scheme='tmdb')=1
+              AND count(*) FILTER(WHERE scheme='imdb')=1
+              AND count(*) FILTER(WHERE scheme='tvmaze')<=1
+         )
+         SELECT a.id,b.id FROM linked a JOIN linked b ON a.channel=b.channel AND a.id<b.id
+         JOIN identity x ON x.id=a.id JOIN identity y ON y.id=b.id
+         WHERE a.tvdb!=b.tvdb AND x.tmdb=y.tmdb AND x.imdb=y.imdb
+           AND x.tmdb NOT GLOB '*[^0-9]*' AND x.imdb GLOB 'tt[0-9]*' AND substr(x.imdb,3) NOT GLOB '*[^0-9]*'
+           AND (x.tvmaze IS NULL OR y.tvmaze IS NULL OR x.tvmaze=y.tvmaze)
+           AND a.tvdb GLOB '[1-9]*' AND a.tvdb NOT GLOB '*[^0-9]*'
+           AND b.tvdb GLOB '[1-9]*' AND b.tvdb NOT GLOB '*[^0-9]*'
+           AND EXISTS (SELECT 1 FROM external_ids p JOIN external_ids q ON p.scheme=q.scheme AND p.value=q.value
+                       WHERE p.catalog_item_id=a.id AND q.catalog_item_id=b.id AND p.scheme='tvdb')
+           AND NOT EXISTS (SELECT 1 FROM external_ids e WHERE e.catalog_item_id IN (a.id,b.id)
+                            AND e.scheme='tvdb' AND e.value NOT IN (a.tvdb,b.tvdb))
+           AND EXISTS (SELECT 1 FROM external_ids e WHERE e.catalog_item_id=a.id AND e.scheme='tvdb' AND e.value=a.tvdb)
+           AND EXISTS (SELECT 1 FROM external_ids e WHERE e.catalog_item_id=b.id AND e.scheme='tvdb' AND e.value=b.tvdb)"
+    ).map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![pair.map(|p| p.0), pair.map(|p| p.1)], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(db_err)?;
+    let mut aliases = TvdbAliases::new();
+    for row in rows {
+        let (a, b) = row.map_err(db_err)?;
+        aliases.entry(a.clone()).or_default().insert(b.clone());
+        aliases.entry(b).or_default().insert(a);
+    }
+    Ok(aliases)
+}
+
+fn same_series(owner: &CatalogItem, target: &CatalogItem, aliases: &TvdbAliases) -> bool {
     if owner.kind != MediaKind::Tv || target.kind != MediaKind::Tv {
         return false;
     }
@@ -187,7 +244,12 @@ fn same_series(owner: &CatalogItem, target: &CatalogItem) -> bool {
         if b.is_null() || b == 0 || b == "" {
             continue;
         }
-        if a != b {
+        if a != b
+            && !(key == "tvdb_id"
+                && aliases
+                    .get(&owner.id)
+                    .is_some_and(|ids| ids.contains(&target.id)))
+        {
             return false;
         }
         shared = true;
@@ -221,20 +283,57 @@ fn title_matches(video: &str, node: &CatalogNode) -> bool {
                 && format!(" {video} ").contains(&format!(" {title} "))))
 }
 
-// Provider dates can straddle midnight. Only an exact, descriptive title
-// can bridge one day. Partial titles and numbered files stay on the same day.
+impl MediaManager {
+    /// Compare a short episode name with the heading of a branded upload.
+    /// The second field must start with the multi-word series name. Neither
+    /// a tag in the description nor a series name by itself identifies an episode.
+    pub fn branded_youtube_episode(series: &str, episode: &str, upload: &str) -> bool {
+        let Some((heading, suffix)) = upload.split_once(['|', '｜']) else {
+            return false;
+        };
+        let series = words(series);
+        let episode = words(episode);
+        series.split_whitespace().count() >= 2
+            && episode.split_whitespace().count() >= 2
+            && episode.chars().count() >= 12
+            && episode != series
+            && format!("{} ", words(suffix)).starts_with(&format!("{series} "))
+            && format!(" {} ", words(heading)).contains(&format!(" {episode} "))
+            && !words(upload).split_whitespace().any(|word| {
+                matches!(
+                    word,
+                    "trailer"
+                        | "promo"
+                        | "teaser"
+                        | "shorts"
+                        | "preview"
+                        | "livestream"
+                        | "compilation"
+                        | "highlights"
+                        | "more"
+                        | "episodes"
+                        | "hours"
+                )
+            })
+    }
+}
+
+// Provider dates can straddle midnight. Require an exact descriptive title
+// or an independently branded heading to bridge one day.
 fn neighboring_dates(day: NaiveDate) -> impl Iterator<Item = NaiveDate> {
     [Some(day), day.pred_opt(), day.succ_opt()]
         .into_iter()
         .flatten()
 }
 
-fn dated_match(day: NaiveDate, title: &str, node: &CatalogNode) -> bool {
+fn dated_match(day: NaiveDate, raw: &str, series: &str, node: &CatalogNode) -> bool {
     let Some(airing) = node.air_or_release_at.map(|t| t.date_naive()) else {
         return false;
     };
+    let title = words(raw);
     match (day - airing).num_days() {
-        0 => title_matches(title, node),
+        -1..=1 if MediaManager::branded_youtube_episode(series, &node.title, raw) => true,
+        0 => title_matches(&title, node),
         -1 | 1 => title.split_whitespace().count() >= 4 && words(&node.title) == title,
         _ => false,
     }
@@ -322,6 +421,7 @@ impl MediaManager {
             .into_iter()
             .map(|it| (it.id.clone(), it))
             .collect();
+        let aliases = self.db.with_conn(|conn| tvdb_aliases(conn, None)).await?;
         let mut numbered_airings = HashMap::new();
         let mut source_nodes = HashMap::new();
         for file in files.values().chain(legacy.values().map(|(f, _)| f)) {
@@ -357,14 +457,14 @@ impl MediaManager {
                 })?;
                 let owner = items.get(&f.catalog_item_id)?;
                 let matches = if let Some((date, title)) = dated_title(&f.path, owner) {
-                    dated_match(date, &title, n)
+                    dated_match(date, &title, &owner.title, n)
                 } else {
                     numbered_airings.get(&f.id) == Some(&airing(n)?)
                 };
                 (n.node_kind == CatalogNodeKind::Episode
                     && n.status == NodeStatus::Available
                     && f.source_info_hash.is_none()
-                    && same_series(owner, items.get(&n.catalog_item_id)?)
+                    && same_series(owner, items.get(&n.catalog_item_id)?, &aliases)
                     && matches)
                     .then(|| (n.id.clone(), f.clone()))
             })
@@ -381,12 +481,13 @@ impl MediaManager {
         if item.kind != MediaKind::Tv {
             return Ok(HashSet::new());
         }
+        let aliases = self.db.with_conn(|conn| tvdb_aliases(conn, None)).await?;
         let owners: HashMap<_, _> = self
             .db
             .list_catalog_items(Some(MediaKind::Tv))
             .await?
             .into_iter()
-            .filter(|source| same_series(source, item))
+            .filter(|source| same_series(source, item, &aliases))
             .map(|source| (source.id.clone(), source))
             .collect();
         let ids: Vec<_> = owners.keys().cloned().collect();
@@ -405,7 +506,7 @@ impl MediaManager {
                 continue;
             };
             if let Some((date, title)) = dated_title(&f.path, owner) {
-                dates.entry(date).or_default().push(title);
+                dates.entry(date).or_default().push((title, &owner.title));
             } else if let Some(pair) = numbered(&f.path, owner) {
                 numbers.entry(owner.id.clone()).or_default().insert(pair);
             }
@@ -431,7 +532,8 @@ impl MediaManager {
                     || n.air_or_release_at.is_some_and(|d| {
                         neighboring_dates(d.date_naive()).any(|day| {
                             dates.get(&day).is_some_and(|rows| {
-                                rows.iter().any(|title| dated_match(day, title, n))
+                                rows.iter()
+                                    .any(|(title, series)| dated_match(day, title, series, n))
                             })
                         })
                     })
@@ -537,6 +639,7 @@ impl MediaManager {
                 Ok((files, stale))
             })
             .await?;
+        let aliases = self.db.with_conn(|conn| tvdb_aliases(conn, None)).await?;
         let mut by_date = HashMap::<NaiveDate, Vec<_>>::new();
         let mut owners = HashSet::new();
         let mut source_nodes = HashMap::new();
@@ -585,7 +688,7 @@ impl MediaManager {
                 targets.extend(
                     items
                         .values()
-                        .filter(|it| same_series(source, it))
+                        .filter(|it| same_series(source, it, &aliases))
                         .map(|i| i.id.clone()),
                 );
             }
@@ -628,11 +731,11 @@ impl MediaManager {
                     })
                     .filter_map(|(day, candidate)| {
                         let (_, source, title, _, pair) = candidate;
-                        (same_series(source, item)
+                        (same_series(source, item, &aliases)
                             && match pair {
                                 Some(_) => airing(&node)
                                     .is_some_and(|(aired, text)| aired == day && text == *title),
-                                None => dated_match(day, title, &node),
+                                None => dated_match(day, title, &source.title, &node),
                             })
                         .then_some(candidate)
                     });
@@ -764,7 +867,12 @@ impl MediaManager {
             let _dispatch = self.lock_item_dispatch(&item.id).await;
             self.verify_automation_guard(guard, &item.id, std::slice::from_ref(&node.id))
                 .await?;
-            changed += self.publish_dated_match(node, proof).await?;
+            let alternate = proof.as_ref().is_some_and(|p| {
+                aliases
+                    .get(&p.file.catalog_item_id)
+                    .is_some_and(|ids| ids.contains(&item.id))
+            });
+            changed += self.publish_dated_match(node, proof, alternate).await?;
         }
         *next_scan = Some(Scan {
             next: Instant::now() + Duration::from_secs(if pending { 10 } else { 15 * 60 }),
@@ -777,7 +885,12 @@ impl MediaManager {
         Ok(changed)
     }
 
-    async fn publish_dated_match(&self, node: CatalogNode, proof: Option<Proof>) -> Result<usize> {
+    async fn publish_dated_match(
+        &self,
+        node: CatalogNode,
+        proof: Option<Proof>,
+        alternate: bool,
+    ) -> Result<usize> {
         self.db.with_conn(move |conn| {
             let tx = conn.transaction().map_err(db_err)?;
             let active:bool = tx.query_row(
@@ -791,6 +904,9 @@ impl MediaManager {
             let status = if let Some(Proof {file, revision,observation,bound_node}) = proof.filter(|_| !active) {
                 // Only the episode receives an availability link. No transfer or file
                 // owner is created, reassigned, or made eligible for a delete.
+                if alternate && tvdb_aliases(&tx,Some((&file.catalog_item_id,&node.catalog_item_id)))?.is_empty() {
+                    return Ok(0);
+                }
                 let admitted:bool = tx.query_row(
                     "SELECT EXISTS (SELECT 1 FROM media_files f
                      JOIN catalog_items c ON c.id=f.catalog_item_id
@@ -1044,6 +1160,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn alternate_tvdb_rows_need_the_shared_channel_and_matching_provider_evidence(
+    ) -> Result<()> {
+        let (tmp, db, mgr) = manager()?;
+        let first = show(
+            tmp.path(),
+            "Blippi",
+            json!({"network":"YouTube","tvdb_id":322673,"tmdb_id":125760,"imdb_id":"tt6594882"}),
+        );
+        let mut other = show(tmp.path(), "Adventures", first.metadata_json.clone());
+        other.metadata_json["tvdb_id"] = json!(419429);
+        let title = "Explore A Backhoe with Blippi";
+        let f = owned(&first, title)?;
+        db.register_discovered_media(&[first.clone(), other.clone()], vec![f.clone()])
+            .await?;
+        let eps = vec![episode(&other, title)];
+        db.upsert_catalog_nodes_batch(&eps).await?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO external_ids(id,catalog_item_id,scheme,value) VALUES
+           ('t1','Blippi','tvdb','322673'),('t2','Adventures','tvdb','419429'),
+           ('y1','Blippi','youtube_channel','UCAAAAAAAAAAAAAAAAAAAAAA'),
+           ('y2','Adventures','youtube_channel','UCAAAAAAAAAAAAAAAAAAAAAA'),
+           ('m1','Blippi','tvmaze','60848'),('m2','Adventures','tvmaze','60848')",
+            )
+            .map_err(db_err)
+        })
+        .await?;
+        assert!(mgr.youtube_local_coverage(&other, &eps).await?.is_empty());
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO external_ids(id,catalog_item_id,scheme,value)
+             VALUES ('alias','Adventures','tvdb','322673')",
+            )
+            .map_err(db_err)
+        })
+        .await?;
+        assert!(mgr
+            .youtube_local_coverage(&other, &eps)
+            .await?
+            .contains(&eps[0].id));
+        assert_eq!(mgr.reconcile_dated_tv_files().await?, 1);
+        let nodes = db.list_catalog_nodes(&other.id).await?;
+        assert_eq!(mgr.dated_tv_aliases(&nodes).await?[&eps[0].id].id, f.id);
+        for sql in [
+            "UPDATE external_ids SET value='UCBBBBBBBBBBBBBBBBBBBBBB' WHERE id='y2'",
+            "UPDATE external_ids SET value='UCAAAAAAAAAAAAAAAAAAAAAA' WHERE id='y2'; UPDATE external_ids SET value='42' WHERE id='m2'",
+            "UPDATE external_ids SET value='60848' WHERE id='m2'; INSERT INTO external_ids VALUES ('conflict','Adventures','tmdb','1')"
+        ] {
+            db.with_conn(move |conn|conn.execute_batch(sql).map_err(db_err)).await?;
+            assert!(mgr.dated_tv_aliases(&nodes).await?.is_empty());
+            assert!(mgr.youtube_local_coverage(&other,&eps).await?.is_empty());
+        }
+        *mgr.dated_tv_scan.lock().await = None;
+        assert_eq!(mgr.reconcile_dated_tv_files().await?, 1);
+        assert_eq!(db.list_wanted_missing_tv_nodes().await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn numbered_legacy_observations_are_local_only_and_drop_on_drift() -> Result<()> {
         let (tmp, db, mgr) = manager()?;
         let ms = show(
@@ -1111,6 +1286,46 @@ mod tests {
         );
         std::fs::write(&path, b"changed file")?;
         assert!(!mgr.dated_tv_aliases(&eps).await?.contains_key("ms-sibling"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn branded_heading_requires_correct_series_and_distinct_episode_phrase() -> Result<()> {
+        let (tmp, db, mgr) = manager()?;
+        let item = show(tmp.path(), "Blippi Wonders", json!({"network":"YouTube"}));
+        let file = owned(
+            &item,
+            "Bear Hibernation! ｜ Blippi Wonders ｜ Cartoons for Kids",
+        )?;
+        db.register_discovered_media(std::slice::from_ref(&item), vec![file])
+            .await?;
+        let mut n = episode(&item, "Bear Hibernation");
+        n.air_or_release_at = Some("2020-12-16T00:00:00Z".parse().unwrap());
+        db.upsert_catalog_nodes_batch(std::slice::from_ref(&n))
+            .await?;
+        assert_eq!(
+            mgr.youtube_local_coverage(&item, std::slice::from_ref(&n))
+                .await?
+                .len(),
+            1
+        );
+        assert_eq!(mgr.reconcile_dated_tv_files().await?, 1);
+        assert!(mgr
+            .dated_tv_aliases(&db.list_catalog_nodes(&item.id).await?)
+            .await?
+            .contains_key(&n.id));
+        for invalid in [
+            "Bear Hibernation | Another Series",
+            "Bear Hibernation and more | Blippi Wonders",
+            "Other video | Blippi Wonders | Bear Hibernation",
+            "Bear Hibernations | Blippi Wonders",
+        ] {
+            assert!(!MediaManager::branded_youtube_episode(
+                &item.title,
+                &n.title,
+                invalid
+            ));
+        }
         Ok(())
     }
 

@@ -4441,7 +4441,15 @@ impl YouTubeEngine {
                 &required_jobs,
                 claim.as_ref(),
                 move |conn| {
-                    // The bundle has already set is_youtube and the node status.
+                    // Persist provenance alongside the file and episode so a
+                    // first manual grab also identifies the series on refresh.
+                    conn.execute(
+                        "UPDATE catalog_items
+                         SET metadata_json = json_set(COALESCE(NULLIF(metadata_json, ''), '{}'), '$.is_youtube', json('true'))
+                         WHERE id = ?1",
+                        params![sidecar_item_id],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
                     if let Some(ref nid) = cutoff_node_id {
                         conn.execute(
                             "UPDATE catalog_nodes SET cutoff_met = 1 WHERE id = ?1",

@@ -363,6 +363,7 @@ esac
         assert_eq!(published["node_id"], "episode");
         assert_eq!(published["node_status"], "available");
         let fresh = db.get_catalog_item("show").await.unwrap().unwrap();
+        assert_eq!(fresh.metadata_json["is_youtube"], true);
         assert_eq!(fresh.metadata_json["episode_file_count"], 1);
         assert_eq!(fresh.metadata_json["percent_of_episodes"], 100.0);
         let rows = db.list_media_file_details_for_item("show").await.unwrap();

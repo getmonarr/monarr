@@ -71,7 +71,7 @@ fn title_agrees(episode: &str, upload: &str) -> bool {
         && !video.ends_with(" more")
 }
 
-fn upload_matches(node: &CatalogNode, title: &str, date: &str) -> bool {
+fn upload_matches(series: &str, node: &CatalogNode, title: &str, date: &str) -> bool {
     let (Some(air), Ok(upload)) = (
         node.air_or_release_at,
         chrono::NaiveDate::parse_from_str(date, "%Y%m%d"),
@@ -80,7 +80,9 @@ fn upload_matches(node: &CatalogNode, title: &str, date: &str) -> bool {
     };
     let days = (air.date_naive() - upload).num_days().abs();
     // UTC and the catalog's local broadcast day can differ across midnight.
-    // Never relax both the title and date for the same match.
+    if days <= 1 && MediaManager::branded_youtube_episode(series, &node.title, title) {
+        return true;
+    }
     title_agrees(&node.title, title)
         && (days == 0
             || (days == 1
@@ -393,7 +395,10 @@ impl MonarrRuntime {
             ) else {
                 continue;
             };
-            if !allowed.iter().any(|c| c == channel) || !title_agrees(&node.title, title) {
+            if !allowed.iter().any(|c| c == channel)
+                || !(title_agrees(&node.title, title)
+                    || MediaManager::branded_youtube_episode(&item.title, &node.title, title))
+            {
                 continue;
             }
             let (url, video) = validate_wanted_youtube_url(url)?;
@@ -404,7 +409,10 @@ impl MonarrRuntime {
                 return Ok(false);
             }
             let (owner, actual, date, seconds) = self.youtube.episode_video_details(&video).await?;
-            if owner != channel || seconds == 0 || !upload_matches(node, &actual, &date) {
+            if owner != channel
+                || seconds == 0
+                || !upload_matches(&item.title, node, &actual, &date)
+            {
                 continue;
             }
             if found.replace(url).is_some() {
@@ -546,20 +554,23 @@ mod tests {
     #[test]
     fn upload_day_tolerance_requires_an_exact_distinctive_title() {
         let ep = episode("a", "How to drive a tractor", 0);
-        assert!(upload_matches(&ep, &ep.title, "20231115"));
+        assert!(upload_matches("Other Series", &ep, &ep.title, "20231115"));
         assert!(upload_matches(
+            "Other Series",
             &ep,
             "How to drive a tractor | Farm school",
             "20231114"
         ));
         assert!(!upload_matches(
+            "Other Series",
             &ep,
             "How to drive a tractor | Farm school",
             "20231115"
         ));
-        assert!(!upload_matches(&ep, &ep.title, "20231116"));
-        assert!(!upload_matches(&ep, &ep.title, ""));
+        assert!(!upload_matches("Other Series", &ep, &ep.title, "20231116"));
+        assert!(!upload_matches("Other Series", &ep, &ep.title, ""));
         assert!(!upload_matches(
+            "Other Series",
             &episode("b", "Penguins", 0),
             "Penguins",
             "20231115"
