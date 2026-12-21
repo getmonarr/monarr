@@ -69,6 +69,7 @@ fn goals_require_positive_thresholds_and_unambiguous_domains() {
 #[test]
 fn time_ratio_and_existing_guardian_are_separate_requirements() {
     let mut d = detail("announce.tracker.example");
+    d.trackers[0].num_seeds = Some(6);
     let mut rule = rule("tracker.example");
     let allows =
         |d: &TransferDetailView, r: &SeedRule| statuses(d, std::slice::from_ref(r))[0].satisfied;
@@ -106,7 +107,7 @@ fn estimates_use_seed_time_and_reported_swarm_not_connected_peers_or_age() {
     d.info.num_seeds = Some(0);
     let rows = statuses(&d, &[]);
     let s = &rows[0];
-    assert!(s.satisfied && s.rare && s.sole_seeder);
+    assert!(!s.satisfied && s.rare && s.sole_seeder);
     assert_eq!(s.age_days, Some(500));
     assert_eq!(s.age_source, "created");
     assert_eq!(s.bonus_multiplier, Some(5.));
@@ -122,7 +123,9 @@ fn estimates_use_seed_time_and_reported_swarm_not_connected_peers_or_age() {
     d.info.num_complete = Some(1);
     d.info.state = TransferState::Paused;
     let s = &statuses(&d, &[])[0];
-    assert!(s.rare && !s.sole_seeder && !s.satisfied && s.bonus_multiplier.is_none());
+    assert!(
+        s.other_seeders.is_none() && !s.sole_seeder && !s.satisfied && s.bonus_multiplier.is_none()
+    );
 }
 
 #[test]
@@ -135,11 +138,11 @@ fn unknown_swarm_and_shared_counters_never_waive_protection() {
     let rules = [r];
     let s = &statuses(&d, &rules)[0];
     assert!(!s.satisfied && s.sole_seeder && s.bonus_multiplier == Some(4.));
-    for count in [None, Some(-1), Some(0), Some(3)] {
+    for count in [None, Some(-1), Some(0), Some(3), Some(4), Some(5)] {
         d.trackers[0].num_seeds = count;
         assert!(!statuses(&d, &rules)[0].satisfied);
     }
-    d.trackers[0].num_seeds = Some(4);
+    d.trackers[0].num_seeds = Some(6);
     assert!(statuses(&d, &rules)[0].satisfied);
     d.trackers.push(tracker("other.example", Some(1)));
     let rows = statuses(&d, &rules);
@@ -161,6 +164,9 @@ fn inventory_exposes_all_obligations_on_a_hardlinked_library_file() {
     for (host, hash) in [("tracker.landof.tv", "a"), ("other.example", "b")] {
         let mut d = detail(host);
         d.info.info_hash = hash.repeat(40);
+        if hash == "a" {
+            d.trackers[0].num_seeds = Some(6);
+        }
         let path = tmp.path().join(hash);
         std::fs::hard_link(&library, &path).unwrap();
         d.info.files.push(TransferFile {
@@ -234,6 +240,7 @@ async fn tracker_scrape_drives_preview_and_fresh_guardian_recheck() -> Result<()
     goal.bonus_multiplier = Some(5.);
     let mut policy = crate::StoragePolicy {
         enabled: false,
+        cleanup_replaced: false,
         rules: vec![goal],
     };
     db.set_kv(crate::STORAGE_POLICY_KEY, &json!(policy)).await?;
@@ -262,4 +269,27 @@ async fn tracker_scrape_drives_preview_and_fresh_guardian_recheck() -> Result<()
     assert!(recheck_detach(&db, &clients, &detail.info).await.is_err());
     server.abort();
     Ok(())
+}
+
+#[test]
+fn floor_is_mandatory_even_without_rules_and_never_counts_us_or_unknown_mirrors() {
+    let mut d = detail("tracker.example");
+    d.info.num_complete = Some(100);
+    for count in [None, Some(-1), Some(0), Some(5)] {
+        d.trackers[0].num_seeds = count;
+        assert!(configured_hold(&d, &[]).is_some());
+        assert!(!statuses(&d, &[])[0].satisfied);
+    }
+    d.trackers[0].num_seeds = Some(6);
+    assert_eq!(statuses(&d, &[])[0].other_seeders, Some(5));
+    assert!(configured_hold(&d, &[]).is_none());
+    let mut stricter = rule("tracker.example");
+    stricter.mode = SeedMode::Time;
+    stricter.protect_below = Some(7);
+    assert!(configured_hold(&d, &[stricter]).is_some());
+    d.trackers.push(tracker("tracker.example", None));
+    assert!(configured_hold(&d, &[]).is_some());
+    assert!(statuses(&d, &[])[0].other_seeders.is_none());
+    d.trackers.clear();
+    assert!(configured_hold(&d, &[]).is_some());
 }

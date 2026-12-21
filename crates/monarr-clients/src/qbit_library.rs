@@ -331,13 +331,17 @@ impl QbittorrentBackend {
     /// One uncached read for the storage preview, including every tracker.
     /// Clients omitting inline data leave gaps. Never visit each torrent
     /// separately or substitute a synthetic content_path for a real file.
-    async fn seed_listing(&self) -> monarr_core::Result<Vec<TransferDetailView>> {
+    pub async fn seed_listing(
+        &self,
+        with_files: bool,
+    ) -> monarr_core::Result<Vec<TransferDetailView>> {
         self.ensure_auth().await?;
-        let body = self
-            .get_json_or_text_with_retry(
-                "/api/v2/torrents/info?includeTrackers=true&includeFiles=true",
-            )
-            .await?;
+        let path = if with_files {
+            "/api/v2/torrents/info?includeTrackers=true&includeFiles=true"
+        } else {
+            "/api/v2/torrents/info?includeTrackers=true"
+        };
+        let body = self.get_json_or_text_with_retry(path).await?;
         let instance = self.instance_id().to_owned();
         tokio::task::spawn_blocking(move || {
             let rows = serde_json::from_str::<Vec<QbitTorrentJson>>(&body)
@@ -373,7 +377,7 @@ impl TransferRouter {
                 .iter()
                 .find(|qb| backend.kind() == qb.kind() && backend.instance_id() == qb.instance_id())
             {
-                qb.seed_listing().await?
+                qb.seed_listing(true).await?
             } else {
                 backend
                     .removal_inventory(false)
@@ -437,7 +441,7 @@ mod tests {
                 axum::Json(json!([full, {"hash":"b".repeat(40), "name":"pack", "state":"uploading", "content_path":"/data/pack"}]))
             }
         ))).await;
-        let rows = qb.seed_listing().await.unwrap();
+        let rows = qb.seed_listing(true).await.unwrap();
         assert_eq!(rows[0].info.files[0].path, Path::new("/data/movie.mkv"));
         assert_eq!(rows[0].trackers.len(), 2);
         assert_eq!(rows[0].trackers[0].num_seeds, Some(1));

@@ -99,7 +99,8 @@ fn metrics(data: &Value, preview: bool) -> AnyView {
         "storage-totals",
         [
             ("library_bytes", "Library size"),
-            ("potential_bytes", "Potential savings"),
+            ("potential_bytes", "Estimated savings"),
+            ("cleanup_ready_bytes", "Eligible for deletion"),
             ("ready_bytes", "Ready to recycle"),
             ("waiting_bytes", "Waiting on seeds"),
             ("awaiting_bytes", "Awaiting 720p"),
@@ -108,7 +109,8 @@ fn metrics(data: &Value, preview: bool) -> AnyView {
         .map(|(key, label)| el("", vec![text(label), strong_t(size(data, key))]))
         .collect(),
     )];
-    body.push(div_t("field-hint", "Ready files move to recovery. Space is released after purge. Awaiting 720p shows the full size of the originals. Some duplicates need manual review.".into()));
+    body.push(div_t("field-hint", "Estimates include protected originals. Eligible files still occupy space. Permanent cleanup frees storage after final checks. Recycling moves files to recovery and leaves them on disk.".into()));
+    body.push(div_t("banner info", "Protected transfers keep seeding. Torrent cleanup requires at least 5 other seeders per tracker. Your copy is excluded. An unknown count blocks cleanup.".into()));
     if preview {
         body.push(div_t(
             "banner info",
@@ -200,7 +202,7 @@ impl Rule {
                                 move || self.mode.get() != "time",
                                 move || rule_input("Seed ratio", "1.0", self.ratio),
                             ),
-                            rule_input("Keep if seeds ≤", "Optional", self.protect),
+                            rule_input("Min. other seeders", "5", self.protect),
                             rule_input("Solo bonus ×", "Optional", self.bonus),
                         ]
                         .into_any()
@@ -233,11 +235,10 @@ impl Rule {
         } else {
             required(self.ratio, "seed ratio")?
         };
-        let protect = parse_opt_u64(
-            &self.protect.get_untracked(),
-            "Protected seeder count",
-            false,
-        )?;
+        let protect = parse_opt_u64(&self.protect.get_untracked(), "Minimum other seeders", true)?;
+        if protect.is_some_and(|n| !(5..=u64::from(u32::MAX)).contains(&n)) {
+            return Err(format!("For {domain}, leave the minimum blank or enter a valid count of at least 5 other seeders."));
+        }
         let bonus = parse_opt_f64(&self.bonus.get_untracked(), "Bonus multiplier", false)?;
         if bonus.is_some_and(|n| n < 1.) {
             return Err("Bonus multipliers must be at least 1.".into());
@@ -263,6 +264,7 @@ fn rule_input(label: &'static str, hint: &'static str, signal: RwSignal<String>)
 
 fn policy_form(app: AppState, data: &Value, preview: RwSignal<Value>) -> AnyView {
     let enabled = sig_bool(b_field(&data["policy"], &["enabled"]));
+    let cleanup = sig_bool(b_field(&data["policy"], &["cleanup_replaced"]));
     let rules = arr_field(&data["policy"], &["rules"]);
     let mut domains: BTreeSet<_> = str_list(data, "trackers").into_iter().collect();
     domains.extend(
@@ -299,7 +301,10 @@ fn policy_form(app: AppState, data: &Value, preview: RwSignal<Value>) -> AnyView
             }
         }
         busy.set(true);
-        let payload = json!({"policy": {"enabled": enabled.get_untracked(), "rules": rules}});
+        let search = enabled.get_untracked();
+        let delete = cleanup.get_untracked();
+        let payload =
+            json!({"policy": {"enabled": search, "cleanup_replaced": delete, "rules": rules}});
         spawn_req_res(
             "POST",
             ENDPOINT.into(),
@@ -309,29 +314,31 @@ fn policy_form(app: AppState, data: &Value, preview: RwSignal<Value>) -> AnyView
                     return;
                 }
                 match result {
-                    Ok(v)
-                        if !s_field(&v, &["review_digest"]).is_empty()
-                            && v["policy"]["rules"].is_array() =>
-                    {
-                        preview.set(v)
-                    }
-                    Ok(_) => {
-                        error.set("Missing preview receipt. Refresh before trying again.".into())
-                    }
+                    Ok(v) if valid_preview(&v, search, delete) => preview.set(v),
+                    Ok(_) => error.set(
+                        "Incomplete or mismatched preview. Refresh before trying again.".into(),
+                    ),
                     Err(e) => error.set(e.to_string()),
                 }
             }),
         );
     };
-    let header = if enabled.get_untracked() { "on" } else { "off" };
-    details_box("card storage-policy", "", text_s(format!("Tracker rules · 720p automation {header}")), vec![
+    let state = |v: RwSignal<bool>| if v.get_untracked() { "on" } else { "off" };
+    let header = format!(
+        "Tracker rules · Local cleanup {} · 720p search {}",
+        state(cleanup),
+        state(enabled)
+    );
+    details_box("card storage-policy", "", text_s(header), vec![
         view! {
             <fieldset class="stack" disabled=move || busy.get() || show_preview()
                 on:input=move |_| error.set(String::new())>
+                {checkbox_row("check-row", "Permanently delete eligible local originals after replacement", cleanup)}
+                <div class="field-hint">"Applies to current and future replacements. Only standalone files with no torrent history qualify. Guardian checks file identity and episode coverage. This option never searches, downloads or stops seeding."</div>
                 {checkbox_row("check-row", "Automatically download 720p releases and recycle eligible duplicates", enabled)}
-                <div class="field-hint">"Monarr searches for eligible monitored titles with a profile that allows 720p. It keeps originals until all seeding rules are met, the source is verified and ffprobe checks the replacement. No transcoding or permanent purge."</div>
+                <div class="field-hint">"Monarr searches for monitored titles whose profile allows 720p. It checks the replacement and seeding rules before moving eligible originals to recovery."</div>
                 {rows}
-                <div class="field-hint">"Use the tracker’s domain. Guardian protections always apply. Unknown requirements block cleanup. A protection limit of 3 keeps files with three or fewer reported seeds. Enter 5 for a 5× sole-seeder bonus. Bonuses are estimates."</div>
+                <div class="field-hint">"Leave the seeder minimum blank for 5, or set a higher minimum per tracker. Guardian still checks seeding time, ratio and other protections. Solo bonuses are estimates."</div>
             </fieldset>
         }.into_any(),
         dyn_v(move || {
@@ -350,6 +357,15 @@ fn policy_form(app: AppState, data: &Value, preview: RwSignal<Value>) -> AnyView
     ])
 }
 
+fn valid_preview(preview: &Value, search: bool, cleanup: bool) -> bool {
+    let policy = &preview["policy"];
+    !s_field(preview, &["review_digest"]).is_empty()
+        && policy["rules"].is_array()
+        && policy["enabled"].as_bool() == Some(search)
+        && policy["cleanup_replaced"].as_bool() == Some(cleanup)
+        && (!cleanup || preview["cleanup_ready_bytes"].as_u64().is_some())
+}
+
 fn confirm(app: AppState, preview: &Value) {
     let digest = s_field(preview, &["review_digest"]);
     if digest.is_empty() {
@@ -357,16 +373,26 @@ fn confirm(app: AppState, preview: &Value) {
     }
     let policy = &preview["policy"];
     let enabled = b_field(policy, &["enabled"]);
-    let summary = if enabled {
-        format!("Monarr will keep looking for existing 720p releases and automatically recycle eligible originals. {} is ready for recovery in this preview.", size(preview, "ready_bytes"))
+    let cleanup = b_field(policy, &["cleanup_replaced"]);
+    let mut summary = if cleanup {
+        format!("Monarr will permanently delete replaced standalone originals with no torrent history after Guardian checks. This preview identifies {}. The rule also applies to future replacements. ", size(preview, "cleanup_ready_bytes"))
     } else {
-        "Save these tracker rules and leave automated downloads and cleanup off.".to_string()
+        "Permanent cleanup will be off. ".to_string()
     };
+    if enabled {
+        summary.push_str(&format!(
+            "720p search and downloads will run automatically. {} is eligible to move to recovery.",
+            size(preview, "ready_bytes")
+        ));
+    } else {
+        summary.push_str("Additional 720p searches and recycling will be off.");
+    }
     app.danger_confirm.set(Some(DangerConfirmReq {
-        title: if enabled {
-            "Enable 720p automation?"
-        } else {
-            "Save seeding rules?"
+        title: match (cleanup, enabled) {
+            (true, true) => "Allow permanent cleanup and 720p downloads?",
+            (true, false) => "Allow permanent cleanup?",
+            (false, true) => "Enable 720p automation?",
+            (false, false) => "Save seeding rules?",
         }
         .into(),
         subtitle: format!(
@@ -374,13 +400,22 @@ fn confirm(app: AppState, preview: &Value) {
             arr_field(policy, &["rules"]).len()
         ),
         blast_summary: summary,
-        confirm_label: if enabled {
+        confirm_label: if cleanup {
+            "Allow permanent cleanup"
+        } else if enabled {
             "Save and enable"
         } else {
             "Save with automation off"
         }
         .into(),
-        ack_label: Some("I reviewed the file list and tracker requirements.".into()),
+        ack_label: Some(
+            if cleanup {
+                "I reviewed the eligible files and understand that deletion is permanent."
+            } else {
+                "I reviewed the file list and tracker requirements."
+            }
+            .into(),
+        ),
         endpoint: ENDPOINT.into(),
         method: "POST".into(),
         payload: json!({"policy": policy, "review_digest": digest}),
@@ -394,6 +429,24 @@ fn inventory(report: Signal<RwSignal<Value>>) -> AnyView {
     let scope = sig_str("");
     let sort = sig_str("");
     let offset = RwSignal::new(0usize);
+    Effect::new(move |_| {
+        report.get().with_untracked(|data| {
+            if !s_field(data, &["review_digest"]).is_empty()
+                && b_field(&data["policy"], &["cleanup_replaced"])
+            {
+                tab.set("files".into());
+                query.set(String::new());
+                sort.set(String::new());
+                scope.set(if b_field(&data["policy"], &["enabled"]) {
+                    String::new()
+                } else {
+                    "cleanup_ready".into()
+                });
+            } else if scope.get_untracked() == "cleanup_ready" {
+                scope.set(String::new());
+            }
+        });
+    });
     Effect::new(move |_| {
         query.track();
         scope.track();
@@ -436,7 +489,8 @@ fn inventory(report: Signal<RwSignal<Value>>) -> AnyView {
                                     &[
                                         ("", "All torrents"),
                                         ("sole_seeder", "Only seeder"),
-                                        ("rare", "3 seeds or fewer"),
+                                        ("rare", "Below seeder minimum"),
+                                        ("unknown", "Unknown seeder count"),
                                         ("old", "At least a year old"),
                                         ("bonus", "Bonus estimate"),
                                         ("hold", "Protected"),
@@ -447,7 +501,7 @@ fn inventory(report: Signal<RwSignal<Value>>) -> AnyView {
                                     "Sort seeds",
                                     sort,
                                     &[
-                                        ("", "Fewest seeds"),
+                                        ("", "Fewest other seeders"),
                                         ("age_days", "Oldest first"),
                                         ("seed_hours", "Longest seeded"),
                                         ("bonus_per_day", "Most points per day"),
@@ -465,6 +519,7 @@ fn inventory(report: Signal<RwSignal<Value>>) -> AnyView {
                                     &[
                                         ("", "All files"),
                                         ("duplicate", "Duplicates"),
+                                        ("cleanup_ready", "Eligible for deletion"),
                                         ("ready", "Ready to recycle"),
                                         ("waiting", "Waiting on seeds"),
                                         ("awaiting", "Awaiting 720p"),
@@ -490,7 +545,7 @@ fn inventory(report: Signal<RwSignal<Value>>) -> AnyView {
                 ],
             ),
             show_if(seeds, || {
-                div_t("field-hint", "One row per tracker and transfer. Seed counts and time come from the client. Bonus points and multipliers are estimates. Check your tracker for actual credit.".into())
+                div_t("field-hint", "Each row shows one tracker and transfer. The client reports the seeder count and time. Check your tracker for actual bonus credit.".into())
             }),
             dyn_v(move || {
                 let key = tab.get();
@@ -506,7 +561,9 @@ fn inventory(report: Signal<RwSignal<Value>>) -> AnyView {
                     if rows.is_empty() {
                         return div_t(
                             "card",
-                            if search.is_empty() && filter.is_empty() {
+                            if search.is_empty() && filter == "cleanup_ready" {
+                                "No originals qualify for permanent deletion. Select All files to review protections."
+                            } else if search.is_empty() && filter.is_empty() {
                                 if seeds() {
                                     "No transfer data available."
                                 } else {
@@ -562,6 +619,7 @@ fn matches_row(row: &Value, filter: &str, search: &str) -> bool {
         "old" => i_field(row, &["age_days"]) >= 365,
         "bonus" => row["bonus_per_day"].is_number() || row["bonus_multiplier"].is_number(),
         "hold" => !b_field(row, &["satisfied"]),
+        "unknown" => row["other_seeders"].as_u64().is_none(),
         "duplicate" | "rare" | "sole_seeder" => b_field(row, &[filter]),
         status => s_field(row, &["status"]) == status,
     };
@@ -591,14 +649,15 @@ fn priority(row: &Value, order: &str, seeds: bool) -> u64 {
             .map_or(u64::MAX, |n| !n.max(0.).to_bits());
     }
     if seeds {
-        return row["seeders"].as_u64().unwrap_or(u64::MAX);
+        return row["other_seeders"].as_u64().unwrap_or(u64::MAX);
     }
     match s_field(row, &["status"]) {
-        "ready" => 0,
-        "waiting" => 1,
-        "awaiting" => 2,
-        "review" => 3,
-        _ => 4,
+        "cleanup_ready" => 0,
+        "ready" => 1,
+        "waiting" => 2,
+        "awaiting" => 3,
+        "review" => 4,
+        _ => 5,
     }
 }
 
@@ -616,6 +675,7 @@ fn age(row: &Value) -> String {
 
 fn file_row(file: &Value) -> AnyView {
     let (cls, status) = match s_field(file, &["status"]) {
+        "cleanup_ready" => ("badge warn", "Eligible for deletion"),
         "ready" => ("badge ok", "Ready to recycle"),
         "waiting" => ("badge warn", "Waiting on seeds"),
         "awaiting" => ("badge info", "Awaiting 720p"),
@@ -695,13 +755,13 @@ fn seed_details(seed: &Value) -> AnyView {
     if b_field(seed, &["sole_seeder"]) {
         tags.push(span_t("badge warn", "Only seeder".into()));
     } else {
-        let n = match seed["seeders"].as_u64() {
-            Some(1) => "1 seed".into(),
-            Some(n) => format!("{n} seeds"),
-            None => "Seeds unknown".into(),
+        let n = match seed["other_seeders"].as_u64() {
+            Some(1) => "1 other seeder".into(),
+            Some(n) => format!("{n} other seeders"),
+            None => "Seeder count unknown".into(),
         };
         tags.push(span_t(
-            if b_field(seed, &["rare"]) {
+            if b_field(seed, &["rare"]) || !seed["other_seeders"].is_number() {
                 "badge warn"
             } else {
                 "badge"
@@ -762,6 +822,13 @@ fn seed_details(seed: &Value) -> AnyView {
                         decimal(seed, "ratio")
                     )),
                     div_t("field-hint", format!("Goal {goal}")),
+                    div_t(
+                        "field-hint",
+                        format!(
+                            "At least {} other seeders",
+                            seed["minimum_other_seeders"].as_u64().unwrap_or(5)
+                        ),
+                    ),
                 ],
             ),
             el(
@@ -791,15 +858,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_cleanup_preview_requires_matching_switches_and_explicit_scope() {
+        let mut preview = json!({
+            "review_digest": "review",
+            "policy": {"enabled": false, "cleanup_replaced": true, "rules": []}
+        });
+        assert!(!valid_preview(&preview, false, true));
+        preview["cleanup_ready_bytes"] = json!(0);
+        assert!(valid_preview(&preview, false, true));
+        assert!(!valid_preview(&preview, true, true));
+        assert!(!valid_preview(&preview, false, false));
+        let local = json!({"status": "cleanup_ready"});
+        let protected = json!({"status": "waiting"});
+        assert!(matches_row(&local, "cleanup_ready", ""));
+        assert!(!matches_row(&protected, "cleanup_ready", ""));
+        assert!(priority(&local, "", false) < priority(&protected, "", false));
+    }
+
+    #[test]
     fn unknown_swarm_is_distinct_from_rare_and_solo() {
-        let rare = json!({"seeders": 1, "rare": true, "sole_seeder": false, "age_days": 365, "bonus_multiplier": null});
-        let solo = json!({"seeders": 1, "rare": true, "sole_seeder": true, "bonus_multiplier": 5});
-        let unknown = json!({"seeders": null, "rare": false, "age_days": null});
+        let rare = json!({"seeders": 5, "other_seeders": 4, "rare": true, "sole_seeder": false, "age_days": 365, "bonus_multiplier": null});
+        let solo = json!({"seeders": 1, "other_seeders": 0, "rare": true, "sole_seeder": true, "bonus_multiplier": 5});
+        let unknown =
+            json!({"seeders": null, "other_seeders": null, "rare": false, "age_days": null});
         assert!(matches_row(&rare, "old", ""));
         assert!(matches_row(&rare, "rare", ""));
         assert!(!matches_row(&rare, "sole_seeder", ""));
         assert!(!matches_row(&unknown, "old", ""));
         assert!(!matches_row(&unknown, "rare", ""));
+        assert!(matches_row(&unknown, "unknown", ""));
+        assert!(!matches_row(&solo, "unknown", ""));
         assert!(matches_row(&solo, "bonus", ""));
         assert!(priority(&rare, "", true) < priority(&unknown, "", true));
         assert!(

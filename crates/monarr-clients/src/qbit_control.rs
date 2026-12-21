@@ -7,15 +7,14 @@ use futures::stream::{self, StreamExt};
 use monarr_core::config::QbittorrentConfig;
 use monarr_core::{
     is_valid_qbit_api_key, is_valid_share_limit_action, is_valid_share_limits_mode,
-    validate_safe_qbit_preferences_json, DeletePolicy, GlobalSpeedLimits, MonarrError,
-    QbitBatchTransferAction, QbitCapabilities, QbitCategory, QbitCategoryOptions,
-    QbitDiagnosticIssue, QbitInstanceDiagnosis, QbitInstanceSnapshot, QbitLogEntry,
-    QbitNetworkInterface, QbitPathVerifyItem, QbitPathVerifyReport, QbitPeerLogEntry,
-    QbitProcessInfo, QbitQueuePriorityAction, QbitSafePreferences, QbitSpeedLimitsV2,
-    QbitSyncStateKind, QbitTestResult, QbitTorrentCreatorRequest, QbitVpnHealth, QbitVpnStatus,
-    Result, SecretString, TorrentPeerBatch, TransferBackend, TransferBackendKind,
-    TransferDetailView, TransferFile, TransferFilePriority, TransferInfo, TransferState,
-    TransferTuningPatch,
+    validate_safe_qbit_preferences_json, GlobalSpeedLimits, MonarrError, QbitBatchTransferAction,
+    QbitCapabilities, QbitCategory, QbitCategoryOptions, QbitDiagnosticIssue,
+    QbitInstanceDiagnosis, QbitInstanceSnapshot, QbitLogEntry, QbitNetworkInterface,
+    QbitPathVerifyItem, QbitPathVerifyReport, QbitPeerLogEntry, QbitProcessInfo,
+    QbitQueuePriorityAction, QbitSafePreferences, QbitSpeedLimitsV2, QbitSyncStateKind,
+    QbitTestResult, QbitTorrentCreatorRequest, QbitVpnHealth, QbitVpnStatus, Result, SecretString,
+    TorrentPeerBatch, TransferBackend, TransferBackendKind, TransferDetailView, TransferFile,
+    TransferFilePriority, TransferInfo, TransferState, TransferTuningPatch,
 };
 use monarr_metainfo::metainfo::TorrentMetainfo;
 use monarr_storage::StorageEngine;
@@ -2810,13 +2809,10 @@ impl QbittorrentBackend {
                 .await?;
             }
             QbitBatchTransferAction::Remove { delete_policy } => {
-                let del_files = match delete_policy {
-                    DeletePolicy::ForceDelete => "true",
-                    DeletePolicy::SafeHardlink | DeletePolicy::TorrentOnly => "false",
-                };
+                super::safe_remove::require_detach_only(*delete_policy)?;
                 self.post_form_with_retry_checked(
                     "/api/v2/torrents/delete",
-                    &[("hashes", joined.as_str()), ("deleteFiles", del_files)],
+                    &[("hashes", joined.as_str()), ("deleteFiles", "false")],
                 )
                 .await?;
             }

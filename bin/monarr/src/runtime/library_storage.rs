@@ -27,6 +27,9 @@ struct Video {
     monitored: bool,
     exact: bool,
     superseded: bool,
+    // Exact active successor, independent of the optional 720p search feature.
+    successor: Option<String>,
+    standalone: bool,
     duplicate: bool,
     replacement: Option<String>,
     counted: bool,
@@ -99,6 +102,8 @@ impl Video {
             age_days: row.get(17)?,
             monitored: row.get(18)?,
             superseded: row.get(19)?,
+            successor: None,
+            standalone: false,
             duplicate: false,
             replacement: None,
             counted: true,
@@ -130,6 +135,12 @@ fn group(files: &mut [Video]) {
         if indices.iter().filter(|i| files[**i].counted).count() < 2 {
             continue;
         }
+        let active: Vec<_> = indices
+            .iter()
+            .map(|&i| &files[i])
+            .filter(|f| !f.superseded && f.bytes > 0 && f.counted)
+            .map(|f| f.id.clone())
+            .collect();
         let preferred: Vec<_> = indices
             .iter()
             .map(|i| &files[*i])
@@ -138,6 +149,11 @@ fn group(files: &mut [Video]) {
             .collect();
         for &i in indices {
             files[i].duplicate = true;
+            if let [id] = active.as_slice() {
+                if files[i].superseded && files[i].counted {
+                    files[i].successor = Some(id.clone());
+                }
+            }
             if let [id] = preferred.as_slice() {
                 if files[i].candidate() {
                     files[i].replacement = Some(id.clone());
@@ -147,7 +163,12 @@ fn group(files: &mut [Video]) {
     }
 }
 
-async fn inventory(db: &Database, tv: bool, movies: bool) -> Result<Vec<Video>> {
+async fn inventory(
+    db: &Database,
+    tv: bool,
+    movies: bool,
+    include_retired: bool,
+) -> Result<Vec<Video>> {
     let mut files = db.with_conn_background(move |conn| {
         let mut stmt = conn.prepare_cached(
             "SELECT f.id,c.id,c.title,f.path,c.kind,
@@ -166,16 +187,44 @@ async fn inventory(db: &Database, tv: bool, movies: bool) -> Result<Vec<Video>> 
                   THEN CASE WHEN json_type(d.node_ids_json)='array' AND json_array_length(d.node_ids_json)=1
                     AND json_type(d.node_ids_json,'$[0]')='text' THEN json_extract(d.node_ids_json,'$[0]') END END
              WHERE ((?1 AND c.kind='tv') OR (?2 AND c.kind='movie')) AND NOT monarr_restricted_kind(c.kind)
-               AND (f.superseded=0 OR (f.superseded=1 AND f.source_info_hash IS NOT NULL
+               AND (?3 OR f.superseded=0 OR (f.superseded=1 AND f.source_info_hash IS NOT NULL
                     AND EXISTS (SELECT 1 FROM transfer_bindings b WHERE b.info_hash=f.source_info_hash
                                  AND b.catalog_item_id=c.id AND b.state='seeding')))
              ORDER BY c.id,f.superseded,f.id").map_err(db_err)?;
-        let rows = stmt.query_map(params![tv,movies], Video::from_row).map_err(db_err)?;
+        let rows = stmt.query_map(params![tv,movies,include_retired], Video::from_row).map_err(db_err)?;
         rows.filter_map(|row| match row {
             Ok(f) if monarr_core::is_restricted_catalog_path(Path::new(&f.path)) => None,
             other => Some(other.map_err(db_err))
         }).collect::<Result<Vec<_>>>()
     }).await?;
+    // Retired mappings can outlive their paths. The storage review includes
+    // surviving originals even when their old torrent has disappeared.
+    if include_retired {
+        files = tokio::task::spawn_blocking(move || {
+            files.retain_mut(|f| {
+                if !f.superseded {
+                    return true;
+                }
+                let path = Path::new(&f.path);
+                match std::fs::symlink_metadata(path) {
+                    Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+                    Ok(meta) => {
+                        f.standalone = meta.is_file()
+                            && monarr_storage::StorageEngine::inspect_file(path).is_ok_and(|id| {
+                                id.ino != 0
+                                    && id.nlink == 1
+                                    && (id.dev, id.ino) == f.inode
+                                    && id.size_bytes == f.bytes
+                            });
+                        true
+                    }
+                }
+            });
+            files
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(e.to_string()))?;
+    }
     group(&mut files);
     Ok(files)
 }
@@ -216,18 +265,19 @@ fn summary(files: &[Video]) -> Value {
 }
 
 impl MonarrRuntime {
-    async fn video_inventory(&self) -> Result<Vec<Video>> {
+    async fn video_inventory(&self, include_retired: bool) -> Result<Vec<Video>> {
         self.gate_media_kind(None)?;
         inventory(
             &self.db,
             self.registry.is_enabled_sync(ModuleId::MediaTv),
             self.registry.is_enabled_sync(ModuleId::MediaMovies),
+            include_retired,
         )
         .await
     }
 
     pub(super) async fn video_quality_summary(&self) -> Result<Value> {
-        Ok(summary(&self.video_inventory().await?))
+        Ok(summary(&self.video_inventory(false).await?))
     }
 }
 
@@ -307,6 +357,31 @@ mod tests {
             true
         );
         assert!(rt.library_storage("A", Some(apply)).await.is_err());
+        // A retired file with no remaining source binding must stay visible
+        // for review. A policy receipt cannot switch cleanup into search.
+        let dir = tmp.path().join("retired.mkv");
+        std::fs::write(&dir, b"prior")?;
+        let identity = monarr_storage::StorageEngine::inspect_file(&dir)?;
+        rt.db.with_conn(move |c| {
+            c.execute("UPDATE media_files SET path=?1,size_bytes=5,dev=?2,ino=?3,superseded=1 WHERE id='c'",
+                params![dir.to_string_lossy(),identity.dev as i64,identity.ino as i64]).map_err(db_err)?;
+            Ok(())
+        }).await?;
+        let cleanup = json!({"enabled":false,"cleanup_replaced":true,"rules":[]});
+        let report = rt
+            .library_storage("A", Some(json!({"policy":cleanup})))
+            .await?;
+        let retired = report["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == "c")
+            .unwrap();
+        assert_eq!(retired["superseded"], true);
+        assert_eq!(retired["successor_id"], "a");
+        assert_eq!(retired["status"], "review");
+        assert_eq!(report["cleanup_ready_bytes"], 0);
+        assert!(rt.library_storage("A",Some(json!({"policy":{"enabled":true,"cleanup_replaced":true,"rules":[]},"review_digest":report["review_digest"]}))).await.is_err());
         Ok(())
     }
 }

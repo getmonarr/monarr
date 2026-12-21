@@ -981,6 +981,17 @@ impl GuardianEngine {
         &self,
         include_orphans: bool,
     ) -> Result<(GuardianAuditReport, Vec<(TransferInfo, DeletePolicy)>)> {
+        self.audit_with_repair_candidates(include_orphans, None)
+            .await
+    }
+
+    // A confirmed withdrawal can still start a replacement search. Capture
+    // those rows before applying the seeder floor, never as prune approvals.
+    async fn audit_with_repair_candidates(
+        &self,
+        include_orphans: bool,
+        mut search_only: Option<&mut HashSet<String>>,
+    ) -> Result<(GuardianAuditReport, Vec<(TransferInfo, DeletePolicy)>)> {
         let started = Instant::now();
         let now = Utc::now();
 
@@ -1301,13 +1312,28 @@ impl GuardianEngine {
 
         // Apply retention only after counting the full unregistered wave so
         // a protected seed cannot hide a tracker-wide outage.
-        let holds = seeding::SeedHolds::load(&self.db, &self.transfers).await?;
+        let candidates = entries
+            .iter()
+            .zip(&decisions)
+            .filter(|(entry, _)| {
+                matches!(
+                    entry.classification,
+                    GuardianClassification::EligibleForPrune | GuardianClassification::Unregistered
+                )
+            })
+            .map(|(_, (t, _))| t);
+        let holds = seeding::SeedHolds::load(&self.db, &self.transfers, candidates).await?;
         for entry in &mut entries {
             if matches!(
                 entry.classification,
                 GuardianClassification::EligibleForPrune | GuardianClassification::Unregistered
             ) {
                 if let Some(reason) = holds.reason(&entry.info_hash) {
+                    if entry.classification == GuardianClassification::Unregistered {
+                        if let Some(candidates) = search_only.as_deref_mut() {
+                            candidates.insert(entry.info_hash.clone());
+                        }
+                    }
                     entry.classification = GuardianClassification::ProtectedHnR;
                     entry.reason = reason.into();
                     entry.recommended_action = "keep_seeding".into();
@@ -2858,6 +2884,31 @@ mod tests {
     #[cfg(unix)]
     mod swaparr;
 
+    // Keep unrelated authorization, reader and staging tests on their
+    // intended path with explicit live evidence from their mock clients.
+    pub(crate) async fn healthy_seed(
+        backend: &dyn TransferBackend,
+        hash: &str,
+    ) -> Result<monarr_core::TransferDetailView> {
+        let mut info = backend
+            .get_transfer(hash)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound("mock transfer missing".into()))?;
+        info.instance_id = backend.instance_id().to_owned();
+        let host = info.tracker_domain.as_deref().unwrap_or("tracker.example");
+        let tracker = monarr_core::TransferTrackerInfo {
+            url: format!("https://{host}/announce"),
+            status: "working".into(),
+            num_seeds: Some(6),
+            ..Default::default()
+        };
+        Ok(monarr_core::TransferDetailView {
+            info,
+            trackers: vec![tracker],
+            ..Default::default()
+        })
+    }
+
     fn sample_transfer(seed_hours: u64, ratio: f64, tracker_status: Option<&str>) -> TransferInfo {
         TransferInfo {
             id: "hash1".into(),
@@ -3699,6 +3750,9 @@ mod tests {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone())
+        }
+        async fn inspect_transfer(&self, hash: &str) -> Result<monarr_core::TransferDetailView> {
+            crate::tests::healthy_seed(self, hash).await
         }
         async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
             Ok(self

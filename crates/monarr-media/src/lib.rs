@@ -5,6 +5,7 @@ tokio::task_local! { pub(crate) static DEFER_TRANSFER_FINISH: (); }
 
 mod catalog_coverage;
 mod catalog_runtime;
+mod catalog_seeding;
 #[cfg(feature = "tv")]
 mod dated_tv;
 pub mod domain_automation;

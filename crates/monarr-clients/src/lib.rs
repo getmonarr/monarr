@@ -3527,15 +3527,10 @@ impl TransferBackend for QbittorrentBackend {
                 .await?;
             }
             TransferAction::Remove => {
-                // SafeHardlink & TorrentOnly never ask qBittorrent to blindly delete files on disk;
-                // only explicit ForceDelete sets deleteFiles=true.
-                let del_files = match delete_policy {
-                    DeletePolicy::ForceDelete => "true",
-                    DeletePolicy::SafeHardlink | DeletePolicy::TorrentOnly => "false",
-                };
+                safe_remove::require_detach_only(delete_policy)?;
                 self.post_form_with_retry_checked(
                     "/api/v2/torrents/delete",
-                    &[("hashes", info_hash), ("deleteFiles", del_files)],
+                    &[("hashes", info_hash), ("deleteFiles", "false")],
                 )
                 .await?;
             }
@@ -5122,8 +5117,8 @@ impl TransferBackend for TransmissionBackend {
         };
         let mut args = serde_json::json!({ "ids": [hash] });
         if action == TransferAction::Remove {
-            let delete_local = matches!(delete_policy, DeletePolicy::ForceDelete);
-            args["delete-local-data"] = serde_json::Value::Bool(delete_local);
+            safe_remove::require_detach_only(delete_policy)?;
+            args["delete-local-data"] = serde_json::Value::Bool(false);
         }
         let _ = self.rpc_call(method, args).await?;
         Ok(())
@@ -11887,6 +11882,17 @@ mod tests {
             )
             .await
             .unwrap();
+
+        let err = router
+            .batch_control(
+                &["aaaa000000000000000000000000000000000001".into()],
+                &QbitBatchTransferAction::Remove {
+                    delete_policy: DeletePolicy::ForceDelete,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MonarrError::Policy(_)), "{err}");
 
         assert_eq!(tag_calls.load(Ordering::SeqCst), 1);
         assert_eq!(

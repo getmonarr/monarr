@@ -2146,6 +2146,12 @@ mod tests {
             async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
                 Ok(self.0.read().unwrap().clone())
             }
+            async fn inspect_transfer(
+                &self,
+                hash: &str,
+            ) -> Result<monarr_core::TransferDetailView> {
+                crate::tests::healthy_seed(self, hash).await
+            }
             async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
                 Ok(self
                     .0
@@ -2794,6 +2800,12 @@ mod tests {
             async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
                 Ok(self.0.read().unwrap().clone())
             }
+            async fn inspect_transfer(
+                &self,
+                hash: &str,
+            ) -> Result<monarr_core::TransferDetailView> {
+                crate::tests::healthy_seed(self, hash).await
+            }
             async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
                 Ok(self
                     .0
@@ -3312,6 +3324,12 @@ mod tests {
             }
             async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
                 Ok(self.0.read().unwrap().clone())
+            }
+            async fn inspect_transfer(
+                &self,
+                hash: &str,
+            ) -> Result<monarr_core::TransferDetailView> {
+                crate::tests::healthy_seed(self, hash).await
             }
             async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
                 Ok(self

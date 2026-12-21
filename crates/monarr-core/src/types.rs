@@ -1685,6 +1685,61 @@ pub struct TransferDetailView {
     pub webseeds: Vec<String>,
 }
 
+/// Minimum peers that must remain on *each* tracker after removing our seed.
+pub const MIN_OTHER_SEEDERS: u32 = 5;
+
+/// Tracker scrape totals can include this client, even if its state just changed.
+pub const fn other_seeders(total: u32) -> u32 {
+    total.saturating_sub(1)
+}
+
+impl TransferDetailView {
+    /// A sorted list of hosts binds a removal review to its tracker routes without
+    /// retaining announce credentials or relying on aggregate/connected counts.
+    /// Every mirror must independently pass the floor, including the primary.
+    pub fn verified_seed_routes(&self) -> Option<Vec<String>> {
+        let t = &self.info;
+        if self.trackers.is_empty()
+            || t.has_tracker_error == Some(true)
+            || t.has_tracker_warning == Some(true)
+            || t.has_other_announce_error == Some(true)
+        {
+            return None;
+        }
+        let mut routes = Vec::with_capacity(self.trackers.len());
+        for tracker in &self.trackers {
+            let url = url::Url::parse(&tracker.url).ok()?;
+            if !matches!(url.scheme(), "http" | "https" | "udp")
+                || tracker.status != "working"
+                || !matches!(
+                    tracker.msg.trim().to_ascii_lowercase().as_str(),
+                    "" | "ok" | "success" | "working"
+                )
+                || other_seeders(tracker.num_seeds?.try_into().ok()?) < MIN_OTHER_SEEDERS
+            {
+                return None;
+            }
+            let host = url.host_str()?.trim_end_matches('.');
+            if host.is_empty() {
+                return None;
+            }
+            routes.push(host.to_ascii_lowercase());
+        }
+        if let Some(primary) = t.tracker_domain.as_deref() {
+            if !routes
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(primary.trim_end_matches('.')))
+            {
+                return None;
+            }
+        } else if t.is_private {
+            return None;
+        }
+        routes.sort_unstable();
+        Some(routes)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MigratedSeedStats {
     pub downloaded_bytes: u64,

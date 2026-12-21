@@ -62,6 +62,18 @@ impl Video {
         statuses
     }
 
+    fn cleanup_target(&self) -> Option<&str> {
+        (self.superseded
+            && self.counted
+            && self.monitored
+            && self.standalone
+            && self.exact
+            && self.edition.is_none()
+            && self.hash.is_none())
+        .then_some(self.successor.as_deref())
+        .flatten()
+    }
+
     fn search_target(&self) -> bool {
         self.candidate()
             && self.monitored
@@ -87,6 +99,42 @@ impl Video {
                 "review",
                 "Check episode coverage or edition. No automatic removal.",
             );
+        }
+        if self.superseded {
+            if self.hash.is_some() && seeds.is_empty() {
+                return status(
+                    "review",
+                    "Original torrent unavailable. Other seeders cannot be verified.",
+                );
+            }
+            if seeds.is_empty() {
+                if !self.standalone {
+                    return status(
+                        "review",
+                        "Shared file or changed file identity. Keep the original.",
+                    );
+                }
+                let Some(new) = self.cleanup_target() else {
+                    return status("review", "No unique active replacement for this original.");
+                };
+                if !recycling_available {
+                    return status(
+                        "review",
+                        "Cleanup blocked by Guardian, client access or automation settings.",
+                    );
+                }
+                if !guardian
+                    .replaced_local_eligible(&self.id, new)
+                    .await
+                    .unwrap_or(false)
+                {
+                    return status(
+                        "review",
+                        "Local import history or replacement safety could not be verified.",
+                    );
+                }
+                return status("cleanup_ready","Replaced local file. Recheck both files and all clients before permanent deletion.");
+            }
         }
         if self.px == 0 {
             return status("review", "Resolution unknown");
@@ -184,7 +232,9 @@ impl MonarrRuntime {
             SeedInventory::default()
         };
         let guardian_ready = self.guardian.storage_recycling_allowed();
-        if !guardian_ready {
+        if self.guardian.config().auto_replace_unregistered {
+            warnings.push("Guardian permits scheduled cleanup only for tracker withdrawals. Standalone replacements are on hold.");
+        } else if !guardian_ready {
             warnings.push("Recycling is blocked by Guardian settings. Check dry run, automation, withdrawal-only mode and hit-and-run enforcement.");
         }
         let cfg = self.config.read().await.clone();
@@ -226,11 +276,12 @@ impl MonarrRuntime {
                 trackers.insert(monarr_guardian::canonical_tracker_group(host));
             }
         }
-        let videos = self.video_inventory().await?;
+        let videos = self.video_inventory(true).await?;
         let mut files = Vec::with_capacity(videos.len());
         let mut library = 0u64;
         let mut potential = 0u64;
         let mut ready = 0u64;
+        let mut cleanup_ready = 0u64;
         let mut waiting = 0u64;
         let mut awaiting = 0u64;
         let mut review = ring::digest::Context::new(&ring::digest::SHA256);
@@ -253,26 +304,38 @@ impl MonarrRuntime {
                 potential = potential.saturating_add(f.bytes);
             }
             match status {
+                "cleanup_ready" => cleanup_ready = cleanup_ready.saturating_add(f.bytes),
                 "ready" => ready = ready.saturating_add(f.bytes),
                 "waiting" => waiting = waiting.saturating_add(f.bytes),
                 "awaiting" => awaiting = awaiting.saturating_add(f.bytes),
                 _ => {}
             }
-            if change.is_some() && policy.enabled && f.candidate() {
+            if change.is_some()
+                && ((policy.enabled && f.candidate()) || (policy.cleanup_replaced && f.superseded))
+            {
                 review.update(
-                    json!([f.id, f.inode, f.bytes, f.hash, f.replacement, status])
-                        .to_string()
-                        .as_bytes(),
+                    json!([
+                        f.id,
+                        f.inode,
+                        f.bytes,
+                        f.hash,
+                        f.replacement,
+                        f.successor,
+                        f.standalone,
+                        status
+                    ])
+                    .to_string()
+                    .as_bytes(),
                 );
             }
             files.push(json!({"id":f.id,"item_id":f.item,"title":f.title,"path":f.path,
                 "episode":f.episode,"edition":f.edition,"resolution":resolution(f.px),"bytes":f.bytes,
                 "potential_bytes":if f.replacement.is_some() { f.bytes } else { 0 },
-                "counted":f.counted,"monitored":f.monitored,"replacement_id":f.replacement,
+                "counted":f.counted,"monitored":f.monitored,"replacement_id":f.replacement,"superseded":f.superseded,"successor_id":f.successor,
                 "age_days":f.age_days,"duplicate":f.duplicate,"status":status,"reason":reason,"seed":seeds}));
         }
         let mut report = json!({"library_bytes":library,"potential_bytes":potential,
-            "ready_bytes":ready,"waiting_bytes":waiting,"awaiting_bytes":awaiting,
+            "ready_bytes":ready,"cleanup_ready_bytes":cleanup_ready,"waiting_bytes":waiting,"awaiting_bytes":awaiting,
             "policy":policy,"trackers":trackers,"seeds":inventory.all(),"warnings":warnings});
         report["files"] = Value::Array(files);
         if let Some(change) = change {
@@ -322,7 +385,7 @@ impl MonarrRuntime {
     /// protected release from starving later entries. A search is never a delete.
     pub(in crate::runtime) async fn video_storage_tick(&self) -> Result<()> {
         let policy = StoragePolicy::load(&self.db).await?;
-        if !policy.enabled || self.core_cancel.is_cancelled() {
+        if (!policy.enabled && !policy.cleanup_replaced) || self.core_cancel.is_cancelled() {
             return Ok(());
         }
         self.gate(ModuleId::Guardian)?;
@@ -332,12 +395,24 @@ impl MonarrRuntime {
         if !self.guardian.storage_recycling_allowed() || clients == 0 {
             return Ok(());
         }
-        let videos = self.video_inventory().await?;
+        let videos = self.video_inventory(true).await?;
         let cfg = self.config.read().await;
+        let cleanup: Vec<_> = videos
+            .iter()
+            .filter_map(|f| {
+                if policy.cleanup_replaced && f.in_scope(&cfg) {
+                    f.cleanup_target().map(|new| (f, new))
+                } else {
+                    None
+                }
+            })
+            .collect();
         let candidates: Vec<_> = videos
             .iter()
             .filter(|f| {
-                f.candidate()
+                policy.enabled
+                    && (!f.superseded || f.hash.is_some())
+                    && f.candidate()
                     && f.monitored
                     && f.in_scope(&cfg)
                     && (f.hash.is_none() || clients == 1)
@@ -345,12 +420,29 @@ impl MonarrRuntime {
             })
             .collect();
         drop(cfg);
-        if candidates.is_empty() {
+        if candidates.is_empty() && cleanup.is_empty() {
             return Ok(());
         }
         // Avoid acquiring a second copy while the first is protected or owed
         // to a tracker. Repeat the live checks independently before any move.
         let inventory = self.guardian.seed_inventory(&policy.rules).await?;
+        if !cleanup.is_empty() {
+            let key = "library.storage.cleanup.cursor";
+            let index = self.storage_offset(key, cleanup.len()).await?;
+            let (f, new) = cleanup[index];
+            self.db.set_kv(key, &json!(index + 1)).await?;
+            if f.seeds(&inventory).is_empty() && !self.core_cancel.is_cancelled() {
+                self.ensure_mutations_allowed_for_kind(f.kind, "library_storage_cleanup")
+                    .await?;
+                let bin = self.config.read().await.media.ffprobe_bin.clone();
+                self.guardian
+                    .reclaim_replaced_local(&policy, &f.id, new, Path::new(&bin))
+                    .await?;
+            }
+        }
+        if !policy.enabled {
+            return Ok(());
+        }
         let candidates: Vec<_> = candidates
             .into_iter()
             .filter(|f| {

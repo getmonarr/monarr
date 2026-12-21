@@ -3844,6 +3844,30 @@ async fn manual_torrent_admission_pins_options_and_never_replays_a_lost_reply() 
 }
 
 #[cfg(feature = "bt-external")]
+async fn healthy_seed_detail(
+    backend: &dyn TransferBackend,
+    hash: &str,
+) -> Result<monarr_core::TransferDetailView> {
+    let mut info = backend
+        .get_transfer(hash)
+        .await?
+        .ok_or_else(|| MonarrError::NotFound("mock transfer missing".into()))?;
+    info.instance_id = backend.instance_id().to_owned();
+    let host = info.tracker_domain.as_deref().unwrap_or("tracker.example");
+    let tracker = monarr_core::TransferTrackerInfo {
+        url: format!("https://{host}/announce"),
+        status: "working".into(),
+        num_seeds: Some(6),
+        ..Default::default()
+    };
+    Ok(monarr_core::TransferDetailView {
+        info,
+        trackers: vec![tracker],
+        ..Default::default()
+    })
+}
+
+#[cfg(feature = "bt-external")]
 #[tokio::test]
 async fn control_transfer_safe_hardlink_preserves_nlink2_and_unlinks_unshared_file() {
     let tmp = TempDirGuard::new("monarr-safe-hl-ctrl");
@@ -3892,6 +3916,9 @@ async fn control_transfer_safe_hardlink_preserves_nlink2_and_unlinks_unshared_fi
                 }
             }
             Ok(rows)
+        }
+        async fn inspect_transfer(&self, hash: &str) -> Result<monarr_core::TransferDetailView> {
+            healthy_seed_detail(self, hash).await
         }
         async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
             Ok(self
@@ -8310,6 +8337,9 @@ async fn w02_axum_router_enforces_scoped_receipts_w04_fence_and_reversible_resto
         async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
             Ok(self.transfers.lock().await.clone())
         }
+        async fn inspect_transfer(&self, hash: &str) -> Result<monarr_core::TransferDetailView> {
+            healthy_seed_detail(self, hash).await
+        }
         async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
             Ok(self
                 .transfers
@@ -8781,6 +8811,9 @@ async fn w02_staging_receipt_recovery_across_restart_parents_and_holds() {
         }
         async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
             Ok(self.transfers.lock().await.clone())
+        }
+        async fn inspect_transfer(&self, hash: &str) -> Result<monarr_core::TransferDetailView> {
+            healthy_seed_detail(self, hash).await
         }
         async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
             Ok(self
@@ -9265,6 +9298,9 @@ async fn w02_w04_scheduled_guardian_and_retention_enforce_live_fence_at_last_rev
                 }
             }
             Ok(self.transfers.lock().await.clone())
+        }
+        async fn inspect_transfer(&self, hash: &str) -> Result<monarr_core::TransferDetailView> {
+            healthy_seed_detail(self, hash).await
         }
         async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
             Ok(self

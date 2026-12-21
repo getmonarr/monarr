@@ -35,7 +35,7 @@ pub struct SeedRule {
     pub mode: SeedMode,
     /// Optional estimate for trackers with a custom sole-seeder reward.
     pub bonus_multiplier: Option<f64>,
-    /// Inclusive swarm floor. None disables the optional rarity hold.
+    /// Optional stricter minimum number of other seeders. The global floor always applies.
     pub protect_below: Option<u32>,
 }
 
@@ -134,6 +134,8 @@ pub struct SeedStatus {
     pub age_days: Option<i64>,
     pub age_source: &'static str,
     pub seeders: Option<u32>,
+    pub other_seeders: Option<u32>,
+    pub minimum_other_seeders: u32,
     pub seeding: bool,
     pub rare: bool,
     pub sole_seeder: bool,
@@ -159,6 +161,12 @@ fn matching_rule<'a>(host: &str, rules: &'a [SeedRule]) -> Option<&'a SeedRule> 
         .iter()
         .filter(|r| tracker_domains_equivalent(host, &r.tracker_domain))
         .max_by_key(|r| r.tracker_domain.len())
+}
+
+fn minimum_others(rule: Option<&SeedRule>) -> u32 {
+    rule.and_then(|r| r.protect_below)
+        .unwrap_or_default()
+        .max(monarr_core::MIN_OTHER_SEEDERS)
 }
 
 impl Swarm {
@@ -189,16 +197,14 @@ impl Swarm {
         {
             return Some("A complete, active seed and valid counters are required");
         }
+        match self.seeders.map(monarr_core::other_seeders) {
+            None => return Some("Other seeder count unknown. Keep this torrent"),
+            Some(n) if n < minimum_others(rule) => return Some("Protected by the low seeder rule"),
+            _ => {}
+        }
         let rule = rule?;
         if rule.validate().is_err() {
             return Some("Invalid seed rule");
-        }
-        if let Some(limit) = rule.protect_below {
-            match self.seeders {
-                None => return Some("Swarm size unknown. Rarity protection active"),
-                Some(count) if count <= limit => return Some("Protected by the low seeder rule"),
-                _ => {}
-            }
         }
         (!rule.met(t.seed_time_secs as f64 / 3600., t.ratio))
             .then_some("Seed time or ratio goal pending")
@@ -233,17 +239,15 @@ fn swarms(t: &TransferInfo, trackers: &[TransferTrackerInfo]) -> BTreeMap<String
             // Mirrors sometimes report different totals. Use the smaller one
             // for protection, never add them together.
             swarm.seeders = Some(swarm.seeders.map_or(count, |n| n.min(count)));
+        } else {
+            // A missing count on any mirror cannot be cleared by a healthier mirror.
+            swarm.uncertain = true;
         }
     }
     if by_host.is_empty() {
         by_host.insert(String::new(), Swarm::default());
     }
-    if by_host.len() == 1 {
-        for swarm in by_host.values_mut() {
-            // num_seeds on a transfer counts connected peers, not the swarm.
-            swarm.seeders = swarm.seeders.or_else(|| swarm_size(t.num_complete));
-        }
-    }
+    // Aggregate client counts can be stale or refer to another tracker.
     by_host
 }
 
@@ -280,6 +284,10 @@ fn assess(
         let is_btn = is_immutable_btn_tracker_domain(&host);
         let seeders = swarm.seeders;
         let healthy = swarm.confirmed(t);
+        let other_seeders = seeders
+            .filter(|_| healthy && !shared)
+            .map(monarr_core::other_seeders);
+        let minimum_other_seeders = minimum_others(rule);
         let sole_seeder = healthy && seeding && seeders == Some(1);
         let mut bonus_multiplier = None;
         let mut bonus_per_day = None;
@@ -340,7 +348,9 @@ fn assess(
             mode: rule.map_or(SeedMode::Either, |r| r.mode),
             age_days: start.map(|d| (now - d).num_days()),
             age_source,
-            rare: seeders.is_some_and(|n| n <= 3),
+            other_seeders,
+            minimum_other_seeders,
+            rare: other_seeders.is_some_and(|n| n < minimum_other_seeders),
             sole_seeder,
             bonus_multiplier,
             bonus_per_day,
@@ -512,13 +522,17 @@ impl GuardianEngine {
 // trackers. A mixed-tracker torrent can hide a protected secondary tracker.
 fn configured_hold(detail: &TransferDetailView, rules: &[SeedRule]) -> Option<&'static str> {
     let t = &detail.info;
-    if t.progress < 1. && t.state != TransferState::Seeding {
+    if t.backend == monarr_core::TransferBackendKind::Usenet
+        || (t.progress < 1. && t.state != TransferState::Seeding)
+    {
         return None;
     }
     let hosts = swarms(t, &detail.trackers);
     hosts.iter().find_map(|(host, swarm)| {
-        let rule = matching_rule(host, rules)?;
-        swarm.hold(t, hosts.len() > 1, Some(rule))
+        if host.is_empty() {
+            return Some("Unknown tracker");
+        }
+        swarm.hold(t, hosts.len() > 1, matching_rule(host, rules))
     })
 }
 
@@ -527,16 +541,59 @@ fn configured_hold(detail: &TransferDetailView, rules: &[SeedRule]) -> Option<&'
 pub(super) struct SeedHolds(HashMap<String, &'static str>);
 
 impl SeedHolds {
-    pub(super) async fn load(db: &Database, clients: &TransferRouter) -> Result<Self> {
-        let mut holds = Self::default();
+    pub(super) async fn load<'a>(
+        db: &Database,
+        clients: &TransferRouter,
+        rows: impl Iterator<Item = &'a TransferInfo>,
+    ) -> Result<Self> {
+        use monarr_core::{TransferBackend, TransferBackendKind};
         let policy = super::StoragePolicy::load(db).await?;
-        if !policy.rules.is_empty() {
-            for detail in clients.list_seed_details().await? {
-                if let Some(reason) = configured_hold(&detail, &policy.rules) {
-                    holds
-                        .0
-                        .insert(detail.info.info_hash.to_ascii_lowercase(), reason);
+        let mut holds = Self::default();
+        let rows: Vec<_> = rows
+            .filter(|t| {
+                t.backend != TransferBackendKind::Usenet
+                    && (t.progress >= 1. || t.state == TransferState::Seeding)
+            })
+            .collect();
+        // Native clients expose every tracker's counters in one call. Do not
+        // hydrate files again or fall back to per-hash requests for missing rows.
+        let mut native = HashMap::new();
+        for qb in clients.qbit_backends().await {
+            if !rows.iter().any(|t| t.instance_id == qb.instance_id()) {
+                continue;
+            }
+            let mut listing = HashMap::new();
+            for detail in qb.seed_listing(false).await? {
+                listing.insert(detail.info.info_hash.to_ascii_lowercase(), detail);
+            }
+            native.insert(qb.instance_id().to_owned(), listing);
+        }
+        for t in rows {
+            let hash = t.info_hash.to_ascii_lowercase();
+            let detail = if let Some(listing) = native.get_mut(&t.instance_id) {
+                listing.remove(&hash)
+            } else if let Some(owner) = clients
+                .backend_for_instance(&t.instance_id)
+                .await
+                .filter(|b| b.kind() == TransferBackendKind::Qbittorrent)
+            {
+                // Independently registered adapters may only support single inspection.
+                owner.inspect_transfer(&hash).await.ok()
+            } else {
+                None
+            };
+            let reason = match detail {
+                Some(d)
+                    if super::tagging::same_observation(t, &d.info).is_ok()
+                        && t.state == d.info.state
+                        && t.progress == d.info.progress =>
+                {
+                    configured_hold(&d, &policy.rules)
                 }
+                _ => Some("Tracker confirmation unavailable"),
+            };
+            if let Some(reason) = reason {
+                holds.0.insert(hash, reason);
             }
         }
         Ok(holds)
@@ -554,13 +611,12 @@ pub(super) async fn recheck_detach(
     clients: &TransferRouter,
     current: &TransferInfo,
 ) -> Result<()> {
-    if current.progress < 1. && current.state != TransferState::Seeding {
+    if current.backend == monarr_core::TransferBackendKind::Usenet
+        || (current.progress < 1. && current.state != TransferState::Seeding)
+    {
         return Ok(());
     }
     let policy = super::StoragePolicy::load(db).await?;
-    if policy.rules.is_empty() {
-        return Ok(());
-    }
     let changed = || MonarrError::Policy("Seed evidence or retention settings changed".into());
     let owner = clients
         .backend_for_instance(&current.instance_id)

@@ -21,6 +21,7 @@ struct LocalPair {
     kept: PathBuf,
     languages: (String, String),
     revision: String,
+    original_digest: String,
 }
 
 // Sonarr and Radarr persist {id,name} objects. Native imports use names.
@@ -48,13 +49,25 @@ fn languages(raw: &str) -> Option<std::collections::HashSet<Language>> {
 }
 
 async fn pair(db: &Database, old: &str, new: &str) -> Result<Option<LocalPair>> {
+    lookup(db, old, new, false).await
+}
+
+// Permanent cleanup only accepts a superseded local publication and a
+// separately recorded upgrade. An absent hash on a migrated file is not
+// proof of how it arrived. Bind both import receipts to the stored digests.
+async fn lookup(
+    db: &Database,
+    old: &str,
+    new: &str,
+    superseded: bool,
+) -> Result<Option<LocalPair>> {
     let owner = monarr_core::movie_owner::current()?;
     let (old, new) = (old.to_owned(), new.to_owned());
     db.with_conn_background(move |c| {
         c.query_row("SELECT c.id,c.kind,c.root_path,f.path,k.path,
             json_array(c.metadata_json,c.updated_at,c.quality_profile,n.updated_at,n.domain_meta_json,
                f.imported_at,f.dev,f.ino,f.size_bytes,hex(r.sha256),d.updated_at,
-               k.imported_at,k.dev,k.ino,k.size_bytes,hex(s.sha256),j.updated_at,d.node_ids_json),d.languages_json,j.languages_json
+               k.imported_at,k.dev,k.ino,k.size_bytes,hex(s.sha256),j.updated_at,d.node_ids_json),d.languages_json,j.languages_json,lower(hex(r.sha256))
          FROM media_files f JOIN catalog_items c ON c.id=f.catalog_item_id
          JOIN media_files k ON k.catalog_item_id=c.id AND k.id=?2
          JOIN media_file_revisions r ON r.media_file_id=f.id
@@ -62,7 +75,23 @@ async fn pair(db: &Database, old: &str, new: &str) -> Result<Option<LocalPair>> 
          JOIN media_file_details d ON d.media_file_id=f.id
          JOIN media_file_details j ON j.media_file_id=k.id AND j.node_ids_json=d.node_ids_json
          LEFT JOIN catalog_nodes n ON n.catalog_item_id=c.id AND n.id=json_extract(d.node_ids_json,'$[0]')
-         WHERE f.id=?1 AND f.id<>k.id AND f.superseded=0 AND k.superseded=0
+         WHERE f.id=?1 AND f.id<>k.id AND f.superseded=?3 AND k.superseded=0
+           AND (?3=0 OR (
+             julianday(k.imported_at)>julianday(f.imported_at)
+             AND EXISTS (SELECT 1 FROM import_effects o WHERE o.media_file_id=f.id
+                AND o.catalog_item_id=c.id AND o.kind=c.kind AND o.imported_at=f.imported_at
+                AND o.revision=r.sha256 AND o.hardlinked=0 AND o.state='done')
+             AND EXISTS (SELECT 1 FROM import_effects u WHERE u.media_file_id=k.id
+                AND u.catalog_item_id=c.id AND u.kind=c.kind AND u.imported_at=k.imported_at
+                AND u.revision=s.sha256 AND u.is_upgrade=1 AND u.state='done')
+             AND NOT EXISTS (SELECT 1 FROM transfer_file_bindings WHERE relative_path=f.path)
+             AND NOT EXISTS (SELECT 1 FROM inode_index i WHERE i.dev=f.dev AND i.ino=f.ino
+                  AND coalesce(i.source_transfer_hash,'')<>'')
+             AND NOT EXISTS (SELECT 1 FROM crossseed_records x WHERE x.link_path=f.path)
+             AND NOT EXISTS (SELECT 1 FROM catalog_nodes z WHERE z.catalog_item_id=c.id
+                AND (json_extract(z.domain_meta_json,'$.episode_file_id')=f.id
+                  OR json_extract(z.domain_meta_json,'$.dated_tv_file_id')=f.id))
+           ))
            AND f.source_info_hash IS NULL AND f.dev>0 AND f.ino>0 AND f.size_bytes>0 AND k.size_bytes>0
            AND c.monitored=1 AND c.status NOT IN ('retired','unmonitored')
            AND c.kind IN ('movie','tv') AND NOT monarr_restricted_kind(c.kind)
@@ -93,7 +122,8 @@ async fn pair(db: &Database, old: &str, new: &str) -> Result<Option<LocalPair>> 
            AND NOT EXISTS(SELECT 1 FROM postprocess_jobs WHERE catalog_item_id=c.id AND status IN ('queued','pending','running','retry_wait'))
            AND NOT EXISTS(SELECT 1 FROM import_effects WHERE catalog_item_id=c.id AND state NOT IN ('suppressed','done'))
            AND NOT EXISTS(SELECT 1 FROM kv_settings WHERE key IN ('publication.rename.v1.'||f.id,'publication.rename.v1.'||k.id))",
-         params![old,new], |r| Ok(LocalPair {
+         params![old,new,superseded], |r| Ok(LocalPair {
+            original_digest:r.get(8)?,
             item:r.get(0)?,kind:if r.get::<_,String>(1)?=="movie" {MediaKind::Movie} else {MediaKind::Tv},
             root:PathBuf::from(r.get::<_,String>(2)?),original:PathBuf::from(r.get::<_,String>(3)?),
             kept:PathBuf::from(r.get::<_,String>(4)?),revision:r.get(5)?,languages:(r.get(6)?,r.get(7)?)
@@ -253,6 +283,138 @@ impl GuardianEngine {
             return Err(held());
         }
         self.db.set_kv(&key, &receipt("recycled")).await?;
+        Ok(true)
+    }
+}
+
+impl GuardianEngine {
+    /// Read-only estimate. The scheduler must repeat this and verify both
+    /// byte revisions before a physical removal.
+    pub async fn replaced_local_eligible(&self, old: &str, new: &str) -> Result<bool> {
+        let Some(p) = lookup(&self.db, old, new, true).await? else {
+            return Ok(false);
+        };
+        self.db.ensure_catalog_acquisition_allowed(&p.item).await?;
+        tokio::task::spawn_blocking(move || p.inspect().is_some())
+            .await
+            .map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    /// The import already committed its replacement. This path has no
+    /// authority to search, detach a transfer or remove a library mapping.
+    pub async fn reclaim_replaced_local(
+        &self,
+        policy: &StoragePolicy,
+        old: &str,
+        new: &str,
+        bin: &Path,
+    ) -> Result<bool> {
+        let _lock = self.audit_lock.lock().await;
+        let permitted = || {
+            policy.cleanup_replaced
+                && self.storage_recycling_allowed()
+                && self.playback_hold().is_some_and(|playing| !playing())
+        };
+        if !permitted()
+            || StoragePolicy::load(&self.db).await? != *policy
+            || self.transfers.qbit_backends().await.is_empty()
+        {
+            return Ok(false);
+        }
+        let Some(p) = lookup(&self.db, old, new, true).await? else {
+            return Ok(false);
+        };
+        let gate = self.scheduled_write_gate().ok_or_else(held)?;
+        let _permit =
+            ScheduledWritePermit::acquire(Some(gate.as_ref()), "library_storage", Some(p.kind))
+                .await?;
+        self.db.ensure_catalog_acquisition_allowed(&p.item).await?;
+        let storage = StorageEngine::new(self.db.clone());
+        storage.ensure_public_paths(&[&p.original, &p.kept]).await?;
+        let Some(identity) = p.inspect() else {
+            return Ok(false);
+        };
+        let Some(a) = self
+            .db
+            .list_media_files_including_superseded(Some(p.item.clone()))
+            .await?
+            .into_iter()
+            .find(|f| {
+                f.id == old
+                    && f.path == p.original
+                    && f.source_info_hash.is_none()
+                    && (f.dev, f.ino, f.size_bytes)
+                        == (identity.dev, identity.ino, identity.size_bytes)
+            })
+        else {
+            return Ok(false);
+        };
+        let key = format!(
+            "library.storage.obsolete.v1.{}",
+            monarr_core::compute_policy_digest(&json!([old, new, p.revision]).to_string(), None)
+        );
+        if self.db.get_kv(&key).await?.is_some() {
+            return Ok(false);
+        }
+        // A superseded record is intentionally absent from active revision
+        // lookups. Re-read it and compare to the digest from the paired query.
+        let ra = self.db.capture_file_revision(&a).await?;
+        if ra.sha256() != p.original_digest {
+            return Ok(false);
+        }
+        let Some((b, rb)) = self.db.verified_media_file_revision(new).await? else {
+            return Ok(false);
+        };
+        if b.path != p.kept || b.catalog_item_id != p.item {
+            return Ok(false);
+        }
+        let (Some((_, before)), Some((_, after))) =
+            (stream(bin, &a.path).await, stream(bin, &b.path).await)
+        else {
+            return Ok(false);
+        };
+        if (after / before - 1.).abs() > 0.02 {
+            return Ok(false);
+        }
+        let ctx = self.store().load_protected_inode_context().await?;
+        if ctx.shared_inodes.contains(&(a.dev, a.ino))
+            || ctx.library_inodes.contains(&(a.dev, a.ino))
+            || ctx.crossseed_paths.contains(&a.path)
+            || ctx.library_paths.contains(&a.path)
+        {
+            return Ok(false);
+        }
+        self.transfers.verify_unseeded_payload(&identity).await?;
+        gate.check_write_authority("library_storage", Some(p.kind))
+            .await?;
+        self.db.ensure_catalog_acquisition_allowed(&p.item).await?;
+        if self
+            .scheduled_write_gate()
+            .is_none_or(|g| !Arc::ptr_eq(&g, &gate))
+            || self.transfers.qbit_backends().await.is_empty()
+            || StoragePolicy::load(&self.db).await? != *policy
+            || lookup(&self.db, old, new, true).await?.as_ref() != Some(&p)
+            || p.inspect().as_ref() != Some(&identity)
+            || !permitted()
+        {
+            return Err(held());
+        }
+        let receipt = |state: &str| {
+            json!({"state":state,"old":old,"replacement":new,
+            "identity":identity,"at":Utc::now()})
+        };
+        self.db.set_kv(&key, &receipt("pending")).await?;
+        rb.check_current(&b)?;
+        ra.check_current(&a)?;
+        // Reopens beneath the catalog root and rechecks dev, inode, size
+        // and nlink immediately before unlink. Never follow a swapped path.
+        let result = storage
+            .delete_catalog_file_under_root(&p.root, &a, DeletePolicy::SafeHardlink, false)
+            .await?;
+        if !result.deleted {
+            return Err(held());
+        }
+        self.db.set_kv(&key, &receipt("reclaimed")).await?;
         Ok(true)
     }
 }

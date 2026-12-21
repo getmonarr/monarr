@@ -24,6 +24,8 @@ pub const STORAGE_POLICY_KEY: &str = "library.storage.v1";
 #[serde(deny_unknown_fields)]
 pub struct StoragePolicy {
     pub enabled: bool,
+    #[serde(default)]
+    pub cleanup_replaced: bool,
     pub rules: Vec<SeedRule>,
 }
 
@@ -364,7 +366,7 @@ impl GuardianEngine {
         let statuses = self.seed_status(&d, &policy.rules);
         if d.info.info_hash != hash
             || d.info.instance_id != client.instance_id()
-            || d.trackers.is_empty()
+            || d.verified_seed_routes().is_none()
             || d.info.tracker_domain.as_deref().is_none_or(str::is_empty)
             || statuses.is_empty()
             || statuses.iter().any(|s| !s.satisfied)
@@ -571,7 +573,10 @@ impl GuardianEngine {
             return Ok(());
         }
         let _lock = self.audit_lock.lock().await;
-        let (audit, rows) = self.audit_with_policies(false).await?;
+        let mut search_only = std::collections::HashSet::new();
+        let (audit, rows) = self
+            .audit_with_repair_candidates(false, Some(&mut search_only))
+            .await?;
         if audit.hydration_degraded || audit.fleet_ip_limit_exceeded {
             return Err(held());
         }
@@ -585,7 +590,8 @@ impl GuardianEngine {
             if remaining == 0 {
                 break;
             }
-            if entry.classification != GuardianClassification::Unregistered
+            if (entry.classification != GuardianClassification::Unregistered
+                && !search_only.contains(&entry.info_hash))
                 || policy != DeletePolicy::SafeHardlink
                 || ambiguous.contains(&t.info_hash.to_ascii_lowercase())
                 || t.instance_id != client.instance_id()
@@ -636,7 +642,17 @@ impl GuardianEngine {
                     self.withdrawal_event(&fresh, "replacement_requested")
                         .await?;
                 }
-            } else {
+            } else if !search_only.contains(&entry.info_hash) {
+                // A missing or failed tracker cannot authorize retirement even
+                // with a valid replacement. Hold before journaling a detach.
+                if client
+                    .inspect_transfer(&t.info_hash)
+                    .await?
+                    .verified_seed_routes()
+                    .is_none()
+                {
+                    continue;
+                }
                 remaining -= 1;
                 Guard {
                     gate,

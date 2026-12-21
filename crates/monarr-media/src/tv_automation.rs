@@ -1,3 +1,4 @@
+use crate::catalog_seeding::CatalogDeleteGuard;
 use crate::sonarr_radarr::InteractiveSearchRequest;
 use crate::{build_safety_verdict, MediaManager};
 #[cfg(feature = "tv")]
@@ -5089,6 +5090,7 @@ impl MediaManager {
         Ok(json!({
             "deleted": rep.deleted_from_disk,
             "superseded": rep.superseded,
+            "reasons": rep.reasons,
             "id": file_id,
         }))
     }
@@ -10282,6 +10284,7 @@ impl MediaManager {
                 !execute,
                 |t| {
                     if t.is_private
+                        || t.state == monarr_core::TransferState::Seeding
                         || selection.is_some_and(|s| {
                             bindings.len() != 1
                                 || &QueueSelection::from_row(t, Some(&bindings[0])) != s
@@ -10328,17 +10331,17 @@ impl MediaManager {
     }
 
     pub async fn catalog_delete_preview(&self, item_id: &str) -> Result<CatalogDeletePreview> {
-        let (inventory, available) = self.provenance_inventory().await;
-        self.catalog_delete_evidence(item_id, &inventory, available)
-            .await
+        let guard = CatalogDeleteGuard::load(self, &[item_id.to_owned()]).await?;
+        self.catalog_delete_evidence(item_id, &guard).await
     }
 
     async fn catalog_delete_evidence(
         &self,
         item_id: &str,
-        inventory: &HashMap<String, monarr_core::TransferInfo>,
-        available: bool,
+        guard: &CatalogDeleteGuard,
     ) -> Result<CatalogDeletePreview> {
+        let inventory = &guard.inventory;
+        let available = guard.available;
         self.require_clear_catalog_identity(item_id).await?;
         let item =
             self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
@@ -10388,22 +10391,10 @@ impl MediaManager {
 
         for (mf, inspection) in files.into_iter().zip(inspections.into_iter()) {
             total_bytes = total_bytes.saturating_add(mf.size_bytes);
-            let hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
-                bindings
-                    .iter()
-                    .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
-            });
+            let hnr_locked = guard.hnr_locked(&mf);
             match inspection {
                 Ok(identity) => {
-                    let mut siblings = self
-                        .db
-                        .find_sibling_hashes_by_inode(identity.dev, identity.ino)
-                        .await?;
-                    if let Some(source) = &mf.source_info_hash {
-                        siblings.push(source.clone());
-                    }
-                    siblings.sort();
-                    siblings.dedup();
+                    let siblings = guard.hashes(&mf).to_vec();
                     let unverified = siblings.iter().any(|hash| {
                         !bindings
                             .iter()
@@ -10418,8 +10409,8 @@ impl MediaManager {
                     {
                         sidecar_paths.insert(cand.path, cand.identity);
                     }
-                    let mut verdict = build_safety_verdict(identity.nlink, hnr_locked);
-                    if unverified || !available {
+                    let mut verdict = guard.verdict(&mf, identity.nlink);
+                    if unverified && available {
                         crate::hold_unverified_provenance(&mut verdict);
                     }
                     if verdict.safe_to_delete_file {
@@ -10441,9 +10432,7 @@ impl MediaManager {
                     uncertain = true;
                     protected_file_count += 1;
                     let mut reasons = vec![err.to_string()];
-                    if hnr_locked {
-                        reasons.extend(build_safety_verdict(1, true).reasons);
-                    }
+                    reasons.extend(guard.verdict(&mf, 1).reasons);
                     preview_files.push(CatalogDeletePreviewFile {
                         media_file_id: mf.id,
                         path: mf.path.to_string_lossy().to_string(),
@@ -10533,8 +10522,13 @@ impl MediaManager {
         reviewed: Option<&str>,
     ) -> Result<CatalogDeleteReport> {
         let _publication = self.lock_transfer_publication().await;
+        let guard = if reviewed.is_some() || opts.delete_files {
+            CatalogDeleteGuard::load(self, &[item_id.to_owned()]).await?
+        } else {
+            CatalogDeleteGuard::default()
+        };
         if let Some(digest) = reviewed {
-            let current = self.catalog_delete_preview(item_id).await?;
+            let current = self.catalog_delete_evidence(item_id, &guard).await?;
             let destructive =
                 opts.delete_files || opts.delete_empty_folder || opts.remove_transfers;
             if current.review_digest != digest
@@ -10548,13 +10542,14 @@ impl MediaManager {
                 ));
             }
         }
-        self.delete_catalog_item_locked(item_id, opts).await
+        self.delete_catalog_item_locked(item_id, opts, &guard).await
     }
 
     async fn delete_catalog_item_locked(
         &self,
         item_id: &str,
         opts: CatalogDeleteOptions,
+        guard: &CatalogDeleteGuard,
     ) -> Result<CatalogDeleteReport> {
         let item =
             self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
@@ -10576,6 +10571,7 @@ impl MediaManager {
         let bindings = self.db.list_transfer_bindings_for_item(&item.id).await?;
 
         let nlinks: Vec<u64> = if opts.delete_files && !files.is_empty() {
+            guard.require_complete()?;
             let files_for_inspect = files.clone();
             let roots_for_inspect = roots.clone();
             tokio::task::spawn_blocking(move || -> Result<Vec<u64>> {
@@ -10622,12 +10618,7 @@ impl MediaManager {
 
         if opts.delete_files && !files.is_empty() {
             for (mf, nlink) in files.iter().zip(nlinks.into_iter()) {
-                let hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
-                    bindings
-                        .iter()
-                        .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
-                });
-                let verdict = build_safety_verdict(nlink, hnr_locked);
+                let verdict = guard.verdict(mf, nlink);
                 if !verdict.safe_to_delete_file {
                     files_skipped_protected += 1;
                     skipped_reasons.extend(verdict.reasons);
@@ -10815,6 +10806,13 @@ impl MediaManager {
         &self,
         item_ids: &[String],
     ) -> Result<BulkCatalogDeletePreview> {
+        Ok(self.bulk_catalog_delete_evidence(item_ids).await?.0)
+    }
+
+    async fn bulk_catalog_delete_evidence(
+        &self,
+        item_ids: &[String],
+    ) -> Result<(BulkCatalogDeletePreview, CatalogDeleteGuard)> {
         if item_ids.is_empty()
             || item_ids.len() > MAX_BULK_ITEMS
             || item_ids.iter().any(|id| id.trim().is_empty())
@@ -10825,13 +10823,10 @@ impl MediaManager {
             )));
         }
         // Use the same inventory for the batch, including inaccessible mirrors.
-        let (inventory, available) = self.provenance_inventory().await;
+        let guard = CatalogDeleteGuard::load(self, item_ids).await?;
         let mut items = Vec::with_capacity(item_ids.len());
         for id in item_ids {
-            items.push(
-                self.catalog_delete_evidence(id, &inventory, available)
-                    .await?,
-            );
+            items.push(self.catalog_delete_evidence(id, &guard).await?);
         }
         // Unknown on any target also blocks a catalog-only action.
         let disposition = items
@@ -10843,12 +10838,15 @@ impl MediaManager {
             && items
                 .iter()
                 .all(|item| item.db_only_allowed && !item.mutations_locked);
-        Ok(BulkCatalogDeletePreview {
-            disposition,
-            db_only_allowed,
-            review_digest: catalog_review_digest(&items)?,
-            items,
-        })
+        Ok((
+            BulkCatalogDeletePreview {
+                disposition,
+                db_only_allowed,
+                review_digest: catalog_review_digest(&items)?,
+                items,
+            },
+            guard,
+        ))
     }
 
     pub async fn bulk_delete_catalog_items(
@@ -10858,7 +10856,7 @@ impl MediaManager {
         reviewed: Option<&str>,
     ) -> Result<BulkDeleteReport> {
         let _publication = self.lock_transfer_publication().await;
-        let current = self.bulk_catalog_delete_preview(item_ids).await?;
+        let (current, guard) = self.bulk_catalog_delete_evidence(item_ids).await?;
         if reviewed.is_some_and(|digest| digest != current.review_digest) {
             return Err(MonarrError::Policy(
                 "catalog review changed, preview again".into(),
@@ -10874,7 +10872,10 @@ impl MediaManager {
         let mut deleted_count = 0usize;
         let mut failed_count = 0usize;
         for id in item_ids {
-            match self.delete_catalog_item_locked(id, opts.clone()).await {
+            match self
+                .delete_catalog_item_locked(id, opts.clone(), &guard)
+                .await
+            {
                 Ok(rep) => {
                     deleted_count += 1;
                     results.push(BulkDeleteItemResult {
@@ -10932,7 +10933,6 @@ impl MediaManager {
         let old_path_str = mf.path.to_string_lossy().to_string();
 
         let roots = self.configured_media_roots(item.kind);
-        let bindings = self.db.list_transfer_bindings_for_item(&item.id).await?;
         let nlink = if opts.delete_from_disk {
             let mf_for_inspect = mf.clone();
             let roots_for_inspect = roots.clone();
@@ -10945,12 +10945,14 @@ impl MediaManager {
         } else {
             1
         };
-        let hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
-            bindings
-                .iter()
-                .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
-        });
-        let verdict = build_safety_verdict(nlink, hnr_locked);
+        let verdict = if opts.delete_from_disk {
+            CatalogDeleteGuard::load(self, std::slice::from_ref(&item.id))
+                .await?
+                .require_complete()?
+                .verdict(&mf, nlink)
+        } else {
+            build_safety_verdict(nlink, false)
+        };
 
         let mut deleted_from_disk = false;
         let mut superseded = false;
@@ -14656,6 +14658,32 @@ mod tests {
             Err(MonarrError::NotFound(_))
         ));
 
+        // A single-link file can still belong to a torrent via the inode index
+        // after its source tag and client row disappear.
+        let protected = show_dir.join("Andor.S01E03.mkv");
+        std::fs::write(&protected, b"kept").unwrap();
+        let mut ep = MediaFileEntry::discovered(
+            "sonarr:399999",
+            protected.clone(),
+            &protected.metadata().unwrap(),
+        );
+        ep.id = "sonarr:ef:703".into();
+        db.insert_media_file(&ep).await.unwrap();
+        db.with_conn(move|c|c.execute(
+          "INSERT INTO inode_index(path,dev,ino,nlink,size_bytes,source_transfer_hash,modified_at) VALUES('peer',?1,?2,1,4,?3,'1')",
+          params![ep.dev,ep.ino,"cc".repeat(20)]
+        ).map_err(|e|MonarrError::Database(e.to_string()))).await.unwrap();
+        let preview = mgr
+            .bulk_catalog_delete_preview(&["sonarr:399999".into()])
+            .await
+            .unwrap();
+        assert_eq!(preview.items[0].reclaimable_bytes, 3);
+        assert_eq!(preview.items[0].protected_file_count, 2);
+        let del = mgr.sonarr_compat_episode_file_delete(703).await.unwrap();
+        assert_eq!(del["deleted"], false);
+        assert!(del["reasons"].to_string().contains("5 other seeders"));
+        assert_eq!(std::fs::read(protected).unwrap(), b"kept");
+
         // Safe episode file delete removes file on disk and clears node link
         let del_safe = mgr.sonarr_compat_episode_file_delete(701).await.unwrap();
         assert_eq!(del_safe["deleted"], true);
@@ -15953,12 +15981,36 @@ mod tests {
                 backend: first.kind(),
                 name: "Example".into(),
                 state: TransferState::Downloading,
+                files: vec![monarr_core::TransferFile {
+                    index: 0,
+                    path: root.join("downloading.mkv"),
+                    size_bytes: 5,
+                    verified_bytes: 0,
+                    progress: 0.,
+                    priority: Default::default(),
+                }],
                 tags: vec![owner.marker()],
                 info_hash: hash.clone(),
                 added_at: now,
                 ..Default::default()
             };
             db.accept_torrent(&owner.job_id, &live).await?;
+            for malformed in [
+                vec![],
+                vec![monarr_core::TransferFile {
+                    path: "relative.mkv".into(),
+                    ..live.files[0].clone()
+                }],
+            ] {
+                first.show(Some(TransferInfo {
+                    files: malformed,
+                    ..live.clone()
+                }));
+                assert!(delete().await.is_err(), "incomplete transfer inventory");
+                assert!(db.get_catalog_item("item").await?.is_some());
+                assert!(path.exists());
+            }
+            first.show(None);
             sibling.show(Some(live.clone()));
             assert!(delete().await.is_err(), "sole sibling");
             first.show(Some(live.clone()));
@@ -15990,11 +16042,21 @@ mod tests {
             assert!(db.get_catalog_item("item").await?.is_some());
             assert_eq!(db.list_transfer_bindings_for_item("item").await?.len(), 1);
             first.show(Some(live.clone()));
-            assert!(mgr.catalog_delete_preview("item").await?.linked_transfers[0].safe_to_remove);
+            let preview = mgr.catalog_delete_preview("item").await?;
+            assert!(preview.linked_transfers[0].safe_to_remove);
+            assert!(!preview.files[0].safe_to_delete);
+            assert_eq!(preview.reclaimable_bytes, 0);
             if case == "catalog" {
+                // Detaching an incomplete public torrent cannot authorize file
+                // deletion with unknown seeder counts, even with a force flag.
                 let report = delete().await?;
                 assert_eq!(report.transfers_removed, 1);
-                assert!(report.deleted && !path.exists());
+                assert!(report.deleted && path.exists());
+                assert_eq!(report.files_skipped_protected, 1);
+                assert!(report
+                    .skipped_reasons
+                    .iter()
+                    .any(|r| r.contains("5 other seeders")));
             } else if case == "unconfirmed" {
                 first.detach.store(false, Ordering::SeqCst);
                 assert!(delete().await.is_err());

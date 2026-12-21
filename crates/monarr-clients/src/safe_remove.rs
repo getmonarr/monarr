@@ -46,9 +46,65 @@ pub struct RemovalReport {
     pub verified_files: Vec<(PathBuf, (u64, u64))>,
 }
 
+/// The router stages files locally *after* verifying the swarm and confirming
+/// detach. A direct client purge would skip those checks and be irreversible.
+pub(super) fn require_detach_only(policy: DeletePolicy) -> Result<()> {
+    if policy == DeletePolicy::ForceDelete {
+        return Err(MonarrError::Policy(
+            "File removal requires a reviewed transfer removal and a live seeder check.".into(),
+        ));
+    }
+    Ok(())
+}
+
 struct ScopedTransfer {
     backend: Arc<dyn TransferBackend>,
     info: TransferInfo,
+}
+
+impl ScopedTransfer {
+    /// A reviewed detach of an incomplete queue entry leaves the payload alone.
+    /// A completed seed can be retired by a subsequent Guardian step even when
+    /// the immediate client command is torrent-only. Check it here too.
+    async fn seed_routes(&self, policy: DeletePolicy) -> Result<Vec<String>> {
+        let row = &self.info;
+        if row.backend == monarr_core::TransferBackendKind::Usenet
+            || (policy == DeletePolicy::TorrentOnly
+                && row.progress < 1.
+                && row.completed_at.is_none()
+                && row.seed_time_secs == 0
+                && !matches!(
+                    row.state,
+                    monarr_core::TransferState::Seeding | monarr_core::TransferState::Completed
+                ))
+        {
+            return Ok(Vec::new());
+        }
+        let detail = self.backend.inspect_transfer(&row.info_hash).await?;
+        let fresh = &detail.info;
+        if fresh.backend != row.backend
+            || !fresh.instance_id.eq_ignore_ascii_case(&row.instance_id)
+            || !fresh.info_hash.eq_ignore_ascii_case(&row.info_hash)
+            || fresh.id != row.id
+            || fresh.added_at != row.added_at
+            || fresh.is_private != row.is_private
+            || fresh.tracker_domain != row.tracker_domain
+            || fresh.save_path != row.save_path
+            || fresh.total_bytes != row.total_bytes
+            || row
+                .info_hash_v2
+                .as_ref()
+                .is_some_and(|h| fresh.info_hash_v2.as_ref() != Some(h))
+        {
+            return Err(MonarrError::Policy(
+                "Transfer changed during seeder check. Review again.".into(),
+            ));
+        }
+        detail.verified_seed_routes().ok_or_else(|| MonarrError::Policy(format!(
+            "Removal held. Each tracker must confirm at least {} other seeders. Missing or failed tracker counts are protected.",
+            monarr_core::MIN_OTHER_SEEDERS
+        )))
+    }
 }
 
 fn local_path(backend: &dyn TransferBackend, remote: &Path) -> Result<PathBuf> {
@@ -820,6 +876,7 @@ struct PlannedTarget {
     root: PathBuf,
     mount_dev: Option<u64>,
     queued_files: Vec<QueuedFile>,
+    seed_routes: Vec<String>,
 }
 
 impl TransferRouter {
@@ -1464,7 +1521,14 @@ impl TransferRouter {
             };
             // Unmanaged transfers can lack a DB generation. Bind the receipt
             // to the observed client generation as well as the DB owner.
+            let seed_routes = Box::pin(target.seed_routes(policy)).await?;
+            if !seed_routes.is_empty() && sibling_observations_by_hash.contains_key(hash) {
+                return Err(MonarrError::Policy(
+                    "Another local client owns this torrent. The number of other seeders is uncertain.".into(),
+                ));
+            }
             let identity = serde_json::to_string(&(
+                &seed_routes,
                 row.backend,
                 &row.id,
                 row.added_at,
@@ -1708,6 +1772,7 @@ impl TransferRouter {
                 root,
                 mount_dev,
                 queued_files: target_queued,
+                seed_routes,
             });
             report.decisions.push(decision);
         }
@@ -1804,9 +1869,17 @@ impl TransferRouter {
 
         // Recheck authority for ALL targets in the batch before detaching the first target,
         // then recheck authority again immediately before EACH remote detach call.
-        for pt in &planned_targets {
+        let final_check = async |pt: &PlannedTarget| -> Result<()> {
             let target = &targets[&pt.hash];
-            authority(target.info.clone()).await?;
+            if Box::pin(target.seed_routes(policy)).await? != pt.seed_routes {
+                return Err(MonarrError::Policy(
+                    "Tracker routes changed. Review again.".into(),
+                ));
+            }
+            authority(target.info.clone()).await
+        };
+        for pt in &planned_targets {
+            final_check(pt).await?;
         }
 
         let mut remote_outcomes: Vec<RemovalTargetOutcome> =
@@ -1815,7 +1888,7 @@ impl TransferRouter {
 
         for (idx, pt) in planned_targets.iter().enumerate() {
             let target = &targets[&pt.hash];
-            if let Err(err) = authority(target.info.clone()).await {
+            if let Err(err) = final_check(pt).await {
                 partial_failure = Some(("authority_revoked".into(), err.to_string()));
                 for rem in &planned_targets[idx..] {
                     remote_outcomes.push(RemovalTargetOutcome {
@@ -2174,6 +2247,7 @@ mod tests {
     struct RemovalClient {
         row: TransferInfo,
         replaced: AtomicBool,
+        seeders: AtomicUsize,
         acknowledged: AtomicBool,
         after_remove: AfterRemove,
         link_on_detach: Option<(PathBuf, PathBuf)>,
@@ -2209,6 +2283,21 @@ mod tests {
                 }
             }
             Ok(vec![self.current()])
+        }
+        async fn inspect_transfer(&self, _: &str) -> Result<monarr_core::TransferDetailView> {
+            let info = self.current();
+            let host = info.tracker_domain.as_deref().unwrap_or("tracker.example");
+            let tracker = monarr_core::TransferTrackerInfo {
+                url: format!("https://{host}/announce"),
+                num_seeds: i64::try_from(self.seeders.load(Ordering::SeqCst)).ok(),
+                status: "working".into(),
+                ..Default::default()
+            };
+            Ok(monarr_core::TransferDetailView {
+                info,
+                trackers: vec![tracker],
+                ..Default::default()
+            })
         }
         async fn remove_observed_transfer(
             &self,
@@ -2247,6 +2336,107 @@ mod tests {
         }
     }
 
+    #[test]
+    fn seeder_floor_rejects_untrusted_mirrors_and_ignores_aggregate_counts() {
+        let tracker = monarr_core::TransferTrackerInfo {
+            url: "https://tracker.example/announce".into(),
+            num_seeds: Some(6),
+            status: "working".into(),
+            ..Default::default()
+        };
+        let mut detail = monarr_core::TransferDetailView {
+            info: TransferInfo {
+                tracker_domain: Some("tracker.example".into()),
+                num_complete: Some(100),
+                num_seeds: Some(100),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(detail.verified_seed_routes().is_none());
+        detail.trackers.push(tracker.clone());
+        assert!(detail.verified_seed_routes().is_some());
+        detail.trackers.push(tracker);
+        for count in [None, Some(0), Some(-1), Some(5), Some(i64::MAX)] {
+            detail.trackers[1].num_seeds = count;
+            assert!(detail.verified_seed_routes().is_none());
+        }
+        detail.trackers[1].num_seeds = Some(50);
+        detail.trackers[1].status = "error".into();
+        assert!(detail.verified_seed_routes().is_none());
+        detail.trackers.pop();
+        detail.info.has_tracker_error = Some(true);
+        assert!(detail.verified_seed_routes().is_none());
+        detail.info.has_tracker_error = Some(false);
+        detail.info.tracker_domain = Some("different.example".into());
+        assert!(detail.verified_seed_routes().is_none());
+    }
+
+    #[tokio::test]
+    async fn removal_rechecks_other_seeders_before_detach_even_with_force() -> Result<()> {
+        let storage = StorageEngine::new(monarr_db::Database::open_in_memory()?);
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let path = root.join("episode.mkv");
+        std::fs::write(&path, b"keep")?;
+        let router = TransferRouter::new(Default::default());
+        let client = Arc::new(RemovalClient {
+            row: TransferInfo {
+                info_hash: "d".repeat(40),
+                instance_id: "test".into(),
+                state: monarr_core::TransferState::Seeding,
+                progress: 1.,
+                save_path: root,
+                files: vec![TransferFile {
+                    path: path.clone(),
+                    size_bytes: 4,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            replaced: AtomicBool::new(false),
+            seeders: AtomicUsize::new(6),
+            acknowledged: AtomicBool::new(false),
+            after_remove: AfterRemove::Absent,
+            link_on_detach: None,
+        });
+        router.register_backend(client.clone()).await;
+        let hashes = std::slice::from_ref(&client.row.info_hash);
+        for policy in [
+            DeletePolicy::ForceDelete,
+            DeletePolicy::SafeHardlink,
+            DeletePolicy::TorrentOnly,
+        ] {
+            client.seeders.store(6, Ordering::SeqCst);
+            router
+                .remove_transfers_checked(&storage, None, hashes, policy, true, |_| Ok(()))
+                .await?;
+            let err = router
+                .remove_transfers_with_authority(
+                    &storage,
+                    None,
+                    hashes,
+                    policy,
+                    false,
+                    |_| Ok(()),
+                    |_| async {
+                        client.seeders.store(5, Ordering::SeqCst);
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("5 other seeders"), "{err}");
+            assert!(router
+                .remove_transfers_checked(&storage, None, hashes, policy, true, |_| Ok(()))
+                .await
+                .is_err());
+            assert!(!client.acknowledged.load(Ordering::SeqCst));
+            assert_eq!(std::fs::read(&path)?, b"keep");
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn removal_keeps_the_generation_selected_before_a_redownload() -> Result<()> {
         let storage = StorageEngine::new(monarr_db::Database::open_in_memory()?);
@@ -2268,6 +2458,7 @@ mod tests {
                 ..Default::default()
             },
             replaced: AtomicBool::new(false),
+            seeders: AtomicUsize::new(6),
             acknowledged: AtomicBool::new(false),
             after_remove: AfterRemove::Absent,
             link_on_detach: None,
@@ -2325,6 +2516,7 @@ mod tests {
                         ..Default::default()
                     },
                     replaced: AtomicBool::new(false),
+                    seeders: AtomicUsize::new(6),
                     acknowledged: AtomicBool::new(false),
                     after_remove,
                     link_on_detach: None,
@@ -2402,6 +2594,7 @@ mod tests {
                 ..Default::default()
             },
             replaced: AtomicBool::new(false),
+            seeders: AtomicUsize::new(6),
             acknowledged: AtomicBool::new(false),
             after_remove: AfterRemove::Absent,
             link_on_detach: None,
@@ -2470,6 +2663,7 @@ mod tests {
                 ..Default::default()
             },
             replaced: AtomicBool::new(false),
+            seeders: AtomicUsize::new(6),
             acknowledged: AtomicBool::new(false),
             after_remove: AfterRemove::Absent,
             link_on_detach: None,
@@ -2533,6 +2727,7 @@ mod tests {
                 ..Default::default()
             },
             replaced: AtomicBool::new(false),
+            seeders: AtomicUsize::new(6),
             acknowledged: AtomicBool::new(false),
             after_remove: AfterRemove::Absent,
             link_on_detach: None,
@@ -2617,6 +2812,7 @@ mod tests {
                 ..Default::default()
             },
             replaced: AtomicBool::new(false),
+            seeders: AtomicUsize::new(6),
             acknowledged: AtomicBool::new(false),
             after_remove: AfterRemove::Absent,
             link_on_detach: Some((seed_path.clone(), library_path.clone())),
@@ -2671,6 +2867,7 @@ mod tests {
                 ..Default::default()
             },
             replaced: AtomicBool::new(false),
+            seeders: AtomicUsize::new(6),
             acknowledged: AtomicBool::new(false),
             after_remove: AfterRemove::Absent,
             link_on_detach: None,
@@ -2813,6 +3010,7 @@ mod tests {
                 ..Default::default()
             },
             replaced: AtomicBool::new(false),
+            seeders: AtomicUsize::new(6),
             acknowledged: AtomicBool::new(false),
             after_remove: AfterRemove::Absent,
             link_on_detach: None,
@@ -2822,6 +3020,7 @@ mod tests {
                 info_hash: "2".repeat(40),
                 instance_id: "qbit-2".into(),
                 backend: TransferBackendKind::Qbittorrent,
+                tracker_domain: Some("tracker.example".into()),
                 is_private: true,
                 save_path: root.clone(),
                 files: vec![TransferFile {
@@ -2832,6 +3031,7 @@ mod tests {
                 ..Default::default()
             },
             replaced: AtomicBool::new(false),
+            seeders: AtomicUsize::new(6),
             acknowledged: AtomicBool::new(false),
             after_remove: AfterRemove::Absent,
             link_on_detach: None,
@@ -2949,6 +3149,7 @@ mod tests {
                 ..Default::default()
             },
             replaced: AtomicBool::new(false),
+            seeders: AtomicUsize::new(6),
             acknowledged: AtomicBool::new(false),
             after_remove: AfterRemove::Absent,
             link_on_detach: None,
@@ -3054,6 +3255,12 @@ mod tests {
             async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
                 self.inner.list_transfers().await
             }
+            async fn inspect_transfer(
+                &self,
+                hash: &str,
+            ) -> Result<monarr_core::TransferDetailView> {
+                self.inner.inspect_transfer(hash).await
+            }
             async fn remove_observed_transfer(
                 &self,
                 _observed: &TransferInfo,
@@ -3105,6 +3312,7 @@ mod tests {
                 ..Default::default()
             },
             replaced: AtomicBool::new(false),
+            seeders: AtomicUsize::new(6),
             acknowledged: AtomicBool::new(false),
             after_remove: AfterRemove::Absent,
             link_on_detach: None,
@@ -3124,6 +3332,7 @@ mod tests {
                     ..Default::default()
                 },
                 replaced: AtomicBool::new(false),
+                seeders: AtomicUsize::new(6),
                 acknowledged: AtomicBool::new(false),
                 after_remove: AfterRemove::Listed,
                 link_on_detach: None,
@@ -3199,6 +3408,7 @@ mod tests {
                 ..Default::default()
             },
             replaced: AtomicBool::new(false),
+            seeders: AtomicUsize::new(6),
             acknowledged: AtomicBool::new(false),
             after_remove: AfterRemove::Absent,
             link_on_detach: None,
@@ -3465,6 +3675,7 @@ mod tests {
                 ..Default::default()
             },
             replaced: AtomicBool::new(false),
+            seeders: AtomicUsize::new(6),
             acknowledged: AtomicBool::new(false),
             after_remove: AfterRemove::Absent,
             link_on_detach: None,
@@ -3544,6 +3755,7 @@ mod tests {
                 ..Default::default()
             },
             replaced: AtomicBool::new(false),
+            seeders: AtomicUsize::new(6),
             acknowledged: AtomicBool::new(false),
             after_remove: AfterRemove::Absent,
             link_on_detach: None,
@@ -3599,6 +3811,7 @@ mod tests {
                 ..Default::default()
             },
             replaced: AtomicBool::new(false),
+            seeders: AtomicUsize::new(6),
             acknowledged: AtomicBool::new(false),
             after_remove: AfterRemove::Absent,
             link_on_detach: None,
@@ -3706,6 +3919,7 @@ mod tests {
                 ..Default::default()
             },
             replaced: AtomicBool::new(false),
+            seeders: AtomicUsize::new(6),
             acknowledged: AtomicBool::new(false),
             after_remove: AfterRemove::Absent,
             link_on_detach: None,

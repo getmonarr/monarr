@@ -626,7 +626,12 @@ impl TransferAutomation {
             .iter()
             .any(|r| r.enabled && r.cleanup)
         {
-            crate::seeding::SeedHolds::load(self.store.database(), &self.transfers).await?
+            crate::seeding::SeedHolds::load(
+                self.store.database(),
+                &self.transfers,
+                transfers.iter(),
+            )
+            .await?
         } else {
             crate::seeding::SeedHolds::default()
         };
@@ -1469,6 +1474,12 @@ mod tests {
             async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
                 Ok(self.transfers.read().unwrap().clone())
             }
+            async fn inspect_transfer(
+                &self,
+                hash: &str,
+            ) -> Result<monarr_core::TransferDetailView> {
+                crate::tests::healthy_seed(self, hash).await
+            }
             async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
                 Ok(self
                     .transfers
@@ -2107,6 +2118,12 @@ mod tests {
                 }
                 Ok(self.transfers.read().unwrap().clone())
             }
+            async fn inspect_transfer(
+                &self,
+                hash: &str,
+            ) -> Result<monarr_core::TransferDetailView> {
+                crate::tests::healthy_seed(self, hash).await
+            }
             async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
                 Ok(self
                     .transfers
@@ -2281,6 +2298,12 @@ mod tests {
             }
             async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
                 Ok(self.transfers.clone())
+            }
+            async fn inspect_transfer(
+                &self,
+                hash: &str,
+            ) -> Result<monarr_core::TransferDetailView> {
+                crate::tests::healthy_seed(self, hash).await
             }
             async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
                 Ok(self
@@ -2776,6 +2799,12 @@ mod tests {
                     }
                 }
                 Ok(())
+            }
+            async fn inspect_transfer(
+                &self,
+                hash: &str,
+            ) -> Result<monarr_core::TransferDetailView> {
+                crate::tests::healthy_seed(self, hash).await
             }
             async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
                 if let Some(cur) = self.listed.read().unwrap().as_ref() {

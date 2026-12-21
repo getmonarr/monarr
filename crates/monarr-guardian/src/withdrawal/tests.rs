@@ -56,7 +56,7 @@ struct ClientState {
 
 fn trackers(storage: bool) -> Value {
     if storage {
-        return json!([{"url":"https://tracker.example/announce","status":2,"tier":0,"msg":"","num_seeds":1}]);
+        return json!([{"url":"https://tracker.example/announce","status":2,"tier":0,"msg":"","num_seeds":6}]);
     }
     json!([{"url":"https://tracker.example/announce","status":4,"tier":0,"msg":"Unregistered torrent"}])
 }
@@ -107,14 +107,16 @@ async fn exercise(scenario: Scenario) -> Result<()> {
     }
     // qBittorrent may omit the current tracker when none is working.
     // Its identity and failure must then come from the live tracker list.
-    let storage = scenario == Scenario::Storage;
+    // Use a healthy tracker for interruption and recovery paths. An
+    // unregistered tracker can never prove five peers will remain.
+    let storage = scenario != Scenario::Normal;
     let server_state = ClientState {
         torrent: json!({
             "hash":hash,"name":"old.mkv","category":"movies","tags":"monarr-old",
             "save_path":old.save_path,"content_path":seed,"progress":1.0,"amount_left":0,
             "size":8,"downloaded":8,"uploaded":16,"ratio":2.0,"state":"stalledUP",
             "added_on":Utc::now().timestamp()-500000,"seeding_time":400000,"private":true,
-            "tracker":if storage {"https://tracker.example/announce"} else {""},"has_tracker_error":!storage,"num_complete":1
+            "tracker":if storage {"https://tracker.example/announce"} else {""},"has_tracker_error":!storage,"num_complete":6
         }),
         deletes: deletes.clone(),
         alias,
@@ -186,7 +188,7 @@ async fn exercise(scenario: Scenario) -> Result<()> {
         let probe = base.join("probe");
         let mut policy: StoragePolicy = serde_json::from_value(json!({"enabled":true,"rules":[{
             "tracker_domain":"tracker.example","min_seed_hours":72.0,"min_ratio":1.0,"mode":"both",
-            "protect_below":2
+            "protect_below":6
         }]}))
         .unwrap();
         db.set_kv(STORAGE_POLICY_KEY, &json!(policy)).await?;
@@ -248,11 +250,39 @@ echo '{"format":{"duration":"3600.0"},"streams":[{"codec_type":"video","width":'
             fs::set_permissions(&probe, fs::Permissions::from_mode(0o700))?;
             let done = g
                 .recycle_for_720p(&policy, &hash, "old", "new", &probe)
-                .await?;
-            assert_eq!(done, width == 1280);
+                .await;
+            if width == 1280 && scenario != Scenario::Storage {
+                assert!(done.is_err());
+                let receipt = db.get_kv("guardian.withdrawal.v1.old.1").await?.unwrap();
+                if scenario == Scenario::Revoked {
+                    assert_eq!(receipt["state"], "detach_pending");
+                    assert!(deletes.lock().unwrap().is_empty());
+                } else {
+                    assert_eq!(receipt["state"], "review_after_detach");
+                    assert_eq!(deletes.lock().unwrap().len(), 1);
+                    assert!(
+                        !g.recycle_for_720p(&policy, &hash, "old", "new", &probe)
+                            .await?
+                    );
+                    assert_eq!(deletes.lock().unwrap().len(), 1);
+                }
+                assert_eq!(StorageEngine::inspect_file(&library)?, identity);
+                assert_eq!(StorageEngine::inspect_file(seed)?, identity);
+                assert!(!a.exists() && !b.exists());
+                assert_eq!(fs::read(base.join("library/new.mkv"))?, b"small");
+                server.abort();
+                return Ok(());
+            }
+            assert_eq!(done?, width == 1280);
         }
-        assert_eq!(deletes.lock().unwrap().len(), 1);
-        assert!(deletes.lock().unwrap()[0].contains("deleteFiles=false"));
+        let requests = deletes.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        let form: BTreeMap<_, _> = url::form_urlencoded::parse(requests[0].as_bytes())
+            .into_owned()
+            .collect();
+        assert_eq!(form["hashes"], hash);
+        assert_eq!(form["deleteFiles"], "false");
+        check_removed(&db).await?;
         assert_eq!(
             db.get_kv("guardian.withdrawal.v1.old.1").await?.unwrap()["state"],
             "recycled"
@@ -302,44 +332,23 @@ echo '{"format":{"duration":"3600.0"},"streams":[{"codec_type":"video","width":'
         Ok(())
     })
     .await?;
-    let result = g.replace_withdrawals().await;
-    if scenario == Scenario::Revoked {
-        assert!(result.is_err());
-        assert!(db.get_kv("guardian.withdrawal.v1.old.1").await?.is_some());
+    for _ in 0..2 {
+        g.replace_withdrawals().await?;
         assert!(deletes.lock().unwrap().is_empty());
-        assert_eq!(StorageEngine::inspect_file(seed)?, identity);
-        assert_eq!(StorageEngine::inspect_file(&library)?, identity);
-        server.abort();
-        return Ok(());
-    }
-    if scenario == Scenario::Normal {
-        result?;
-    } else {
-        assert!(result.is_err());
-    }
-    let requests = deletes.lock().unwrap().clone();
-    assert_eq!(requests.len(), 1);
-    let form: BTreeMap<_, _> = url::form_urlencoded::parse(requests[0].as_bytes())
-        .into_owned()
-        .collect();
-    assert_eq!(form["hashes"], hash);
-    assert_eq!(form["deleteFiles"], "false");
-    let receipt = db.get_kv("guardian.withdrawal.v1.old.1").await?.unwrap();
-    if scenario != Scenario::Normal {
-        assert_eq!(receipt["state"], "review_after_detach");
+        assert!(db.get_kv("guardian.withdrawal.v1.old.1").await?.is_none());
         assert_eq!(StorageEngine::inspect_file(&library)?, identity);
         assert_eq!(StorageEngine::inspect_file(seed)?, identity);
         assert!(!a.exists() && !b.exists());
-    } else {
-        assert_eq!(receipt["state"], "recycled");
-        assert_eq!(StorageEngine::inspect_file(&a)?, identity);
-        assert_eq!(StorageEngine::inspect_file(&b)?, identity);
-        assert!(!library.exists() && !seed.exists());
+        assert_eq!(
+            fs::read(base.join("library/new.mkv"))?,
+            b"larger replacement"
+        );
     }
-    assert_eq!(
-        fs::read(base.join("library/new.mkv"))?,
-        b"larger replacement"
-    );
+    server.abort();
+    Ok(())
+}
+
+async fn check_removed(db: &Database) -> Result<()> {
     db.with_conn(|c| {
         let state: String = c
             .query_row(
@@ -354,9 +363,6 @@ echo '{"format":{"duration":"3600.0"},"streams":[{"codec_type":"video","width":'
         Ok(())
     })
     .await?;
-    g.replace_withdrawals().await?;
-    assert_eq!(deletes.lock().unwrap().len(), 1);
-    server.abort();
     Ok(())
 }
 
@@ -367,7 +373,7 @@ async fn storage_720p_requires_seed_clearance_and_matching_streams_before_recycl
 }
 
 #[tokio::test]
-async fn queues_then_recycles_only_the_detached_seed() -> Result<()> {
+async fn withdrawal_search_preserves_seed_without_a_working_tracker() -> Result<()> {
     exercise(Scenario::Normal).await
 }
 
@@ -498,7 +504,7 @@ async fn standalone(
     let alias = base.join("alias");
     fs::hard_link(root.join("old.mkv"), &alias)?;
     assert!(!g.local_pair_eligible("local-old", "local-new").await?);
-    fs::remove_file(alias)?;
+    fs::remove_file(&alias)?;
     for (language, eligible) in [("unknown", false), ("French", false), ("English", true)] {
         db.with_conn(move |c| {
             c.execute("UPDATE media_file_details SET languages_json=json_array(json_object('id',1,'name',?1)) WHERE media_file_id='local-old'", [language]).unwrap();
@@ -516,5 +522,79 @@ async fn standalone(
     assert!(!root.join("old.mkv").exists());
     assert_eq!(fs::read(root.join("new.mkv"))?, b"new");
     assert_eq!(db.list_media_files(Some("local".into())).await?.len(), 1);
+    // Exercise the independent cleanup-only path with real files. A legacy
+    // standalone file needs positive publication evidence for both revisions.
+    let path = root.join("prior.mkv");
+    fs::write(&path, b"prior")?;
+    let id = StorageEngine::inspect_file(&path)?;
+    let prior = monarr_db::MediaFileEntry {
+        id: "prior".into(),
+        catalog_item_id: "local".into(),
+        path: path.clone(),
+        size_bytes: id.size_bytes,
+        dev: id.dev,
+        ino: id.ino,
+        imported_at: Utc::now() - chrono::Duration::days(7),
+        score: 0,
+        source_info_hash: None,
+        quality_label: "WEB-1080p".into(),
+    };
+    db.insert_media_file(&prior).await?;
+    db.with_conn(|c| {
+        c.execute_batch(
+            "INSERT INTO media_file_details(media_file_id,languages_json,updated_at)
+            VALUES('prior',json_array('english'),'1');
+            UPDATE media_files SET superseded=1 WHERE id='prior';",
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await?;
+    assert!(!g.replaced_local_eligible("prior", "local-new").await?);
+    db.with_conn(|c| {
+        c.execute_batch("INSERT INTO import_effects(media_file_id,catalog_item_id,kind,revision,imported_at,state,is_upgrade)
+            SELECT m.id,m.catalog_item_id,'movie',r.sha256,m.imported_at,'done',m.id='local-new'
+            FROM media_files m JOIN media_file_revisions r ON r.media_file_id=m.id WHERE m.id IN ('prior','local-new');").unwrap();
+        Ok(())
+    }).await?;
+    assert!(g.replaced_local_eligible("prior", "local-new").await?);
+    assert!(
+        !g.reclaim_replaced_local(policy, "prior", "local-new", probe)
+            .await?
+    );
+    let cleanup = StoragePolicy {
+        cleanup_replaced: true,
+        ..StoragePolicy::default()
+    };
+    db.set_kv(STORAGE_POLICY_KEY, &json!(cleanup)).await?;
+    fs::hard_link(&path, &alias)?;
+    assert!(
+        !g.reclaim_replaced_local(&cleanup, "prior", "local-new", probe)
+            .await?
+    );
+    fs::remove_file(&alias)?;
+    fs::write(&path, b"other")?;
+    assert!(
+        !g.reclaim_replaced_local(&cleanup, "prior", "local-new", probe)
+            .await?
+    );
+    fs::write(&path, b"prior")?;
+    fs::write(root.join("new.mkv"), b"bad")?;
+    assert!(
+        !g.reclaim_replaced_local(&cleanup, "prior", "local-new", probe)
+            .await?
+    );
+    assert_eq!(fs::read(&path)?, b"prior");
+    fs::write(root.join("new.mkv"), b"new")?;
+    assert!(
+        g.reclaim_replaced_local(&cleanup, "prior", "local-new", probe)
+            .await?
+    );
+    assert!(!path.exists());
+    assert_eq!(fs::read(root.join("new.mkv"))?, b"new");
+    assert!(
+        !g.reclaim_replaced_local(&cleanup, "prior", "local-new", probe)
+            .await?
+    );
     Ok(())
 }
