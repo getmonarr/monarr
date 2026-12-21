@@ -95,7 +95,7 @@ impl MonarrRuntime {
             // permission to detach or recycle is required or implied here.
             let originals = self.video_inventory(true, policy.target_resolution).await?;
             let clients = self.transfers.qbit_backends().await.len();
-            let inventory = self.guardian.seed_inventory(&policy.rules).await?;
+            let inventory = self.guardian.storage_seed_inventory(&policy).await?;
             let cfg = self.config.read().await;
             for f in originals.iter().filter(|f| {
                 f.kind == MediaKind::Tv

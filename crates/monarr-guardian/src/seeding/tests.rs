@@ -44,7 +44,10 @@ fn detail(host: &str) -> TransferDetailView {
 fn statuses(d: &TransferDetailView, rules: &[SeedRule]) -> Vec<SeedStatus> {
     assess(
         d,
-        rules,
+        &StoragePolicy {
+            rules: rules.to_vec(),
+            ..Default::default()
+        },
         &GuardianConfig::default(),
         &GuardianRuleSet::default(),
         Utc::now(),
@@ -126,6 +129,70 @@ fn estimates_use_seed_time_and_reported_swarm_not_connected_peers_or_age() {
     assert!(
         s.other_seeders.is_none() && !s.sole_seeder && !s.satisfied && s.bonus_multiplier.is_none()
     );
+}
+
+#[test]
+fn resolution_bonus_opt_in_cannot_clear_duties_or_scarcity() {
+    let mut d = detail("tracker.example");
+    let mut cfg = GuardianConfig::default();
+    cfg.tracker_rules.insert(
+        0,
+        monarr_core::config::TrackerGuardianRule {
+            tracker_domain: "tracker.example".into(),
+            min_seed_hours: 120.,
+            min_ratio: 2.,
+            bonus_point_keep: true,
+            max_seed_days: None,
+            delete_policy: None,
+            categories: vec![],
+        },
+    );
+    let mut policy = StoragePolicy {
+        enabled: true,
+        permanent_delete: true,
+        ..Default::default()
+    };
+    let guardian = GuardianRuleSet::default();
+    let evaluate = |detail: &TransferDetailView, policy: &StoragePolicy| {
+        assess(detail, policy, &cfg, &guardian, Utc::now()).remove(0)
+    };
+    d.trackers[0].num_seeds = Some(6);
+    assert!(evaluate(&d, &policy).reason.contains("bonus"));
+    policy.ignore_bonus_points = true;
+    assert!(evaluate(&d, &policy).satisfied);
+    d.info.seed_time_secs -= 1;
+    assert!(evaluate(&d, &policy).reason.contains("hit-and-run"));
+    d.info.seed_time_secs += 1;
+    d.info.tags.push("keep".into());
+    assert!(!evaluate(&d, &policy).satisfied);
+    d.info.tags.clear();
+    d.info.num_complete = Some(500);
+    for n in [None, Some(-1), Some(5)] {
+        d.trackers[0].num_seeds = n;
+        assert!(!evaluate(&d, &policy).satisfied);
+    }
+    d.trackers[0].num_seeds = Some(6);
+    policy.minimum_other_seeders = 7;
+    let row = evaluate(&d, &policy);
+    assert_eq!(row.other_seeders, Some(5));
+    assert_eq!(row.minimum_other_seeders, 7);
+    assert!(!row.satisfied && row.rare);
+    d.trackers[0].num_seeds = Some(8);
+    assert!(evaluate(&d, &policy).satisfied);
+    policy.rules.push(rule("tracker.example"));
+    assert!(
+        !evaluate(&d, &policy).satisfied,
+        "custom ratio still applies"
+    );
+    d.info.ratio = 2.;
+    policy.rules[0].protect_below = Some(9);
+    assert_eq!(evaluate(&d, &policy).minimum_other_seeders, 9);
+    assert!(!evaluate(&d, &policy).satisfied);
+    d.trackers[0].num_seeds = Some(10);
+    assert!(evaluate(&d, &policy).satisfied);
+    policy.permanent_delete = false;
+    assert!(!evaluate(&d, &policy).satisfied);
+    assert!(policy.validate().is_err());
 }
 
 #[test]
@@ -257,11 +324,8 @@ async fn tracker_scrape_drives_preview_and_fresh_guardian_recheck() -> Result<()
     goal.protect_below = Some(3);
     goal.bonus_multiplier = Some(5.);
     let mut policy = crate::StoragePolicy {
-        enabled: false,
-        cleanup_replaced: false,
-        permanent_delete: false,
-        target_resolution: Default::default(),
         rules: vec![goal],
+        ..Default::default()
     };
     db.set_kv(crate::STORAGE_POLICY_KEY, &json!(policy)).await?;
     let preview = guardian.seed_inventory(&policy.rules).await?;

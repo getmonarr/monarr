@@ -20,7 +20,7 @@ mod local;
 
 pub use monarr_core::STORAGE_POLICY_KEY;
 
-#[derive(Clone, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoragePolicy {
     pub enabled: bool,
@@ -30,17 +30,55 @@ pub struct StoragePolicy {
     /// recovery entries are never a source of deletion candidates.
     #[serde(default)]
     pub permanent_delete: bool,
+    /// Only relax bonus retention on the reviewed resolution replacement path.
+    #[serde(default)]
+    pub ignore_bonus_points: bool,
+    #[serde(default = "default_minimum_other_seeders")]
+    pub minimum_other_seeders: u32,
     #[serde(default)]
     pub target_resolution: StorageResolution,
     pub rules: Vec<SeedRule>,
 }
 
+fn default_minimum_other_seeders() -> u32 {
+    monarr_core::MIN_OTHER_SEEDERS
+}
+
+impl Default for StoragePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cleanup_replaced: false,
+            permanent_delete: false,
+            ignore_bonus_points: false,
+            minimum_other_seeders: default_minimum_other_seeders(),
+            target_resolution: StorageResolution::default(),
+            rules: Vec::new(),
+        }
+    }
+}
+
 impl StoragePolicy {
+    pub(crate) fn ignore_tracker_bonus(&self) -> bool {
+        self.enabled && self.permanent_delete && self.ignore_bonus_points
+    }
+
     pub fn validate(&mut self) -> Result<()> {
         if self.permanent_delete && !self.enabled {
             return Err(MonarrError::Config(
                 "Enable automatic replacement before permanent deletion".into(),
             ));
+        }
+        if self.ignore_bonus_points && !self.ignore_tracker_bonus() {
+            return Err(MonarrError::Config(
+                "Ignoring tracker bonuses requires permanent resolution replacement".into(),
+            ));
+        }
+        if self.minimum_other_seeders < monarr_core::MIN_OTHER_SEEDERS {
+            return Err(MonarrError::Config(format!(
+                "Require at least {} other seeders for replacements",
+                monarr_core::MIN_OTHER_SEEDERS
+            )));
         }
         if self.rules.len() > 256 {
             return Err(MonarrError::Config("Too many tracker rules".into()));
@@ -424,7 +462,7 @@ impl GuardianEngine {
     ) -> Result<TransferInfo> {
         let d = client.inspect_transfer(hash).await?;
         self.set_rule_set(self.store().load_rule_set().await?);
-        let statuses = self.seed_status(&d, &policy.rules);
+        let statuses = self.storage_seed_status(&d, policy);
         if d.info.info_hash != hash
             || d.info.instance_id != client.instance_id()
             || d.verified_seed_routes().is_none()
@@ -451,8 +489,31 @@ impl GuardianEngine {
         }
         StorageEngine::catalog_source_identity(&file.path, &self.download_roots)?;
         let now = Utc::now();
-        let cfg = self.config();
-        let rules = self.rule_set();
+        let mut cfg = self.config();
+        let mut rules = self.rule_set();
+        let tracker = share_limits::resolve_tracker_policy(t, &cfg, &rules);
+        let ignore_bonus = policy.ignore_tracker_bonus() && tracker.protect_bonus_points;
+        if ignore_bonus {
+            if !tracker.enforce_hnr
+                || tracker.rule_name.is_none()
+                || tracker.waiting_for_max_limit(t, now)
+            {
+                return Err(held());
+            }
+            let host = t.tracker_domain.as_deref().ok_or_else(held)?;
+            // Reclassify this seed on private snapshots so bonus retention
+            // cannot mask another veto. General Guardian rules stay intact.
+            for rule in &mut cfg.tracker_rules {
+                if crate::tracker_domains_equivalent(host, &rule.tracker_domain) {
+                    rule.bonus_point_keep = false;
+                }
+            }
+            for rule in &mut rules.tracker_rules {
+                if crate::tracker_domains_equivalent(host, &rule.tracker_domain) {
+                    rule.protect_bonus_points = false;
+                }
+            }
+        }
         let classified = share_limits::classify_transfer_with_rules(t, &cfg, &rules, None, now);
         if classified.is_unregistered
             || classified.effective_delete_policy != DeletePolicy::SafeHardlink
@@ -462,7 +523,13 @@ impl GuardianEngine {
         let mut ctx = TransferSafetyContext::for_guardian(&cfg, &rules, now);
         ctx.instance_id = Some(t.instance_id.clone());
         ctx.delete_policy = Some(DeletePolicy::TorrentOnly);
-        ctx.policy_revision = t.tracker_domain.clone();
+        ctx.policy_revision = if ignore_bonus {
+            t.tracker_domain
+                .as_ref()
+                .map(|host| format!("storage.ignore_bonus_points:{host}"))
+        } else {
+            t.tracker_domain.clone()
+        };
         ctx.active_readers.blocks_detach = true;
         let (decision, _, _) = evaluate_transfer_decision_with_context(t, &ctx, now);
         if !decision.permissions.detach.is_known_safe()

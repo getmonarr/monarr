@@ -25,6 +25,7 @@ use std::{collections::BTreeMap, fs, sync::Mutex};
 enum Removal {
     Recycle,
     Delete,
+    DeleteIgnoringBonus,
     PlaybackAfterDetach,
     OptOutAfterStaging,
 }
@@ -55,6 +56,7 @@ impl ScheduledWriteGate for Permit {
                     if journal["state"] == "delete_pending" {
                         let mut saved = StoragePolicy::load(db).await?;
                         saved.permanent_delete = false;
+                        saved.ignore_bonus_points = false;
                         db.set_kv(STORAGE_POLICY_KEY, &json!(saved)).await?;
                     }
                 }
@@ -139,7 +141,10 @@ async fn exercise(scenario: Scenario) -> Result<()> {
         Scenario::Storage(
             _,
             _,
-            Removal::Delete | Removal::PlaybackAfterDetach | Removal::OptOutAfterStaging
+            Removal::Delete
+                | Removal::DeleteIgnoringBonus
+                | Removal::PlaybackAfterDetach
+                | Removal::OptOutAfterStaging
         )
     );
     let seeders = Arc::new(AtomicUsize::new(if permanent { 7 } else { 6 }));
@@ -352,10 +357,15 @@ esac
             );
             fs::write(&probe, script)?;
             fs::set_permissions(&probe, fs::Permissions::from_mode(0o700))?;
+            if should_recycle && removal == Removal::DeleteIgnoringBonus {
+                check_bonus_override(&g, &mut policy, &hash, &probe).await?;
+                assert!(deletes.lock().unwrap().is_empty());
+            }
             if should_recycle && permanent {
                 // A previously approved destructive policy cannot outlive an opt-out.
                 let mut saved = policy.clone();
                 saved.permanent_delete = false;
+                saved.ignore_bonus_points = false;
                 db.set_kv(STORAGE_POLICY_KEY, &json!(saved)).await?;
                 assert!(
                     !g.recycle_for_resolution(&policy, &hash, "old", "new", &probe)
@@ -446,7 +456,7 @@ esac
                 server.abort();
                 return Ok(());
             }
-            Removal::Delete => {
+            Removal::Delete | Removal::DeleteIgnoringBonus => {
                 assert_eq!(receipt["state"], "deleted");
                 // Two hardlinks only free one file's worth of space.
                 assert_eq!(receipt["freed_bytes"], identity.size_bytes);
@@ -524,6 +534,82 @@ esac
     Ok(())
 }
 
+// Start with a valid pair and a healthy seed. The normal Guardian policy
+// keeps this torrent even when storage has separate permission to retire it.
+async fn check_bonus_override(
+    g: &GuardianEngine,
+    policy: &mut StoragePolicy,
+    hash: &str,
+    probe: &Path,
+) -> Result<()> {
+    let mut cfg = g.config();
+    cfg.tracker_rules = ["tracker.example", "broadcasthe.net"]
+        .map(|host| monarr_core::config::TrackerGuardianRule {
+            tracker_domain: host.into(),
+            min_seed_hours: 1.,
+            min_ratio: 1.,
+            max_seed_days: None,
+            bonus_point_keep: true,
+            delete_policy: None,
+            categories: vec![],
+        })
+        .to_vec();
+    g.update_config(cfg.clone());
+    let client = g.transfers.qbit_backends().await.remove(0);
+    let t = client.inspect_transfer(hash).await?.info;
+    assert!(!policy.ignore_bonus_points);
+    assert!(g.storage_decision(&t, policy).is_err());
+    let protected_policy = policy.clone();
+    policy.ignore_bonus_points = true;
+    assert!(g.storage_decision(&t, policy).is_ok());
+    let mut limited = cfg.clone();
+    limited.tracker_rules[0].max_seed_days = Some(10.);
+    g.update_config(limited);
+    assert!(g.storage_decision(&t, policy).is_err());
+    let mut aged = t.clone();
+    aged.seed_time_secs = 10 * 86400;
+    assert!(g.storage_decision(&aged, policy).is_ok());
+    g.update_config(cfg.clone());
+    let mut recycle = policy.clone();
+    recycle.permanent_delete = false;
+    assert!(g.storage_decision(&t, &recycle).is_err());
+    let mut protected = t.clone();
+    protected.category = Some("cross-seed".into());
+    assert!(g.storage_decision(&protected, policy).is_err());
+
+    // A BTN alias keeps the pack's immutable time requirement at low ratio,
+    // even though the configured tracker minimum is only an hour.
+    let mut pack = t.clone();
+    pack.tracker_domain = Some("tracker.landof.tv".into());
+    pack.name = "Series.S01.Complete".into();
+    pack.seed_time_secs = 2 * 3600;
+    pack.ratio = 0.1;
+    assert!(g.storage_decision(&pack, policy).is_err());
+    pack.seed_time_secs = 120 * 3600;
+    assert!(g.storage_decision(&pack, policy).is_ok());
+
+    // The first audit persists the tracker rules. Final detach and staging
+    // checks reload them from the database, where they override the config.
+    assert!(g
+        .recycle_for_resolution(&protected_policy, hash, "old", "new", probe)
+        .await
+        .is_err());
+    policy.minimum_other_seeders = 7;
+    g.db.set_kv(STORAGE_POLICY_KEY, &json!(policy)).await?;
+    assert!(g
+        .recycle_for_resolution(policy, hash, "old", "new", probe)
+        .await
+        .is_err());
+    policy.minimum_other_seeders = 6;
+    g.db.set_kv(STORAGE_POLICY_KEY, &json!(policy)).await?;
+    assert!(g.inspect_storage_seed(&client, hash, policy).await.is_ok());
+    assert!(g.storage_decision(&t, policy).is_ok());
+    let (decision, _, _) = g.evaluate_transfer_decision(&t, Utc::now());
+    assert!(decision.facts.tracker_rule.unwrap().bonus_point_keep);
+    assert!(!decision.permissions.detach.is_known_safe());
+    Ok(())
+}
+
 async fn check_removed(db: &Database) -> Result<()> {
     db.with_conn(|c| {
         let state: String = c
@@ -561,6 +647,16 @@ async fn storage_permanent_delete_clears_verified_hardlinks_and_local_original()
         ArrQuality::Webdl1080p,
         ArrQuality::Webdl720p,
         Removal::Delete,
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn storage_permanent_delete_can_waive_only_tracker_bonus_retention() -> Result<()> {
+    exercise(Scenario::Storage(
+        ArrQuality::Webdl1080p,
+        ArrQuality::Webdl720p,
+        Removal::DeleteIgnoringBonus,
     ))
     .await
 }
@@ -734,6 +830,7 @@ async fn standalone(
     if policy.permanent_delete {
         let mut saved = policy.clone();
         saved.permanent_delete = false;
+        saved.ignore_bonus_points = false;
         db.set_kv(STORAGE_POLICY_KEY, &json!(saved)).await?;
         assert!(
             !g.recycle_local_resolution(policy, "local-old", "local-new", probe)

@@ -447,6 +447,63 @@ mod tests {
                 .await?
                 .permanent_delete
         );
+        // A review of permanent removal does not also waive bonus retention.
+        let baseline = rt
+            .library_storage("A", Some(json!({"policy":delete})))
+            .await?;
+        assert_eq!(baseline["policy"]["ignore_bonus_points"], false);
+        assert_eq!(baseline["policy"]["minimum_other_seeders"], 5);
+        let mut bonus = delete.clone();
+        bonus["ignore_bonus_points"] = json!(true);
+        assert!(rt
+            .library_storage(
+                "A",
+                Some(json!({
+                    "policy":bonus,"review_digest":baseline["review_digest"]
+                }))
+            )
+            .await
+            .is_err());
+        bonus["minimum_other_seeders"] = json!(4);
+        assert!(rt
+            .library_storage("A", Some(json!({"policy":bonus})))
+            .await
+            .is_err());
+        bonus["minimum_other_seeders"] = json!(8);
+        let reviewed = rt
+            .library_storage("A", Some(json!({"policy":bonus})))
+            .await?;
+        let mut lower = bonus.clone();
+        lower["minimum_other_seeders"] = json!(5);
+        assert!(rt
+            .library_storage(
+                "A",
+                Some(json!({
+                    "policy":lower,"review_digest":reviewed["review_digest"]
+                }))
+            )
+            .await
+            .is_err());
+        let fresh = rt
+            .library_storage("A", Some(json!({"policy":bonus})))
+            .await?;
+        let applied = rt
+            .library_storage(
+                "A",
+                Some(json!({
+                    "policy":bonus,"review_digest":fresh["review_digest"]
+                })),
+            )
+            .await?;
+        assert_eq!(applied["confirmed"], true);
+        let saved = monarr_guardian::StoragePolicy::load(&rt.db).await?;
+        assert!(saved.ignore_bonus_points);
+        assert_eq!(saved.minimum_other_seeders, 8);
+        let legacy = rt
+            .library_storage("A", Some(json!({"policy":delete})))
+            .await?;
+        assert_eq!(legacy["policy"]["minimum_other_seeders"], 8);
+        assert_eq!(legacy["policy"]["ignore_bonus_points"], false);
         delete["enabled"] = json!(false);
         assert!(rt
             .library_storage("A", Some(json!({"policy":delete})))

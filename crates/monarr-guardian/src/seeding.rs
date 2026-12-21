@@ -3,7 +3,7 @@
 use super::{
     btn_bonus_points_per_day, btn_rarity_multiplier, canonical_tracker_group,
     is_hnr_satisfied_with_rules, share_limits, tracker_domains_equivalent, GuardianEngine,
-    GuardianRuleSet,
+    GuardianRuleSet, StoragePolicy,
 };
 use chrono::{DateTime, Utc};
 use monarr_clients::TransferRouter;
@@ -198,6 +198,7 @@ impl Swarm {
         t: &TransferInfo,
         shared: bool,
         rule: Option<&SeedRule>,
+        minimum: u32,
     ) -> Option<&'static str> {
         if shared {
             return Some("Multiple trackers share counters. Individual credit is unverified");
@@ -214,7 +215,7 @@ impl Swarm {
         }
         match self.seeders.map(monarr_core::other_seeders) {
             None => return Some("Other seeder count unknown. Keep this torrent"),
-            Some(n) if n < minimum_others(rule) => return Some("Protected by the low seeder rule"),
+            Some(n) if n < minimum => return Some("Protected by the low seeder rule"),
             _ => {}
         }
         let rule = rule?;
@@ -268,7 +269,7 @@ fn swarms(t: &TransferInfo, trackers: &[TransferTrackerInfo]) -> BTreeMap<String
 
 fn assess(
     detail: &TransferDetailView,
-    rules: &[SeedRule],
+    storage: &StoragePolicy,
     cfg: &GuardianConfig,
     guardian: &GuardianRuleSet,
     now: DateTime<Utc>,
@@ -291,7 +292,7 @@ fn assess(
     let shared = swarms.len() > 1;
     let mut out = Vec::new();
     for (host, swarm) in swarms {
-        let rule = matching_rule(&host, rules);
+        let rule = matching_rule(&host, &storage.rules);
         let mut scoped = t.clone();
         scoped.tracker_domain = Some(host.clone());
         let policy = share_limits::resolve_tracker_policy(&scoped, cfg, guardian);
@@ -302,7 +303,7 @@ fn assess(
         let other_seeders = seeders
             .filter(|_| healthy && !shared)
             .map(monarr_core::other_seeders);
-        let minimum_other_seeders = minimum_others(rule);
+        let minimum_other_seeders = minimum_others(rule).max(storage.minimum_other_seeders);
         let sole_seeder = healthy && seeding && seeders == Some(1);
         let mut bonus_multiplier = None;
         let mut bonus_per_day = None;
@@ -335,16 +336,20 @@ fn assess(
         }
         let reason = if host.is_empty() {
             "Unknown tracker"
-        } else if let Some(reason) = swarm.hold(t, shared, rule) {
+        } else if let Some(reason) = swarm.hold(t, shared, rule, minimum_other_seeders) {
             reason
         } else if rule.is_none() && !known {
             "Set a seed rule for this tracker"
         } else if share_limits::has_protected_tag_or_category(t, cfg).is_some() {
             "Guardian protects this tag or category"
-        } else if policy.protect_bonus_points {
+        } else if policy.protect_bonus_points && !storage.ignore_tracker_bonus() {
             "Guardian protects this tracker's bonus"
-        } else if !is_hnr_satisfied_with_rules(&scoped, cfg, guardian, now) {
+        } else if (policy.protect_bonus_points && !known)
+            || !is_hnr_satisfied_with_rules(&scoped, cfg, guardian, now)
+        {
             "Guardian hit-and-run requirements pending"
+        } else if policy.protect_bonus_points && policy.waiting_for_max_limit(&scoped, now) {
+            "Tracker retention limit not reached"
         } else {
             ""
         };
@@ -463,12 +468,35 @@ impl GuardianEngine {
     /// Re-evaluate a freshly inspected transfer just before cleanup. Callers
     /// must independently verify ownership, siblings and the replacement.
     pub fn seed_status(&self, detail: &TransferDetailView, rules: &[SeedRule]) -> Vec<SeedStatus> {
-        assess(detail, rules, &self.config(), &self.rule_set(), Utc::now())
+        self.storage_seed_status(
+            detail,
+            &StoragePolicy {
+                rules: rules.to_vec(),
+                ..Default::default()
+            },
+        )
+    }
+
+    pub(crate) fn storage_seed_status(
+        &self,
+        detail: &TransferDetailView,
+        policy: &StoragePolicy,
+    ) -> Vec<SeedStatus> {
+        assess(detail, policy, &self.config(), &self.rule_set(), Utc::now())
     }
 
     pub async fn seed_inventory(&self, rules: &[SeedRule]) -> Result<SeedInventory> {
-        let mut rules = rules.to_vec();
-        validate_rules(&mut rules)?;
+        self.storage_seed_inventory(&StoragePolicy {
+            rules: rules.to_vec(),
+            ..Default::default()
+        })
+        .await
+    }
+
+    /// Only the reviewed replacement policy may ignore tracker bonuses.
+    pub async fn storage_seed_inventory(&self, policy: &StoragePolicy) -> Result<SeedInventory> {
+        let mut policy = policy.clone();
+        policy.validate()?;
         let cfg = self.config();
         let guardian = self.store().load_rule_set().await?;
         let details = self.transfers.list_seed_details().await?;
@@ -508,7 +536,7 @@ impl GuardianEngine {
                 {
                     continue;
                 }
-                let mut statuses = assess(&detail, &rules, &cfg, &guardian, now);
+                let mut statuses = assess(&detail, &policy, &cfg, &guardian, now);
                 if let Some(receipt) = protected.get(&hash) {
                     for status in &mut statuses {
                         if status.satisfied && receipt.as_deref().is_none_or(|d| d.is_empty() || !tracker_domains_equivalent(&status.tracker_domain,d)) {
@@ -547,7 +575,8 @@ fn configured_hold(detail: &TransferDetailView, rules: &[SeedRule]) -> Option<&'
         if host.is_empty() {
             return Some("Unknown tracker");
         }
-        swarm.hold(t, hosts.len() > 1, matching_rule(host, rules))
+        let rule = matching_rule(host, rules);
+        swarm.hold(t, hosts.len() > 1, rule, minimum_others(rule))
     })
 }
 

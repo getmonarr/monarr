@@ -1037,57 +1037,27 @@ fn classify_transfer_with_links(
         );
     }
 
-    // Enforce max_seed_days / max_ratio / max_inactive_days when configured on tracker rule.
-    let has_max_bounds = resolved.max_seed_days.is_some()
-        || resolved.max_ratio.is_some()
-        || resolved.max_inactive_days.is_some();
-
-    if has_max_bounds {
-        let seed_days = seed_hours / 24.0;
-        if let Some(max_days) = resolved.max_seed_days {
-            if seed_days >= max_days {
-                return make_entry(
-                    GuardianClassification::EligibleForPrune,
-                    format!("exceeded max_seed_days ({seed_days:.1}d >= {max_days:.1}d)"),
-                    "prune",
-                    false,
-                );
-            }
+    match resolved.seed_limit(t, now) {
+        SeedLimit::Reached(reason) => {
+            return make_entry(
+                GuardianClassification::EligibleForPrune,
+                reason,
+                "prune",
+                false,
+            );
         }
-        if let Some(max_r) = resolved.max_ratio {
-            if max_r >= 0.0 && t.ratio >= max_r {
-                return make_entry(
-                    GuardianClassification::EligibleForPrune,
-                    format!("exceeded max_ratio ({:.2} >= {max_r:.2})", t.ratio),
-                    "prune",
-                    false,
-                );
-            }
+        SeedLimit::Pending => {
+            return make_entry(
+                GuardianClassification::ProtectedBonus,
+                format!(
+                    "seeding within configured max bounds ({seed_hours:.1}h seeded, ratio {:.2})",
+                    t.ratio
+                ),
+                "keep_until_max_limit",
+                false,
+            );
         }
-        if let Some(max_inact_days) = resolved.max_inactive_days {
-            if let Some(last_act) = t.last_activity_at.or(t.completed_at) {
-                let inactive_days = (now - last_act).num_seconds().max(0) as f64 / 86400.0;
-                if inactive_days >= max_inact_days {
-                    return make_entry(
-                        GuardianClassification::EligibleForPrune,
-                        format!(
-                            "exceeded max_inactive_days ({inactive_days:.1}d >= {max_inact_days:.1}d)"
-                        ),
-                        "prune",
-                        false,
-                    );
-                }
-            }
-        }
-        return make_entry(
-            GuardianClassification::ProtectedBonus,
-            format!(
-                "seeding within configured max bounds ({seed_hours:.1}h seeded, ratio {:.2})",
-                t.ratio
-            ),
-            "keep_until_max_limit",
-            false,
-        );
+        SeedLimit::Unset => {}
     }
 
     make_entry(
@@ -1099,6 +1069,57 @@ fn classify_transfer_with_links(
         "prune",
         false,
     )
+}
+
+enum SeedLimit {
+    Unset,
+    Pending,
+    Reached(String),
+}
+
+impl ResolvedTrackerPolicy {
+    // The general classifier reports hardlink protection first. Resolution
+    // replacement also needs a separate check of the tracker's limits.
+    pub(crate) fn waiting_for_max_limit(&self, t: &TransferInfo, now: DateTime<Utc>) -> bool {
+        matches!(self.seed_limit(t, now), SeedLimit::Pending)
+    }
+
+    fn seed_limit(&self, t: &TransferInfo, now: DateTime<Utc>) -> SeedLimit {
+        if self.max_seed_days.is_none()
+            && self.max_ratio.is_none()
+            && self.max_inactive_days.is_none()
+        {
+            return SeedLimit::Unset;
+        }
+        if let Some(max_days) = self.max_seed_days {
+            let seed_days = t.seed_time_secs as f64 / 3600.0 / 24.0;
+            if seed_days >= max_days {
+                return SeedLimit::Reached(format!(
+                    "exceeded max_seed_days ({seed_days:.1}d >= {max_days:.1}d)"
+                ));
+            }
+        }
+        if let Some(max_r) = self.max_ratio {
+            if max_r >= 0.0 && t.ratio >= max_r {
+                return SeedLimit::Reached(format!(
+                    "exceeded max_ratio ({:.2} >= {max_r:.2})",
+                    t.ratio
+                ));
+            }
+        }
+        if let (Some(max_inact_days), Some(last_act)) = (
+            self.max_inactive_days,
+            t.last_activity_at.or(t.completed_at),
+        ) {
+            let inactive_days = (now - last_act).num_seconds().max(0) as f64 / 86400.0;
+            if inactive_days >= max_inact_days {
+                return SeedLimit::Reached(format!(
+                    "exceeded max_inactive_days ({inactive_days:.1}d >= {max_inact_days:.1}d)"
+                ));
+            }
+        }
+        SeedLimit::Pending
+    }
 }
 
 /// Match the highest-priority (`priority ASC`) enabled `ShareLimitRuleRecord` for a transfer

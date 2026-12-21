@@ -98,6 +98,20 @@ fn target_resolution(policy: &Value) -> u64 {
     policy["target_resolution"].as_u64().unwrap_or(720)
 }
 
+fn replacement_minimum(policy: &Value) -> u64 {
+    policy["minimum_other_seeders"].as_u64().unwrap_or(5)
+}
+
+fn replacement_seeding(policy: &Value) -> String {
+    let minimum = replacement_minimum(policy);
+    let bonus = if b_field(policy, &["ignore_bonus_points"]) {
+        "Only resolution replacements may ignore bonus points after all other checks pass."
+    } else {
+        "Guardian’s bonus protections apply."
+    };
+    format!("Resolution replacements require at least {minimum} other seeders per tracker. Stricter tracker rules take priority. Unknown counts block cleanup. {bonus}")
+}
+
 fn metrics(data: &Value, preview: bool) -> AnyView {
     let policy = &data["policy"];
     let px = target_resolution(policy);
@@ -128,7 +142,7 @@ fn metrics(data: &Value, preview: bool) -> AnyView {
     );
     let mut body = vec![el("storage-totals", totals)];
     body.push(div_t("field-hint", "Totals show original file sizes. Eligible files still need final checks. Higher resolutions can require more space.".into()));
-    body.push(div_t("banner info", "Protected transfers keep seeding. Torrent cleanup requires at least 5 other seeders per tracker. Your copy is excluded. An unknown count blocks cleanup.".into()));
+    body.push(div_t("banner info", replacement_seeding(policy)));
     if preview {
         let cleanup = b_field(policy, &["cleanup_replaced"]);
         let action = if permanent {
@@ -306,6 +320,8 @@ fn policy_form(app: AppState, data: &Value, preview: RwSignal<Value>) -> AnyView
     let cleanup = sig_bool(saved_cleanup);
     let enabled = sig_bool(saved_enabled);
     let permanent = sig_bool(saved_delete);
+    let ignore_bonus = sig_bool(saved_delete && b_field(&data["policy"], &["ignore_bonus_points"]));
+    let minimum = sig_str(&replacement_minimum(&data["policy"]).to_string());
     let saved_target = target_resolution(&data["policy"]);
     let target = sig_str(&saved_target.to_string());
     let rules = arr_field(&data["policy"], &["rules"]);
@@ -338,6 +354,9 @@ fn policy_form(app: AppState, data: &Value, preview: RwSignal<Value>) -> AnyView
         let Ok(px @ (720 | 1080 | 2160)) = target.get_untracked().parse::<u64>() else {
             return error.set("Select a target resolution.".into());
         };
+        let Ok(minimum @ 5..=u32::MAX) = minimum.get_untracked().trim().parse::<u32>() else {
+            return error.set("Enter at least 5 other seeders as a whole number.".into());
+        };
         let mut rules = vec![];
         for draft in &drafts {
             match draft.value() {
@@ -350,20 +369,22 @@ fn policy_form(app: AppState, data: &Value, preview: RwSignal<Value>) -> AnyView
         let on = enabled.get_untracked();
         let delete = on && permanent.get_untracked();
         let local = cleanup.get_untracked();
-        let payload = json!({"policy": {
+        let requested = json!({
             "enabled": on, "target_resolution": px, "permanent_delete": delete,
+            "minimum_other_seeders": minimum,
+            "ignore_bonus_points": delete && ignore_bonus.get_untracked(),
             "cleanup_replaced": local, "rules": rules
-        }});
+        });
         spawn_req_res(
             "POST",
             ENDPOINT.into(),
-            Some(payload),
+            Some(json!({"policy": requested})),
             Box::new(move |result| {
                 if busy.try_set(false).is_some() {
                     return;
                 }
                 match result {
-                    Ok(v) if valid_preview(&v, on, local, px, delete) => preview.set(v),
+                    Ok(v) if valid_preview(&v, &requested) => preview.set(v),
                     Ok(_) => {
                         error.set("Invalid storage preview. Refresh before trying again.".into())
                     }
@@ -411,6 +432,7 @@ fn policy_form(app: AppState, data: &Value, preview: RwSignal<Value>) -> AnyView
                         enabled.set(on);
                         if !on {
                             permanent.set(false);
+                            ignore_bonus.set(false);
                         }
                     }),
                 )}
@@ -419,13 +441,28 @@ fn policy_form(app: AppState, data: &Value, preview: RwSignal<Value>) -> AnyView
                     "Permanently delete eligible originals instead of moving them to recovery",
                     Box::new(move || permanent.get()),
                     Box::new(move || !enabled.get()),
-                    Box::new(move |delete| permanent.set(delete && enabled.get_untracked())),
+                    Box::new(move |delete| {
+                        let active = delete && enabled.get_untracked();
+                        permanent.set(active);
+                        if !active {
+                            ignore_bonus.set(false);
+                        }
+                    }),
                 )}
                 {show_if(move || permanent.get(), || div_t("banner danger", "Permanent deletion cannot be undone. This applies to current and future matches. Files already in recovery stay there.".into()))}
+                {rule_input("Minimum other seeders for resolution replacements", "5", minimum)}
+                <div class="field-hint">"Enter 5 or more. Each tracker must meet this minimum or its own higher minimum. Your copy does not count."</div>
+                {check_ex(
+                    "Ignore bonus points for permanent resolution replacements",
+                    Box::new(move || ignore_bonus.get()),
+                    Box::new(move || !permanent.get()),
+                    Box::new(move |ignore| ignore_bonus.set(ignore && permanent.get_untracked())),
+                )}
+                <div class="field-hint">"Requires automatic replacement and permanent deletion. Only resolution replacements may forgo future bonus points. Seeding time, ratio, seeder minimum and all other Guardian checks still apply."</div>
                 {checkbox_row("check-row", "Permanently delete eligible local originals after replacement", cleanup)}
                 <div class="field-hint">"This separate rule applies to superseded standalone files with no torrent history. Guardian verifies the replacement and file identity. It also works with resolution automation off and never starts downloads or stops seeding."</div>
                 {rows}
-                <div class="field-hint">"Leave the seeder minimum blank for 5, or set a higher minimum per tracker. Guardian still checks seeding time, ratio and other protections. Solo bonuses are estimates."</div>
+                <div class="field-hint">"Leave a tracker minimum blank for the default of 5. The higher minimum applies to resolution replacements. Guardian still checks seeding time, ratio and other protections. Solo bonuses are estimates."</div>
             </fieldset>
         }.into_any(),
         dyn_v(move || {
@@ -444,22 +481,26 @@ fn policy_form(app: AppState, data: &Value, preview: RwSignal<Value>) -> AnyView
     ])
 }
 
-fn valid_preview(
-    preview: &Value,
-    search: bool,
-    cleanup: bool,
-    target: u64,
-    permanent: bool,
-) -> bool {
+fn valid_preview(preview: &Value, requested: &Value) -> bool {
     let policy = &preview["policy"];
+    let permanent = b_field(policy, &["permanent_delete"]);
     !s_field(preview, &["review_digest"]).is_empty()
         && policy["rules"].is_array()
-        && policy["enabled"].as_bool() == Some(search)
-        && policy["target_resolution"].as_u64() == Some(target)
-        && policy["permanent_delete"].as_bool() == Some(permanent)
-        && (!permanent || (search && preview["ready_bytes"].as_u64().is_some()))
-        && policy["cleanup_replaced"].as_bool() == Some(cleanup)
-        && (!cleanup || preview["cleanup_ready_bytes"].as_u64().is_some())
+        && [
+            "enabled",
+            "target_resolution",
+            "permanent_delete",
+            "cleanup_replaced",
+            "minimum_other_seeders",
+            "ignore_bonus_points",
+        ]
+        .iter()
+        .all(|&key| !requested[key].is_null() && policy[key] == requested[key])
+        && (!b_field(policy, &["ignore_bonus_points"]) || permanent)
+        && (!permanent
+            || (b_field(policy, &["enabled"]) && preview["ready_bytes"].as_u64().is_some()))
+        && (!b_field(policy, &["cleanup_replaced"])
+            || preview["cleanup_ready_bytes"].as_u64().is_some())
 }
 
 fn confirm(app: AppState, preview: &Value) {
@@ -482,6 +523,8 @@ fn confirm(app: AppState, preview: &Value) {
     } else {
         format!("Save the {px}p target and tracker rules with automatic replacement off.")
     };
+    summary.push(' ');
+    summary.push_str(&replacement_seeding(policy));
     if cleanup {
         summary.push_str(&format!(" Separately, permanently delete eligible superseded standalone files with no torrent history after Guardian checks. This preview identifies {}.", size(preview, "cleanup_ready_bytes")));
     }
@@ -962,24 +1005,38 @@ mod tests {
 
     #[test]
     fn local_cleanup_preview_requires_matching_switches_and_explicit_scope() {
-        let mut preview = json!({
-            "review_digest": "review",
-            "policy": {"enabled": false, "cleanup_replaced": true, "rules": [],
-                "target_resolution": 720, "permanent_delete": false}
+        let mut request = json!({
+            "enabled": false, "cleanup_replaced": true, "rules": [],
+            "target_resolution": 720, "permanent_delete": false,
+            "minimum_other_seeders": 8, "ignore_bonus_points": false
         });
-        assert!(!valid_preview(&preview, false, true, 720, false));
+        let mut preview = json!({"review_digest": "review", "policy": request});
+        assert!(!valid_preview(&preview, &request));
         preview["cleanup_ready_bytes"] = json!(0);
-        assert!(valid_preview(&preview, false, true, 720, false));
-        assert!(!valid_preview(&preview, true, true, 720, false));
-        assert!(!valid_preview(&preview, false, false, 720, false));
-        assert!(!valid_preview(&preview, false, true, 1080, false));
-        assert!(!valid_preview(&preview, false, true, 720, true));
-        preview["policy"]["enabled"] = json!(true);
-        preview["policy"]["permanent_delete"] = json!(true);
-        assert!(!valid_preview(&preview, true, true, 720, true));
+        assert!(valid_preview(&preview, &request));
+        for (field, value) in [
+            ("enabled", json!(true)),
+            ("cleanup_replaced", json!(false)),
+            ("target_resolution", json!(1080)),
+            ("permanent_delete", json!(true)),
+            ("minimum_other_seeders", json!(5)),
+            ("ignore_bonus_points", json!(true)),
+        ] {
+            let mut changed = request.clone();
+            changed[field] = value;
+            assert!(!valid_preview(&preview, &changed), "{field}");
+        }
+        request["ignore_bonus_points"] = json!(true);
+        preview["policy"] = request.clone();
+        assert!(!valid_preview(&preview, &request));
+        request["enabled"] = json!(true);
+        request["permanent_delete"] = json!(true);
+        preview["policy"] = request.clone();
+        assert!(!valid_preview(&preview, &request));
         preview["ready_bytes"] = json!(100);
-        assert!(valid_preview(&preview, true, true, 720, true));
-        assert!(!valid_preview(&preview, true, true, 720, false));
+        assert!(valid_preview(&preview, &request));
+        preview["policy"]["ignore_bonus_points"] = json!(false);
+        assert!(!valid_preview(&preview, &request));
         let local = json!({"status": "cleanup_ready"});
         let protected = json!({"status": "waiting"});
         assert!(matches_row(&local, "cleanup_ready", ""));

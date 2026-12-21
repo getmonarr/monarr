@@ -213,6 +213,9 @@ impl MonarrRuntime {
                 // Older clients can still edit tracker rules without resetting
                 // a previously configured resolution.
                 if let Some(policy) = request.get_mut("policy").and_then(Value::as_object_mut) {
+                    // Omitted bonus consent is always false. An older client
+                    // must not silently lower an existing seeder minimum.
+                    policy.entry("minimum_other_seeders").or_insert_with(|| json!(saved.minimum_other_seeders));
                     policy.entry("cleanup_replaced").or_insert_with(|| json!(saved.cleanup_replaced));
                     policy.entry("target_resolution").or_insert_with(|| json!(saved.target_resolution));
                 }
@@ -232,7 +235,7 @@ impl MonarrRuntime {
             && self.registry.is_enabled_sync(ModuleId::BtExternal);
         let mut verified_clients = 0;
         let inventory = if live {
-            match self.guardian.seed_inventory(&policy.rules).await {
+            match self.guardian.storage_seed_inventory(&policy).await {
                 Ok(inv) => {
                     verified_clients = self.transfers.qbit_backends().await.len();
                     if verified_clients == 0 {
@@ -481,7 +484,7 @@ impl MonarrRuntime {
         }
         // Avoid acquiring a second copy while the first is protected or owed
         // to a tracker. Repeat the live checks independently before any move.
-        let inventory = self.guardian.seed_inventory(&policy.rules).await?;
+        let inventory = self.guardian.storage_seed_inventory(&policy).await?;
         if !cleanup.is_empty() {
             let key = "library.storage.cleanup.cursor";
             let index = self.storage_offset(key, cleanup.len()).await?;
