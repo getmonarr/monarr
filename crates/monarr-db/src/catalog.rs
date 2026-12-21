@@ -519,6 +519,15 @@ impl Database {
                 }
             }
             for item in &batch {
+                // A different owner can claim a path while discovery verifies
+                // the folder. Do not publish a phantom series on stale evidence.
+                if registration==Registration::Discovery && item.kind=="tv"
+                    && item.id.starts_with("fs:tv:") && item.root_path.starts_with('/')
+                    && tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM catalog_items WHERE id=?1)
+                        AND EXISTS(SELECT 1 FROM media_files WHERE path>=?2||'/' AND path<?2||'0'
+                            AND catalog_item_id<>?1)",params![item.id,item.root_path],|r| r.get::<_,bool>(0)).map_err(db_err)? {
+                    return Err(conflict());
+                }
                 if registration == Registration::Verified {
                     let existing = tx.query_row(
                         "SELECT kind, root_path FROM catalog_items WHERE id = ?1",

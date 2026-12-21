@@ -5910,6 +5910,12 @@ impl MediaManager {
             }
         }
 
+        disputed_tv_paths.extend(
+            fs_scan
+                .conflicting_tv_file_claims(&self.db, &existing_keys)
+                .await?,
+        );
+
         // Discovery has no provider IDs for a plain directory. Respect the
         // removal list by filesystem ID or the same title/year rules used for
         // catalog matching. A known owner keeps its explicit monitoring state.
@@ -7304,6 +7310,55 @@ struct FsScanOutput {
 }
 
 impl FsScanOutput {
+    // A previous import can own files under a differently named directory
+    // without a registered series location. A file claim vetoes a new owner,
+    // but does not authorize assigning its unclaimed neighbours to that owner.
+    async fn conflicting_tv_file_claims(
+        &self,
+        db: &Database,
+        owners: &HashMap<(MediaKind, String), String>,
+    ) -> Result<HashSet<String>> {
+        let mut paths = Vec::new();
+        for (index, entry) in self.items.iter().enumerate() {
+            if entry.kind != MediaKind::Tv {
+                continue;
+            }
+            let expected = owners.get(&(entry.kind, normalize_path_key(&entry.child_path)));
+            for (path, _) in &entry.files {
+                paths.push((index, expected, path.to_string_lossy()));
+            }
+        }
+        let mut disputed = HashSet::new();
+        for batch in paths.chunks(1024) {
+            let input =
+                serde_json::to_string(batch).map_err(|e| MonarrError::Internal(e.to_string()))?;
+            // Check all path reservations, including held and superseded
+            // files. Return only scan indices, never private owner details.
+            let conflicts = db
+                .with_conn_background(move |conn| {
+                    let err = |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT DISTINCT json_extract(p.value,'$[0]')
+                     FROM json_each(?1) p CROSS JOIN media_files f
+                     WHERE f.path=json_extract(p.value,'$[2]')
+                       AND f.catalog_item_id IS NOT json_extract(p.value,'$[1]')",
+                        )
+                        .map_err(err)?;
+                    let rows = stmt
+                        .query_map([input], |row| row.get::<_, usize>(0))
+                        .map_err(err)?;
+                    rows.collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(err)
+                })
+                .await?;
+            for index in conflicts {
+                disputed.insert(normalize_path_key(&self.items[index].child_path));
+            }
+        }
+        Ok(disputed)
+    }
+
     fn exclude_publications(&mut self, pending: &HashSet<PathBuf>) {
         // Explicit scan roots may be aliases. Resolve only matching leaf names,
         // leaving other editions and independent hardlinks discoverable.
@@ -9116,6 +9171,83 @@ mod tests {
         let rss_err = mgr.run_tv_rss_sync_cycle(Some(false)).await;
         assert!(rss_err.is_ok());
         let _ = dir_path;
+    }
+
+    #[tokio::test]
+    async fn discovery_rejects_phantom_tv_rows_for_already_claimed_files() -> Result<()> {
+        let dir = tempdir()?;
+        let db = Database::open_in_memory()?;
+        let events = EventBus::default();
+        let mgr = MediaManager::with_discovery(
+            MediaConfig::default(),
+            ImportMode::Hardlink,
+            vec![dir.path().to_owned()],
+            vec![],
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            IndexerHub::from_configs(&[], db.clone(), events.clone())?,
+            TransferRouter::new(ExternalClientsConfig::default()),
+            events,
+        );
+        let mut owners = Vec::new();
+        for title in ["Original series", "Other series"] {
+            owners.push(
+                mgr.add_item(AddCatalogRequest {
+                    kind: MediaKind::Tv,
+                    title: title.into(),
+                    year: None,
+                    external_id: None,
+                    quality_profile: None,
+                    monitored: false,
+                    root_path: Some(dir.path().join("tv").join(title)),
+                })
+                .await?,
+            );
+        }
+        let folder = dir.path().join("kids/tv/Renamed folder");
+        std::fs::create_dir_all(&folder)?;
+        let claim = |name: &str, owner: &CatalogItem| -> Result<MediaFileEntry> {
+            let path = folder.join(name);
+            std::fs::write(&path, b"owned media")?;
+            Ok(MediaFileEntry::discovered(
+                &owner.id,
+                path.clone(),
+                &path.metadata()?,
+            ))
+        };
+        db.register_discovered_media(&[], vec![claim("S01E01.mp4", &owners[0])?])
+            .await?;
+        for dry_run in [true, false, false] {
+            let report = mgr
+                .discover_and_catalog(DiscoverLibraryRequest {
+                    dry_run: Some(dry_run),
+                    ..Default::default()
+                })
+                .await?;
+            assert_eq!(report.fs_added, 0);
+            assert_eq!(report.total_catalog_items, 2);
+        }
+        // Neither a single previous owner nor mixed ownership grants a
+        // claim on a new file in this unregistered folder.
+        std::fs::write(folder.join("S01E02.mp4"), b"unclaimed")?;
+        for count in 1..=2 {
+            if count == 2 {
+                db.register_discovered_media(&[], vec![claim("S01E03.mp4", &owners[1])?])
+                    .await?;
+            }
+            let report = mgr
+                .discover_and_catalog(DiscoverLibraryRequest::default())
+                .await?;
+            assert_eq!(report.fs_added, 0);
+            assert_eq!(db.list_media_files(None).await?.len(), count);
+        }
+        let items = db.list_catalog_items(Some(MediaKind::Tv)).await?;
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| !item.monitored));
+        for owner in owners {
+            assert_eq!(db.list_media_files(Some(owner.id)).await?.len(), 1);
+        }
+        Ok(())
     }
 
     #[tokio::test]

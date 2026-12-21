@@ -44,7 +44,7 @@ impl Database {
         protected: HashSet<String>,
     ) -> Result<usize> {
         self.with_conn(move |conn| {
-            let tx = conn
+            let mut tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(db_err)?;
             let mut count = 0;
@@ -57,11 +57,78 @@ impl Database {
                     count += 1;
                 }
             }
+            count += retire_empty_scan_rows(&mut tx, &protected).map_err(db_err)?;
             tx.commit().map_err(db_err)?;
             Ok(count)
         })
         .await
     }
+}
+
+/// Older scans could publish the directory's summary even when every path
+/// already belonged to another catalog item. Retire only untouched summaries
+/// with zero media or metadata of their own. Count superseded paths too:
+/// discovery counts all physical files, even those retained for seeding.
+fn retire_empty_scan_rows(
+    tx: &mut rusqlite::Transaction<'_>,
+    protected: &HashSet<String>,
+) -> rusqlite::Result<usize> {
+    let rows = {
+        let mut q = tx.prepare_cached(
+            "SELECT s.id,s.root_path,min(f.catalog_item_id)
+             FROM catalog_items s JOIN media_files f
+               ON f.path>=s.root_path||'/' AND f.path<s.root_path||'0'
+             JOIN catalog_items o ON o.id=f.catalog_item_id
+             WHERE s.kind='tv' AND s.id GLOB 'fs:tv:*' AND s.status='available'
+               AND s.external_id IS NULL AND s.bucket_id IS NULL AND s.monitored=1
+               AND s.quality_profile='default' AND s.updated_at=s.created_at
+               AND s.metadata_json->>'source_app'='filesystem'
+               AND s.metadata_json->>'file_count'>0
+               AND NOT EXISTS(SELECT 1 FROM json_each(s.metadata_json)
+                  WHERE key NOT IN ('source_app','file_count','size_bytes','discovered_root'))
+               AND NOT EXISTS(SELECT 1 FROM media_files WHERE catalog_item_id=s.id)
+               AND NOT EXISTS(SELECT 1 FROM catalog_nodes WHERE catalog_item_id=s.id)
+               AND NOT EXISTS(SELECT 1 FROM external_ids WHERE catalog_item_id=s.id)
+               AND NOT EXISTS(SELECT 1 FROM compat_id_map WHERE internal_id=s.id)
+               AND NOT EXISTS(SELECT 1 FROM catalog_items WHERE root_path=s.root_path AND id<>s.id)
+               AND NOT EXISTS(SELECT 1 FROM tv_series_locations WHERE root_path=s.root_path OR catalog_item_id=s.id)
+             GROUP BY s.id
+             HAVING count(DISTINCT f.catalog_item_id)=1 AND min(o.kind)='tv'
+               AND min(o.id) NOT LIKE 'livetv:%' AND min(o.status)<>'retired'
+               AND count(*)=(s.metadata_json->>'file_count')
+               AND sum(f.size_bytes)=(s.metadata_json->>'size_bytes')"
+        )?;
+        let rows = q.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut count = 0;
+    for (stub, root, owner) in rows {
+        if protected.contains(&stub) || !safe_path(Path::new(&root)) {
+            continue;
+        }
+        let save = tx.savepoint()?;
+        // Never extend a retained owner's roots or modify its media. The
+        // discovery path check alone prevents that empty row from returning.
+        if !protected.contains(&owner) {
+            save.execute("INSERT INTO tv_series_locations(alias_id,catalog_item_id,root_path,source_json,consolidated_at)
+               SELECT id,?2,root_path,json_object('title',title,'metadata',json(metadata_json),'created_at',created_at),?3
+               FROM catalog_items WHERE id=?1",params![stub,owner,chrono::Utc::now().to_rfc3339()])?;
+        }
+        let before = save.total_changes();
+        let deleted = save.execute("DELETE FROM catalog_items WHERE id=?1", [&stub])?;
+        // Do not cascade through a late tag, receipt, playback record, etc.
+        if deleted == 1 && save.total_changes() == before + 1 {
+            save.commit()?;
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 fn safe_path(root: &Path) -> bool {
@@ -332,6 +399,33 @@ mod tests {
             "#).map_err(db_err)
         }).await?;
         Ok(db)
+    }
+
+    #[tokio::test]
+    async fn retire_only_unowned_scan_rows_backed_by_one_existing_owner() -> Result<()> {
+        let db = fixture().await?;
+        db.with_conn(|c| c.execute_batch(r#"
+            INSERT INTO catalog_items(id,kind,title,root_path,metadata_json,created_at,updated_at,monitored,status,quality_profile)
+            VALUES ('fs:tv:empty','tv','Class','/alt/Class','{"source_app":"filesystem","file_count":2,"size_bytes":48}',datetime('now'),datetime('now'),1,'available','default');
+            INSERT INTO media_files(id,catalog_item_id,path,size_bytes,dev,ino,imported_at,superseded)
+            VALUES ('a','sonarr:1','/alt/Class/a',23,1,3,datetime('now'),0),
+                   ('b','fs:tv:2','/alt/Class/b',25,1,4,datetime('now'),1);
+        "#).map_err(db_err)).await?;
+        let held = HashSet::from(["sonarr:1".to_string()]);
+        assert_eq!(db.consolidate_tv_series_excluding(held.clone()).await?, 0);
+        db.with_conn(|c| c.execute_batch("UPDATE media_files SET catalog_item_id='sonarr:1' WHERE id='b';
+             INSERT INTO watch_events(id,catalog_item_id,media_file_id,position_secs,watched_at) VALUES ('hold','fs:tv:empty','a',2,datetime('now'));").map_err(db_err)).await?;
+        assert_eq!(db.consolidate_tv_series_excluding(held.clone()).await?, 0);
+        db.with_conn(|c| {
+            c.execute_batch("DELETE FROM watch_events WHERE id='hold'")
+                .map_err(db_err)
+        })
+        .await?;
+        assert_eq!(db.consolidate_tv_series_excluding(held.clone()).await?, 1);
+        assert!(db.get_catalog_item("fs:tv:empty").await?.is_none());
+        assert!(db.tv_series_locations().await?.is_empty());
+        assert_eq!(db.consolidate_tv_series_excluding(held).await?, 0);
+        Ok(())
     }
 
     #[tokio::test]

@@ -853,6 +853,11 @@ impl MediaManager {
                 numbers.entry(owner.id.clone()).or_default().insert(pair);
             }
         }
+        // If a shared provider imported a second schedule under a different
+        // TVDB series, only the original episode may request a new download.
+        // Preserve both entries and any prior bindings. A duplicate schedule
+        // is never evidence that a local file exists.
+        let mut originals = HashSet::new();
         for id in ids {
             let siblings;
             let eps = if id == item.id {
@@ -865,6 +870,16 @@ impl MediaManager {
                 .iter()
                 .filter(|n| n.catalog_item_id == id && n.node_kind == CatalogNodeKind::Episode)
             {
+                if aliases.get(&item.id).is_some_and(|a| a.contains(&id))
+                    && n.domain_meta["sonarr_episode_id"]
+                        .as_u64()
+                        .is_some_and(|x| x > 0)
+                    && n.domain_meta["tvdb_id"].as_u64().is_some_and(|x| x > 0)
+                {
+                    if let Some(key) = number(n).zip(airing(n)) {
+                        originals.insert(key);
+                    }
+                }
                 let mut covered = n.status == NodeStatus::Available
                     || marker(n).is_some()
                     || !n.domain_meta["episode_file_id"].is_null()
@@ -900,6 +915,21 @@ impl MediaManager {
                     if let Some(key) = airing(n) {
                         matched.insert(key);
                     }
+                }
+            }
+        }
+        if !originals.is_empty() {
+            for node in nodes {
+                if node.domain_meta["sonarr_episode_id"].is_null()
+                    && node.domain_meta["tvdb_id"].is_null()
+                    && node.domain_meta["tvmaze_episode_id"]
+                        .as_u64()
+                        .is_some_and(|x| x > 0)
+                    && number(node)
+                        .zip(airing(node))
+                        .is_some_and(|key| originals.contains(&key))
+                {
+                    held.insert(node.id.clone());
                 }
             }
         }
@@ -1739,6 +1769,34 @@ mod tests {
         *mgr.dated_tv_scan.lock().await = None;
         assert_eq!(mgr.reconcile_dated_tv_files().await?, 1);
         assert_eq!(db.list_wanted_missing_tv_nodes().await?.len(), 1);
+        let mut primary = episode(&first, "A different episode with no local file");
+        primary.domain_meta = json!({"sonarr_episode_id":101,"tvdb_id":102});
+        let mut borrowed = episode(&other, &primary.title);
+        borrowed.domain_meta = json!({"tvmaze_episode_id":103});
+        db.upsert_catalog_nodes_batch(&[primary.clone(), borrowed.clone()])
+            .await?;
+        assert!(mgr
+            .youtube_local_coverage(&other, std::slice::from_ref(&borrowed))
+            .await?
+            .is_empty());
+        db.with_conn(|conn| {
+            conn.execute_batch("DELETE FROM external_ids WHERE id='conflict'")
+                .map_err(db_err)
+        })
+        .await?;
+        assert!(mgr
+            .youtube_local_coverage(&other, std::slice::from_ref(&borrowed))
+            .await?
+            .contains(&borrowed.id));
+        assert!(mgr
+            .youtube_local_coverage(&first, &[primary])
+            .await?
+            .is_empty());
+        borrowed.secondary_index = Some(99);
+        assert!(mgr
+            .youtube_local_coverage(&other, &[borrowed])
+            .await?
+            .is_empty());
         Ok(())
     }
 

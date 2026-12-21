@@ -1862,6 +1862,7 @@ impl MediaManager {
                          WHERE kind = 'tv'
                            AND monitored = 1
                            AND COALESCE(json_extract(metadata_json, '$.metadata_refreshed_at'), '') < ?1
+                           AND COALESCE(json_extract(metadata_json, '$.episode_tvdb_conflict_at'), '') < ?1
                          ORDER BY
                            CASE WHEN COALESCE(json_extract(metadata_json, '$.series_status'), 'continuing') = 'continuing' THEN 0 ELSE 1 END ASC,
                            COALESCE(json_extract(metadata_json, '$.metadata_refreshed_at'), '') ASC,
@@ -2070,9 +2071,59 @@ impl MediaManager {
         matched_show
     }
 
+    // A shared alias can establish local file coverage, but cannot choose
+    // which episode tree a provider should return. Check all IDs before using
+    // even a cached TVMaze ID, or trying any fallback provider.
+    #[cfg(feature = "tv")]
+    async fn check_episode_tvdb_ids(
+        &self,
+        item: &CatalogItem,
+        refs: &[ExternalIdRef],
+    ) -> Result<()> {
+        let parse = |raw: &str| raw.trim().parse::<u64>().ok();
+        let inline = ["tvdb_id", "tvdbId", "tvdb"].into_iter().filter_map(|key| {
+            let value = &item.metadata_json[key];
+            value.as_u64().or_else(|| value.as_str().and_then(parse))
+        });
+        let primary = item
+            .external_id
+            .as_deref()
+            .and_then(|value| value.split_once(':'))
+            .filter(|(scheme, _)| scheme.trim().eq_ignore_ascii_case("tvdb"))
+            .and_then(|(_, value)| parse(value));
+        let linked = refs
+            .iter()
+            .filter(|r| r.scheme == ExternalIdScheme::Tvdb)
+            .filter_map(|r| parse(&r.value));
+        let mut ids = inline.chain(primary).chain(linked).filter(|&id| id > 0);
+        if let Some(first) = ids.next() {
+            if ids.any(|id| id != first) {
+                // Respect the normal retry interval without claiming success
+                // or writing back a stale catalog snapshot over operator edits.
+                let id = item.id.clone();
+                self.db
+                    .with_conn(move |conn| {
+                        conn.execute(
+                            "UPDATE catalog_items SET metadata_json=json_set(metadata_json,
+                           '$.episode_tvdb_conflict_at',?2) WHERE id=?1 AND kind='tv'",
+                            params![id, Utc::now().to_rfc3339()],
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))
+                    })
+                    .await?;
+                warn!(series_id=%item.id, "Episode refresh paused because TVDB IDs conflict");
+                return Err(MonarrError::Policy(
+                    "Conflicting TVDB IDs. Episode refresh paused until the series identity is resolved.".into()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "tv")]
     pub(crate) async fn refresh_single_tv_show_tvmaze(&self, item: &CatalogItem) -> Result<usize> {
         let ext_ids = self.db.list_external_ids(&item.id).await?;
+        self.check_episode_tvdb_ids(item, &ext_ids).await?;
         let (tmdb_id, tvdb_id, mut tvmaze_id, imdb) =
             crate::metadata::resolve_external_ids(item, &ext_ids);
         let tvdb = tvdb_id.map(|n| n.to_string());
@@ -2888,6 +2939,7 @@ impl MediaManager {
                 current.metadata_json = json!({});
             }
             if let Some(obj) = current.metadata_json.as_object_mut() {
+                obj.remove("episode_tvdb_conflict_at");
                 obj.insert("metadata_refreshed_at".to_string(), json!(now.to_rfc3339()));
             }
             current.updated_at = now;
@@ -2901,6 +2953,7 @@ impl MediaManager {
         item: &CatalogItem,
         ext_ids: &[ExternalIdRef],
     ) -> Result<usize> {
+        self.check_episode_tvdb_ids(item, ext_ids).await?;
         // 1. Try TMDB TV Seasons API (including Season 0 Specials) if TMDB key is configured.
         if let Some(tmdb_client) = self.tmdb_client() {
             let mut tmdb_id = ext_ids
@@ -16159,6 +16212,87 @@ mod tests {
         assert!(del_rep.deleted);
         assert!(del_rep.exclusion_added);
         assert!(db.is_excluded(MediaKind::Movie, "438631").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn tvmaze_conflicting_tvdb_ids_hold_cached_refresh_and_fallback() -> Result<()> {
+        let dir = tempdir()?;
+        let (db, mut mgr) = build_test_tv_manager(dir.path().to_owned());
+        mgr.tvmaze_test_base = Some("http://127.0.0.1:1".into());
+        let now = Utc::now();
+        let mut item = CatalogItem {
+            id: "different-trees".into(),
+            kind: MediaKind::Tv,
+            title: "Local series".into(),
+            year: None,
+            external_id: Some("TVDB:0419429".into()),
+            monitored: true,
+            quality_profile: "Default".into(),
+            root_path: dir.path().join("Local series"),
+            status: "partial".into(),
+            metadata_json: json!({"tvdb_id":419429,"tvmaze_id":123}),
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_catalog_item(&item).await?;
+        mgr.sync_tv_episodes_from_tvmaze_array(
+            &item,
+            &[json!({
+                "id": 12, "season": 1, "number": 2, "name": "Original episode",
+                "airstamp": "2020-04-01T00:00:00Z", "type": "regular"
+            })],
+        )
+        .await?;
+        let before = db.list_catalog_nodes(&item.id).await?;
+        assert!(!before.is_empty());
+        for id in ["419429", "322673"] {
+            db.upsert_external_id(&ExternalIdRef {
+                catalog_item_id: item.id.clone(),
+                scheme: ExternalIdScheme::Tvdb,
+                value: id.into(),
+            })
+            .await?;
+        }
+        let refs = db.list_external_ids(&item.id).await?;
+        let report = mgr.refresh_tv_series_metadata(None).await?;
+        assert_eq!(report["episodes_upserted"], 0);
+        assert!(report["errors"][&item.id]
+            .as_str()
+            .unwrap()
+            .contains("Conflicting TVDB IDs"));
+        assert!(mgr
+            .list_tv_items_for_metadata_refresh(now - Duration::hours(12), 5)
+            .await?
+            .is_empty());
+        let manual = mgr.refresh_tv_series_metadata(Some(&item.id)).await?;
+        assert_eq!(manual["errors"], report["errors"]);
+        assert!(matches!(
+            mgr.refresh_tv_episodes_fallback(&item, &refs).await,
+            Err(MonarrError::Policy(_))
+        ));
+        let fresh = db.get_catalog_item(&item.id).await?.unwrap();
+        assert!(fresh.monitored);
+        assert_eq!(fresh.title, item.title);
+        assert!(fresh.metadata_json["metadata_refreshed_at"].is_null());
+        assert_eq!(json!(db.list_catalog_nodes(&item.id).await?), json!(before));
+        assert_eq!(json!(db.list_external_ids(&item.id).await?), json!(refs));
+
+        let mut linked = refs.into_iter().find(|r| r.value == "322673").unwrap();
+        item.metadata_json = json!({"tvdb_id":"322673"});
+        assert!(mgr
+            .check_episode_tvdb_ids(&item, std::slice::from_ref(&linked))
+            .await
+            .is_err());
+        item.external_id = None;
+        linked.value = "419429".into();
+        assert!(mgr
+            .check_episode_tvdb_ids(&item, std::slice::from_ref(&linked))
+            .await
+            .is_err());
+        item.external_id = Some("tvdb:0322673".into());
+        linked.value = "0".into();
+        mgr.check_episode_tvdb_ids(&item, &[linked]).await?;
+        Ok(())
     }
 
     #[tokio::test]
