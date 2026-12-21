@@ -287,11 +287,25 @@ fn same_series(owner: &CatalogItem, target: &CatalogItem, aliases: &TvdbAliases)
         && target.root_path.ends_with(&target.title)
 }
 
+// Some metadata feeds clip titles at 100 characters before trimming spaces.
+// Only a single missing final letter is allowed. This evidence applies solely
+// to existing dated files on the exact release day, never to remote searches.
+fn clipped_title(video: &str, title: &str, raw: &str) -> bool {
+    (99..=100).contains(&raw.chars().count())
+        && title.chars().count() >= 85
+        && title.split_whitespace().count() >= 8
+        && title.ends_with(char::is_alphabetic)
+        && video
+            .strip_prefix(title)
+            .is_some_and(|rest| rest.chars().count() == 1 && rest.starts_with(char::is_alphabetic))
+}
+
 fn title_matches(video: &str, node: &CatalogNode) -> bool {
     let title = words(&node.title);
     title.chars().count() >= 12
         && title.split_whitespace().count() >= 3
         && (video == title
+            || clipped_title(video, &title, &node.title)
             || (title.split_whitespace().count() >= 4
                 && format!(" {video} ").contains(&format!(" {title} "))))
 }
@@ -890,6 +904,7 @@ impl MediaManager {
         let mut proposals = Vec::new();
         let mut used = HashMap::new();
         let mut ambiguous = HashSet::new();
+        let mut conflicting_dates = HashSet::new();
         let now = Utc::now();
         for target in targets {
             if !canary.is_empty() && !canary.contains(&target) {
@@ -951,11 +966,13 @@ impl MediaManager {
                 });
                 if let Some((id, ..)) = matched {
                     let key = airing(&node);
-                    if used
-                        .insert(id, key.clone())
-                        .is_some_and(|prior| prior != key)
-                    {
-                        ambiguous.insert(id);
+                    if let Some(prior) = used.insert(id, key.clone()) {
+                        if prior != key {
+                            ambiguous.insert(id);
+                            if prior.as_ref().map(|v| v.0) != key.as_ref().map(|v| v.0) {
+                                conflicting_dates.insert(id);
+                            }
+                        }
                     }
                 }
                 if old.is_some() || matched.is_some() {
@@ -996,8 +1013,14 @@ impl MediaManager {
         }
         for (node, item, candidate) in proposals {
             let old = marker(&node);
-            let candidate = candidate.filter(|(id, ..)| {
-                !ambiguous.contains(id)
+            // A shorter, same-day catalog title that is also a prefix of
+            // the full upload must not invalidate the exact title. Keep the
+            // shorter row held by local coverage, without counting it twice.
+            let candidate = candidate.filter(|(id, _, raw, _, pair)| {
+                (!ambiguous.contains(id)
+                    || (!conflicting_dates.contains(id)
+                        && pair.is_none()
+                        && words(raw) == words(&node.title)))
                     && node.domain_meta["episode_file_id"].is_null()
                     && matches!(
                         node.status,
@@ -1779,6 +1802,46 @@ mod tests {
                 invalid
             ));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exact_upload_wins_over_partial_on_same_day_and_clipped_titles_require_one_letter(
+    ) -> Result<()> {
+        let (tmp, db, mgr) = manager()?;
+        let item = show(tmp.path(), "School", json!({"network":"YouTube"}));
+        let title = "Bus videos for children by School | Educational Videos for Kids";
+        let file = owned(&item, title)?;
+        db.register_discovered_media(std::slice::from_ref(&item), vec![file])
+            .await?;
+        let n = episode(&item, title);
+        let mut short = episode(&item, "Bus videos for children by School");
+        short.id = "short".into();
+        short.secondary_index = Some(12);
+        db.upsert_catalog_nodes_batch(&[n.clone(), short]).await?;
+        assert_eq!(mgr.reconcile_dated_tv_files().await?, 1);
+        let nodes = db.list_catalog_nodes(&item.id).await?;
+        let aliases = mgr.dated_tv_aliases(&nodes).await?;
+        assert!(aliases.contains_key(&n.id) && !aliases.contains_key("short"));
+        assert_eq!(mgr.youtube_local_coverage(&item, &nodes).await?.len(), 2);
+
+        let raw=" Educational Videos for Toddlers with The Toddler Teacher - Abcs, Colors, Letters, Numbers in Englis";
+        let ep = episode(&item, raw);
+        let day = ep.air_or_release_at.unwrap().date_naive();
+        assert!(dated_match(day, &format!("{raw}h"), &item, &ep));
+        assert!(!dated_match(
+            day.succ_opt().unwrap(),
+            &format!("{raw}h"),
+            &item,
+            &ep
+        ));
+        assert!(!dated_match(
+            day,
+            &format!("{raw}h compilation"),
+            &item,
+            &ep
+        ));
+        assert!(!dated_match(day, &format!("{raw}2"), &item, &ep));
         Ok(())
     }
 
