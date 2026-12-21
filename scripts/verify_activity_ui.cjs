@@ -96,7 +96,14 @@ runWithBrowserSession(async ({ page, base, errors }) => {
 
   // The inspector must load its deferred code even when Activity has never
   // been visited. A working tracker can report peers with no live connection.
-  await mock('assistant/incidents', () => ({ incidents: [] }));
+  // Let the user open a transfer before the remaining Home reports arrive.
+  let finishIncidents;
+  const incidentsReady = new Promise(resolve => { finishIncidents = resolve; });
+  await page.route(base + '/api/v1/assistant/incidents', async route => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    await incidentsReady;
+    return route.fulfill({ json: { incidents: [] } });
+  });
   await mock('tv-alerts', () => ({ alerts: [] }));
   await mock('qbit/instances/demo/speed-limits', () => ({ enabled: false }));
   const stalled = { ...rows()[1], name: 'Glass.Harbor.S01.720p.WEB', is_private: true,
@@ -118,6 +125,9 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await opener.click();
   const report = page.getByRole('dialog', { name: 'Transfer Inspector' });
   await report.getByRole('tab', { name: 'Trackers', selected: true }).waitFor();
+  const refreshed = page.waitForResponse(base + '/api/v1/assistant/incidents');
+  finishIncidents();
+  await (await refreshed).finished();
   await report.getByText('0 peers connected').waitFor();
   await report.getByText('Working', { exact: true }).waitFor();
   await report.getByText(/Tracker list locked/).waitFor();
@@ -131,7 +141,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await report.waitFor({ state: 'detached' });
   assert.ok(await opener.evaluate(el => el === document.activeElement));
   assert.deepEqual(errors, []);
-  console.log('PASS cold Home tracker inspection, private lock and focus restoration');
+  console.log('PASS cold Home tracker inspection, private lock and focus restoration after refresh');
 
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(base + '/pipeline/transfers');

@@ -187,11 +187,16 @@ pub(super) fn open_queue(app: AppState) {
 fn inspect(app: AppState, hash: &str, label: &'static str, tab: &'static str) -> AnyView {
     let inspector = expect_context::<Inspector>();
     let hash = hash.to_string();
-    btn("btn sm", label, move || {
-        if matches!(tab, "peers" | "trackers") {
-            inspector.open(hash.clone(), tab);
-            return;
+    if matches!(tab, "peers" | "trackers") {
+        // Other Home reports may replace this button while the inspector is open.
+        let key = format!("inspect-{hash}-{tab}");
+        return view! {
+            <button class="btn sm" type="button" data-focus-key=key
+                on:click=move |_| inspector.open(hash.clone(), tab)>{label}</button>
         }
+        .into_any();
+    }
+    btn("btn sm", label, move || {
         app.transfer_focus.set(Some(TransferFocus::Inspect {
             hash: hash.clone(),
             tab,
