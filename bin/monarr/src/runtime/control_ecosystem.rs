@@ -1333,6 +1333,28 @@ impl MonarrRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| MonarrError::Parse("missing 'video_url'".into()))?;
+        if self
+            .db
+            .get_catalog_item(catalog_item_id)
+            .await?
+            .is_some_and(|item| item.kind == MediaKind::Tv)
+        {
+            #[cfg(feature = "media-tv")]
+            {
+                let _dispatch = self.media.lock_item_dispatch(catalog_item_id).await;
+                self.gate(ModuleId::MediaTv)?;
+                self.ensure_tv_mutations_allowed("youtube_grab_wanted")
+                    .await?;
+                return self
+                    .youtube
+                    .grab_wanted_with_check(catalog_item_id, node_id, video_url, false, || {
+                        self.check_youtube_episode_coverage(catalog_item_id, node_id, false)
+                    })
+                    .await;
+            }
+            #[cfg(not(feature = "media-tv"))]
+            return Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv));
+        }
         self.youtube
             .grab_wanted_video(catalog_item_id, node_id, video_url)
             .await

@@ -13,6 +13,11 @@ struct Series {
     id: String,
     keys: BTreeSet<Key>,
     channels: BTreeSet<String>,
+    title: String,
+    year: Option<i64>,
+    primary_tvdb: Option<u64>,
+    root: String,
+    discovered: bool,
 }
 
 impl Series {
@@ -52,6 +57,11 @@ impl Series {
             id,
             keys: BTreeSet::new(),
             channels: BTreeSet::new(),
+            title: String::new(),
+            year: None,
+            primary_tvdb: None,
+            root: String::new(),
+            discovered: metadata["source_app"] == "filesystem",
         };
         if let Some(raw) = primary {
             if let Some((scheme, value)) = raw.split_once(':') {
@@ -70,6 +80,11 @@ impl Series {
                 }
             }
         }
+        series.primary_tvdb = series
+            .keys
+            .iter()
+            .find(|(scheme, _)| *scheme == "tvdb")
+            .map(|(_, id)| *id);
         series
     }
 }
@@ -97,7 +112,7 @@ fn load(conn: &Connection) -> rusqlite::Result<Vec<Series>> {
     // Keep all aliases, even several values for one scheme. Taking just the
     // first value can conceal a disagreement between primary provider IDs.
     let mut stmt = conn.prepare_cached(
-        "SELECT c.id, c.external_id, c.metadata_json, e.scheme, e.value
+        "SELECT c.id, c.external_id, c.metadata_json, e.scheme, e.value,c.title,c.year,c.root_path
          FROM catalog_items c LEFT JOIN external_ids e ON e.catalog_item_id = c.id
          WHERE c.kind = 'tv' AND lower(trim(c.status)) != 'retired'
            AND c.id NOT LIKE 'livetv:%'
@@ -119,7 +134,15 @@ fn load(conn: &Connection) -> rusqlite::Result<Vec<Series>> {
             }) {
                 continue;
             }
-            series.push(Series::from_item(id, row.get(1)?, &meta));
+            let mut item = Series::from_item(id, row.get(1)?, &meta);
+            item.title = row.get(5)?;
+            item.year = row.get::<_, Option<i64>>(6)?.filter(|n| *n > 0);
+            item.root = row
+                .get::<_, Option<String>>(7)?
+                .unwrap_or_default()
+                .trim_end_matches('/')
+                .to_owned();
+            series.push(item);
         }
         if let (Some(item), Some(scheme)) = (series.last_mut(), row.get::<_, Option<String>>(3)?) {
             item.record(&scheme, &row.get::<_, String>(4)?);
@@ -196,18 +219,194 @@ pub(super) fn candidates(conn: &Connection) -> Result<Vec<(String, String)>> {
     Ok(pairs)
 }
 
+// Admission is deliberately stricter than consolidation. Unresolved duplicates
+// must not race while imports, user overrides or conflicting episode trees
+// prevent the durable merge. Never promote title-only evidence into a merge.
+fn label(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+// A third listing can bridge two namespaces (e.g. TVDB and IMDb) even
+// when neither endpoint has both IDs. A hold never changes ownership.
+fn related_listings(all: &[Series], start: usize) -> BTreeSet<usize> {
+    let mut seen = BTreeSet::from([start]);
+    let mut pending = vec![start];
+    while let Some(i) = pending.pop() {
+        let target = &all[i];
+        let title = label(&target.title);
+        for (other, peer) in all.iter().enumerate() {
+            if seen.contains(&other) {
+                continue;
+            }
+            let shared = !target.keys.is_disjoint(&peer.keys);
+            let exact_root = !target.root.is_empty() && peer.root == target.root;
+            let different_year = matches!((target.year,peer.year),(Some(a),Some(b)) if a!=b);
+            let same_name = !different_year && !title.is_empty() && label(&peer.title) == title;
+            if !shared && !exact_root && !same_name {
+                continue;
+            }
+            let contradictory = target
+                .keys
+                .iter()
+                .any(|(k, n)| peer.keys.iter().any(|(p, m)| p == k && n != m));
+            if exact_root
+                || !contradictory
+                || (target.primary_tvdb.is_some() && target.primary_tvdb == peer.primary_tvdb)
+            {
+                pending.push(other);
+                seen.insert(other);
+            }
+        }
+    }
+    seen
+}
+
+/// Recheck catalog ownership on the caller's connection, including while a
+/// reservation transaction holds the write lock.
+pub fn acquisition_blocked(conn: &Connection, item: &str, nodes: &[String]) -> Result<bool> {
+    let db = |e: rusqlite::Error| MonarrError::Database(e.to_string());
+    let all = load(conn).map_err(db)?;
+    let Some(idx) = all.iter().position(|s| s.id == item) else {
+        // A merged-away ID cannot be used by an already queued task.
+        return conn
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM catalog_items WHERE id=?1 AND kind<>'tv')",
+                [item],
+                |r| r.get(0),
+            )
+            .map_err(db);
+    };
+    let target = &all[idx];
+    if target.discovered || item.starts_with("fs:tv:") {
+        let unresolved = conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM media_files WHERE catalog_item_id=?1 AND superseded=0)
+                OR EXISTS(SELECT 1 FROM media_files WHERE path>=?2||'/' AND path<?2||'0' AND catalog_item_id<>?1)
+                OR EXISTS(SELECT 1 FROM media_files WHERE path=?2 AND catalog_item_id<>?1)
+                OR EXISTS(SELECT 1 FROM tv_series_locations WHERE root_path=?2 AND catalog_item_id<>?1)",
+            rusqlite::params![item, target.root],
+            |r| r.get::<_, bool>(0),
+        ).map_err(db)?;
+        if unresolved {
+            return Ok(true);
+        }
+    }
+    let related = related_listings(&all, idx);
+    for (other, peer) in all.iter().enumerate() {
+        if other == idx {
+            continue;
+        }
+        let duplicate = related.contains(&other);
+        let different_order =
+            matches!((target.primary_tvdb,peer.primary_tvdb),(Some(a),Some(b)) if a!=b);
+        if duplicate {
+            // The same stable ordering is used by the merge. Only the preferred
+            // row can ever reserve new work. Until existing media is attached
+            // to it, a conflicting file claim holds it as well.
+            if other < idx || conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM media_files WHERE catalog_item_id=?1 AND superseded<>1)",
+                [&peer.id],
+                |r| r.get::<_, bool>(0),
+            ).map_err(db)? {
+                return Ok(true);
+            }
+        } else if target.keys.is_disjoint(&peer.keys) {
+            continue;
+        }
+        // Different series may share a provider alias. In that case require
+        // episode evidence, so separate original seasons remain independent.
+        let reserved =
+            crate::video_reservations::VideoReservations::read(conn, &peer.id)?.tv_nodes();
+        if duplicate && reserved.as_ref().is_none_or(|ids| !ids.is_empty()) {
+            return Ok(true);
+        }
+        let mut stmt = conn.prepare_cached(
+          "SELECT n.id,n.status,n.domain_meta_json->>'episode_file_id',n.domain_meta_json->>'dated_tv_file_id',
+                  COALESCE(CAST(t.domain_meta_json->>'tvmaze_episode_id' AS INTEGER),0)>0
+                  AND COALESCE(CAST(t.domain_meta_json->>'sonarr_episode_id' AS INTEGER),0)<=0
+                  AND COALESCE(CAST(t.domain_meta_json->>'tvdb_id' AS INTEGER),0)<=0
+                  AND COALESCE(CAST(n.domain_meta_json->>'sonarr_episode_id' AS INTEGER),0)>0,
+                  t.title,n.title,
+                  COALESCE(CAST(t.domain_meta_json->>'tvdb_id' AS INTEGER),0)>0
+                  AND CAST(t.domain_meta_json->>'tvdb_id' AS INTEGER)=COALESCE(CAST(n.domain_meta_json->>'tvdb_id' AS INTEGER),0)
+           FROM catalog_nodes t JOIN catalog_nodes n ON n.catalog_item_id=?2 AND n.node_kind='episode'
+           WHERE t.catalog_item_id=?1 AND t.node_kind='episode'
+            AND (?3='[]' OR t.id IN (SELECT value FROM json_each(?3)) OR t.parent_node_id IN (SELECT value FROM json_each(?3)))
+            AND ((?4 AND t.index_number=n.index_number AND t.secondary_index=n.secondary_index)
+              OR (CAST(t.domain_meta_json->>'tvdb_id' AS INTEGER)=CAST(n.domain_meta_json->>'tvdb_id' AS INTEGER) AND CAST(t.domain_meta_json->>'tvdb_id' AS INTEGER)>0)
+              OR (length(t.air_or_release_at)>=10 AND substr(t.air_or_release_at,1,10)=substr(n.air_or_release_at,1,10)))"
+        ).map_err(db)?;
+        let mut rows = stmt
+            .query(rusqlite::params![
+                item,
+                peer.id,
+                serde_json::json!(nodes).to_string(),
+                duplicate
+            ])
+            .map_err(db)?;
+        while let Some(row) = rows.next().map_err(db)? {
+            let name = label(&row.get::<_, String>(5).map_err(db)?);
+            let same_title =
+                !name.is_empty() && name == label(&row.get::<_, String>(6).map_err(db)?);
+            if !duplicate && !same_title && !row.get::<_, bool>(7).map_err(db)? {
+                continue;
+            }
+            let peer_node: String = row.get(0).map_err(db)?;
+            let booked = reserved.as_ref().is_none_or(|ids| ids.contains(&peer_node));
+            let state: String = row.get(1).map_err(db)?;
+            if booked
+                || matches!(
+                    state.as_str(),
+                    "available" | "snatched" | "downloading" | "importing" | "upgradeable"
+                )
+                || row.get_ref(2).map_err(db)? != rusqlite::types::ValueRef::Null
+                || row.get_ref(3).map_err(db)? != rusqlite::types::ValueRef::Null
+                || (!duplicate && other < idx && row.get::<_, bool>(7).map_err(db)?)
+                || (different_order && row.get::<_, bool>(4).map_err(db)?)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+impl crate::Database {
+    pub async fn tv_acquisition_blocked(&self, item: &str, nodes: &[String]) -> Result<bool> {
+        let item = item.to_owned();
+        let nodes = nodes.to_vec();
+        self.with_conn(move |c| acquisition_blocked(c, &item, &nodes))
+            .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rusqlite::params;
     use serde_json::json;
 
+    #[test]
+    fn holds_cross_provider_bridge_without_merging_inconsistent_series() {
+        let conn = catalog();
+        add(&conn, "a", Some("tvdb:11"), json!({}));
+        add(&conn, "b", Some("tvdb:11"), json!({"imdb_id":"tt1234567"}));
+        add(&conn, "c", Some("imdb:tt1234567"), json!({}));
+        conn.execute("UPDATE catalog_items SET title=id", [])
+            .unwrap();
+        assert!(candidates(&conn).unwrap().is_empty());
+        assert!(acquisition_blocked(&conn, "c", &[]).unwrap());
+        assert!(acquisition_blocked(&conn, "no-longer-present", &[]).unwrap());
+        assert_eq!(related_listings(&load(&conn).unwrap(), 0).len(), 3);
+    }
     fn catalog() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE catalog_items (
                  id TEXT PRIMARY KEY, kind TEXT DEFAULT 'tv', title TEXT DEFAULT 'Same title',
-                 status TEXT DEFAULT 'wanted', external_id TEXT, metadata_json TEXT,
+                 status TEXT DEFAULT 'wanted', external_id TEXT, metadata_json TEXT, year INTEGER,
                  created_at TEXT DEFAULT '2020-01-01', root_path TEXT
              );
              CREATE TABLE external_ids (catalog_item_id TEXT, scheme TEXT, value TEXT);",

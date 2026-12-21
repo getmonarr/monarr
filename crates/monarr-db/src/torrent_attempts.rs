@@ -1466,6 +1466,13 @@ impl Database {
                     ));
                 };
                 validate_replacement_target_tx(&tx, src_hash, &hash, target_binding)?;
+                // Replacement intentionally ignores its own incumbent, but
+                // never another catalog owner of the same series.
+                if crate::video_reservations::tv_acquisition_blocked(
+                    &tx, &target_binding.catalog_item_id, &target_binding.node_ids,
+                )? {
+                    return Err(MonarrError::Policy("Conflicting TV series ownership".into()));
+                }
             } else {
                 if let Some(catalog_item_id) = item.as_deref() {
                     if crate::CatalogCoverage::pending_overlap(&tx, catalog_item_id, &node_ids)? {

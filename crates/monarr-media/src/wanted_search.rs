@@ -907,7 +907,10 @@ impl MediaManager {
         let Some(item) = self.db.get_catalog_item(item_id).await? else {
             return Ok(None);
         };
-        if item.kind != MediaKind::Tv || !item_is_active_monitored(&item) {
+        if item.kind != MediaKind::Tv
+            || !item_is_active_monitored(&item)
+            || (self.media_cfg().youtube_tv_auto_download && Self::youtube_series(&item))
+        {
             return Ok(None);
         }
         let nodes = self.db.list_catalog_nodes(&item.id).await?;
@@ -1061,7 +1064,18 @@ impl MediaManager {
         }
 
         let _dispatch_guard = self.lock_item_dispatch(&item.id).await;
-        let Some(fresh_reserved) = self.read_video_reservations(&item.id).await?.tv_nodes() else {
+        // A channel may have been linked while the indexer search was running.
+        let fresh = match self
+            .revalidate_tv_wanted_target(&item.id, node_id, cutoff)
+            .await
+        {
+            Ok(target) => target,
+            Err(err) => {
+                self.release_wanted_target_cooldown(&claim).await;
+                return Err(err);
+            }
+        };
+        let Some((_, fresh_nodes, fresh_reserved)) = fresh else {
             return self
                 .finalize_wanted_target_outcome(
                     MediaKind::Tv,
@@ -1071,13 +1085,6 @@ impl MediaManager {
                     WantedOutcome::Held,
                 )
                 .await;
-        };
-        let fresh_nodes = match self.db.list_catalog_nodes(&item.id).await {
-            Ok(n) => n,
-            Err(err) => {
-                self.release_wanted_target_cooldown(&claim).await;
-                return Err(err);
-            }
         };
         if !Self::tv_pack_targets_eligible(
             node_id,
@@ -1810,6 +1817,29 @@ mod tests {
         .await
         .unwrap();
         let dispatched_before = backend.dispatched.load(Ordering::SeqCst);
+
+        // Official-channel automation owns this series even in a live Wanted
+        // batch. Disabling that mode preserves normal indexer eligibility.
+        let mut linked = canary_item;
+        linked.metadata_json["network"] = json!("YouTube Premium");
+        db.upsert_catalog_item(&linked).await.unwrap();
+        let mut cfg = mgr.media_cfg();
+        cfg.youtube_tv_auto_download = true;
+        mgr.update_media_config(cfg.clone());
+        let held = mgr
+            .wanted_search(MediaKind::Tv, false, 5, false, None)
+            .await
+            .unwrap();
+        assert_eq!(held["count"], 3);
+        assert!(held["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["outcome"] == "held"));
+        assert_eq!(indexer_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.dispatched.load(Ordering::SeqCst), dispatched_before);
+        cfg.youtube_tv_auto_download = false;
+        mgr.update_media_config(cfg);
 
         let res = mgr
             .wanted_search(MediaKind::Tv, false, 5, false, None)

@@ -1,4 +1,5 @@
 //! Shared video reservation reads for TV and movie preflight and transaction admission.
+pub use crate::catalog::tv_identity::acquisition_blocked as tv_acquisition_blocked;
 use monarr_core::edition::{movie_release_edition, normalize_movie_edition};
 use monarr_core::{MediaKind, MonarrError, Result, TransferBinding};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -115,11 +116,103 @@ pub struct VideoReservations {
 impl VideoReservations {
     /// Load active, held, unreceipted, and `superseded = 2` reservations for a catalog item.
     pub fn read(conn: &Connection, item_id: &str) -> Result<Self> {
-        let (_, allow_dual_version) = read_item_policy(conn, item_id)?;
-        read_with_policy(conn, item_id, allow_dual_version, None)
+        let (kind, allow_dual_version) = read_item_policy(conn, item_id)?;
+        let mut held = read_with_policy(conn, item_id, allow_dual_version, None)?;
+        if kind == Some(MediaKind::Tv) {
+            held.resolve_tv_scope(conn, item_id, &[])?;
+        }
+        Ok(held)
     }
 
-    /// Return reserved TV episode node IDs, or `None` when unknown scope holds the entire item.
+    // A season blocks its episodes, and an episode blocks a whole-season grab.
+    // Only expand the original claims. Expanding a derived parent again would
+    // make a single episode unnecessarily block every sibling.
+    fn resolve_tv_scope(
+        &mut self,
+        conn: &Connection,
+        item: &str,
+        incoming: &[String],
+    ) -> Result<()> {
+        if self.tv_hold_all || self.reserved_nodes.is_empty() {
+            return Ok(());
+        }
+        let mut unresolved: HashSet<&str> = self
+            .reserved_nodes
+            .iter()
+            .chain(incoming)
+            .map(String::as_str)
+            .collect();
+        let mut seasons = Vec::new();
+        let mut episodes = Vec::new();
+        let mut claimed_seasons = HashSet::new();
+        let mut child_seasons = HashSet::new();
+        let mut derived = HashSet::new();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, node_kind, index_number, parent_node_id
+                 FROM catalog_nodes WHERE catalog_item_id=?1",
+            )
+            .map_err(db_err)?;
+        let mut rows = stmt.query([item]).map_err(db_err)?;
+        let mut has_nodes = false;
+        while let Some(row) = rows.next().map_err(db_err)? {
+            has_nodes = true;
+            let id: String = row.get(0).map_err(db_err)?;
+            let number: Option<i64> = row.get(2).map_err(db_err)?;
+            match row.get::<_, String>(1).map_err(db_err)?.as_str() {
+                "season" | "special" => {
+                    if number.is_some() {
+                        unresolved.remove(id.as_str());
+                    }
+                    if self.reserved_nodes.contains(&id) {
+                        claimed_seasons.extend(number);
+                    }
+                    seasons.push((id, number));
+                }
+                "episode" => {
+                    let parent = row
+                        .get::<_, Option<String>>(3)
+                        .map_err(db_err)?
+                        .filter(|p| !p.trim().is_empty());
+                    if let Some(parent) = &parent {
+                        // Some legacy imports only recorded the parent on the child.
+                        unresolved.remove(parent.as_str());
+                    }
+                    if number.is_some() || parent.is_some() {
+                        unresolved.remove(id.as_str());
+                    }
+                    if self.reserved_nodes.contains(&id) {
+                        child_seasons.extend(number);
+                        derived.extend(parent.iter().cloned());
+                    }
+                    episodes.push((id, number, parent));
+                }
+                _ => {}
+            }
+        }
+        // Old, unpopulated catalogs can only compare opaque IDs. Once a tree
+        // exists, stale or invalid IDs cannot prove that two scopes are disjoint.
+        if has_nodes && !unresolved.is_empty() {
+            self.tv_hold_all = true;
+            return Ok(());
+        }
+        for (id, number) in seasons {
+            if number.is_some_and(|n| claimed_seasons.contains(&n) || child_seasons.contains(&n)) {
+                derived.insert(id);
+            }
+        }
+        for (id, number, parent) in episodes {
+            if parent.is_some_and(|p| self.reserved_nodes.contains(&p))
+                || number.is_some_and(|n| claimed_seasons.contains(&n))
+            {
+                derived.insert(id);
+            }
+        }
+        self.reserved_nodes.extend(derived);
+        Ok(())
+    }
+
+    /// Return blocked TV episode and season IDs, or `None` for an unknown scope.
     pub fn tv_nodes(self) -> Option<HashSet<String>> {
         if self.tv_hold_all {
             None
@@ -499,7 +592,7 @@ pub(crate) fn conflicts(
             return Ok(true);
         }
     }
-    let reservations = read_with_policy(
+    let mut reservations = read_with_policy(
         conn,
         &binding.catalog_item_id,
         allow_dual_version,
@@ -507,9 +600,19 @@ pub(crate) fn conflicts(
     )?;
     match kind {
         MediaKind::Tv => {
+            reservations.resolve_tv_scope(conn, &binding.catalog_item_id, &binding.node_ids)?;
             let Some(reserved) = reservations.tv_nodes() else {
                 return Ok(true);
             };
+            // The target may have gained coverage under another series or
+            // episode while we fetched the release. Recheck inside the claim.
+            if crate::catalog::tv_identity::acquisition_blocked(
+                conn,
+                &binding.catalog_item_id,
+                &binding.node_ids,
+            )? {
+                return Ok(true);
+            }
             if binding.node_ids.is_empty() || binding.node_ids.iter().any(|id| id.trim().is_empty())
             {
                 return Ok(!reserved.is_empty());

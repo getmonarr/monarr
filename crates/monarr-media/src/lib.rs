@@ -2212,6 +2212,21 @@ impl MediaManager {
             })?;
         self.ensure_domain_mutation_allowed(item.kind, "grab_candidate_on_instance")?;
         self.db.ensure_catalog_acquisition_allowed(item_id).await?;
+        // A show may have gained an official channel while an indexer search
+        // was in progress. Sonarr background commands can run without a guard.
+        #[cfg(feature = "tv")]
+        if (guard.is_some()
+            || matches!(
+                crate::sonarr_radarr::catalog_review::ACTIVE_GRAB_SEARCH_INTENT.try_with(|i| *i),
+                Ok(monarr_core::IndexerSearchIntent::BacklogHunt)
+            ))
+            && Self::youtube_series(&item)
+            && self.media_cfg().youtube_tv_auto_download
+        {
+            return Err(MonarrError::Policy(
+                "Automatic episode downloads for this series use official YouTube channels".into(),
+            ));
+        }
         let scope = monarr_core::movie_owner::current()?;
         let pilot = scope.filter(|o| o.item_id == item_id);
         if let Some(o) = scope {
@@ -2274,6 +2289,14 @@ impl MediaManager {
 
         self.check_binding_nodes(item_id, &node_ids, guard.is_none())
             .await?;
+        // Avoid fetching the release for a duplicate. Both torrent and Usenet
+        // reservations recheck TV coverage in the dispatch transaction.
+        if item.kind == MediaKind::Tv && self.db.tv_acquisition_blocked(&item.id, &node_ids).await?
+        {
+            return Err(MonarrError::Policy(
+                "TV target overlaps an existing episode or acquisition".into(),
+            ));
+        }
         #[cfg(feature = "tv")]
         let replay_gate = if !node_ids.is_empty() {
             let nodes = self.db.list_catalog_nodes(item_id).await?;
@@ -14435,7 +14458,32 @@ mod tests {
         assert_eq!(manual_binding.info_hash, manual_music_hash);
         assert_eq!(backend.add_calls.load(Ordering::SeqCst), 1);
 
-        // 2. Positive: TV with empty canary_item_ids allows all monitored items.
+        // 2. Empty canary_item_ids allows monitored TV, except indexer grabs
+        // for a show now managed by official-channel automation.
+        #[cfg(feature = "tv")]
+        {
+            let mut linked = tv_item.clone();
+            linked.metadata_json["network"] = serde_json::json!("YouTube");
+            db.upsert_catalog_item(&linked).await?;
+            mgr.update_media_config(MediaConfig {
+                youtube_tv_auto_download: true,
+                ..base_cfg.clone()
+            });
+            let denied = mgr
+                .grab_automated_candidate(
+                    mgr.automation_guard(MediaKind::Tv),
+                    &tv_item.id,
+                    vec![ep_node.id.clone()],
+                    &make_cand("c-tv-official", "3333333333333333333333333333333333333333"),
+                    &eval,
+                    Some("tv".into()),
+                )
+                .await;
+            assert!(matches!(denied, Err(MonarrError::Policy(_))));
+            assert_eq!(backend.add_calls.load(Ordering::SeqCst), 1);
+            db.upsert_catalog_item(&tv_item).await?;
+            mgr.update_media_config(base_cfg.clone());
+        }
         let tv_guard = mgr.automation_guard(MediaKind::Tv);
         let tv_ok_hash = "3333333333333333333333333333333333333333";
         let tv_ok = mgr

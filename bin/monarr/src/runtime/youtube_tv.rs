@@ -532,6 +532,22 @@ impl MonarrRuntime {
                 self.youtube_tv_state(&item.id,"waiting","Remaining episodes have local matches, pending transfers or scheduled retries.").await?;
                 continue;
             };
+            if self
+                .db
+                .tv_acquisition_blocked(&item.id, std::slice::from_ref(&node.id))
+                .await?
+            {
+                // Give other airings a turn without searching for a duplicate.
+                retries.insert(airing(node), now.timestamp() + 300);
+                self.db.set_kv(&key, &json!(retries)).await?;
+                self.youtube_tv_state(
+                    &item.id,
+                    "waiting",
+                    "Checking for matching files and transfers under another series entry.",
+                )
+                .await?;
+                continue;
+            }
             // Persist a bounded retry window before network I/O so a restart
             // does not spin on an unavailable video or starve older episodes.
             let delay = if node
@@ -566,6 +582,40 @@ impl MonarrRuntime {
                 }
             }
             break;
+        }
+        Ok(())
+    }
+
+    /// A manual request and an automatic search can both wait for a download
+    /// slot. Re-read local coverage under the item lock before starting either.
+    pub(super) async fn check_youtube_episode_coverage(
+        &self,
+        item_id: &str,
+        node_id: Option<&str>,
+        automatic: bool,
+    ) -> Result<()> {
+        self.gate(ModuleId::MediaFeeds)?;
+        self.gate(ModuleId::MediaTv)?;
+        self.ensure_tv_mutations_allowed("youtube_tv_download")
+            .await?;
+        let held = || {
+            MonarrError::Policy(
+                "Select a missing, monitored TV episode without a local match.".into(),
+            )
+        };
+        let node_id = node_id.ok_or_else(held)?;
+        let item = self.db.get_catalog_item(item_id).await?.ok_or_else(held)?;
+        if item.kind != MediaKind::Tv
+            || (automatic
+                && (!enabled(&self.media.media_cfg(), &item)
+                    || self.media.youtube_matching_pending().await))
+        {
+            return Err(held());
+        }
+        let nodes = self.db.list_catalog_nodes(item_id).await?;
+        let local = self.media.youtube_local_coverage(&item, &nodes).await?;
+        if select_episode(&nodes, &local, &Retries::new(), Utc::now(), Some(node_id)).is_none() {
+            return Err(held());
         }
         Ok(())
     }
@@ -663,7 +713,9 @@ impl MonarrRuntime {
         )
         .await?;
         self.youtube
-            .grab_monitored_episode(&item.id, &node.id, &url)
+            .grab_wanted_with_check(&item.id, Some(&node.id), &url, true, || {
+                self.check_youtube_episode_coverage(&item.id, Some(&node.id), true)
+            })
             .await?;
         Ok(true)
     }
@@ -712,6 +764,15 @@ mod tests {
         retries.insert(airing(&nodes[0]), now.timestamp() + 60);
         assert!(next_episode(&nodes, &held, &retries, now).is_none());
         assert!(select_episode(&nodes, &held, &retries, now, Some("copy")).is_none());
+        // Explicit requests do not inherit the automatic retry schedule,
+        // but must still respect a local match under another episode ID.
+        assert!(select_episode(&nodes, &held, &Retries::new(), now, Some("copy")).is_none());
+        assert_eq!(
+            select_episode(&nodes, &held, &Retries::new(), now, Some("old"))
+                .unwrap()
+                .id,
+            "old"
+        );
         nodes[1].status = NodeStatus::Downloading;
         assert!(next_episode(&nodes, &HashSet::new(), &retries, now).is_none());
         nodes[1].status = NodeStatus::Wanted;

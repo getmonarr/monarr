@@ -53,8 +53,10 @@ impl YouTubeEngine {
         node_id: &str,
         video_url: &str,
     ) -> Result<Value> {
-        self.grab_wanted_inner(item_id, Some(node_id), video_url, true)
-            .await
+        self.grab_wanted_with_check(item_id, Some(node_id), video_url, true, || {
+            std::future::ready(Ok(()))
+        })
+        .await
     }
 
     /// Refresh the series and episode after any wait for admission. A change to
@@ -106,6 +108,26 @@ impl YouTubeEngine {
             })
         {
             return Err(held());
+        }
+        // Include pending submissions, protected files and reservations under
+        // alternate catalog IDs. Unknown transfer scope holds the whole series.
+        let owner = item.id.clone();
+        let target = ep.id.clone();
+        let blocked = self
+            .db
+            .with_conn(move |conn| {
+                use monarr_db::video_reservations::{tv_acquisition_blocked, VideoReservations};
+                let local = VideoReservations::read(conn, &owner)?.tv_nodes();
+                if local.is_none_or(|ids| ids.contains(&target)) {
+                    return Ok(true);
+                }
+                tv_acquisition_blocked(conn, &owner, std::slice::from_ref(&target))
+            })
+            .await?;
+        if blocked {
+            return Err(MonarrError::Policy(
+                "This episode has a pending transfer or conflicting library match.".into(),
+            ));
         }
         Ok(())
     }
@@ -457,6 +479,43 @@ esac
         ));
         drop(claim);
         assert!(!engine.youtube_video_held("verified001").await.unwrap());
+        // A manual TV grab must name an episode even if the video itself
+        // has never been requested. No helper or staging before admission.
+        for target in [None, Some("specials")] {
+            assert!(matches!(
+                engine.grab_wanted_video("show", target, url).await,
+                Err(MonarrError::Policy(_))
+            ));
+        }
+        let deny_local = || std::future::ready(Err(MonarrError::Policy("local match".into())));
+        for automatic in [false, true] {
+            assert!(matches!(
+                engine.grab_wanted_with_check("show", Some("episode"), url, automatic, deny_local).await,
+                Err(MonarrError::Policy(reason)) if reason == "local match"
+            ));
+        }
+        // A torrent reservation can precede the episode status update.
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO transfer_bindings(id,info_hash,catalog_item_id,node_ids_json,release_title,grab_explanation_json,state,created_at,updated_at)
+                 VALUES('pending',?1,'show',json_array('episode'),'Local.Test.S00E01','{}','snatched','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                ["11".repeat(20)],
+            ).map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        }).await.unwrap();
+        assert!(matches!(grab(url).await, Err(MonarrError::Policy(_))));
+        assert!(matches!(
+            engine.grab_wanted_video("show", Some("episode"), url).await,
+            Err(MonarrError::Policy(_))
+        ));
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM transfer_bindings WHERE id='pending'", [])
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(!item.root_path.join(".staging").exists());
         assert!(!log.exists());
 
         engine.save_cookies_txt("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2000000000\tSID\tsynthetic\n")

@@ -3947,17 +3947,26 @@ impl YouTubeEngine {
         node_id: Option<&str>,
         video_url: &str,
     ) -> Result<Value> {
-        self.grab_wanted_inner(catalog_item_id, node_id, video_url, false)
-            .await
+        self.grab_wanted_with_check(catalog_item_id, node_id, video_url, false, || {
+            std::future::ready(Ok(()))
+        })
+        .await
     }
 
-    async fn grab_wanted_inner(
+    /// Check the runtime's current local episode coverage after admission and
+    /// only for a fresh TV transfer. Recover our own durable receipt first.
+    pub async fn grab_wanted_with_check<F, Fut>(
         &self,
         catalog_item_id: &str,
         node_id: Option<&str>,
         video_url: &str,
         monitored: bool,
-    ) -> Result<Value> {
+        check_local: F,
+    ) -> Result<Value>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
         let (canonical_url, video_id) = validate_wanted_youtube_url(video_url)?;
         let clean_node_id = node_id.map(str::trim).filter(|s| !s.is_empty());
         let _claim = self
@@ -4025,11 +4034,7 @@ impl YouTubeEngine {
         .await?
         {
             publication::Recovery::Fresh => {
-                let require_monitoring = monitored
-                    || (item.kind == MediaKind::Tv
-                        && target_node.as_ref().is_some_and(|node| {
-                            node.node_kind == monarr_core::CatalogNodeKind::Episode
-                        }));
+                let require_monitoring = monitored || item.kind == MediaKind::Tv;
                 // Do not hold a queue slot for an already present or claimed target.
                 self.check_wanted_duplicate(&video_id, target_node.as_ref())
                     .await?;
@@ -4040,11 +4045,15 @@ impl YouTubeEngine {
                 if require_monitoring {
                     self.check_monitored_target(&item, target_node.as_ref())
                         .await?;
+                    check_local().await?;
                 }
                 // Verify the uploader before creating staging files. Never use a
                 // stream download to discover whether the channel is authorized.
                 let native_available = self.verify_catalog_video(&item, &video_id).await?;
                 if require_monitoring {
+                    if native_available {
+                        check_local().await?;
+                    }
                     self.check_monitored_target(&item, target_node.as_ref())
                         .await?;
                 }
@@ -4143,6 +4152,13 @@ impl YouTubeEngine {
                                 cookies.clear_now();
                             }
                             loop {
+                                if require_monitoring {
+                                    check_local().await?;
+                                    self.check_monitored_target(&item, target_node.as_ref())
+                                        .await?;
+                                    self.check_wanted_duplicate(&video_id, target_node.as_ref())
+                                        .await?;
+                                }
                                 let mut args = presets::build_yt_dlp_args_from_spec(
                                     &cfg,
                                     &spec,
@@ -4181,10 +4197,6 @@ impl YouTubeEngine {
                                 {
                                     break result;
                                 }
-                                self.check_monitored_target(&item, target_node.as_ref())
-                                    .await?;
-                                self.check_wanted_duplicate(&video_id, target_node.as_ref())
-                                    .await?;
                                 self.verify_catalog_video(&item, &video_id).await?;
                                 if cancel.is_cancelled()
                                     || self.auth_revocation_epoch.load(Ordering::Acquire) != epoch

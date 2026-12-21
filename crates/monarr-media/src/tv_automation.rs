@@ -5215,6 +5215,21 @@ impl MediaManager {
         target_node_id: Option<String>,
         intent: IndexerSearchIntent,
     ) -> Result<Value> {
+        if intent != IndexerSearchIntent::Interactive
+            && self.media_cfg().youtube_tv_auto_download
+            && self
+                .db
+                .get_catalog_item(item_id)
+                .await?
+                .as_ref()
+                .is_some_and(Self::youtube_series)
+        {
+            return Ok(json!({
+                "grabbed": false,
+                "deferred": true,
+                "reason": "youtube_official_channels"
+            }));
+        }
         let rep = if intent == IndexerSearchIntent::Interactive {
             self.interactive_search(
                 item_id,
@@ -22140,8 +22155,28 @@ mod tests {
             Err(MonarrError::Policy(_))
         ));
 
-        // Unlock and run MissingEpisodeSearch -> grabs S01E01 and records durable command outcome.
+        // Sonarr background searches share the official-channel hold with TV repairs.
         mgr.set_mutation_policy(monarr_core::config::MutationPolicy::default());
+        let mut linked = db.get_catalog_item("sonarr:444001").await?.unwrap();
+        linked.metadata_json["network"] = json!("YouTube");
+        db.upsert_catalog_item(&linked).await?;
+        let mut cfg = mgr.media_cfg();
+        cfg.youtube_tv_auto_download = true;
+        mgr.update_media_config(cfg.clone());
+        let held = mgr
+            .sonarr_compat_search_item_with_intent(
+                &linked.id,
+                Some("sonarr:444001:s01e01".into()),
+                IndexerSearchIntent::BacklogHunt,
+            )
+            .await?;
+        assert_eq!(held["grabbed"], false);
+        assert_eq!(held["deferred"], true);
+        assert!(backend.list_transfers().await?.is_empty());
+
+        // With official mode off, MissingEpisodeSearch still grabs S01E01.
+        cfg.youtube_tv_auto_download = false;
+        mgr.update_media_config(cfg);
         let search_cmd = mgr
             .arr_compat_command_execute(
                 "sonarr",

@@ -108,6 +108,123 @@ fn accept_info(attempt: &crate::TorrentAttempt, remote_id: &str) -> TransferInfo
     }
 }
 
+async fn assert_tv_dispatch_blocked(db: &Database, item_id: &str, node_id: &str) -> Result<()> {
+    let target = binding(
+        "second-grab",
+        &"b2".repeat(20),
+        item_id,
+        vec![node_id.into()],
+        "Fixture.Show.S01E01.1080p",
+    );
+    assert!(db.tv_acquisition_blocked(item_id, &target.node_ids).await?);
+    assert!(matches!(
+        db.reserve_torrent_target(
+            TransferBackendKind::Qbittorrent,
+            "qbit-1",
+            None,
+            &target,
+            false
+        )
+        .await,
+        Err(MonarrError::Policy(_))
+    ));
+    assert!(matches!(
+        db.bind_usenet_intent("usenet", &target).await,
+        Err(MonarrError::Policy(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn tv_file_on_another_listing_blocks_dispatch_but_distinct_provider_id_is_safe() -> Result<()>
+{
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    let mut owner = tv_item("legacy", &dir.path().join("old"));
+    owner.metadata_json = json!({"tvdb_id": 101});
+    db.upsert_catalog_item(&owner).await?;
+    std::fs::create_dir(&owner.root_path)?;
+    let path = owner.root_path.join("Fixture.Show.S01E01.mkv");
+    std::fs::write(&path, b"local video")?;
+    let metadata = std::fs::metadata(&path)?;
+    db.insert_media_file(&crate::MediaFileEntry::discovered(
+        &owner.id, path, &metadata,
+    ))
+    .await?;
+
+    // Even the preferred Sonarr listing must wait until the file moves into
+    // its catalog ownership. The old listing has no episode links yet.
+    let mut second = tv_item("sonarr:101", &dir.path().join("new"));
+    second.title = "Renamed Show".into();
+    second.metadata_json = json!({"tvdb_id": 101});
+    db.upsert_catalog_item(&second).await?;
+    db.upsert_catalog_node(&episode_node("second-ep", &second.id, 1, 1))
+        .await?;
+    assert_tv_dispatch_blocked(&db, &second.id, "second-ep").await?;
+
+    let mut distinct = tv_item("other", &dir.path().join("other"));
+    distinct.metadata_json = json!({"tvdb_id": 202});
+    db.upsert_catalog_item(&distinct).await?;
+    db.upsert_catalog_node(&episode_node("other-ep", &distinct.id, 1, 1))
+        .await?;
+    let other = binding(
+        "other-grab",
+        &"c3".repeat(20),
+        &distinct.id,
+        vec!["other-ep".into()],
+        "Fixture.Show.S01E01.1080p",
+    );
+    db.bind_usenet_intent("usenet", &other).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn tv_duplicate_added_during_pending_reservation_cannot_dispatch_again() -> Result<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    let mut original = tv_item("legacy", &dir.path().join("old"));
+    original.metadata_json = json!({"tvdb_id": 101});
+    db.upsert_catalog_item(&original).await?;
+    db.upsert_catalog_node(&episode_node("original-ep", &original.id, 1, 1))
+        .await?;
+    let first = binding(
+        "original-grab",
+        &"a1".repeat(20),
+        &original.id,
+        vec!["original-ep".into()],
+        "Fixture.Show.S01E01.720p",
+    );
+    db.reserve_torrent_target(
+        TransferBackendKind::Qbittorrent,
+        "qbit-1",
+        None,
+        &first,
+        false,
+    )
+    .await?;
+
+    // The newer listing sorts first, so blocking it requires checking the
+    // outstanding attempt under the older listing's different episode ID.
+    let mut second = tv_item("sonarr:101", &dir.path().join("new"));
+    second.external_id = Some("tvdb:101".into());
+    db.upsert_catalog_item(&second).await?;
+    db.upsert_catalog_node(&episode_node("second-ep", &second.id, 1, 1))
+        .await?;
+    assert_tv_dispatch_blocked(&db, &second.id, "second-ep").await
+}
+
+#[tokio::test]
+async fn tv_orphan_filesystem_listing_cannot_dispatch() -> Result<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    let mut orphan = tv_item("fs:tv:orphan", dir.path());
+    orphan.metadata_json = json!({"source_app":"filesystem","tvdb_id":101});
+    db.upsert_catalog_item(&orphan).await?;
+    db.upsert_catalog_node(&episode_node("orphan-ep", &orphan.id, 1, 1))
+        .await?;
+    assert_tv_dispatch_blocked(&db, &orphan.id, "orphan-ep").await
+}
+
 #[tokio::test]
 async fn tv_torrent_vs_usenet_same_episode_and_season_pack_enforced_after_reopen() -> Result<()> {
     let dir = tempdir()?;
@@ -198,6 +315,112 @@ async fn tv_torrent_vs_usenet_same_episode_and_season_pack_enforced_after_reopen
     assert!(nodes.contains("ep-1"));
     assert!(nodes.contains("ep-2"));
     assert!(nodes.contains("ep-3"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn tv_raw_season_and_episode_claims_overlap_in_both_directions() -> Result<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    let driver = TransferBackendKind::Qbittorrent;
+    db.upsert_catalog_item(&tv_item("show", dir.path())).await?;
+    for (id, number, kind) in [
+        ("season", 1, CatalogNodeKind::Season),
+        ("specials", 0, CatalogNodeKind::Special),
+    ] {
+        let mut season = episode_node(id, "show", number, 1);
+        season.node_kind = kind;
+        season.secondary_index = None;
+        db.upsert_catalog_node(&season).await?;
+    }
+    // Explicit parents can be the only season information. Other imports
+    // store just the season number and omit the parent link.
+    let mut linked = episode_node("linked", "show", 1, 1);
+    linked.parent_node_id = Some("season".into());
+    linked.index_number = None;
+    db.upsert_catalog_node(&linked).await?;
+    for (id, season, episode) in [("implicit", 1, 2), ("special-1", 0, 1), ("special-2", 0, 2)] {
+        db.upsert_catalog_node(&episode_node(id, "show", season, episode))
+            .await?;
+    }
+    let grab = |id: &str, hash: &str| {
+        binding(
+            id,
+            &hash.repeat(20),
+            "show",
+            vec![id.into()],
+            "Fixture.Show",
+        )
+    };
+    db.reserve_torrent_target(driver, "qbit-1", None, &grab("season", "11"), false)
+        .await?;
+    for (id, hash) in [("linked", "22"), ("implicit", "33")] {
+        assert!(matches!(
+            db.bind_usenet_intent("usenet", &grab(id, hash)).await,
+            Err(MonarrError::Policy(_))
+        ));
+    }
+    db.bind_usenet_intent("usenet", &grab("special-1", "44"))
+        .await?;
+    assert!(matches!(
+        db.reserve_torrent_target(driver, "qbit-1", None, &grab("specials", "55"), false)
+            .await,
+        Err(MonarrError::Policy(_))
+    ));
+    db.with_conn(|conn| {
+        let reserved = VideoReservations::read(conn, "show")?.tv_nodes().unwrap();
+        assert!(reserved.contains("linked") && reserved.contains("implicit"));
+        assert!(reserved.contains("specials") && !reserved.contains("special-2"));
+        Ok(())
+    })
+    .await?;
+    db.reserve_torrent_target(driver, "qbit-1", None, &grab("special-2", "66"), false)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn tv_unresolved_reservation_holds_the_series() -> Result<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    db.upsert_catalog_item(&tv_item("show", dir.path())).await?;
+    for ep in 1..=2 {
+        db.upsert_catalog_node(&episode_node(&format!("ep-{ep}"), "show", 1, ep))
+            .await?;
+    }
+    let first = binding(
+        "first",
+        &"11".repeat(20),
+        "show",
+        vec!["ep-1".into()],
+        "Fixture.Show.S01E01",
+    );
+    db.bind_usenet_intent("usenet", &first).await?;
+    db.with_conn(|conn| {
+        conn.execute("DELETE FROM catalog_nodes WHERE id='ep-1'", [])
+            .map_err(db_err)?;
+        assert!(VideoReservations::read(conn, "show")?.tv_nodes().is_none());
+        Ok(())
+    })
+    .await?;
+    let other = binding(
+        "second",
+        &"22".repeat(20),
+        "show",
+        vec!["ep-2".into()],
+        "Fixture.Show.S01E02",
+    );
+    assert!(matches!(
+        db.reserve_torrent_target(
+            TransferBackendKind::Qbittorrent,
+            "qbit-1",
+            None,
+            &other,
+            false
+        )
+        .await,
+        Err(MonarrError::Policy(_))
+    ));
     Ok(())
 }
 
