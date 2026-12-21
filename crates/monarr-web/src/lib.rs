@@ -438,6 +438,15 @@ fn build_router_with_telemetry_live_config_and_livetv(
             "/api/v1/transfers/{hash}/trackers",
             post(api_transfer_trackers),
         )
+        .route(
+            "/api/v1/library/quality",
+            get(handlers_media::api_library_quality),
+        )
+        .route(
+            "/api/v1/library/storage",
+            get(handlers_media::api_library_storage)
+                .post(handlers_media::api_library_storage_review),
+        )
         .route("/api/v1/library", get(api_library_list))
         .route("/api/v1/library", post(api_library_add))
         .route("/api/v1/library/discover", post(api_library_discover))

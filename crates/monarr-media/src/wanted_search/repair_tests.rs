@@ -81,7 +81,7 @@ async fn seed_native_usenet_job(db: &Database, seed: ExhaustedSeed<'_>) {
     db.save_usenet_job(&info, &final_cp).await.unwrap();
 }
 
-async fn start_mock_indexer(
+pub(super) async fn start_mock_indexer(
     xml_body: String,
 ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let indexer_calls = Arc::new(AtomicUsize::new(0));
@@ -125,7 +125,7 @@ async fn blocklist_protocols_for(db: &Database, info_hash: &str, title: &str) ->
     .unwrap()
 }
 
-async fn seed_tv_show_and_episodes(
+pub(super) async fn seed_tv_show_and_episodes(
     db: &Database,
     tv_root: &std::path::Path,
     create_roots: bool,

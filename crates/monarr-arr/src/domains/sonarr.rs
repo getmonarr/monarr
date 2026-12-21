@@ -680,6 +680,104 @@ impl SonarrDomain {
         queries
     }
 
+    fn numbered_episodes<'a>(
+        season: i32,
+        numbers: &[i32],
+        nodes: &'a [CatalogNode],
+    ) -> Option<Vec<&'a CatalogNode>> {
+        let mut seen = HashSet::new();
+        numbers
+            .iter()
+            .map(|number| {
+                let mut matches = nodes.iter().filter(|n| {
+                    n.node_kind == CatalogNodeKind::Episode
+                        && n.index_number == Some(season)
+                        && n.secondary_index == Some(*number)
+                });
+                let node = matches.next()?;
+                (matches.next().is_none() && seen.insert(&node.id)).then_some(node)
+            })
+            .collect()
+    }
+
+    fn scene_episodes<'a>(
+        season: i32,
+        numbers: &[i32],
+        nodes: &[&'a CatalogNode],
+    ) -> Option<Vec<&'a CatalogNode>> {
+        let mut groups: HashMap<i32, Vec<&CatalogNode>> = HashMap::new();
+        for &node in nodes {
+            let meta = SonarrEpisodeMeta::from_node(node);
+            if meta.scene_season_number == Some(season) {
+                if let Some(n) = meta.scene_episode_number.filter(|n| numbers.contains(n)) {
+                    groups.entry(n).or_default().push(node);
+                }
+            }
+        }
+        let mut episodes = Vec::new();
+        for number in numbers {
+            let mut group = groups.remove(number)?;
+            group.sort_by_key(|n| (n.index_number, n.secondary_index));
+            episodes.extend(group);
+        }
+        Some(episodes)
+    }
+
+    /// Keep word boundaries while tolerating release-name punctuation and missing apostrophes.
+    pub fn episode_title_words(text: &str) -> String {
+        text.to_lowercase()
+            .replace(['\'', '’'], "")
+            .replace('&', " and ")
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn episode_titles_match(parsed: &ParsedEpisodeInfo, episodes: &[&CatalogNode]) -> bool {
+        let Some(suffix) = parsed.multi_episode_suffix() else {
+            return false;
+        };
+        let normalized = Self::episode_title_words(suffix);
+        let mut rest = normalized.as_str();
+        for episode in episodes {
+            let title = Self::episode_title_words(&episode.title);
+            let Some(after) = rest.strip_prefix(&title) else {
+                return false;
+            };
+            if title.is_empty() || !(after.is_empty() || after.starts_with(' ')) {
+                return false;
+            }
+            rest = after.trim_start();
+        }
+        // Do not take a prefix of a longer list of story titles as an exact match.
+        const MEDIA_TAGS: &[&str] = &[
+            "mkv", "mp4", "avi", "m4v", "480p", "576p", "720p", "1080p", "1080i", "2160p", "web",
+            "webdl", "webrip", "bluray", "hdtv", "dsnp", "amzn", "nf", "atvp", "hulu", "repack",
+            "proper",
+        ];
+        rest.split_whitespace()
+            .next()
+            .is_none_or(|word| MEDIA_TAGS.contains(&word))
+    }
+
+    /// Strong evidence for relinking an existing file: all literal season and episode
+    /// numbers must be unique, present and corroborated by the corresponding story titles.
+    pub fn explicit_episode_ids_with_titles(
+        parsed: &ParsedEpisodeInfo,
+        nodes: &[CatalogNode],
+    ) -> Option<Vec<String>> {
+        let [season] = parsed.season_numbers.as_slice() else {
+            return None;
+        };
+        if parsed.episode_numbers.len() < 2 {
+            return None;
+        }
+        let episodes = Self::numbered_episodes(*season, &parsed.episode_numbers, nodes)?;
+        Self::episode_titles_match(parsed, &episodes)
+            .then(|| episodes.iter().map(|n| n.id.clone()).collect())
+    }
+
     /// Map a parsed TV release/filename to exact Episode `CatalogNode` IDs using SxxExx,
     /// daily `air_date`, anime absolute numbering, or `SceneMapping` overrides.
     pub fn resolve_file_to_episodes(
@@ -723,38 +821,36 @@ impl SonarrDomain {
             };
 
             if !parsed.episode_numbers.is_empty() {
-                for ep_num in &parsed.episode_numbers {
-                    let mut ep_scene_hits = Vec::new();
-                    if use_scene_numbering {
-                        for n in &ep_nodes {
-                            let em = SonarrEpisodeMeta::from_node(n);
-                            if em.scene_season_number == Some(s_raw)
-                                && em.scene_episode_number == Some(*ep_num)
-                            {
-                                ep_scene_hits.push(n.id.clone());
-                            }
+                // Resolve a multi-episode token in one numbering system. Mixing a
+                // scene hit and a fallback for each individual E can silently claim
+                // unrelated episodes, or just part of a release.
+                let numbers = &parsed.episode_numbers;
+                let standard = Self::numbered_episodes(mapped_season, numbers, nodes);
+                let scene = if use_scene_numbering {
+                    Self::scene_episodes(s_raw, numbers, &ep_nodes)
+                } else {
+                    None
+                };
+                let episodes = match (standard, scene) {
+                    (Some(standard), Some(scene)) if numbers.len() > 1 => {
+                        // A single scene episode can contain several numbered stories.
+                        // Explicit E01E02 already names both. Expand it again only when
+                        // the release actually names the larger scene set.
+                        if Self::episode_titles_match(parsed, &scene) {
+                            scene
+                        } else if scene.len() > numbers.len()
+                            || Self::episode_titles_match(parsed, &standard)
+                        {
+                            standard
+                        } else {
+                            scene
                         }
                     }
-                    if !ep_scene_hits.is_empty() {
-                        for id in ep_scene_hits {
-                            if seen.insert(id.clone()) {
-                                matched.push(id);
-                            }
-                        }
-                    } else {
-                        for n in &ep_nodes {
-                            if n.index_number == Some(mapped_season)
-                                && n.secondary_index == Some(*ep_num)
-                                && seen.insert(n.id.clone())
-                            {
-                                matched.push(n.id.clone());
-                            }
-                        }
-                    }
-                }
-                if !matched.is_empty() {
-                    return matched;
-                }
+                    (_, Some(scene)) => scene,
+                    (Some(standard), None) => standard,
+                    (None, None) => return Vec::new(),
+                };
+                return episodes.iter().map(|n| n.id.clone()).collect();
             } else if parsed.full_season && !parsed.is_partial_season {
                 let target_seasons: Vec<i32> = parsed
                     .season_numbers
@@ -877,6 +973,48 @@ impl SonarrDomain {
         true
     }
 
+    fn candidate_matches_series(
+        parsed: &ParsedEpisodeInfo,
+        candidate: &ReleaseCandidate,
+        item: &CatalogItem,
+        meta: &SonarrSeriesMeta,
+        alt_titles: &[String],
+    ) -> bool {
+        // A broad series query may also return related shows. A query ID is
+        // not independent evidence of the identity of each individual result.
+        let scoped = ["btn_inferred_tvdb", "btn_series_fallback"]
+            .iter()
+            .any(|&key| candidate.extra.get(key).is_some_and(|v| v == "true"));
+        if !scoped {
+            return Self::title_matches_series(parsed, candidate.tvdb_id, item, meta, alt_titles);
+        }
+        if candidate
+            .tvdb_id
+            .zip(meta.tvdb_id)
+            .is_some_and(|(a, b)| a != b)
+        {
+            return false;
+        }
+        if let Some(series) = candidate.extra.get("btn_series") {
+            if !canonical_title_matches(series, &item.title, alt_titles) {
+                // A structured "Brand's Title" can corroborate "Brands.Title".
+                // Never strip arbitrary first words from untrusted release names.
+                let Some((brand, title)) = series.trim().split_once(char::is_whitespace) else {
+                    return false;
+                };
+                if !(brand.ends_with("'s") || brand.ends_with("’s"))
+                    || !canonical_title_matches(title, &item.title, alt_titles)
+                {
+                    return false;
+                }
+                let mut aliases = alt_titles.to_vec();
+                aliases.push(series.clone());
+                return Self::title_matches_series(parsed, None, item, meta, &aliases);
+            }
+        }
+        Self::title_matches_series(parsed, None, item, meta, alt_titles)
+    }
+
     /// Evaluate and rank candidate releases against the full Sonarr Decision Engine.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_sonarr_candidates(
@@ -925,7 +1063,7 @@ impl SonarrDomain {
             .map(|cand| {
                 let parsed = parse_episode_title(&cand.title);
                 let title_matched =
-                    Self::title_matches_series(&parsed, cand.tvdb_id, item, &meta, &alt_titles);
+                    Self::candidate_matches_series(&parsed, cand, item, &meta, &alt_titles);
 
                 let resolved_ids = Self::resolve_file_to_episodes(
                     &parsed,
@@ -1580,6 +1718,185 @@ mod tests {
     }
 
     #[test]
+    fn explicit_pairs_do_not_expand_each_number_as_a_separate_scene_bundle() {
+        let mut nodes = SonarrDomain::build_season_nodes(
+            "series",
+            5,
+            &[
+                (1, "Lights, Sirens, Action!".into(), None),
+                (2, "Symbie's Slimy Scheme".into(), None),
+                (3, "One Fantastic Surprise Party".into(), None),
+                (4, "Kitty Cat Chaos".into(), None),
+                (5, "Remote-Controlled Zola".into(), None),
+                (6, "Super Cat".into(), None),
+                (7, "Another Story".into(), None),
+                (8, "The End".into(), None),
+            ],
+            true,
+        );
+        for node in &mut nodes {
+            if let Some(e) = node.secondary_index {
+                node.domain_meta = serde_json::json!({
+                    "scene_season_number": 5,
+                    "scene_episode_number": (e + 1) / 2,
+                });
+            }
+        }
+        let resolve = |name| {
+            SonarrDomain::resolve_file_to_episodes(&parse_episode_title(name), &nodes, &[], true)
+        };
+        let first = "Series.S05E01E02.Lights.Sirens.Action.-.Symbies.Slimy.Scheme.DSNP.WEB-DL.mkv";
+        let second = "Series.S05E03E04.One.Fantastic.Surprise.Party.-.Kitty.Cat.Chaos.720p.mkv";
+        for (name, expected) in [
+            (first, ["series:s05e01", "series:s05e02"]),
+            (second, ["series:s05e03", "series:s05e04"]),
+        ] {
+            assert_eq!(resolve(name), expected);
+            assert_eq!(
+                SonarrDomain::explicit_episode_ids_with_titles(&parse_episode_title(name), &nodes)
+                    .unwrap(),
+                expected
+            );
+        }
+        // Raw release names can omit story titles. Historical repairs still require both.
+        let untitled = "Series.S05E03E04.720p.DSNP.WEB-DL";
+        assert_eq!(resolve(untitled), ["series:s05e03", "series:s05e04"]);
+        for name in [
+            untitled,
+            "Series.S05E03E04.Kitty.Cat.Chaos.720p",
+            "Series.S05E03E04.Kitty.Cat.Chaos.One.Fantastic.Surprise.Party",
+            "Series.S05E03E04.One.Fantastic.Surprise.Party.Kitty.Cat.Chaotic",
+        ] {
+            assert!(SonarrDomain::explicit_episode_ids_with_titles(
+                &parse_episode_title(name),
+                &nodes
+            )
+            .is_none());
+        }
+        assert_eq!(
+            resolve("Series.S05E02.720p"),
+            ["series:s05e03", "series:s05e04"]
+        );
+        let all_four = "Series.S05E01E02.Lights.Sirens.Action.-.Symbies.Slimy.Scheme.-.One.Fantastic.Surprise.Party.-.Kitty.Cat.Chaos.720p";
+        assert_eq!(
+            resolve(all_four),
+            [
+                "series:s05e01",
+                "series:s05e02",
+                "series:s05e03",
+                "series:s05e04"
+            ]
+        );
+        assert!(SonarrDomain::explicit_episode_ids_with_titles(
+            &parse_episode_title(all_four),
+            &nodes
+        )
+        .is_none());
+        assert!(resolve("Series.S05E08E09.720p").is_empty());
+    }
+
+    fn btn_candidate(title: &str, tvdb: u64) -> ReleaseCandidate {
+        ReleaseCandidate {
+            id: title.into(),
+            indexer_id: "btn".into(),
+            indexer_name: "BTN".into(),
+            title: title.into(),
+            download_url: String::new(),
+            info_hash: None,
+            size_bytes: 600_000_000,
+            seeders: Some(10),
+            leechers: Some(0),
+            is_freeleech: true,
+            download_volume_factor: 0.0,
+            upload_volume_factor: 1.0,
+            published_at: Some(Utc::now()),
+            categories: vec![5000],
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: Some(tvdb),
+            protocol: "torrent".into(),
+            extra: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn scoped_btn_pair_requires_a_matching_series_and_both_numbered_stories() {
+        let now = Utc::now();
+        let item = CatalogItem {
+            id: "series".into(),
+            kind: MediaKind::Tv,
+            title: "Spidey and His Amazing Friends".into(),
+            year: Some(2021),
+            external_id: None,
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: PathBuf::from("/tv"),
+            status: "wanted".into(),
+            metadata_json: serde_json::json!({
+                "tvdb_id": 404491, "runtime": 12, "use_scene_numbering": true,
+            }),
+            created_at: now,
+            updated_at: now,
+        };
+        let aired = Some(now - Duration::days(4));
+        let nodes = SonarrDomain::build_season_nodes(
+            &item.id,
+            5,
+            &[(21, "First".into(), aired), (22, "Second".into(), aired)],
+            true,
+        );
+        let title =
+            "Marvels.Spidey.and.His.Amazing.Friends.S05E21E22.720p.DSNP.WEB-DL.DDP5.1.H.264-LAZY";
+        let mut pair = btn_candidate(title, 404491);
+        pair.extra.insert(
+            "btn_series".into(),
+            "Marvel's Spidey and His Amazing Friends".into(),
+        );
+        pair.extra
+            .insert("btn_series_fallback".into(), "true".into());
+        let mut inferred = pair.clone();
+        inferred
+            .extra
+            .insert("btn_inferred_tvdb".into(), "true".into());
+        let mut related = pair.clone();
+        related.title = title.replace("Marvels.", "Meet.");
+        related.extra.insert(
+            "btn_series".into(),
+            "Meet Spidey and His Amazing Friends".into(),
+        );
+        let mut wrong_id = pair.clone();
+        wrong_id.tvdb_id = Some(1);
+        let rows = SonarrDomain::evaluate_sonarr_candidates(
+            &item,
+            &nodes,
+            nodes.last(),
+            &[pair, inferred, related, wrong_id],
+            &ArrQualityProfile::preset(&item.quality_profile, item.kind),
+            &[],
+            &DelayProfile::default(),
+            &[],
+            &[],
+            &[],
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            true,
+        );
+        assert_eq!(rows.len(), 4);
+        for row in rows {
+            let expected = row.candidate.title == title && row.candidate.tvdb_id == Some(404491);
+            assert_eq!(row.title_matched, expected);
+            assert_eq!(
+                row.decision.approved, expected,
+                "{:?}",
+                row.decision.rejections
+            );
+            assert_eq!(row.target_node_ids, ["series:s05e21", "series:s05e22"]);
+        }
+    }
+
+    #[test]
     fn episode_search_accepts_matching_btn_season_pack_with_all_episode_targets() {
         let now = Utc::now();
         let item = CatalogItem {
@@ -1606,24 +1923,11 @@ mod tests {
         let selected = nodes.iter().find(|n| n.id == "diplomat:s04e05").unwrap();
         let packs = [3, 4].map(|season| ReleaseCandidate {
             id: format!("pack-{season}"),
-            indexer_id: "btn".into(),
-            indexer_name: "BTN".into(),
-            title: format!("The.Diplomat.US.S{season:02}.1080p.NF.WEB-DL.DDP5.1.H.264-NTb"),
-            download_url: String::new(),
-            info_hash: None,
             size_bytes: 16_000_000_000,
-            seeders: Some(10),
-            leechers: Some(0),
-            is_freeleech: true,
-            download_volume_factor: 0.0,
-            upload_volume_factor: 1.0,
-            published_at: Some(now),
-            categories: vec![5000],
-            imdb_id: None,
-            tmdb_id: None,
-            tvdb_id: Some(415239),
-            protocol: "torrent".into(),
-            extra: BTreeMap::new(),
+            ..btn_candidate(
+                &format!("The.Diplomat.US.S{season:02}.1080p.NF.WEB-DL.DDP5.1.H.264-NTb"),
+                415239,
+            )
         });
         let rows = SonarrDomain::evaluate_sonarr_candidates(
             &item,

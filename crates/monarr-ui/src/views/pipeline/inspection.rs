@@ -1,6 +1,177 @@
 //! The read-only inspector uses the same scoped lookup as the live inspector.
 //! A name, a release ID or a positional file offset is never an identity.
 use super::*;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Request {
+    Sending,
+    Sent,
+    Unconfirmed,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PeerRequests {
+    // Home banners rebuild as unrelated widgets finish loading. Keep the request
+    // attached to the transfer across refreshes and changes in queue order.
+    by_hash: RwSignal<BTreeMap<String, Request>>,
+    pub writable: Memo<bool>,
+    pub refresh: RwSignal<()>,
+}
+
+impl PeerRequests {
+    pub fn new(app: AppState, readiness: Option<RwSignal<Value>>) -> Self {
+        Self {
+            writable: Memo::new(move |_| {
+                app.auth.with(|auth| auth.is_admin)
+                    && app.module_active("bt-external")
+                    && !app
+                        .status
+                        .with(crate::views::settings_setup::runtime_locked)
+                    && !readiness
+                        .is_some_and(|r| r.with(|v| b_field(v, &["lock_runtime_mutations"])))
+            }),
+            by_hash: RwSignal::new(BTreeMap::new()),
+            refresh: RwSignal::new(()),
+        }
+    }
+
+    pub fn status(self, hash: String) -> Memo<Option<Request>> {
+        Memo::new(move |_| self.by_hash.with(|m| m.get(&hash).copied()))
+    }
+
+    pub fn reconcile(self, rows: &[Value]) {
+        self.by_hash.update(|m| {
+            m.retain(|hash, request| {
+                *request == Request::Sending
+                    || rows.iter().any(|row| {
+                        s_field(row, &["info_hash"]) == hash
+                            && s_field(row, &["state"]) == "Stalled"
+                    })
+            });
+        });
+    }
+
+    pub fn send(self, hash: &str) {
+        if !self.writable.get_untracked() || !valid_hash(hash) {
+            return;
+        }
+        if self
+            .by_hash
+            .with_untracked(|m| matches!(m.get(hash), Some(Request::Sending | Request::Sent)))
+        {
+            return;
+        }
+        let hash = hash.to_string();
+        self.by_hash.update(|m| {
+            m.insert(hash.clone(), Request::Sending);
+        });
+        spawn_req_res(
+            "POST",
+            transfer_ep(&hash, "/reannounce"),
+            Some(json!({})),
+            Box::new(move |result| {
+                let confirmed = result.is_ok_and(|v| {
+                    b_field(&v, &["ok"]) && s_field(&v, &["info_hash"]).eq_ignore_ascii_case(&hash)
+                });
+                let state = if confirmed {
+                    Request::Sent
+                } else {
+                    Request::Unconfirmed
+                };
+                let _ = self.by_hash.try_update(|m| m.insert(hash, state));
+                // Let the four-second queue cache expire. Only a new snapshot
+                // can tell us whether the download has actually resumed.
+                set_timeout(
+                    move || {
+                        let _ = self.refresh.try_set(());
+                    },
+                    std::time::Duration::from_secs(5),
+                );
+            }),
+        );
+    }
+}
+
+pub(crate) fn valid_hash(hash: &str) -> bool {
+    matches!(hash.len(), 40 | 64) && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Inspector {
+    pub(super) hash: RwSignal<Option<String>>,
+    pub(super) data: RwSignal<Value>,
+    pub(super) diag: RwSignal<Value>,
+    pub(super) tab: RwSignal<String>,
+    pub(super) requests: PeerRequests,
+}
+
+impl Inspector {
+    pub fn new(requests: PeerRequests) -> Self {
+        Self {
+            hash: RwSignal::new(None),
+            data: d::sig_null(),
+            diag: d::sig_null(),
+            tab: d::sig_str("general"),
+            requests,
+        }
+    }
+
+    pub fn open(self, hash: String, tab: &'static str) {
+        if self.hash.try_set(Some(hash)).is_some() {
+            return;
+        }
+        self.data.set(Value::Null);
+        self.diag.set(Value::Null);
+        self.tab.set(tab.into());
+    }
+
+    // Home can inspect a torrent without navigating away or loading a full
+    // queue. Usenet controls still require an independently matched queue row.
+    pub fn on_home(self, app: AppState) -> AnyView {
+        let admin = expect_context::<crate::AdminViews>();
+        k::effect(Box::new(move || {
+            if !app.module_active("bt-external") {
+                self.hash.set(None);
+            }
+        }));
+        d::dyn_v(move || {
+            let Some(hash) = self.hash.get() else {
+                return d::empty();
+            };
+            if let Some(pending) = admin.pending() {
+                let close = move || self.hash.set(None);
+                return k::modal_shell(
+                    "backdrop",
+                    "modal-card narrow",
+                    "Transfer details".into(),
+                    Box::new(close),
+                    vec![
+                        d::h3_t("", "Transfer details".into()),
+                        d::btn("btn", "Close", close),
+                    ],
+                    vec![pending],
+                    None,
+                );
+            }
+            if let Ok(timer) = set_interval_with_handle(
+                move || {
+                    if document_is_visible()
+                        && self.data.with_untracked(|v| v.get("info").is_some())
+                    {
+                        if let Some(h) = self.hash.get_untracked() {
+                            refresh_inspector(h, self.hash, self.data, self.diag);
+                        }
+                    }
+                },
+                std::time::Duration::from_secs(2),
+            ) {
+                on_cleanup(move || timer.clear());
+            }
+            transfer_inspector_drawer(app, hash, None, self)
+        })
+    }
+}
 
 pub(super) fn checked_transfer(
     reply: Result<Value, crate::api::ApiError>,
@@ -47,7 +218,7 @@ pub(crate) fn transfer_preview(
     instance: Option<String>,
     index: Option<usize>,
 ) -> AnyView {
-    if !matches!(hash.len(), 40 | 64) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !valid_hash(&hash) {
         return d::div_t(
             "field-hint",
             "No torrent hash recorded. Live inspection unavailable.".into(),

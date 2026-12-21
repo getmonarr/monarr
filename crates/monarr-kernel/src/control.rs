@@ -120,6 +120,10 @@ pub trait ControlPlane: Send + Sync {
     async fn test_indexer(&self, _id: &str) -> Result<String> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
     }
+    /// Single, user-initiated connection test. Bulk checks must use `test_indexer`.
+    async fn test_indexer_for_settings(&self, id: &str) -> Result<String> {
+        self.test_indexer(id).await
+    }
     /// Opaque, local identity for a reviewed active probe.
     async fn indexer_probe_revision(&self, _id: &str) -> Result<String> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
@@ -270,6 +274,12 @@ pub trait ControlPlane: Send + Sync {
         Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
 
+    async fn library_quality(&self) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
+    }
+    async fn library_storage(&self, _principal: &str, _request: Option<Value>) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
+    }
     async fn list_library(&self, _kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }

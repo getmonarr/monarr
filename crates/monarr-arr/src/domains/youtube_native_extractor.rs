@@ -26,7 +26,6 @@ const INNERTUBE_BROWSE_URL: &str = "https://www.youtube.com/youtubei/v1/browse?p
 const INNERTUBE_SEARCH_URL: &str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false";
 const INNERTUBE_RESOLVE_URL: &str =
     "https://www.youtube.com/youtubei/v1/navigation/resolve_url?prettyPrint=false";
-const MAX_INNERTUBE_SEARCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_INNERTUBE_JSON_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STREAM_BYTES_WITHOUT_LENGTH: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -492,8 +491,53 @@ pub(super) async fn fetch_video_owner_at(
     .await
 }
 
+/// No streams or signatures are required to verify a catalog candidate.
+pub(super) async fn episode_video_details(
+    http: &reqwest::Client,
+    video_id: &str,
+    player_url: Option<&str>,
+) -> Result<(String, String, String, u64)> {
+    fetch_player_data(
+        http,
+        player_url.unwrap_or(INNERTUBE_PLAYER_URL),
+        video_id,
+        |id, _, val| {
+            let (owner, _) = parse_video_owner(id, val)?;
+            let details = &val["videoDetails"];
+            if details["isLive"] == true || details["isUpcoming"] == true {
+                return Err(MonarrError::Policy(
+                    "YouTube video has not finished airing.".into(),
+                ));
+            }
+            let metadata = &val["microformat"]["playerMicroformatRenderer"];
+            let date = ["uploadDate", "publishDate"]
+                .into_iter()
+                .filter_map(|field| metadata[field].as_str().and_then(parse_upload_date_str))
+                .next()
+                .map(|dt| dt.format("%Y%m%d").to_string())
+                .unwrap_or_default();
+            let duration = details["lengthSeconds"]
+                .as_u64()
+                .or_else(|| details["lengthSeconds"].as_str()?.parse().ok())
+                .unwrap_or_default();
+            Ok((
+                owner,
+                details["title"].as_str().unwrap_or_default().to_owned(),
+                date,
+                duration,
+            ))
+        },
+    )
+    .await
+}
+
 fn parse_video_owner(video_id: &str, val: &Value) -> Result<(String, String)> {
     let details = &val["videoDetails"];
+    if details["videoId"].as_str().is_some_and(|id| id != video_id) {
+        return Err(MonarrError::Policy(
+            "YouTube returned a different video.".into(),
+        ));
+    }
     if details["videoId"].as_str() != Some(video_id) {
         return Err(MonarrError::Network(
             "YouTube did not identify the selected video".into(),
@@ -502,9 +546,17 @@ fn parse_video_owner(video_id: &str, val: &Value) -> Result<(String, String)> {
     let metadata = &val["microformat"]["playerMicroformatRenderer"];
     let owner = details["channelId"].as_str();
     let external = metadata["externalChannelId"].as_str();
+    if owner.zip(external).is_some_and(|(a, b)| a != b)
+        || owner
+            .or(external)
+            .is_some_and(|id| !is_valid_channel_id(id))
+    {
+        return Err(MonarrError::Policy(
+            "YouTube returned conflicting or invalid uploader details.".into(),
+        ));
+    }
     let channel_id = owner
         .or(external)
-        .filter(|id| is_valid_channel_id(id) && external.is_none_or(|other| other == *id))
         .ok_or_else(|| MonarrError::Network("YouTube did not identify a unique channel".into()))?;
     let name = [
         details["author"].as_str(),
@@ -565,6 +617,7 @@ async fn fetch_player_data<T>(
             };
         match parse(video_id, profile.user_agent, &val) {
             Ok(meta) => return Ok(meta),
+            Err(e @ MonarrError::Policy(_)) => return Err(e),
             Err(e) => errors.push(format!("{}: {e}", profile.name)),
         }
     }
@@ -2098,7 +2151,7 @@ pub async fn search_videos_innertube(
         "query": clean_query,
     });
 
-    let mut resp = http
+    let resp = http
         .post(INNERTUBE_SEARCH_URL)
         .header(reqwest::header::USER_AGENT, UA_WEB)
         .timeout(Duration::from_secs(20))
@@ -2118,22 +2171,9 @@ pub async fn search_videos_innertube(
         )));
     }
 
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| {
-        MonarrError::Network(format!(
-            "youtube search read failed: {}",
-            monarr_kernel::http::redact_error(&e)
-        ))
-    })? {
-        let remaining = MAX_INNERTUBE_SEARCH_BYTES.saturating_sub(buf.len());
-        if remaining == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-    }
-
-    let val: Value = serde_json::from_slice(&buf)
-        .map_err(|e| MonarrError::Network(format!("youtube search invalid JSON: {e}")))?;
+    // Search responses with long descriptions can exceed 4 MiB. Never
+    // silently truncate a response and treat it as malformed JSON.
+    let val: Value = monarr_kernel::http::read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES).await?;
     Ok(parse_search_videos(&val, limit, Some(allowed_channels)))
 }
 
@@ -2334,7 +2374,7 @@ pub async fn search_channels_innertube(
         "query": clean_query,
     });
 
-    let mut resp = http
+    let resp = http
         .post(INNERTUBE_SEARCH_URL)
         .header(reqwest::header::USER_AGENT, UA_WEB)
         .timeout(Duration::from_secs(8))
@@ -2354,22 +2394,9 @@ pub async fn search_channels_innertube(
         )));
     }
 
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| {
-        MonarrError::Network(format!(
-            "youtube channel search read failed: {}",
-            monarr_kernel::http::redact_error(&e)
-        ))
-    })? {
-        let remaining = MAX_INNERTUBE_SEARCH_BYTES.saturating_sub(buf.len());
-        if remaining == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-    }
-
-    let val: Value = serde_json::from_slice(&buf)
-        .map_err(|e| MonarrError::Network(format!("youtube channel search invalid JSON: {e}")))?;
+    // Search responses with long descriptions can exceed 4 MiB. Never
+    // silently truncate a response and treat it as malformed JSON.
+    let val: Value = monarr_kernel::http::read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES).await?;
     Ok(parse_innertube_channel_search_response(&val, limit))
 }
 

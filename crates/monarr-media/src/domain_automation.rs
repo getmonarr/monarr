@@ -1609,6 +1609,7 @@ impl MediaManager {
         dry_run_override: Option<bool>,
     ) -> Result<MovieRssSyncReport> {
         let guard = self.automation_guard(MediaKind::Movie);
+        let storage = self.storage_720p_enabled().await?;
         let _rss = self.rss_locks[1].lock().await;
         let started = Instant::now();
         let domain_cfg = self.media_cfg().domain_automation(MediaKind::Movie);
@@ -1732,12 +1733,15 @@ impl MediaManager {
 
             let file_details = details_by_item.remove(&item.id).unwrap_or_default();
             let item_tags = tags_by_item.remove(&item.id).unwrap_or_default();
-            let profile = Self::resolve_arr_quality_profile_from_rows(
+            let mut profile = Self::resolve_arr_quality_profile_from_rows(
                 MediaKind::Movie,
                 &item.quality_profile,
                 &movie_profiles,
                 &movie_qdefs,
             );
+            if storage {
+                crate::wanted_search::storage::prefer_720p(&mut profile);
+            }
             let delay_profile = DelayProfile::best_for_tags(&delay_profiles, &item_tags).clone();
 
             let existing_queue: Vec<ExistingMediaSnapshot> = all_bindings
@@ -2074,8 +2078,8 @@ impl MediaManager {
         let release_profiles = self.load_release_profiles_for(MediaKind::Movie).await;
         let item_tags = self.db.list_item_tags(&item.id).await.unwrap_or_default();
         let profile = self
-            .resolve_arr_quality_profile(MediaKind::Movie, &item.quality_profile)
-            .await;
+            .search_quality_profile(MediaKind::Movie, &item.quality_profile)
+            .await?;
         let delay_profile = DelayProfile::best_for_tags(&delay_profiles, &item_tags).clone();
 
         let file_details = self
@@ -6054,6 +6058,7 @@ impl MediaManager {
         media_file_id: &str,
         force_delete_protected: bool,
     ) -> Result<Value> {
+        let _publication = self.lock_transfer_publication().await;
         self.ensure_domain_mutation_allowed(MediaKind::Movie, "movie_file_delete")?;
         let mf = self
             .db
@@ -6063,10 +6068,6 @@ impl MediaManager {
                 MonarrError::NotFound(format!("movie file '{media_file_id}' not found"))
             })?;
         self.require_clear_catalog_identity(&mf.catalog_item_id)
-            .await?;
-        let bindings = self
-            .db
-            .list_transfer_bindings_for_item(&mf.catalog_item_id)
             .await?;
         let mf_path = mf.path.clone();
         let inspect = tokio::task::spawn_blocking(move || StorageEngine::inspect_file(&mf_path))
@@ -6078,36 +6079,13 @@ impl MediaManager {
                     mf.path.display()
                 ))
             })?;
-        let nlink = inspect.nlink;
-        let mut hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
-            bindings
-                .iter()
-                .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
-        });
-        if !hnr_locked {
-            if let Some(ref h) = mf.source_info_hash {
-                if let Ok(global_b) = self.db.find_transfer_bindings_by_hash(h).await {
-                    hnr_locked = global_b.iter().any(|b| b.hnr_protected);
-                }
-            }
-        }
-        if !hnr_locked {
-            if let Ok(siblings) = self
-                .db
-                .find_sibling_hashes_by_inode(inspect.dev, inspect.ino)
-                .await
-            {
-                for sib_hash in siblings {
-                    if let Ok(sib_b) = self.db.find_transfer_bindings_by_hash(&sib_hash).await {
-                        if sib_b.iter().any(|b| b.hnr_protected) {
-                            hnr_locked = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        let verdict = build_safety_verdict(nlink, hnr_locked);
+        let verdict = crate::catalog_seeding::CatalogDeleteGuard::load(
+            self,
+            std::slice::from_ref(&mf.catalog_item_id),
+        )
+        .await?
+        .require_complete()?
+        .verdict(&mf, inspect.nlink);
         if !verdict.safe_to_delete_file {
             return Err(MonarrError::Policy(format!(
                 "refusing protected movie file delete '{}': {}",
@@ -6138,6 +6116,7 @@ impl MediaManager {
 
     #[cfg(feature = "movies")]
     pub async fn radarr_compat_movie_file_delete(&self, file_id: u64) -> Result<Value> {
+        let _publication = self.lock_transfer_publication().await;
         self.ensure_domain_mutation_allowed(MediaKind::Movie, "movie_file_delete")?;
         let mf_id =
             if let Some(internal) = self.db.resolve_compat_id("radarr", "file", file_id).await? {
@@ -6153,10 +6132,6 @@ impl MediaManager {
         })?;
         self.require_clear_catalog_identity(&mf.catalog_item_id)
             .await?;
-        let bindings = self
-            .db
-            .list_transfer_bindings_for_item(&mf.catalog_item_id)
-            .await?;
         let mf_path = mf.path.clone();
         let inspect = tokio::task::spawn_blocking(move || StorageEngine::inspect_file(&mf_path))
             .await
@@ -6167,36 +6142,13 @@ impl MediaManager {
                     mf.path.display()
                 ))
             })?;
-        let nlink = inspect.nlink;
-        let mut hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
-            bindings
-                .iter()
-                .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
-        });
-        if !hnr_locked {
-            if let Some(ref h) = mf.source_info_hash {
-                if let Ok(global_b) = self.db.find_transfer_bindings_by_hash(h).await {
-                    hnr_locked = global_b.iter().any(|b| b.hnr_protected);
-                }
-            }
-        }
-        if !hnr_locked {
-            if let Ok(siblings) = self
-                .db
-                .find_sibling_hashes_by_inode(inspect.dev, inspect.ino)
-                .await
-            {
-                for sib_hash in siblings {
-                    if let Ok(sib_b) = self.db.find_transfer_bindings_by_hash(&sib_hash).await {
-                        if sib_b.iter().any(|b| b.hnr_protected) {
-                            hnr_locked = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        let verdict = build_safety_verdict(nlink, hnr_locked);
+        let verdict = crate::catalog_seeding::CatalogDeleteGuard::load(
+            self,
+            std::slice::from_ref(&mf.catalog_item_id),
+        )
+        .await?
+        .require_complete()?
+        .verdict(&mf, inspect.nlink);
         let roots = self.configured_media_roots(MediaKind::Movie);
         let changed = if verdict.safe_to_delete_file {
             self.remove_catalog_output(&mf, &roots, false).await?;
@@ -6224,6 +6176,7 @@ impl MediaManager {
         Ok(json!({
             "deleted": verdict.safe_to_delete_file,
             "superseded": !verdict.safe_to_delete_file,
+            "reasons": verdict.reasons,
             "id": file_id,
             "movie_status": new_status,
         }))
@@ -6836,8 +6789,8 @@ impl MediaManager {
         };
 
         let profile = self
-            .resolve_arr_quality_profile(MediaKind::Movie, &item.quality_profile)
-            .await;
+            .search_quality_profile(MediaKind::Movie, &item.quality_profile)
+            .await?;
         let custom_formats = self.load_custom_formats_for(MediaKind::Movie).await;
         let delay_profiles = self.load_delay_profiles_for(MediaKind::Movie).await;
         let item_tags = self.db.list_item_tags(&item.id).await.unwrap_or_default();
@@ -10711,6 +10664,28 @@ mod tests {
         assert_eq!(lookup_arr[0]["inLibrary"], true);
         assert_eq!(lookup_arr[0]["hasFile"], true);
         assert_eq!(lookup_arr[0]["minimumAvailability"], "preDB");
+
+        let protected_path = moved_files[0].path.with_file_name("old.mkv");
+        std::fs::write(&protected_path, b"torrent").unwrap();
+        let mut protected = MediaFileEntry::discovered(
+            &item_id,
+            protected_path.clone(),
+            &protected_path.metadata().unwrap(),
+        );
+        protected.source_info_hash = Some("cd".repeat(20));
+        db.insert_media_file(&protected).await.unwrap();
+        let compat = db
+            .get_or_assign_compat_id("radarr", "file", &protected.id, None)
+            .await
+            .unwrap();
+        assert!(mgr
+            .movie_file_delete_strict(&protected.id, true)
+            .await
+            .is_err());
+        let report = mgr.radarr_compat_movie_file_delete(compat).await.unwrap();
+        assert_eq!(report["deleted"], false);
+        assert!(report["reasons"].to_string().contains("5 other seeders"));
+        assert_eq!(std::fs::read(&protected_path).unwrap(), b"torrent");
 
         // Deleting movie file flips status back from "available" (no longer "on_disk")
         let del_res = mgr

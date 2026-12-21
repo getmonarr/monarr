@@ -3844,6 +3844,30 @@ async fn manual_torrent_admission_pins_options_and_never_replays_a_lost_reply() 
 }
 
 #[cfg(feature = "bt-external")]
+async fn healthy_seed_detail(
+    backend: &dyn TransferBackend,
+    hash: &str,
+) -> Result<monarr_core::TransferDetailView> {
+    let mut info = backend
+        .get_transfer(hash)
+        .await?
+        .ok_or_else(|| MonarrError::NotFound("mock transfer missing".into()))?;
+    info.instance_id = backend.instance_id().to_owned();
+    let host = info.tracker_domain.as_deref().unwrap_or("tracker.example");
+    let tracker = monarr_core::TransferTrackerInfo {
+        url: format!("https://{host}/announce"),
+        status: "working".into(),
+        num_seeds: Some(6),
+        ..Default::default()
+    };
+    Ok(monarr_core::TransferDetailView {
+        info,
+        trackers: vec![tracker],
+        ..Default::default()
+    })
+}
+
+#[cfg(feature = "bt-external")]
 #[tokio::test]
 async fn control_transfer_safe_hardlink_preserves_nlink2_and_unlinks_unshared_file() {
     let tmp = TempDirGuard::new("monarr-safe-hl-ctrl");
@@ -3892,6 +3916,9 @@ async fn control_transfer_safe_hardlink_preserves_nlink2_and_unlinks_unshared_fi
                 }
             }
             Ok(rows)
+        }
+        async fn inspect_transfer(&self, hash: &str) -> Result<monarr_core::TransferDetailView> {
+            healthy_seed_detail(self, hash).await
         }
         async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
             Ok(self
@@ -4123,6 +4150,16 @@ async fn control_transfer_safe_hardlink_preserves_nlink2_and_unlinks_unshared_fi
     assert!(rt.transfer_batch_control(req.clone()).await.is_err());
     req["instance_id"] = json!("SECOND");
     req["dry_run"] = json!(true);
+    // Six reported seeds cannot prove five other seeders when we may
+    // own two. Even a scoped preview must retain both copies.
+    assert!(matches!(
+        rt.transfer_batch_control(req.clone()).await,
+        Err(MonarrError::Policy(msg)) if msg.contains("Another local client")
+    ));
+    assert!(second.removed_policies.lock().await.is_empty());
+    assert!(same_path.exists() && only_second.exists());
+    // With distinct swarms the shared file is still protected by identity.
+    backend.transfers.lock().await[0].info_hash = "f".repeat(40);
     let preview = rt.transfer_batch_control(req.clone()).await.unwrap();
     assert_eq!(preview["affected_transfers"], 1);
     assert_eq!(preview["crossseed_siblings_preserved"], 1);
@@ -4523,6 +4560,32 @@ fn classify_torrent_stall_deterministically_attributes_all_causes() {
         "tracker_rejected"
     );
 
+    // An error alone is not evidence of a tracker failure.
+    let mut t = base_transfer(TransferState::Error);
+    assert_eq!(classify_torrent_stall(&t, None)["cause"], "transfer_error");
+    t.has_tracker_error = Some(true);
+    assert_eq!(
+        classify_torrent_stall(&t, None)["cause"],
+        "tracker_rejected"
+    );
+    t.has_tracker_error = Some(false);
+    t.has_other_announce_error = Some(true);
+    assert_eq!(
+        classify_torrent_stall(&t, None)["cause"],
+        "tracker_rejected"
+    );
+    t.client_state = Some("missingFiles".into());
+    assert_eq!(classify_torrent_stall(&t, None)["cause"], "missing_files");
+    let mut t = base_transfer(TransferState::Error);
+    t.backend = TransferBackendKind::Usenet;
+    t.tracker_status = Some("article download error".into());
+    assert_eq!(classify_torrent_stall(&t, None)["cause"], "usenet_error");
+    t.tracker_status = Some("ENOSPC".into());
+    assert_eq!(
+        classify_torrent_stall(&t, None)["cause"],
+        "disk_full_auto_paused"
+    );
+
     // 5. rate_limited
     let mut t = base_transfer(TransferState::Downloading);
     t.download_rate_bps = 950_000;
@@ -4539,6 +4602,19 @@ fn classify_torrent_stall_deterministically_attributes_all_causes() {
         classify_torrent_stall(&t, Some(&zp_detail))["cause"],
         "zero_peers"
     );
+
+    let mut t = base_transfer(TransferState::Downloading);
+    t.client_state = Some("stalledDL".into());
+    let unknown = classify_torrent_stall(&t, None);
+    assert_eq!(unknown["cause"], "stalled");
+    assert_eq!(unknown["evidence"]["connected_peers"], 0);
+    t.num_seeds = Some(0);
+    t.num_leechs = Some(3);
+    let partial = classify_torrent_stall(&t, Some(&zp_detail));
+    assert_eq!(partial["cause"], "stalled");
+    assert_eq!(partial["evidence"]["connected_peers"], 3);
+    t.num_leechs = Some(0);
+    assert_eq!(classify_torrent_stall(&t, None)["cause"], "zero_peers");
 
     // 7. all_peers_choked
     let t = base_transfer(TransferState::Downloading);
@@ -8271,6 +8347,9 @@ async fn w02_axum_router_enforces_scoped_receipts_w04_fence_and_reversible_resto
         async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
             Ok(self.transfers.lock().await.clone())
         }
+        async fn inspect_transfer(&self, hash: &str) -> Result<monarr_core::TransferDetailView> {
+            healthy_seed_detail(self, hash).await
+        }
         async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
             Ok(self
                 .transfers
@@ -8742,6 +8821,9 @@ async fn w02_staging_receipt_recovery_across_restart_parents_and_holds() {
         }
         async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
             Ok(self.transfers.lock().await.clone())
+        }
+        async fn inspect_transfer(&self, hash: &str) -> Result<monarr_core::TransferDetailView> {
+            healthy_seed_detail(self, hash).await
         }
         async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
             Ok(self
@@ -9236,6 +9318,9 @@ async fn w02_w04_scheduled_guardian_and_retention_enforce_live_fence_at_last_rev
             }
             Ok(self.transfers.lock().await.clone())
         }
+        async fn inspect_transfer(&self, hash: &str) -> Result<monarr_core::TransferDetailView> {
+            healthy_seed_detail(self, hash).await
+        }
         async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
             Ok(self
                 .transfers
@@ -9410,11 +9495,11 @@ async fn w02_w04_scheduled_guardian_and_retention_enforce_live_fence_at_last_rev
         }
     }
 
-    let make_unreg_transfer = |hash: &str,
-                               domain: &str,
-                               file_path: &std::path::Path,
-                               bytes: usize,
-                               now: chrono::DateTime<Utc>|
+    let make_prunable_transfer = |hash: &str,
+                                  domain: &str,
+                                  file_path: &std::path::Path,
+                                  bytes: usize,
+                                  now: chrono::DateTime<Utc>|
      -> TransferInfo {
         TransferInfo {
             id: hash.into(),
@@ -9429,13 +9514,13 @@ async fn w02_w04_scheduled_guardian_and_retention_enforce_live_fence_at_last_rev
             downloaded_bytes: bytes as u64,
             save_path: file_path.parent().unwrap().to_path_buf(),
             tracker_domain: Some(domain.into()),
-            tracker_status: Some("Unregistered torrent".into()),
+            tracker_status: None,
             is_private: false,
             ratio: 2.0,
             seed_time_secs: 96 * 3600,
             added_at: now - ChronoDuration::hours(96),
             completed_at: Some(now - ChronoDuration::hours(96)),
-            has_tracker_error: Some(true),
+            has_tracker_error: Some(false),
             has_tracker_warning: Some(false),
             has_other_announce_error: Some(false),
             files: vec![TransferFile {
@@ -9631,7 +9716,7 @@ async fn w02_w04_scheduled_guardian_and_retention_enforce_live_fence_at_last_rev
         let active_keep_file = dl_root.join("active_keep.mkv");
         std::fs::write(&active_keep_file, b"active-keep-bytes").unwrap();
         let mut active_keep_tr =
-            make_unreg_transfer(active_keep_hash, "keep.test", &active_keep_file, 17, now);
+            make_prunable_transfer(active_keep_hash, "keep.test", &active_keep_file, 17, now);
         active_keep_tr.tracker_status = None;
         active_keep_tr.has_tracker_error = Some(false);
         active_keep_tr.tags = vec!["keep".into()];
@@ -9641,9 +9726,33 @@ async fn w02_w04_scheduled_guardian_and_retention_enforce_live_fence_at_last_rev
         let prune_ok_hash = "0000000000000000000000000000000000000001";
         let prune_ok_file = dl_root.join("prune_ok.mkv");
         std::fs::write(&prune_ok_file, b"prune-ok-payload").unwrap();
-        backend.transfers.lock().await.push(make_unreg_transfer(
+        let mut unavailable =
+            make_prunable_transfer(prune_ok_hash, "withdrawn.test", &prune_ok_file, 16, now);
+        unavailable.tracker_status = Some("Unregistered torrent".into());
+        unavailable.has_tracker_error = Some(true);
+        backend.transfers.lock().await.push(unavailable);
+        let held = rt
+            .guardian
+            .prune_with_auth(
+                monarr_core::RemovalApplyAuth::AutomatedPolicy {
+                    scheduler_owner: "guardian_scheduler".into(),
+                    policy_digest: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(held.pruned.is_empty());
+        assert!(held
+            .skipped
+            .iter()
+            .any(|s| s.contains("Tracker confirmation unavailable")));
+        assert!(prune_ok_file.exists());
+        assert!(backend.removed.lock().await.is_empty());
+        backend.transfers.lock().await.pop();
+        backend.transfers.lock().await.push(make_prunable_transfer(
             prune_ok_hash,
-            "unreg-ok.test",
+            "healthy.test",
             &prune_ok_file,
             16,
             now,
@@ -9793,14 +9902,14 @@ async fn w02_w04_scheduled_guardian_and_retention_enforce_live_fence_at_last_rev
         std::fs::write(&prune_b_file, b"prune-b-payload").unwrap();
         {
             let mut list = backend.transfers.lock().await;
-            list.push(make_unreg_transfer(
+            list.push(make_prunable_transfer(
                 prune_a_hash,
                 "unreg-a.test",
                 &prune_a_file,
                 15,
                 now,
             ));
-            list.push(make_unreg_transfer(
+            list.push(make_prunable_transfer(
                 prune_b_hash,
                 "unreg-b.test",
                 &prune_b_file,
@@ -9844,7 +9953,7 @@ async fn w02_w04_scheduled_guardian_and_retention_enforce_live_fence_at_last_rev
         if survivor_hash == prune_a_hash {
             let mut list = backend.transfers.lock().await;
             list.retain(|t| t.info_hash != prune_a_hash);
-            list.push(make_unreg_transfer(
+            list.push(make_prunable_transfer(
                 prune_b_hash,
                 "unreg-b.test",
                 &prune_b_file,
@@ -10200,7 +10309,7 @@ async fn w02_w04_scheduled_guardian_and_retention_enforce_live_fence_at_last_rev
                 }
             }
             if !list.iter().any(|t| t.info_hash == prune_b_hash) {
-                list.push(make_unreg_transfer(
+                list.push(make_prunable_transfer(
                     prune_b_hash,
                     "unreg-b.test",
                     &prune_b_file,
@@ -11139,6 +11248,10 @@ async fn f015_indexer_upsert_and_test_block_monarr_own_web_listener_port() {
         matches!(test_err, MonarrError::Policy(_)),
         "expected Policy error on test_indexer self port, got {test_err:?}"
     );
+    assert!(matches!(
+        rt.test_indexer_for_settings("local-mock").await,
+        Err(MonarrError::Policy(_))
+    ));
 
     let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
 }

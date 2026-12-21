@@ -131,15 +131,6 @@ pub(crate) mod set_kit {
         dom::td_ex(cls, title, kids)
     }
 
-    pub fn td_t_ex(
-        cls: &'static str,
-        _style: &'static str,
-        title: String,
-        text: String,
-    ) -> AnyView {
-        dom::td_t_title(cls, title, text)
-    }
-
     pub fn table_raw(
         headers: &'static [&'static str],
         _max_h: &'static str,

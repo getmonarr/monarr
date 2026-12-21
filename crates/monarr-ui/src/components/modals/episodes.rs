@@ -80,6 +80,10 @@ fn season(n: &Value) -> Option<i64> {
     opt_i_field(n, &["index_number", "season"])
 }
 
+pub(super) fn available(node: &Value, covered: bool) -> bool {
+    node_status_badge(node, covered).1 == "Available" || s_field(node, &["status"]) == "upgradeable"
+}
+
 fn episode_stats(nodes: &[Value], covered: &BTreeSet<&str>, now: f64) -> BTreeMap<i64, Season> {
     let mut by_season = BTreeMap::<i64, Season>::new();
     for n in nodes {
@@ -89,9 +93,9 @@ fn episode_stats(nodes: &[Value], covered: &BTreeSet<&str>, now: f64) -> BTreeMa
         let Some(num) = season(n) else { continue };
         let stats = by_season.entry(num).or_default();
         stats.total += 1;
-        if node_status_badge(n, covered.contains(s_field(n, &["id"]))).1 == "Available" {
+        if available(n, covered.contains(s_field(n, &["id"]))) {
             stats.available += 1;
-        } else if upcoming(n, now) {
+        } else if episode_status(n, false, now).1 == "Upcoming" {
             stats.upcoming += 1;
         }
     }
@@ -230,17 +234,247 @@ pub(super) fn pending_links(data: &Value) -> Option<RwSignal<LinkState>> {
     Some(state)
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct PanelState {
+    query: RwSignal<String>,
+    season: RwSignal<String>,
+    missing: RwSignal<bool>,
+    expanded: RwSignal<Option<String>>,
+    busy: RwSignal<Option<String>>,
+}
+
+impl PanelState {
+    pub(super) fn clear(self) {
+        self.busy.set(None);
+        self.reset_filters();
+    }
+
+    fn reset_filters(self) {
+        self.query.set(String::new());
+        self.season.set(String::new());
+        self.missing.set(false);
+        self.expanded.set(None);
+    }
+
+    fn controls(self, seasons: &BTreeMap<i64, Season>, has_missing: bool) -> AnyView {
+        let mut controls = Vec::new();
+        if seasons.len() > 1 {
+            let mut choices = vec![(String::new(), "All seasons".to_owned())];
+            for &num in seasons
+                .keys()
+                .filter(|&&s| s != 0)
+                .chain(seasons.keys().filter(|&&s| s == 0))
+            {
+                choices.push((
+                    num.to_string(),
+                    if num == 0 {
+                        "Specials".into()
+                    } else {
+                        format!("Season {num}")
+                    },
+                ));
+            }
+            controls.push(dom::select_ex(
+                "",
+                "",
+                "Season",
+                Box::new(move || self.season.get()),
+                Box::new(move |s| self.season.set(s)),
+                Box::new(move || choices.clone()),
+            ));
+        }
+        controls.push(dom::input_aria(
+            "search",
+            "sensitive-text",
+            "Find by title or S01E01",
+            "Find an episode by title or number",
+            self.query,
+            None,
+        ));
+        if has_missing || self.missing.get_untracked() {
+            controls.push(dom::checkbox_row("check-row", "Missing only", self.missing));
+        }
+        dom::el("episode-filters", controls)
+    }
+}
+
+struct EpisodeIndex {
+    row: usize,
+    number: Option<i64>,
+    search: String,
+    missing: bool,
+}
+
+#[derive(Default, PartialEq)]
+struct Matches {
+    rows: BTreeSet<usize>,
+    seasons: BTreeSet<Option<i64>>,
+}
+
+// Keep season context and its full counts even when only some children match.
+fn matching_rows(
+    index: &[EpisodeIndex],
+    query: &str,
+    selected: &str,
+    missing: bool,
+) -> Option<Matches> {
+    let query = query.trim().to_lowercase();
+    let selected = selected.parse::<i64>().ok();
+    if query.is_empty() && selected.is_none() && !missing {
+        return None;
+    }
+    let mut matches = Matches::default();
+    for ep in index {
+        if (!missing || ep.missing)
+            && (selected.is_none() || selected == ep.number)
+            && ep.search.contains(&query)
+        {
+            matches.rows.insert(ep.row);
+            matches.seasons.insert(ep.number);
+        }
+    }
+    Some(matches)
+}
+
+fn episode_status(node: &Value, covered: bool, now: f64) -> (&'static str, &'static str) {
+    let badge = node_status_badge(node, covered);
+    if matches!(badge.1, "Missing" | "Unmonitored" | "Unknown") && upcoming(node, now) {
+        ("info", "Upcoming")
+    } else {
+        badge
+    }
+}
+
+fn monitor_button(
+    app: AppState,
+    item: &Value,
+    n: &Value,
+    busy: RwSignal<Option<String>>,
+    label: &str,
+) -> Option<AnyView> {
+    let kind = s_field(n, &["node_kind"]);
+    let node = s_field(n, &["id"]);
+    if !is_node_monitor_eligible(kind, node) {
+        return None;
+    }
+    let monitored = n.get("monitored").and_then(Value::as_bool)?;
+    let group = matches!(kind, "season" | "special");
+    let action = if monitored { "Unmonitor" } else { "Monitor" };
+    let aria = if group {
+        Some(format!("Monitor {label}"))
+    } else {
+        (kind == "episode").then(|| format!("{action} {label}"))
+    };
+    let pressed = group.then(|| monitored.to_string());
+    let caption = if group {
+        let icon = if monitored {
+            IconKind::Eye
+        } else {
+            IconKind::EyeOff
+        };
+        vec![
+            dom::icon(icon, 16),
+            dom::text(if monitored { "Monitored" } else { "Monitor" }),
+        ]
+        .into_any()
+    } else {
+        dom::text(action)
+    };
+    let path = format!(
+        "/api/v1/library/{}/nodes/{}",
+        url_encode(s_field(item, &["id"])),
+        url_encode(node)
+    );
+    let node = node.to_owned();
+    let toggle = move |_| {
+        if busy.get_untracked().is_some() {
+            return;
+        }
+        busy.set(Some(node.clone()));
+        let pending = node.clone();
+        spawn_req_res(
+            "PATCH",
+            path.clone(),
+            Some(json!({"monitored":!monitored})),
+            Box::new(move |res| {
+                if busy.try_get_untracked().flatten().as_ref() == Some(&pending) {
+                    busy.set(None);
+                }
+                match res {
+                    Ok(_) => {
+                        app.toast(
+                            "ok",
+                            if monitored {
+                                "Monitoring off"
+                            } else {
+                                "Monitoring on"
+                            },
+                        );
+                        app.trigger_refresh();
+                    }
+                    Err(e) => app.toast("danger", e.to_string()),
+                }
+            }),
+        );
+    };
+    Some(
+        view! {
+            <button type="button" class="btn xs" aria-label=aria aria-pressed=pressed
+                disabled=move || busy.get().is_some() on:click=toggle>{caption}</button>
+        }
+        .into_any(),
+    )
+}
+
+fn file_actions(
+    app: AppState,
+    file: &Value,
+    links: Option<RwSignal<LinkState>>,
+    actions: &mut Vec<AnyView>,
+) {
+    if let Some(state) = links {
+        let original = file.clone();
+        actions.push(dom::dyn_v(move || {
+            let mut buttons = Vec::new();
+            state.with(|status| {
+                if let LinkState::Ready(files) = status {
+                    if let Some(updated) = files.get(s_field(&original, &["media_file_id"])) {
+                        if ["path", "dev", "ino", "size_bytes", "node_ids"]
+                            .iter()
+                            .all(|key| updated.get(*key) == original.get(*key))
+                        {
+                            link_buttons(app, updated, &mut buttons);
+                        }
+                    }
+                }
+            });
+            buttons.into_any()
+        }));
+    } else {
+        link_buttons(app, file, actions);
+    }
+}
+
+pub(super) struct List {
+    pub(super) panel: PanelState,
+    pub(super) can_play: bool,
+    pub(super) links: Option<RwSignal<LinkState>>,
+}
+
 pub(super) fn entries(
     app: AppState,
     item: &Value,
     nodes: &[Value],
     files: &[Value],
     covered: &[String],
-    node_mon_busy: RwSignal<Option<String>>,
-    links: Option<RwSignal<LinkState>>,
+    List {
+        panel,
+        can_play,
+        links,
+    }: List,
 ) -> AnyView {
-    let tv = matches!(s_field(item, &["kind"]), "tv" | "series" | "show" | "shows");
     let item_kind = s_field(item, &["kind"]);
+    let tv = video_kind(item_kind) == Some("tv");
     let now = js_sys::Date::now();
     let covered: BTreeSet<&str> = covered.iter().map(String::as_str).collect();
     let stats = episode_stats(nodes, &covered, now);
@@ -270,91 +504,180 @@ pub(super) fn entries(
     }
     let item_sv = StoredValue::new(item.clone());
     let nodes_sv = StoredValue::new(nodes.to_vec());
-    let rows=sequence.into_iter().map(|n|{
-        let nkind=s_field(n,&["node_kind"]);
-        let nid=s_field(n,&["id"]);
-        let group=tv && matches!(nkind,"season"|"special") && opt_i_field(n,&["secondary_index"]).is_none();
-        let ep=tv && nkind=="episode";
-        let label=if group && season(n)==Some(0) {"Specials".to_owned()} else {format_node_label(item_kind,n)};
-        let mut actions=Vec::new();
-        let mon=n.get("monitored").and_then(Value::as_bool);
-        if is_node_monitor_eligible(nkind,nid) {
-            if let Some(monitored)=mon {
-                let id=s_field(item,&["id"]).to_string();
-                let node=nid.to_owned();
-                actions.push(k::btn_dis(
-                    if monitored {"btn xs"} else {"btn xs primary"},
-                    if monitored {"Unmonitor"} else {"Monitor"},
-                    Box::new(move||node_mon_busy.get().is_some()),"",
-                    Box::new(move||{
-                        node_mon_busy.set(Some(node.clone()));
-                        spawn_req_res("PATCH",format!("/api/v1/library/{}/nodes/{}",url_encode(&id),url_encode(&node)),
-                        Some(json!({"monitored":!monitored})), Box::new(move|res|{
-                            let _=node_mon_busy.try_set(None);
-                            match res {
-                                Ok(_)=>{app.toast("ok",if monitored {"Monitoring off"}else{"Monitoring on"});app.trigger_refresh();},
-                                Err(e)=>app.toast("danger",e.to_string()),
-                            }
-                        }));
-                    }),
-                ));
-            }
-        }
+    let mut index = Vec::new();
+    let mut rows = Vec::new();
+    let mut controls = Vec::new();
+    let matching = StoredValue::new(Vec::new());
+    let visible = Memo::new(move |_| {
+        let query = panel.query.get();
+        let selected = panel.season.get();
+        let missing = panel.missing.get();
+        matching.with_value(|idx| matching_rows(idx, &query, &selected, missing))
+    });
+    for (row, n) in sequence.into_iter().enumerate() {
+        let nkind = s_field(n, &["node_kind"]);
+        let nid = s_field(n, &["id"]);
+        let number = season(n);
+        let group = tv
+            && matches!(nkind, "season" | "special")
+            && opt_i_field(n, &["secondary_index"]).is_none();
+        let ep = tv && nkind == "episode";
+        let label = if group && number == Some(0) {
+            "Specials".to_owned()
+        } else {
+            format_node_label(item_kind, n)
+        };
+        let mon = n.get("monitored").and_then(Value::as_bool);
+        let monitoring = match mon {
+            Some(true) => "Monitored",
+            Some(false) => "Unmonitored",
+            None => "",
+        };
+        let mut actions: Vec<_> = monitor_button(app, item, n, panel.busy, &label)
+            .into_iter()
+            .collect();
+        let file = if ep && !nid.is_empty() {
+            by_node.get(nid).copied().flatten()
+        } else {
+            None
+        };
+        let playable = file.filter(|f| !s_field(f, &["media_file_id"]).is_empty() && can_play);
+        let mut quick = sk::empty();
         if !nid.is_empty() {
-            let node=n.clone();
-            actions.push(k::btn("btn xs","Search",Box::new(move||{
-                let search=item_sv.with_value(|item|nodes_sv.with_value(|nodes|episode_search_target(item,&node,nodes)));
-                app.isearch_target.set(Some(search));
-            })));
-        }
-        let mut name=Vec::new();
-        let title=s_field(n,&["title"]).trim();
-        if !group && !title.is_empty() {name.push(sk::sensitive(title.to_owned()));}
-        if ep && !nid.is_empty() {
-            if let Some(Some(file))=by_node.get(nid) {
-                name.push(verification::file_badge(file));
-                if let Some(state) = links {
-                    let original = (*file).clone();
-                    actions.push(dom::dyn_v(move || {
-                        let mut buttons = Vec::new();
-                        state.with(|status| {
-                            if let LinkState::Ready(files) = status {
-                                if let Some(updated) = files.get(s_field(&original, &["media_file_id"])) {
-                                    if ["path", "dev", "ino", "size_bytes", "node_ids"].iter()
-                                        .all(|key| updated.get(*key) == original.get(*key)) {
-                                        link_buttons(app, updated, &mut buttons);
-                                    }
-                                }
-                            }
-                        });
-                        buttons.into_any()
-                    }));
+            let node = n.clone();
+            let search = move || {
+                let target = item_sv.with_value(|item| {
+                    nodes_sv.with_value(|nodes| episode_search_target(item, &node, nodes))
+                });
+                app.isearch_target.set(Some(target));
+            };
+            if group || (ep && playable.is_none()) {
+                let hint = format!("Search for {label}");
+                let button = dom::btn_kids(
+                    "btn ghost episode-search",
+                    hint.clone(),
+                    hint,
+                    Box::new(search),
+                    vec![dom::icon(IconKind::Search, 17)],
+                );
+                if group {
+                    actions.push(button);
                 } else {
-                    link_buttons(app, file, &mut actions);
+                    quick = button;
                 }
+            } else if ep {
+                actions.push(dom::btn_aria(
+                    "btn xs",
+                    "Search".into(),
+                    format!("Search for {label}"),
+                    String::new(),
+                    false,
+                    search,
+                ));
+            } else {
+                actions.push(dom::btn("btn xs", "Search", search));
             }
         }
-        let date=s_field(n,&["air_or_release_at","air_date","release_date"]);
-        let (tone,status)=node_status_badge(n,covered.contains(nid));
-        let status=if group {
-            let season=season(n).and_then(|s|stats.get(&s));
-            let complete=season.is_some_and(|s|s.total>0&&s.available==s.total);
-            dom::status_badge(if complete {"ok"}else{"info"},season.map(Season::summary).unwrap_or_else(||"No episode information".into()))
-        } else if status!="Available" && upcoming(n,now){
-            dom::status_badge("info","Upcoming".into())
-        }else{dom::status_badge(tone,status.into())};
-        let monitoring=match mon {Some(true)=>"Monitored", Some(false)=>"Unmonitored",None=>""};
-        view!{
-            <div class:season-heading=group class="item-entry" role="listitem">
-                <div class="item-entry-label"><strong>{label}</strong>
-                    <div class="flex wrap">{name}</div>
-                    <span class="field-hint">{date.get(..10).unwrap_or(date).to_owned()}</span>
+        let title = s_field(n, &["title"]).trim();
+        let date = s_field(n, &["air_or_release_at", "air_date", "release_date"]);
+        let date = date.get(..10).unwrap_or(date).to_owned();
+        let (tone, status) = episode_status(n, covered.contains(nid), now);
+        if ep {
+            index.push(EpisodeIndex {
+                row,
+                number,
+                search: format!("{label} {title}").to_lowercase(),
+                missing: status == "Missing",
+            });
+            let mut meta = Vec::new();
+            if !date.is_empty() {
+                meta.push(date);
+            }
+            let mut more = Vec::new();
+            if let Some(file) = file {
+                let quality = s_field(file, &["quality_label"]);
+                if !quality.is_empty() {
+                    meta.push(quality.to_owned());
+                }
+                more.push(title_info::file_summary(file));
+                file_actions(app, file, links, &mut actions);
+            }
+            if let Some(file) = playable {
+                quick = title_info::play_file(file, format!("Play {label}"));
+            }
+            if mon == Some(false) && status != "Unmonitored" {
+                meta.push(monitoring.to_string());
+            }
+            more.push(dom::el("flex wrap", actions));
+            let key = if nid.is_empty() {
+                format!("row-{row}")
+            } else {
+                nid.to_string()
+            };
+            let current = key.clone();
+            let expanded =
+                Memo::new(move |_| panel.expanded.with(|id| id.as_ref() == Some(&current)));
+            let toggle = move |_| {
+                panel
+                    .expanded
+                    .set((!expanded.get_untracked()).then(|| key.clone()));
+            };
+            let title = if title.is_empty() {
+                label.clone()
+            } else {
+                title.to_owned()
+            };
+            rows.push(view!{
+                <div class="episode-row" role="listitem" hidden=move || visible.with(|set|set.as_ref().is_some_and(|s|!s.rows.contains(&row)))>
+                    <button class="episode-summary" type="button" aria-expanded=move || expanded.get().to_string() on:click=toggle>
+                        {dom::icon(IconKind::ChevronRight,16)}
+                        <span class="episode-code mono">{label}</span>
+                        <span class="episode-info">
+                            <strong class="sensitive-text">{title}</strong>
+                            <span class="episode-meta">{meta.join(" · ")}{file.map(verification::file_badge)}</span>
+                        </span>
+                        {dom::status_badge(tone,status.into())}
+                    </button>
+                    {quick}
+                    <div class="episode-more" hidden=move || !expanded.get()>{more}</div>
                 </div>
-                <div class="item-entry-status">{status}<span class="field-hint">{monitoring}</span></div>
-                <div class="flex wrap item-entry-actions">{actions}</div>
-            </div>
+            }.into_any());
+        } else if group {
+            let stats = number.and_then(|s| stats.get(&s));
+            let counts = stats
+                .map(Season::summary)
+                .unwrap_or_else(|| "No episode information".into());
+            rows.push(view!{
+                <div class="season-heading" role="listitem" hidden=move || visible.with(|set|set.as_ref().is_some_and(|s| !s.seasons.contains(&number)))>
+                    <div class="season-name"><h3>{label}</h3><span>{counts}</span></div>
+                    <div class="flex wrap">{actions}</div>
+                </div>
+            }.into_any());
+        } else {
+            let name = (!title.is_empty()).then(|| sk::sensitive(title.to_owned()));
+            rows.push(view!{
+                <div class="item-entry" role="listitem" hidden=move || visible.with(Option::is_some)>
+                    <div class="item-entry-label"><strong>{label}</strong>{name}
+                        <span class="field-hint">{date}</span>
+                    </div>
+                    <div class="item-entry-status">{dom::status_badge(tone,status.into())}<span class="field-hint">{monitoring}</span></div>
+                    <div class="flex wrap item-entry-actions">{actions}</div>
+                </div>
+            }.into_any());
         }
-    }).collect::<Vec<_>>();
+    }
+    if !index.is_empty() {
+        if panel.season.with_untracked(|s| {
+            !s.is_empty()
+                && !s
+                    .parse::<i64>()
+                    .is_ok_and(|num| stats.len() > 1 && stats.contains_key(&num))
+        }) {
+            panel.season.set(String::new());
+        }
+        controls.push(panel.controls(&stats, index.iter().any(|ep| ep.missing)));
+    }
+    matching.set_value(index);
     let status = links.map(|state| dom::dyn_v(move || state.with(|status| match status {
         LinkState::Looking => view!{<span role="status" class="field-hint">"Checking for matching torrents…"</span>}.into_any(),
         LinkState::Retry => dom::btn("btn sm", "Retry torrent lookup", move || {
@@ -362,7 +685,26 @@ pub(super) fn entries(
         }),
         LinkState::Ready(_) => sk::empty(),
     })));
-    view! {{status}<div role="list" class="item-entries">{rows}</div>}.into_any()
+    let empty = dom::show_if(
+        move || visible.with(|set| set.as_ref().is_some_and(|m| m.rows.is_empty())),
+        move || {
+            dom::el(
+                "flex wrap",
+                vec![
+                    div_role(
+                        "field-hint",
+                        "status",
+                        vec![dom::text("No episodes match these filters.")],
+                    ),
+                    dom::btn("btn sm", "Clear filters", move || panel.reset_filters()),
+                ],
+            )
+        },
+    );
+    if !rows.is_empty() {
+        controls.push(div_role("item-entries", "list", rows));
+    }
+    view! {{status}{controls}{empty}}.into_any()
 }
 
 #[cfg(test)]
@@ -378,12 +720,53 @@ mod tests {
         nodes.push(json!({"node_kind":"episode","index_number":0,"monitored":false}));
         nodes
             .push(json!({"node_kind":"episode","id":"covered","index_number":2,"status":"wanted"}));
+        nodes.push(json!({"node_kind":"episode","index_number":3,"status":"upgradeable","monitored":false}));
         let counts = episode_stats(&nodes, &BTreeSet::from(["covered"]), 0.);
+        assert_eq!(counts[&3].summary(), "1 of 1 available");
+        let (label, progress) = title_availability(&Value::Null, &nodes, 0);
+        assert_eq!(label, "131 of 133 episodes available");
+        assert_eq!(progress, Some((131, 133)));
         assert_eq!(counts[&1].summary(), "130 of 130 available");
         assert_eq!(counts[&0].summary(), "0 of 1 available");
         assert_eq!(counts[&2].summary(), "1 of 1 available");
         assert_eq!(Season::default().summary(), "No episode information");
     }
+    #[test]
+    fn filtered_episodes_preserve_only_matching_seasons() {
+        let index = [
+            EpisodeIndex {
+                row: 0,
+                number: Some(1),
+                search: "s01e01 pilot".into(),
+                missing: false,
+            },
+            EpisodeIndex {
+                row: 2,
+                number: Some(2),
+                search: "s02e01 the crossing".into(),
+                missing: true,
+            },
+            EpisodeIndex {
+                row: 4,
+                number: Some(0),
+                search: "s00e01 extra".into(),
+                missing: true,
+            },
+        ];
+        assert!(matching_rows(&index, " ", "", false).is_none());
+        let hits = matching_rows(&index, " E01 ", "2", true).unwrap();
+        assert_eq!(hits.rows, BTreeSet::from([2]));
+        assert_eq!(hits.seasons, BTreeSet::from([Some(2)]));
+        assert!(matching_rows(&index, "Pilot", "", true)
+            .unwrap()
+            .rows
+            .is_empty());
+        assert_eq!(
+            matching_rows(&index, "EXTRA", "0", false).unwrap().rows,
+            BTreeSet::from([4])
+        );
+    }
+
     #[test]
     fn catalog_links_use_scheme_and_deduplicate() {
         let ids = provider_ids(&[

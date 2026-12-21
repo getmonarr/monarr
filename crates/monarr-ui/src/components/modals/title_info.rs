@@ -40,8 +40,7 @@ fn facts(item: &Value, detail: &Value) -> String {
     if let Some(rating) = text("certification") {
         parts.push(rating.to_owned());
     }
-    let kind = s_field(item, &["kind"]);
-    if matches!(kind, "movie" | "tv") {
+    if let Some(kind) = video_kind(s_field(item, &["kind"])) {
         let mins = sources
             .iter()
             .map(|v| i_field(v, &["runtime", "runtime_mins", "runtime_minutes"]))
@@ -165,10 +164,7 @@ pub(super) fn panel(
     let mut links = Vec::new();
     let local = item.with_value(synopsis);
     let lookup = item.with_value(|item| {
-        let kind = s_field(item, &["kind"]);
-        if !matches!(kind, "movie" | "tv") {
-            return None;
-        }
+        let kind = video_kind(s_field(item, &["kind"]))?;
         let (tmdb, imdb) = video_ids(item, ids);
         if let Some(id) = imdb {
             links.push(dom::ext_link(
@@ -200,7 +196,24 @@ pub(super) fn panel(
             rows.push(dom::p_t("item-facts sensitive-text", facts));
         }
         if !text.is_empty() {
-            rows.push(dom::p_t("item-synopsis sensitive-text", text));
+            // Keep unusually long catalog descriptions from burying the episode list.
+            if let Some((end, _)) = text.char_indices().nth(260) {
+                let excerpt = text[..end]
+                    .rsplit_once(' ')
+                    .map_or(&text[..end], |(part, _)| part);
+                rows.push(view! {
+                    <details class="item-story">
+                        <summary>
+                            <span class="item-synopsis sensitive-text">{format!("{excerpt}… ")}</span>
+                            <span class="story-more">"Full synopsis"</span>
+                            <span class="story-less">"Hide full synopsis"</span>
+                        </summary>
+                        <p class="item-synopsis sensitive-text">{text}</p>
+                    </details>
+                }.into_any());
+            } else {
+                rows.push(dom::p_t("item-synopsis sensitive-text", text));
+            }
         } else {
             let hint = if pending {
                 "Loading synopsis…"
@@ -213,9 +226,78 @@ pub(super) fn panel(
     });
     let mut content = vec![description];
     if !links.is_empty() {
-        content.push(dom::el("flex wrap", links));
+        content.push(dom::el("item-links", links));
     }
-    dom::el("item-info", content)
+    let info = dom::el("item-info", content);
+    if !item.with_value(|v| video_kind(s_field(v, &["kind"])) == Some("tv")) {
+        return info;
+    }
+    let open = dom::sig_bool(false);
+    view! {
+        <button class="series-about" type="button" aria-expanded=move || open.get().to_string()
+            on:click=move |_| open.update(|v| *v = !*v)>
+            {dom::icon(IconKind::Info,17)} "About this series"
+            {dom::icon(IconKind::ChevronRight,16)}
+        </button>
+        {info}
+    }
+    .into_any()
+}
+
+pub(super) fn file_summary(file: &Value) -> AnyView {
+    let path = s_field(file, &["path", "relative_path"]);
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    let mut meta = Vec::new();
+    let quality = s_field(file, &["quality_label"]);
+    if !quality.is_empty() {
+        meta.push(quality.to_owned());
+    }
+    let bytes = i_field(file, &["size_bytes", "size"]);
+    if bytes > 0 {
+        meta.push(fmt_bytes(bytes as u64));
+    }
+    dom::el(
+        "item-file-info",
+        vec![
+            dom::strong_cls("sensitive-text", name.into()),
+            dom::el(
+                "flex wrap",
+                vec![
+                    dom::span_t("field-hint", meta.join(" · ")),
+                    verification::file_badge(file),
+                ],
+            ),
+        ],
+    )
+}
+
+// Use the player’s file mode only for an exact local match. A title-level
+// play action could accidentally open a different episode or edition.
+pub(super) fn play_file(file: &Value, label: String) -> AnyView {
+    let id = s_field(file, &["media_file_id"]).to_owned();
+    view! {
+        <button type="button" class="btn sm item-play" aria-label=label data-play="" data-file=id>
+            {dom::icon(IconKind::Play,14)} "Play"
+        </button>
+    }
+    .into_any()
+}
+
+pub(super) fn movie_files(can_play: bool, files: &[Value], inspect: Option<AnyView>) -> AnyView {
+    if files.is_empty() {
+        return sk::empty();
+    }
+    let mut heading = vec![dom::h3_t("", "Local files".into())];
+    heading.extend(inspect);
+    let mut rows = vec![dom::el("movie-files-head", heading)];
+    for (idx, file) in files.iter().enumerate() {
+        let mut row = vec![file_summary(file)];
+        if can_play && !s_field(file, &["media_file_id"]).is_empty() {
+            row.push(play_file(file, format!("Play file {}", idx + 1)));
+        }
+        rows.push(dom::el("item-file", row));
+    }
+    dom::section("movie-files", rows)
 }
 
 #[cfg(test)]

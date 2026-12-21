@@ -2201,7 +2201,7 @@
 /* Credentials stay aligned across services. Long instance IDs wrap in full. */
 .vault-page {
   --service-col: minmax(10rem, 18%);
-  --fields: minmax(0, 1fr) 10.5rem minmax(0, 1.1fr) 11.5rem;
+  --fields: minmax(0, 1fr) 10.5rem minmax(0, 1.1fr) 14.5rem;
   max-width: 1450px;
   padding-bottom: 3rem;
   container-type: inline-size;
@@ -2260,7 +2260,7 @@
 .vault-plan a { color: var(--accent-fg); }
 .vault-state { padding-inline: .4rem; }
 .vault-actions { justify-content: flex-end; flex-wrap: wrap; padding-left: 0; }
-.vault-actions .btn { min-height: 2.15rem; }
+.vault-actions .btn { min-height: 2.15rem; white-space: normal; }
 .vault-edit { min-width: 5rem; color: var(--accent-fg); background: transparent; }
 .vault-empty { flex-direction: column; padding: 3rem; }
 @container (max-width: 68rem) {

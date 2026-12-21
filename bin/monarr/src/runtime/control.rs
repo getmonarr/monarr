@@ -285,7 +285,7 @@ impl MonarrRuntime {
         let Some(action_val) = req.get("action").cloned() else {
             return Ok(());
         };
-        let Ok(monarr_core::QbitBatchTransferAction::Remove { .. }) =
+        let Ok(monarr_core::QbitBatchTransferAction::Remove { delete_policy }) =
             serde_json::from_value::<monarr_core::QbitBatchTransferAction>(action_val)
         else {
             return Ok(());
@@ -321,7 +321,7 @@ impl MonarrRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let check = self.check_remove_targets(&hashes, instance_id, dry_run);
+        let check = self.check_remove_targets(&hashes, instance_id, dry_run, delete_policy);
         if !dry_run {
             return check.await;
         }
@@ -341,6 +341,7 @@ impl MonarrRuntime {
         hashes: &[String],
         instance_id: Option<&str>,
         dry_run: bool,
+        _delete_policy: monarr_core::DeletePolicy,
     ) -> Result<()> {
         // This scope can veto, never approve. Drop the reader before
         // remove_attempts_reviewed takes publication and repeats visibility.
@@ -383,7 +384,11 @@ impl MonarrRuntime {
         // the reason for a veto. A listing can never authorize a removal.
         #[cfg(feature = "guardian")]
         if dry_run && self.gate(ModuleId::Guardian).is_ok() {
-            use monarr_guardian::share_limits::{removal_preflight, RemovalPreflight};
+            use monarr_guardian::share_limits::{removal_preflight_for_request, RemovalPreflight};
+            // A missing instance is safe only if the inventory resolves to
+            // exactly one owner, checked here and again under publication.
+            let single_detach =
+                _delete_policy == monarr_core::DeletePolicy::TorrentOnly && hashes.len() == 1;
             let cfg = self.guardian.config();
             let rules = self.guardian.store().load_rule_set().await?;
             let now = Utc::now();
@@ -393,7 +398,8 @@ impl MonarrRuntime {
                         "ambiguous transfer, specify a unique instance_id".into(),
                     ));
                 };
-                let mut check = removal_preflight(row, &cfg, &rules, now, false);
+                let mut check =
+                    removal_preflight_for_request(row, &cfg, &rules, now, false, single_detach);
                 if matches!(check, RemovalPreflight::NeedsFileCount) {
                     let owner = self
                         .transfers
@@ -411,7 +417,14 @@ impl MonarrRuntime {
                             "Could not verify the transfer's file list. Reopen the preview.".into(),
                         ));
                     }
-                    check = removal_preflight(&detail, &cfg, &rules, now, true);
+                    check = removal_preflight_for_request(
+                        &detail,
+                        &cfg,
+                        &rules,
+                        now,
+                        true,
+                        single_detach,
+                    );
                 }
                 if let RemovalPreflight::Blocked(reason) = check {
                     // Imports can refresh file bindings during client I/O.
@@ -554,6 +567,20 @@ impl MonarrRuntime {
     }
 }
 
+#[cfg(feature = "indexers")]
+impl MonarrRuntime {
+    async fn preflight_indexer_test(&self, id: &str) -> Result<()> {
+        self.gate(ModuleId::Indexers)?;
+        self.ensure_mutations_allowed("test_indexer").await?;
+        if let Some(row) = self.db.get_native_indexer(id).await? {
+            self.validate_indexer_target_url(&row.url, id).await?;
+        } else if let Some(snap) = self.indexers.runtime_indexer_snapshot(id).await {
+            self.validate_indexer_target_url(&snap.cfg.url, id).await?;
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl ControlPlane for MonarrRuntime {
     async fn status_json(&self) -> Result<Value> {
@@ -638,14 +665,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "indexers")]
     async fn test_indexer(&self, id: &str) -> Result<String> {
-        self.gate(ModuleId::Indexers)?;
-        self.ensure_mutations_allowed("test_indexer").await?;
-        if let Some(row) = self.db.get_native_indexer(id).await? {
-            self.validate_indexer_target_url(&row.url, id).await?;
-        } else if let Some(snap) = self.indexers.runtime_indexer_snapshot(id).await {
-            self.validate_indexer_target_url(&snap.cfg.url, id).await?;
-        }
+        self.preflight_indexer_test(id).await?;
         self.indexers.test_indexer(id).await
+    }
+
+    #[cfg(feature = "indexers")]
+    async fn test_indexer_for_settings(&self, id: &str) -> Result<String> {
+        self.preflight_indexer_test(id).await?;
+        self.indexers.test_indexer_for_settings(id).await
     }
 
     #[cfg(feature = "indexers")]
@@ -656,13 +683,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "indexers")]
     async fn test_indexer_if_current(&self, id: &str, revision: &str) -> Result<()> {
-        self.gate(ModuleId::Indexers)?;
-        self.ensure_mutations_allowed("test_indexer").await?;
-        if let Some(row) = self.db.get_native_indexer(id).await? {
-            self.validate_indexer_target_url(&row.url, id).await?;
-        } else if let Some(snap) = self.indexers.runtime_indexer_snapshot(id).await {
-            self.validate_indexer_target_url(&snap.cfg.url, id).await?;
-        }
+        self.preflight_indexer_test(id).await?;
         self.indexers.test_indexer_if_current(id, revision).await
     }
 
@@ -1202,6 +1223,16 @@ impl ControlPlane for MonarrRuntime {
     ))]
     async fn migrate_transfers(&self, req: Value) -> Result<Value> {
         self.cp_migrate_transfers(req).await
+    }
+
+    #[cfg(feature = "media-library")]
+    async fn library_quality(&self) -> Result<Value> {
+        self.video_quality_summary().await
+    }
+
+    #[cfg(all(feature = "media-library", feature = "guardian"))]
+    async fn library_storage(&self, principal: &str, request: Option<Value>) -> Result<Value> {
+        self.video_storage_report(principal, request).await
     }
 
     #[cfg(feature = "media-library")]

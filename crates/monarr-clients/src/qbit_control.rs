@@ -7,14 +7,14 @@ use futures::stream::{self, StreamExt};
 use monarr_core::config::QbittorrentConfig;
 use monarr_core::{
     is_valid_qbit_api_key, is_valid_share_limit_action, is_valid_share_limits_mode,
-    validate_safe_qbit_preferences_json, DeletePolicy, GlobalSpeedLimits, MonarrError,
-    QbitBatchTransferAction, QbitCapabilities, QbitCategory, QbitCategoryOptions,
-    QbitDiagnosticIssue, QbitInstanceDiagnosis, QbitInstanceSnapshot, QbitLogEntry,
-    QbitNetworkInterface, QbitPathVerifyItem, QbitPathVerifyReport, QbitPeerLogEntry,
-    QbitProcessInfo, QbitQueuePriorityAction, QbitSafePreferences, QbitSpeedLimitsV2,
-    QbitSyncStateKind, QbitTestResult, QbitTorrentCreatorRequest, QbitVpnHealth, QbitVpnStatus,
-    Result, SecretString, TorrentPeerBatch, TransferBackend, TransferBackendKind,
-    TransferDetailView, TransferFile, TransferFilePriority, TransferTuningPatch,
+    validate_safe_qbit_preferences_json, GlobalSpeedLimits, MonarrError, QbitBatchTransferAction,
+    QbitCapabilities, QbitCategory, QbitCategoryOptions, QbitDiagnosticIssue,
+    QbitInstanceDiagnosis, QbitInstanceSnapshot, QbitLogEntry, QbitNetworkInterface,
+    QbitPathVerifyItem, QbitPathVerifyReport, QbitPeerLogEntry, QbitProcessInfo,
+    QbitQueuePriorityAction, QbitSafePreferences, QbitSpeedLimitsV2, QbitSyncStateKind,
+    QbitTestResult, QbitTorrentCreatorRequest, QbitVpnHealth, QbitVpnStatus, Result, SecretString,
+    TorrentPeerBatch, TransferBackend, TransferBackendKind, TransferDetailView, TransferFile,
+    TransferFilePriority, TransferInfo, TransferState, TransferTuningPatch,
 };
 use monarr_metainfo::metainfo::TorrentMetainfo;
 use monarr_storage::StorageEngine;
@@ -76,6 +76,56 @@ struct QbitPropertiesJson {
     infohash_v1: String,
     #[serde(default)]
     infohash_v2: String,
+}
+
+// Authorization evidence must not inherit the display DTOs' zero defaults.
+// Both /info and /properties must describe the same private, metadata-complete
+// torrent, including its v1/v2 identity and piece count.
+#[derive(Deserialize, PartialEq)]
+struct UnstartedMetadata {
+    hash: String,
+    infohash_v1: String,
+    infohash_v2: String,
+    private: bool,
+    has_metadata: bool,
+    total_size: u64,
+    pieces_num: u64,
+    pieces_have: u64,
+    progress: f64,
+    total_wasted: u64,
+    seeding_time: u64,
+}
+
+#[derive(Deserialize)]
+struct UnstartedListing {
+    #[serde(flatten)]
+    metadata: UnstartedMetadata,
+    added_on: i64,
+    completion_on: i64,
+    completed: u64,
+    downloaded: u64,
+    uploaded: u64,
+    downloaded_session: u64,
+    uploaded_session: u64,
+    dlspeed: u64,
+    upspeed: u64,
+    ratio: f64,
+    category: String,
+    tags: String,
+    tracker: String,
+}
+
+#[derive(Deserialize)]
+struct UnstartedProperties {
+    #[serde(flatten)]
+    metadata: UnstartedMetadata,
+    addition_date: i64,
+    completion_date: i64,
+    is_private: bool,
+    total_downloaded: u64,
+    total_uploaded: u64,
+    total_downloaded_session: u64,
+    total_uploaded_session: u64,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -884,6 +934,132 @@ impl QbittorrentBackend {
         }
         let flag_item = flags.into_iter().next().unwrap_or_default();
         Ok((infos.remove(0), flag_item))
+    }
+
+    fn unstarted_candidate(&self, row: &TransferInfo) -> bool {
+        let hash = &row.info_hash;
+        row.backend == TransferBackendKind::Qbittorrent
+            && row.instance_id == self.instance_id()
+            && row.id == *hash
+            && matches!(hash.len(), 40 | 64)
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && row.state == TransferState::Paused
+            && row.client_state.as_deref() == Some("stoppedDL")
+            && row.force_start == Some(false)
+            && row.has_metadata == Some(true)
+            && row.is_private
+            && row.tracker_domain.as_ref().is_some_and(|s| !s.is_empty())
+            && row.added_at.timestamp() > 0
+            && row.completed_at.is_none()
+            && row.total_bytes > 0
+            && row.amount_left == Some(row.total_bytes)
+            && row.downloaded_bytes == 0
+            && row.uploaded_bytes == 0
+            && row.download_rate_bps == 0
+            && row.upload_rate_bps == 0
+            && row.progress == 0.0
+            && row.ratio == 0.0
+            && row.time_active_secs == Some(0)
+            && row.seed_time_secs == 0
+            && row.total_wasted == Some(0)
+            && row.pieces_have == Some(0)
+            && row.pieces_num.is_some_and(|count| count > 0)
+    }
+
+    pub(crate) async fn confirmed_never_started_impl(
+        &self,
+        expected: &TransferInfo,
+    ) -> Result<bool> {
+        if !self.unstarted_candidate(expected) || expected.files.is_empty() {
+            return Ok(false);
+        }
+
+        self.ensure_auth().await?;
+        let hash = &expected.info_hash;
+        let properties = format!("/api/v2/torrents/properties?hash={hash}");
+        let files = format!("/api/v2/torrents/files?hash={hash}");
+        let pieces = format!("/api/v2/torrents/pieceStates?hash={hash}");
+        let (properties, files, pieces) = tokio::try_join!(
+            self.get_json_or_text_with_retry(&properties),
+            self.get_json_or_text_with_retry(&files),
+            self.get_json_or_text_with_retry(&pieces),
+        )?;
+        // Read state and generation last, after all independent detail requests.
+        let listing = self
+            .get_json_or_text_with_retry(&format!("/api/v2/torrents/info?hashes={hash}"))
+            .await?;
+        let (Ok([raw]), Ok([info]), Ok(props), Ok(states), Ok(files)) = (
+            serde_json::from_str::<[QbitTorrentJson; 1]>(&listing),
+            serde_json::from_str::<[UnstartedListing; 1]>(&listing),
+            serde_json::from_str::<UnstartedProperties>(&properties),
+            serde_json::from_str::<Vec<u8>>(&pieces),
+            Self::tag_inventory_files(&files, &expected.save_path),
+        ) else {
+            return Ok(false);
+        };
+
+        let meta = &info.metadata;
+        if props.metadata != *meta
+            || !props.is_private
+            || !meta.private
+            || !meta.has_metadata
+            || !meta.infohash_v1.eq_ignore_ascii_case(hash)
+            || meta.total_size != expected.total_bytes
+            || meta.pieces_num != states.len() as u64
+            || states.iter().any(|state| *state != 0)
+            || props.addition_date != info.added_on
+            || info.completion_on != -1
+            || props.completion_date != -1
+            || info.completed != 0
+            || info.downloaded != 0
+            || info.uploaded != 0
+            || info.downloaded_session != 0
+            || info.uploaded_session != 0
+            || info.dlspeed != 0
+            || info.upspeed != 0
+            || info.ratio != 0.0
+            || props.total_downloaded != 0
+            || props.total_uploaded != 0
+            || props.total_downloaded_session != 0
+            || props.total_uploaded_session != 0
+            || info.tracker.trim().is_empty()
+            || info.category != raw.category
+            || info.tags != raw.tags
+        {
+            return Ok(false);
+        }
+
+        let current = Self::to_transfer_info(raw, self.instance_id());
+        Ok(self.unstarted_candidate(&current)
+            && current.info_hash == expected.info_hash
+            && current.info_hash_v2 == expected.info_hash_v2
+            && current.added_at == expected.added_at
+            && current.name == expected.name
+            && current.category == expected.category
+            && current.tags == expected.tags
+            && current.tracker_domain == expected.tracker_domain
+            && current.save_path == expected.save_path
+            && current.content_path == expected.content_path
+            && current.root_path == expected.root_path
+            && current.download_path == expected.download_path
+            && current.total_bytes == expected.total_bytes
+            && current.pieces_num == expected.pieces_num
+            && current.piece_size == expected.piece_size
+            && files.len() == expected.files.len()
+            && files
+                .iter()
+                .try_fold(0u64, |sum, file| sum.checked_add(file.size_bytes))
+                == Some(expected.total_bytes)
+            && files.iter().zip(&expected.files).all(|(file, slot)| {
+                file.index == slot.index
+                    && file.path == slot.path
+                    && file.size_bytes == slot.size_bytes
+                    && file.priority == slot.priority
+                    && file.priority != TransferFilePriority::DoNotDownload
+                    && file.progress == 0.0
+                    && slot.progress == 0.0
+                    && slot.verified_bytes == 0
+            }))
     }
 
     /// Exact, uncached inventory for a tag projection. Never synthesize a
@@ -2633,13 +2809,10 @@ impl QbittorrentBackend {
                 .await?;
             }
             QbitBatchTransferAction::Remove { delete_policy } => {
-                let del_files = match delete_policy {
-                    DeletePolicy::ForceDelete => "true",
-                    DeletePolicy::SafeHardlink | DeletePolicy::TorrentOnly => "false",
-                };
+                super::safe_remove::require_detach_only(*delete_policy)?;
                 self.post_form_with_retry_checked(
                     "/api/v2/torrents/delete",
-                    &[("hashes", joined.as_str()), ("deleteFiles", del_files)],
+                    &[("hashes", joined.as_str()), ("deleteFiles", "false")],
                 )
                 .await?;
             }
@@ -4634,6 +4807,132 @@ mod tests {
             seen_filters.lock().unwrap().as_slice(),
             &[Some("active".to_string())]
         );
+    }
+
+    #[tokio::test]
+    async fn confirmed_never_started_requires_fresh_complete_consistent_proof() {
+        use axum::{
+            extract::{Query, State},
+            routing::get,
+            Json, Router,
+        };
+        use serde_json::{json, Value};
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut info = json!({
+            "hash": HASH, "infohash_v1": HASH, "infohash_v2": "",
+            "private": true, "has_metadata": true, "total_size": 15,
+            "pieces_num": 2, "pieces_have": 0, "progress": 0.0,
+            "total_wasted": 0, "seeding_time": 0
+        });
+        let mut props = info.clone();
+        info.as_object_mut().unwrap().extend(json!({
+            "state":"stoppedDL", "force_start": false, "name": "test",
+            "size": 15, "amount_left": 15, "completed": 0,
+            "downloaded_session": 0, "uploaded_session": 0,
+            "downloaded": 0, "uploaded": 0, "dlspeed": 0, "upspeed": 0,
+            "ratio": 0.0, "time_active": 0, "added_on": 1000, "completion_on": -1,
+            "category": "tv", "tags": "family, monarr-job1", "tracker": "https://tracker.example/announce",
+            "save_path": "/jobs", "content_path": "/jobs/a.mkv"
+        }).as_object().unwrap().clone());
+        props.as_object_mut().unwrap().extend(
+            json!({
+                "addition_date": 1000, "completion_date": -1, "is_private": true,
+                "total_uploaded": 0, "total_downloaded": 0,
+                "total_uploaded_session": 0, "total_downloaded_session": 0
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        let fixture = json!({
+            "info": [info], "properties": props, "pieceStates": [0,0],
+            "files": [{"index": 0, "name": "a.mkv", "priority": 1, "size": 15, "progress": 0.0}]
+        });
+        type Responses = Arc<Mutex<Value>>;
+        let responses = Arc::new(Mutex::new(fixture.clone()));
+        let app = Router::new()
+            .route(
+                "/api/v2/torrents/{view}",
+                get(
+                    |State(data): State<Responses>,
+                     axum::extract::Path(view): axum::extract::Path<String>,
+                     Query(query): Query<HashMap<String, String>>| async move {
+                        assert_eq!(query[if view == "info" { "hashes" } else { "hash" }], HASH);
+                        let body = data.lock().unwrap()[view.as_str()].clone();
+                        Json(body)
+                    },
+                ),
+            )
+            .with_state(responses.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let qb = make_test_qbit_client(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let expected = qb.current_tag_inventory(HASH).await.unwrap();
+        assert!(qb.confirmed_never_started(&expected).await.unwrap());
+
+        for (field, change) in [
+            ("/info/0/state", json!("pausedDL")),
+            ("/info/0/force_start", json!(true)),
+            ("/info/0/added_on", json!(1001)),
+            ("/info/0/tags", json!("family")),
+            ("/info/0/category", json!("other")),
+            ("/info/0/tracker", json!("https://other.example/announce")),
+            ("/info/0/amount_left", json!(14)),
+            ("/info/0/downloaded", json!(1)),
+            ("/info/0/uploaded", json!(1)),
+            ("/info/0/completed", json!(1)),
+            ("/info/0/downloaded_session", json!(1)),
+            ("/info/0/uploaded_session", json!(1)),
+            ("/properties/total_uploaded", json!(1)),
+            ("/properties/total_downloaded", json!(1)),
+            ("/properties/pieces_have", json!(1)),
+            ("/pieceStates", json!([0, 1])),
+            ("/pieceStates", json!([0])),
+            ("/files/0/priority", json!(6)),
+            ("/files/0/progress", json!(0.001)),
+            ("/files/0/name", json!("other.mkv")),
+            ("/files", json!([])),
+        ] {
+            let mut changed = fixture.clone();
+            *changed.pointer_mut(field).unwrap() = change;
+            *responses.lock().unwrap() = changed;
+            assert!(
+                !qb.confirmed_never_started(&expected).await.unwrap(),
+                "{field}"
+            );
+        }
+        for (path, key) in [
+            ("/info/0", "progress"),
+            ("/info/0", "uploaded"),
+            ("/properties", "pieces_have"),
+            ("/properties", "total_downloaded"),
+            ("/files/0", "priority"),
+        ] {
+            let mut incomplete = fixture.clone();
+            incomplete
+                .pointer_mut(path)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(key)
+                .unwrap();
+            *responses.lock().unwrap() = incomplete;
+            assert!(
+                !qb.confirmed_never_started(&expected).await.unwrap(),
+                "{key}"
+            );
+        }
+        *responses.lock().unwrap() = fixture;
+        let mut wrong = expected.clone();
+        wrong.instance_id.push_str("-other");
+        assert!(!qb.confirmed_never_started(&wrong).await.unwrap());
+        let mut remapped = expected.clone();
+        remapped.files[0].path = PathBuf::from("/mapped/a.mkv");
+        assert!(!qb.confirmed_never_started(&remapped).await.unwrap());
+        server.abort();
     }
 
     #[tokio::test]

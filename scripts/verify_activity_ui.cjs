@@ -94,6 +94,56 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   }));
   await mock('guardian/audit', () => ({ entries: [] }));
 
+  // The inspector must load its deferred code even when Activity has never
+  // been visited. A working tracker can report peers with no live connection.
+  // Let the user open a transfer before the remaining Home reports arrive.
+  let finishIncidents;
+  const incidentsReady = new Promise(resolve => { finishIncidents = resolve; });
+  await page.route(base + '/api/v1/assistant/incidents', async route => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    await incidentsReady;
+    return route.fulfill({ json: { incidents: [] } });
+  });
+  await mock('tv-alerts', () => ({ alerts: [] }));
+  await mock('qbit/instances/demo/speed-limits', () => ({ enabled: false }));
+  const stalled = { ...rows()[1], name: 'Glass.Harbor.S01.720p.WEB', is_private: true,
+    client_state: 'stalledDL', download_rate_bps: 0, num_seeds: 0, num_leechs: 0 };
+  const stalledPath = 'transfers/' + stalled.info_hash;
+  await mock('transfers?summary=true&attention=true', () => ({
+    total: 3, active: 1, blocked: 1, download_rate_bps: 900000, upload_rate_bps: 0,
+    attention: [{ ...stalled, state: 'Stalled' }],
+  }));
+  await mock(stalledPath, () => ({ info: stalled, peers: [], trackers: [
+    { url: 'https://tracker.example/announce', status: 'working', num_peers: 1, num_seeds: 1, num_leeches: -1 },
+  ] }));
+  await mock(stalledPath + '/diagnose', () => ({ cause: 'zero_peers' }));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(base + '/overview');
+  const alert = page.locator('.transfer-alert');
+  const opener = alert.getByRole('button', { name: 'View trackers' });
+  const homeUrl = page.url();
+  await opener.click();
+  const report = page.getByRole('dialog', { name: 'Transfer Inspector' });
+  await report.getByRole('tab', { name: 'Trackers', selected: true }).waitFor();
+  const refreshed = page.waitForResponse(base + '/api/v1/assistant/incidents');
+  finishIncidents();
+  await (await refreshed).finished();
+  await report.getByText('0 peers connected').waitFor();
+  await report.getByText('Working', { exact: true }).waitFor();
+  await report.getByText(/Tracker list locked/).waitFor();
+  const stats = report.locator('.tracker-stats > div');
+  assert.equal(await stats.filter({ hasText: 'Peers reported' }).locator('strong').innerText(), '1');
+  assert.equal(await stats.filter({ hasText: 'Leechers' }).locator('strong').innerText(), '—');
+  assert.equal(await report.locator('.tracker-reports').getByRole('button', { name: /Add tracker|Edit|Remove/ }).count(), 0);
+  assert.ok(await report.locator('.drawer-body').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  assert.equal(page.url(), homeUrl);
+  await page.keyboard.press('Escape');
+  await report.waitFor({ state: 'detached' });
+  assert.ok(await opener.evaluate(el => el === document.activeElement));
+  assert.deepEqual(errors, []);
+  console.log('PASS cold Home tracker inspection, private lock and focus restoration after refresh');
+
+  await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(base + '/pipeline/transfers');
   const queue = page.getByRole('region', { name: 'Transfer queue' });
   const first = queue.locator('tr.clickable').first();

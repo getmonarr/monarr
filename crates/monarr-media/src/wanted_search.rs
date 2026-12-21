@@ -1,4 +1,10 @@
+#[cfg(feature = "tv")]
+pub(crate) mod recovery_manifest;
 mod repair;
+#[cfg(feature = "tv")]
+pub(crate) mod stall;
+#[cfg(any(feature = "tv", feature = "movies"))]
+pub(crate) mod storage;
 
 #[cfg(any(feature = "tv", feature = "movies"))]
 use crate::sonarr_radarr::InteractiveSearchRequest;
@@ -323,6 +329,23 @@ fn wanted_targets(listed: &Value, canary_ids: &[String]) -> Vec<WantedTarget> {
 }
 
 impl MediaManager {
+    pub(crate) async fn storage_720p_enabled(&self) -> Result<bool> {
+        Ok(self
+            .db
+            .get_kv("library.storage.v1")
+            .await?
+            .is_some_and(|value| value["enabled"].as_bool() == Some(true)))
+    }
+
+    #[cfg(not(any(feature = "tv", feature = "movies")))]
+    pub async fn search_720p_replacement(
+        &self,
+        _item_id: &str,
+        _node_id: Option<&str>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Rotate through released, missing movies. The cursor is independent of explicit
     /// Wanted previews, but both paths share the atomic 24-hour claim and dispatch lock.
     #[cfg(feature = "movies")]
@@ -907,7 +930,10 @@ impl MediaManager {
         let Some(item) = self.db.get_catalog_item(item_id).await? else {
             return Ok(None);
         };
-        if item.kind != MediaKind::Tv || !item_is_active_monitored(&item) {
+        if item.kind != MediaKind::Tv
+            || !item_is_active_monitored(&item)
+            || (self.media_cfg().youtube_tv_auto_download && Self::youtube_series(&item))
+        {
             return Ok(None);
         }
         let nodes = self.db.list_catalog_nodes(&item.id).await?;
@@ -1061,7 +1087,18 @@ impl MediaManager {
         }
 
         let _dispatch_guard = self.lock_item_dispatch(&item.id).await;
-        let Some(fresh_reserved) = self.read_video_reservations(&item.id).await?.tv_nodes() else {
+        // A channel may have been linked while the indexer search was running.
+        let fresh = match self
+            .revalidate_tv_wanted_target(&item.id, node_id, cutoff)
+            .await
+        {
+            Ok(target) => target,
+            Err(err) => {
+                self.release_wanted_target_cooldown(&claim).await;
+                return Err(err);
+            }
+        };
+        let Some((_, fresh_nodes, fresh_reserved)) = fresh else {
             return self
                 .finalize_wanted_target_outcome(
                     MediaKind::Tv,
@@ -1071,13 +1108,6 @@ impl MediaManager {
                     WantedOutcome::Held,
                 )
                 .await;
-        };
-        let fresh_nodes = match self.db.list_catalog_nodes(&item.id).await {
-            Ok(n) => n,
-            Err(err) => {
-                self.release_wanted_target_cooldown(&claim).await;
-                return Err(err);
-            }
         };
         if !Self::tv_pack_targets_eligible(
             node_id,
@@ -1383,6 +1413,7 @@ mod tests {
 
     struct MockTransferBackend {
         dispatched: AtomicUsize,
+        controls: AtomicUsize,
         transfers: Mutex<Vec<TransferInfo>>,
     }
 
@@ -1390,6 +1421,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 dispatched: AtomicUsize::new(0),
+                controls: AtomicUsize::new(0),
                 transfers: Mutex::new(Vec::new()),
             }
         }
@@ -1418,6 +1450,9 @@ mod tests {
         async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
             let idx = self.dispatched.fetch_add(1, Ordering::SeqCst) + 1;
             let info_hash = match req.source {
+                monarr_core::TransferSource::TorrentBytes(_) => {
+                    TransferRouter::verified_release_hash(&req, None)?
+                }
                 monarr_core::TransferSource::Magnet(ref m) => m
                     .split("btih:")
                     .nth(1)
@@ -1427,13 +1462,14 @@ mod tests {
                 _ => format!("{idx:040x}"),
             };
             let info = TransferInfo {
-                id: format!("tr-{idx}"),
+                id: info_hash.clone(),
                 info_hash,
                 name: "Mock.Transfer".into(),
                 backend: TransferBackendKind::Qbittorrent,
                 instance_id: "mock-qb".into(),
                 state: TransferState::Downloading,
                 progress: 0.5,
+                save_path: req.save_path.unwrap_or_default(),
                 category: req.category,
                 tags: req.tags,
                 added_at: Utc::now(),
@@ -1448,6 +1484,7 @@ mod tests {
             _action: TransferAction,
             _delete_policy: DeletePolicy,
         ) -> Result<()> {
+            self.controls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
         async fn health_check(&self) -> Result<()> {
@@ -1503,6 +1540,16 @@ mod tests {
     #[cfg(all(feature = "tv", feature = "movies"))]
     mod repair_tests {
         include!("wanted_search/repair_tests.rs");
+    }
+
+    #[cfg(all(feature = "tv", feature = "movies"))]
+    mod storage_tests {
+        include!("wanted_search/storage_tests.rs");
+    }
+
+    #[cfg(all(feature = "tv", feature = "movies"))]
+    mod stall_tests {
+        include!("wanted_search/stall_tests.rs");
     }
 
     #[tokio::test]
@@ -1810,6 +1857,29 @@ mod tests {
         .await
         .unwrap();
         let dispatched_before = backend.dispatched.load(Ordering::SeqCst);
+
+        // Official-channel automation owns this series even in a live Wanted
+        // batch. Disabling that mode preserves normal indexer eligibility.
+        let mut linked = canary_item;
+        linked.metadata_json["network"] = json!("YouTube Premium");
+        db.upsert_catalog_item(&linked).await.unwrap();
+        let mut cfg = mgr.media_cfg();
+        cfg.youtube_tv_auto_download = true;
+        mgr.update_media_config(cfg.clone());
+        let held = mgr
+            .wanted_search(MediaKind::Tv, false, 5, false, None)
+            .await
+            .unwrap();
+        assert_eq!(held["count"], 3);
+        assert!(held["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["outcome"] == "held"));
+        assert_eq!(indexer_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.dispatched.load(Ordering::SeqCst), dispatched_before);
+        cfg.youtube_tv_auto_download = false;
+        mgr.update_media_config(cfg);
 
         let res = mgr
             .wanted_search(MediaKind::Tv, false, 5, false, None)

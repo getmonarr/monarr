@@ -1,0 +1,387 @@
+//! Inventory is a catalog read. It never inspects a download client when the
+//! poster wall opens. Only the separate review and background job need seeds.
+use super::*;
+use monarr_db::rusqlite::{self, params};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
+
+#[cfg(feature = "guardian")]
+mod automation;
+
+#[derive(Debug)]
+#[cfg_attr(not(feature = "guardian"), allow(dead_code))]
+struct Video {
+    id: String,
+    item: String,
+    title: String,
+    path: String,
+    edition: Option<String>,
+    node: Option<String>,
+    episode: Option<String>,
+    kind: MediaKind,
+    bytes: u64,
+    inode: (u64, u64),
+    hash: Option<String>,
+    age_days: Option<i64>,
+    px: u32,
+    monitored: bool,
+    exact: bool,
+    superseded: bool,
+    // Exact active successor, independent of the optional 720p search feature.
+    successor: Option<String>,
+    standalone: bool,
+    duplicate: bool,
+    replacement: Option<String>,
+    counted: bool,
+}
+
+fn resolution(px: u32) -> String {
+    if px == 0 {
+        "unknown".into()
+    } else {
+        format!("{px}p")
+    }
+}
+
+fn db_err(e: rusqlite::Error) -> MonarrError {
+    MonarrError::Database(e.to_string())
+}
+
+impl Video {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let path: String = row.get(3)?;
+        let kind = if row.get::<_, String>(4)? == "movie" {
+            MediaKind::Movie
+        } else {
+            MediaKind::Tv
+        };
+        let info = |col| {
+            row.get::<_, Option<String>>(col)
+                .map(|s| s.and_then(|s| serde_json::from_str::<Value>(&s).ok()))
+        };
+        let px = monarr_scoring::library_resolution(
+            info(5)?.as_ref(),
+            &info(6)?.unwrap_or_default(),
+            &row.get::<_, String>(7)?,
+            Path::new(&path),
+        );
+        let mut edition = monarr_core::edition::normalize_movie_edition(
+            row.get::<_, Option<String>>(8)?.as_deref(),
+        );
+        if kind == MediaKind::Movie && edition.is_none() {
+            edition = Path::new(&path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(monarr_core::edition::movie_release_edition);
+        }
+        let node: Option<String> = row.get(9)?;
+        let episode = row
+            .get::<_, Option<i64>>(10)?
+            .zip(row.get::<_, Option<i64>>(11)?)
+            .filter(|(s, e)| *s >= 0 && *e > 0)
+            .map(|(s, e)| format!("S{s:02}E{e:02}"));
+        let exact = if kind == MediaKind::Movie {
+            row.get::<_, bool>(12)?
+        } else {
+            node.is_some() && episode.is_some()
+        };
+        Ok(Self {
+            id: row.get(0)?,
+            item: row.get(1)?,
+            title: row.get(2)?,
+            path,
+            kind,
+            px,
+            edition,
+            node,
+            episode,
+            exact,
+            bytes: row.get::<_, i64>(13)?.max(0) as u64,
+            inode: (row.get::<_, i64>(14)? as u64, row.get::<_, i64>(15)? as u64),
+            hash: row.get(16)?,
+            age_days: row.get(17)?,
+            monitored: row.get(18)?,
+            superseded: row.get(19)?,
+            successor: None,
+            standalone: false,
+            duplicate: false,
+            replacement: None,
+            counted: true,
+        })
+    }
+
+    fn candidate(&self) -> bool {
+        self.px >= 1080 && self.exact && self.counted && self.bytes > 0
+    }
+}
+
+// A collection is not a duplicate. Match the same edition or the same exact
+// episode ID within a single item. Missing mappings and packs stay visible.
+fn group(files: &mut [Video]) {
+    let mut identities = HashSet::new();
+    let mut groups = HashMap::new();
+    for (i, file) in files.iter_mut().enumerate() {
+        if file.inode.0 != 0 && file.inode.1 != 0 {
+            file.counted = identities.insert(file.inode);
+        }
+        if file.exact {
+            groups
+                .entry((file.item.clone(), file.edition.clone(), file.node.clone()))
+                .or_insert_with(Vec::new)
+                .push(i);
+        }
+    }
+    for indices in groups.values().filter(|g| g.len() > 1) {
+        if indices.iter().filter(|i| files[**i].counted).count() < 2 {
+            continue;
+        }
+        let active: Vec<_> = indices
+            .iter()
+            .map(|&i| &files[i])
+            .filter(|f| !f.superseded && f.bytes > 0 && f.counted)
+            .map(|f| f.id.clone())
+            .collect();
+        let preferred: Vec<_> = indices
+            .iter()
+            .map(|i| &files[*i])
+            .filter(|f| f.px == 720 && !f.superseded && f.bytes > 0 && f.counted)
+            .map(|f| f.id.clone())
+            .collect();
+        for &i in indices {
+            files[i].duplicate = true;
+            if let [id] = active.as_slice() {
+                if files[i].superseded && files[i].counted {
+                    files[i].successor = Some(id.clone());
+                }
+            }
+            if let [id] = preferred.as_slice() {
+                if files[i].candidate() {
+                    files[i].replacement = Some(id.clone());
+                }
+            }
+        }
+    }
+}
+
+async fn inventory(
+    db: &Database,
+    tv: bool,
+    movies: bool,
+    include_retired: bool,
+) -> Result<Vec<Video>> {
+    let mut files = db.with_conn_background(move |conn| {
+        let mut stmt = conn.prepare_cached(
+            "SELECT f.id,c.id,c.title,f.path,c.kind,
+             CASE WHEN json_valid(d.mediainfo_json) THEN json_object(
+                'video_width',json_extract(d.mediainfo_json,'$.video_width'),
+                'video_height',json_extract(d.mediainfo_json,'$.video_height')) END,
+             d.quality_json,f.quality_label,d.edition,n.id,n.index_number,n.secondary_index,
+             (d.media_file_id IS NULL OR d.node_ids_json='[]'),f.size_bytes,f.dev,f.ino,f.source_info_hash,
+             CAST(max(0,julianday('now')-julianday(f.imported_at)) AS INTEGER),
+             (c.monitored=1 AND c.status NOT IN ('unmonitored','retired') AND coalesce(n.monitored,1)=1),
+             f.superseded
+             FROM catalog_items c JOIN media_files f ON c.id=f.catalog_item_id
+             LEFT JOIN media_file_details d ON d.media_file_id=f.id
+             LEFT JOIN catalog_nodes n ON n.catalog_item_id=c.id AND c.kind='tv'
+                AND n.node_kind IN ('episode','special') AND n.id=CASE WHEN json_valid(d.node_ids_json)
+                  THEN CASE WHEN json_type(d.node_ids_json)='array' AND json_array_length(d.node_ids_json)=1
+                    AND json_type(d.node_ids_json,'$[0]')='text' THEN json_extract(d.node_ids_json,'$[0]') END END
+             WHERE ((?1 AND c.kind='tv') OR (?2 AND c.kind='movie')) AND NOT monarr_restricted_kind(c.kind)
+               AND (?3 OR f.superseded=0 OR (f.superseded=1 AND f.source_info_hash IS NOT NULL
+                    AND EXISTS (SELECT 1 FROM transfer_bindings b WHERE b.info_hash=f.source_info_hash
+                                 AND b.catalog_item_id=c.id AND b.state='seeding')))
+             ORDER BY c.id,f.superseded,f.id").map_err(db_err)?;
+        let rows = stmt.query_map(params![tv,movies,include_retired], Video::from_row).map_err(db_err)?;
+        rows.filter_map(|row| match row {
+            Ok(f) if monarr_core::is_restricted_catalog_path(Path::new(&f.path)) => None,
+            other => Some(other.map_err(db_err))
+        }).collect::<Result<Vec<_>>>()
+    }).await?;
+    // Retired mappings can outlive their paths. The storage review includes
+    // surviving originals even when their old torrent has disappeared.
+    if include_retired {
+        files = tokio::task::spawn_blocking(move || {
+            files.retain_mut(|f| {
+                if !f.superseded {
+                    return true;
+                }
+                let path = Path::new(&f.path);
+                match std::fs::symlink_metadata(path) {
+                    Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+                    Ok(meta) => {
+                        f.standalone = meta.is_file()
+                            && monarr_storage::StorageEngine::inspect_file(path).is_ok_and(|id| {
+                                id.ino != 0
+                                    && id.nlink == 1
+                                    && (id.dev, id.ino) == f.inode
+                                    && id.size_bytes == f.bytes
+                            });
+                        true
+                    }
+                }
+            });
+            files
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(e.to_string()))?;
+    }
+    group(&mut files);
+    Ok(files)
+}
+
+#[derive(Default)]
+struct Summary {
+    resolutions: BTreeSet<u32>,
+    duplicates: usize,
+    potential: u64,
+}
+
+fn summary(files: &[Video]) -> Value {
+    let mut items = BTreeMap::new();
+    for f in files {
+        let s = items.entry(&f.item).or_insert_with(Summary::default);
+        s.resolutions.insert(f.px);
+        if f.duplicate && f.counted {
+            s.duplicates += 1;
+        }
+        if f.replacement.is_some() {
+            s.potential = s.potential.saturating_add(f.bytes);
+        }
+    }
+    let items: Vec<_> = items
+        .into_iter()
+        .map(|(id, s)| {
+            let resolutions: Vec<_> = s.resolutions.into_iter().map(resolution).collect();
+            let label = if resolutions.len() == 1 {
+                resolutions[0].as_str()
+            } else {
+                "mixed"
+            };
+            json!({"item_id":id,"resolution":label,"resolutions":resolutions,
+            "duplicate_count":s.duplicates,"potential_bytes":s.potential})
+        })
+        .collect();
+    json!({"items":items})
+}
+
+impl MonarrRuntime {
+    async fn video_inventory(&self, include_retired: bool) -> Result<Vec<Video>> {
+        self.gate_media_kind(None)?;
+        inventory(
+            &self.db,
+            self.registry.is_enabled_sync(ModuleId::MediaTv),
+            self.registry.is_enabled_sync(ModuleId::MediaMovies),
+            include_retired,
+        )
+        .await
+    }
+
+    pub(super) async fn video_quality_summary(&self) -> Result<Value> {
+        Ok(summary(&self.video_inventory(false).await?))
+    }
+}
+
+#[cfg(all(
+    test,
+    unix,
+    feature = "guardian",
+    feature = "media-tv",
+    feature = "media-movies"
+))]
+mod tests {
+    use super::*;
+    use monarr_guardian::STORAGE_POLICY_KEY;
+
+    #[tokio::test]
+    async fn library_storage_groups_exact_episodes_and_editions_and_binds_the_preview() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = tmp.path().to_owned();
+        cfg.general.db_path = Some(tmp.path().join("monarr.db"));
+        cfg.general.lock_runtime_mutations = false;
+        cfg.modules.media_tv = true;
+        cfg.modules.media_movies = true;
+        cfg.modules.bt_external = false;
+        let rt = MonarrRuntime::build_for_inspection(cfg).await?;
+        rt.db.with_conn(|c| c.execute_batch(r#"
+            INSERT INTO catalog_items(id,kind,title,root_path,created_at,updated_at) VALUES
+              ('tv1','tv','Test series','/tv','1','1'), ('m1','movie','Movie','/movies','1','1');
+            INSERT INTO catalog_nodes(id,catalog_item_id,node_kind,index_number,secondary_index,title,created_at,updated_at) VALUES
+              ('ep1','tv1','episode',1,1,'One','1','1'), ('ep2','tv1','episode',1,2,'Two','1','1');
+            INSERT INTO media_files(id,catalog_item_id,path,size_bytes,dev,ino,imported_at,quality_label) VALUES
+              ('a','tv1','/tv/a.720p.mkv',10,1,1,'2020-01-01',''),
+              ('b','tv1','/tv/b.mkv',20,1,2,'2020-01-01','WEB-1080p'),
+              ('c','tv1','/tv/c.mkv',30,1,3,'2020-01-01','WEB-1080p'),
+              ('d','m1','/movies/movie.mkv',10,1,4,'2020-01-01','720p'),
+              ('e','m1','/movies/movie.extended.mkv',30,1,5,'2020-01-01','1080p'),
+              ('f','tv1','/tv/alias.mkv',20,1,2,'2020-01-01','WEB-1080p');
+            INSERT INTO media_file_details(media_file_id,node_ids_json,updated_at) VALUES
+              ('a','["ep1"]','1'), ('b','["ep2"]','1'), ('c','["ep1","ep2"]','1'), ('f','["ep2"]','1');
+        "#).map_err(db_err)).await?;
+        let first = rt.library_quality().await?;
+        assert_eq!(first["items"][0]["duplicate_count"], 0);
+        assert_eq!(first["items"][1]["resolution"], "mixed");
+        assert_eq!(first["items"][1]["duplicate_count"], 0);
+        rt.db.with_conn(|c| c.execute("UPDATE media_file_details SET node_ids_json='[\"ep1\"]' WHERE media_file_id='c'",[]).map_err(db_err)).await?;
+        let q = rt.library_quality().await?;
+        assert_eq!(q["items"][1]["duplicate_count"], 2);
+        assert_eq!(q["items"][1]["potential_bytes"], 30);
+        let policy = json!({"enabled":true,"rules":[{"tracker_domain":"tracker.example",
+            "mode":"either","min_seed_hours":72,"min_ratio":1.0,"protect_below":3,"bonus_multiplier":5}]});
+        let preview = rt
+            .library_storage("A", Some(json!({"policy":policy})))
+            .await?;
+        assert_eq!(preview["library_bytes"], 100);
+        assert_eq!(preview["ready_bytes"], 0);
+        assert_eq!(preview["potential_bytes"], 30);
+        assert_eq!(
+            preview["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["id"] == "c")
+                .unwrap()["status"],
+            "review"
+        );
+        assert!(rt.db.get_kv(STORAGE_POLICY_KEY).await?.is_none());
+        let apply = json!({"policy":policy,"review_digest":preview["review_digest"]});
+        assert!(rt.library_storage("B", Some(apply.clone())).await.is_err());
+        assert!(rt.db.get_kv(STORAGE_POLICY_KEY).await?.is_none());
+        assert_eq!(
+            rt.library_storage("A", Some(apply.clone())).await?["confirmed"],
+            true
+        );
+        assert_eq!(
+            rt.db.get_kv(STORAGE_POLICY_KEY).await?.unwrap()["enabled"],
+            true
+        );
+        assert!(rt.library_storage("A", Some(apply)).await.is_err());
+        // A retired file with no remaining source binding must stay visible
+        // for review. A policy receipt cannot switch cleanup into search.
+        let dir = tmp.path().join("retired.mkv");
+        std::fs::write(&dir, b"prior")?;
+        let identity = monarr_storage::StorageEngine::inspect_file(&dir)?;
+        rt.db.with_conn(move |c| {
+            c.execute("UPDATE media_files SET path=?1,size_bytes=5,dev=?2,ino=?3,superseded=1 WHERE id='c'",
+                params![dir.to_string_lossy(),identity.dev as i64,identity.ino as i64]).map_err(db_err)?;
+            Ok(())
+        }).await?;
+        let cleanup = json!({"enabled":false,"cleanup_replaced":true,"rules":[]});
+        let report = rt
+            .library_storage("A", Some(json!({"policy":cleanup})))
+            .await?;
+        let retired = report["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == "c")
+            .unwrap();
+        assert_eq!(retired["superseded"], true);
+        assert_eq!(retired["successor_id"], "a");
+        assert_eq!(retired["status"], "review");
+        assert_eq!(report["cleanup_ready_bytes"], 0);
+        assert!(rt.library_storage("A",Some(json!({"policy":{"enabled":true,"cleanup_replaced":true,"rules":[]},"review_digest":report["review_digest"]}))).await.is_err());
+        Ok(())
+    }
+}

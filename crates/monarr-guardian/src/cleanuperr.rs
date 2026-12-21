@@ -29,6 +29,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+mod recovery;
 mod replacement;
 
 static CLEANUPERR_ID_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1327,6 +1328,13 @@ fn category_allowed(t: &TransferInfo, cfg: &CleanuperrConfig) -> bool {
     })
 }
 
+fn stalled_grace(cfg: &CleanuperrConfig) -> ChronoDuration {
+    i64::try_from(cfg.stalled_threshold_minutes.max(5))
+        .ok()
+        .and_then(ChronoDuration::try_minutes)
+        .unwrap_or(ChronoDuration::MAX)
+}
+
 fn normalized_tracker_domain(tr: &TransferInfo) -> Option<String> {
     tr.tracker_domain
         .as_deref()
@@ -1412,11 +1420,7 @@ fn evaluate_cleanuperr_candidates_with_hydration<'a>(
         );
     }
 
-    let stalled_grace = ChronoDuration::minutes(
-        i64::try_from(cfg.stalled_threshold_minutes)
-            .unwrap_or(60)
-            .max(5),
-    );
+    let stalled_grace = stalled_grace(cfg);
     let unreg_grace = ChronoDuration::minutes(
         i64::try_from(cfg.unregistered_grace_minutes)
             .unwrap_or(60)
@@ -2146,6 +2150,12 @@ mod tests {
             async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
                 Ok(self.0.read().unwrap().clone())
             }
+            async fn inspect_transfer(
+                &self,
+                hash: &str,
+            ) -> Result<monarr_core::TransferDetailView> {
+                crate::tests::healthy_seed(self, hash).await
+            }
             async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
                 Ok(self
                     .0
@@ -2794,6 +2804,12 @@ mod tests {
             async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
                 Ok(self.0.read().unwrap().clone())
             }
+            async fn inspect_transfer(
+                &self,
+                hash: &str,
+            ) -> Result<monarr_core::TransferDetailView> {
+                crate::tests::healthy_seed(self, hash).await
+            }
             async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
                 Ok(self
                     .0
@@ -3312,6 +3328,12 @@ mod tests {
             }
             async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
                 Ok(self.0.read().unwrap().clone())
+            }
+            async fn inspect_transfer(
+                &self,
+                hash: &str,
+            ) -> Result<monarr_core::TransferDetailView> {
+                crate::tests::healthy_seed(self, hash).await
             }
             async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
                 Ok(self

@@ -169,6 +169,12 @@ impl CalendarPeriod {
         let (start, end) = self.dates();
         arr_field(response, &["items", "events"])
             .iter()
+            // The API retains both library IDs for compatibility clients.
+            .filter(|item| {
+                item.get("calendar_alias_of")
+                    .and_then(Value::as_str)
+                    .is_none()
+            })
             .map(|item| parse_calendar_event(item, today, false))
             .filter(|e| e.date.is_none_or(|d| (start..=end).contains(&d)))
             .collect()

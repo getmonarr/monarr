@@ -42,6 +42,10 @@ impl MonarrRuntime {
                     }
                 }
             }
+            #[cfg(feature = "media-feeds")]
+            if MediaManager::youtube_series(&prov.item) {
+                val["youtube_automation"] = self.youtube_tv_summary(&prov, &val).await?;
+            }
             #[cfg(feature = "bt-external")]
             if self.gate(ModuleId::BtExternal).is_ok() {
                 checked::link_episode_torrents(self, &mut val).await;

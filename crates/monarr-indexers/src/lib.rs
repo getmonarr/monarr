@@ -24,6 +24,7 @@ pub mod telemetry;
 pub mod torznab;
 
 pub type IndexerRegistry = IndexerHub;
+pub use diagnosis::TvBacklogRecovery;
 pub use download::{
     DownloadedReleasePayload, TorrentDownloadRequest, DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_DOWNLOAD_TIMEOUT, DEFAULT_MAX_TORRENT_BYTES,
@@ -75,6 +76,11 @@ const PERMANENT_AUTH_BACKOFF_SECS: i64 = 6 * 3600;
 fn is_btn_ip_refusal(msg: &str) -> bool {
     // Only the locally generated BTN policy code establishes an IP refusal.
     msg.starts_with("protocol/policy violation: BTN API IP approval required (-32004):")
+}
+
+fn is_rate_limit_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("429") || lower.contains("rate limit") || lower.contains("rate/call limit")
 }
 
 /// Returns `true` when an indexer error indicates bad/misconfigured credentials
@@ -2315,7 +2321,19 @@ pub(crate) struct ManagedIndexer {
     pub(crate) searchable: bool,
 }
 
+const CIRCUIT_FAILURE_THRESHOLD: u32 = 3;
+
 impl ManagedIndexer {
+    fn tv_hunt_enabled(&self) -> bool {
+        let caps = &self.capabilities;
+        self.cfg.enabled
+            && self.searchable
+            && caps.hunt_enabled
+            && (caps.supported_kinds.is_empty() || caps.supported_kinds.contains(&MediaKind::Tv))
+            && (caps.categories.is_empty()
+                || caps.categories.iter().any(|&c| category_matches(c, 5000)))
+    }
+
     pub(crate) fn gate_core(&self, clock: Arc<dyn IndexerClock>) -> gate::ProviderGateCore {
         gate::ProviderGateCore {
             indexer_id: self.cfg.id.clone(),
@@ -2663,6 +2681,12 @@ pub struct IndexerHub {
     last_sync_sources: Arc<RwLock<Vec<ArrIndexerSourceSummary>>>,
     pub(crate) db: Database,
     events: EventBus,
+}
+
+enum ProbeMode<'a> {
+    Standard,
+    Reviewed(&'a str),
+    Settings,
 }
 
 impl IndexerHub {
@@ -3232,7 +3256,12 @@ impl IndexerHub {
             cfg.burst,
             Arc::clone(clock),
         );
-        let breaker = gate::ClockCircuitBreaker::new_with_clock(3, 30, 3600, Arc::clone(clock));
+        let breaker = gate::ClockCircuitBreaker::new_with_clock(
+            CIRCUIT_FAILURE_THRESHOLD,
+            30,
+            3600,
+            Arc::clone(clock),
+        );
 
         let mut btn_rpc: Option<Arc<btn_rpc::BtnJsonRpcClient>> = None;
         let mut client_enforces_quota = false;
@@ -4563,15 +4592,23 @@ impl IndexerHub {
     }
 
     pub async fn test_indexer(&self, id: &str) -> Result<String> {
-        self.run_indexer_probe(id, None).await
+        self.run_indexer_probe(id, ProbeMode::Standard).await
+    }
+
+    /// Test a single indexer without releasing background traffic until the probe succeeds.
+    pub async fn test_indexer_for_settings(&self, id: &str) -> Result<String> {
+        self.run_indexer_probe(id, ProbeMode::Settings).await
     }
 
     /// Bind the final check to the same registry snapshot as the selected client.
     pub async fn test_indexer_if_current(&self, id: &str, revision: &str) -> Result<()> {
-        self.run_indexer_probe(id, Some(revision)).await.map(|_| ())
+        self.run_indexer_probe(id, ProbeMode::Reviewed(revision))
+            .await
+            .map(|_| ())
     }
 
-    async fn run_indexer_probe(&self, id: &str, expected: Option<&str>) -> Result<String> {
+    async fn run_indexer_probe(&self, id: &str, mode: ProbeMode<'_>) -> Result<String> {
+        self.hydrate_provider_quotas_if_needed().await;
         let (
             client,
             gate_core,
@@ -4585,7 +4622,7 @@ impl IndexerHub {
         ) = {
             let guard = self.indexers.read().await;
             let revision = self.routing_revision();
-            let target = if let Some(expected) = expected {
+            let target = if let ProbeMode::Reviewed(expected) = mode {
                 let target = Self::probe_target(&guard, id)?;
                 if expected != format!("{}:{}", target.probe_generation, revision) {
                     return Err(MonarrError::Policy("indexer changed, preview again".into()));
@@ -4634,11 +4671,14 @@ impl IndexerHub {
         }
         let breaker = gate_core.breaker.clone();
         let started = Instant::now();
-        let gate = gate::ActiveSendGate::new(
+        let mut gate = gate::ActiveSendGate::new(
             gate_core,
             IndexerSearchIntent::Interactive,
             CancellationToken::new(),
         );
+        if matches!(mode, ProbeMode::Settings) {
+            gate.begin_manual_probe()?;
+        }
         let timed = tokio::time::timeout(
             Duration::from_secs(15),
             gate::ACTIVE_SEND_GATE.scope(gate.clone(), client.test_connection()),
@@ -5033,17 +5073,13 @@ impl IndexerHub {
                             };
                         }
                         let msg = monarr_core::redact_embedded_urls(&e.to_string());
-                        let lower = msg.to_ascii_lowercase();
                         let explicit_retry_secs = match &e {
                             MonarrError::RateLimited { retry_after_ms } => {
                                 Some(((*retry_after_ms).div_ceil(1000) as i64).max(1))
                             }
                             _ => None,
                         };
-                        let is_rate = explicit_retry_secs.is_some()
-                            || lower.contains("429")
-                            || lower.contains("rate limit")
-                            || lower.contains("rate/call limit");
+                        let is_rate = explicit_retry_secs.is_some() || is_rate_limit_error(&msg);
                         let (backoff, became_unhealthy) = if is_permanent_auth_error(&msg) {
                             let (until, transitioned) = breaker
                                 .record_permanent_failure_transition(
@@ -5188,16 +5224,7 @@ impl IndexerHub {
         self.hydrate_provider_quotas_if_needed().await;
         let gate = {
             let indexers = self.indexers.read().await;
-            let mut tv = indexers.iter().filter(|m| {
-                let caps = &m.capabilities;
-                m.cfg.enabled
-                    && m.searchable
-                    && caps.hunt_enabled
-                    && (caps.supported_kinds.is_empty()
-                        || caps.supported_kinds.contains(&MediaKind::Tv))
-                    && (caps.categories.is_empty()
-                        || caps.categories.iter().any(|&c| category_matches(c, 5000)))
-            });
+            let mut tv = indexers.iter().filter(|m| m.tv_hunt_enabled());
             let provider = tv.next()?;
             if provider.btn_rpc.is_none() || tv.next().is_some() {
                 return None;
@@ -7640,18 +7667,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn btn_blocked_probe_preserves_ip_refusal_until_reset() -> Result<()> {
+    async fn btn_settings_probe_recovers_without_reset_and_keeps_other_traffic_paused() -> Result<()>
+    {
         let calls = Arc::new(AtomicUsize::new(0));
         let hits = Arc::clone(&calls);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let started = entered.clone();
+        let resume = release.clone();
         let app = Router::new().route(
             "/",
             axum::routing::post(move || {
                 let n = hits.fetch_add(1, Ordering::SeqCst);
+                let started = started.clone();
+                let resume = resume.clone();
                 async move {
-                    if n != 1 {
-                        Json(serde_json::json!({"error":{"code":-32004,"message":"Invalid IP"}}))
-                    } else {
-                        Json(serde_json::json!({"result":{"UserID":42}}))
+                    match n {
+                        1 => Json(serde_json::json!({"error":{"code":-32603,"message":"temporary failure"}})),
+                        2 => {
+                            started.notify_one();
+                            resume.notified().await;
+                            Json(serde_json::json!({"result":{"UserID":42}}))
+                        }
+                        _ => Json(serde_json::json!({"error":{"code":-32004,"message":"Invalid IP"}})),
                     }
                 }
             }),
@@ -7667,6 +7705,7 @@ mod tests {
             kind: IndexerKind::BtnJsonRpc,
             url: format!("http://{addr}/"),
             api_key: Some(SecretString::new("fixture")),
+            burst: 5,
             ..Default::default()
         })
         .await;
@@ -7690,13 +7729,51 @@ mod tests {
         assert_eq!(after.stats.unwrap()["queries"], 1);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        assert!(hub.reset_circuit("btn").await?);
-        hub.test_indexer("btn").await?;
+        let failure = hub.test_indexer_for_settings("btn").await.unwrap_err();
+        assert!(failure.to_string().contains("temporary failure"));
+        let paused = hub.list_status().await.remove(0);
+        assert_eq!(paused.circuit_open_until, before.circuit_open_until);
+        assert_eq!(paused.consecutive_failures, 2);
+        assert_eq!(paused.hourly_quota.unwrap().used, 2);
+        assert_eq!(
+            telemetry::list_indexer_health_telemetry(&hub.db).await?[0].backoff_until,
+            before.circuit_open_until
+        );
+
+        let recovery = hub.test_indexer_for_settings("btn");
+        let concurrent = async {
+            tokio::time::timeout(Duration::from_secs(3), entered.notified())
+                .await
+                .unwrap();
+            let background = hub
+                .search_with_intent(
+                    &SearchQuery {
+                        text: Some("Show".into()),
+                        indexer_ids: vec!["btn".into()],
+                        ..Default::default()
+                    },
+                    IndexerSearchIntent::BacklogHunt,
+                )
+                .await;
+            assert!(background.errors["btn"].contains("circuit open"));
+            assert!(hub
+                .test_indexer_for_settings("btn")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("already in progress"));
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            release.notify_one();
+        };
+        tokio::join!(recovery, concurrent).0?;
         let recovered = hub.list_status().await.remove(0);
         assert!(recovered.circuit_open_until.is_none());
         assert_eq!(recovered.consecutive_failures, 0);
-        assert_eq!(recovered.hourly_quota.unwrap().used, 2);
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(recovered.hourly_quota.unwrap().used, 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(telemetry::list_indexer_health_telemetry(&hub.db).await?[0]
+            .backoff_until
+            .is_none());
         assert!(hub.settings_status_report().await["indexers"][0]
             .get("btn_ip_approval")
             .is_none());
@@ -7708,7 +7785,67 @@ mod tests {
         assert!(hub.status_report().await["indexers"][0]
             .get("btn_ip_approval")
             .is_none());
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert!(hub.reset_circuit("btn").await?);
+        assert!(hub.list_status().await[0].circuit_open_until.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn settings_probe_respects_retry_after_and_charges_each_login_step() -> Result<()> {
+        let clock = Arc::new(ControllableIndexerClock::new(Utc::now()));
+        let cfg = IndexerConfig {
+            id: "fixture".into(),
+            url: "http://127.0.0.1:1234/api".into(),
+            burst: 2,
+            max_queries_per_hour: Some(5),
+            interactive_reserve: Some(1),
+            ..Default::default()
+        };
+        let hub = IndexerHub::from_configs_with_clock(
+            &[cfg],
+            Database::open_in_memory()?,
+            EventBus::default(),
+            clock.clone(),
+        )?;
+        hub.hydrate_provider_quotas_if_needed().await;
+        let provider = hub.indexers.read().await[0].gate_core(clock.clone());
+        provider
+            .breaker
+            .record_permanent_failure_transition("HTTP 401".into(), 3600);
+        provider
+            .breaker
+            .record_permanent_failure_transition("HTTP 429".into(), 60);
+        let intent = IndexerSearchIntent::Interactive;
+        let cancel = CancellationToken::new();
+        let send = || provider.authorize_send(intent, &cancel, true);
+        let mut probe = gate::ActiveSendGate::new(provider.clone(), intent, cancel.clone());
+        probe.begin_manual_probe()?;
+        let quota = provider.quota.remaining();
+        assert!(matches!(
+            gate::ACTIVE_SEND_GATE.scope(probe, send()).await,
+            Err(gate::GateRejection::RateLimited(_))
+        ));
+        assert_eq!(provider.quota.remaining(), quota);
+
+        clock.advance_secs(60);
+        let mut probe = gate::ActiveSendGate::new(provider.clone(), intent, cancel.clone());
+        probe.begin_manual_probe()?;
+        gate::ACTIVE_SEND_GATE
+            .scope(probe, async {
+                send().await.unwrap();
+                send().await.unwrap();
+                assert!(matches!(
+                    send().await,
+                    Err(gate::GateRejection::RateLimited(_))
+                ));
+            })
+            .await;
+        assert_eq!(provider.quota.remaining(), quota - 2);
+        assert!(matches!(
+            send().await,
+            Err(gate::GateRejection::CircuitOpen(_))
+        ));
         Ok(())
     }
 
@@ -8953,6 +9090,12 @@ mod tests {
             })
             .await;
         assert_eq!(hub.remaining_hourly_quota("tz-auth").await, Some(9));
+
+        // A manual test cannot ignore an upstream Retry-After or spend quota while paused.
+        let remaining = hub.remaining_hourly_quota("tz-rate").await;
+        let err = hub.test_indexer_for_settings("tz-rate").await.unwrap_err();
+        assert!(err.to_string().contains("provider rate limit"));
+        assert_eq!(hub.remaining_hourly_quota("tz-rate").await, remaining);
 
         // Non-rotation patches (priority change, masked "***", or identical key) keep auth backoff.
         for patch in [

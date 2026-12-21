@@ -5,6 +5,7 @@ use super::{
     withdrawal_proof::{proof, WithdrawalProof},
     GuardianEngine, TransferSafetyContext,
 };
+use crate::seeding::{validate_rules, SeedRule};
 use chrono::Utc;
 use monarr_clients::QbittorrentBackend;
 use monarr_core::{
@@ -13,7 +14,41 @@ use monarr_core::{
 };
 use monarr_storage::{RecycleLocation, StorageEngine};
 use serde_json::json;
+use std::path::Path;
 use std::sync::Arc;
+mod local;
+
+pub const STORAGE_POLICY_KEY: &str = "library.storage.v1";
+
+#[derive(Clone, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoragePolicy {
+    pub enabled: bool,
+    #[serde(default)]
+    pub cleanup_replaced: bool,
+    pub rules: Vec<SeedRule>,
+}
+
+impl StoragePolicy {
+    pub fn validate(&mut self) -> Result<()> {
+        if self.rules.len() > 256 {
+            return Err(MonarrError::Config("Too many tracker rules".into()));
+        }
+        validate_rules(&mut self.rules)?;
+        self.rules
+            .sort_by(|a, b| a.tracker_domain.cmp(&b.tracker_domain));
+        Ok(())
+    }
+    pub async fn load(db: &monarr_db::Database) -> Result<Self> {
+        let Some(value) = db.get_kv(STORAGE_POLICY_KEY).await? else {
+            return Ok(Self::default());
+        };
+        let mut policy: Self = serde_json::from_value(value)
+            .map_err(|_| MonarrError::Config("Invalid saved storage policy".into()))?;
+        policy.validate()?;
+        Ok(policy)
+    }
+}
 
 fn held() -> MonarrError {
     MonarrError::Policy(
@@ -78,16 +113,36 @@ pub(super) struct Guard {
     original: TransferInfo,
     evidence: WithdrawalProof,
     decision: SafetyDecision,
+    storage: Option<StoragePolicy>,
 }
 
 impl Guard {
+    pub(super) fn storage_checked(&self) -> bool {
+        self.storage.is_some()
+    }
     async fn current(&self) -> Result<()> {
         let engine = &self.engine;
         let t = &self.original;
-        recheck_writer(engine, &self.gate).await?;
+        if let Some(policy) = &self.storage {
+            self.gate
+                .check_write_authority("library_storage", Some(self.evidence.kind()))
+                .await?;
+            if !engine.storage_recycling_allowed()
+                || !policy.enabled
+                || engine
+                    .scheduled_write_gate()
+                    .is_none_or(|live| !Arc::ptr_eq(&live, &self.gate))
+                || StoragePolicy::load(&engine.db).await? != *policy
+            {
+                return Err(held());
+            }
+            engine.set_rule_set(engine.store().load_rule_set().await?);
+        } else {
+            recheck_writer(engine, &self.gate).await?;
+        }
         let config = engine.config();
         let clients = engine.transfers.qbit_backends().await;
-        if !config.effective_withdrawal_repair()
+        if (self.storage.is_none() && !config.effective_withdrawal_repair())
             || engine.mutation_policy().lock_runtime_mutations
             || !matches!(clients.as_slice(),[qb] if Arc::ptr_eq(qb,&self.client))
             || engine.active_reader_check().is_none_or(|check| check(t))
@@ -108,7 +163,11 @@ impl Guard {
         if self.client.translate_remote_to_local(&t.files[0].path)? != t.files[0].path {
             return Err(held());
         }
-        let decision = engine.withdrawal_decision(t)?;
+        let decision = if self.storage.is_some() {
+            engine.storage_decision(t)?
+        } else {
+            engine.withdrawal_decision(t)?
+        };
         if decision.policy_digest != self.decision.policy_digest
             || decision.facts.files != self.decision.facts.files
         {
@@ -129,7 +188,13 @@ impl Guard {
     // Called inside the normal router's final authority check.
     pub(super) async fn before_detach(&self, current: &TransferInfo) -> Result<()> {
         tagging::same_observation(&self.original, current)?;
-        let fresh = inspect(&self.client, &self.original).await?;
+        let fresh = if let Some(policy) = &self.storage {
+            self.engine
+                .inspect_storage_seed(&self.client, &self.original.info_hash, policy)
+                .await?
+        } else {
+            inspect(&self.client, &self.original).await?
+        };
         if !same_seed(&self.original, &fresh) {
             return Err(held());
         }
@@ -172,7 +237,7 @@ impl Guard {
             return Err(held());
         }
         let journal = |state: &str| {
-            json!({"state":state,"binding_id":p.binding_id,"info_hash":t.info_hash,
+            json!({"state":state,"storage_720p":self.storage.is_some(),"binding_id":p.binding_id,"info_hash":t.info_hash,
             "generation":p.generation,"old":p.media_file_id,"replacement":p.replacement_id,
             "identity":p.old_identity,"download":file,"library":p.old_library,
             "download_bin":download_bin,"library_bin":library_bin,"at":Utc::now()})
@@ -203,6 +268,11 @@ impl Guard {
             if recycle(true)? != RecycleLocation::Staged {
                 return Err(held());
             }
+            if self.storage.is_some()
+                && e.db.mark_media_file_superseded(&p.media_file_id).await? != 1
+            {
+                return Err(held());
+            }
             Ok(())
         }
         .await;
@@ -214,7 +284,15 @@ impl Guard {
             "review_after_detach"
         };
         e.db.set_kv(&key, &journal(state)).await?;
-        e.withdrawal_event(t, state).await?;
+        e.withdrawal_event(
+            t,
+            if self.storage.is_some() && after.is_ok() {
+                "recycled_for_720p"
+            } else {
+                state
+            },
+        )
+        .await?;
         after
     }
 }
@@ -259,6 +337,144 @@ async fn inspect(client: &QbittorrentBackend, t: &TransferInfo) -> Result<Transf
 }
 
 impl GuardianEngine {
+    pub fn storage_recycling_allowed(&self) -> bool {
+        let c = self.config();
+        !c.dry_run
+            && !c.general_cleanup_locked()
+            && c.enforce_hnr
+            && c.automation_enabled
+            && !self.mutation_policy().lock_runtime_mutations
+    }
+
+    pub async fn storage_pair_eligible(
+        &self,
+        hash: &str,
+        old: &str,
+        replacement: &str,
+    ) -> Result<bool> {
+        super::withdrawal_proof::storage_pair(&self.db, hash, old, replacement).await
+    }
+
+    async fn inspect_storage_seed(
+        &self,
+        client: &QbittorrentBackend,
+        hash: &str,
+        policy: &StoragePolicy,
+    ) -> Result<TransferInfo> {
+        let d = client.inspect_transfer(hash).await?;
+        self.set_rule_set(self.store().load_rule_set().await?);
+        let statuses = self.seed_status(&d, &policy.rules);
+        if d.info.info_hash != hash
+            || d.info.instance_id != client.instance_id()
+            || d.verified_seed_routes().is_none()
+            || d.info.tracker_domain.as_deref().is_none_or(str::is_empty)
+            || statuses.is_empty()
+            || statuses.iter().any(|s| !s.satisfied)
+            || !matches!(d.info.files.as_slice(), [file] if client.translate_remote_to_local(&file.path)? == file.path)
+        {
+            return Err(held());
+        }
+        Ok(d.info)
+    }
+
+    fn storage_decision(&self, t: &TransferInfo) -> Result<SafetyDecision> {
+        let [file] = t.files.as_slice() else {
+            return Err(held());
+        };
+        if !self.storage_recycling_allowed()
+            || self.active_reader_check().is_none_or(|check| check(t))
+        {
+            return Err(held());
+        }
+        StorageEngine::catalog_source_identity(&file.path, &self.download_roots)?;
+        let now = Utc::now();
+        let cfg = self.config();
+        let rules = self.rule_set();
+        let classified = share_limits::classify_transfer_with_rules(t, &cfg, &rules, None, now);
+        if classified.is_unregistered
+            || classified.effective_delete_policy != DeletePolicy::SafeHardlink
+        {
+            return Err(held());
+        }
+        let mut ctx = TransferSafetyContext::for_guardian(&cfg, &rules, now);
+        ctx.instance_id = Some(t.instance_id.clone());
+        ctx.delete_policy = Some(DeletePolicy::TorrentOnly);
+        ctx.policy_revision = t.tracker_domain.clone();
+        ctx.active_readers.blocks_detach = true;
+        let (decision, _, _) = evaluate_transfer_decision_with_context(t, &ctx, now);
+        if !decision.permissions.detach.is_known_safe()
+            || decision
+                .facts
+                .tracker_rule
+                .as_ref()
+                .is_none_or(|r| !r.rule_verified || !r.duty_satisfied)
+        {
+            return Err(held());
+        }
+        Ok(decision)
+    }
+
+    /// Called only by the scheduled job. An inventory row never authorizes a
+    /// removal. Reconstruct ownership and recheck the tracker at the final RPC.
+    pub async fn recycle_for_720p(
+        &self,
+        policy: &StoragePolicy,
+        hash: &str,
+        old: &str,
+        replacement: &str,
+        bin: &Path,
+    ) -> Result<bool> {
+        let _lock = self.audit_lock.lock().await;
+        if !policy.enabled
+            || !self.storage_recycling_allowed()
+            || StoragePolicy::load(&self.db).await? != *policy
+            || self.db.transfer_hash_is_restricted(hash).await?
+        {
+            return Ok(false);
+        }
+        let clients = self.transfers.qbit_backends().await;
+        let [client] = clients.as_slice() else {
+            return Ok(false);
+        };
+        let gate = self.scheduled_write_gate().ok_or_else(held)?;
+        let _permit =
+            ScheduledWritePermit::acquire(Some(gate.as_ref()), "library_storage", None).await?;
+        let (audit, rows) = self.audit_with_policies(false).await?;
+        if audit.hydration_degraded
+            || audit.fleet_ip_limit_exceeded
+            || rows
+                .iter()
+                .filter(|(t, _)| t.info_hash.eq_ignore_ascii_case(hash))
+                .count()
+                != 1
+        {
+            return Ok(false);
+        }
+        let fresh = self.inspect_storage_seed(client, hash, policy).await?;
+        client.validate_removal(&fresh)?;
+        let decision = self.storage_decision(&fresh)?;
+        let Some(evidence) = super::withdrawal_proof::storage_proof(&self.db, &fresh, bin).await?
+        else {
+            return Ok(false);
+        };
+        if evidence.media_file_id != old || evidence.replacement_id.as_deref() != Some(replacement)
+        {
+            return Ok(false);
+        }
+        Guard {
+            gate,
+            engine: self.clone(),
+            client: client.clone(),
+            original: fresh,
+            evidence,
+            decision,
+            storage: Some(policy.clone()),
+        }
+        .retire()
+        .await?;
+        Ok(true)
+    }
+
     fn withdrawal_decision(&self, t: &TransferInfo) -> Result<SafetyDecision> {
         let now = Utc::now();
         let cfg = self.config();
@@ -321,6 +537,7 @@ impl GuardianEngine {
             "replacement_requested" => {
                 "Confirmed tracker withdrawal. Search queued with original preserved."
             }
+            "recycled_for_720p" => "Verified 720p copy retained. Larger version moved to recovery.",
             "recycled" => "Replacement verified. Obsolete download detached and moved to recovery.",
             _ => "Client removal confirmed. Check the recovery journal before moving files.",
         };
@@ -356,7 +573,10 @@ impl GuardianEngine {
             return Ok(());
         }
         let _lock = self.audit_lock.lock().await;
-        let (audit, rows) = self.audit_with_policies(false).await?;
+        let mut search_only = std::collections::HashSet::new();
+        let (audit, rows) = self
+            .audit_with_repair_candidates(false, Some(&mut search_only))
+            .await?;
         if audit.hydration_degraded || audit.fleet_ip_limit_exceeded {
             return Err(held());
         }
@@ -370,7 +590,8 @@ impl GuardianEngine {
             if remaining == 0 {
                 break;
             }
-            if entry.classification != GuardianClassification::Unregistered
+            if (entry.classification != GuardianClassification::Unregistered
+                && !search_only.contains(&entry.info_hash))
                 || policy != DeletePolicy::SafeHardlink
                 || ambiguous.contains(&t.info_hash.to_ascii_lowercase())
                 || t.instance_id != client.instance_id()
@@ -421,7 +642,17 @@ impl GuardianEngine {
                     self.withdrawal_event(&fresh, "replacement_requested")
                         .await?;
                 }
-            } else {
+            } else if !search_only.contains(&entry.info_hash) {
+                // A missing or failed tracker cannot authorize retirement even
+                // with a valid replacement. Hold before journaling a detach.
+                if client
+                    .inspect_transfer(&t.info_hash)
+                    .await?
+                    .verified_seed_routes()
+                    .is_none()
+                {
+                    continue;
+                }
                 remaining -= 1;
                 Guard {
                     gate,
@@ -430,6 +661,7 @@ impl GuardianEngine {
                     original: fresh,
                     evidence,
                     decision,
+                    storage: None,
                 }
                 .retire()
                 .await?;

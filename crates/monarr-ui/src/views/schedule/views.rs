@@ -356,13 +356,19 @@ fn render_event_actions(
             };
             let search_query = search_label.clone();
             let node_id = ev.node_id.clone();
+            let youtube_target = crate::state::YouTubeTarget::for_item(
+                &ev.kind,
+                node_id.is_some() && (ev.episode.is_some() || ev.episode_code.is_some()),
+            );
+            let prefer_youtube = crate::views::library::youtube_network(&ev.network);
             actions.push(sk::btn_boxed(
                 "btn xs primary",
                 "Search".to_string(),
                 false,
                 Box::new(move || {
                     app.isearch_target.set(Some(ISearchTarget {
-                        prefer_youtube: false,
+                        prefer_youtube,
+                        youtube_target,
                         special_episode: false,
                         item_id: cid_src.clone(),
                         title: search_label.clone(),

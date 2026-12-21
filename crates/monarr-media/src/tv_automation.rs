@@ -1,3 +1,4 @@
+use crate::catalog_seeding::CatalogDeleteGuard;
 use crate::sonarr_radarr::InteractiveSearchRequest;
 use crate::{build_safety_verdict, MediaManager};
 #[cfg(feature = "tv")]
@@ -593,6 +594,28 @@ impl MediaManager {
         self.notify_plex_refresh(MediaKind::Tv, dest_path).await;
     }
 
+    /// YouTube series use the TV episode tree, never an indiscriminate channel import.
+    #[cfg(feature = "tv")]
+    pub fn youtube_series(item: &CatalogItem) -> bool {
+        item.kind == MediaKind::Tv && crate::is_youtube_origin(&item.root_path, &item.metadata_json)
+    }
+
+    #[cfg(feature = "tv")]
+    pub async fn youtube_tv_reservations(
+        &self,
+        item: &CatalogItem,
+    ) -> Result<Option<HashSet<String>>> {
+        if !Self::youtube_series(item)
+            || self.is_stream_deferred()
+            || !self.failed_search_root_available(item).await
+        {
+            return Ok(None);
+        }
+        self.verify_automation_guard(self.automation_guard(MediaKind::Tv), &item.id, &[])
+            .await?;
+        self.tv_rss_reserved(&item.id).await
+    }
+
     /// A pending submission may have no binding yet, and an identity hold
     /// disappears from ordinary disk snapshots. Unknown scope holds the item.
     #[cfg(feature = "tv")]
@@ -648,6 +671,7 @@ impl MediaManager {
         dry_run_override: Option<bool>,
     ) -> Result<TvRssSyncReport> {
         let guard = self.automation_guard(MediaKind::Tv);
+        let storage = self.storage_720p_enabled().await?;
         let _rss = self.rss_locks[0].lock().await;
         let started = Instant::now();
         let cfg = self.media_cfg();
@@ -661,6 +685,7 @@ impl MediaManager {
         let all_tv = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
         let monitored_items: Vec<CatalogItem> = all_tv
             .into_iter()
+            .filter(|i| !cfg.youtube_tv_auto_download || !Self::youtube_series(i))
             .filter(|i| i.monitored && (!canary_only || canary_ids.contains(&i.id)))
             .collect();
 
@@ -846,12 +871,15 @@ impl MediaManager {
             // any episodes outside the release that affect season-pack coverage.
             let nodes = self.db.list_catalog_nodes(&item.id).await?;
             let item_tags = self.db.list_item_tags(&item.id).await?;
-            let profile = Self::resolve_arr_quality_profile_from_rows(
+            let mut profile = Self::resolve_arr_quality_profile_from_rows(
                 MediaKind::Tv,
                 &item.quality_profile,
                 &tv_profiles,
                 &tv_qdefs,
             );
+            if storage {
+                crate::wanted_search::storage::prefer_720p(&mut profile);
+            }
             let delay_profile = DelayProfile::best_for_tags(&delay_profiles, &item_tags).clone();
             let meta = SonarrSeriesMeta::from_catalog_item(item);
             let scene_mappings: Vec<_> = meta
@@ -1459,6 +1487,9 @@ impl MediaManager {
             );
             return Ok(None);
         }
+        if cfg.youtube_tv_auto_download && Self::youtube_series(item) {
+            return Ok(None);
+        }
         self.ensure_domain_mutation_allowed(MediaKind::Tv, "handle_irc_announce_tv")?;
         let canary_ids = crate::wanted_search::normalized_canary_ids(&cfg.tv_canary_item_ids);
         if !canary_ids.is_empty() && !canary_ids.contains(&item.id) {
@@ -1491,8 +1522,8 @@ impl MediaManager {
             self.load_release_profiles_for(MediaKind::Tv).await;
         let item_tags = self.db.list_item_tags(&item.id).await.unwrap_or_default();
         let profile = self
-            .resolve_arr_quality_profile(MediaKind::Tv, &item.quality_profile)
-            .await;
+            .search_quality_profile(MediaKind::Tv, &item.quality_profile)
+            .await?;
         let delay_profile = DelayProfile::best_for_tags(&delay_profiles, &item_tags).clone();
 
         let files = self
@@ -1836,6 +1867,8 @@ impl MediaManager {
                          WHERE kind = 'tv'
                            AND monitored = 1
                            AND COALESCE(json_extract(metadata_json, '$.metadata_refreshed_at'), '') < ?1
+                           AND COALESCE(json_extract(metadata_json, '$.episode_tvdb_conflict_at'), '') < ?1
+                           AND (external_id IS NOT NULL OR json_extract(metadata_json,'$.local_release_title') IS NULL)
                          ORDER BY
                            CASE WHEN COALESCE(json_extract(metadata_json, '$.series_status'), 'continuing') = 'continuing' THEN 0 ELSE 1 END ASC,
                            COALESCE(json_extract(metadata_json, '$.metadata_refreshed_at'), '') ASC,
@@ -1952,6 +1985,9 @@ impl MediaManager {
                         .await;
                         tokio::time::sleep(Duration::from_millis(120)).await;
                     }
+                    if let Err(e) = mgr.reconcile_tv_identities().await {
+                        warn!(error=%e, "TV identity reconciliation deferred after metadata refresh");
+                    }
                 });
                 break;
             }
@@ -1981,6 +2017,9 @@ impl MediaManager {
             }
         }
 
+        if refreshed > 0 {
+            self.reconcile_tv_identities().await?;
+        }
         Ok(json!({
             "refreshed": refreshed,
             "episodes_upserted": episodes_upserted,
@@ -2038,9 +2077,64 @@ impl MediaManager {
         matched_show
     }
 
+    // A shared alias can establish local file coverage, but cannot choose
+    // which episode tree a provider should return. Check all IDs before using
+    // even a cached TVMaze ID, or trying any fallback provider.
+    #[cfg(feature = "tv")]
+    async fn check_episode_tvdb_ids(
+        &self,
+        item: &CatalogItem,
+        refs: &[ExternalIdRef],
+    ) -> Result<()> {
+        let parse = |raw: &str| raw.trim().parse::<u64>().ok();
+        let inline = ["tvdb_id", "tvdbId", "tvdb"].into_iter().filter_map(|key| {
+            let value = &item.metadata_json[key];
+            value.as_u64().or_else(|| value.as_str().and_then(parse))
+        });
+        let primary = item
+            .external_id
+            .as_deref()
+            .and_then(|value| value.split_once(':'))
+            .filter(|(scheme, _)| scheme.trim().eq_ignore_ascii_case("tvdb"))
+            .and_then(|(_, value)| parse(value));
+        let linked = refs
+            .iter()
+            .filter(|r| r.scheme == ExternalIdScheme::Tvdb)
+            .filter_map(|r| parse(&r.value));
+        let mut ids = inline.chain(primary).chain(linked).filter(|&id| id > 0);
+        if let Some(first) = ids.next() {
+            if ids.any(|id| id != first) {
+                // Respect the normal retry interval without claiming success
+                // or writing back a stale catalog snapshot over operator edits.
+                let id = item.id.clone();
+                self.db
+                    .with_conn(move |conn| {
+                        conn.execute(
+                            "UPDATE catalog_items SET metadata_json=json_set(metadata_json,
+                           '$.episode_tvdb_conflict_at',?2) WHERE id=?1 AND kind='tv'",
+                            params![id, Utc::now().to_rfc3339()],
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))
+                    })
+                    .await?;
+                warn!(series_id=%item.id, "Episode refresh paused because TVDB IDs conflict");
+                return Err(MonarrError::Policy(
+                    "Conflicting TVDB IDs. Episode refresh paused until the series identity is resolved.".into()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "tv")]
     pub(crate) async fn refresh_single_tv_show_tvmaze(&self, item: &CatalogItem) -> Result<usize> {
+        if item.external_id.is_none() && item.metadata_json["local_release_title"].is_string() {
+            return Err(MonarrError::Policy(
+                "Link this local release to a series ID before refreshing episodes.".into(),
+            ));
+        }
         let ext_ids = self.db.list_external_ids(&item.id).await?;
+        self.check_episode_tvdb_ids(item, &ext_ids).await?;
         let (tmdb_id, tvdb_id, mut tvmaze_id, imdb) =
             crate::metadata::resolve_external_ids(item, &ext_ids);
         let tvdb = tvdb_id.map(|n| n.to_string());
@@ -2856,6 +2950,7 @@ impl MediaManager {
                 current.metadata_json = json!({});
             }
             if let Some(obj) = current.metadata_json.as_object_mut() {
+                obj.remove("episode_tvdb_conflict_at");
                 obj.insert("metadata_refreshed_at".to_string(), json!(now.to_rfc3339()));
             }
             current.updated_at = now;
@@ -2869,6 +2964,7 @@ impl MediaManager {
         item: &CatalogItem,
         ext_ids: &[ExternalIdRef],
     ) -> Result<usize> {
+        self.check_episode_tvdb_ids(item, ext_ids).await?;
         // 1. Try TMDB TV Seasons API (including Season 0 Specials) if TMDB key is configured.
         if let Some(tmdb_client) = self.tmdb_client() {
             let mut tmdb_id = ext_ids
@@ -4994,6 +5090,7 @@ impl MediaManager {
         Ok(json!({
             "deleted": rep.deleted_from_disk,
             "superseded": rep.superseded,
+            "reasons": rep.reasons,
             "id": file_id,
         }))
     }
@@ -5124,6 +5221,21 @@ impl MediaManager {
         target_node_id: Option<String>,
         intent: IndexerSearchIntent,
     ) -> Result<Value> {
+        if intent != IndexerSearchIntent::Interactive
+            && self.media_cfg().youtube_tv_auto_download
+            && self
+                .db
+                .get_catalog_item(item_id)
+                .await?
+                .as_ref()
+                .is_some_and(Self::youtube_series)
+        {
+            return Ok(json!({
+                "grabbed": false,
+                "deferred": true,
+                "reason": "youtube_official_channels"
+            }));
+        }
         let rep = if intent == IndexerSearchIntent::Interactive {
             self.interactive_search(
                 item_id,
@@ -5423,7 +5535,10 @@ impl MediaManager {
         let canary_ids = crate::wanted_search::normalized_canary_ids(&cfg.tv_canary_item_ids);
         let canary_only = !canary_ids.is_empty();
         let matched = items.into_iter().find(|it| {
-            if !it.monitored || (canary_only && !canary_ids.contains(&it.id)) {
+            if !it.monitored
+                || (cfg.youtube_tv_auto_download && Self::youtube_series(it))
+                || (canary_only && !canary_ids.contains(&it.id))
+            {
                 return false;
             }
             let meta = SonarrSeriesMeta::from_catalog_item(it);
@@ -5462,8 +5577,8 @@ impl MediaManager {
 
         let nodes = self.db.list_catalog_nodes(&item.id).await?;
         let profile = self
-            .resolve_arr_quality_profile(MediaKind::Tv, &item.quality_profile)
-            .await;
+            .search_quality_profile(MediaKind::Tv, &item.quality_profile)
+            .await?;
         let custom_formats = self.load_custom_formats_for(MediaKind::Tv).await;
         let delay_profiles = self.load_delay_profiles_for(MediaKind::Tv).await;
         let item_tags = self.db.list_item_tags(&item.id).await.unwrap_or_default();
@@ -10169,6 +10284,7 @@ impl MediaManager {
                 !execute,
                 |t| {
                     if t.is_private
+                        || t.state == monarr_core::TransferState::Seeding
                         || selection.is_some_and(|s| {
                             bindings.len() != 1
                                 || &QueueSelection::from_row(t, Some(&bindings[0])) != s
@@ -10215,17 +10331,17 @@ impl MediaManager {
     }
 
     pub async fn catalog_delete_preview(&self, item_id: &str) -> Result<CatalogDeletePreview> {
-        let (inventory, available) = self.provenance_inventory().await;
-        self.catalog_delete_evidence(item_id, &inventory, available)
-            .await
+        let guard = CatalogDeleteGuard::load(self, &[item_id.to_owned()]).await?;
+        self.catalog_delete_evidence(item_id, &guard).await
     }
 
     async fn catalog_delete_evidence(
         &self,
         item_id: &str,
-        inventory: &HashMap<String, monarr_core::TransferInfo>,
-        available: bool,
+        guard: &CatalogDeleteGuard,
     ) -> Result<CatalogDeletePreview> {
+        let inventory = &guard.inventory;
+        let available = guard.available;
         self.require_clear_catalog_identity(item_id).await?;
         let item =
             self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
@@ -10275,22 +10391,10 @@ impl MediaManager {
 
         for (mf, inspection) in files.into_iter().zip(inspections.into_iter()) {
             total_bytes = total_bytes.saturating_add(mf.size_bytes);
-            let hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
-                bindings
-                    .iter()
-                    .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
-            });
+            let hnr_locked = guard.hnr_locked(&mf);
             match inspection {
                 Ok(identity) => {
-                    let mut siblings = self
-                        .db
-                        .find_sibling_hashes_by_inode(identity.dev, identity.ino)
-                        .await?;
-                    if let Some(source) = &mf.source_info_hash {
-                        siblings.push(source.clone());
-                    }
-                    siblings.sort();
-                    siblings.dedup();
+                    let siblings = guard.hashes(&mf).to_vec();
                     let unverified = siblings.iter().any(|hash| {
                         !bindings
                             .iter()
@@ -10305,8 +10409,8 @@ impl MediaManager {
                     {
                         sidecar_paths.insert(cand.path, cand.identity);
                     }
-                    let mut verdict = build_safety_verdict(identity.nlink, hnr_locked);
-                    if unverified || !available {
+                    let mut verdict = guard.verdict(&mf, identity.nlink);
+                    if unverified && available {
                         crate::hold_unverified_provenance(&mut verdict);
                     }
                     if verdict.safe_to_delete_file {
@@ -10328,9 +10432,7 @@ impl MediaManager {
                     uncertain = true;
                     protected_file_count += 1;
                     let mut reasons = vec![err.to_string()];
-                    if hnr_locked {
-                        reasons.extend(build_safety_verdict(1, true).reasons);
-                    }
+                    reasons.extend(guard.verdict(&mf, 1).reasons);
                     preview_files.push(CatalogDeletePreviewFile {
                         media_file_id: mf.id,
                         path: mf.path.to_string_lossy().to_string(),
@@ -10420,8 +10522,13 @@ impl MediaManager {
         reviewed: Option<&str>,
     ) -> Result<CatalogDeleteReport> {
         let _publication = self.lock_transfer_publication().await;
+        let guard = if reviewed.is_some() || opts.delete_files {
+            CatalogDeleteGuard::load(self, &[item_id.to_owned()]).await?
+        } else {
+            CatalogDeleteGuard::default()
+        };
         if let Some(digest) = reviewed {
-            let current = self.catalog_delete_preview(item_id).await?;
+            let current = self.catalog_delete_evidence(item_id, &guard).await?;
             let destructive =
                 opts.delete_files || opts.delete_empty_folder || opts.remove_transfers;
             if current.review_digest != digest
@@ -10435,13 +10542,14 @@ impl MediaManager {
                 ));
             }
         }
-        self.delete_catalog_item_locked(item_id, opts).await
+        self.delete_catalog_item_locked(item_id, opts, &guard).await
     }
 
     async fn delete_catalog_item_locked(
         &self,
         item_id: &str,
         opts: CatalogDeleteOptions,
+        guard: &CatalogDeleteGuard,
     ) -> Result<CatalogDeleteReport> {
         let item =
             self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
@@ -10463,6 +10571,7 @@ impl MediaManager {
         let bindings = self.db.list_transfer_bindings_for_item(&item.id).await?;
 
         let nlinks: Vec<u64> = if opts.delete_files && !files.is_empty() {
+            guard.require_complete()?;
             let files_for_inspect = files.clone();
             let roots_for_inspect = roots.clone();
             tokio::task::spawn_blocking(move || -> Result<Vec<u64>> {
@@ -10509,12 +10618,7 @@ impl MediaManager {
 
         if opts.delete_files && !files.is_empty() {
             for (mf, nlink) in files.iter().zip(nlinks.into_iter()) {
-                let hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
-                    bindings
-                        .iter()
-                        .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
-                });
-                let verdict = build_safety_verdict(nlink, hnr_locked);
+                let verdict = guard.verdict(mf, nlink);
                 if !verdict.safe_to_delete_file {
                     files_skipped_protected += 1;
                     skipped_reasons.extend(verdict.reasons);
@@ -10614,6 +10718,19 @@ impl MediaManager {
                         ],
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    if kind == MediaKind::Tv {
+                        // Keep-files removal must not resurrect a retired directory
+                        // under its original filesystem ID on the next scan.
+                        let err = |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());
+                        let mut locations=tx.prepare("SELECT root_path FROM tv_series_locations WHERE catalog_item_id=?1").map_err(err)?;
+                        let roots=locations.query_map([&item_id_owned],|r|r.get::<_,String>(0)).map_err(err)?;
+                        for root in roots {
+                            let key=crate::normalize_path_key(std::path::Path::new(&root.map_err(err)?));
+                            let id=format!("fs:tv:{:016x}",crate::fnv1a64(key.as_bytes()));
+                            tx.execute("INSERT OR IGNORE INTO import_exclusions(id,kind,external_id,title,year,created_at)
+                                       VALUES (?1,'tv',?2,?3,?4,?5)",params![format!("monarr:ex:tv:{id}"),id,ex.title,ex.year,now_s]).map_err(err)?;
+                        }
+                    }
                 }
                 if kind == MediaKind::ChannelFeed {
                     let _ = tx.execute(
@@ -10689,6 +10806,13 @@ impl MediaManager {
         &self,
         item_ids: &[String],
     ) -> Result<BulkCatalogDeletePreview> {
+        Ok(self.bulk_catalog_delete_evidence(item_ids).await?.0)
+    }
+
+    async fn bulk_catalog_delete_evidence(
+        &self,
+        item_ids: &[String],
+    ) -> Result<(BulkCatalogDeletePreview, CatalogDeleteGuard)> {
         if item_ids.is_empty()
             || item_ids.len() > MAX_BULK_ITEMS
             || item_ids.iter().any(|id| id.trim().is_empty())
@@ -10699,13 +10823,10 @@ impl MediaManager {
             )));
         }
         // Use the same inventory for the batch, including inaccessible mirrors.
-        let (inventory, available) = self.provenance_inventory().await;
+        let guard = CatalogDeleteGuard::load(self, item_ids).await?;
         let mut items = Vec::with_capacity(item_ids.len());
         for id in item_ids {
-            items.push(
-                self.catalog_delete_evidence(id, &inventory, available)
-                    .await?,
-            );
+            items.push(self.catalog_delete_evidence(id, &guard).await?);
         }
         // Unknown on any target also blocks a catalog-only action.
         let disposition = items
@@ -10717,12 +10838,15 @@ impl MediaManager {
             && items
                 .iter()
                 .all(|item| item.db_only_allowed && !item.mutations_locked);
-        Ok(BulkCatalogDeletePreview {
-            disposition,
-            db_only_allowed,
-            review_digest: catalog_review_digest(&items)?,
-            items,
-        })
+        Ok((
+            BulkCatalogDeletePreview {
+                disposition,
+                db_only_allowed,
+                review_digest: catalog_review_digest(&items)?,
+                items,
+            },
+            guard,
+        ))
     }
 
     pub async fn bulk_delete_catalog_items(
@@ -10732,7 +10856,7 @@ impl MediaManager {
         reviewed: Option<&str>,
     ) -> Result<BulkDeleteReport> {
         let _publication = self.lock_transfer_publication().await;
-        let current = self.bulk_catalog_delete_preview(item_ids).await?;
+        let (current, guard) = self.bulk_catalog_delete_evidence(item_ids).await?;
         if reviewed.is_some_and(|digest| digest != current.review_digest) {
             return Err(MonarrError::Policy(
                 "catalog review changed, preview again".into(),
@@ -10748,7 +10872,10 @@ impl MediaManager {
         let mut deleted_count = 0usize;
         let mut failed_count = 0usize;
         for id in item_ids {
-            match self.delete_catalog_item_locked(id, opts.clone()).await {
+            match self
+                .delete_catalog_item_locked(id, opts.clone(), &guard)
+                .await
+            {
                 Ok(rep) => {
                     deleted_count += 1;
                     results.push(BulkDeleteItemResult {
@@ -10806,7 +10933,6 @@ impl MediaManager {
         let old_path_str = mf.path.to_string_lossy().to_string();
 
         let roots = self.configured_media_roots(item.kind);
-        let bindings = self.db.list_transfer_bindings_for_item(&item.id).await?;
         let nlink = if opts.delete_from_disk {
             let mf_for_inspect = mf.clone();
             let roots_for_inspect = roots.clone();
@@ -10819,12 +10945,14 @@ impl MediaManager {
         } else {
             1
         };
-        let hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
-            bindings
-                .iter()
-                .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
-        });
-        let verdict = build_safety_verdict(nlink, hnr_locked);
+        let verdict = if opts.delete_from_disk {
+            CatalogDeleteGuard::load(self, std::slice::from_ref(&item.id))
+                .await?
+                .require_complete()?
+                .verdict(&mf, nlink)
+        } else {
+            build_safety_verdict(nlink, false)
+        };
 
         let mut deleted_from_disk = false;
         let mut superseded = false;
@@ -11229,8 +11357,16 @@ impl MediaManager {
                 .or_default()
                 .push(node_id.to_owned());
         }
+        // Include local aliases in the read-only provenance view without transferring ownership.
+        let episodes = self.db.list_catalog_nodes(item_id).await?;
+        for (node_id, file) in self.dated_tv_aliases(&episodes).await? {
+            if file.catalog_item_id == item_id {
+                nodes.entry(file.id).or_default().push(node_id);
+            }
+        }
         for ids in nodes.values_mut() {
             ids.sort();
+            ids.dedup();
         }
         Ok(nodes)
     }
@@ -11701,6 +11837,31 @@ impl MediaManager {
         if !cfg.tv_automation_enabled || self.is_stream_deferred() {
             return NORMAL;
         }
+        // Local evidence is useful even while a remote indexer is cooling down.
+        // Reconcile before selecting targets so existing videos are never retried
+        // merely because the scheduler saw the outage first.
+        if !cfg.tv_automation_dry_run
+            && self
+                .ensure_domain_mutation_allowed(MediaKind::Tv, "reconcile_paired_tv_files")
+                .is_ok()
+        {
+            match self.reconcile_paired_tv_files().await {
+                Ok(0) => {}
+                Ok(updated) => info!(updated, "Reconciled paired TV episode files"),
+                Err(err) => warn!(error = %err, "Paired TV file reconciliation failed"),
+            }
+        }
+        if !cfg.tv_automation_dry_run
+            && self
+                .ensure_domain_mutation_allowed(MediaKind::Tv, "reconcile_dated_tv_files")
+                .is_ok()
+        {
+            match self.reconcile_dated_tv_files().await {
+                Ok(0) => {}
+                Ok(updated) => info!(updated, "Reconciled dated TV episode files"),
+                Err(err) => warn!(error = %err, "Dated TV file reconciliation failed"),
+            }
+        }
         let ready = if cfg.tv_automation_dry_run {
             None
         } else {
@@ -11785,6 +11946,43 @@ impl MediaManager {
             .await
     }
 
+    // A combined broadcast is safe only if the parsed release names exactly two
+    // adjacent missing episodes matching the requested episode or season.
+    fn eligible_episode_pair(
+        title: &str,
+        ids: &[String],
+        requested: &CatalogNode,
+        nodes: &[CatalogNode],
+        missing: &HashSet<String>,
+    ) -> bool {
+        if ids.len() != 2 || ids[0] == ids[1] || !ids.iter().all(|id| missing.contains(id)) {
+            return false;
+        }
+        let parsed = parse_episode_title(title);
+        let ([season], [a, b]) = (
+            parsed.season_numbers.as_slice(),
+            parsed.episode_numbers.as_slice(),
+        ) else {
+            return false;
+        };
+        parsed.release_type == monarr_scoring::ReleaseType::MultiEpisode
+            && !parsed.is_split_episode
+            && match requested.node_kind {
+                CatalogNodeKind::Episode => ids.contains(&requested.id),
+                CatalogNodeKind::Season => requested.index_number == Some(*season),
+                _ => false,
+            }
+            && a.abs_diff(*b) == 1
+            && [a, b].iter().all(|number| {
+                nodes.iter().any(|n| {
+                    ids.contains(&n.id)
+                        && n.node_kind == CatalogNodeKind::Episode
+                        && n.index_number == Some(*season)
+                        && n.secondary_index == Some(**number)
+                })
+            })
+    }
+
     async fn hunt_tv_targets(
         &self,
         guard: crate::AutomationGuard,
@@ -11812,6 +12010,7 @@ impl MediaManager {
             profile: ArrQualityProfile,
             existing_by_node: HashMap<String, monarr_scoring::ExistingMediaSnapshot>,
             queue_by_node: HashMap<String, monarr_scoring::ExistingMediaSnapshot>,
+            missing: HashSet<String>,
             hunt_targets: Vec<TvHuntTarget>,
         }
 
@@ -11822,6 +12021,7 @@ impl MediaManager {
 
         let now = Utc::now();
         let eff_limit = batch_limit.clamp(1, 50);
+        let storage = self.storage_720p_enabled().await?;
         let mut items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
         items.sort_by(|a, b| a.id.cmp(&b.id));
         let canary_ids =
@@ -11871,10 +12071,20 @@ impl MediaManager {
         // Give recently aired, still missing episodes their own searches even
         // when older gaps would otherwise group them into a season pack.
         let mut recent = HashSet::new();
-        let recent_since = now - ChronoDuration::hours(48);
+        let priority_window = ChronoDuration::hours(48);
+        let recent_since = now - priority_window;
+        let live_backlog = scope.is_none() && !dry_run;
+        let recoveries = if live_backlog {
+            self.indexers.tv_backlog_recoveries().await?
+        } else {
+            Vec::new()
+        };
+        let mut recovery_targets = HashMap::new();
         let mut prepared_items = Vec::new();
+        let official_only = self.media_cfg().youtube_tv_auto_download;
         for item in items.into_iter().filter(|i| {
             i.monitored
+                && (!official_only || !Self::youtube_series(i))
                 && (!canary_only || canary_ids.contains(&i.id))
                 && scope.is_none_or(|(id, _)| i.id == id)
         }) {
@@ -11890,9 +12100,12 @@ impl MediaManager {
                 None
             };
             let nodes = self.db.list_catalog_nodes(&item.id).await?;
-            let profile = self
+            let mut profile = self
                 .resolve_arr_quality_profile(MediaKind::Tv, &item.quality_profile)
                 .await;
+            if storage {
+                crate::wanted_search::storage::prefer_720p(&mut profile);
+            }
             let files = self.db.list_media_files(Some(item.id.clone())).await?;
             let file_details = self.db.list_media_file_details_for_item(&item.id).await?;
             let (existing_by_node, queue_by_node) = Self::build_tv_item_snapshots(
@@ -11919,6 +12132,11 @@ impl MediaManager {
                     }) {
                         return None;
                     }
+                    // A verified date-based file can belong to a sibling catalog
+                    // entry and so be absent from this series' disk snapshots.
+                    if node.domain_meta[crate::dated_tv::KEY].as_str().is_some() {
+                        return None;
+                    }
                     if reserved.as_ref().is_some_and(|r| r.contains(&node.id)) {
                         return None;
                     }
@@ -11934,6 +12152,13 @@ impl MediaManager {
                     if scope.is_some() {
                         return matches!(node.status, NodeStatus::Wanted | NodeStatus::Missing)
                             .then(|| node.clone());
+                    }
+                    // Storage owns existing HD versions. Do not spend the
+                    // regular missing-episode budget on them as well.
+                    if storage && matches!(node.status, NodeStatus::Available | NodeStatus::Upgradeable)
+                        && existing_by_node.get(&node.id).is_some_and(|disk| disk.quality.quality.resolution_px() >= 720)
+                    {
+                        return None;
                     }
                     match node.status {
                         NodeStatus::Wanted
@@ -11960,6 +12185,21 @@ impl MediaManager {
                     }
                 })
                 .collect();
+            // Keep the eligible set across pack grouping and priority passes.
+            // A release may satisfy a second gap even if it was last searched
+            // separately, but must never drag an upgrade or queued file along.
+            let missing = wanted
+                .iter()
+                .filter(|node| {
+                    node.node_kind == CatalogNodeKind::Episode
+                        && node.monitored
+                        && matches!(node.status, NodeStatus::Wanted | NodeStatus::Missing)
+                        && node.air_or_release_at.is_some_and(|air| air <= now)
+                        && !existing_by_node.contains_key(&node.id)
+                        && !queue_by_node.contains_key(&node.id)
+                })
+                .map(|node| node.id.clone())
+                .collect();
             let mut hunt_targets = Vec::new();
             if scope.is_none() {
                 // Preserve simultaneous streaming binge-drop seasons for season-pack grouping:
@@ -11975,10 +12215,27 @@ impl MediaManager {
                     {
                         if let Some(s) = node.index_number {
                             *aired_missing_by_season.entry(s).or_default() += 1;
-                            if node
-                                .air_or_release_at
-                                .is_some_and(|air| (recent_since..=now).contains(&air))
+                            let Some(air) = node.air_or_release_at else {
+                                continue;
+                            };
+                            // One make-up lookup if the normal 48-hour priority expired
+                            // while this TV provider was down. Older gaps stay grouped.
+                            if air < recent_since
+                                && !existing_by_node.contains_key(&node.id)
+                                && !queue_by_node.contains_key(&node.id)
                             {
+                                let windows: Vec<_> = recoveries
+                                    .iter()
+                                    .filter(|w| {
+                                        air >= w.failed_at - priority_window
+                                            && air <= w.recovered_at - priority_window
+                                    })
+                                    .collect();
+                                if !windows.is_empty() {
+                                    recovery_targets.insert(node.id.clone(), windows);
+                                }
+                            }
+                            if air >= recent_since || recovery_targets.contains_key(&node.id) {
                                 *recent_by_season.entry(s).or_default() += 1;
                             }
                         }
@@ -11988,9 +12245,10 @@ impl MediaManager {
                     if node.node_kind == CatalogNodeKind::Episode
                         && node.monitored
                         && matches!(node.status, NodeStatus::Wanted | NodeStatus::Missing)
-                        && node
+                        && (node
                             .air_or_release_at
                             .is_some_and(|air| (recent_since..=now).contains(&air))
+                            || recovery_targets.contains_key(&node.id))
                     {
                         let binge_season = node.index_number.is_some_and(|s| {
                             let recent_cnt = recent_by_season.get(&s).copied().unwrap_or(0);
@@ -12046,6 +12304,7 @@ impl MediaManager {
                 profile,
                 existing_by_node,
                 queue_by_node,
+                missing,
                 hunt_targets,
             });
         }
@@ -12061,7 +12320,7 @@ impl MediaManager {
 
         // Prioritize one completely missing season that has never been searched.
         // Keep the cursor for ordinary searches and retries in catalog order.
-        let live_backlog = scope.is_none() && !dry_run;
+        let mut submitted = HashSet::new();
         let history = if live_backlog {
             self.tv_hunt_history().await?
         } else {
@@ -12204,7 +12463,9 @@ impl MediaManager {
                         }
                     }
                     if (scope.is_some() && searched_seasons.contains(&season))
-                        || prep.queue_by_node.keys().any(|id| node_ids.contains(id))
+                        || node_ids
+                            .iter()
+                            .any(|id| submitted.contains(id) || prep.queue_by_node.contains_key(id))
                     {
                         continue;
                     }
@@ -12229,7 +12490,16 @@ impl MediaManager {
                     // A release can be indexed well after airtime. Retry recent
                     // misses within the existing batch and provider budgets.
                     let cooldown = ChronoDuration::hours(if is_recent { 2 } else { 24 });
-                    let cutoff_iso = (now - cooldown).to_rfc3339();
+                    let recovery = recovery_targets.get(&cooldown_key);
+                    // A post-recovery claim already spent the one retry. The same
+                    // atomic timestamp check fences concurrent and restarted workers.
+                    let mut cutoff = now - cooldown;
+                    if let Some(windows) = recovery {
+                        if let Some(at) = windows.iter().map(|w| w.recovered_at).max() {
+                            cutoff = cutoff.min(at - ChronoDuration::nanoseconds(1));
+                        }
+                    }
+                    let cutoff_iso = cutoff.to_rfc3339();
                     // Avoid a write transaction per cooling target on every fast tick.
                     if history.get(&key).is_some_and(|ts| ts > &cutoff_iso) {
                         skipped_cooldown += 1;
@@ -12261,18 +12531,46 @@ impl MediaManager {
                     let mut candidates = Vec::new();
                     let mut any_query_ran = queries.is_empty();
                     let mut last_deferred_msg: Option<String> = None;
-                    for q in &queries {
+                    for (idx, mut q) in queries.into_iter().enumerate() {
+                        if let Some(windows) = recovery {
+                            q.indexer_ids = windows.iter().map(|w| w.indexer_id.clone()).collect();
+                        }
                         let rep = self
                             .indexers
-                            .search_with_intent(q, IndexerSearchIntent::BacklogHunt)
+                            .search_with_intent(&q, IndexerSearchIntent::BacklogHunt)
                             .await;
+                        if recovery.is_some() {
+                            for id in &q.indexer_ids {
+                                let outcome = match rep.errors.get(id) {
+                                    Some(msg) if monarr_indexers::is_permanent_auth_error(msg) => "authentication_failed",
+                                    Some(msg) if crate::sonarr_radarr::catalog_review::is_transient_indexer_deferral_msg(msg) => "deferred",
+                                    Some(_) => "failed",
+                                    None if rep.queried_indexers.contains(id) => "searched",
+                                    None => "skipped",
+                                };
+                                info!(
+                                    node_id = %cooldown_key, indexer = %id, query = idx + 1, outcome,
+                                    results = rep.results.iter().filter(|r| &r.indexer_id == id).count(),
+                                    "TV recovery episode search"
+                                );
+                            }
+                        }
                         let deferred =
                             crate::sonarr_radarr::catalog_review::search_report_deferred_all(
                                 &rep.queried_indexers,
                                 &rep.errors,
                                 rep.results.is_empty(),
                             );
-                        if !deferred {
+                        // A provider that just lost authorization again has not
+                        // returned a miss. Leave this retry available behind its gate.
+                        let auth_blocked = recovery.is_some()
+                            && !rep.queried_indexers.is_empty()
+                            && rep.queried_indexers.iter().all(|id| {
+                                rep.errors.get(id).is_some_and(|msg|
+                                    monarr_indexers::is_permanent_auth_error(msg)
+                                    || crate::sonarr_radarr::catalog_review::is_transient_indexer_deferral_msg(msg))
+                            });
+                        if !deferred && !auth_blocked {
                             any_query_ran = true;
                         } else if last_deferred_msg.is_none() {
                             last_deferred_msg = rep.errors.values().next().cloned();
@@ -12342,12 +12640,42 @@ impl MediaManager {
                         &prep.queue_by_node,
                         false,
                     );
-                    if let Some(best) = decisions.into_iter().find(|d| {
+                    // A series-page pair is a gap fill, even when found during
+                    // a season hunt whose targets also include quality upgrades.
+                    let needs_pair_check =
+                        |d: &monarr_arr::domains::sonarr::SonarrCandidateDecision| {
+                            d.target_node_ids.iter().any(|id| !node_ids.contains(id))
+                                || (d.target_node_ids.len() == 2
+                                    && d.candidate.extra.contains_key("btn_series_fallback")
+                                    && !parse_episode_title(&d.candidate.title).full_season)
+                        };
+                    let best = decisions.iter().find(|d| {
                         d.decision.approved
                             && !d.decision.temporarily_rejected
                             && !d.target_node_ids.is_empty()
-                            && d.target_node_ids.iter().all(|id| node_ids.contains(id))
-                    }) {
+                            && !d.target_node_ids.iter().any(|id| submitted.contains(id))
+                            && (!needs_pair_check(d)
+                                || Self::eligible_episode_pair(
+                                    &d.candidate.title,
+                                    &d.target_node_ids,
+                                    target_node,
+                                    &prep.nodes,
+                                    &prep.missing,
+                                ))
+                    });
+                    if recovery.is_some() {
+                        let mut reasons = BTreeMap::new();
+                        for d in &decisions {
+                            for rejection in &d.decision.rejections {
+                                *reasons
+                                    .entry(format!("{:?}", rejection.reason))
+                                    .or_insert(0) += 1;
+                            }
+                        }
+                        info!(node_id = %cooldown_key, candidates = candidates.len(),
+                              selected = best.is_some(), rejected = ?reasons, "TV recovery episode decision");
+                    }
+                    if let Some(best) = best {
                         if !dry_run {
                             let eval = score_explanation_from_sonarr_decision(
                                 &best.candidate.title,
@@ -12366,13 +12694,32 @@ impl MediaManager {
                             {
                                 continue;
                             }
+                            if recovery.is_some() || needs_pair_check(best) {
+                                let fresh = self.db.list_catalog_nodes(&prep.item.id).await?;
+                                if !best.target_node_ids.iter().all(|id| {
+                                    fresh.iter().any(|n| {
+                                        &n.id == id
+                                            && n.monitored
+                                            && n.air_or_release_at.is_some_and(|at| at <= now)
+                                            && matches!(
+                                                n.status,
+                                                NodeStatus::Wanted | NodeStatus::Missing
+                                            )
+                                            && n.domain_meta[crate::dated_tv::KEY]
+                                                .as_str()
+                                                .is_none()
+                                    })
+                                }) {
+                                    continue;
+                                }
+                            }
                             match crate::sonarr_radarr::catalog_review::ACTIVE_GRAB_SEARCH_INTENT
                                 .scope(
                                     IndexerSearchIntent::BacklogHunt,
                                     self.grab_automated_candidate(
                                         guard,
                                         &prep.item.id,
-                                        best.target_node_ids,
+                                        best.target_node_ids.clone(),
                                         &best.candidate,
                                         &eval,
                                         Some(self.media_cfg().tv_download_category),
@@ -12381,6 +12728,7 @@ impl MediaManager {
                                 .await
                             {
                                 Ok(binding) => {
+                                    submitted.extend(binding.node_ids.iter().cloned());
                                     grabbed_count += 1;
                                     info!(
                                         binding_id = %binding.id,
@@ -14310,6 +14658,32 @@ mod tests {
             Err(MonarrError::NotFound(_))
         ));
 
+        // A single-link file can still belong to a torrent via the inode index
+        // after its source tag and client row disappear.
+        let protected = show_dir.join("Andor.S01E03.mkv");
+        std::fs::write(&protected, b"kept").unwrap();
+        let mut ep = MediaFileEntry::discovered(
+            "sonarr:399999",
+            protected.clone(),
+            &protected.metadata().unwrap(),
+        );
+        ep.id = "sonarr:ef:703".into();
+        db.insert_media_file(&ep).await.unwrap();
+        db.with_conn(move|c|c.execute(
+          "INSERT INTO inode_index(path,dev,ino,nlink,size_bytes,source_transfer_hash,modified_at) VALUES('peer',?1,?2,1,4,?3,'1')",
+          params![ep.dev,ep.ino,"cc".repeat(20)]
+        ).map_err(|e|MonarrError::Database(e.to_string()))).await.unwrap();
+        let preview = mgr
+            .bulk_catalog_delete_preview(&["sonarr:399999".into()])
+            .await
+            .unwrap();
+        assert_eq!(preview.items[0].reclaimable_bytes, 3);
+        assert_eq!(preview.items[0].protected_file_count, 2);
+        let del = mgr.sonarr_compat_episode_file_delete(703).await.unwrap();
+        assert_eq!(del["deleted"], false);
+        assert!(del["reasons"].to_string().contains("5 other seeders"));
+        assert_eq!(std::fs::read(protected).unwrap(), b"kept");
+
         // Safe episode file delete removes file on disk and clears node link
         let del_safe = mgr.sonarr_compat_episode_file_delete(701).await.unwrap();
         assert_eq!(del_safe["deleted"], true);
@@ -15607,12 +15981,36 @@ mod tests {
                 backend: first.kind(),
                 name: "Example".into(),
                 state: TransferState::Downloading,
+                files: vec![monarr_core::TransferFile {
+                    index: 0,
+                    path: root.join("downloading.mkv"),
+                    size_bytes: 5,
+                    verified_bytes: 0,
+                    progress: 0.,
+                    priority: Default::default(),
+                }],
                 tags: vec![owner.marker()],
                 info_hash: hash.clone(),
                 added_at: now,
                 ..Default::default()
             };
             db.accept_torrent(&owner.job_id, &live).await?;
+            for malformed in [
+                vec![],
+                vec![monarr_core::TransferFile {
+                    path: "relative.mkv".into(),
+                    ..live.files[0].clone()
+                }],
+            ] {
+                first.show(Some(TransferInfo {
+                    files: malformed,
+                    ..live.clone()
+                }));
+                assert!(delete().await.is_err(), "incomplete transfer inventory");
+                assert!(db.get_catalog_item("item").await?.is_some());
+                assert!(path.exists());
+            }
+            first.show(None);
             sibling.show(Some(live.clone()));
             assert!(delete().await.is_err(), "sole sibling");
             first.show(Some(live.clone()));
@@ -15644,11 +16042,21 @@ mod tests {
             assert!(db.get_catalog_item("item").await?.is_some());
             assert_eq!(db.list_transfer_bindings_for_item("item").await?.len(), 1);
             first.show(Some(live.clone()));
-            assert!(mgr.catalog_delete_preview("item").await?.linked_transfers[0].safe_to_remove);
+            let preview = mgr.catalog_delete_preview("item").await?;
+            assert!(preview.linked_transfers[0].safe_to_remove);
+            assert!(!preview.files[0].safe_to_delete);
+            assert_eq!(preview.reclaimable_bytes, 0);
             if case == "catalog" {
+                // Detaching an incomplete public torrent cannot authorize file
+                // deletion with unknown seeder counts, even with a force flag.
                 let report = delete().await?;
                 assert_eq!(report.transfers_removed, 1);
-                assert!(report.deleted && !path.exists());
+                assert!(report.deleted && path.exists());
+                assert_eq!(report.files_skipped_protected, 1);
+                assert!(report
+                    .skipped_reasons
+                    .iter()
+                    .any(|r| r.contains("5 other seeders")));
             } else if case == "unconfirmed" {
                 first.detach.store(false, Ordering::SeqCst);
                 assert!(delete().await.is_err());
@@ -15902,6 +16310,87 @@ mod tests {
         assert!(del_rep.deleted);
         assert!(del_rep.exclusion_added);
         assert!(db.is_excluded(MediaKind::Movie, "438631").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn tvmaze_conflicting_tvdb_ids_hold_cached_refresh_and_fallback() -> Result<()> {
+        let dir = tempdir()?;
+        let (db, mut mgr) = build_test_tv_manager(dir.path().to_owned());
+        mgr.tvmaze_test_base = Some("http://127.0.0.1:1".into());
+        let now = Utc::now();
+        let mut item = CatalogItem {
+            id: "different-trees".into(),
+            kind: MediaKind::Tv,
+            title: "Local series".into(),
+            year: None,
+            external_id: Some("TVDB:0419429".into()),
+            monitored: true,
+            quality_profile: "Default".into(),
+            root_path: dir.path().join("Local series"),
+            status: "partial".into(),
+            metadata_json: json!({"tvdb_id":419429,"tvmaze_id":123}),
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_catalog_item(&item).await?;
+        mgr.sync_tv_episodes_from_tvmaze_array(
+            &item,
+            &[json!({
+                "id": 12, "season": 1, "number": 2, "name": "Original episode",
+                "airstamp": "2020-04-01T00:00:00Z", "type": "regular"
+            })],
+        )
+        .await?;
+        let before = db.list_catalog_nodes(&item.id).await?;
+        assert!(!before.is_empty());
+        for id in ["419429", "322673"] {
+            db.upsert_external_id(&ExternalIdRef {
+                catalog_item_id: item.id.clone(),
+                scheme: ExternalIdScheme::Tvdb,
+                value: id.into(),
+            })
+            .await?;
+        }
+        let refs = db.list_external_ids(&item.id).await?;
+        let report = mgr.refresh_tv_series_metadata(None).await?;
+        assert_eq!(report["episodes_upserted"], 0);
+        assert!(report["errors"][&item.id]
+            .as_str()
+            .unwrap()
+            .contains("Conflicting TVDB IDs"));
+        assert!(mgr
+            .list_tv_items_for_metadata_refresh(now - Duration::hours(12), 5)
+            .await?
+            .is_empty());
+        let manual = mgr.refresh_tv_series_metadata(Some(&item.id)).await?;
+        assert_eq!(manual["errors"], report["errors"]);
+        assert!(matches!(
+            mgr.refresh_tv_episodes_fallback(&item, &refs).await,
+            Err(MonarrError::Policy(_))
+        ));
+        let fresh = db.get_catalog_item(&item.id).await?.unwrap();
+        assert!(fresh.monitored);
+        assert_eq!(fresh.title, item.title);
+        assert!(fresh.metadata_json["metadata_refreshed_at"].is_null());
+        assert_eq!(json!(db.list_catalog_nodes(&item.id).await?), json!(before));
+        assert_eq!(json!(db.list_external_ids(&item.id).await?), json!(refs));
+
+        let mut linked = refs.into_iter().find(|r| r.value == "322673").unwrap();
+        item.metadata_json = json!({"tvdb_id":"322673"});
+        assert!(mgr
+            .check_episode_tvdb_ids(&item, std::slice::from_ref(&linked))
+            .await
+            .is_err());
+        item.external_id = None;
+        linked.value = "419429".into();
+        assert!(mgr
+            .check_episode_tvdb_ids(&item, std::slice::from_ref(&linked))
+            .await
+            .is_err());
+        item.external_id = Some("tvdb:0322673".into());
+        linked.value = "0".into();
+        mgr.check_episode_tvdb_ids(&item, &[linked]).await?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -16713,7 +17202,18 @@ mod tests {
             "/",
             post(move |Json(req): Json<Value>| {
                 calls.lock().unwrap().push(req["params"][1].clone());
-                async move { Json(json!({"id":req["id"], "result":{"results":0}, "error":null})) }
+                async move {
+                    let result = if req["params"][1] == json!({"tvdb": 1002}) {
+                        json!({"results":1,"torrents":{"12":{
+                            "Series":"Studio's Example Series", "Category":"Episode",
+                            "ReleaseName":"Studios.Example.Series.S05E21E22.1080p.WEB-DL-GRP",
+                            "Size":1253752981, "Seeders":11
+                        }}})
+                    } else {
+                        json!({"results":0})
+                    };
+                    Json(json!({"id":req["id"], "result":result, "error":null}))
+                }
             }),
         );
         let server = tokio::spawn(async move {
@@ -16790,6 +17290,147 @@ mod tests {
         mgr.tv_backlog_cycle().await;
         assert_eq!(seen.lock().unwrap()[2]["name"], "Season 1");
         assert!(db.get_kv("tv.hunt.false.series:s01").await?.is_some());
+        // Two episodes aged out of the 48h queue while the provider was down.
+        // The other two gaps would normally force a season pack. Persisted
+        // telemetry and claims must work even without an in-memory transition.
+        let episodes: Vec<_> = (21..=24)
+            .map(|n| {
+                json!({
+                    "id": 100+n, "season":5, "number":n, "name":"Episode",
+                    "airstamp": now - ChronoDuration::hours(if n < 23 { 400 } else { 58 }),
+                    "type":"regular"
+                })
+            })
+            .collect();
+        mgr.sync_tv_episodes_from_tvmaze_array(&item, &episodes)
+            .await?;
+        db.with_conn(move |conn| {
+            // E24 had an earlier clean miss. E23's last attempt was an auth failure.
+            Database::record_indexer_event_at(
+                conn,
+                "btn-rpc",
+                2,
+                true,
+                None,
+                Some(0),
+                now - ChronoDuration::hours(52),
+            )?;
+            for (hours, ty, ok) in [(42, 4, false), (15, 4, false), (4, 5, true), (3, 5, true)] {
+                Database::record_indexer_event_at(
+                    conn,
+                    "btn-rpc",
+                    ty,
+                    ok,
+                    None,
+                    None,
+                    now - ChronoDuration::hours(hours),
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO kv_settings(key, value_json, updated_at)
+                 VALUES ('tv.hunt.false.series:s05e23','true',?1),
+                        ('tv.hunt.false.series:s05e24','true',?2)",
+                params![
+                    (now - ChronoDuration::hours(15)).to_rfc3339(),
+                    (now - ChronoDuration::hours(52)).to_rfc3339()
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await?;
+        for n in [23, 24] {
+            let before = seen.lock().unwrap().len();
+            clock.advance_secs(60);
+            mgr.tv_backlog_cycle().await;
+            assert_eq!(seen.lock().unwrap()[before]["name"], format!("S05E{n}"));
+            assert!(db
+                .get_kv(&format!("tv.hunt.false.series:s05e{n}"))
+                .await?
+                .is_some());
+        }
+        // Neither the ordinary two-hour cooldown nor another green probe
+        // earns a second retry after a clean search following recovery.
+        db.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE kv_settings SET updated_at=?1 WHERE key GLOB 'tv.hunt.false.series:s05e*'",
+                params![(now - ChronoDuration::minutes(150)).to_rfc3339()],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Database::record_indexer_event_at(conn, "btn-rpc", 5, true, None, None, now)
+        })
+        .await?;
+        let before = seen.lock().unwrap().len();
+        clock.advance_secs(60);
+        mgr.tv_backlog_cycle().await;
+        assert!(seen.lock().unwrap()[before..]
+            .iter()
+            .all(|q| q["name"] != "S05E23" && q["name"] != "S05E24"));
+
+        let nodes = db.list_catalog_nodes(&item.id).await?;
+        let ep = nodes.iter().find(|n| n.id == "series:s05e23").unwrap();
+        let pair = ["series:s05e23".to_owned(), "series:s05e24".to_owned()];
+        for (release, accept) in [
+            ("S05E23E24", true),
+            ("S05", false),
+            ("S05E22E23", false),
+            ("S05E23E24E25", false),
+            ("S04E23E24", false),
+        ] {
+            assert_eq!(
+                MediaManager::eligible_episode_pair(
+                    &format!("Example.Series.{release}.720p.WEB-DL"),
+                    &pair,
+                    ep,
+                    &nodes,
+                    &HashSet::from(pair.clone())
+                ),
+                accept,
+                "{release}"
+            );
+        }
+        assert!(!MediaManager::eligible_episode_pair(
+            "Example.Series.S05E23E24.720p.WEB-DL",
+            &pair,
+            ep,
+            &nodes,
+            &HashSet::from([ep.id.clone()]),
+        ));
+        // Ordinary (non-recovery) paired broadcasts must survive the provider,
+        // title check, profile scoring, and the same backlog scope check.
+        let paired = CatalogItem {
+            id: "paired".into(),
+            metadata_json: json!({"tvdb_id":1002,"runtime":12}),
+            ..item
+        };
+        db.upsert_catalog_item(&paired).await?;
+        mgr.sync_tv_episodes_from_tvmaze_array(&paired, &episodes)
+            .await?;
+        let nodes = db.list_catalog_nodes(&paired.id).await?;
+        let expected = ["paired:s05e21".to_owned(), "paired:s05e22".to_owned()];
+        for id in &expected {
+            clock.advance_secs(60);
+            let report = mgr
+                .backlog_search(
+                    &paired.id,
+                    InteractiveSearchRequest {
+                        node_id: Some(id.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            assert_eq!(report.total_results, 1, "{:?}", report.errors);
+            let row = &report.results[0];
+            assert!(row.approved, "{:?}", row.rejections);
+            assert_eq!(row.target_node_ids, expected);
+            assert!(MediaManager::eligible_episode_pair(
+                &row.candidate.title,
+                &row.target_node_ids,
+                nodes.iter().find(|n| n.id == *id).unwrap(),
+                &nodes,
+                &HashSet::from(expected.clone())
+            ));
+        }
         server.abort();
         Ok(())
     }
@@ -21591,8 +22232,28 @@ mod tests {
             Err(MonarrError::Policy(_))
         ));
 
-        // Unlock and run MissingEpisodeSearch -> grabs S01E01 and records durable command outcome.
+        // Sonarr background searches share the official-channel hold with TV repairs.
         mgr.set_mutation_policy(monarr_core::config::MutationPolicy::default());
+        let mut linked = db.get_catalog_item("sonarr:444001").await?.unwrap();
+        linked.metadata_json["network"] = json!("YouTube");
+        db.upsert_catalog_item(&linked).await?;
+        let mut cfg = mgr.media_cfg();
+        cfg.youtube_tv_auto_download = true;
+        mgr.update_media_config(cfg.clone());
+        let held = mgr
+            .sonarr_compat_search_item_with_intent(
+                &linked.id,
+                Some("sonarr:444001:s01e01".into()),
+                IndexerSearchIntent::BacklogHunt,
+            )
+            .await?;
+        assert_eq!(held["grabbed"], false);
+        assert_eq!(held["deferred"], true);
+        assert!(backend.list_transfers().await?.is_empty());
+
+        // With official mode off, MissingEpisodeSearch still grabs S01E01.
+        cfg.youtube_tv_auto_download = false;
+        mgr.update_media_config(cfg);
         let search_cmd = mgr
             .arr_compat_command_execute(
                 "sonarr",

@@ -589,9 +589,21 @@ pub struct BtnTorrent {
     pub series_banner: Option<String>,
     #[serde(default)]
     pub series_poster: Option<String>,
-    #[serde(default, deserialize_with = "de_opt_u64_lenient", alias = "TvdbID")]
+    #[serde(
+        default,
+        deserialize_with = "de_opt_u64_positive",
+        alias = "TvdbID",
+        alias = "TVDBID",
+        alias = "TVDBId"
+    )]
     pub tvdb_id: Option<u64>,
-    #[serde(default, alias = "ImdbID")]
+    #[serde(
+        default,
+        deserialize_with = "de_opt_imdb_id",
+        alias = "ImdbID",
+        alias = "IMDBID",
+        alias = "IMDBId"
+    )]
     pub imdb_id: Option<String>,
     #[serde(default)]
     pub release_name: String,
@@ -1845,19 +1857,30 @@ impl BtnJsonRpcClient {
         filter
     }
 
-    fn season_pack_fallback(
+    fn series_fallback_target(
         query: &SearchQuery,
         intent: IndexerSearchIntent,
-        mut filter: BtnSearchFilter,
-    ) -> Option<BtnSearchFilter> {
-        let season = query.season.filter(|&n| n > 0)?;
-        let episode = query.episode.filter(|&n| n > 0)?;
+        filter: &BtnSearchFilter,
+    ) -> Option<(i32, Option<i32>)> {
+        let season = i32::try_from(query.season.filter(|&n| n > 0)?).ok()?;
+        let episode = match query.episode {
+            Some(0) => return None,
+            Some(n) => Some(i32::try_from(n).ok()?),
+            None => None,
+        };
+        let has_series_id = filter.tvdb.is_some_and(|id| id > 0)
+            || filter
+                .imdb
+                .as_deref()
+                .and_then(|id| id.parse::<u64>().ok())
+                .is_some_and(|id| id > 0);
         if !matches!(
             intent,
             IndexerSearchIntent::Interactive | IndexerSearchIntent::BacklogHunt
         ) || query.kind != Some(MediaKind::Tv)
-            || (filter.tvdb.is_none() && filter.imdb.is_none())
-            || query.season_pack.is_some()
+            || !has_series_id
+            || query.season_pack == Some(false)
+            || (query.season_pack == Some(true) && episode.is_some())
             || query.air_date.is_some()
             || query.absolute_episode.is_some()
         {
@@ -1866,16 +1889,62 @@ impl BtnJsonRpcClient {
         // Sonarr also supplies "Series SxxExx" alongside an IMDb lookup.
         // Leave other explicit search text scoped to the original request.
         if let Some(text) = query.text.as_deref().map(str::trim) {
-            if !text.is_empty() && !text.ends_with(&format!(" S{season:02}E{episode:02}")) {
+            let suffix = match episode {
+                Some(n) => format!(" S{season:02}E{n:02}"),
+                None => format!(" S{season:02}"),
+            };
+            if !text.is_empty() && !text.ends_with(&suffix) {
                 return None;
             }
         }
-        filter.category = Some(BtnCategory::Season);
-        filter.name = Some(format!("Season {season}"));
-        Some(filter)
+        Some((season, episode))
     }
 
-    fn map_torrent_to_candidate(&self, key_id: &str, t: &BtnTorrent) -> ReleaseCandidate {
+    fn matches_series_ids(filter: &BtnSearchFilter, torrent: &BtnTorrent) -> bool {
+        if filter
+            .tvdb
+            .zip(torrent.tvdb_id)
+            .is_some_and(|(a, b)| a != b)
+        {
+            return false;
+        }
+        filter
+            .imdb
+            .as_deref()
+            .zip(torrent.imdb_id.as_deref())
+            .is_none_or(|(a, b)| {
+                a.trim_start_matches('0') == b.trim_start_matches("tt").trim_start_matches('0')
+            })
+    }
+
+    fn matches_series_fallback(torrent: &BtnTorrent, season: i32, episode: Option<i32>) -> bool {
+        let name = if torrent.release_name.trim().is_empty() {
+            &torrent.group_name
+        } else {
+            &torrent.release_name
+        };
+        let parsed = monarr_scoring::parse_episode_title(name);
+        if parsed.season_numbers != [season] || parsed.is_split_episode {
+            return false;
+        }
+        let category = torrent.category.trim();
+        if parsed.full_season {
+            return category.is_empty() || category.eq_ignore_ascii_case("Season");
+        }
+        // Return only explicit adjacent pairs. The normal domain checks
+        // still decide whether both belong to this series and are wanted.
+        matches!(parsed.episode_numbers.as_slice(), [a, b]
+            if *a > 0 && *b == *a + 1 && episode.is_none_or(|n| n == *a || n == *b))
+            && (category.is_empty() || category.eq_ignore_ascii_case("Episode"))
+    }
+
+    fn map_torrent_to_candidate(
+        &self,
+        key_id: &str,
+        t: &BtnTorrent,
+        scoped_tvdb: Option<u64>,
+        series_fallback: bool,
+    ) -> ReleaseCandidate {
         let id = t
             .torrent_id
             .or(t.group_id)
@@ -1889,6 +1958,15 @@ impl BtnJsonRpcClient {
             t.series.clone()
         };
         let mut extra = BTreeMap::new();
+        if !t.series.trim().is_empty() {
+            extra.insert("btn_series".to_string(), t.series.clone());
+        }
+        if series_fallback {
+            extra.insert("btn_series_fallback".to_string(), "true".to_string());
+        }
+        if t.tvdb_id.is_none() && scoped_tvdb.is_some() {
+            extra.insert("btn_inferred_tvdb".to_string(), "true".to_string());
+        }
         if !t.origin.is_empty() {
             extra.insert("origin".to_string(), t.origin.clone());
         }
@@ -1923,15 +2001,9 @@ impl BtnJsonRpcClient {
             upload_volume_factor: 1.0,
             published_at,
             categories: vec![5000],
-            imdb_id: t.imdb_id.clone().map(|s| {
-                if s.starts_with("tt") {
-                    s
-                } else {
-                    format!("tt{s}")
-                }
-            }),
+            imdb_id: t.imdb_id.clone(),
             tmdb_id: None,
-            tvdb_id: t.tvdb_id,
+            tvdb_id: t.tvdb_id.or(scoped_tvdb),
             protocol: "torrent".to_string(),
             extra,
         }
@@ -1945,23 +2017,60 @@ impl BtnJsonRpcClient {
         let filter = Self::build_filter_from_query(query);
         let limit = query.limit.unwrap_or(50).clamp(1, 250);
         let mut resp = self.get_torrents(&filter, limit, 0, intent).await?;
-        // BTN can retire individual episodes once a season pack is available.
-        // A successful empty lookup is the only reason to spend another request.
+        let mut series_fallback = false;
+        // BTN's exact group-name lookup can miss bundles (S01E01E02) and
+        // episodes retired into packs. Use one cached page per series, shared
+        // across episode numbers and caller limits, within the two-call burst.
         if resp.results == 0 && resp.torrents.is_empty() {
-            if let Some(pack) = Self::season_pack_fallback(query, intent, filter) {
-                resp = self.get_torrents(&pack, limit, 0, intent).await?;
+            if let Some((season, episode)) = Self::series_fallback_target(query, intent, &filter) {
+                const PAGE_SIZE: usize = 250;
+                let mut series = BtnSearchFilter {
+                    tvdb: filter.tvdb,
+                    imdb: filter.imdb.clone(),
+                    ..Default::default()
+                };
+                resp = self.get_torrents(&series, PAGE_SIZE, 0, intent).await?;
+                let truncated =
+                    resp.results > resp.torrents.len() as u64 || resp.torrents.len() == PAGE_SIZE;
+                resp.torrents.retain(|_, t| {
+                    Self::matches_series_ids(&series, t)
+                        && Self::matches_series_fallback(t, season, episode)
+                });
+                if !resp.torrents.is_empty() {
+                    series_fallback = true;
+                    tracing::info!(
+                        indexer = %self.indexer_id, season, episode,
+                        matches = resp.torrents.len(), truncated,
+                        "BTN series fallback found matching releases"
+                    );
+                } else if truncated && episode.is_some() {
+                    // An older pack may be beyond the page. A gate deferral
+                    // propagates so the next attempt can reuse both cached calls.
+                    series.category = Some(BtnCategory::Season);
+                    series.name = Some(format!("Season {season}"));
+                    resp = self.get_torrents(&series, limit, 0, intent).await?;
+                }
             }
         }
         let mut out: Vec<ReleaseCandidate> = resp
             .torrents
             .iter()
-            .map(|(k, t)| self.map_torrent_to_candidate(k, t))
+            .filter(|(_, t)| Self::matches_series_ids(&filter, t))
+            .map(|(k, t)| {
+                self.map_torrent_to_candidate(
+                    k,
+                    t,
+                    filter.tvdb.filter(|&id| id > 0),
+                    series_fallback,
+                )
+            })
             .collect();
         out.sort_by(|a, b| {
             b.seeders
                 .cmp(&a.seeders)
                 .then_with(|| a.title.cmp(&b.title))
         });
+        out.truncate(limit);
         Ok(out)
     }
 }
@@ -2132,17 +2241,16 @@ mod tests {
                         "getTorrents" => {
                             let filter = body.pointer("/params/1").cloned().unwrap_or_default();
                             if filter["tvdb"] == 123456 {
-                                assert_eq!(body["params"][2], 7);
                                 assert_eq!(body["params"][3], 0);
                                 if filter["category"] == "Episode" {
+                                    assert_eq!(body["params"][2], 7);
                                     assert_eq!(filter["name"], "S04E05");
                                     return Json(serde_json::json!({
                                         "id": body["id"], "result": { "results": "0" }, "error": null
                                     }));
                                 }
-                                assert_eq!(filter, serde_json::json!({
-                                    "tvdb": 123456, "category": "Season", "name": "Season 4"
-                                }));
+                                assert_eq!(body["params"][2], 250);
+                                assert_eq!(filter, serde_json::json!({"tvdb": 123456}));
                                 return Json(serde_json::json!({
                                     "id": body["id"],
                                     "result": { "results": 1, "torrents": { "999002": {
@@ -2379,6 +2487,125 @@ mod tests {
             row.torrent_info.as_ref().map(|t| t.series.as_str()),
             Some("Severance")
         );
+    }
+
+    #[tokio::test]
+    async fn series_fallback_finds_pairs_and_paces_truncated_pack_searches() -> Result<()> {
+        use serde_json::{json, Value};
+
+        let app = Router::new().route("/", post(|Json(body): Json<Value>| async move {
+            let filter = &body["params"][1];
+            let result = if filter["category"] == "Episode" {
+                json!({"results": 0})
+            } else if filter["tvdb"] == 123456 {
+                if filter["category"] == "Season" {
+                    assert_eq!(filter["name"], "Season 5");
+                    json!({"results": 0})
+                } else {
+                    assert_eq!(filter, &json!({"tvdb": 123456}));
+                    assert_eq!(body["params"][2], 250);
+                    json!({"results": 9, "torrents": {
+                        "1": {"ReleaseName": "Example.S05E21E22.720p", "Category": "Episode",
+                              "Series": "Example", "Seeders": 9},
+                        "2": {"ReleaseName": "Example.S05E21-E22.1080p", "TVDBID": "123456", "Seeders": 2},
+                        "3": {"ReleaseName": "Example.S05E19E20.720p"},
+                        "4": {"ReleaseName": "Example.S05E21E22E23.720p"},
+                        "5": {"ReleaseName": "Example.S04E21E22.720p"},
+                        "6": {"ReleaseName": "Example.S05E21E23.720p"},
+                        "7": {"ReleaseName": "Other.S05E21E22.720p", "TvdbID": 333333},
+                        "8": {"ReleaseName": "Example.S05E21E22.720p", "Category": "Season"},
+                        "9": {"ReleaseName": "Example.S05E21.720p"}
+                    }})
+                }
+            } else if filter["category"] == "Season" {
+                assert_eq!(filter, &json!({"imdb": "0123456", "category":"Season", "name":"Season 1"}));
+                json!({"results": 1, "torrents": {
+                    "10": {"ReleaseName":"Another.Show.S01.720p", "Category":"Season", "ImdbID":123456}
+                }})
+            } else {
+                assert_eq!(filter, &json!({"imdb": "0123456"}));
+                json!({"results": 300, "torrents": {
+                    "11": {"ReleaseName":"Other.Show.S01E01E02.720p", "ImdbID": 654321}
+                }})
+            };
+            Json(json!({"id":body["id"], "result":result, "error":null}))
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut cfg = test_cfg(format!("http://{}/", listener.local_addr()?));
+        cfg.kind = IndexerKind::BtnJsonRpc;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let clock = Arc::new(crate::ControllableIndexerClock::new(Utc::now()));
+        let hub = crate::IndexerHub::from_configs_with_clock(
+            &[cfg],
+            monarr_db::Database::open_in_memory()?,
+            monarr_core::EventBus::default(),
+            clock.clone(),
+        )?;
+        let mut query = SearchQuery {
+            kind: Some(MediaKind::Tv),
+            tvdb_id: Some(123456),
+            season: Some(5),
+            episode: Some(21),
+            ..Default::default()
+        };
+        let hunt = IndexerSearchIntent::BacklogHunt;
+        let first = hub.search_with_intent(&query, hunt).await;
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        assert_eq!(
+            first
+                .results
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            ["1", "2"]
+        );
+        assert_eq!(first.results[0].tvdb_id, Some(123456));
+        assert_eq!(first.results[0].extra["btn_series"], "Example");
+        assert_eq!(first.results[0].extra["btn_inferred_tvdb"], "true");
+        assert_eq!(first.results[1].extra["btn_series_fallback"], "true");
+        assert!(!first.results[1].extra.contains_key("btn_inferred_tvdb"));
+        assert_eq!(hub.remaining_hourly_quota("btn-rpc").await, Some(148));
+
+        // Either member, and a season-only query, reuse the same series page.
+        clock.advance_secs(30);
+        query.episode = Some(22);
+        query.limit = Some(1);
+        let second = hub
+            .search_with_intent(&query, IndexerSearchIntent::Interactive)
+            .await;
+        assert_eq!(second.results.len(), 1);
+        assert_eq!(second.results[0].id, "1");
+        clock.advance_secs(30);
+        query.episode = None;
+        query.limit = None;
+        query.season_pack = Some(true);
+        let season = hub.search_with_intent(&query, hunt).await;
+        assert_eq!(season.results.len(), 3);
+        assert_eq!(hub.remaining_hourly_quota("btn-rpc").await, Some(146));
+
+        // A large series needs an older pack. The third send must defer,
+        // then succeed using just one token after the gate reopens.
+        clock.advance_secs(60);
+        let old = SearchQuery {
+            kind: Some(MediaKind::Tv),
+            imdb_id: Some("tt0123456".into()),
+            text: Some("Another Show S01E02".into()),
+            season: Some(1),
+            episode: Some(2),
+            ..Default::default()
+        };
+        let deferred = hub.search_with_intent(&old, hunt).await;
+        assert!(deferred.errors.contains_key("btn-rpc"));
+        assert_eq!(hub.remaining_hourly_quota("btn-rpc").await, Some(144));
+        clock.advance_secs(30);
+        let pack = hub.search_with_intent(&old, hunt).await;
+        assert!(pack.errors.is_empty(), "{:?}", pack.errors);
+        assert_eq!(pack.results.len(), 1);
+        assert_eq!(pack.results[0].id, "10");
+        assert!(!pack.results[0].extra.contains_key("btn_series_fallback"));
+        assert_eq!(hub.remaining_hourly_quota("btn-rpc").await, Some(143));
+        server.abort();
+        Ok(())
     }
 
     #[tokio::test]

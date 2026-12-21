@@ -5,11 +5,18 @@ tokio::task_local! { pub(crate) static DEFER_TRANSFER_FINISH: (); }
 
 mod catalog_coverage;
 mod catalog_runtime;
+mod catalog_seeding;
+#[cfg(feature = "tv")]
+mod dated_tv;
 pub mod domain_automation;
+#[cfg(feature = "tv")]
+mod edition_identity;
 pub mod import_arr;
 pub mod metadata;
 mod movie_owner_import;
 mod music_automation;
+#[cfg(feature = "tv")]
+mod paired_tv;
 // Music and reading automation also persist delayed candidates.
 mod pending_releases;
 mod recovery;
@@ -28,6 +35,10 @@ mod tv_rss_runtime;
 #[cfg(any(feature = "tv", feature = "movies"))]
 mod video_rescan;
 mod wanted_search;
+#[cfg(feature = "tv")]
+use wanted_search::stall::Recovery;
+#[cfg(feature = "tv")]
+pub use wanted_search::stall::StallRecheck;
 
 pub use catalog_runtime::CatalogMediaModule;
 pub use domain_automation::{ManualImportExecuteItem, MovieRssSyncReport};
@@ -234,6 +245,8 @@ pub(crate) struct AutomationGuard {
     kind: MediaKind,
     cfg_generation: u64,
     reviewed_movie: bool,
+    #[cfg(any(feature = "tv", feature = "movies"))]
+    storage_replacement_bytes: Option<u64>,
 }
 
 #[async_trait]
@@ -269,6 +282,10 @@ pub struct MediaManager {
     storage_download_roots: Arc<std::sync::RwLock<Vec<PathBuf>>>,
     arr_sources: Arc<std::sync::RwLock<Vec<ArrSourceConfig>>>,
     boot_discovered: Arc<AtomicBool>,
+    #[cfg(feature = "tv")]
+    dated_tv_scan: Arc<tokio::sync::Mutex<Option<dated_tv::Scan>>>,
+    #[cfg(feature = "tv")]
+    paired_tv_scan: Arc<tokio::sync::Mutex<Option<Instant>>>,
     shared_runtime: Arc<tokio::sync::Mutex<MediaSharedRuntime>>,
     // Serialize completion, blocklist and recovery writes across event and polling paths.
     completion_lock: Arc<tokio::sync::Mutex<()>>,
@@ -421,6 +438,10 @@ impl MediaManager {
             storage_download_roots: Arc::new(std::sync::RwLock::new(Vec::new())),
             arr_sources: Arc::new(std::sync::RwLock::new(arr_sources)),
             boot_discovered: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "tv")]
+            dated_tv_scan: Default::default(),
+            #[cfg(feature = "tv")]
+            paired_tv_scan: Default::default(),
             shared_runtime: Arc::new(tokio::sync::Mutex::new(MediaSharedRuntime::default())),
             completion_lock: Arc::new(tokio::sync::Mutex::new(())),
             transfer_visibility: Arc::new(tokio::sync::RwLock::new(())),
@@ -551,6 +572,8 @@ impl MediaManager {
             kind,
             cfg_generation: *self.cfg_watch.borrow(),
             reviewed_movie: false,
+            #[cfg(any(feature = "tv", feature = "movies"))]
+            storage_replacement_bytes: None,
         }
     }
 
@@ -559,6 +582,23 @@ impl MediaManager {
         guard: crate::AutomationGuard,
         item_id: &str,
         node_ids: &[String],
+    ) -> Result<()> {
+        self.verify_grab_guard(
+            guard,
+            item_id,
+            node_ids,
+            #[cfg(feature = "tv")]
+            None,
+        )
+        .await
+    }
+
+    async fn verify_grab_guard(
+        &self,
+        guard: crate::AutomationGuard,
+        item_id: &str,
+        node_ids: &[String],
+        #[cfg(feature = "tv")] recovery: Option<&Recovery<'_>>,
     ) -> Result<()> {
         if *self.cfg_watch.borrow() != guard.cfg_generation {
             return Err(MonarrError::Policy(
@@ -625,6 +665,27 @@ impl MediaManager {
                         "automation target node '{nid}' is unmonitored"
                     )));
                 }
+            }
+        }
+
+        #[cfg(any(feature = "tv", feature = "movies"))]
+        {
+            #[cfg(feature = "tv")]
+            let recovered = if let Some(ctx) = recovery {
+                Box::pin(ctx.validate(self, &item, node_ids)).await?;
+                true
+            } else {
+                false
+            };
+            #[cfg(not(feature = "tv"))]
+            let recovered = false;
+            if !recovered {
+                Box::pin(self.check_storage_automation(
+                    &item,
+                    node_ids,
+                    guard.storage_replacement_bytes,
+                ))
+                .await?;
             }
         }
 
@@ -1226,7 +1287,21 @@ impl MediaManager {
         self.db.list_catalog_nodes(item_id).await
     }
 
+    #[cfg(feature = "tv")]
+    pub async fn request_youtube_matching(&self) {
+        *self.dated_tv_scan.lock().await = None;
+    }
+
     pub async fn add_external_id(&self, ext: ExternalIdRef) -> Result<()> {
+        #[cfg(feature = "tv")]
+        if ext.scheme == monarr_core::ExternalIdScheme::YouTubeChannel {
+            // Serialize enrollment with local matching, including a scan already
+            // in progress. The next worker tick must match the new scope first.
+            let mut scan = self.dated_tv_scan.lock().await;
+            self.db.upsert_external_id(&ext).await?;
+            *scan = None;
+            return Ok(());
+        }
         self.db.upsert_external_id(&ext).await
     }
 
@@ -1255,8 +1330,16 @@ impl MediaManager {
         intent: Option<&mut TransferBinding>,
         target: GrabTarget<'_>,
     ) -> Result<TransferInfo> {
-        self.submit_candidate_guarded(candidate, category, intent, target, None)
-            .await
+        self.submit_candidate_guarded(
+            candidate,
+            category,
+            intent,
+            target,
+            None,
+            #[cfg(feature = "tv")]
+            None,
+        )
+        .await
     }
 
     async fn submit_candidate_guarded(
@@ -1266,6 +1349,7 @@ impl MediaManager {
         mut intent: Option<&mut TransferBinding>,
         target: GrabTarget<'_>,
         guard: Option<AutomationGuard>,
+        #[cfg(feature = "tv")] recovery: Option<&Recovery<'_>>,
     ) -> Result<TransferInfo> {
         Box::pin(async move {
             let owner = monarr_core::movie_owner::current()?;
@@ -1334,8 +1418,7 @@ impl MediaManager {
                     candidate.info_hash.as_deref(),
                     Some(ledger_id),
                 )
-                .await
-                .unwrap_or(false)
+                .await?
         {
             return Err(MonarrError::Policy(format!(
                 "refusing repeat BTN snatch for '{}' (id={}): already recorded in tracker_snatches (rules.php 1.11)",
@@ -1419,13 +1502,27 @@ impl MediaManager {
                     timeout_override: None,
                 })
                 .await?;
+            #[cfg(feature = "tv")]
+            if let Some(ctx) = recovery {
+                ctx.record_fetch(self, candidate).await?;
+            }
             if let Some(id) = payload.resolved_indexer_id.filter(|s| !s.trim().is_empty()) {
                 effective_indexer_id = id;
             }
             release_transfer_source(&candidate.protocol, payload.bytes)?
         };
 
+        #[cfg(any(feature = "tv", feature = "movies"))]
+        if guard.is_some_and(|g| g.storage_replacement_bytes.is_some())
+            && matches!(source, TransferSource::NzbBytes(_))
+        {
+            return Err(MonarrError::Policy("720p replacement requires a torrent".into()));
+        }
         let mut add_req = AddTransferRequest::from_source(source);
+        #[cfg(feature = "tv")]
+        if recovery.is_some() && !matches!(add_req.source, TransferSource::TorrentBytes(_)) {
+            return Err(MonarrError::Policy("TV recovery requires verifiable torrent metadata".into()));
+        }
         add_req.category = category;
         if let Some(o) = pilot {
             add_req.save_path = Some(o.save_path.clone());
@@ -1490,26 +1587,40 @@ impl MediaManager {
                     self.transfers.prepare_transfer(&add_req).await?
                 }
             };
+            #[cfg(any(feature = "tv", feature = "movies"))]
+            if guard.is_some_and(|g| g.storage_replacement_bytes.is_some())
+                && backend.kind() != TransferBackendKind::Qbittorrent
+            {
+                return Err(MonarrError::Policy("720p replacement needs a managed qBittorrent route".into()));
+            }
             binding.info_hash = hash;
             binding.indexer_id = Some(effective_indexer_id.clone());
-            if let Some(guard) = guard {
-                self.verify_automation_guard(guard, &binding.catalog_item_id, &binding.node_ids)
-                    .await?;
+            #[cfg(feature = "tv")]
+            if let Some(ctx) = recovery {
+                ctx.prepare(self, backend.as_ref(), binding, &mut add_req).await?;
             }
-            let (attempt, claim_rev) = self
-                .db
-                .reserve_torrent_target_with_context(
-                    backend.kind(),
-                    backend.instance_id(),
-                    add_req.category.clone(),
-                    binding,
-                    matches!(target, GrabTarget::Explicit(_)),
-                    matches!(target, GrabTarget::Pinned(_)),
-                    source_kind,
-                    tracker_or_indexer.as_deref(),
-                    (!dl_trimmed.is_empty()).then_some(dl_trimmed),
-                )
-                .await?;
+            if let Some(guard) = guard {
+                self.verify_grab_guard(guard, &binding.catalog_item_id, &binding.node_ids,
+                    #[cfg(feature = "tv")] recovery).await?;
+            }
+            let locator = (!dl_trimmed.is_empty()).then_some(dl_trimmed);
+            #[cfg(feature = "tv")]
+            let paired = if let Some(ctx) = recovery {
+                Some(self.db.reserve_stall_recovery_torrent(ctx.source, backend.instance_id(),
+                    add_req.category.clone(), binding, tracker_or_indexer.as_deref(), locator).await?)
+            } else {
+                None
+            };
+            #[cfg(not(feature = "tv"))]
+            let paired = None;
+            let (attempt, claim_rev) = match paired {
+                Some(pair) => pair,
+                None => self.db.reserve_torrent_target_with_context(
+                    backend.kind(), backend.instance_id(), add_req.category.clone(), binding,
+                    matches!(target, GrabTarget::Explicit(_)), matches!(target, GrabTarget::Pinned(_)),
+                    source_kind, tracker_or_indexer.as_deref(), locator,
+                ).await?,
+            };
             Box::pin(self.submit_bound_torrent_attempt(
                 backend.as_ref(),
                 add_req,
@@ -2135,6 +2246,8 @@ impl MediaManager {
             category,
             None,
             Some(guard),
+            #[cfg(feature = "tv")]
+            None,
         ))
         .await
     }
@@ -2149,7 +2262,15 @@ impl MediaManager {
         instance: Option<&str>,
     ) -> Result<TransferBinding> {
         Box::pin(self.grab_candidate_on_instance_guarded(
-            item_id, node_ids, candidate, eval, category, instance, None,
+            item_id,
+            node_ids,
+            candidate,
+            eval,
+            category,
+            instance,
+            None,
+            #[cfg(feature = "tv")]
+            None,
         ))
         .await
     }
@@ -2164,6 +2285,7 @@ impl MediaManager {
         category: Option<String>,
         instance: Option<&str>,
         guard: Option<AutomationGuard>,
+        #[cfg(feature = "tv")] recovery: Option<&Recovery<'_>>,
     ) -> Result<TransferBinding> {
         if instance.is_some_and(|s| !monarr_core::config::is_valid_instance_id(s)) {
             return Err(MonarrError::Parse("invalid instance_id".into()));
@@ -2175,8 +2297,14 @@ impl MediaManager {
             None => None,
         };
         if let Some(guard) = guard {
-            self.verify_automation_guard(guard, item_id, &node_ids)
-                .await?;
+            self.verify_grab_guard(
+                guard,
+                item_id,
+                &node_ids,
+                #[cfg(feature = "tv")]
+                recovery,
+            )
+            .await?;
         }
         let item =
             self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
@@ -2184,6 +2312,21 @@ impl MediaManager {
             })?;
         self.ensure_domain_mutation_allowed(item.kind, "grab_candidate_on_instance")?;
         self.db.ensure_catalog_acquisition_allowed(item_id).await?;
+        // A show may have gained an official channel while an indexer search
+        // was in progress. Sonarr background commands can run without a guard.
+        #[cfg(feature = "tv")]
+        if (guard.is_some()
+            || matches!(
+                crate::sonarr_radarr::catalog_review::ACTIVE_GRAB_SEARCH_INTENT.try_with(|i| *i),
+                Ok(monarr_core::IndexerSearchIntent::BacklogHunt)
+            ))
+            && Self::youtube_series(&item)
+            && self.media_cfg().youtube_tv_auto_download
+        {
+            return Err(MonarrError::Policy(
+                "Automatic episode downloads for this series use official YouTube channels".into(),
+            ));
+        }
         let scope = monarr_core::movie_owner::current()?;
         let pilot = scope.filter(|o| o.item_id == item_id);
         if let Some(o) = scope {
@@ -2227,6 +2370,20 @@ impl MediaManager {
         } else {
             None
         };
+        #[cfg(feature = "tv")]
+        let configured_pin = if let Some(ctx) = recovery {
+            if guard.is_none()
+                || instance.is_some()
+                || configured_pin
+                    .as_ref()
+                    .is_some_and(|id| id != &ctx.live.instance_id)
+            {
+                return Err(MonarrError::Policy("Stall recovery client changed".into()));
+            }
+            Some(ctx.live.instance_id.clone())
+        } else {
+            configured_pin
+        };
         let target = match (instance, configured_pin.as_deref()) {
             (Some(inst), _) => GrabTarget::Explicit(inst),
             (None, Some(pin)) => GrabTarget::Pinned(pin),
@@ -2246,6 +2403,14 @@ impl MediaManager {
 
         self.check_binding_nodes(item_id, &node_ids, guard.is_none())
             .await?;
+        // Avoid fetching the release for a duplicate. Both torrent and Usenet
+        // reservations recheck TV coverage in the dispatch transaction.
+        if item.kind == MediaKind::Tv && self.db.tv_acquisition_blocked(&item.id, &node_ids).await?
+        {
+            return Err(MonarrError::Policy(
+                "TV target overlaps an existing episode or acquisition".into(),
+            ));
+        }
         #[cfg(feature = "tv")]
         let replay_gate = if !node_ids.is_empty() {
             let nodes = self.db.list_catalog_nodes(item_id).await?;
@@ -2264,6 +2429,14 @@ impl MediaManager {
             None
         };
         let mut grab_explanation = serde_json::to_value(eval).unwrap_or_default();
+        #[cfg(any(feature = "tv", feature = "movies"))]
+        if guard.is_some_and(|g| g.storage_replacement_bytes.is_some()) {
+            grab_explanation[wanted_search::storage::REPLACEMENT_MARKER] = Value::Bool(true);
+        }
+        #[cfg(feature = "tv")]
+        if let Some(ctx) = recovery {
+            grab_explanation[wanted_search::stall::MARKER] = Value::String(ctx.source.id.clone());
+        }
         #[cfg(feature = "tv")]
         if let Some(ref gate) = replay_gate {
             let obj = grab_explanation.as_object_mut().ok_or_else(|| {
@@ -2295,8 +2468,15 @@ impl MediaManager {
             updated_at: now,
         };
         let job_id = binding.id.clone();
-        let submit =
-            self.submit_candidate_guarded(candidate, category, Some(&mut binding), target, guard);
+        let submit = self.submit_candidate_guarded(
+            candidate,
+            category,
+            Some(&mut binding),
+            target,
+            guard,
+            #[cfg(feature = "tv")]
+            recovery,
+        );
         let transfer = if pilot.is_some() {
             monarr_core::movie_owner::dispatch(job_id, submit).await?
         } else {
@@ -3929,6 +4109,17 @@ impl MediaManager {
             }
             self.ensure_domain_mutation_allowed(catalog_kind, "process_completed_transfer")?;
             self.db.ensure_catalog_acquisition_allowed(&item.id).await?;
+            #[cfg(feature = "tv")]
+            if catalog_kind == MediaKind::Tv
+                && torrent.is_some()
+                && self.db.recovery_peer_published(&binding).await?
+            {
+                self.db.record_transfer_hold(&binding.id,"recovery_overlap",
+                    "Another release has already supplied these episodes. Both torrents were retained.",
+                    &binding.info_hash).await?;
+                incomplete_import = true;
+                continue;
+            }
             if needs_unpack {
                 self.db
                     .update_transfer_import_state(&binding, TransferBindingState::PendingUnpack)
@@ -4087,6 +4278,47 @@ impl MediaManager {
                         completion_candidates(catalog_kind, binding_detail.map(|d| &d.info));
                     (&live_candidates.0, live_candidates.1)
                 };
+
+            #[cfg(feature = "tv")]
+            if binding
+                .grab_explanation
+                .get(wanted_search::stall::MARKER)
+                .is_some()
+                && (missing_files
+                    || binding_detail.is_none_or(|d| {
+                        d.info
+                            .files
+                            .iter()
+                            .any(|f| f.priority == TransferFilePriority::DoNotDownload)
+                    })
+                    || !wanted_search::recovery_manifest::matches_import(
+                        &self.db, &binding, candidates,
+                    )
+                    .await?)
+            {
+                warn!(binding_id = %binding.id, "Cleanuperr alternate does not match the selected 720p episodes, holding for review");
+                self.db
+                    .update_transfer_import_state(&binding, TransferBindingState::ReadyToImport)
+                    .await?;
+                incomplete_import = true;
+                continue;
+            }
+            #[cfg(any(feature = "tv", feature = "movies"))]
+            if binding.grab_explanation[wanted_search::storage::REPLACEMENT_MARKER] == true
+                && (missing_files
+                    || !wanted_search::storage::matches_downloaded_video(
+                        item.kind,
+                        &binding.release_title,
+                        candidates,
+                    ))
+            {
+                warn!(binding_id = %binding.id, "720p download disagrees with the selected release, holding for review");
+                self.db
+                    .update_transfer_import_state(&binding, TransferBindingState::ReadyToImport)
+                    .await?;
+                incomplete_import = true;
+                continue;
+            }
 
             // A transfer hash represents the whole pack. Only skip the exact
             // sources already imported, including copies with a different inode.
@@ -4306,7 +4538,7 @@ impl MediaManager {
             }
             #[cfg(feature = "tv")]
             let tv_resolution = if catalog_kind == MediaKind::Tv
-                && !other_installed_nodes.is_empty()
+                && (!other_installed_nodes.is_empty() || binding.node_ids.len() > 1)
             {
                 let nodes = self.db.list_catalog_nodes(&binding.catalog_item_id).await?;
                 let meta = monarr_arr::domains::sonarr::SonarrSeriesMeta::from_catalog_item(&item);
@@ -4410,41 +4642,48 @@ impl MediaManager {
                             }
                         })
                 };
-                if catalog_kind == MediaKind::Tv
-                    && (ambiguous_other_installed || !other_installed_nodes.is_empty())
+                #[cfg(feature = "tv")]
+                let target_nodes = if let Some((ref tv_nodes, ref scene_mappings, use_scene)) =
+                    tv_resolution
                 {
-                    #[cfg(feature = "tv")]
-                    let covered_nodes = if let Some((ref tv_nodes, ref scene_mappings, use_scene)) =
-                        tv_resolution
+                    let parsed = monarr_scoring::parse_episode_title(release_hint);
+                    let by_file =
+                        monarr_arr::domains::sonarr::SonarrDomain::resolve_file_to_episodes(
+                            &parsed,
+                            tv_nodes,
+                            scene_mappings,
+                            use_scene,
+                        );
+                    // A file slot records just one episode, even for S01E01E02.
+                    // Resolve each file independently within its approved transfer.
+                    // A manual selection remains a strict per-file scope.
+                    if matched_slot
+                        .is_some_and(|s| s.match_source == BindingMatchSource::ManualOverride)
+                        || (by_file.is_empty() && parsed.episode_numbers.len() <= 1)
                     {
-                        let parsed = monarr_scoring::parse_episode_title(release_hint);
-                        let by_file =
-                            monarr_arr::domains::sonarr::SonarrDomain::resolve_file_to_episodes(
-                                &parsed,
-                                tv_nodes,
-                                scene_mappings,
-                                use_scene,
-                            );
-                        if by_file.is_empty() {
-                            target_nodes.clone()
-                        } else {
-                            by_file
-                        }
+                        target_nodes
+                    } else if target_nodes.iter().all(|id| by_file.contains(id)) {
+                        by_file
                     } else {
-                        target_nodes.clone()
-                    };
-                    #[cfg(not(feature = "tv"))]
-                    let covered_nodes = target_nodes.clone();
-
-                    if ambiguous_other_installed
-                        || covered_nodes.is_empty()
-                        || other_installed_nodes.iter().any(|installed| {
-                            installed.iter().any(|nid| covered_nodes.contains(nid))
-                        })
-                    {
+                        warn!(binding_id = %binding.id, "TV file disagrees with transfer episode scope");
                         incomplete = true;
                         continue;
                     }
+                } else {
+                    target_nodes
+                };
+                if catalog_kind == MediaKind::Tv
+                    && (ambiguous_other_installed
+                        || (!other_installed_nodes.is_empty() && target_nodes.is_empty())
+                        || (!binding.node_ids.is_empty()
+                            && (target_nodes.is_empty()
+                                || target_nodes.iter().any(|id| !binding.node_ids.contains(id))))
+                        || other_installed_nodes.iter().any(|installed| {
+                            installed.iter().any(|nid| target_nodes.contains(nid))
+                        }))
+                {
+                    incomplete = true;
+                    continue;
                 }
                 if let Some(attempt) = &torrent {
                     self.db.active_attempt(&attempt.reference()?).await?;
@@ -5544,6 +5783,112 @@ impl MediaManager {
         })
     }
 
+    /// Automatic passes must respect both the global and scoped TV controls.
+    pub async fn reconcile_tv_identities(&self) -> Result<usize> {
+        let cfg = self.media_cfg();
+        if !cfg.tv_automation_enabled
+            || cfg.tv_automation_dry_run
+            || cfg
+                .tv_canary_item_ids
+                .iter()
+                .any(|id| !id.trim().is_empty())
+        {
+            return Ok(0);
+        }
+        self.consolidate_tv_series().await
+    }
+
+    /// Consolidate provider-confirmed series without changing the owner of
+    /// any retained transfer or touching an exclusive movie acquisition.
+    pub async fn consolidate_tv_series(&self) -> Result<usize> {
+        if !cfg!(feature = "tv") || !self.mutation_policy().allows_kind(MediaKind::Tv) {
+            return Ok(0);
+        }
+        let mut protected: HashSet<String> = monarr_clients::retained::current()?
+            .into_iter()
+            .flat_map(|plan| &plan.records)
+            .map(|record| record.catalog_item_id.clone())
+            .collect();
+        if let Some(movie) = monarr_core::movie_owner::current()? {
+            // The DB rechecks both primary roots during consolidation.
+            // Also protect owners of already registered alternate locations.
+            let locations = self.db.tv_series_locations().await?;
+            protected = tokio::task::spawn_blocking(move || {
+                protected.insert(movie.item_id.clone());
+                for (_, owner, path) in locations {
+                    if movie.overlaps(&path) {
+                        protected.insert(owner);
+                    }
+                }
+                protected
+            })
+            .await
+            .map_err(|e| MonarrError::Storage(e.to_string()))?;
+        }
+        #[cfg(feature = "tv")]
+        let parser = Some(
+            edition_identity::release_parts
+                as fn(&str) -> Option<(String, String, u32, Option<u32>)>,
+        );
+        #[cfg(not(feature = "tv"))]
+        let parser = None;
+        let count = self.db.consolidate_tv_locations(protected, parser).await?;
+        #[cfg(feature = "tv")]
+        if count > 0 {
+            *self.dated_tv_scan.lock().await = None;
+        }
+        Ok(count)
+    }
+
+    // Older discovery created a placeholder even when no media, provider
+    // IDs or episode state was registered. Only that empty stub may supply a
+    // missing path by title. Real series must go through provider consolidation.
+    async fn adopt_tv_discovery_stub(
+        &self,
+        stub: &CatalogItem,
+        owner: &CatalogItem,
+        merged: &CatalogItem,
+    ) -> Result<bool> {
+        use monarr_db::rusqlite::{params, Error};
+        let stub = stub.clone();
+        let owner = owner.clone();
+        let merged = merged.clone();
+        self.db.with_conn(move |conn| {
+            let err = |e: Error| MonarrError::Database(e.to_string());
+            let tx = conn.transaction().map_err(err)?;
+            let changes = tx.total_changes();
+            let deleted = tx.execute(
+                "DELETE FROM catalog_items WHERE id=?1 AND kind='tv' AND root_path=?2
+                   AND updated_at=?3 AND external_id IS NULL AND bucket_id IS NULL
+                   AND monitored=1 AND quality_profile='default' AND metadata_json=?4
+                   AND NOT EXISTS(SELECT 1 FROM catalog_nodes WHERE catalog_item_id=?1)
+                   AND NOT EXISTS(SELECT 1 FROM external_ids WHERE catalog_item_id=?1)
+                   AND NOT EXISTS(SELECT 1 FROM media_files WHERE catalog_item_id=?1)
+                   AND NOT EXISTS(SELECT 1 FROM transfer_file_bindings WHERE catalog_item_id=?1)
+                   AND NOT EXISTS(SELECT 1 FROM compat_id_map WHERE internal_id=?1)
+                   AND NOT EXISTS(SELECT 1 FROM catalog_items WHERE root_path=?2 AND id NOT IN (?1,?5))",
+                params![stub.id,stub.root_path.to_string_lossy(),stub.updated_at.to_rfc3339(),
+                    stub.metadata_json.to_string(),owner.id],
+            ).map_err(err)?;
+            // SQLite counts cascades in total_changes. Roll back if any
+            // additional state (tags, playback history, etc.) was affected.
+            if deleted != 1 || tx.total_changes() != changes + 1 {
+                return Ok(false);
+            }
+            if tx.execute(
+                "UPDATE catalog_items SET root_path=?1,year=?2,metadata_json=?3,updated_at=?4
+                 WHERE id=?5 AND kind='tv' AND root_path=?6 AND updated_at=?7 AND metadata_json=?8",
+                params![merged.root_path.to_string_lossy(),merged.year,merged.metadata_json.to_string(),
+                    merged.updated_at.to_rfc3339(),owner.id,owner.root_path.to_string_lossy(),
+                    owner.updated_at.to_rfc3339(),owner.metadata_json.to_string()],
+            ).map_err(err)? != 1 {
+                return Ok(false);
+            }
+            tx.commit().map_err(err)?;
+            Ok(true)
+        }).await
+    }
+
     /// Non-destructively discover and catalog media from configured `*arr` apps (read-only HTTP GET)
     /// and local filesystem library roots (`std::fs::read_dir` + `std::fs::metadata` only).
     pub async fn discover_and_catalog(
@@ -5611,11 +5956,16 @@ impl MediaManager {
             }
         }
 
+        if !dry_run {
+            self.consolidate_tv_series().await?;
+        }
         let db_items_snapshot = self.db.list_catalog_items(None).await?;
+        let tv_locations = self.db.tv_series_locations().await?;
         let movie_owner = monarr_core::movie_owner::current()?;
         // The pinned list is immutable for this process. Keep unresolved items
         // out of merges and rescans without issuing a query per library entry.
-        let isolated: HashSet<&str> = monarr_clients::retained::current()?
+        let retained = monarr_clients::retained::current()?;
+        let isolated: HashSet<&str> = retained
             .into_iter()
             .flat_map(|plan| &plan.records)
             .filter(|record| record.slot_count == 0)
@@ -5630,6 +5980,7 @@ impl MediaManager {
                 .cloned()
                 .collect();
             let mut updated_preferred: Vec<CatalogItem> = Vec::new();
+            let mut adopted_tv = Vec::new();
             let mut deleted_fs_ids: HashSet<String> = HashSet::new();
             for fs_item in active_items.iter().filter(|i| is_fs_catalog_item(i)) {
                 if let Some(idx) = find_matching_preferred_index(&non_fs, fs_item) {
@@ -5638,6 +5989,39 @@ impl MediaManager {
                         || isolated.contains(fs_item.id.as_str())
                         || isolated.contains(non_fs[idx].id.as_str())
                     {
+                        continue;
+                    }
+                    if fs_item.kind == MediaKind::Tv {
+                        let owner = &non_fs[idx];
+                        if !self.mutation_policy().allows_kind(MediaKind::Tv)
+                            || is_restricted_catalog_path(&fs_item.root_path)
+                            || retained.is_some_and(|p| {
+                                p.records.iter().any(|r| {
+                                    r.catalog_item_id == fs_item.id || r.catalog_item_id == owner.id
+                                })
+                            })
+                            || movie_owner.is_some_and(|o| o.overlaps(&fs_item.root_path))
+                            || tv_locations.iter().any(|(alias, canonical, path)| {
+                                alias == &fs_item.id
+                                    || canonical == &fs_item.id
+                                    || path == &fs_item.root_path
+                            })
+                        {
+                            continue;
+                        }
+                        let mut merged = owner.clone();
+                        merge_fs_into_preferred(&mut merged, fs_item);
+                        merged.updated_at = Utc::now();
+                        if !dry_run
+                            && !self
+                                .adopt_tv_discovery_stub(fs_item, owner, &merged)
+                                .await?
+                        {
+                            continue;
+                        }
+                        adopted_tv.push(merged.clone());
+                        non_fs[idx] = merged;
+                        deleted_fs_ids.insert(fs_item.id.clone());
                         continue;
                     }
                     if merge_fs_into_preferred(&mut non_fs[idx], fs_item) {
@@ -5664,7 +6048,7 @@ impl MediaManager {
                     dry_run_deleted_fs_ids = deleted_fs_ids.clone();
                 }
                 active_items.retain(|i| !deleted_fs_ids.contains(&i.id));
-                for up in updated_preferred {
+                for up in updated_preferred.into_iter().chain(adopted_tv) {
                     if let Some(slot) = active_items.iter_mut().find(|i| i.id == up.id) {
                         *slot = up;
                     }
@@ -5674,15 +6058,40 @@ impl MediaManager {
         let mut existing_keys = HashMap::new();
         let mut existing_ids = HashMap::new();
         let mut livetv_outputs = HashSet::new();
+        let mut path_owners = HashMap::new();
+        let mut disputed_tv_paths = HashSet::new();
+        let mut multi_root_tv = HashSet::new();
+        let mut reserved_tv_ids = HashSet::new();
         for item in &active_items {
             if item.id.starts_with("livetv:") {
                 livetv_outputs.insert(item.root_path.as_path());
             }
             existing_ids.insert(item.id.as_str(), item);
-            existing_keys.insert(
-                (item.kind, normalize_path_key(&item.root_path)),
-                item.id.clone(),
-            );
+            let path = normalize_path_key(&item.root_path);
+            if !path.is_empty() && path_owners.insert(path.clone(), item.id.clone()).is_some() {
+                disputed_tv_paths.insert(path.clone());
+            }
+            existing_keys.insert((item.kind, path), item.id.clone());
+        }
+        // An alternate series folder is an exact, durable ownership claim.
+        // Do not let a stale alias override a different item's primary root.
+        for (alias, owner, root) in tv_locations {
+            let path = normalize_path_key(&root);
+            reserved_tv_ids.insert(alias.clone());
+            if !root.is_absolute()
+                || has_parent_dir_component(&root)
+                || !existing_ids
+                    .get(owner.as_str())
+                    .is_some_and(|it| it.kind == MediaKind::Tv)
+                || (alias != owner && existing_ids.contains_key(alias.as_str()))
+                || path_owners.get(&path).is_some_and(|id| id != &owner)
+            {
+                disputed_tv_paths.insert(path);
+                continue;
+            }
+            multi_root_tv.insert(owner.clone());
+            path_owners.insert(path.clone(), owner.clone());
+            existing_keys.insert((MediaKind::Tv, path), owner);
         }
 
         // Step B — Filesystem Library Auto-Discovery via spawn_blocking.
@@ -5714,6 +6123,33 @@ impl MediaManager {
             }
         }
 
+        disputed_tv_paths.extend(
+            fs_scan
+                .conflicting_tv_file_claims(&self.db, &existing_keys)
+                .await?,
+        );
+
+        // Discovery has no provider IDs for a plain directory. Respect the
+        // removal list by filesystem ID or the same title/year rules used for
+        // catalog matching. A known owner keeps its explicit monitoring state.
+        let mut excluded_ids = HashSet::new();
+        let mut excluded_titles = HashMap::<_, HashSet<_>>::new();
+        for kind in [MediaKind::Tv, MediaKind::Movie] {
+            if !fs_scan.items.iter().any(|entry| entry.kind == kind) {
+                continue;
+            }
+            for row in self.db.list_import_exclusions(Some(kind)).await? {
+                excluded_ids.insert((kind, row.external_id));
+                let title = canonical_title_key(&row.title);
+                if !title.is_empty() {
+                    excluded_titles.entry((kind, title)).or_default().insert(
+                        row.year
+                            .filter(|&y| y > 0)
+                            .or_else(|| parse_title_and_year(&row.title).1),
+                    );
+                }
+            }
+        }
         let now = Utc::now();
         let mut fs_added = 0usize;
         let mut fs_skipped_existing = 0usize;
@@ -5745,6 +6181,16 @@ impl MediaManager {
                 fnv1a64(norm_path.as_bytes())
             );
             let path_key = (entry.kind, norm_path.clone());
+            if entry.kind == MediaKind::Tv
+                && (disputed_tv_paths.contains(&norm_path)
+                    || ((path_owners.contains_key(&norm_path) || reserved_tv_ids.contains(&fs_id))
+                        && !existing_keys.contains_key(&path_key))
+                    || (existing_ids.contains_key(fs_id.as_str())
+                        && existing_keys.get(&path_key) != Some(&fs_id)))
+            {
+                fs_skipped_existing += 1;
+                continue;
+            }
             let owner = existing_keys
                 .get(&path_key)
                 .cloned()
@@ -5754,6 +6200,11 @@ impl MediaManager {
                         .then(|| fs_id.clone())
                 })
                 .or_else(|| {
+                    // A title alone cannot identify a second TV root. Keep its
+                    // ownership separate until provider metadata confirms it.
+                    if entry.kind == MediaKind::Tv {
+                        return None;
+                    }
                     active_items
                         .iter()
                         .find(|existing| {
@@ -5776,6 +6227,19 @@ impl MediaManager {
                 fs_skipped_existing += 1;
                 continue;
             }
+            if owner.is_none()
+                && matches!(entry.kind, MediaKind::Tv | MediaKind::Movie)
+                && (excluded_ids.contains(&(entry.kind, fs_id.clone()))
+                    || excluded_titles
+                        .get(&(entry.kind, canonical_title_key(&entry.title)))
+                        .is_some_and(|years| {
+                            entry.year.is_none()
+                                || years.contains(&None)
+                                || years.contains(&entry.year)
+                        }))
+            {
+                continue;
+            }
             let file_count = entry.files.len();
             let size_bytes = entry
                 .files
@@ -5792,6 +6256,7 @@ impl MediaManager {
                 fs_skipped_existing += 1;
                 if let Some(&item) = existing_ids.get(id.as_str()) {
                     if is_fs_catalog_item(item)
+                        && !multi_root_tv.contains(&item.id)
                         && file_count > 0
                         && (item.status == "wanted"
                             || item.metadata_json["file_count"] != file_count
@@ -5872,6 +6337,9 @@ impl MediaManager {
             self.db
                 .register_discovered_media(&fs_writes, media_files)
                 .await?;
+            if fs_writes.iter().any(|item| item.kind == MediaKind::Tv) {
+                self.consolidate_tv_series().await?;
+            }
         }
 
         let final_items = if dry_run {
@@ -6650,6 +7118,12 @@ fn collect_item_external_keys(
             push_external_key(&mut keys, ext.scheme.as_str(), &ext.value);
         }
     }
+    if item.kind == MediaKind::Tv {
+        // A channel can publish several independent series.
+        keys.retain(|(scheme, _)| {
+            !matches!(scheme.as_str(), "youtube_channel" | "you_tube_channel")
+        });
+    }
     keys
 }
 
@@ -6671,6 +7145,26 @@ fn find_duplicate_catalog_item_with_refs(
             }
             let row_ids = collect_item_external_keys(row, ext_refs);
             if !cand_ids.is_empty() && !row_ids.is_empty() {
+                if candidate.kind == MediaKind::Tv {
+                    // Secondary IDs can be shared by distinct primary TVDB
+                    // records. Do not collapse an explicit provider conflict.
+                    let primary = |it: &CatalogItem| {
+                        let id = &it.metadata_json["tvdb_id"];
+                        id.as_u64()
+                            .or_else(|| id.as_str()?.parse().ok())
+                            .filter(|&v| v > 0)
+                            .or_else(|| {
+                                it.external_id
+                                    .as_deref()?
+                                    .strip_prefix("tvdb:")?
+                                    .parse()
+                                    .ok()
+                            })
+                    };
+                    if matches!((primary(candidate),primary(row)),(Some(a), Some(b)) if a != b) {
+                        return false;
+                    }
+                }
                 return cand_ids.iter().any(|k| row_ids.contains(k));
             }
             !cand_title.is_empty()
@@ -6686,6 +7180,41 @@ fn find_matching_preferred_index(
     candidate: &CatalogItem,
 ) -> Option<usize> {
     let cand_path = normalize_path_key(&candidate.root_path);
+    if candidate.kind == MediaKind::Tv {
+        if !is_fs_catalog_item(candidate)
+            || !candidate.root_path.is_absolute()
+            || has_parent_dir_component(&candidate.root_path)
+            || !candidate.monitored
+            || !matches!(candidate.status.as_str(), "wanted" | "available")
+            || candidate.quality_profile != "default"
+            || candidate.external_id.is_some()
+            || candidate.metadata_json["source_app"] != "filesystem"
+            || !candidate.metadata_json.as_object().is_some_and(|obj| {
+                obj.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "source_app" | "discovered_root" | "file_count" | "size_bytes"
+                    )
+                })
+            })
+        {
+            return None;
+        }
+        let title = canonical_title_key(&candidate.title);
+        let year = effective_catalog_year(candidate);
+        let mut matches = preferred.iter().enumerate().filter(|(_, p)| {
+            p.kind == MediaKind::Tv
+                && !p.id.starts_with("livetv:")
+                && !title.is_empty()
+                && canonical_title_key(&p.title) == title
+                && !matches!((effective_catalog_year(p),year),(Some(a),Some(b)) if a!=b)
+        });
+        let (idx, owner) = matches.next()?;
+        return (matches.next().is_none()
+            && (owner.root_path.as_os_str().is_empty()
+                || normalize_path_key(&owner.root_path) == cand_path))
+            .then_some(idx);
+    }
     if !cand_path.is_empty() {
         if let Some(idx) = preferred.iter().position(|p| {
             p.kind == candidate.kind
@@ -6798,7 +7327,10 @@ pub fn deduplicate_catalog_items(items: Vec<CatalogItem>) -> Vec<CatalogItem> {
             continue;
         }
         let norm_path = normalize_path_key(&fs_item.root_path);
-        if !norm_path.is_empty() && !seen_fs_paths.insert((fs_item.kind, norm_path)) {
+        if fs_item.kind != MediaKind::Tv
+            && !norm_path.is_empty()
+            && !seen_fs_paths.insert((fs_item.kind, norm_path))
+        {
             continue;
         }
         kept_fs.push(fs_item);
@@ -6854,7 +7386,10 @@ pub(crate) fn is_youtube_origin(root_path: &Path, meta: &Value) -> bool {
     if meta
         .get("feed_type")
         .and_then(Value::as_str)
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("youtube"))
+        .is_some_and(|s| {
+            s.trim().eq_ignore_ascii_case("youtube")
+                || s.trim().eq_ignore_ascii_case("youtube premium")
+        })
     {
         return true;
     }
@@ -6868,7 +7403,10 @@ pub(crate) fn is_youtube_origin(root_path: &Path, meta: &Value) -> bool {
     if meta
         .get("network")
         .and_then(Value::as_str)
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("youtube"))
+        .is_some_and(|s| {
+            s.trim().eq_ignore_ascii_case("youtube")
+                || s.trim().eq_ignore_ascii_case("youtube premium")
+        })
     {
         return true;
     }
@@ -6985,6 +7523,55 @@ struct FsScanOutput {
 }
 
 impl FsScanOutput {
+    // A previous import can own files under a differently named directory
+    // without a registered series location. A file claim vetoes a new owner,
+    // but does not authorize assigning its unclaimed neighbours to that owner.
+    async fn conflicting_tv_file_claims(
+        &self,
+        db: &Database,
+        owners: &HashMap<(MediaKind, String), String>,
+    ) -> Result<HashSet<String>> {
+        let mut paths = Vec::new();
+        for (index, entry) in self.items.iter().enumerate() {
+            if entry.kind != MediaKind::Tv {
+                continue;
+            }
+            let expected = owners.get(&(entry.kind, normalize_path_key(&entry.child_path)));
+            for (path, _) in &entry.files {
+                paths.push((index, expected, path.to_string_lossy()));
+            }
+        }
+        let mut disputed = HashSet::new();
+        for batch in paths.chunks(1024) {
+            let input =
+                serde_json::to_string(batch).map_err(|e| MonarrError::Internal(e.to_string()))?;
+            // Check all path reservations, including held and superseded
+            // files. Return only scan indices, never private owner details.
+            let conflicts = db
+                .with_conn_background(move |conn| {
+                    let err = |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT DISTINCT json_extract(p.value,'$[0]')
+                     FROM json_each(?1) p CROSS JOIN media_files f
+                     WHERE f.path=json_extract(p.value,'$[2]')
+                       AND f.catalog_item_id IS NOT json_extract(p.value,'$[1]')",
+                        )
+                        .map_err(err)?;
+                    let rows = stmt
+                        .query_map([input], |row| row.get::<_, usize>(0))
+                        .map_err(err)?;
+                    rows.collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(err)
+                })
+                .await?;
+            for index in conflicts {
+                disputed.insert(normalize_path_key(&self.items[index].child_path));
+            }
+        }
+        Ok(disputed)
+    }
+
     fn exclude_publications(&mut self, pending: &HashSet<PathBuf>) {
         // Explicit scan roots may be aliases. Resolve only matching leaf names,
         // leaving other editions and independent hardlinks discoverable.
@@ -7063,6 +7650,11 @@ fn scan_filesystem_libraries(search_roots: Vec<PathBuf>) -> FsScanOutput {
                 }
                 scan_media_shallow(&child_path, 0, &mut files);
                 files.retain(|(path, _)| CatalogCoverage::accepts(kind, path));
+                // Season directories and sidecars can outlive a removed
+                // series. An empty root must never create a new wanted item.
+                if matches!(kind, MediaKind::Tv | MediaKind::Movie) && files.is_empty() {
+                    continue;
+                }
                 root_item_count += 1;
                 items.push(DiscoveredFsItem {
                     root_path: root_path.clone(),
@@ -7888,6 +8480,15 @@ mod tests {
         let movie_a = lib.join("movies/28 Years Later (2025)/28 Years Later (2025).mkv");
         let movie_kids = lib.join("kids/movies/Toy Story (1995)/Toy Story (1995).mp4");
         let tv_kids = lib.join("kids/tv/Bluey (2018)/Season 01/Bluey - S01E01.mkv");
+        // An empty season tree, sidecar or zero-byte file left by a removed
+        // title must not recreate a monitored show or movie on startup.
+        let empty = lib.join("kids/tv/Removed/Season 01");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(empty.join("episode.nfo"), b"metadata").unwrap();
+        std::fs::write(empty.join("episode.mp4"), b"").unwrap();
+        std::fs::create_dir_all(lib.join("movies/Removed (2020)")).unwrap();
+        let excluded_tv = lib.join("kids/tv/Kiffe ta race/Season 01/show.mp4");
+        let excluded_movie = lib.join("kids/movies/Toy Story (2020)/movie.mkv");
         // Excluded directories that must be ignored during discovery.
         let hidden = lib.join(".hidden/movies/Ignored (2020)/ignored.mkv");
         let recycle = lib.join("@Recycle/movies/Trashed (2020)/trashed.mkv");
@@ -7899,6 +8500,8 @@ mod tests {
             &movie_a,
             &movie_kids,
             &tv_kids,
+            &excluded_tv,
+            &excluded_movie,
             &hidden,
             &recycle,
             &downloads,
@@ -7927,6 +8530,23 @@ mod tests {
             events,
         );
 
+        // Plain folder names have no provider ID. Match an exclusion
+        // without its year, but keep a known remake and other media kinds.
+        let exclude = |kind, id: &str, title: &str, year| monarr_db::ImportExclusionRow {
+            id: id.into(),
+            kind,
+            external_id: id.into(),
+            title: title.into(),
+            year: Some(year),
+            created_at: Utc::now(),
+        };
+        db.upsert_import_exclusions_batch(&[
+            exclude(MediaKind::Tv, "tvdb:1", "Kiffe-Ta-Race", 2018),
+            exclude(MediaKind::Movie, "tmdb:2", "Toy Story", 2020),
+            exclude(MediaKind::Tv, "tvdb:3", "Toy Story", 1995),
+        ])
+        .await
+        .unwrap();
         // Dry run previews counts without writing to DB.
         let dry = mgr
             .discover_and_catalog(DiscoverLibraryRequest {
@@ -7989,6 +8609,14 @@ mod tests {
         db.delete_media_file(&movie.id).await.unwrap();
         let extra = tv_kids.with_file_name("Bluey - S01E02.mkv");
         std::fs::write(&extra, b"another episode").unwrap();
+        // Exclusions prevent new registrations. An existing, explicitly
+        // unmonitored owner still gets file updates without being re-enabled.
+        let mut existing = bluey.clone();
+        existing.monitored = false;
+        db.upsert_catalog_item(&existing).await.unwrap();
+        db.upsert_import_exclusion(&exclude(MediaKind::Tv, "tvdb:4", "Bluey", 2018))
+            .await
+            .unwrap();
         std::fs::write(tv_kids.with_file_name("empty.mkv"), b"").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&hidden, tv_kids.with_file_name("link.mkv")).unwrap();
@@ -8012,6 +8640,8 @@ mod tests {
         assert_eq!(original.source_info_hash, episode.source_info_hash);
         let show = db.get_catalog_item(&bluey.id).await.unwrap().unwrap();
         assert_eq!(show.metadata_json["file_count"], 2);
+        assert!(!show.monitored);
+        assert!(empty.is_dir() && excluded_tv.exists() && excluded_movie.exists());
     }
 
     #[tokio::test]
@@ -8757,6 +9387,202 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discovery_rejects_phantom_tv_rows_for_already_claimed_files() -> Result<()> {
+        let dir = tempdir()?;
+        let db = Database::open_in_memory()?;
+        let events = EventBus::default();
+        let mgr = MediaManager::with_discovery(
+            MediaConfig::default(),
+            ImportMode::Hardlink,
+            vec![dir.path().to_owned()],
+            vec![],
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            IndexerHub::from_configs(&[], db.clone(), events.clone())?,
+            TransferRouter::new(ExternalClientsConfig::default()),
+            events,
+        );
+        let mut owners = Vec::new();
+        for title in ["Original series", "Other series"] {
+            owners.push(
+                mgr.add_item(AddCatalogRequest {
+                    kind: MediaKind::Tv,
+                    title: title.into(),
+                    year: None,
+                    external_id: None,
+                    quality_profile: None,
+                    monitored: false,
+                    root_path: Some(dir.path().join("tv").join(title)),
+                })
+                .await?,
+            );
+        }
+        let folder = dir.path().join("kids/tv/Renamed folder");
+        std::fs::create_dir_all(&folder)?;
+        let claim = |name: &str, owner: &CatalogItem| -> Result<MediaFileEntry> {
+            let path = folder.join(name);
+            std::fs::write(&path, b"owned media")?;
+            Ok(MediaFileEntry::discovered(
+                &owner.id,
+                path.clone(),
+                &path.metadata()?,
+            ))
+        };
+        db.register_discovered_media(&[], vec![claim("S01E01.mp4", &owners[0])?])
+            .await?;
+        for dry_run in [true, false, false] {
+            let report = mgr
+                .discover_and_catalog(DiscoverLibraryRequest {
+                    dry_run: Some(dry_run),
+                    ..Default::default()
+                })
+                .await?;
+            assert_eq!(report.fs_added, 0);
+            assert_eq!(report.total_catalog_items, 2);
+        }
+        // Neither a single previous owner nor mixed ownership grants a
+        // claim on a new file in this unregistered folder.
+        std::fs::write(folder.join("S01E02.mp4"), b"unclaimed")?;
+        for count in 1..=2 {
+            if count == 2 {
+                db.register_discovered_media(&[], vec![claim("S01E03.mp4", &owners[1])?])
+                    .await?;
+            }
+            let report = mgr
+                .discover_and_catalog(DiscoverLibraryRequest::default())
+                .await?;
+            assert_eq!(report.fs_added, 0);
+            assert_eq!(db.list_media_files(None).await?.len(), count);
+        }
+        let items = db.list_catalog_items(Some(MediaKind::Tv)).await?;
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| !item.monitored));
+        for owner in owners {
+            assert_eq!(db.list_media_files(Some(owner.id)).await?.len(), 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "tv")]
+    async fn discovery_keeps_alternate_tv_root_and_conflicting_series_separate() -> Result<()> {
+        let dir = tempdir()?;
+        let db = Database::open_in_memory()?;
+        let events = EventBus::default();
+        let mgr = MediaManager::with_discovery(
+            MediaConfig::default(),
+            ImportMode::Hardlink,
+            vec![dir.path().to_owned()],
+            vec![],
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            IndexerHub::from_configs(&[], db.clone(), events.clone())?,
+            TransferRouter::new(ExternalClientsConfig::default()),
+            events,
+        );
+        let root = dir
+            .path()
+            .join("tv/Ms Rachel - Songs for Littles - Toddler Learning Videos");
+        let alias = dir.path().join("kids/tv/Ms Rachel - Songs for Littles");
+        let conflict = dir.path().join("other/tv/Ms Rachel - Songs for Littles");
+        for path in [&root, &alias, &conflict] {
+            std::fs::create_dir_all(path)?;
+            std::fs::write(path.join("S01E01.mp4"), b"local episode")?;
+        }
+        let now = Utc::now();
+        let series = |path: &Path, tvdb: u64| CatalogItem {
+            id: format!(
+                "fs:tv:{:016x}",
+                fnv1a64(normalize_path_key(path).as_bytes())
+            ),
+            kind: MediaKind::Tv,
+            title: path.file_name().unwrap().to_string_lossy().to_string(),
+            year: Some(2019),
+            external_id: Some(format!("tvdb:{tvdb}")),
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: path.to_owned(),
+            status: "available".into(),
+            metadata_json: serde_json::json!({"source_app":"filesystem","tvdb_id":tvdb,
+                "tmdb_id": if tvdb==433067 {255552} else {255553}}),
+            created_at: now,
+            updated_at: now,
+        };
+        let mut owner = series(&root, 433067);
+        owner.id = "sonarr:433067".into();
+        owner.metadata_json["source_app"] = serde_json::json!("sonarr");
+        let second = series(&alias, 433067);
+        let unrelated = series(&conflict, 433068);
+        let channels = [&owner, &unrelated].map(|item| ExternalIdRef {
+            catalog_item_id: item.id.clone(),
+            scheme: ExternalIdScheme::YouTubeChannel,
+            value: "UCAAAAAAAAAAAAAAAAAAAAAA".into(),
+        });
+        assert!(find_duplicate_catalog_item_with_refs(
+            std::slice::from_ref(&owner),
+            &channels,
+            &unrelated
+        )
+        .is_none());
+        let mut alternate = unrelated.clone();
+        alternate.metadata_json["tmdb_id"] = owner.metadata_json["tmdb_id"].clone();
+        assert!(find_duplicate_catalog_item_with_refs(
+            std::slice::from_ref(&owner),
+            &[],
+            &alternate
+        )
+        .is_none());
+        db.upsert_catalog_items_batch(&[owner.clone(), second.clone(), unrelated.clone()])
+            .await?;
+        mgr.discover_and_catalog(DiscoverLibraryRequest {
+            dry_run: Some(true),
+            ..Default::default()
+        })
+        .await?;
+        assert!(db.get_catalog_item(&second.id).await?.is_some());
+        let first = mgr
+            .discover_and_catalog(DiscoverLibraryRequest::default())
+            .await?;
+        assert_eq!(first.fs_added, 0);
+        assert_eq!(db.list_catalog_items(Some(MediaKind::Tv)).await?.len(), 2);
+        assert!(db
+            .tv_series_locations()
+            .await?
+            .iter()
+            .any(|(_, id, path)| id == &owner.id && path == &alias));
+        std::fs::write(alias.join("S01E02.mp4"), b"second episode")?;
+        let repeat = mgr
+            .discover_and_catalog(DiscoverLibraryRequest::default())
+            .await?;
+        assert_eq!(repeat.fs_added, 0);
+        assert_eq!(db.list_media_files(Some(owner.id.clone())).await?.len(), 3);
+        assert_eq!(
+            db.list_media_files(Some(unrelated.id.clone())).await?.len(),
+            1
+        );
+        assert_eq!(
+            db.get_catalog_item(&owner.id).await?.unwrap().root_path,
+            root
+        );
+        mgr.delete_catalog_item_with_files(
+            &owner.id,
+            crate::tv_automation::CatalogDeleteOptions {
+                add_import_exclusion: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let scan = mgr
+            .discover_and_catalog(DiscoverLibraryRequest::default())
+            .await?;
+        assert_eq!(scan.fs_added, 0);
+        assert!(alias.join("S01E02.mp4").is_file());
+        assert!(root.join("S01E01.mp4").is_file());
+        assert!(db.get_catalog_item(&second.id).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn deduplicates_fs_vs_arr_for_avatar_and_minecraft_across_list_sync_and_discover() {
         use axum::{routing::any, Router};
         use monarr_core::SecretString;
@@ -9329,7 +10155,90 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
-        assert_eq!(db.list_media_files(Some(show.id)).await.unwrap().len(), 2);
+        assert_eq!(
+            db.list_media_files(Some(show.id.clone()))
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // One slot can represent two episodes. The scalar first-episode hint
+        // must neither narrow a valid pair nor admit an unapproved sibling.
+        #[cfg(feature = "tv")]
+        {
+            let mut episode = nodes[0].clone();
+            episode.status = NodeStatus::Wanted;
+            let mut ids = Vec::new();
+            for number in 3..=5 {
+                episode.id = format!("sev-s02e{number:02}");
+                episode.secondary_index = Some(number);
+                episode.title = format!("Story {number}");
+                db.upsert_catalog_node(&episode).await.unwrap();
+                ids.push(episode.id.clone());
+            }
+            let name = "Severance.S02E03E04.Story.3.-.Story.4.720p.WEB-DL.mkv";
+            let path = dl_dir.join(name);
+            std::fs::write(&path, vec![0xEF; 4096]).unwrap();
+            let mut binding = db
+                .find_transfer_bindings_by_hash("hash1111")
+                .await
+                .unwrap()
+                .remove(0);
+            binding.id = Uuid::new_v4().to_string();
+            binding.info_hash = "hash3333".into();
+            binding.node_ids = vec![ids[0].clone(), ids[2].clone()];
+            binding.release_title = "Severance.S02E03E04.720p.WEB-DL".into();
+            binding.state = TransferBindingState::ReadyToImport;
+            db.upsert_transfer_binding(&binding).await.unwrap();
+            let slots = mgr
+                .sync_target_file_bindings(
+                    Some(&binding.id),
+                    &binding.info_hash,
+                    &show.id,
+                    &binding.node_ids,
+                    &[TransferFile {
+                        path,
+                        ..detail.info.files[0].clone()
+                    }],
+                    BindingMatchSource::MetainfoSlot,
+                )
+                .await
+                .unwrap();
+            assert_eq!(slots[0].catalog_node_id.as_ref(), Some(&ids[0]));
+            assert!(mgr
+                .process_completed_transfer("hash3333", &dl_dir)
+                .await
+                .unwrap()
+                .is_empty());
+            binding.node_ids = ids[..2].to_vec();
+            db.upsert_transfer_binding(&binding).await.unwrap();
+            let results = mgr
+                .process_completed_transfer("hash3333", &dl_dir)
+                .await
+                .unwrap();
+            assert_eq!(results.len(), 1);
+            let linked = db
+                .get_media_file_details(&results[0].media_file_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(linked.node_ids, binding.node_ids);
+            let nodes = db.list_catalog_nodes(&show.id).await.unwrap();
+            for id in &ids {
+                let node = nodes.iter().find(|n| &n.id == id).unwrap();
+                assert_eq!(
+                    node.status == NodeStatus::Available,
+                    binding.node_ids.contains(id)
+                );
+            }
+            assert!(mgr
+                .process_completed_transfer("hash3333", &dl_dir)
+                .await
+                .unwrap()
+                .is_empty());
+            assert_eq!(db.list_media_files(Some(show.id)).await.unwrap().len(), 3);
+        }
     }
 
     #[tokio::test]
@@ -13731,7 +14640,32 @@ mod tests {
         assert_eq!(manual_binding.info_hash, manual_music_hash);
         assert_eq!(backend.add_calls.load(Ordering::SeqCst), 1);
 
-        // 2. Positive: TV with empty canary_item_ids allows all monitored items.
+        // 2. Empty canary_item_ids allows monitored TV, except indexer grabs
+        // for a show now managed by official-channel automation.
+        #[cfg(feature = "tv")]
+        {
+            let mut linked = tv_item.clone();
+            linked.metadata_json["network"] = serde_json::json!("YouTube");
+            db.upsert_catalog_item(&linked).await?;
+            mgr.update_media_config(MediaConfig {
+                youtube_tv_auto_download: true,
+                ..base_cfg.clone()
+            });
+            let denied = mgr
+                .grab_automated_candidate(
+                    mgr.automation_guard(MediaKind::Tv),
+                    &tv_item.id,
+                    vec![ep_node.id.clone()],
+                    &make_cand("c-tv-official", "3333333333333333333333333333333333333333"),
+                    &eval,
+                    Some("tv".into()),
+                )
+                .await;
+            assert!(matches!(denied, Err(MonarrError::Policy(_))));
+            assert_eq!(backend.add_calls.load(Ordering::SeqCst), 1);
+            db.upsert_catalog_item(&tv_item).await?;
+            mgr.update_media_config(base_cfg.clone());
+        }
         let tv_guard = mgr.automation_guard(MediaKind::Tv);
         let tv_ok_hash = "3333333333333333333333333333333333333333";
         let tv_ok = mgr
@@ -15436,6 +16370,8 @@ mod tests {
             &eval,
             None,
             None,
+            None,
+            #[cfg(feature = "tv")]
             None,
         );
         let instance_fut =

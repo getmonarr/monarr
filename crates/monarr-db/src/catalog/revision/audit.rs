@@ -107,6 +107,19 @@ async fn candidates(db: &Database, ids: Vec<String>, index: Arc<Inventory>) -> R
                AND NOT EXISTS(SELECT 1 FROM media_file_revisions r WHERE r.media_file_id=f.id)",
             )
             .map_err(db_error)?;
+        // A verified TV consolidation archives the exact set of file IDs
+        // from each previous location. The old tuple may still be in the
+        // pinned display inventory. Never accept a generic path alias.
+        let mut previous = conn
+            .prepare_cached(
+                "SELECT l.alias_id,l.root_path FROM tv_series_locations l
+             JOIN catalog_items c ON c.id=l.catalog_item_id AND c.kind='tv'
+             WHERE l.catalog_item_id=?1
+             AND (l.root_path=?2 OR instr(?2,l.root_path||'/')=1)
+             AND EXISTS(SELECT 1 FROM json_each(l.source_json,'$.files') j
+                        WHERE j.type='text' AND j.value=?3)",
+            )
+            .map_err(db_error)?;
         let mut output = Vec::new();
         let mut scope = None;
         for id in ids {
@@ -120,15 +133,33 @@ async fn candidates(db: &Database, ids: Vec<String>, index: Arc<Inventory>) -> R
                 continue;
             };
             let file = build_media_file(raw);
-            let Some(k) = key(&file, &root) else {
-                continue;
-            };
-            if !index.0.contains_key(&k)
-                || !Path::new(&root).is_absolute()
-                || !file.path.starts_with(&root)
-            {
-                continue;
+            let mut proof = key(&file, &root).filter(|k| {
+                index.0.contains_key(k)
+                    && Path::new(&root).is_absolute()
+                    && file.path.starts_with(&root)
+            });
+            if proof.is_none() {
+                let mut aliases = previous
+                    .query(params![
+                        file.catalog_item_id,
+                        file.path.to_string_lossy(),
+                        file.id
+                    ])
+                    .map_err(db_error)?;
+                while let Some(row) = aliases.next().map_err(db_error)? {
+                    let root: String = row.get(1).map_err(db_error)?;
+                    if !Path::new(&root).is_absolute() || !file.path.starts_with(&root) {
+                        continue;
+                    }
+                    let mut archived = file.clone();
+                    archived.catalog_item_id = row.get(0).map_err(db_error)?;
+                    proof = key(&archived, &root).filter(|k| index.0.contains_key(k));
+                    if proof.is_some() {
+                        break;
+                    }
+                }
             }
+            let Some(k) = proof else { continue };
             if scope.is_none() {
                 scope = Some(RestrictedInodeScope::load(conn)?);
             }
@@ -270,6 +301,29 @@ async fn archived_match_is_display_only_and_loses_to_drift_or_a_native_revision(
     assert_eq!(candidates(&db, ids.clone(), index.clone()).await?.len(), 1);
     extend(&db, &ids, &mut output, index.clone()).await?;
     assert!(f.is_monarr_verified(&output));
+    assert!(db.monarr_revision_badges(&ids).await?.is_empty());
+    assert!(db.open_verified_media_file(&f.id).await?.is_none());
+    // Even with a matching path, only the exact archived membership
+    // preserves a label, and the display row names the current owner.
+    let prior_root = root.clone();
+    db.with_conn(move |c|{
+        c.execute("INSERT INTO catalog_items(id,kind,title,root_path,metadata_json,created_at,updated_at)
+            VALUES('canonical','tv','Archive','/tv/canonical','{}',datetime('now'),datetime('now'))",[]).map_err(db_error)?;
+        c.execute_batch("UPDATE media_files SET catalog_item_id='canonical' WHERE catalog_item_id='old';
+            DELETE FROM catalog_items WHERE id='old'").map_err(db_error)?;
+        c.execute("INSERT INTO tv_series_locations(alias_id,catalog_item_id,root_path,source_json,consolidated_at)
+             VALUES('old','canonical',?1,'{}',datetime('now'))",[prior_root.to_string_lossy()]).map_err(db_error)?;
+        Ok(())
+    }).await?;
+    output.clear();
+    extend(&db, &ids, &mut output, index.clone()).await?;
+    assert!(output.is_empty());
+    db.with_conn(|c|{
+        c.execute("UPDATE tv_series_locations SET source_json=json_object('files',(SELECT json_group_array(id) FROM media_files))",[]).map_err(db_error)?;
+        Ok(())
+    }).await?;
+    extend(&db, &ids, &mut output, index.clone()).await?;
+    assert_eq!(output[&f.id].catalog_item_id, "canonical");
     assert!(db.monarr_revision_badges(&ids).await?.is_empty());
     assert!(db.open_verified_media_file(&f.id).await?.is_none());
     fs::write(&path, b"change")?;

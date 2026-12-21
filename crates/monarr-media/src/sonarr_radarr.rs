@@ -1059,13 +1059,28 @@ impl MediaManager {
         (all_candidates, errors, queried_indexers)
     }
 
-    async fn interactive_search_inner(
+    pub(crate) async fn interactive_search_inner(
         &self,
         item_id: &str,
         req: InteractiveSearchRequest,
         supplied: Option<&ReleaseCandidate>,
         #[cfg_attr(not(any(feature = "tv", feature = "movies")), allow(unused_variables))]
         intent: IndexerSearchIntent,
+    ) -> Result<InteractiveSearchReport> {
+        self.search_with_incumbent(item_id, req, supplied, intent, None)
+            .await
+    }
+
+    // Only a proven Cleanuperr source may be omitted from queue scoring.
+    // Its release stays excluded, as do all blocklisted releases.
+    pub(crate) async fn search_with_incumbent(
+        &self,
+        item_id: &str,
+        req: InteractiveSearchRequest,
+        supplied: Option<&ReleaseCandidate>,
+        #[cfg_attr(not(any(feature = "tv", feature = "movies")), allow(unused_variables))]
+        intent: IndexerSearchIntent,
+        incumbent: Option<&str>,
     ) -> Result<InteractiveSearchReport> {
         let started = Instant::now();
         let item =
@@ -1091,9 +1106,7 @@ impl MediaManager {
         #[cfg(any(feature = "tv", feature = "movies"))]
         let profile_name = req.profile.as_deref().unwrap_or(&item.quality_profile);
         #[cfg(any(feature = "tv", feature = "movies"))]
-        let profile = self
-            .resolve_arr_quality_profile(item.kind, profile_name)
-            .await;
+        let profile = self.search_quality_profile(item.kind, profile_name).await?;
         #[cfg(any(feature = "tv", feature = "movies"))]
         let custom_formats = self.load_custom_formats_for(item.kind).await;
         #[cfg(any(feature = "tv", feature = "movies"))]
@@ -1109,7 +1122,7 @@ impl MediaManager {
         };
 
         let blocklist_rows = self.db.list_blocklist_entries(None).await?;
-        let bindings = self.db.list_transfer_bindings_for_item(item_id).await?;
+        let mut bindings = self.db.list_transfer_bindings_for_item(item_id).await?;
         let mut bl_hashes = HashSet::new();
         let mut bl_titles = HashSet::new();
         for b in &blocklist_rows {
@@ -1119,12 +1132,15 @@ impl MediaManager {
             bl_titles.insert(b.source_title.clone());
         }
         for tb in &bindings {
-            if tb.blocklisted {
+            if tb.blocklisted || incumbent == Some(tb.id.as_str()) {
                 bl_hashes.insert(tb.info_hash.to_ascii_lowercase());
                 bl_titles.insert(tb.release_title.clone());
             }
         }
 
+        if let Some(id) = incumbent {
+            bindings.retain(|b| b.id != id);
+        }
         #[cfg(any(feature = "tv", feature = "movies"))]
         let files = self.db.list_media_files(Some(item_id.to_string())).await?;
         #[cfg(any(feature = "tv", feature = "movies"))]
@@ -1491,12 +1507,33 @@ impl MediaManager {
         }
         let meta = SonarrSeriesMeta::from_catalog_item(&item);
         #[cfg_attr(not(feature = "tv"), allow(unused_variables))]
-        let nodes = self.db.list_catalog_nodes(item_id).await?;
+        let mut nodes = self.db.list_catalog_nodes(item_id).await?;
         let files = self.db.list_media_files(Some(item_id.to_string())).await?;
         let details = self.db.list_media_file_details_for_item(item_id).await?;
         let external_ids = self.db.list_external_ids(item_id).await?;
         let tags = self.db.list_item_tags(item_id).await.unwrap_or_default();
-        let stats = SonarrDomain::compute_series_stats(&nodes, &files);
+        let dated = self.dated_tv_aliases(&nodes).await?;
+        let mut has_alias = false;
+        for node in &mut nodes {
+            if node.domain_meta[crate::dated_tv::KEY].as_str().is_none() {
+                continue;
+            }
+            has_alias = true;
+            if !dated.contains_key(&node.id)
+                && node.status == NodeStatus::Available
+                && node.domain_meta["episode_file_id"].is_null()
+                && !details.iter().any(|d| d.node_ids.contains(&node.id))
+            {
+                // Match the calendar's treatment of an unavailable dated file
+                // during the interval before the next reconciliation.
+                node.status = NodeStatus::Missing;
+                node.cutoff_met = false;
+            }
+        }
+        let mut stats = SonarrDomain::compute_series_stats(&nodes, &files);
+        if has_alias {
+            stats.episode_file_count = stats.seasons.iter().map(|s| s.available_count).sum();
+        }
 
         let mut season_rows = Vec::new();
         for s_node in nodes.iter().filter(|n| {
@@ -1513,7 +1550,9 @@ impl MediaManager {
                 })
                 .map(|ep| {
                     let f_det = details.iter().find(|d| d.node_ids.contains(&ep.id));
-                    let f_row = f_det.and_then(|d| files.iter().find(|f| f.id == d.media_file_id));
+                    let f_row = f_det
+                        .and_then(|d| files.iter().find(|f| f.id == d.media_file_id))
+                        .or_else(|| dated.get(&ep.id));
                     json!({
                         "node": ep,
                         "file": f_row,
@@ -1542,8 +1581,9 @@ impl MediaManager {
                     .into_iter()
                     .map(|ep| {
                         let f_det = details.iter().find(|d| d.node_ids.contains(&ep.id));
-                        let f_row =
-                            f_det.and_then(|d| files.iter().find(|f| f.id == d.media_file_id));
+                        let f_row = f_det
+                            .and_then(|d| files.iter().find(|f| f.id == d.media_file_id))
+                            .or_else(|| dated.get(&ep.id));
                         json!({ "node": ep, "file": f_row, "details": f_det })
                     })
                     .collect();
@@ -2222,6 +2262,10 @@ impl MediaManager {
             }
         };
 
+        #[cfg(feature = "tv")]
+        let dated_files = self.dated_tv_aliases(&nodes).await?;
+        #[cfg(feature = "tv")]
+        let mut airings = HashMap::new();
         let mut events: Vec<(DateTime<Utc>, Value)> = Vec::new();
         for n in nodes {
             if !include_unmonitored && !n.monitored {
@@ -2275,10 +2319,13 @@ impl MediaManager {
                         (Some(e), _) => Some(e),
                         (None, i) => i,
                     };
+                    let mf_row = mf_row.or_else(|| dated_files.get(&n.id));
                     let f_cid = mf_row
                         .map(crate::tv_automation::sonarr_compat_episode_file_id)
                         .unwrap_or(0);
-                    let hf = n.status == NodeStatus::Available || mf_row.is_some();
+                    let hf = mf_row.is_some()
+                        || (n.status == NodeStatus::Available
+                            && n.domain_meta.get("dated_tv_file_id").is_none());
                     (Some(s_cid), Some(e_cid), f_cid, hf)
                 } else {
                     (None, None, 0, n.status == NodeStatus::Available)
@@ -2327,7 +2374,57 @@ impl MediaManager {
                 if ef_cid > 0 {
                     ev["episode_file_compat_id"] = json!(ef_cid);
                 }
+                #[cfg(feature = "tv")]
+                if item.kind == MediaKind::Tv && n.node_kind == CatalogNodeKind::Episode {
+                    if !has_file && n.status == NodeStatus::Available {
+                        // A removed or replaced dated video may be awaiting reconciliation.
+                        ev["status"] = json!("missing");
+                        ev["cutoff_met"] = json!(false);
+                    }
+                    // A filesystem discovery and a Sonarr import can describe the same
+                    // airing. Keep both addressable by API clients. Only collapse cards
+                    // when the series, provider episode, numbering and airtime agree.
+                    if let (Some(series), Some(episode), Some(s), Some(e)) = (
+                        item.metadata_json
+                            .get("tvdb_id")
+                            .and_then(Value::as_u64)
+                            .filter(|id| *id > 0),
+                        n.domain_meta
+                            .get("tvmaze_episode_id")
+                            .and_then(Value::as_u64)
+                            .filter(|id| *id > 0),
+                        n.index_number,
+                        n.secondary_index,
+                    ) {
+                        airings
+                            .entry((series, episode, s, e, air_dt))
+                            .or_insert_with(Vec::new)
+                            .push(events.len());
+                    }
+                }
                 events.push((air_dt, ev));
+            }
+        }
+
+        #[cfg(feature = "tv")]
+        for group in airings.into_values().filter(|rows| rows.len() > 1) {
+            let Some(primary) = group.iter().copied().max_by_key(|&idx| {
+                let row = &events[idx].1;
+                let id = row["catalog_item_id"].as_str().unwrap_or_default();
+                (
+                    row["monitored"] == true,
+                    row["has_file"] == true,
+                    !id.starts_with("fs:"),
+                    id,
+                )
+            }) else {
+                continue;
+            };
+            let primary_node = events[primary].1["node_id"].clone();
+            for idx in group {
+                if events[idx].1["catalog_item_id"] != events[primary].1["catalog_item_id"] {
+                    events[idx].1["calendar_alias_of"] = primary_node.clone();
+                }
             }
         }
 
@@ -3593,6 +3690,9 @@ impl MediaManager {
         if next_px == 0 || (item.kind == MediaKind::Tv && incoming.node_ids.is_empty()) {
             return Ok(covered);
         }
+        // The storage workflow needs both copies visible until the separate
+        // cleanup pass has verified the replacement and all seeding obligations.
+        let storage = self.storage_720p_enabled().await?;
         let protects = |key: &str| {
             item.metadata_json
                 .get(key)
@@ -3638,6 +3738,9 @@ impl MediaManager {
                 || (dual && (old_px >= 2160) != (next_px >= 2160))
                 || !verified_file(&file)
             {
+                continue;
+            }
+            if storage && ((next_px == 720 && old_px > 720) || (old_px == 720 && next_px > 720)) {
                 continue;
             }
             let rank = profile.compare_quality(next.quality, current.quality);
@@ -4520,6 +4623,65 @@ mod tests {
             events,
         );
         (mgr, db)
+    }
+
+    #[cfg(feature = "tv")]
+    #[tokio::test]
+    async fn calendar_preserves_aliases_and_only_groups_identical_airings() -> Result<()> {
+        let dir = tempdir().unwrap();
+        let (manager, db) = test_manager(dir.path().join("tv"), dir.path().join("movies"));
+        let now = Utc::now();
+        // Same title and number alone must never hide a distinct broadcast.
+        for (id, tvdb, episode, status) in [
+            ("fs:tv:one", 1, 10, NodeStatus::Available),
+            ("sonarr:one", 1, 10, NodeStatus::Wanted),
+            ("sonarr:two", 2, 10, NodeStatus::Wanted),
+            ("sonarr:three", 1, 11, NodeStatus::Wanted),
+        ] {
+            db.upsert_catalog_item(&CatalogItem {
+                id: id.into(),
+                kind: MediaKind::Tv,
+                title: id.into(),
+                year: None,
+                external_id: None,
+                monitored: true,
+                quality_profile: "default".into(),
+                root_path: dir.path().join(id),
+                status: "wanted".into(),
+                metadata_json: json!({"tvdb_id": tvdb}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await?;
+            db.upsert_catalog_nodes_batch(&[CatalogNode {
+                id: format!("{id}:s07e11"),
+                catalog_item_id: id.into(),
+                parent_node_id: None,
+                node_kind: CatalogNodeKind::Episode,
+                index_number: Some(7),
+                secondary_index: Some(11),
+                title: "Farm Animals".into(),
+                monitored: true,
+                air_or_release_at: Some(now),
+                status,
+                cutoff_met: false,
+                domain_meta: json!({"tvmaze_episode_id": episode}),
+                created_at: now,
+                updated_at: now,
+            }])
+            .await?;
+        }
+        let cal = manager.get_calendar_events(None, None, false).await?;
+        let events = cal["items"].as_array().unwrap();
+        assert_eq!(events.len(), 4);
+        let aliases: Vec<_> = events
+            .iter()
+            .filter(|ev| ev.get("calendar_alias_of").is_some())
+            .collect();
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(aliases[0]["node_id"], "sonarr:one:s07e11");
+        assert_eq!(aliases[0]["calendar_alias_of"], "fs:tv:one:s07e11");
+        Ok(())
     }
 
     #[tokio::test]

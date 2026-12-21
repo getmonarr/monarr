@@ -154,6 +154,7 @@ pub enum Route {
 pub enum LibraryTab {
     Tv,
     Movies,
+    Storage,
     Youtube,
     All,
     Collections,
@@ -212,6 +213,7 @@ impl Route {
             Route::Library(t) => match t {
                 LibraryTab::Tv => "/library/tv",
                 LibraryTab::Movies => "/library/movies",
+                LibraryTab::Storage => "/library/storage",
                 LibraryTab::Youtube => "/library/youtube",
                 LibraryTab::All => "/library/all",
                 LibraryTab::Collections => "/library/collections",
@@ -297,6 +299,8 @@ impl Route {
             Route::Library(LibraryTab::Tv)
         } else if p == "/library/movies" {
             Route::Library(LibraryTab::Movies)
+        } else if p == "/library/storage" {
+            Route::Library(LibraryTab::Storage)
         } else if p == "/library/youtube" {
             Route::Library(LibraryTab::Youtube)
         } else if p == "/library/all" {
@@ -365,6 +369,7 @@ impl Route {
             Route::Overview => "Home",
             Route::Library(LibraryTab::Tv) => "Library · TV Series",
             Route::Library(LibraryTab::Movies) => "Library · Movies",
+            Route::Library(LibraryTab::Storage) => "Library · Storage & seeding",
             Route::Library(LibraryTab::Youtube) => "Library · YouTube & Feeds",
             Route::Library(LibraryTab::All) => "Library · All Media",
             Route::Library(LibraryTab::Collections) => "Library · Collections & Overlays",
@@ -518,9 +523,27 @@ pub struct DetailTarget {
     pub initial_tab: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YouTubeTarget {
+    Episode,
+    Series,
+    Video,
+}
+
+impl YouTubeTarget {
+    pub fn for_item(kind: &str, episode: bool) -> Self {
+        match kind {
+            "tv" | "series" | "show" | "shows" if episode => Self::Episode,
+            "tv" | "series" | "show" | "shows" => Self::Series,
+            _ => Self::Video,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ISearchTarget {
     pub prefer_youtube: bool,
+    pub youtube_target: YouTubeTarget,
     pub special_episode: bool,
     pub item_id: String,
     pub title: String,
@@ -553,6 +576,12 @@ pub struct TransferRemoveTarget {
     pub label: String,
     pub is_private: bool,
     pub tracker: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum TransferFocus {
+    Inspect { hash: String, tab: &'static str },
+    Attention,
 }
 
 #[derive(Clone, Debug)]
@@ -695,7 +724,7 @@ pub struct AppState {
     pub danger_confirm: RwSignal<Option<DangerConfirmReq>>,
     pub delete_target: RwSignal<Option<DeleteTarget>>,
     pub transfer_remove_target: RwSignal<Option<TransferRemoveTarget>>,
-    pub focus_transfer_hash: RwSignal<Option<String>>,
+    pub transfer_focus: RwSignal<Option<TransferFocus>>,
     pub request_filter: RwSignal<String>,
     pub transfer_add_open: RwSignal<bool>,
     pub torrent_create_open: RwSignal<bool>,
@@ -786,7 +815,7 @@ impl AppState {
             danger_confirm: RwSignal::new(None),
             delete_target: RwSignal::new(None),
             transfer_remove_target: RwSignal::new(None),
-            focus_transfer_hash: RwSignal::new(None),
+            transfer_focus: RwSignal::new(None),
             request_filter: RwSignal::new(String::new()),
             transfer_add_open: RwSignal::new(false),
             torrent_create_open: RwSignal::new(false),

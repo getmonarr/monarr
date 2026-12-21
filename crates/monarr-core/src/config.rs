@@ -1721,6 +1721,9 @@ pub struct MediaConfig {
     pub tv_automation_enabled: bool,
     /// Safe default: simulate TV RSS grabs until ready for canary/cutover.
     pub tv_automation_dry_run: bool,
+    /// Fetch released monitored YouTube episodes only from linked official channels.
+    /// File matching runs independently so a deployment can be checked before enabling.
+    pub youtube_tv_auto_download: bool,
     /// When non-empty, restrict automated TV RSS grabs and unbound TV completion imports to these item IDs.
     pub tv_canary_item_ids: Vec<String>,
     /// Category assigned to TV downloads in qBittorrent (e.g. `"tv"` or `"tv-sonarr"`).
@@ -2017,6 +2020,7 @@ impl Default for MediaConfig {
             auto_import_on_complete: true,
             tv_automation_enabled: false,
             tv_automation_dry_run: true,
+            youtube_tv_auto_download: false,
             tv_canary_item_ids: Vec::new(),
             tv_download_category: "tv".to_string(),
             tv_torrent_instance: None,
@@ -2137,6 +2141,9 @@ impl Default for CrossSeedConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CleanuperrConfig {
+    /// Permit alternate TV acquisitions under live Guardian and TV automation.
+    /// Independent of the cleanup worker and its removal permissions.
+    pub recover_stalled_tv: bool,
     pub enabled: bool,
     pub dry_run: bool,
     pub check_interval_secs: u64,
@@ -2153,6 +2160,7 @@ pub struct CleanuperrConfig {
 impl Default for CleanuperrConfig {
     fn default() -> Self {
         Self {
+            recover_stalled_tv: true,
             enabled: false,
             dry_run: true,
             check_interval_secs: 900,

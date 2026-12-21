@@ -10,7 +10,7 @@ workspace = true
 
 [features]
 default = ["tv", "movies"]
-tv = ["dep:monarr-arr", "monarr-arr/sonarr"]
+tv = ["dep:monarr-metainfo", "dep:monarr-arr", "monarr-arr/sonarr"]
 movies = ["dep:monarr-arr", "monarr-arr/radarr"]
 
 [dependencies]
@@ -23,6 +23,7 @@ monarr-core.workspace = true
 monarr-db.workspace = true
 monarr-indexers.workspace = true
 monarr-kernel.workspace = true
+monarr-metainfo = { workspace = true, optional = true }
 monarr-probe.workspace = true
 monarr-scoring.workspace = true
 monarr-storage.workspace = true

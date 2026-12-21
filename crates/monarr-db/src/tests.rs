@@ -16,6 +16,50 @@ use std::path::Path;
 use tempfile::tempdir;
 
 #[tokio::test]
+async fn youtube_channel_link_is_atomic_and_preserves_monitoring() {
+    let db = Database::open_in_memory().unwrap();
+    let now = Utc::now();
+    let item = CatalogItem {
+        id: "tv-explicit".into(),
+        kind: MediaKind::Tv,
+        title: "New series".into(),
+        year: None,
+        external_id: None,
+        monitored: false,
+        quality_profile: "default".into(),
+        root_path: "/media/series".into(),
+        status: "unmonitored".into(),
+        metadata_json: serde_json::json!({"network":"Original network"}),
+        created_at: now,
+        updated_at: now,
+    };
+    db.upsert_catalog_item(&item).await.unwrap();
+    let mut link = ExternalIdRef {
+        catalog_item_id: item.id.clone(),
+        scheme: ExternalIdScheme::YouTubeChannel,
+        value: "@unverified".into(),
+    };
+    assert!(db.upsert_external_id(&link).await.is_err());
+    assert!(db.list_external_ids(&item.id).await.unwrap().is_empty());
+    link.value = "UC1234567890123456789012".into();
+    db.upsert_external_id(&link).await.unwrap();
+    let first = db.get_catalog_item(&item.id).await.unwrap().unwrap();
+    assert_eq!(first.metadata_json["is_youtube"], true);
+    assert_eq!(first.metadata_json["network"], "Original network");
+    assert!(!first.monitored);
+    db.upsert_external_ids_batch(&[link]).await.unwrap();
+    assert_eq!(db.list_external_ids(&item.id).await.unwrap().len(), 1);
+    assert_eq!(
+        db.get_catalog_item(&item.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .updated_at,
+        first.updated_at
+    );
+}
+
+#[tokio::test]
 async fn wal_mode_and_concurrent_writes_succeed() {
     let dir = tempdir().unwrap();
     let db = Database::open(&dir.path().join("monarr.db")).unwrap();

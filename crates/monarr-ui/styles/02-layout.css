@@ -299,13 +299,14 @@ body {
 
 /* Top Utility Bar */
 .app-topbar {
+  container: toolbar / inline-size;
   grid-column: 2;
   grid-row: 1;
   position: sticky;
   top: 0;
   z-index: var(--z-topbar);
   height: var(--topbar-h);
-  padding: 0 16px;
+  padding: 0 var(--pad-page);
   background: var(--bg-topbar);
   backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--border-subtle);
@@ -318,10 +319,9 @@ body {
 .topbar-left {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: var(--pad-page);
   flex: 1 1 auto;
   min-width: 0;
-  overflow: hidden;
 }
 
 .topbar-title-group {
@@ -329,7 +329,8 @@ body {
   align-items: baseline;
   gap: 8px;
   min-width: 0;
-  flex: 1 0 auto;
+  flex: 0 0 auto;
+  max-width: 36%;
 }
 .topbar-title {
   font-size: var(--text-md);
@@ -344,22 +345,21 @@ body {
 .topbar-right {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   flex-shrink: 0;
 }
 
 .cmd-trigger {
   height: max(32px, 2rem);
-  width: clamp(10rem, 18vw, 13.5rem);
+  width: clamp(10rem, 18vw, 17.5rem);
   min-width: 44px;
-  flex: 0 1 13.5rem;
-  max-width: 17.5rem;
+  flex: 0 1 auto;
   overflow: hidden;
   padding: 0 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
-  background: var(--bg-inset);
-  color: var(--ink-3);
+  background: var(--bg-surface);
+  color: var(--ink-2);
   display: inline-flex;
   align-items: center;
   justify-content: space-between;
@@ -387,14 +387,23 @@ body {
 .live-rate-pill {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  height: var(--ctrl-h-sm);
-  padding: 0 10px;
-  border-radius: var(--radius-pill);
-  background: var(--bg-inset);
-  border: 1px solid var(--border-subtle);
-  font-size: var(--text-xs);
-  font-family: var(--font-mono);
+  gap: .75rem;
+  min-height: var(--ctrl-h-sm);
+  padding: 0 .5rem;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+.live-rate-pill span { white-space: nowrap; }
+.topbar-right .btn.ghost[aria-expanded=true]:not(.warning),
+.live-rate-pill[aria-expanded=true] {
+  color: var(--accent-fg);
+  background: var(--bg-active);
 }
 
 .btn.speed-limits-toggle[aria-pressed="true"] {
@@ -484,22 +493,46 @@ body {
 
 /* Reserve room for search. Move variable-width fleet controls into a disclosure
    when the shell is narrow, including at enlarged text scales. */
-.app-topbar { container: toolbar / inline-size; }
-.topbar-tools { display:flex; gap:6px; align-items:center; }
-.topbar-right .status-toggle { display:none; }
-.topbar-tools .qbit-fleet-btn { max-width:10rem; overflow:hidden; }
-.service-status { font-variant-numeric:tabular-nums; }
+.topbar-tools { display:flex; gap:4px; align-items:center; }
+.topbar-right .status-toggle { gap:4px; }
+.topbar-right .status-toggle, .transfer-notice { display:none; }
+.topbar-tools .qbit-fleet-btn {
+  max-width: 10rem;
+  min-height: var(--ctrl-h-sm);
+  border-radius: var(--radius-sm);
+}
+.topbar-tools .badge { border-radius:var(--radius-sm); }
+.topbar-tools .badge > span { overflow:hidden; text-overflow:ellipsis; }
+.topbar-tools .badge > svg { flex:none; }
+.topbar-tools .badge:is(.ok,.info) {
+  background:transparent;
+  border-color:transparent;
+  font-weight:500;
+}
+.topbar-tools .badge:is(.ok,.info) > span { color:var(--ink-2); }
+.topbar-tools .qbit-fleet-btn:hover { background:var(--bg-hover); }
 .service-status > span:first-child { display:inline-flex; }
-.service-status .service-label { display:none; }
-.service-count + .service-count { border-inline-start:1px solid var(--border-strong); padding-inline-start:8px; }
-@container toolbar (max-width: 78rem) {
+@container toolbar (width > 68rem) {
+  .topbar-tools:has(button)::after {
+    content:"";
+    height:1.2rem;
+    margin-inline:.5rem .25rem;
+    border-inline-end:1px solid var(--border);
+  }
+}
+@container toolbar (max-width: 68rem) {
   .topbar-right .status-toggle:has(+ .topbar-tools button) { display:inline-flex; }
   .topbar-tools { display:none; }
 }
 /* Read-only or paused sessions can add extra controls to the usual four. */
-@container toolbar (max-width: 110rem) {
+@container toolbar (max-width: 92rem) {
   .topbar-right .status-toggle:has(+ .topbar-tools > :nth-child(5)) { display:inline-flex; }
   .topbar-tools:has(> :nth-child(5)) { display:none; }
+  /* Retain a visible and spoken signal when the underlying controls fold. */
+  .status-toggle:has(+ .topbar-tools :is(.warning,.warn,.danger)) .transfer-notice {
+    display:inline-flex;
+    color:var(--warn-fg);
+  }
   .status-toggle[aria-expanded=true] + .topbar-tools {
     display:flex;
     position:absolute;
@@ -514,30 +547,36 @@ body {
     flex-wrap:wrap;
   }
   .status-toggle[aria-expanded=true] + .topbar-tools .desktop-only { display:inline-flex !important; }
+  .status-toggle[aria-expanded=true] + .topbar-tools::after { display:none; }
   .status-toggle[aria-expanded=true] + .topbar-tools .qbit-fleet-btn { max-width:100%; }
   .status-toggle[aria-expanded=true] + .topbar-tools .badge { white-space:normal; overflow-wrap:anywhere; }
 }
-@container toolbar (max-width: 40rem) or (max-width: 620px) {
-  .service-status .service-count { display:none; }
-  .service-status .service-label { display:inline; }
-}
-@container toolbar (max-width: 72rem) or (78rem < width <= 91rem) {
-  .topbar-right .status-toggle span, .topbar-right .display-label, .topbar-right .privacy-pill span,
+@container toolbar (max-width: 56rem) or (68rem < width <= 82rem) {
+  .topbar-right .transfer-toggle-label, .topbar-right .display-label, .topbar-right .privacy-pill span,
   .topbar-right > .btn[aria-label=Help] span, .topbar-right > .btn[aria-label=Refresh] span { display:none; }
 }
 @container toolbar (max-width: 60rem) {
-  .topbar-left .cmd-trigger { width:auto; flex:0 1 10rem; }
+  .topbar-left .cmd-trigger { width:auto; flex:0 1 14rem; }
 }
 @container toolbar (max-width: 42rem) {
   .topbar-left .cmd-trigger-text, .topbar-left .cmd-trigger kbd { display:none; }
   .topbar-left .cmd-trigger { width:44px; min-width:44px; flex:none; justify-content:center; padding:0; }
 }
-@container toolbar (max-width: 380px) {
-  .app-topbar { padding:0 4px; gap:2px; }
+@container toolbar (max-width: 450px) {
   .topbar-left, .topbar-right { gap:2px; }
   .topbar-left { flex:0 0 auto; overflow:visible; }
   .topbar-title-group { display:none; }
   .topbar-right > button.btn.sm, .app-topbar .topbar-left .btn.sm, .app-topbar .topbar-left .cmd-trigger { min-width:44px; min-height:44px; padding-inline:4px; }
   .topbar-right > .service-status { gap:0; }
   .service-status .service-label { display:none; }
+}
+@media (max-width: 900px), (pointer: coarse) {
+  .topbar-tools :is(.live-rate-pill,.qbit-fleet-btn) { min-height:44px; }
+}
+@media (max-width: 900px) {
+  .topbar-left .cmd-trigger { width:44px; flex:none; }
+}
+@media (max-width: 370px) {
+  .app-shell .app-topbar { padding-inline:4px; gap:0; }
+  .app-topbar :is(.topbar-left,.topbar-right) { gap:0; }
 }

@@ -356,7 +356,7 @@ pub(crate) async fn api_indexer_test(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match st.control.test_indexer(&id).await {
+    match st.control.test_indexer_for_settings(&id).await {
         Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
         Err(e)
             if matches!(e, MonarrError::NotFound(_) | MonarrError::Policy(_))
@@ -416,6 +416,31 @@ pub(crate) async fn api_transfer_badges(
         Ok(bytes) => bytes_json_response((*bytes).clone()),
         Err(e) => monarr_err_response(&e),
     }
+}
+
+// Use only the cached queue snapshot. Client error text can contain paths or URLs.
+fn attention_row(t: &TransferInfo, stalled: bool) -> Value {
+    let mut row = json!({
+        "name": t.name, "info_hash": t.info_hash, "backend": t.backend,
+        "state": if t.state == TransferState::Error { "Error" } else { "Stalled" }
+    });
+    if t.client_state
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("missingFiles"))
+    {
+        row["missing_files"] = json!(true);
+    }
+    if t.has_tracker_error == Some(true) || t.has_other_announce_error == Some(true) {
+        row["tracker_error"] = json!(true);
+    }
+    if stalled {
+        for (key, count) in [("num_seeds", t.num_seeds), ("num_leechs", t.num_leechs)] {
+            if let Some(n) = count.filter(|&n| n >= 0) {
+                row[key] = json!(n);
+            }
+        }
+    }
+    row
 }
 
 pub(crate) async fn api_transfers_list(
@@ -527,10 +552,7 @@ pub(crate) async fn api_transfers_list(
                 if t.state == TransferState::Error || stalled {
                     blocked += 1;
                     if attention.len() < 3 {
-                        attention.push(json!({
-                            "name": t.name, "info_hash": t.info_hash,
-                            "state": if t.state == TransferState::Error { "Error" } else { "Stalled" }
-                        }));
+                        attention.push(attention_row(t, stalled));
                     }
                 }
             }

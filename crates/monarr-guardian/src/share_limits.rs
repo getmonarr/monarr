@@ -233,6 +233,26 @@ pub fn inspect_transfer_links(t: &TransferInfo) -> (u32, u64, usize) {
     (shared_hardlinks, max_nlink, missing_files)
 }
 
+/// A private alternate needs a known, enforced seeding policy before
+/// admission. This is never evidence that its obligations have been met.
+pub fn recovery_tracker_allowed(
+    host: &str,
+    category: &str,
+    cfg: &GuardianConfig,
+    rules: &GuardianRuleSet,
+) -> bool {
+    let transfer = TransferInfo {
+        is_private: true,
+        tracker_domain: Some(host.to_owned()),
+        category: Some(category.to_owned()),
+        ..Default::default()
+    };
+    let policy = resolve_tracker_policy(&transfer, cfg, rules);
+    policy.rule_name.is_some()
+        && policy.enforce_hnr
+        && (policy.min_seed_hours > 0.0 || policy.min_ratio > 0.0)
+}
+
 /// Evaluate whether a transfer has satisfied all private-tracker HnR obligations.
 pub fn is_hnr_satisfied_with_rules(
     t: &TransferInfo,
@@ -258,6 +278,18 @@ pub fn removal_preflight(
     now: DateTime<Utc>,
     files_verified: bool,
 ) -> RemovalPreflight {
+    removal_preflight_for_request(t, cfg, rules, now, files_verified, false)
+}
+
+/// Only defer the cheap bonus veto. A listing cannot establish the exemption.
+pub fn removal_preflight_for_request(
+    t: &TransferInfo,
+    cfg: &GuardianConfig,
+    rules: &GuardianRuleSet,
+    now: DateTime<Utc>,
+    files_verified: bool,
+    single_queue_detach: bool,
+) -> RemovalPreflight {
     use crate::BtnTorrentKind;
     let policy = resolve_tracker_policy(t, cfg, rules);
     // A listing can have a single synthetic content_path for an entire pack.
@@ -276,13 +308,37 @@ pub fn removal_preflight(
         )
     } else if has_protected_tag_or_category(t, cfg).is_some() {
         RemovalPreflight::Blocked("Removal blocked by a protected tag or category.")
-    } else if policy.protect_bonus_points {
+    } else if policy.protect_bonus_points && !(single_queue_detach && empty_queue_candidate(t)) {
         RemovalPreflight::Blocked("Removal blocked by the tracker's bonus-point retention rule.")
     } else if needs_count {
         RemovalPreflight::NeedsFileCount
     } else {
         RemovalPreflight::Continue
     }
+}
+
+fn empty_queue_candidate(t: &TransferInfo) -> bool {
+    t.backend == monarr_core::TransferBackendKind::Qbittorrent
+        && t.is_private
+        && t.state == TransferState::Paused
+        && t.client_state.as_deref() == Some("stoppedDL")
+        && t.completed_at.is_none()
+        && t.total_bytes > 0
+        && t.amount_left == Some(t.total_bytes)
+        && t.pieces_have == Some(0)
+        && t.downloaded_bytes == 0
+        && t.uploaded_bytes == 0
+        && t.progress == 0.0
+        && t.seed_time_secs == 0
+}
+
+/// Determines whether to request live client proof, never a removal authorization.
+pub fn needs_empty_queue_proof(
+    t: &TransferInfo,
+    cfg: &GuardianConfig,
+    rules: &GuardianRuleSet,
+) -> bool {
+    empty_queue_candidate(t) && resolve_tracker_policy(t, cfg, rules).protect_bonus_points
 }
 
 fn evaluate_hnr_obligation(
@@ -383,6 +439,9 @@ pub struct TransferSafetyContext<'a> {
     pub first_seen_unregistered: Option<DateTime<Utc>>,
     pub tracker_rule_verified_override: Option<bool>,
     pub enforce_active_state_guard: bool,
+    /// Set by the reviewed single-transfer detach path after fresh piece,
+    /// file, lifetime and session counters agree. Never set for pruning.
+    pub confirmed_never_started: bool,
 }
 
 impl<'a> TransferSafetyContext<'a> {
@@ -422,6 +481,7 @@ impl<'a> TransferSafetyContext<'a> {
             first_seen_unregistered: None,
             tracker_rule_verified_override: None,
             enforce_active_state_guard: true,
+            confirmed_never_started: false,
         }
     }
 }
@@ -599,6 +659,14 @@ pub fn evaluate_transfer_decision_with_context(
         )))
         || client_moving;
 
+    let empty_detach = ctx.confirmed_never_started
+        && ctx.delete_policy == Some(DeletePolicy::TorrentOnly)
+        && ctx
+            .instance_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty() && id == t.instance_id)
+        && policy.protect_bonus_points
+        && empty_queue_candidate(t);
     let tracker_rule = TrackerRuleEvidence {
         tracker_domain: t.tracker_domain.clone(),
         matched_rule: classified
@@ -608,14 +676,15 @@ pub fn evaluate_transfer_decision_with_context(
         rule_verified,
         duty_satisfied: hnr_satisfied,
         remaining_seed_secs,
-        bonus_point_keep: policy.protect_bonus_points
-            || classified.entry.classification == GuardianClassification::ProtectedBonus,
+        bonus_point_keep: !empty_detach
+            && (policy.protect_bonus_points
+                || classified.entry.classification == GuardianClassification::ProtectedBonus),
         min_seed_hours: policy.min_seed_hours,
         min_ratio: policy.min_ratio,
         max_seed_days: policy.max_seed_days,
     };
 
-    let policy_context = format!(
+    let mut policy_context = format!(
         "enforce_hnr={};default_h={};default_r={};default_dp={:?};dp={:?};tags={};cats={};rule={:?};rev={:?}",
         ctx.cfg.enforce_hnr,
         ctx.cfg.default_min_seed_hours,
@@ -628,6 +697,9 @@ pub fn evaluate_transfer_decision_with_context(
         ctx.policy_revision,
     );
 
+    if empty_detach {
+        policy_context.push_str(";verified_empty_queue=true");
+    }
     let facts = SafetyEvidenceFacts {
         instance_id: ctx
             .instance_id
@@ -1420,6 +1492,82 @@ mod tests {
             inactive_seeding_time_limit_mins: None,
             client_state: None,
             ..TransferInfo::default()
+        }
+    }
+
+    #[test]
+    fn bonus_retention_requires_verified_single_empty_queue_detach() {
+        let now = Utc::now();
+        let mut cfg = GuardianConfig::default();
+        cfg.tracker_rules
+            .push(monarr_core::config::TrackerGuardianRule {
+                tracker_domain: "broadcasthe.net".into(),
+                min_seed_hours: 120.0,
+                min_ratio: 1.0,
+                max_seed_days: None,
+                bonus_point_keep: true,
+                delete_policy: None,
+                categories: vec![],
+            });
+        let rules = GuardianRuleSet::default();
+        let t = TransferInfo {
+            instance_id: "qb".into(),
+            state: TransferState::Paused,
+            client_state: Some("stoppedDL".into()),
+            downloaded_bytes: 0,
+            uploaded_bytes: 0,
+            completed_at: None,
+            ratio: 0.0,
+            progress: 0.0,
+            seed_time_secs: 0,
+            amount_left: Some(1_000_000),
+            pieces_have: Some(0),
+            tracker_domain: Some("broadcasthe.net".into()),
+            ..sample_transfer_with_status(None, 0, now)
+        };
+        assert!(matches!(
+            removal_preflight(&t, &cfg, &rules, now, false),
+            RemovalPreflight::Blocked(_)
+        ));
+        assert!(matches!(
+            removal_preflight_for_request(&t, &cfg, &rules, now, false, true),
+            RemovalPreflight::Continue
+        ));
+        let mut ctx = TransferSafetyContext::for_guardian(&cfg, &rules, now);
+        ctx.instance_id = Some(t.instance_id.clone());
+        ctx.delete_policy = Some(DeletePolicy::TorrentOnly);
+        let keeps = |t: &TransferInfo, ctx: &TransferSafetyContext<'_>| {
+            evaluate_transfer_decision_with_context(t, ctx, now)
+                .0
+                .facts
+                .tracker_rule
+                .unwrap()
+                .bonus_point_keep
+        };
+        assert!(keeps(&t, &ctx));
+        ctx.confirmed_never_started = true;
+        assert!(!keeps(&t, &ctx));
+        assert!(keeps(
+            &TransferInfo {
+                downloaded_bytes: 1,
+                ..t.clone()
+            },
+            &ctx
+        ));
+        assert!(keeps(
+            &TransferInfo {
+                pieces_have: Some(1),
+                ..t.clone()
+            },
+            &ctx
+        ));
+        for dp in [
+            None,
+            Some(DeletePolicy::SafeHardlink),
+            Some(DeletePolicy::ForceDelete),
+        ] {
+            ctx.delete_policy = dp;
+            assert!(keeps(&t, &ctx));
         }
     }
 

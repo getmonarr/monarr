@@ -101,6 +101,13 @@ pub trait TransferBackend: Send + Sync {
         Ok(rows)
     }
 
+    /// Recheck a fresh, file-inclusive removal inventory row on its original
+    /// backend, with remote paths intact. Missing evidence cannot authorize an
+    /// exception. This check grants no permission to remove the transfer.
+    async fn confirmed_never_started(&self, _expected: &TransferInfo) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Preflight the whole batch before sending any removals. The backend still
     /// checks its current permissions when executing each command.
     fn validate_removal(&self, _transfer: &TransferInfo) -> Result<()> {

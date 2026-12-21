@@ -382,7 +382,7 @@ fn speed_limits_toggle(
             view! {
                 <button
                     type="button"
-                    class=if desktop_only { "btn sm speed-limits-toggle desktop-only" } else { "btn sm speed-limits-toggle" }
+                    class=if desktop_only { "btn sm ghost speed-limits-toggle desktop-only" } else { "btn sm speed-limits-toggle" }
                     disabled=move || lim_busy.get()
                     aria-label="Speed limits"
                     aria-pressed=move || if alt.get() { "true" } else { "false" }
@@ -492,11 +492,19 @@ fn lock_or_logout(app: AppState) {
     });
 }
 
+// Only the readouts change on a transfer tick. Replacing the toolbar would
+// drop keyboard focus from the speed controls while someone is using them.
 #[inline(never)]
-fn rate_spans(dl: u64, ul: u64) -> Vec<AnyView> {
+fn rate_spans(app: AppState) -> Vec<AnyView> {
     vec![
-        dom::span_t("fg-accent", crate::api::fmt_pre("↓ ", &(fmt_speed(dl)))),
-        dom::span_t("fg-warn", crate::api::fmt_pre("↑ ", &(fmt_speed(ul)))),
+        dom::span_dyn(
+            "fg-accent",
+            Box::new(move || crate::api::fmt_pre("↓ ", &fmt_speed(app.dl_rate_bps.get()))),
+        ),
+        dom::span_dyn(
+            "fg-2",
+            Box::new(move || crate::api::fmt_pre("↑ ", &fmt_speed(app.ul_rate_bps.get()))),
+        ),
     ]
 }
 
@@ -1198,21 +1206,7 @@ fn speed_popover_view(ctx: SpeedPopoverCtx) -> AnyView {
                                     }
                                 }),
                             ),
-                            dom::el(
-                                "speed-live-readout",
-                                vec![dom::dyn_v_boxed(Box::new(move || {
-                                    let st = app.status.get();
-                                    let dl = app.dl_rate_bps.get().max(
-                                        i_field(&st, &["dl_rate_bps", "download_rate_bps"]).max(0)
-                                            as u64,
-                                    );
-                                    let ul = app.ul_rate_bps.get().max(
-                                        i_field(&st, &["ul_rate_bps", "upload_rate_bps"]).max(0)
-                                            as u64,
-                                    );
-                                    rate_spans(dl, ul).into_any()
-                                }))],
-                            ),
+                            dom::el("speed-live-readout", rate_spans(app)),
                         ],
                     ),
                     dom::el(
@@ -1463,28 +1457,6 @@ pub fn admin_shell(children: AnyView) -> AnyView {
         }
     });
 
-    let status_summary = move || {
-        let st = app.status.get();
-        let dl = app
-            .dl_rate_bps
-            .get()
-            .max(i_field(&st, &["dl_rate_bps", "download_rate_bps"]).max(0) as u64);
-        let ul = app
-            .ul_rate_bps
-            .get()
-            .max(i_field(&st, &["ul_rate_bps", "upload_rate_bps"]).max(0) as u64);
-        let read_only = b_field(
-            &st,
-            &[
-                "runtime_mutations_locked",
-                "mutations_locked",
-                "shadow_read_only",
-                "read_only",
-            ],
-        );
-        (dl, ul, read_only)
-    };
-
     view! {
         <div class=move || {
             let mut cls = "app-shell".to_string();
@@ -1603,6 +1575,9 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                     >
                         {dom::icon(IconKind::Menu, 18)}
                     </button>
+                    <div class="topbar-title-group">
+                        <h1 class="topbar-title">{move || app.route.get().title()}</h1>
+                    </div>
                     <button
                         class="cmd-trigger"
                         type="button"
@@ -1616,20 +1591,24 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                         </span>
                         <kbd>"⌘K"</kbd>
                     </button>
-                    <div class="topbar-title-group">
-                        <h1 class="topbar-title">{move || app.route.get().title()}</h1>
-                    </div>
                 </div>
 
                 <div class="topbar-right">
-                    <button class="btn sm status-toggle" type="button" aria-expanded="false" aria-controls="runtime-tools"
-                        title="Transfer controls" aria-label="Transfer controls">
+                    <button class="btn sm ghost status-toggle" type="button" aria-expanded="false" aria-controls="runtime-tools"
+                        title="Transfer controls">
                         {dom::icon(IconKind::Pipeline, 16)}
-                        <span>"Transfers ▾"</span>
+                        <span class="sr-only">"Transfer controls"</span>
+                        <span class="transfer-toggle-label" aria-hidden="true">"Transfer controls ▾"</span>
+                        <span class="transfer-notice">
+                            {dom::icon(IconKind::Warn, 14)}
+                            <span class="sr-only">" · Needs attention"</span>
+                        </span>
                     </button>
                     <div class="topbar-tools" id="runtime-tools">
                     {move || {
-                        let (dl, ul, read_only) = status_summary();
+                        let read_only = app.status.with(|st| {
+                            !st.is_null() && crate::views::settings_setup::runtime_locked(st)
+                        });
                         let routing_val = routing_info.get();
                         let default_be = s_field(&routing_val, &["default_backend"]).to_string();
                         let speed_title = if default_be.is_empty() {
@@ -1656,9 +1635,9 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                                     }
                                 >
                                     {(!default_be.is_empty()).then(|| {
-                                        dom::span_t("badge accent", backend_short_badge(&default_be).to_string())
+                                        dom::strong_t(backend_short_badge(&default_be).to_string())
                                     })}
-                                    {rate_spans(dl, ul)}
+                                    {rate_spans(app)}
                                 </button>
                             })}
                             {speed_limits_toggle(
@@ -1813,7 +1792,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                         },
                     )}
                     <button
-                        class=move || if app.display_popover_open.get() { "btn sm primary" } else { "btn sm" }
+                        class="btn sm ghost"
                         type="button"
                         aria-expanded=move || app.display_popover_open.get().to_string()
                         title="Display settings" aria-label="Display settings"
@@ -1843,7 +1822,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                         <span>"Help"</span>
                     </button>
                     <button
-                        class="btn sm"
+                        class="btn sm ghost"
                         type="button"
                         title="Refresh current view"
                         aria-label="Refresh"

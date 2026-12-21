@@ -102,6 +102,9 @@ impl Group {
         for row in rows {
             let key = match self {
                 Self::Status => {
+                    if needs_attention(row) {
+                        *tally.entry("attention").or_default() += 1;
+                    }
                     if row.dl > 0 || row.ul > 0 {
                         *tally.entry("active").or_default() += 1;
                     }
@@ -238,7 +241,7 @@ fn status_icon(key: &str) -> AnyView {
         "seeding" => (IconKind::Play, "var(--ok-fg)"),
         "idle_seed" => (IconKind::Clock, "var(--ok-fg)"),
         "completed" => (IconKind::Check, "var(--ok-fg)"),
-        "stalled_dl" => (IconKind::Warn, "var(--warn-fg)"),
+        "attention" | "stalled_dl" => (IconKind::Warn, "var(--warn-fg)"),
         "paused" => (IconKind::Pause, "var(--ink-3)"),
         "queued" => (IconKind::Clock, "var(--ink-2)"),
         "checking" => (IconKind::Refresh, "var(--violet-fg)"),
@@ -261,10 +264,13 @@ mod tests {
                 "tags": ["all", "all"], "category": "tv", "tracker_domain": "example.org"
             })),
             TransferRow::from_value(&json!({
-                "state": "seeding", "upload_rate_bps": 1, "tags": ["✓ Monarr Verified"]
+                "state": "seeding", "client_state": "stalledUP", "upload_rate_bps": 1, "tags": ["✓ Monarr Verified"]
             })),
+            TransferRow::from_value(&json!({"state":"error", "tags":["tv"]})),
         ];
         let status = Group::Status.counts(&rows);
+        assert_eq!(status["attention"], 2);
+        assert!(!transfer_matches_state(&rows[1], "attention"));
         for (name, _) in state_filter_options() {
             assert_eq!(
                 status.get(&name).copied().unwrap_or_default(),
@@ -274,7 +280,7 @@ mod tests {
             );
         }
         let tags = Group::Tags.counts(&rows);
-        assert_eq!(tags["all"], 2);
+        assert_eq!(tags["all"], 3);
         assert_eq!(tags["=all"], 1);
         assert_eq!(tags["="], 1);
         let mut chosen = Selected {

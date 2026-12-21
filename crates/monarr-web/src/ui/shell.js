@@ -69,7 +69,13 @@ function syncFocus() {
     || Q('.app-rail.open') || last('.drawer-backdrop > [aria-modal]') || Q('.popover-card')
     || Q('.status-toggle[aria-expanded=true] + .topbar-tools');
   if (next !== layer) {
-    const previous = openers.get(layer);
+    let previous = openers.get(layer);
+    // Asynchronous reports can replace the opener while a drawer is active.
+    // Restore only the same action on the same item, even if rows reordered.
+    const key = previous?.dataset?.focusKey;
+    if (!changed && key && !previous.isConnected) {
+      previous = [...D.querySelectorAll('[data-focus-key]')].find(el => el.dataset.focusKey === key);
+    }
     if (previous?.isConnected && (!next || next.contains(previous))) {
       openers.delete(layer);
       previous.focus();
