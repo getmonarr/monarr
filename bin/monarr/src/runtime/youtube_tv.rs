@@ -7,6 +7,7 @@ use monarr_core::{CatalogNode, CatalogNodeKind, NodeStatus, ProvenanceView};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
+const COOLDOWN: &str = "tv.youtube.provider_cooldown";
 const STATE: &str = "tv.youtube.state.";
 const RETRY: &str = "tv.youtube.retry.";
 type Retries = BTreeMap<String, i64>;
@@ -23,7 +24,13 @@ fn enabled(cfg: &monarr_core::config::MediaConfig, item: &CatalogItem) -> bool {
 }
 
 fn words(s: &str) -> String {
-    s.split(|c: char| !c.is_alphanumeric())
+    s.chars()
+        .map(|c| match c {
+            '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
+            _ => c,
+        })
+        .collect::<String>()
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase)
         .collect::<Vec<_>>()
@@ -173,6 +180,100 @@ fn select_episode<'a>(
         })
 }
 
+// A provider-wide challenge must not trigger the same failed request for
+// every missing episode. A private or unavailable video only holds its airing.
+fn retry_policy(error: &str) -> (i64, bool, &'static str) {
+    if error.contains("Sign in to confirm")
+        || error.contains("HTTP Error 401")
+        || error.contains("YouTube authentication needs attention")
+    {
+        (3600,true,"YouTube requires sign-in verification. Check YouTube authentication. Automatic retries are paused for one hour.")
+    } else if error.contains("HTTP Error 429") {
+        (
+            1800,
+            true,
+            "YouTube is limiting requests. Automatic checks will resume after a 30-minute pause.",
+        )
+    } else if error.contains("HTTP Error 403") {
+        (
+            7200,
+            false,
+            "YouTube refused this video. Other episodes will still be checked.",
+        )
+    } else if error.contains("Private video") || error.contains("This video is not available") {
+        (
+            86400,
+            false,
+            "This video is private or unavailable. Other episodes will still be checked.",
+        )
+    } else {
+        (
+            3600,
+            false,
+            "Source verification or download failed. Monarr will retry later.",
+        )
+    }
+}
+
+fn metadata_due(item: &CatalogItem, empty: bool, now: DateTime<Utc>) -> bool {
+    // Never discover an identity by title alone on a channel link.
+    let stable = ["tvmaze_id", "tvdb_id", "tmdb_id", "imdb_id"]
+        .iter()
+        .any(|k| {
+            let id = &item.metadata_json[*k];
+            id.as_u64().is_some_and(|v| v > 0)
+                || id
+                    .as_str()
+                    .is_some_and(|v| !v.trim().is_empty() && v != "0")
+        });
+    if !stable {
+        return false;
+    }
+    let stamp = item.metadata_json["metadata_refreshed_at"]
+        .as_str()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok());
+    let ended = item.metadata_json["series_status"]
+        .as_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("ended"));
+    if ended && !empty {
+        return false;
+    }
+    stamp.is_none_or(|t| {
+        now.signed_duration_since(t) >= chrono::Duration::hours(if empty { 1 } else { 12 })
+    })
+}
+
+fn episode_status(nodes: &[CatalogNode], now: DateTime<Utc>) -> Option<Value> {
+    let mut eps = nodes
+        .iter()
+        .filter(|n| n.node_kind == CatalogNodeKind::Episode)
+        .peekable();
+    if eps.peek().is_none() {
+        return Some(
+            json!({"state":"waiting","message":"Waiting for episode metadata. Check the series provider IDs if no episodes appear."}),
+        );
+    }
+    if !eps.any(|n| n.monitored && n.status != NodeStatus::Unmonitored) {
+        return Some(
+            json!({"state":"waiting","message":"No episodes are monitored. Choose a season or episode to monitor."}),
+        );
+    }
+    if next_episode(nodes, &HashSet::new(), &Retries::new(), now).is_some() {
+        return None;
+    }
+    if nodes.iter().any(|n| {
+        n.node_kind == CatalogNodeKind::Episode
+            && n.monitored
+            && matches!(n.status, NodeStatus::Missing | NodeStatus::Wanted)
+            && n.air_or_release_at.is_none_or(|d| d <= now)
+    }) {
+        return Some(
+            json!({"state":"waiting","message":"Some episodes are held. Check season monitoring, release dates and existing files."}),
+        );
+    }
+    Some(json!({"state":"current","message":"Watching for newly released episodes."}))
+}
+
 impl MonarrRuntime {
     pub(super) async fn youtube_tv_summary(
         &self,
@@ -196,35 +297,79 @@ impl MonarrRuntime {
             .count();
         let cfg = self.media.media_cfg();
         let pending = self.media.youtube_matching_pending().await;
+        let now = Utc::now();
+        let linked = val["official_youtube_channels"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty());
+        let active = enabled(&cfg, item)
+            && linked
+            && self.gate(ModuleId::MediaFeeds).is_ok()
+            && self.gate(ModuleId::MediaTv).is_ok();
         let mut summary = if !item.monitored
-            || !cfg.tv_automation_enabled
+            || matches!(item.status.as_str(), "retired" | "unmonitored")
+        {
+            json!({"state":"paused","message":"This series is unmonitored. No episodes will be downloaded."})
+        } else if !linked {
+            json!({"state":"needs_channel","message":"Link an official channel to search for episodes. Existing files are matched first."})
+        } else if !cfg.tv_automation_enabled
             || cfg.tv_automation_dry_run
             || self.gate(ModuleId::MediaFeeds).is_err()
         {
-            json!({"state":"paused","message":"Check series monitoring, TV automation, dry run and the YouTube module."})
-        } else if val["official_youtube_channels"]
-            .as_array()
-            .is_none_or(Vec::is_empty)
-        {
-            json!({"state":"needs_channel","message":"Link an official channel to search for episodes. Existing files are matched first."})
+            json!({"state":"paused","message":"Check TV automation, dry run and the YouTube module."})
         } else if pending {
             json!({"state":"matching","message":"Verifying existing files. Downloads will wait until the local scan finishes."})
-        } else if !enabled(&cfg, item) {
-            json!({"state":"paused","message":"Matching local files. Automatic YouTube downloads are paused."})
-        } else if next_episode(&prov.nodes, &HashSet::new(), &Retries::new(), Utc::now()).is_none()
-        {
-            json!({"state":"current","message":"Watching for newly released episodes."})
+        } else if !active {
+            json!({"state":"paused","message":"Automatic YouTube downloads are paused for this series."})
+        } else if let Some(state) = episode_status(&prov.nodes, now) {
+            state
+        } else if let Some(hold) = self.youtube_provider_hold(now).await? {
+            hold
         } else {
-            self.db.get_kv(&format!("{STATE}{}",item.id)).await?
-                .filter(|s|s["at"].as_i64().is_some_and(|t|Utc::now().timestamp()-t < 3600))
-                .unwrap_or_else(||json!({"state":"matching","message":"Checking local files before searching official channels."}))
+            let prior = self.db.get_kv(&format!("{STATE}{}", item.id)).await?;
+            let retries = self.youtube_retries(&item.id, now).await?;
+            if next_episode(&prov.nodes, &HashSet::new(), &retries, now).is_none() {
+                let retry_at = retries.values().min().copied();
+                let message = retry_at
+                    .and_then(|t| DateTime::from_timestamp(t, 0))
+                    .map(|t| {
+                        format!(
+                            "No unique match yet. Next retry from {} UTC.",
+                            t.format("%b %d, %H:%M")
+                        )
+                    })
+                    .unwrap_or_else(|| "Waiting for an official match.".into());
+                json!({"state":"waiting","message":message,"retry_at":retry_at})
+            } else {
+                prior.filter(|s|s["at"].as_i64().is_some_and(|t|now.timestamp()-t < 3600))
+                    .unwrap_or_else(||json!({"state":"waiting","message":"Queued for an official channel check."}))
+            }
         };
         summary["matching_pending"] = json!(pending);
-        summary["downloads_enabled"] =
-            json!(enabled(&cfg, item) && self.gate(ModuleId::MediaFeeds).is_ok());
+        summary["downloads_enabled"] = json!(active);
         summary["matched"] = json!(matched);
         summary["unmatched_files"] = json!(unlinked);
         Ok(summary)
+    }
+
+    async fn youtube_provider_hold(&self, now: DateTime<Utc>) -> Result<Option<Value>> {
+        Ok(self.db.get_kv(COOLDOWN).await?.filter(|s| {
+            s["retry_at"]
+                .as_i64()
+                .is_some_and(|until| until > now.timestamp())
+        }))
+    }
+
+    async fn youtube_retries(&self, id: &str, now: DateTime<Utc>) -> Result<Retries> {
+        let mut retries: Retries = self
+            .db
+            .get_kv(&format!("{RETRY}{id}"))
+            .await?
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| MonarrError::Database(e.to_string()))?
+            .unwrap_or_default();
+        retries.retain(|_, until| *until > now.timestamp());
+        Ok(retries)
     }
 
     async fn youtube_tv_state(&self, id: &str, state: &str, message: &str) -> Result<()> {
@@ -290,6 +435,9 @@ impl MonarrRuntime {
         shows.sort_by(|a, b| a.id.cmp(&b.id));
         let offset = shows.partition_point(|i| i.id.as_str() <= last.as_str());
         shows.rotate_left(offset);
+        let now = Utc::now();
+        let cooling = self.youtube_provider_hold(now).await?.is_some();
+        let mut refreshed = false;
         for item in shows {
             if self.core_cancel.is_cancelled() {
                 break;
@@ -309,16 +457,51 @@ impl MonarrRuntime {
             }
             let nodes = self.db.list_catalog_nodes(&item.id).await?;
             let key = format!("{RETRY}{}", item.id);
-            let mut retries: Retries = self
-                .db
-                .get_kv(&key)
-                .await?
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|e| MonarrError::Database(e.to_string()))?
-                .unwrap_or_default();
-            let now = Utc::now();
-            retries.retain(|_, until| *until > now.timestamp());
+            // A new channel invalidates negative searches, never the ownership
+            // checks or provider-wide backoff. Retain existing retries at upgrade.
+            let sources_key = format!("tv.youtube.channels.{}", item.id);
+            let mut links = allowed.clone();
+            links.sort_unstable();
+            let sources = json!(links);
+            let previous = self.db.get_kv(&sources_key).await?;
+            if previous.as_ref() != Some(&sources) {
+                if previous.is_some() {
+                    self.db.delete_kv(&key).await?;
+                }
+                self.db.set_kv(&sources_key, &sources).await?;
+            }
+            // Give empty and stale linked catalogs one bounded refresh per tick,
+            // even when the main TV metadata queue is saturated.
+            let empty = !nodes
+                .iter()
+                .any(|n| n.node_kind == CatalogNodeKind::Episode);
+            if !refreshed && metadata_due(&item, empty, now) {
+                let stamp = format!("tv.youtube.catalog.{}", item.id);
+                let next = self
+                    .db
+                    .get_kv(&stamp)
+                    .await?
+                    .and_then(|n| n.as_i64())
+                    .unwrap_or(0);
+                if next <= now.timestamp() {
+                    refreshed = true;
+                    self.db
+                        .set_kv(&stamp, &json!(now.timestamp() + 3600))
+                        .await?;
+                    let result = self
+                        .media
+                        .refresh_tv_series_metadata(Some(&item.id))
+                        .await?;
+                    if result["episodes_upserted"].as_u64().is_some_and(|v| v > 0) {
+                        self.media.request_youtube_matching().await;
+                        return Ok(());
+                    }
+                }
+            }
+            if cooling || empty {
+                continue;
+            }
+            let mut retries = self.youtube_retries(&item.id, now).await?;
             if next_episode(&nodes, &HashSet::new(), &retries, now).is_none() {
                 continue;
             }
@@ -359,10 +542,15 @@ impl MonarrRuntime {
                 Ok(true) => self.youtube_tv_state(&item.id,"ready","Episode imported. Monitoring for missing and new episodes.").await?,
                 Ok(false) => self.youtube_tv_state(&item.id,"waiting","No unique official match for the last episode. Other episodes will still be checked.").await?,
                 Err(err) => {
-                    retries.insert(airing(node),Utc::now().timestamp()+3600);
+                    let (delay,global,message)=retry_policy(&err.to_string());
+                    let until=Utc::now().timestamp()+delay;
+                    retries.insert(airing(node),until);
+                    if global {
+                        self.db.set_kv(COOLDOWN,&json!({"state":"waiting","message":message,"retry_at":until})).await?;
+                    }
                     self.db.set_kv(&key,&json!(retries)).await?;
-                    warn!(item_id=%item.id,node_id=%node.id,error=%err,"YouTube TV acquisition deferred");
-                    self.youtube_tv_state(&item.id,"error","Source verification or download failed. Monarr will retry later.").await?;
+                    warn!(item_id=%item.id,node_id=%node.id,reason=message,retry_at=until,"YouTube TV acquisition deferred");
+                    self.youtube_tv_state(&item.id,"error",message).await?;
                 }
             }
             break;
@@ -405,7 +593,7 @@ impl MonarrRuntime {
             if r["video_id"] != video || !checked.insert(video.clone()) {
                 continue;
             }
-            if checked.len() > 3 || self.youtube.youtube_video_held(&video).await? {
+            if checked.len() > 3 {
                 return Ok(false);
             }
             let (owner, actual, date, seconds) = self.youtube.episode_video_details(&video).await?;
@@ -415,7 +603,9 @@ impl MonarrRuntime {
             {
                 continue;
             }
-            if found.replace(url).is_some() {
+            // A title-compatible re-upload on a different date must not
+            // shadow the matching original. A held matching upload fences it.
+            if self.youtube.youtube_video_held(&video).await? || found.replace(url).is_some() {
                 return Ok(false);
             }
         }
@@ -599,6 +789,30 @@ mod tests {
         assert!(!title_agrees("123", "123"));
         assert!(title_agrees("#127 - Un titre", "#127 - Translated title"));
         assert!(!title_agrees("#127 - Un titre", "#12 - Translated title"));
+    }
+
+    #[test]
+    fn provider_challenges_cool_down_all_shows_but_a_private_video_does_not() {
+        assert!(retry_policy("Sign in to confirm the YouTube session.").1);
+        assert!(retry_policy("HTTP Error 429").1);
+        assert!(!retry_policy("Private video").1);
+        assert!(!retry_policy("This video is not available").1);
+        assert!(title_agrees("Learn 123", "Learn １２３"));
+    }
+
+    #[test]
+    fn empty_and_incomplete_catalogs_are_not_current() {
+        let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        assert_eq!(episode_status(&[], now).unwrap()["state"], "waiting");
+        let mut ep = episode("new", "Pilot", -1);
+        assert!(episode_status(&[ep.clone()], now).is_none());
+        ep.air_or_release_at = None;
+        assert_eq!(
+            episode_status(&[ep.clone()], now).unwrap()["state"],
+            "waiting"
+        );
+        ep.monitored = false;
+        assert_eq!(episode_status(&[ep], now).unwrap()["state"], "waiting");
     }
 
     #[test]

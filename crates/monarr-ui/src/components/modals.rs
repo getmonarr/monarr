@@ -18,6 +18,7 @@ mod artwork;
 mod captions;
 mod catalog_entry;
 mod episodes;
+mod removal;
 mod title_info;
 
 #[inline(never)]
@@ -29,7 +30,7 @@ pub fn global_modals() -> AnyView {
         find_add_modal(app),
         help_assistant_modal(app),
         pr_merge_modal(app),
-        unified_delete_modal(app),
+        removal::dialog(app),
         transfer_remove_modal(app),
     ]
     .into_any()
@@ -553,7 +554,6 @@ struct DeletePreviewUi {
     db_only_allowed: bool,
     disk_delete_allowed: bool,
     review_digest: String,
-    banner_text: String,
 }
 
 impl DeletePreviewUi {
@@ -593,21 +593,27 @@ fn parse_delete_preview(
         Some("protected") if valid => SafetyVerdictKind::Protected,
         _ => SafetyVerdictKind::Unknown,
     };
-    let db_only_allowed = kind != SafetyVerdictKind::Unknown && b_field(p, &["db_only_allowed"]);
-    let banner_text = match kind {
-        SafetyVerdictKind::VerifiedSafe => "No HnR or hardlink blocks.".to_string(),
-        SafetyVerdictKind::Protected if db_only_allowed => "Catalog untrack only.".to_string(),
-        SafetyVerdictKind::Protected => "Removal disabled.".to_string(),
-        _ if loading => "Checking delete preview...".to_string(),
-        _ if !preview_err.is_empty() => preview_err.to_string(),
-        _ => "Preview incomplete. Removal disabled.".to_string(),
-    };
+    let db_only_allowed = kind != SafetyVerdictKind::Unknown
+        && b_field(p, &["db_only_allowed"])
+        && items.iter().all(|i| {
+            !b_field(i, &["mutations_locked"]) && i["db_only_allowed"].as_bool() != Some(false)
+        });
     DeletePreviewUi {
         kind,
         db_only_allowed,
-        disk_delete_allowed: kind == SafetyVerdictKind::VerifiedSafe,
+        disk_delete_allowed: db_only_allowed
+            && kind == SafetyVerdictKind::VerifiedSafe
+            && items.iter().all(|item| {
+                !b_field(item, &["mutations_locked"])
+                    && i_field(item, &["protected_file_count"]) == 0
+                    && arr_field(item, &["files"]).iter().all(|file| {
+                        file["safe_to_delete"].as_bool() == Some(true)
+                            && file["hnr_locked"].as_bool() == Some(false)
+                            && file["size_bytes"].as_u64().is_some()
+                            && !s_field(file, &["path"]).trim().is_empty()
+                    })
+            }),
         review_digest: review_digest.to_string(),
-        banner_text,
     }
 }
 
@@ -990,6 +996,22 @@ fn drawer_scroll() -> Option<web_sys::Element> {
         .ok()?
 }
 
+// A newly linked series can still have the original TV network. The drawer
+// header and every episode search must follow the same source as provenance.
+fn drawer_item(data: &Value) -> Value {
+    let mut item = data["item"].clone();
+    if YouTubeTarget::for_item(s_field(&item, &["kind"]), false) == YouTubeTarget::Series
+        && (data["youtube_automation"].is_object()
+            || arr_field(data, &["official_youtube_channels"])
+                .iter()
+                .filter_map(Value::as_str)
+                .any(valid_channel_id))
+    {
+        item["is_youtube"] = json!(true);
+    }
+    item
+}
+
 // Catalog coverage, file inventory and transfer state describe different things.
 // A partial season may already be playable while another episode is on hold.
 fn title_availability(data: &Value, nodes: &[Value], files: usize) -> String {
@@ -1303,7 +1325,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                     (!err_msg.is_empty()).then_some(err_msg.as_str()),
                     is_loading,
                 );
-                let item = data.get("item").cloned().unwrap_or(Value::Null);
+                let item = drawer_item(&data);
                 let title = s_field(&item, &["title"]).to_string();
                 let display_title = if title.is_empty() {
                     item_id.clone()
@@ -1378,8 +1400,8 @@ fn detail_drawer(app: AppState) -> AnyView {
                 let title_for_search = display_title.clone();
                 let prefer_youtube = youtube_default(&item);
                 let youtube_target = YouTubeTarget::for_item(&kind, false);
-                let youtube_series = youtube_target == YouTubeTarget::Series
-                    && (prefer_youtube || data["youtube_automation"].is_object());
+                let is_series = youtube_target == YouTubeTarget::Series;
+                let youtube_series = is_series && prefer_youtube;
                 let id_for_del = item_id.clone();
                 let title_for_del = display_title.clone();
                 let id_for_art = StoredValue::new(item_id.clone());
@@ -1617,7 +1639,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                             }
                             pane_kids.push(dom::el("item-lifecycle", status));
                         }
-                        if youtube_series {
+                        if is_series {
                             let status = automation.get_value();
                             if official_channels.with_value(Value::is_array) {
                                 pane_kids.push(official_channels_panel(
@@ -1649,7 +1671,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                             ));
                         }
                         pane_kids.push(episodes::matches_panel(app, &ext_ids_sv.get_value()));
-                        if !youtube_series && official_channels.with_value(Value::is_array) {
+                        if !is_series && official_channels.with_value(Value::is_array) {
                             pane_kids.push(official_channels_panel(
                                 app,
                                 &iid,
@@ -3154,8 +3176,8 @@ fn official_channels_panel(
     let path = crate::api::fmt_wrap("/api/v1/library/", &url_encode(item_id), "/external-ids");
     let mut rows = vec![dom::div_t(
         "field-hint",
-        if series.is_some_and(Value::is_object) {
-            "Monarr checks local files first, then looks for missing and new episodes on linked channels. Only link a channel confirmed by the creator."
+        if series.is_some() {
+            "Linking makes YouTube the source for this series. With automation enabled, Monarr checks local files first, then downloads missing and newly released monitored episodes only from linked channels. Use a channel confirmed by the creator."
         } else {
             "Only link channel IDs confirmed by the creator. YouTube searches and downloads for this title are limited to these channels."
         }.into(),
@@ -3239,8 +3261,8 @@ fn official_channels_panel(
         };
         div_role("field-hint", "status", vec![dom::text(message)])
     }));
-    let expanded = series.is_some() && count == 0;
-    let summary = if expanded {
+    let expanded = series.is_some_and(Value::is_object) && count == 0;
+    let summary = if series.is_some() && count == 0 {
         "Link an official YouTube channel".to_owned()
     } else if series.is_some() {
         format!("Official YouTube channels ({count})")
@@ -4026,7 +4048,7 @@ fn unified_source_badge(src: &str) -> (&'static str, &'static str) {
     match src {
         "tv" => ("badge info", "TV"),
         "movie" => ("badge ok", "Movie"),
-        "youtube" => ("badge danger", "YouTube"),
+        "youtube" => ("badge danger", "YouTube feed"),
         "podcast" => ("badge violet", "Podcast"),
         _ => ("badge", "Media"),
     }
@@ -4311,7 +4333,7 @@ fn find_add_modal(app: AppState) -> AnyView {
                         ("all", "All"),
                         ("tv", "TV"),
                         ("movie", "Movies"),
-                        ("youtube", "YouTube"),
+                        ("youtube", "YouTube feeds"),
                         ("podcast", "Podcasts"),
                     ]
                     .into_iter()
@@ -4415,6 +4437,7 @@ fn find_add_modal(app: AppState) -> AnyView {
                                     };
                                     let was_added = added_now.iter().any(|k| k == &key);
                                     let (src_cls, src_lbl) = unified_source_badge(&src);
+                                    let is_channel = src == "youtube";
 
                                     let thumb = if poster.is_empty() {
                                         dom::div_t(
@@ -4484,6 +4507,8 @@ fn find_add_modal(app: AppState) -> AnyView {
                                             move || {
                                                 if pending.with(|v| v.contains(&k_lbl)) {
                                                     "Adding...".to_string()
+                                                } else if is_channel {
+                                                    "Add feed".to_string()
                                                 } else {
                                                     "Add".to_string()
                                                 }
@@ -4588,6 +4613,21 @@ fn find_add_modal(app: AppState) -> AnyView {
                             search_bar,
                             k::div("chip-bar", src_chips),
                             bucket_bar(),
+                            k::show_if(
+                                Box::new(move || {
+                                    src_filter.get() == "youtube"
+                                        || results.with(|rs| {
+                                            rs.iter()
+                                                .any(|r| r["source"].as_str() == Some("youtube"))
+                                        })
+                                }),
+                                Box::new(|| {
+                                    dom::div_t(
+                                    "field-hint",
+                                    "A monitored YouTube feed downloads new channel uploads. To monitor episodes, add the TV series and link its official channel in Seasons & Episodes.".into(),
+                                )
+                                }),
+                            ),
                             status_strip,
                             results_view,
                         ],
@@ -5118,226 +5158,6 @@ fn pr_merge_modal(app: AppState) -> AnyView {
             foot,
         )
     }))
-}
-
-fn unified_delete_modal(app: AppState) -> AnyView {
-    let preview = dom::sig_null();
-    let preview_err = dom::sig_str("");
-    let preview_loading = dom::sig_bool(false);
-    let disk_ok = dom::sig_bool(false);
-    let exec_blocked = dom::sig_bool(true);
-    let del_digest = dom::sig_str("");
-    let delete_files = dom::sig_bool(false);
-    let add_exclusion = dom::sig_bool(false);
-    let ack = dom::sig_bool(false);
-    let busy = dom::sig_bool(false);
-
-    k::effect(Box::new(move || {
-        if let Some(target) = app.delete_target.get() {
-            let dp = parse_delete_preview(
-                &preview.get(),
-                &preview_err.get(),
-                preview_loading.get(),
-                &target.ids,
-            );
-            disk_ok.set(dp.disk_delete_allowed);
-            exec_blocked.set(dp.execute_disabled(delete_files.get()));
-            del_digest.set(dp.review_digest);
-        }
-    }));
-
-    let generation = RwSignal::new(0_u32);
-    k::effect(Box::new(move || {
-        let request = generation.get_untracked().wrapping_add(1);
-        generation.set(request);
-        if let Some(target) = app.delete_target.get() {
-            delete_files.set(false);
-            add_exclusion.set(false);
-            ack.set(false);
-            preview.set(Value::Null);
-            preview_err.set(String::new());
-            preview_loading.set(true);
-            spawn_req_res(
-                "POST",
-                "/api/v1/library/bulk-delete/preview".to_string(),
-                Some(json!({ "ids": target.ids })),
-                Box::new(move |res| {
-                    if generation.try_get_untracked() != Some(request) {
-                        return;
-                    }
-                    match res {
-                        Ok(v) => preview.set(v),
-                        Err(e) => preview_err.set(e.to_string()),
-                    }
-                    preview_loading.set(false);
-                }),
-            );
-        }
-    }));
-
-    k::show_if(
-        Box::new(move || app.delete_target.get().is_some()),
-        Box::new(move || {
-            k::dyn_v(Box::new(move || {
-                let Some(target) = app.delete_target.get() else {
-                    return sk::empty();
-                };
-                let ids = target.ids.clone();
-                let label = target.label.clone();
-                let cnt = ids.len();
-
-                let body = vec![
-                    k::dyn_v(Box::new(move || {
-                        let p = preview.get();
-                        let err = preview_err.get();
-                        let dp = parse_delete_preview(&p, &err, preview_loading.get(), &target.ids);
-                        let (tone, lbl) = match dp.kind {
-                            SafetyVerdictKind::VerifiedSafe => ("ok", "Safety: Verified Safe"),
-                            SafetyVerdictKind::Protected => ("warn", "Safety: Protected"),
-                            SafetyVerdictKind::Unknown => ("danger", "Safety: Unknown"),
-                        };
-                        let banner_cls = match dp.kind {
-                            SafetyVerdictKind::VerifiedSafe => "banner ok",
-                            SafetyVerdictKind::Protected => "banner warn",
-                            SafetyVerdictKind::Unknown => "banner danger",
-                        };
-                        let mut kids = vec![div_role(
-                            banner_cls,
-                            if dp.kind == SafetyVerdictKind::VerifiedSafe {
-                                "status"
-                            } else {
-                                "alert"
-                            },
-                            vec![
-                                dom::status_badge(tone, lbl.to_string()),
-                                k::span("fs-12 sensitive-text", dp.banner_text),
-                            ],
-                        )];
-                        if !dp.review_digest.is_empty() {
-                            kids.push(k::div_text(
-                                "mono field-hint",
-                                crate::api::fmt_pre("review_digest: ", &dp.review_digest),
-                            ));
-                        }
-                        if !p.is_null() {
-                            kids.push(sk::structured(p, "", true));
-                        }
-                        dom::el("stack g-8", kids)
-                    })),
-                    dom::check_ex(
-                        "Also delete linked media files on disk (respects HnR/hardlink safety)",
-                        Box::new(move || disk_ok.get() && delete_files.get()),
-                        Box::new(move || !disk_ok.get()),
-                        Box::new(move |checked| {
-                            delete_files.set(disk_ok.get_untracked() && checked);
-                        }),
-                    ),
-                    k::check("Add to import exclusion list", add_exclusion),
-                    k::check("Confirm permanent removal from Monarr library", ack),
-                ];
-
-                let foot = vec![
-                    k::btn_dis(
-                        "btn",
-                        "Cancel",
-                        Box::new(move || busy.get()),
-                        "",
-                        Box::new(move || {
-                            if !busy.get_untracked() {
-                                app.delete_target.set(None);
-                            }
-                        }),
-                    ),
-                    k::btn_dis(
-                        "btn danger",
-                        "Delete Permanently",
-                        Box::new(move || {
-                            !ack.get() || busy.get() || preview_loading.get() || exec_blocked.get()
-                        }),
-                        "",
-                        Box::new(move || {
-                            let df = disk_ok.get_untracked() && delete_files.get_untracked();
-                            let rd = del_digest.get_untracked();
-                            let ex = add_exclusion.get_untracked();
-                            if exec_blocked.get_untracked() || rd.is_empty() {
-                                return;
-                            }
-                            let payload = json!({
-                                "ids": ids,
-                                "delete_files": df,
-                                "add_import_exclusion": ex,
-                                "review_digest": rd
-                            });
-                            spawn_req_cb(
-                                app,
-                                "POST",
-                                "/api/v1/library/bulk-delete".to_string(),
-                                Some(payload),
-                                Some(busy),
-                                "Delete failed",
-                                Box::new(move |report| {
-                                    if opt_i_field(&report, &["failed_count"]) == Some(0)
-                                        && i_field(&report, &["deleted_count"]) == cnt as i64
-                                    {
-                                        let _ = app.delete_target.try_set(None);
-                                        let _ = app.detail_target.try_set(None);
-                                        app.toast("ok", "Deleted from library");
-                                    } else {
-                                        let _ = ack.try_set(false);
-                                        let _ = preview_err.try_set(
-                                            "Removal incomplete. Review the library and reopen to refresh preview."
-                                                .to_string(),
-                                        );
-                                        app.toast(
-                                            "danger",
-                                            "Removal incomplete. Review the library.",
-                                        );
-                                    }
-                                    app.trigger_refresh();
-                                }),
-                            );
-                        }),
-                    ),
-                ];
-
-                modal_shell(
-                    "backdrop confirm-layer",
-                    "modal-card narrow",
-                    "",
-                    Box::new(move || {
-                        if !busy.get_untracked() {
-                            app.delete_target.set(None);
-                        }
-                    }),
-                    vec![
-                        k::div(
-                            "",
-                            vec![
-                                view! { <h3>"Delete — "<span class="sensitive-text">{label.clone()}</span></h3> }.into_any(),
-                                k::div_text(
-                                    "card-sub",
-                                    crate::api::fmt_suf(&(cnt), " catalog item(s) selected"),
-                                ),
-                            ],
-                        ),
-                        k::btn_dis(
-                            "btn sm",
-                            "Close",
-                            Box::new(move || busy.get()),
-                            "",
-                            Box::new(move || {
-                                if !busy.get_untracked() {
-                                    app.delete_target.set(None);
-                                }
-                            }),
-                        ),
-                    ],
-                    body,
-                    Some(foot),
-                )
-            }))
-        }),
-    )
 }
 
 fn transfer_remove_modal(app: AppState) -> AnyView {
@@ -6065,6 +5885,27 @@ mod interactive_search_tests {
     }
 
     #[test]
+    fn linking_an_official_channel_changes_tv_search_without_changing_its_network() {
+        let mut provenance = json!({
+            "item":{"kind":"tv","title":"Workshop","metadata_json":{"network":"Example TV"}},
+            "official_youtube_channels":[]
+        });
+        let ep = json!({"id":"ep","node_kind":"episode","index_number":1,"secondary_index":3});
+        let prefers_youtube = |data: &Value| {
+            episode_search_target(&super::drawer_item(data), &ep, &[]).prefer_youtube
+        };
+        assert!(!prefers_youtube(&provenance));
+        provenance["official_youtube_channels"] = json!(["UC1234567890abcdefghi-_J"]);
+        assert!(prefers_youtube(&provenance));
+        assert_eq!(
+            provenance["item"]["metadata_json"]["network"].as_str(),
+            Some("Example TV")
+        );
+        provenance["item"]["kind"] = json!("movie");
+        assert!(!super::youtube_default(&super::drawer_item(&provenance)));
+    }
+
+    #[test]
     fn channel_form_accepts_only_stable_youtube_channel_ids() {
         let id = "UC1234567890abcdefghi-_J";
         assert_eq!(channel_input_id(id), Some(id));
@@ -6397,6 +6238,14 @@ mod provenance_verdict_tests {
             "review_digest": "digest-del-2"
         });
         assert!(!parse_delete_preview(&safe, "", false, &ids).execute_disabled(true));
+        // A contradictory or incomplete review must never offer file deletion.
+        let mut inconsistent = safe.clone();
+        inconsistent["items"].as_array_mut().unwrap()[0]["files"] =
+            json!([{"safe_to_delete":false,"hnr_locked":true}]);
+        assert!(parse_delete_preview(&inconsistent, "", false, &ids).execute_disabled(true));
+        let mut locked = safe.clone();
+        locked["db_only_allowed"] = json!(false);
+        assert!(parse_delete_preview(&locked, "", false, &ids).execute_disabled(true));
         for unavailable in [
             parse_delete_preview(&Value::Null, "timeout", false, &ids),
             parse_delete_preview(&json!({}), "", false, &ids),

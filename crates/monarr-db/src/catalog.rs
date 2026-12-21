@@ -2237,6 +2237,12 @@ impl Database {
     // ---- Shared *arr Ecosystem Graph (v2) ----
 
     pub async fn upsert_external_id(&self, ext: &ExternalIdRef) -> Result<()> {
+        if ext.scheme == ExternalIdScheme::YouTubeChannel {
+            // The explicit link and source marker must become visible together.
+            return self
+                .upsert_external_ids_batch(std::slice::from_ref(ext))
+                .await;
+        }
         let e = ext.clone();
         self.with_conn(move |conn| Self::exec_upsert_external_id(conn, &e))
             .await
@@ -2261,7 +2267,7 @@ impl Database {
     }
 
     fn exec_upsert_external_id(conn: &Connection, e: &ExternalIdRef) -> Result<()> {
-        conn.execute(
+        let inserted = conn.execute(
             "INSERT INTO external_ids (id, catalog_item_id, scheme, value)
              SELECT ?1, ?2, ?3, ?4
              WHERE NOT EXISTS (SELECT 1 FROM catalog_items WHERE id = ?2 AND monarr_restricted_kind(kind))
@@ -2274,6 +2280,25 @@ impl Database {
             ],
         )
         .map_err(|err| MonarrError::Database(err.to_string()))?;
+        if e.scheme == ExternalIdScheme::YouTubeChannel {
+            if e.value.len() != 24
+                || !e.value.starts_with("UC")
+                || !e
+                    .value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return Err(MonarrError::Parse("Invalid YouTube channel ID.".into()));
+            }
+            // An official channel is an explicit source selection, never a
+            // request to monitor the series, any season, or any episode.
+            conn.execute(
+                "UPDATE catalog_items SET metadata_json=json_set(metadata_json,'$.is_youtube',json('true')),
+                    updated_at=?2 WHERE id=?1 AND kind='tv'
+                    AND (?3 OR json_extract(metadata_json,'$.is_youtube') IS NOT 1)",
+                params![e.catalog_item_id,Utc::now().to_rfc3339(),inserted>0],
+            ).map_err(|e| MonarrError::Database(e.to_string()))?;
+        }
         Ok(())
     }
 

@@ -50,6 +50,40 @@ pub fn official_channels(item: &CatalogItem, ids: &[ExternalIdRef]) -> Result<Ve
     Ok(channels)
 }
 
+/// yt-dlp writes its cookie jar back on exit, including during metadata reads.
+/// Never point it at the user's file. Own the private directory through cleanup
+/// even if a task is cancelled between writing the file and starting the helper.
+#[cfg(unix)]
+struct MetadataCookies(PathBuf);
+
+#[cfg(unix)]
+impl MetadataCookies {
+    fn create(raw: &str) -> Result<Self> {
+        use std::io::Write;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let dir = std::env::temp_dir().join(format!("monarr-youtube-{}", Uuid::new_v4()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let jar = Self(dir.join("cookies.txt"));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .mode(0o600)
+            .create_new(true)
+            .open(&jar.0)?
+            .write_all(raw.as_bytes())?;
+        Ok(jar)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MetadataCookies {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        if let Some(dir) = self.0.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
 impl YouTubeEngine {
     async fn catalog_channels(&self, item: &CatalogItem) -> Result<Vec<String>> {
         let channels = official_channels(item, &self.db.list_external_ids(&item.id).await?)?;
@@ -107,7 +141,6 @@ impl YouTubeEngine {
                         "YouTube sources disagree on the uploader.".into(),
                     )),
                     Ok(more) => Ok(more),
-                    Err(MonarrError::Network(_)) => Ok(details),
                     Err(e) => Err(e),
                 }
             }
@@ -133,6 +166,25 @@ impl YouTubeEngine {
         youtube_native_extractor::episode_video_details(&self.http, video_id, url.as_deref()).await
     }
 
+    #[cfg(unix)]
+    async fn metadata_cookies(&self, cfg: &FeedsDomainConfig) -> Result<Option<MetadataCookies>> {
+        let raw = self.load_vault_cookies_txt().await;
+        let path = cfg.cookies_file.clone();
+        if raw.is_none() && path.is_none() {
+            return Ok(None);
+        }
+        tokio::task::spawn_blocking(move || {
+            let cookies = match (raw, path) {
+                (Some(raw), _) => raw,
+                (_, Some(path)) => read_cookies_file_bounded_sync(&path)?,
+                _ => return Ok(None),
+            };
+            MetadataCookies::create(&cookies).map(Some)
+        })
+        .await
+        .map_err(|_| MonarrError::Internal("YouTube cookie preparation interrupted.".into()))?
+    }
+
     async fn helper_episode_details(
         &self,
         video_id: &str,
@@ -140,27 +192,48 @@ impl YouTubeEngine {
         let cfg = self.cfg.read().await.clone();
         let (engine, yt_dlp, _) = self.probe_engine_and_binaries().await;
         let helper = authorized_external_fallback(&cfg, &engine, &yt_dlp)
-            .ok_or_else(|| MonarrError::Network("Could not verify the YouTube uploader.".into()))?;
+            .ok_or_else(|| MonarrError::Network("YouTube metadata helper unavailable.".into()))?;
         // No local config, postprocessing, playlist expansion or download.
         let url = format!("https://www.youtube.com/watch?v={video_id}");
-        let stdout = run_bounded_yt_dlp_json(
-            &helper.bin,
-            &[
-                "--ignore-config",
-                "--no-playlist",
-                "--simulate",
-                "--skip-download",
-                "--no-cache-dir",
-                "--no-warnings",
-                "--print",
-                "%(.{id,channel_id,title,upload_date,duration,live_status})j",
-                "--",
-                &url,
-            ],
-            30,
-        )
-        .await
-        .map_err(|_| MonarrError::Network("Could not verify the YouTube uploader.".into()))?;
+        let mut args = vec![
+            "--ignore-config",
+            "--no-playlist",
+            "--simulate",
+            "--skip-download",
+            "--no-cache-dir",
+            "--no-warnings",
+            "--print",
+            "%(.{id,channel_id,title,upload_date,duration,live_status})j",
+        ];
+        let epoch = self.auth_revocation_epoch.load(Ordering::Acquire);
+        #[cfg(unix)]
+        let jar = self.metadata_cookies(&cfg).await?;
+        #[cfg(unix)]
+        if let Some(ref jar) = jar {
+            let path = jar.0.to_str().ok_or_else(|| {
+                MonarrError::Config("YouTube metadata cookie directory must use UTF-8.".into())
+            })?;
+            args.extend(["--cookies", path]);
+        }
+        let check_auth = || {
+            if self.auth_revocation_epoch.load(Ordering::Acquire) != epoch {
+                return Err(MonarrError::Policy(
+                    "YouTube authentication changed during verification.".into(),
+                ));
+            }
+            Ok(())
+        };
+        args.extend(["--", url.as_str()]);
+        check_auth()?;
+        let stdout = run_bounded_yt_dlp_json(&helper.bin, &args, 30)
+            .await
+            .map_err(|e| {
+                MonarrError::Network(format!(
+                    "YouTube metadata verification failed: {}",
+                    youtube_helper_cause(&e.to_string())
+                ))
+            })?;
+        check_auth()?;
         let details: Value = serde_json::from_slice(&stdout)
             .map_err(|_| MonarrError::Network("Invalid YouTube metadata.".into()))?;
         let owner = details["channel_id"].as_str().unwrap_or_default();

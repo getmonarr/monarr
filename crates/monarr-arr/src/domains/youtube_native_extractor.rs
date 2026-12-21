@@ -26,7 +26,6 @@ const INNERTUBE_BROWSE_URL: &str = "https://www.youtube.com/youtubei/v1/browse?p
 const INNERTUBE_SEARCH_URL: &str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false";
 const INNERTUBE_RESOLVE_URL: &str =
     "https://www.youtube.com/youtubei/v1/navigation/resolve_url?prettyPrint=false";
-const MAX_INNERTUBE_SEARCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_INNERTUBE_JSON_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STREAM_BYTES_WITHOUT_LENGTH: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -2152,7 +2151,7 @@ pub async fn search_videos_innertube(
         "query": clean_query,
     });
 
-    let mut resp = http
+    let resp = http
         .post(INNERTUBE_SEARCH_URL)
         .header(reqwest::header::USER_AGENT, UA_WEB)
         .timeout(Duration::from_secs(20))
@@ -2172,22 +2171,9 @@ pub async fn search_videos_innertube(
         )));
     }
 
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| {
-        MonarrError::Network(format!(
-            "youtube search read failed: {}",
-            monarr_kernel::http::redact_error(&e)
-        ))
-    })? {
-        let remaining = MAX_INNERTUBE_SEARCH_BYTES.saturating_sub(buf.len());
-        if remaining == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-    }
-
-    let val: Value = serde_json::from_slice(&buf)
-        .map_err(|e| MonarrError::Network(format!("youtube search invalid JSON: {e}")))?;
+    // Search responses with long descriptions can exceed 4 MiB. Never
+    // silently truncate a response and treat it as malformed JSON.
+    let val: Value = monarr_kernel::http::read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES).await?;
     Ok(parse_search_videos(&val, limit, Some(allowed_channels)))
 }
 
@@ -2388,7 +2374,7 @@ pub async fn search_channels_innertube(
         "query": clean_query,
     });
 
-    let mut resp = http
+    let resp = http
         .post(INNERTUBE_SEARCH_URL)
         .header(reqwest::header::USER_AGENT, UA_WEB)
         .timeout(Duration::from_secs(8))
@@ -2408,22 +2394,9 @@ pub async fn search_channels_innertube(
         )));
     }
 
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| {
-        MonarrError::Network(format!(
-            "youtube channel search read failed: {}",
-            monarr_kernel::http::redact_error(&e)
-        ))
-    })? {
-        let remaining = MAX_INNERTUBE_SEARCH_BYTES.saturating_sub(buf.len());
-        if remaining == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-    }
-
-    let val: Value = serde_json::from_slice(&buf)
-        .map_err(|e| MonarrError::Network(format!("youtube channel search invalid JSON: {e}")))?;
+    // Search responses with long descriptions can exceed 4 MiB. Never
+    // silently truncate a response and treat it as malformed JSON.
+    let val: Value = monarr_kernel::http::read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES).await?;
     Ok(parse_innertube_channel_search_response(&val, limit))
 }
 

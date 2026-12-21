@@ -1238,7 +1238,21 @@ impl MediaManager {
         self.db.list_catalog_nodes(item_id).await
     }
 
+    #[cfg(feature = "tv")]
+    pub async fn request_youtube_matching(&self) {
+        *self.dated_tv_scan.lock().await = None;
+    }
+
     pub async fn add_external_id(&self, ext: ExternalIdRef) -> Result<()> {
+        #[cfg(feature = "tv")]
+        if ext.scheme == monarr_core::ExternalIdScheme::YouTubeChannel {
+            // Serialize enrollment with local matching, including a scan already
+            // in progress. The next worker tick must match the new scope first.
+            let mut scan = self.dated_tv_scan.lock().await;
+            self.db.upsert_external_id(&ext).await?;
+            *scan = None;
+            return Ok(());
+        }
         self.db.upsert_external_id(&ext).await
     }
 
@@ -5733,6 +5747,27 @@ impl MediaManager {
             }
         }
 
+        // Discovery has no provider IDs for a plain directory. Respect the
+        // removal list by filesystem ID or the same title/year rules used for
+        // catalog matching. A known owner keeps its explicit monitoring state.
+        let mut excluded_ids = HashSet::new();
+        let mut excluded_titles = HashMap::<_, HashSet<_>>::new();
+        for kind in [MediaKind::Tv, MediaKind::Movie] {
+            if !fs_scan.items.iter().any(|entry| entry.kind == kind) {
+                continue;
+            }
+            for row in self.db.list_import_exclusions(Some(kind)).await? {
+                excluded_ids.insert((kind, row.external_id));
+                let title = canonical_title_key(&row.title);
+                if !title.is_empty() {
+                    excluded_titles.entry((kind, title)).or_default().insert(
+                        row.year
+                            .filter(|&y| y > 0)
+                            .or_else(|| parse_title_and_year(&row.title).1),
+                    );
+                }
+            }
+        }
         let now = Utc::now();
         let mut fs_added = 0usize;
         let mut fs_skipped_existing = 0usize;
@@ -5793,6 +5828,19 @@ impl MediaManager {
                 || owner.as_deref().is_some_and(|id| isolated.contains(id))
             {
                 fs_skipped_existing += 1;
+                continue;
+            }
+            if owner.is_none()
+                && matches!(entry.kind, MediaKind::Tv | MediaKind::Movie)
+                && (excluded_ids.contains(&(entry.kind, fs_id.clone()))
+                    || excluded_titles
+                        .get(&(entry.kind, canonical_title_key(&entry.title)))
+                        .is_some_and(|years| {
+                            entry.year.is_none()
+                                || years.contains(&None)
+                                || years.contains(&entry.year)
+                        }))
+            {
                 continue;
             }
             let file_count = entry.files.len();
@@ -7088,6 +7136,11 @@ fn scan_filesystem_libraries(search_roots: Vec<PathBuf>) -> FsScanOutput {
                 }
                 scan_media_shallow(&child_path, 0, &mut files);
                 files.retain(|(path, _)| CatalogCoverage::accepts(kind, path));
+                // Season directories and sidecars can outlive a removed
+                // series. An empty root must never create a new wanted item.
+                if matches!(kind, MediaKind::Tv | MediaKind::Movie) && files.is_empty() {
+                    continue;
+                }
                 root_item_count += 1;
                 items.push(DiscoveredFsItem {
                     root_path: root_path.clone(),
@@ -7913,6 +7966,15 @@ mod tests {
         let movie_a = lib.join("movies/28 Years Later (2025)/28 Years Later (2025).mkv");
         let movie_kids = lib.join("kids/movies/Toy Story (1995)/Toy Story (1995).mp4");
         let tv_kids = lib.join("kids/tv/Bluey (2018)/Season 01/Bluey - S01E01.mkv");
+        // An empty season tree, sidecar or zero-byte file left by a removed
+        // title must not recreate a monitored show or movie on startup.
+        let empty = lib.join("kids/tv/Removed/Season 01");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(empty.join("episode.nfo"), b"metadata").unwrap();
+        std::fs::write(empty.join("episode.mp4"), b"").unwrap();
+        std::fs::create_dir_all(lib.join("movies/Removed (2020)")).unwrap();
+        let excluded_tv = lib.join("kids/tv/Kiffe ta race/Season 01/show.mp4");
+        let excluded_movie = lib.join("kids/movies/Toy Story (2020)/movie.mkv");
         // Excluded directories that must be ignored during discovery.
         let hidden = lib.join(".hidden/movies/Ignored (2020)/ignored.mkv");
         let recycle = lib.join("@Recycle/movies/Trashed (2020)/trashed.mkv");
@@ -7924,6 +7986,8 @@ mod tests {
             &movie_a,
             &movie_kids,
             &tv_kids,
+            &excluded_tv,
+            &excluded_movie,
             &hidden,
             &recycle,
             &downloads,
@@ -7952,6 +8016,23 @@ mod tests {
             events,
         );
 
+        // Plain folder names have no provider ID. Match an exclusion
+        // without its year, but keep a known remake and other media kinds.
+        let exclude = |kind, id: &str, title: &str, year| monarr_db::ImportExclusionRow {
+            id: id.into(),
+            kind,
+            external_id: id.into(),
+            title: title.into(),
+            year: Some(year),
+            created_at: Utc::now(),
+        };
+        db.upsert_import_exclusions_batch(&[
+            exclude(MediaKind::Tv, "tvdb:1", "Kiffe-Ta-Race", 2018),
+            exclude(MediaKind::Movie, "tmdb:2", "Toy Story", 2020),
+            exclude(MediaKind::Tv, "tvdb:3", "Toy Story", 1995),
+        ])
+        .await
+        .unwrap();
         // Dry run previews counts without writing to DB.
         let dry = mgr
             .discover_and_catalog(DiscoverLibraryRequest {
@@ -8014,6 +8095,14 @@ mod tests {
         db.delete_media_file(&movie.id).await.unwrap();
         let extra = tv_kids.with_file_name("Bluey - S01E02.mkv");
         std::fs::write(&extra, b"another episode").unwrap();
+        // Exclusions prevent new registrations. An existing, explicitly
+        // unmonitored owner still gets file updates without being re-enabled.
+        let mut existing = bluey.clone();
+        existing.monitored = false;
+        db.upsert_catalog_item(&existing).await.unwrap();
+        db.upsert_import_exclusion(&exclude(MediaKind::Tv, "tvdb:4", "Bluey", 2018))
+            .await
+            .unwrap();
         std::fs::write(tv_kids.with_file_name("empty.mkv"), b"").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&hidden, tv_kids.with_file_name("link.mkv")).unwrap();
@@ -8037,6 +8126,8 @@ mod tests {
         assert_eq!(original.source_info_hash, episode.source_info_hash);
         let show = db.get_catalog_item(&bluey.id).await.unwrap().unwrap();
         assert_eq!(show.metadata_json["file_count"], 2);
+        assert!(!show.monitored);
+        assert!(empty.is_dir() && excluded_tv.exists() && excluded_movie.exists());
     }
 
     #[tokio::test]

@@ -87,12 +87,14 @@ impl YouTubeEngine {
         let spec = self.resolve_effective_spec(&cfg, Some(&channel)).await;
         channel.skip_shorts = Some(spec.skip_shorts);
 
+        let library = self.feed_library_ids().await?;
         let mut seen = HashSet::new();
         let mut cursors = HashSet::new();
         let mut queued = 0;
         let mut skipped = 0;
         loop {
             let mut batch = Vec::with_capacity(page.entries.len());
+            let mut claims = Vec::new();
             for (entry, duration_secs) in page.entries {
                 if !seen.insert(entry.video_id.clone()) {
                     continue;
@@ -106,6 +108,13 @@ impl YouTubeEngine {
                     skipped += 1;
                     continue;
                 }
+                if library.contains(&entry.video_id) {
+                    continue;
+                }
+                let Some(claim) = self.acquisition_claims.acquire(&entry.video_id, None)? else {
+                    continue;
+                };
+                claims.push(claim);
                 batch.push(NewYouTubeVideoInput {
                     video_id: entry.video_id,
                     extractor: UPLOADS_EXTRACTOR.to_string(),
@@ -126,6 +135,7 @@ impl YouTubeEngine {
                 .db
                 .queue_youtube_channel_uploads(channel_id, batch)
                 .await?;
+            drop(claims);
             if added > 0 {
                 queued += added;
                 self.queue_notify.notify_one();
@@ -225,7 +235,12 @@ mod tests {
                 continuation: next.map(str::to_string),
             }))
         };
-        for expected in [202, 0] {
+        let _claim = engine
+            .acquisition_claims
+            .acquire("v0000000001", None)
+            .unwrap()
+            .unwrap();
+        for expected in [201, 0] {
             let result = engine
                 .grab_upload_pages(CHANNEL, None, None, || ready(Ok(())), pages)
                 .await
@@ -234,6 +249,7 @@ mod tests {
             assert_eq!(result["queued"], expected);
             assert_eq!(result["skipped"], 3);
         }
+        assert!(db.get_youtube_video("v0000000001").await.unwrap().is_none());
         let video = db.get_youtube_video("v0000000204").await.unwrap().unwrap();
         assert_eq!(video.status, "queued");
         assert_eq!(video.extractor, UPLOADS_EXTRACTOR);

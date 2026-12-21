@@ -3230,12 +3230,13 @@ impl YouTubeEngine {
             .poll_lock
             .try_lock()
             .map_err(|_| MonarrError::Policy("YouTube poll already running".into()))?;
+        let library = &tokio::sync::OnceCell::new();
         poll_inventory(
             &self.db,
             PollInventory::YouTube,
             &self.queue_notify,
             |id| async move {
-                let result = self.poll_channel_inner(&id, None, true).await;
+                let result = self.poll_channel_inner(&id, None, true, library).await;
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 result
             },
@@ -3248,8 +3249,13 @@ impl YouTubeEngine {
         channel_id: &str,
         backfill_limit: Option<usize>,
     ) -> Result<Value> {
-        self.poll_channel_inner(channel_id, backfill_limit, false)
-            .await
+        self.poll_channel_inner(
+            channel_id,
+            backfill_limit,
+            false,
+            &tokio::sync::OnceCell::new(),
+        )
+        .await
     }
 
     async fn poll_channel_inner(
@@ -3257,6 +3263,7 @@ impl YouTubeEngine {
         channel_id: &str,
         backfill_limit: Option<usize>,
         enabled_only: bool,
+        library: &tokio::sync::OnceCell<HashSet<String>>,
     ) -> Result<Value> {
         let channel = self
             .db
@@ -3280,6 +3287,13 @@ impl YouTubeEngine {
         } else {
             format!("https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}")
         };
+
+        #[cfg(test)]
+        let feed_url = self
+            .test_api_base
+            .as_ref()
+            .map(|base| feed_url.replacen("https://www.youtube.com", base, 1))
+            .unwrap_or(feed_url);
 
         // Playlist membership reconciles against the ordered InnerTube snapshot only.
         // Atom and yt-dlp results still drive discovery but never touch membership.
@@ -3384,6 +3398,34 @@ impl YouTubeEngine {
                 }
             }
 
+            if !is_valid_youtube_video_id(&entry.video_id)
+                || library
+                    .get_or_try_init(|| self.feed_library_ids())
+                    .await?
+                    .contains(&entry.video_id)
+            {
+                continue;
+            }
+            let Some(_claim) = self.acquisition_claims.acquire(&entry.video_id, None)? else {
+                continue;
+            };
+            // Discovery must not take over an existing queue entry, a manual
+            // skip or a file owned by another subscription.
+            if self
+                .db
+                .get_youtube_video(&entry.video_id)
+                .await?
+                .is_some_and(|v| {
+                    v.channel_id.as_deref() != Some(&channel.channel_id)
+                        || v.media_file_id.is_some()
+                        || v.file_path.is_some()
+                        || !matches!(v.status.as_str(), "discovered" | "skipped")
+                        || (v.status == "skipped"
+                            && v.skip_reason.as_deref() == Some("manual_skip"))
+                })
+            {
+                continue;
+            }
             let filter_outcome = evaluate_channel_filters(&cfg, &channel, entry, ignore_cutoff);
             let (status, skip_reason) = if !channel.download_enabled && backfill_limit.is_none() {
                 ("discovered".to_string(), None)
@@ -3401,7 +3443,7 @@ impl YouTubeEngine {
                     channel_id: Some(channel.channel_id.clone()),
                     extractor: "youtube".to_string(),
                     title: entry.title.clone(),
-                    webpage_url: entry.url.clone(),
+                    webpage_url: format!("https://www.youtube.com/watch?v={}", entry.video_id),
                     description: entry.description.clone(),
                     thumbnail_url: entry.thumbnail_url.clone(),
                     published_at: entry.published_at,
@@ -3748,6 +3790,7 @@ impl YouTubeEngine {
             None
         };
         if let Some(existing) = existing {
+            let submission = self.claim_submission(&existing.video_id).await?;
             let q = req
                 .quality
                 .as_deref()
@@ -3774,6 +3817,7 @@ impl YouTubeEngine {
                     playlist_index: existing.playlist_index,
                 })
                 .await?;
+            drop(submission);
             self.queue_notify.notify_one();
             let row = self.db.get_youtube_video(&existing.video_id).await?;
             return Ok(json!({ "queued": true, "video": row }));
@@ -3804,6 +3848,7 @@ impl YouTubeEngine {
             let (id, extractor) = derive_video_id_from_url(raw_url);
             (raw_url.to_string(), id, extractor)
         };
+        let submission = self.claim_submission(&video_id).await?;
         let default_q = self.cfg.read().await.default_quality.clone();
         let quality = req
             .quality
@@ -3845,6 +3890,7 @@ impl YouTubeEngine {
             })
             .await?;
 
+        drop(submission);
         self.queue_notify.notify_one();
         let row = self.db.get_youtube_video(&video_id).await?;
         Ok(json!({ "queued": true, "video": row }))
@@ -3979,6 +4025,11 @@ impl YouTubeEngine {
         .await?
         {
             publication::Recovery::Fresh => {
+                let require_monitoring = monitored
+                    || (item.kind == MediaKind::Tv
+                        && target_node.as_ref().is_some_and(|node| {
+                            node.node_kind == monarr_core::CatalogNodeKind::Episode
+                        }));
                 // Do not hold a queue slot for an already present or claimed target.
                 self.check_wanted_duplicate(&video_id, target_node.as_ref())
                     .await?;
@@ -3986,14 +4037,14 @@ impl YouTubeEngine {
                     MonarrError::Internal(format!("download semaphore closed: {e}"))
                 })?;
                 let _admission_permit = self.admission.acquire(AdmissionKind::Ytdlp).await?;
-                if monitored {
+                if require_monitoring {
                     self.check_monitored_target(&item, target_node.as_ref())
                         .await?;
                 }
                 // Verify the uploader before creating staging files. Never use a
                 // stream download to discover whether the channel is authorized.
                 let native_available = self.verify_catalog_video(&item, &video_id).await?;
-                if monitored {
+                if require_monitoring {
                     self.check_monitored_target(&item, target_node.as_ref())
                         .await?;
                 }
@@ -4628,9 +4679,11 @@ impl YouTubeEngine {
 
         match simple.as_str() {
             "download" | "retry" | "queue" => {
+                let submission = self.claim_submission(video_id).await?;
                 self.db
                     .set_youtube_video_status(video_id, "queued", None)
                     .await?;
+                drop(submission);
                 self.queue_notify.notify_one();
             }
             "skip" => {
@@ -6098,6 +6151,19 @@ impl YouTubeEngine {
                 .lock()
                 .map(|r| r.iter().cloned().collect())
                 .unwrap_or_default();
+            if is_valid_youtube_video_id(video_id) {
+                let diagnostic = err_lines
+                    .iter()
+                    .rev()
+                    .find(|line| line.starts_with("ERROR:"))
+                    .or_else(|| err_lines.last())
+                    .map(String::as_str)
+                    .unwrap_or_default();
+                return Err(MonarrError::Network(format!(
+                    "yt-dlp: {}",
+                    youtube_helper_cause(diagnostic)
+                )));
+            }
             let combined = err_lines.join(" | ");
             return Err(MonarrError::Network(format!(
                 "yt-dlp: {}",
@@ -8942,6 +9008,44 @@ fn parse_monarr_meta_line(raw: &str) -> Option<PrintedYtDlpMeta> {
             .filter(|s| !s.is_empty() && *s != "NA")
             .map(str::to_string),
     })
+}
+
+/// Only return fixed classes to the logs and scheduler. Helper diagnostics can
+/// include URLs, cookie file locations, headers and user-controlled titles.
+fn youtube_helper_cause(diagnostic: &str) -> &'static str {
+    let message = diagnostic.to_ascii_lowercase();
+    if message.contains("sign in to confirm") || message.contains("not a bot") {
+        "Sign in to confirm the YouTube session."
+    } else if message.contains("http error 429") || message.contains("too many requests") {
+        if message.contains("unable to download video subtitles")
+            && message.contains("http error 429")
+        {
+            "Unable to download video subtitles: HTTP Error 429."
+        } else {
+            "HTTP Error 429: Too many requests."
+        }
+    } else if message.contains("http error 403") {
+        "HTTP Error 403: Forbidden."
+    } else if message.contains("http error 401") {
+        "HTTP Error 401: Unauthorized."
+    } else if message.contains("private video") {
+        "Private video."
+    } else if message.contains("video is not available")
+        || message.contains("video unavailable")
+        || message.contains("video has been removed")
+    {
+        "This video is not available."
+    } else if message.contains("timed out") || message.contains("timeout") {
+        "YouTube request timed out."
+    } else if message.contains("requested format is not available") {
+        "The requested format is not available."
+    } else if message.contains("postprocessing") || message.contains("ffmpeg") {
+        "YouTube media postprocessing failed."
+    } else if message.contains("cookies") {
+        "YouTube authentication needs attention."
+    } else {
+        "YouTube helper failed."
+    }
 }
 
 async fn run_bounded_yt_dlp_json(bin: &str, args: &[&str], timeout_secs: u64) -> Result<Vec<u8>> {

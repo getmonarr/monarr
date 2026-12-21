@@ -147,6 +147,75 @@ impl YouTubeEngine {
             .await
     }
 
+    /// Build a snapshot once per subscription poll or channel scan. A full
+    /// path lookup per upload would rescan the whole library thousands of
+    /// times. The worker rechecks on admission, after attempting recovery.
+    pub(super) async fn feed_library_ids(&self) -> Result<HashSet<String>> {
+        self.db.with_conn(|conn| {
+            let db_error = |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());
+            let mut stmt = conn.prepare(
+                "SELECT path FROM media_files WHERE superseded=0 AND instr(path,'[')>0
+                 UNION ALL
+                 SELECT d.original_file_path FROM media_file_details d
+                 JOIN media_files f ON f.id=d.media_file_id
+                 WHERE f.superseded=0 AND d.release_group='YouTube' AND instr(d.original_file_path,'[')>0
+                 UNION ALL
+                 SELECT '[' || json_extract(value_json,'$.video_id') || ']' FROM kv_settings
+                 WHERE key GLOB 'publication.youtube.v1.*' AND json_extract(value_json,'$.video_id') IS NOT NULL"
+            ).map_err(db_error)?;
+            let mut ids = HashSet::new();
+            let paths = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(db_error)?;
+            for path in paths {
+                for segment in path.map_err(db_error)?.split('[').skip(1) {
+                    if let Some((id, _)) = segment.split_once(']') {
+                        if is_valid_youtube_video_id(id) {
+                            ids.insert(id.to_owned());
+                        }
+                    }
+                }
+            }
+            Ok(ids)
+        }).await
+    }
+
+    /// Serialize queue submissions with direct TV grabs. A queued request
+    /// is idempotent. Let the worker resume its own pending publication.
+    pub(super) async fn claim_submission(&self, video: &str) -> Result<Option<Claim>> {
+        if !is_valid_youtube_video_id(video) {
+            return Ok(None);
+        }
+        let denied = || {
+            MonarrError::Policy(
+                "This YouTube video is already downloaded or being acquired.".into(),
+            )
+        };
+        let claim = self
+            .acquisition_claims
+            .acquire(video, None)?
+            .ok_or_else(denied)?;
+        let row = self.db.get_youtube_video(video).await?;
+        if row.as_ref().is_some_and(|v| v.status == "downloading") {
+            return Err(denied());
+        }
+        if row.as_ref().is_some_and(|v| {
+            v.status == "downloaded" || v.media_file_id.is_some() || v.file_path.is_some()
+        }) || self.already_owned(video, None).await?
+        {
+            let Some(row) = row else { return Err(denied()) };
+            let channel = match row.channel_id {
+                Some(id) => self.db.get_youtube_channel(&id).await?,
+                None => None,
+            };
+            let cfg = self.cfg.read().await.clone();
+            let spec = self.resolve_effective_spec(&cfg, channel.as_ref()).await;
+            let staging = spec.output_root.join(".staging").join(video);
+            if !publication::has_pending_staging(&self.db, &staging).await? {
+                return Err(denied());
+            }
+        }
+        Ok(Some(claim))
+    }
+
     /// Preflight for the scheduler. The actual grab takes a claim and repeats
     /// these checks after waiting, so this result is not a grant to download.
     pub async fn youtube_video_held(&self, video_id: &str) -> Result<bool> {
@@ -210,6 +279,22 @@ mod tests {
     use axum::{routing::post, Json, Router};
     use monarr_core::{ExternalIdRef, ExternalIdScheme};
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn helper_failures_distinguish_stream_limits_without_exposing_diagnostics() {
+        assert_eq!(
+            youtube_helper_cause("HTTP Error 403: https://private/url"),
+            "HTTP Error 403: Forbidden."
+        );
+        assert_eq!(
+            youtube_helper_cause("HTTP Error 429"),
+            "HTTP Error 429: Too many requests."
+        );
+        assert_eq!(
+            youtube_helper_cause("unexpected private data"),
+            "YouTube helper failed."
+        );
+    }
 
     #[tokio::test]
     async fn monitored_fallback_verifies_before_download_binds_once_and_excludes_feeds() {
@@ -275,6 +360,10 @@ mod tests {
                 _ => Json(json!({"playabilityStatus":{"status":"UNPLAYABLE"}})),
             }
         }));
+        let app = app.route("/feeds/videos.xml", axum::routing::get(|| async {
+            "<feed><entry><yt:videoId>verified001</yt:videoId><title>Already imported</title></entry>
+             <entry><yt:videoId>nextVideo01</yt:videoId><title>New episode</title></entry></feed>"
+        }));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let helper = dir.path().join("helper");
         let log = dir.path().join("calls");
@@ -287,6 +376,12 @@ case "$*" in
   *--simulate*--skip-download*'%(.{id,channel_id,title,upload_date,duration,live_status})j'*)
     echo "lookup" >> "$log"
     case "$*" in
+      *authFail001)
+        while [ "$1" != "--cookies" ]; do shift; done
+        grep -q synthetic "$2"
+        echo "$2" > "$log-cookie"
+        echo "ERROR: Sign in to confirm you're not a bot. private-secret $2" >&2
+        exit 1 ;;
       *wrongOwn001) echo '{"id":"wrongOwn001","channel_id":"UC5PYHgAzJ1wLEidB58SK6Xw"}' ;;
       *) echo '{"id":"verified001","channel_id":"UCG2CL6EUjG8TVT1Tpl9nJdg","title":"The first test","duration":123,"upload_date":"20230415"}' ;;
     esac
@@ -333,6 +428,10 @@ esac
             .await
             .unwrap();
         assert!(matches!(grab(url).await, Err(MonarrError::Policy(_))));
+        assert!(matches!(
+            engine.grab_wanted_video("show", Some("episode"), url).await,
+            Err(MonarrError::Policy(_))
+        ));
         specials.monitored = true;
         db.upsert_catalog_nodes_batch(&[specials]).await.unwrap();
 
@@ -350,9 +449,29 @@ esac
             Err(MonarrError::Policy(_))
         ));
         assert!(engine.youtube_video_held("verified001").await.unwrap());
+        assert!(matches!(
+            engine
+                .grab_video_or_url(serde_json::from_value(json!({"url":url})).unwrap())
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
         drop(claim);
         assert!(!engine.youtube_video_held("verified001").await.unwrap());
         assert!(!log.exists());
+
+        engine.save_cookies_txt("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2000000000\tSID\tsynthetic\n")
+            .await.unwrap();
+        let err = engine
+            .episode_video_details("authFail001")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Sign in to confirm"), "{err}");
+        assert!(!err.contains("private-secret"));
+        let cookie = std::fs::read_to_string(dir.path().join("calls-cookie")).unwrap();
+        assert!(!err.contains(cookie.trim()));
+        assert!(!Path::new(cookie.trim()).exists());
+        engine.clear_cookies_txt().await.unwrap();
 
         assert!(matches!(
             grab("https://youtu.be/wrongOwn001").await,
@@ -387,11 +506,54 @@ esac
             engine.grab_wanted_video("show", None, url).await,
             Err(MonarrError::Policy(_))
         ));
-        // Simulate a channel discovering the same video after the TV import.
-        engine
-            .grab_video_or_url(serde_json::from_value(json!({"url":url})).unwrap())
-            .await
-            .unwrap();
+        // A new subscription can enqueue the next upload once, without
+        // re-queueing the direct TV import or overwriting its ownership.
+        db.upsert_manual_youtube_channel(
+            "UCG2CL6EUjG8TVT1Tpl9nJdg",
+            "Local Test",
+            None,
+            "https://www.youtube.com/channel/UCG2CL6EUjG8TVT1Tpl9nJdg",
+            None,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        for expected in [1, 0] {
+            let poll = engine.poll_enabled_channels().await.unwrap();
+            assert_eq!(poll["error_count"], 0, "{poll}");
+            assert_eq!(poll["videos_queued"], expected, "{poll}");
+        }
+        assert_eq!(
+            db.get_youtube_video("nextVideo01")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "queued"
+        );
+        engine.video_action("nextVideo01", "skip").await.unwrap();
+        assert!(matches!(
+            engine
+                .grab_video_or_url(serde_json::from_value(json!({"url":url})).unwrap())
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(db.get_youtube_video("verified001").await.unwrap().is_none());
+        // Simulate a stale subscription snapshot from before the TV import.
+        db.upsert_youtube_video_queued(&NewYouTubeVideoInput {
+            video_id: "verified001".into(),
+            extractor: "youtube".into(),
+            webpage_url: url.into(),
+            title: "duplicate".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            engine.video_action("verified001", "retry").await,
+            Err(MonarrError::Policy(_))
+        ));
         assert_eq!(engine.process_queue_batch(1).await.unwrap()["skipped"], 1);
         let calls = std::fs::read_to_string(&log).unwrap();
         assert_eq!(

@@ -3697,7 +3697,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                             if add_ch_busy.get() {
                                 "Adding...".to_string()
                             } else {
-                                "Add Channel".to_string()
+                                "Add channel feed".to_string()
                             }
                         },
                         move || {
@@ -3741,7 +3741,7 @@ fn active_youtube_workspace(app: AppState) -> AnyView {
                                             crate::api::fmt_wrap(
                                                 "Added ",
                                                 &(ch_title),
-                                                " (auto-download enabled)",
+                                                " (feed downloads enabled)",
                                             )
                                         };
                                         app.toast("ok", msg);
@@ -4480,6 +4480,10 @@ Plex TV Show by Date:
             active_approval_card,
             connect_panel,
             subtab_bar,
+            div_t(
+                "field-hint",
+                "Adding a channel feed enables downloads for new uploads. To monitor TV episodes, open the series in Library → Series and link its official channel under Seasons & Episodes.".into(),
+            ),
             tab_body,
             yaml_modal,
         ],
