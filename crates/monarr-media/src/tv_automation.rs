@@ -1978,6 +1978,9 @@ impl MediaManager {
                         .await;
                         tokio::time::sleep(Duration::from_millis(120)).await;
                     }
+                    if let Err(e) = mgr.reconcile_tv_identities().await {
+                        warn!(error=%e, "TV identity reconciliation deferred after metadata refresh");
+                    }
                 });
                 break;
             }
@@ -2007,6 +2010,9 @@ impl MediaManager {
             }
         }
 
+        if refreshed > 0 {
+            self.reconcile_tv_identities().await?;
+        }
         Ok(json!({
             "refreshed": refreshed,
             "episodes_upserted": episodes_upserted,
@@ -10643,6 +10649,19 @@ impl MediaManager {
                         ],
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    if kind == MediaKind::Tv {
+                        // Keep-files removal must not resurrect a retired directory
+                        // under its original filesystem ID on the next scan.
+                        let err = |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());
+                        let mut locations=tx.prepare("SELECT root_path FROM tv_series_locations WHERE catalog_item_id=?1").map_err(err)?;
+                        let roots=locations.query_map([&item_id_owned],|r|r.get::<_,String>(0)).map_err(err)?;
+                        for root in roots {
+                            let key=crate::normalize_path_key(std::path::Path::new(&root.map_err(err)?));
+                            let id=format!("fs:tv:{:016x}",crate::fnv1a64(key.as_bytes()));
+                            tx.execute("INSERT OR IGNORE INTO import_exclusions(id,kind,external_id,title,year,created_at)
+                                       VALUES (?1,'tv',?2,?3,?4,?5)",params![format!("monarr:ex:tv:{id}"),id,ex.title,ex.year,now_s]).map_err(err)?;
+                        }
+                    }
                 }
                 if kind == MediaKind::ChannelFeed {
                     let _ = tx.execute(

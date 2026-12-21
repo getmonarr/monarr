@@ -1610,6 +1610,17 @@ impl MediaManager {
             &outcome,
         );
         let _ = self.db.upsert_metadata_sync_state(&sync_row).await;
+        if updated && item.kind == MediaKind::Tv && self.reconcile_tv_identities().await? > 0 {
+            if let Some((_, canonical, _)) = self
+                .db
+                .tv_series_locations()
+                .await?
+                .into_iter()
+                .find(|(id, _, _)| id == &item.id)
+            {
+                item.id = canonical;
+            }
+        }
 
         Ok(MetadataRefreshItemReport {
             catalog_item_id: item.id,

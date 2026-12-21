@@ -395,6 +395,7 @@ impl MonarrRuntime {
     // provider call, rotate shows fairly, then attempt at most one episode.
     pub(super) async fn run_youtube_tv(self: Arc<Self>) {
         let mut last = String::new();
+        let mut checked_identities = None;
         loop {
             let seconds = if self.media.youtube_matching_pending().await {
                 10
@@ -414,6 +415,17 @@ impl MonarrRuntime {
                     .is_err()
             {
                 continue;
+            }
+            // Reconcile before the first local scan and periodically catch
+            // provider IDs learned between scans. Never fetch on a failed pass.
+            if checked_identities
+                .is_none_or(|at: std::time::Instant| at.elapsed() >= Duration::from_secs(900))
+            {
+                if let Err(e) = self.media.reconcile_tv_identities().await {
+                    warn!(error=%e,"TV identity reconciliation deferred");
+                    continue;
+                }
+                checked_identities = Some(std::time::Instant::now());
             }
             if let Err(e) = self.youtube_tv_tick(&mut last).await {
                 warn!(error = %e, "YouTube TV reconciliation deferred");

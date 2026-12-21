@@ -85,8 +85,10 @@ const MIGRATION_0072: &str = include_str!("../migrations/0072_crossseed_preview.
 const MIGRATION_0071: &str = include_str!("../migrations/0071_queue_lookup_indexes.sql");
 const MIGRATION_0073: &str = include_str!("../migrations/0073_actor_speedup_indexes.sql");
 
+const MIGRATION_0074: &str = include_str!("../migrations/0074_tv_series_locations.sql");
+
 /// Latest schema migration version applied by [`Database::open`].
-pub const LATEST_SCHEMA_VERSION: i64 = 73;
+pub const LATEST_SCHEMA_VERSION: i64 = 74;
 
 fn validate_sqlite_table_ident(table: &str) -> Result<()> {
     if table.is_empty()
@@ -1404,6 +1406,9 @@ impl Database {
         }
         if max_version >= 73 {
             apply_sql_migration_tx(conn, 73, "migration 0073", MIGRATION_0073)?;
+        }
+        if max_version >= 74 {
+            apply_sql_migration_tx(conn, 74, "migration 0074", MIGRATION_0074)?;
         }
         Ok(())
     }

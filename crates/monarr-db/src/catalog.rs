@@ -17,6 +17,8 @@ use uuid::Uuid;
 mod revision;
 pub(crate) use revision::Recent;
 pub use revision::{InodeWatch, Revision as MediaRevision};
+mod tv_consolidation;
+mod tv_identity;
 mod youtube_publication;
 
 // Migration 0013 reserves zero for active files and one for superseded history.
