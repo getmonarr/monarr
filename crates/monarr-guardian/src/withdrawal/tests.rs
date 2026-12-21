@@ -586,6 +586,25 @@ async fn standalone(
     );
     assert_eq!(fs::read(&path)?, b"prior");
     fs::write(root.join("new.mkv"), b"new")?;
+    // Repairing the bytes alone must not clear the persisted identity hold.
+    assert!(!g.replaced_local_eligible("prior", "local-new").await?);
+    assert!(db.verified_media_file("local-new").await?.is_none());
+    assert_eq!(fs::read(&path)?, b"prior");
+    // Start the healthy case with a separately reviewed catalog mapping.
+    db.with_conn(|c| {
+        assert_eq!(
+            c.execute(
+                "UPDATE media_files SET superseded=0 WHERE id='local-new' AND superseded=2",
+                []
+            )
+            .unwrap(),
+            1
+        );
+        Ok(())
+    })
+    .await?;
+    assert!(db.verified_media_file("local-new").await?.is_some());
+    assert!(g.replaced_local_eligible("prior", "local-new").await?);
     assert!(
         g.reclaim_replaced_local(&cleanup, "prior", "local-new", probe)
             .await?

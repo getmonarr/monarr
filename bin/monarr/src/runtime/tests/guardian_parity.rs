@@ -214,6 +214,29 @@ pub(super) async fn compare_prune(
         api.mcp(args, true).await;
     }
 
+    // An unregistered tracker cannot establish peer coverage, even if a
+    // stale count is high. Check both preview channels and the live scheduler.
+    let args = json!({"hashes": [first], "policy": "safe_hardlink"});
+    let web: Value = api.web(args.clone()).await.json().await.unwrap();
+    let mcp = api.mcp(args, false).await;
+    for held in [web, mcp] {
+        assert_eq!(held["safe_to_remove"], false);
+        assert_eq!(held["pruned"], json!([]));
+        assert!(held["skipped"]
+            .to_string()
+            .contains("Tracker confirmation unavailable"));
+    }
+    assert!(scheduled(rt).await.pruned.is_empty());
+    assert_eq!(removed.lock().await.len(), initial);
+    for row in transfers.lock().await.iter_mut() {
+        if hashes.contains(&row.info_hash) {
+            assert_eq!(std::fs::read(path(&row.info_hash)).unwrap(), bytes);
+            row.tracker_domain = Some(format!("healthy.{}.test", row.info_hash));
+            row.tracker_status = None;
+            row.has_tracker_error = Some(false);
+        }
+    }
+
     // Revoke authority after both reviews. The scheduler checks the live gate too.
     let (web, mcp) = api.review(first).await;
     rt.config.write().await.general.lock_runtime_mutations = true;

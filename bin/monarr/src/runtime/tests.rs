@@ -4150,6 +4150,16 @@ async fn control_transfer_safe_hardlink_preserves_nlink2_and_unlinks_unshared_fi
     assert!(rt.transfer_batch_control(req.clone()).await.is_err());
     req["instance_id"] = json!("SECOND");
     req["dry_run"] = json!(true);
+    // Six reported seeds cannot prove five other seeders when we may
+    // own two. Even a scoped preview must retain both copies.
+    assert!(matches!(
+        rt.transfer_batch_control(req.clone()).await,
+        Err(MonarrError::Policy(msg)) if msg.contains("Another local client")
+    ));
+    assert!(second.removed_policies.lock().await.is_empty());
+    assert!(same_path.exists() && only_second.exists());
+    // With distinct swarms the shared file is still protected by identity.
+    backend.transfers.lock().await[0].info_hash = "f".repeat(40);
     let preview = rt.transfer_batch_control(req.clone()).await.unwrap();
     assert_eq!(preview["affected_transfers"], 1);
     assert_eq!(preview["crossseed_siblings_preserved"], 1);
@@ -9476,11 +9486,11 @@ async fn w02_w04_scheduled_guardian_and_retention_enforce_live_fence_at_last_rev
         }
     }
 
-    let make_unreg_transfer = |hash: &str,
-                               domain: &str,
-                               file_path: &std::path::Path,
-                               bytes: usize,
-                               now: chrono::DateTime<Utc>|
+    let make_prunable_transfer = |hash: &str,
+                                  domain: &str,
+                                  file_path: &std::path::Path,
+                                  bytes: usize,
+                                  now: chrono::DateTime<Utc>|
      -> TransferInfo {
         TransferInfo {
             id: hash.into(),
@@ -9495,13 +9505,13 @@ async fn w02_w04_scheduled_guardian_and_retention_enforce_live_fence_at_last_rev
             downloaded_bytes: bytes as u64,
             save_path: file_path.parent().unwrap().to_path_buf(),
             tracker_domain: Some(domain.into()),
-            tracker_status: Some("Unregistered torrent".into()),
+            tracker_status: None,
             is_private: false,
             ratio: 2.0,
             seed_time_secs: 96 * 3600,
             added_at: now - ChronoDuration::hours(96),
             completed_at: Some(now - ChronoDuration::hours(96)),
-            has_tracker_error: Some(true),
+            has_tracker_error: Some(false),
             has_tracker_warning: Some(false),
             has_other_announce_error: Some(false),
             files: vec![TransferFile {
@@ -9697,7 +9707,7 @@ async fn w02_w04_scheduled_guardian_and_retention_enforce_live_fence_at_last_rev
         let active_keep_file = dl_root.join("active_keep.mkv");
         std::fs::write(&active_keep_file, b"active-keep-bytes").unwrap();
         let mut active_keep_tr =
-            make_unreg_transfer(active_keep_hash, "keep.test", &active_keep_file, 17, now);
+            make_prunable_transfer(active_keep_hash, "keep.test", &active_keep_file, 17, now);
         active_keep_tr.tracker_status = None;
         active_keep_tr.has_tracker_error = Some(false);
         active_keep_tr.tags = vec!["keep".into()];
@@ -9707,9 +9717,33 @@ async fn w02_w04_scheduled_guardian_and_retention_enforce_live_fence_at_last_rev
         let prune_ok_hash = "0000000000000000000000000000000000000001";
         let prune_ok_file = dl_root.join("prune_ok.mkv");
         std::fs::write(&prune_ok_file, b"prune-ok-payload").unwrap();
-        backend.transfers.lock().await.push(make_unreg_transfer(
+        let mut unavailable =
+            make_prunable_transfer(prune_ok_hash, "withdrawn.test", &prune_ok_file, 16, now);
+        unavailable.tracker_status = Some("Unregistered torrent".into());
+        unavailable.has_tracker_error = Some(true);
+        backend.transfers.lock().await.push(unavailable);
+        let held = rt
+            .guardian
+            .prune_with_auth(
+                monarr_core::RemovalApplyAuth::AutomatedPolicy {
+                    scheduler_owner: "guardian_scheduler".into(),
+                    policy_digest: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(held.pruned.is_empty());
+        assert!(held
+            .skipped
+            .iter()
+            .any(|s| s.contains("Tracker confirmation unavailable")));
+        assert!(prune_ok_file.exists());
+        assert!(backend.removed.lock().await.is_empty());
+        backend.transfers.lock().await.pop();
+        backend.transfers.lock().await.push(make_prunable_transfer(
             prune_ok_hash,
-            "unreg-ok.test",
+            "healthy.test",
             &prune_ok_file,
             16,
             now,
@@ -9859,14 +9893,14 @@ async fn w02_w04_scheduled_guardian_and_retention_enforce_live_fence_at_last_rev
         std::fs::write(&prune_b_file, b"prune-b-payload").unwrap();
         {
             let mut list = backend.transfers.lock().await;
-            list.push(make_unreg_transfer(
+            list.push(make_prunable_transfer(
                 prune_a_hash,
                 "unreg-a.test",
                 &prune_a_file,
                 15,
                 now,
             ));
-            list.push(make_unreg_transfer(
+            list.push(make_prunable_transfer(
                 prune_b_hash,
                 "unreg-b.test",
                 &prune_b_file,
@@ -9910,7 +9944,7 @@ async fn w02_w04_scheduled_guardian_and_retention_enforce_live_fence_at_last_rev
         if survivor_hash == prune_a_hash {
             let mut list = backend.transfers.lock().await;
             list.retain(|t| t.info_hash != prune_a_hash);
-            list.push(make_unreg_transfer(
+            list.push(make_prunable_transfer(
                 prune_b_hash,
                 "unreg-b.test",
                 &prune_b_file,
@@ -10266,7 +10300,7 @@ async fn w02_w04_scheduled_guardian_and_retention_enforce_live_fence_at_last_rev
                 }
             }
             if !list.iter().any(|t| t.info_hash == prune_b_hash) {
-                list.push(make_unreg_transfer(
+                list.push(make_prunable_transfer(
                     prune_b_hash,
                     "unreg-b.test",
                     &prune_b_file,
