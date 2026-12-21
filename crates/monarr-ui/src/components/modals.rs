@@ -651,6 +651,36 @@ fn removal_hold(row: &Value) -> Option<RemovalHold> {
     }
 }
 
+// The general audit describes automatic retention. Only an explicit review
+// of this one empty transfer can clear its bonus hold for queue removal.
+fn reviewed_empty_transfer(rows: &[Value], preview: &Value) -> bool {
+    let ([row], [hash], [target]) = (
+        rows,
+        arr_field(preview, &["hashes"]),
+        arr_field(preview, &["target_results"]),
+    ) else {
+        return false;
+    };
+    let Some(hash) = hash.as_str().filter(|h| !h.trim().is_empty()) else {
+        return false;
+    };
+    removal_hold(row) == Some(RemovalHold::Bonus)
+        && !b_field(row, &["hnr_protected"])
+        && hash.eq_ignore_ascii_case(s_field(row, &["info_hash", "hash"]))
+        && hash.eq_ignore_ascii_case(s_field(target, &["info_hash"]))
+        && target
+            .pointer("/permissions/detach")
+            .and_then(Value::as_str)
+            == Some("known_safe")
+        && b_field(preview, &["ok"])
+        && b_field(preview, &["dry_run"])
+        && s_field(preview, &["delete_policy"]) == "torrent_only"
+        && preview["unshared_files_to_delete"].as_u64() == Some(0)
+        && preview["holds"].as_array().is_some_and(Vec::is_empty)
+        && !s_field(preview, &["review_digest"]).trim().is_empty()
+        && !s_field(preview, &["policy_digest"]).trim().is_empty()
+}
+
 #[inline(never)]
 fn parse_transfer_remove_safety(
     rows: &[Value],
@@ -659,7 +689,17 @@ fn parse_transfer_remove_safety(
     dry_run_err: &str,
     loading: bool,
 ) -> TransferRemoveSafetyUi {
-    let hold_count = rows.iter().filter_map(removal_hold).count();
+    let marked_empty = b_field(dry_run, &["verified_empty_queue"]);
+    let empty_review = marked_empty
+        && !loading
+        && audit_err.trim().is_empty()
+        && dry_run_err.trim().is_empty()
+        && reviewed_empty_transfer(rows, dry_run);
+    let hold_count = if empty_review {
+        0
+    } else {
+        rows.iter().filter_map(removal_hold).count()
+    };
     // A matching Guardian hold blocks removal even when the preview is denied
     // without a receipt. Only a successful audit can establish the hold.
     let guardian_hold = !loading && audit_err.trim().is_empty() && hold_count > 0;
@@ -733,6 +773,7 @@ fn parse_transfer_remove_safety(
             != Some("known_safe")
     });
     let dr_unknown = row_unknown
+        || (marked_empty && !empty_review)
         || unsafe_target
         || (targets.is_empty() && dr_safe_opt.is_none())
         || dry_run.get("ok").and_then(Value::as_bool) == Some(false)
@@ -4531,8 +4572,12 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                     Ok(v) => {
                         let deleting = pol == "safe_hardlink";
                         let files = v.get("unshared_files_to_delete").and_then(Value::as_u64);
-                        if v.get("delete_policy")
-                            .is_some_and(|p| p.as_str() != Some(pol.as_str()))
+                        let wrong_target = b_field(&v, &["verified_empty_queue"])
+                            && !matches!(hashes.as_slice(), [hash] if v.pointer("/hashes/0")
+                                .and_then(Value::as_str).is_some_and(|h| h.eq_ignore_ascii_case(hash)));
+                        if wrong_target
+                            || v.get("delete_policy")
+                                .is_some_and(|p| p.as_str() != Some(pol.as_str()))
                             || v.get("dry_run").is_some_and(|p| p.as_bool() != Some(true))
                             || (deleting && files.is_none())
                             || (!deleting && files.unwrap_or(0) != 0)
@@ -4588,6 +4633,8 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                     let a_err = audit_err.get();
                     let dr_err = dry_run_err.get();
                     let safety = parse_transfer_remove_safety(&rows, &a_err, &dr, &dr_err, false);
+                    let empty_queue =
+                        !safety.remove_blocked && b_field(&dr, &["verified_empty_queue"]);
                     let hold_count = safety.hold_count;
                     let hardlink_files = safety.hardlink_files;
                     let hl_torrents = safety.hl_torrents;
@@ -4640,7 +4687,7 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                             ],
                         ));
                     }
-                    if !rows.is_empty() {
+                    if !empty_queue && !rows.is_empty() {
                         let mut verdict_kids = vec![k::div_text(
                             "field-label",
                             "Guardian Safety Verdict".to_string(),
@@ -4683,7 +4730,8 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                         }
                         kids.push(dom::el("subbox stack g-4", verdict_kids));
                     }
-                    if safety.kind == SafetyVerdictKind::VerifiedSafe
+                    if !empty_queue
+                        && safety.kind == SafetyVerdictKind::VerifiedSafe
                         && hold_count == 0
                         && hardlink_files == 0
                         && hl_torrents == 0
@@ -4712,6 +4760,8 @@ fn transfer_remove_modal(app: AppState) -> AnyView {
                         let impact = if deleting {
                             let files = if unshared == 1 { "file" } else { "files" };
                             format!("{unshared} unshared {files} to delete · {preserved} shared hardlinks preserved")
+                        } else if empty_queue {
+                            "This paused transfer has no data. Only the queue entry will be removed. All files stay on disk.".into()
                         } else {
                             "All files stay on disk. Seeding stops.".into()
                         };
@@ -5420,6 +5470,58 @@ mod provenance_verdict_tests {
             assert!(result.remove_blocked);
             assert!(result.review_digest.is_empty() && result.policy_digest.is_empty());
         }
+    }
+
+    #[test]
+    fn empty_queue_review_clears_only_the_matching_bonus_hold() {
+        let row = json!({"classification":"protected_bonus","info_hash":"abc"});
+        let rows = std::slice::from_ref(&row);
+        let review = json!({
+            "verified_empty_queue":true, "ok":true, "dry_run":true,
+            "delete_policy":"torrent_only", "hashes":["ABC"], "holds":[],
+            "review_digest":"r", "policy_digest":"p", "unshared_files_to_delete":0,
+            "target_results":[{"info_hash":"abc","permissions":{"detach":"known_safe"}}]
+        });
+        let clear = parse_transfer_remove_safety(rows, "", &review, "", false);
+        assert_eq!(clear.kind, SafetyVerdictKind::VerifiedSafe);
+        assert!(!clear.remove_blocked && clear.hold_count == 0);
+        for (key, bad) in [
+            ("verified_empty_queue", json!(false)),
+            ("delete_policy", json!("safe_hardlink")),
+            ("unshared_files_to_delete", json!(1)),
+            ("review_digest", Value::Null),
+            ("policy_digest", json!(" ")),
+            ("hashes", json!(["other"])),
+            ("hashes", json!(["abc", "other"])),
+            ("holds", json!([{"reason":"reader"}])),
+            (
+                "target_results",
+                json!([{"info_hash":"other","permissions":{"detach":"known_safe"}}]),
+            ),
+            (
+                "target_results",
+                json!([{"info_hash":"abc","permissions":{"detach":"protected"}}]),
+            ),
+        ] {
+            let mut invalid = review.clone();
+            invalid[key] = bad;
+            assert!(
+                parse_transfer_remove_safety(rows, "", &invalid, "", false).remove_blocked,
+                "{key}"
+            );
+        }
+        for audit in [
+            vec![],
+            vec![row.clone(), row.clone()],
+            vec![json!({"classification":"protected_tag","info_hash":"abc"})],
+            vec![
+                json!({"classification":"protected_bonus","info_hash":"abc","hnr_protected":true}),
+            ],
+        ] {
+            assert!(parse_transfer_remove_safety(&audit, "", &review, "", false).remove_blocked);
+        }
+        assert!(parse_transfer_remove_safety(rows, "", &review, "denied", false).remove_blocked);
+        assert!(parse_transfer_remove_safety(rows, "offline", &review, "", false).remove_blocked);
     }
 
     #[test]

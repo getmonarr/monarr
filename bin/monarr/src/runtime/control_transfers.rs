@@ -696,7 +696,7 @@ impl MonarrRuntime {
                 #[cfg(feature = "guardian")]
                 if policy == DeletePolicy::TorrentOnly
                     && hashes.len() == 1
-                    && instance_id.is_some_and(|s| !s.trim().is_empty())
+                    && !tr.instance_id.trim().is_empty()
                     && !legacy_hnr_hashes.contains(&key)
                     && !mixed_binding_hashes.contains(&key)
                     && monarr_guardian::share_limits::needs_empty_queue_proof(&tr, &g_cfg, &g_rules)
@@ -978,6 +978,19 @@ impl MonarrRuntime {
         }
         let mut result = json!(report);
         if dry_run {
+            // A general Guardian audit still protects automatic pruning.
+            // Only this specific reviewed action can report an empty queue.
+            #[cfg(feature = "guardian")]
+            if empty_detach.is_some()
+                && policy == DeletePolicy::TorrentOnly
+                && report.holds.is_empty()
+                && report.verified_files.is_empty()
+                && matches!(report.decisions.as_slice(), [d]
+                    if d.permissions.detach.is_known_safe()
+                    && Some(&d.facts.info_hash) == empty_detach.as_ref())
+            {
+                result["verified_empty_queue"] = json!(true);
+            }
             // Use the precise reviewed subset, including sibling protection. Do not
             // expose the private inode inventory or infer deletion from link counts.
             result["files_to_remove"] = json!(report

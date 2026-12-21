@@ -385,9 +385,10 @@ impl MonarrRuntime {
         #[cfg(feature = "guardian")]
         if dry_run && self.gate(ModuleId::Guardian).is_ok() {
             use monarr_guardian::share_limits::{removal_preflight_for_request, RemovalPreflight};
-            let single_detach = _delete_policy == monarr_core::DeletePolicy::TorrentOnly
-                && instance_id.is_some()
-                && hashes.len() == 1;
+            // A missing instance is safe only if the inventory resolves to
+            // exactly one owner, checked here and again under publication.
+            let single_detach =
+                _delete_policy == monarr_core::DeletePolicy::TorrentOnly && hashes.len() == 1;
             let cfg = self.guardian.config();
             let rules = self.guardian.store().load_rule_set().await?;
             let now = Utc::now();
