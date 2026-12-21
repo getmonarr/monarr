@@ -292,6 +292,12 @@ case "$*" in
     esac
     ;;
   *'after_move:MONARR_META|%(.{'*'verified001')
+    case "$*" in
+      *--write-subs*)
+        echo "caption-throttle" >> "$log"
+        echo "ERROR: Unable to download video subtitles for 'en': HTTP Error 429: Too Many Requests" >&2
+        exit 1 ;;
+    esac
     echo "download" >> "$log"
     while [ "$1" != "-o" ]; do shift; done
     echo "synthetic payload" > "$(dirname "$2")/verified001.mp4"
@@ -306,6 +312,7 @@ esac
             yt_dlp_bin: helper.to_string_lossy().into_owned(),
             ffmpeg_bin: String::new(),
             sleep_between_downloads_secs: 0,
+            embed_subtitles: true,
             ..Default::default()
         };
         let engine = YouTubeEngine::new(cfg, db.clone(), EventBus::default())
@@ -387,6 +394,13 @@ esac
             .unwrap();
         assert_eq!(engine.process_queue_batch(1).await.unwrap()["skipped"], 1);
         let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| *line == "caption-throttle")
+                .count(),
+            1
+        );
         assert_eq!(calls.lines().filter(|line| *line == "download").count(), 1);
         assert_eq!(db.list_media_files(Some(item.id)).await.unwrap().len(), 1);
         server.abort();

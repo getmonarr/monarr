@@ -4091,28 +4091,63 @@ impl YouTubeEngine {
                             if self.auth_revocation_epoch.load(Ordering::Acquire) != epoch {
                                 cookies.clear_now();
                             }
-                            let mut args = presets::build_yt_dlp_args_from_spec(
-                                &cfg,
-                                &spec,
-                                &output_tpl,
-                                &canonical_url,
-                                cookies
-                                    .path()
-                                    .or_else(|| cfg.cookies_file.as_deref().filter(|p| p.exists())),
-                                false,
-                                true,
-                            )?;
-                            args.insert(0, "--ignore-config".into());
-                            self.run_yt_dlp_streaming(
-                                &helper.bin,
-                                &args,
-                                &video_id,
-                                None,
-                                &synth_title,
-                                timeout_secs,
-                                cancel,
-                            )
-                            .await
+                            loop {
+                                let mut args = presets::build_yt_dlp_args_from_spec(
+                                    &cfg,
+                                    &spec,
+                                    &output_tpl,
+                                    &canonical_url,
+                                    cookies.path().or_else(|| {
+                                        cfg.cookies_file.as_deref().filter(|p| p.exists())
+                                    }),
+                                    false,
+                                    true,
+                                )?;
+                                args.insert(0, "--ignore-config".into());
+                                let result = self
+                                    .run_yt_dlp_streaming(
+                                        &helper.bin,
+                                        &args,
+                                        &video_id,
+                                        None,
+                                        &synth_title,
+                                        timeout_secs,
+                                        cancel.clone(),
+                                    )
+                                    .await;
+                                // yt-dlp requests captions before the media streams. If
+                                // only optional captions were throttled, try the same
+                                // video once without them. Never ignore media errors.
+                                if !monitored
+                                    || !spec.embed_subtitles
+                                    || spec.explicit_embed_subtitles
+                                    || spec.write_sidecar_subtitles
+                                    || !matches!(&result, Err(MonarrError::Network(message))
+                                        if message.contains("Unable to download video subtitles")
+                                            && message.contains("HTTP Error 429"))
+                                    || cancel.is_cancelled()
+                                    || self.auth_revocation_epoch.load(Ordering::Acquire) != epoch
+                                {
+                                    break result;
+                                }
+                                self.check_monitored_target(&item, target_node.as_ref())
+                                    .await?;
+                                self.check_wanted_duplicate(&video_id, target_node.as_ref())
+                                    .await?;
+                                self.verify_catalog_video(&item, &video_id).await?;
+                                if cancel.is_cancelled()
+                                    || self.auth_revocation_epoch.load(Ordering::Acquire) != epoch
+                                {
+                                    break result;
+                                }
+                                warn!(video_id = %video_id, "YouTube throttled optional subtitles. Retrying the verified episode without captions.");
+                                clean_staging_media_preserving_cookies(
+                                    &staging_dir,
+                                    cookies.path(),
+                                )
+                                .await;
+                                spec.embed_subtitles = false;
+                            }
                         } else {
                             Err(native_err)
                         }
