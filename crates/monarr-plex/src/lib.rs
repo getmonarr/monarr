@@ -207,6 +207,7 @@ impl PlexEngine {
                 live.health = PlexHealth::Unconfigured;
                 live.active_sessions.clear();
                 live.last_sessions_at = None;
+                live.completed_polls = None;
                 live.last_sync = None;
             }
             if let Ok(mut dc) = self.drift_cache.try_write() {
@@ -363,6 +364,8 @@ impl PlexEngine {
         let current = self.cfg.read().unwrap_or_else(|e| e.into_inner());
         let since = Utc::now().timestamp_micros();
         if same_reader(&current, cfg) {
+            let mut live = self.live.write().unwrap_or_else(|e| e.into_inner());
+            live.completed_polls = None;
             self.session_observer_since
                 .store(since, AtomicOrdering::Release);
         }
@@ -370,6 +373,36 @@ impl PlexEngine {
             since,
             current: self.session_observer_since.clone(),
         }
+    }
+
+    /// Positive, observer-local evidence for a single player stuck at the end
+    /// of Direct Play. The session remains active for all existing hold policies.
+    pub fn completed_direct_play(&self) -> bool {
+        self.completed_direct_play_since().is_some()
+    }
+
+    /// An opaque, process-local start time for this continuous observation.
+    /// Playback resuming or an observer restart invalidates earlier approvals.
+    pub fn completed_direct_play_since(&self) -> Option<Instant> {
+        let cfg = self.cfg.try_read().ok()?;
+        let live = self.live.try_read().ok()?;
+        let PlexHealth::Connected { machine_id, .. } = &live.health else {
+            return None;
+        };
+        (cfg.enabled
+            && cfg.url.as_ref().is_some_and(|url| !url.trim().is_empty())
+            && cfg
+                .token
+                .as_ref()
+                .is_some_and(|t| !t.expose_secret().trim().is_empty())
+            && !machine_id.trim().is_empty()
+            && cfg
+                .machine_id
+                .as_ref()
+                .is_none_or(|expected| expected == machine_id)
+            && live
+                .completed_direct_play(self.session_observer_since.load(AtomicOrdering::Acquire)))
+        .then_some(live.completed_polls?.0)
     }
 
     /// Retention needs positive idle evidence for each configured Plex reader.
@@ -1157,6 +1190,7 @@ impl Module for PlexEngine {
                     g.health = PlexHealth::Unconfigured;
                     g.active_sessions.clear();
                     g.last_sessions_at = None;
+                    g.completed_polls = None;
                 }
                 self.invalidate_history_sync();
                 tokio::select! {
@@ -1224,6 +1258,7 @@ impl Module for PlexEngine {
                         g.health = PlexHealth::Unconfigured;
                         g.active_sessions.clear();
                         g.last_sessions_at = None;
+                        g.completed_polls = None;
                     }
                     self.invalidate_history_sync();
                     tokio::select! {
@@ -1898,6 +1933,103 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res_new["ok"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn completed_direct_play_needs_consecutive_exact_polls_in_one_observer() {
+        let mut cfg = MonarrConfig::default();
+        cfg.plex.enabled = true;
+        cfg.plex.defer_maintenance_during_streams = true;
+        cfg.plex.url = Some("http://127.0.0.1:12345".into());
+        cfg.plex.token = Some(SecretString::new("fixture"));
+        cfg.plex.machine_id = Some("m1".into());
+        let engine = PlexEngine::new(
+            &cfg,
+            Database::open_in_memory().unwrap(),
+            EventBus::new(8),
+            b"test-hmac-secret".to_vec(),
+        )
+        .await
+        .unwrap();
+        let observer = engine.observe_sessions(&engine.current_config());
+        engine.live.write().unwrap().health = PlexHealth::Connected {
+            machine_id: "m1".into(),
+            version: None,
+            friendly_name: None,
+            latency_ms: 1,
+        };
+        let end: PlexSessionSummary = serde_json::from_value(json!({
+            "session_key":"s", "rating_key":"r", "title":"Film", "item_type":"movie",
+            "user":"viewer", "player":"TV", "state":"playing", "decision":"Direct Play",
+            "is_transcode":false, "view_offset_ms":10000, "duration_ms":10000, "progress_pct":100.0
+        }))
+        .unwrap();
+        let now = Instant::now();
+        let poll = |ago, rows: &[PlexSessionSummary], explicit| {
+            engine.live.write().unwrap().record_sessions(
+                rows,
+                explicit,
+                now - Duration::from_secs(ago),
+            );
+        };
+        let one = std::slice::from_ref(&end);
+        poll(31, one, true);
+        assert!(!engine.completed_direct_play());
+        poll(2, one, true);
+        assert!(!engine.completed_direct_play());
+        poll(1, one, true);
+        assert!(engine.completed_direct_play());
+        assert!(engine.retention_stream_hold());
+        assert!(engine.should_defer_maintenance().is_some());
+
+        for change in [
+            json!({"session_key":"other"}),
+            json!({"rating_key":"other"}),
+            json!({"view_offset_ms":9999}),
+            json!({"view_offset_ms":10001}),
+            json!({"view_offset_ms":0,"duration_ms":0}),
+            json!({"view_offset_ms":20000,"duration_ms":20000}),
+            json!({"is_transcode":true}),
+            json!({"decision":"Direct Stream"}),
+            json!({"state":"paused"}),
+            json!({"state":"unknown"}),
+        ] {
+            let mut changed = serde_json::to_value(&end).unwrap();
+            changed
+                .as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            poll(40, one, true);
+            poll(20, &[serde_json::from_value(changed).unwrap()], true);
+            poll(0, one, true);
+            assert!(!engine.completed_direct_play(), "{change}");
+        }
+        poll(40, one, true);
+        poll(20, &[end.clone(), end.clone()], true);
+        poll(0, one, true);
+        assert!(!engine.completed_direct_play());
+        poll(40, one, true);
+        poll(0, one, false);
+        assert!(!engine.completed_direct_play());
+        poll(95, one, true);
+        poll(61, one, true);
+        assert!(!engine.completed_direct_play(), "stale last poll");
+        poll(0, one, true);
+        assert!(!engine.completed_direct_play(), "stale gap");
+        poll(30, one, true);
+        poll(0, one, true);
+        assert!(engine.completed_direct_play());
+        drop(observer);
+        assert!(!engine.completed_direct_play());
+        let _next = engine.observe_sessions(&engine.current_config());
+        poll(0, one, true);
+        assert!(
+            !engine.completed_direct_play(),
+            "new observer needs its own evidence"
+        );
+        sessions::mark_client_error(&engine.live, &MonarrError::Network("offline".into()));
+        assert!(!engine.completed_direct_play());
+        assert!(engine.live.read().unwrap().completed_polls.is_none());
     }
 
     #[tokio::test]

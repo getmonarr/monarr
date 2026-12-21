@@ -987,31 +987,74 @@ impl MediaManager {
     }
 
     pub async fn reconcile_dated_tv_files(&self) -> Result<usize> {
+        Ok(self.scan_dated_tv_files(None).await?.unwrap_or(0))
+    }
+
+    /// Check one missing episode against its own edition's files. A completed
+    /// scan can find a match or a gap. Callers must still recheck local coverage
+    /// and reservations before acquiring anything.
+    pub async fn reconcile_youtube_episode_files(
+        &self,
+        item_id: &str,
+        node_id: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .scan_dated_tv_files(Some((item_id, node_id)))
+            .await?
+            .is_some())
+    }
+
+    // None means the requested pass was not admitted or could not finish.
+    async fn scan_dated_tv_files(&self, scope: Option<(&str, &str)>) -> Result<Option<usize>> {
         let guard = self.automation_guard(MediaKind::Tv);
         let cfg = self.media_cfg();
-        if !cfg.tv_automation_enabled || cfg.tv_automation_dry_run {
-            return Ok(0);
+        if !cfg.tv_automation_enabled
+            || cfg.tv_automation_dry_run
+            || (scope.is_some() && !cfg.youtube_tv_auto_download)
+        {
+            return Ok(None);
         }
         self.ensure_domain_mutation_allowed(MediaKind::Tv, "match dated TV files")?;
         let Ok(mut next_scan) = self.dated_tv_scan.try_lock() else {
-            return Ok(0);
+            return Ok(None);
         };
-        if next_scan
-            .as_ref()
-            .is_some_and(|scan| Instant::now() < scan.next)
-        {
-            return Ok(0);
-        }
-        let after = next_scan.take().and_then(|scan| scan.after);
         let canary = crate::wanted_search::normalized_canary_ids(&cfg.tv_canary_item_ids);
-        let items: HashMap<_, _> = self
-            .db
-            .list_catalog_items(Some(MediaKind::Tv))
-            .await?
+        let (after, shows) = if let Some((id, _)) = scope {
+            use monarr_arr::domains::youtube_identity::official_channels;
+            let Some(item) = self.db.get_catalog_item(id).await? else {
+                return Ok(None);
+            };
+            // Only a separate edition can safely exclude every sibling's files.
+            if !russian_archive(&item)
+                || (!canary.is_empty() && !canary.contains(&item.id))
+                || !official_channels(&item, &self.db.list_external_ids(id).await?)
+                    .is_ok_and(|links| !links.is_empty())
+            {
+                return Ok(None);
+            }
+            (None, vec![item])
+        } else {
+            if next_scan
+                .as_ref()
+                .is_some_and(|scan| Instant::now() < scan.next)
+            {
+                return Ok(None);
+            }
+            let after = next_scan.take().and_then(|scan| scan.after);
+            (
+                after,
+                self.db.list_catalog_items(Some(MediaKind::Tv)).await?,
+            )
+        };
+        let items: HashMap<_, _> = shows
             .into_iter()
             .filter(|i| i.monitored && !matches!(i.status.as_str(), "retired" | "unmonitored"))
             .map(|it| (it.id.clone(), it))
             .collect();
+        if scope.is_some() && items.is_empty() {
+            return Ok(None);
+        }
+        let scoped_owner = scope.map(|(id, _)| id.to_owned());
         let youtube_owners = json!(items
             .values()
             .filter(|c| Self::youtube_series(c))
@@ -1021,19 +1064,24 @@ impl MediaManager {
         let (videos, mut targets) = self
             .db
             .with_conn(move |conn| {
+                let filter = if scoped_owner.is_some() {
+                    "f.catalog_item_id=?1"
+                } else {
+                    "(f.path GLOB '*/Season ????/s????.e?????? - *'
+                      OR f.catalog_item_id IN (SELECT value FROM json_each(?1)))"
+                };
                 let mut stmt = conn
-                    .prepare_cached(
+                    .prepare_cached(&format!(
                         "SELECT f.id, f.catalog_item_id, f.path, r.media_file_id IS NOT NULL, d.node_ids_json FROM media_files f
                  JOIN catalog_items c ON c.id=f.catalog_item_id
                  LEFT JOIN media_file_revisions r ON r.media_file_id=f.id
                  LEFT JOIN media_file_details d ON d.media_file_id=f.id
                  WHERE c.kind='tv' AND f.superseded=0 AND f.source_info_hash IS NULL
-                   AND (f.path GLOB '*/Season ????/s????.e?????? - *'
-                        OR f.catalog_item_id IN (SELECT value FROM json_each(?1)))",
-                    )
+                   AND {filter}"
+                    ))
                     .map_err(db_err)?;
                 let files = stmt
-                    .query_map([youtube_owners], |r| {
+                    .query_map([scoped_owner.as_ref().unwrap_or(&youtube_owners)], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
@@ -1045,6 +1093,9 @@ impl MediaManager {
                     .map_err(db_err)?
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .map_err(db_err)?;
+                if let Some(id) = scoped_owner {
+                    return Ok((files, HashSet::from([id])));
+                }
                 // Include previously matched shows even when their videos disappeared.
                 let mut stmt = conn
                     .prepare_cached(
@@ -1060,7 +1111,11 @@ impl MediaManager {
                 Ok((files, stale))
             })
             .await?;
-        let aliases = self.db.with_conn(|conn| tvdb_aliases(conn, None)).await?;
+        let aliases = if scope.is_some() {
+            TvdbAliases::new()
+        } else {
+            self.db.with_conn(|conn| tvdb_aliases(conn, None)).await?
+        };
         let locations = SeriesLocations::load(&self.db).await?;
         let mut by_date = HashMap::<NaiveDate, Vec<_>>::new();
         let mut archives = HashMap::<String, Vec<_>>::new();
@@ -1080,8 +1135,9 @@ impl MediaManager {
                 if let Some(ids) = bound {
                     // A secondary location conveys no authority to clear an
                     // existing Sonarr file binding.
-                    if Path::new(&path).parent().and_then(Path::parent)
-                        != Some(source.root_path.as_path())
+                    if scope.is_some()
+                        || Path::new(&path).parent().and_then(Path::parent)
+                            != Some(source.root_path.as_path())
                         || has_revision
                         || (!canary.is_empty() && !canary.contains(&owner))
                     {
@@ -1164,7 +1220,35 @@ impl MediaManager {
             let Some(item) = items.get(&target) else {
                 continue;
             };
-            for node in self.db.list_catalog_nodes(&target).await? {
+            let nodes = self.db.list_catalog_nodes(&target).await?;
+            if let Some((id, requested)) = scope {
+                if !nodes.iter().any(|n| {
+                    n.id == requested
+                        && n.catalog_item_id == id
+                        && n.node_kind == CatalogNodeKind::Episode
+                        && n.monitored
+                        && matches!(n.status, NodeStatus::Wanted | NodeStatus::Missing)
+                        && n.domain_meta[KEY].is_null()
+                        && n.domain_meta["episode_file_id"].is_null()
+                        && number(n).is_some()
+                        && airing(n).is_some()
+                        && n.air_or_release_at.is_some_and(|at| at <= now)
+                        && n.parent_node_id.as_ref().is_none_or(|parent| {
+                            nodes.iter().any(|p| {
+                                &p.id == parent
+                                    && p.monitored
+                                    && p.status != NodeStatus::Unmonitored
+                                    && matches!(
+                                        p.node_kind,
+                                        CatalogNodeKind::Season | CatalogNodeKind::Special
+                                    )
+                            })
+                        })
+                }) {
+                    return Ok(None);
+                }
+            }
+            for node in nodes {
                 if node.node_kind != CatalogNodeKind::Episode || !node.monitored {
                     continue;
                 }
@@ -1261,6 +1345,16 @@ impl MediaManager {
                         }
                     }
                 }
+                // Keep all same-series comparisons above to detect a file claimed
+                // by competing episodes. Only prove and publish the selected one.
+                if let Some((_, requested)) = scope {
+                    if node.id != requested {
+                        continue;
+                    }
+                    if !no_direct_match && matched.is_none() {
+                        return Ok(None);
+                    }
+                }
                 if old.is_some() || matched.is_some() {
                     proposals.push((node, item, matched));
                 }
@@ -1284,6 +1378,7 @@ impl MediaManager {
         let mut attempts = HashSet::new();
         let mut pending = false;
         let mut changed = 0;
+        let proof_required = !proposals.is_empty();
         for (id, path, source, node) in conflicts {
             let Some((file, stamp)) = legacy.get(&id).filter(|(file, _)| {
                 file.catalog_item_id == source.id && file.path == Path::new(&path)
@@ -1406,6 +1501,9 @@ impl MediaManager {
             });
             changed += self.publish_dated_match(node, proof, alternate).await?;
         }
+        if scope.is_some() {
+            return Ok((!pending && (!proof_required || changed == 1)).then_some(changed));
+        }
         *next_scan = Some(Scan {
             next: Instant::now() + Duration::from_secs(if pending { 10 } else { 15 * 60 }),
             after: if pending {
@@ -1414,7 +1512,7 @@ impl MediaManager {
                 None
             },
         });
-        Ok(changed)
+        Ok(Some(changed))
     }
 
     // Release only the two contradictory Sonarr references. Preserve the
@@ -1686,10 +1784,25 @@ mod tests {
             &ru,
             &node
         ));
-        db.register_discovered_media(&[ru.clone(), original.clone()], vec![file.clone()])
-            .await?;
+        let mut snow = episode(&ru, "Как снег на голову");
+        snow.id = "ru-snow".into();
+        snow.secondary_index = Some(12);
+        snow.domain_meta["absolute_episode_number"] = json!(194);
+        let snow_path = file.path.with_file_name(
+            "s2020.e1217 - Маша и Медведь 💥 Как снег на голову (Серия １９４) Masha and the Bear [abcdefghijk].mp4",
+        );
+        std::fs::write(&snow_path, b"numbered premiere")?;
+        let local = MediaFileEntry::discovered(&ru.id, snow_path.clone(), &snow_path.metadata()?);
+        db.register_discovered_media(
+            &[ru.clone(), original.clone()],
+            vec![file.clone(), local.clone()],
+        )
+        .await?;
         let sibling = episode(&original, title);
-        db.upsert_catalog_nodes_batch(&[node.clone(), sibling.clone()])
+        let mut gap = episode(&ru, "Сказка о потерянном времени");
+        gap.id = "ru-gap".into();
+        gap.secondary_index = Some(13);
+        db.upsert_catalog_nodes_batch(&[node.clone(), sibling.clone(), snow.clone(), gap.clone()])
             .await?;
         let mut shifted = node.clone();
         shifted.air_or_release_at = Some("2020-12-14T00:00:00Z".parse().unwrap());
@@ -1707,13 +1820,62 @@ mod tests {
             .youtube_local_coverage(&original, &[sibling])
             .await?
             .is_empty());
+
+        let mut cfg = mgr.media_cfg();
+        cfg.youtube_tv_auto_download = true;
+        mgr.update_media_config(cfg);
+        assert!(
+            !mgr.reconcile_youtube_episode_files(&ru.id, &snow.id)
+                .await?
+        );
+        mgr.add_external_id(monarr_core::ExternalIdRef {
+            catalog_item_id: ru.id.clone(),
+            scheme: monarr_core::ExternalIdScheme::YouTubeChannel,
+            value: "UCAAAAAAAAAAAAAAAAAAAAAA".into(),
+        })
+        .await?;
+        let due = Instant::now() + Duration::from_secs(600);
+        {
+            let mut cursor = mgr.dated_tv_scan.lock().await;
+            *cursor = Some(Scan {
+                next: due,
+                after: Some("suspended".into()),
+            });
+            assert!(
+                !mgr.reconcile_youtube_episode_files(&ru.id, &snow.id)
+                    .await?
+            );
+        }
+        assert!(mgr.reconcile_youtube_episode_files(&ru.id, &gap.id).await?);
+        assert!(
+            mgr.reconcile_youtube_episode_files(&ru.id, &snow.id)
+                .await?
+        );
+        assert!(mgr.youtube_matching_pending().await);
+        let rows = db.list_catalog_nodes(&ru.id).await?;
+        assert_eq!(
+            marker(rows.iter().find(|n| n.id == snow.id).unwrap()),
+            Some(local.id.as_str())
+        );
+        assert!(rows
+            .iter()
+            .filter(|n| n.id != snow.id)
+            .all(|n| n.status == NodeStatus::Wanted));
+        assert!(
+            !mgr.reconcile_youtube_episode_files(&ru.id, &snow.id)
+                .await?
+        );
+        let cursor = mgr.dated_tv_scan.lock().await.take().unwrap();
+        assert_eq!(cursor.next, due);
+        assert_eq!(cursor.after.as_deref(), Some("suspended"));
         assert_eq!(mgr.reconcile_dated_tv_files().await?, 1);
         assert_eq!(
             db.list_catalog_nodes(&original.id).await?[0].status,
             NodeStatus::Wanted
         );
+        let rows = db.list_catalog_nodes(&ru.id).await?;
         assert_eq!(
-            marker(&db.list_catalog_nodes(&ru.id).await?[0]),
+            marker(rows.iter().find(|n| n.id == node.id).unwrap()),
             Some(file.id.as_str())
         );
         *mgr.dated_tv_scan.lock().await = None;

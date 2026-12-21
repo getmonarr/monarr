@@ -4778,6 +4778,7 @@ impl ControlPlane for MonarrRuntime {
             "count": snap.active_sessions.len(),
             "transcode_count": snap.active_sessions.iter().filter(|s| s.is_transcode).count(),
             "defer_maintenance": self.plex.should_defer_maintenance(),
+            "completed_direct_play": self.plex.completed_direct_play(),
             "sessions": snap.active_sessions,
         }))
     }

@@ -543,18 +543,32 @@ impl PlexClient {
         mask_usernames: bool,
         include_ips: bool,
     ) -> Result<Vec<PlexSessionSummary>> {
+        Ok(self.session_poll(mask_usernames, include_ips).await?.0)
+    }
+
+    pub(crate) async fn session_poll(
+        &self,
+        mask_usernames: bool,
+        include_ips: bool,
+    ) -> Result<(Vec<PlexSessionSummary>, bool)> {
         let resp = self.send_checked("/status/sessions", &[]).await?;
         let val: Value = read_bounded_json(resp, PLEX_SMALL_RESPONSE_MAX_BYTES).await?;
         let meta = val
             .pointer("/MediaContainer/Metadata")
             .and_then(Value::as_array)
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default();
-
-        Ok(meta
+        let explicit = matches!(meta, [only] if explicit_direct_play(only))
+            && ["size", "totalSize"].into_iter().all(|field| {
+                val["MediaContainer"]
+                    .get(field)
+                    .is_none_or(|n| n.as_u64() == Some(1))
+            });
+        let rows = meta
             .iter()
             .map(|m| parse_session_item(m, mask_usernames, include_ips))
-            .collect())
+            .collect();
+        Ok((rows, explicit))
     }
 
     /// Fetch one oldest-first page of server-wide watch history.
@@ -1856,6 +1870,20 @@ fn mask_user_label(name: &str, mask: bool) -> String {
     }
 }
 
+// The display parser supplies defaults for missing state, session key and
+// decision. Those fallbacks cannot establish that playback has completed.
+fn explicit_direct_play(m: &Value) -> bool {
+    json_key_field(m, "sessionKey").is_some()
+        && json_rating_key(m).is_some()
+        && m.pointer("/Player/state").and_then(Value::as_str) == Some("playing")
+        && m.get("TranscodeSession").is_none()
+        && m.pointer("/Media/0/Part/0/decision")
+            .and_then(Value::as_str)
+            .is_some_and(|d| {
+                d.eq_ignore_ascii_case("directplay") || d.eq_ignore_ascii_case("direct play")
+            })
+}
+
 fn parse_session_item(m: &Value, mask_usernames: bool, include_ips: bool) -> PlexSessionSummary {
     let rating_key = json_rating_key(m).unwrap_or_default();
     let session_key = json_key_field(m, "sessionKey").unwrap_or_else(|| rating_key.clone());
@@ -2733,6 +2761,31 @@ mod tests {
                 "expected select_poster rejection for {bad_poster}"
             );
         }
+    }
+
+    #[test]
+    fn completed_direct_play_cannot_rely_on_display_fallbacks() {
+        let row = serde_json::json!({
+            "sessionKey": 7, "ratingKey": "42", "Player": {"state": "playing"},
+            "Media": [{"Part": [{"decision": "directplay"}]}]
+        });
+        assert!(explicit_direct_play(&row));
+        for field in [
+            "/sessionKey",
+            "/ratingKey",
+            "/Player/state",
+            "/Media/0/Part/0/decision",
+        ] {
+            let mut missing = row.clone();
+            *missing.pointer_mut(field).unwrap() = Value::Null;
+            assert!(!explicit_direct_play(&missing), "{field}");
+        }
+        let mut copy = row.clone();
+        copy["Media"][0]["Part"][0]["decision"] = serde_json::json!("copy");
+        assert!(!explicit_direct_play(&copy));
+        copy = row;
+        copy["TranscodeSession"] = serde_json::json!({"videoDecision":"copy"});
+        assert!(!explicit_direct_play(&copy));
     }
 
     #[test]

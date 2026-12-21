@@ -5,12 +5,32 @@ use chrono::{DateTime, Utc};
 use monarr_arr::domains::youtube::{official_channels, validate_wanted_youtube_url};
 use monarr_core::{CatalogNode, CatalogNodeKind, NodeStatus, ProvenanceView};
 use std::collections::{BTreeMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const COOLDOWN: &str = "tv.youtube.provider_cooldown";
 const STATE: &str = "tv.youtube.state.";
 const RETRY: &str = "tv.youtube.retry.";
 type Retries = BTreeMap<String, i64>;
+
+// Explicit operator request on a new episode. Never persist a playback
+// exception, resume global maintenance, or apply it to the next player.
+#[derive(Clone, PartialEq)]
+pub(super) struct CompletedRequest {
+    item: String,
+    node: String,
+    observed: Instant,
+    issued: Instant,
+    matched: bool,
+}
+
+impl CompletedRequest {
+    fn applies(&self, item: &str, node: &str, observed: Option<Instant>) -> bool {
+        self.item == item
+            && self.node == node
+            && observed == Some(self.observed)
+            && self.issued.elapsed() < Duration::from_secs(600)
+    }
+}
 
 fn enabled(cfg: &monarr_core::config::MediaConfig, item: &CatalogItem) -> bool {
     cfg.tv_automation_enabled
@@ -237,7 +257,7 @@ fn retry_policy(error: &str) -> (i64, bool, &'static str) {
         || error.contains("HTTP Error 401")
         || error.contains("YouTube authentication needs attention")
     {
-        (3600,true,"YouTube requires sign-in verification. Check YouTube authentication. Automatic retries are paused for one hour.")
+        (3600,true,"YouTube asked the video downloader to sign in. A connected subscription account does not sign in the downloader. Check the yt-dlp runtime and download cookies. Automatic retries pause for one hour.")
     } else if error.contains("HTTP Error 429") {
         (
             1800,
@@ -325,6 +345,51 @@ fn episode_status(nodes: &[CatalogNode], now: DateTime<Utc>) -> Option<Value> {
 }
 
 impl MonarrRuntime {
+    fn completed_playback(&self) -> Option<Instant> {
+        #[cfg(feature = "plex")]
+        if self.media.is_stream_deferred() {
+            return self.plex.completed_direct_play_since();
+        }
+        None
+    }
+
+    pub(super) fn youtube_completion_request(
+        &self,
+        item: &CatalogItem,
+        node: &CatalogNode,
+    ) -> Result<CompletedRequest> {
+        let observed = self.completed_playback().filter(|_| {
+            enabled(&self.media.media_cfg(), item)
+                && MediaManager::russian_youtube_edition(&item.title)
+                && node.catalog_item_id == item.id
+                && node.node_kind == CatalogNodeKind::Episode
+                && node.monitored
+                && matches!(node.status, NodeStatus::Wanted | NodeStatus::Missing)
+                && node.air_or_release_at.is_some_and(|air| air <= Utc::now())
+        }).ok_or_else(|| MonarrError::Policy(
+            "A stable completed Direct Play session and an eligible monitored episode are required.".into()))?;
+        Ok(CompletedRequest {
+            item: item.id.clone(),
+            node: node.id.clone(),
+            observed,
+            issued: Instant::now(),
+            matched: false,
+        })
+    }
+
+    fn completed_request(&self) -> Option<CompletedRequest> {
+        let observed = self.completed_playback()?;
+        let request = self.youtube_completed_request.lock().ok()?.clone()?;
+        request
+            .applies(&request.item, &request.node, Some(observed))
+            .then_some(request)
+    }
+
+    fn completed_match(&self, item: &str, node: &str) -> bool {
+        self.completed_request()
+            .is_some_and(|r| r.matched && r.item == item && r.node == node)
+    }
+
     pub(super) async fn youtube_tv_summary(
         &self,
         prov: &ProvenanceView,
@@ -346,7 +411,16 @@ impl MonarrRuntime {
             .filter(|f| f["node_ids"].as_array().is_none_or(Vec::is_empty))
             .count();
         let cfg = self.media.media_cfg();
-        let pending = self.media.youtube_matching_pending().await;
+        let pending = self.media.youtube_matching_pending().await
+            && !self.completed_request().is_some_and(|r| {
+                r.item == item.id
+                    && r.matched
+                    && prov.nodes.iter().all(|n| {
+                        n.id == r.node
+                            || !n.monitored
+                            || !matches!(n.status, NodeStatus::Wanted | NodeStatus::Missing)
+                    })
+            });
         let now = Utc::now();
         let linked = val["official_youtube_channels"]
             .as_array()
@@ -379,16 +453,23 @@ impl MonarrRuntime {
             let retries = self.youtube_retries(&item.id, now).await?;
             if next_episode(&prov.nodes, &HashSet::new(), &retries, now).is_none() {
                 let retry_at = retries.values().min().copied();
-                let message = retry_at
-                    .and_then(|t| DateTime::from_timestamp(t, 0))
-                    .map(|t| {
-                        format!(
-                            "No unique match yet. Next retry from {} UTC.",
-                            t.format("%b %d, %H:%M")
-                        )
-                    })
-                    .unwrap_or_else(|| "Waiting for an official match.".into());
-                json!({"state":"waiting","message":message,"retry_at":retry_at})
+                if let Some(mut status) =
+                    prior.filter(|s| s["state"] == "error" && retry_at.is_some())
+                {
+                    status["retry_at"] = json!(retry_at);
+                    status
+                } else {
+                    let message = retry_at
+                        .and_then(|t| DateTime::from_timestamp(t, 0))
+                        .map(|t| {
+                            format!(
+                                "No unique match yet. Next retry from {} UTC.",
+                                t.format("%b %d, %H:%M")
+                            )
+                        })
+                        .unwrap_or_else(|| "Waiting for an official match.".into());
+                    json!({"state":"waiting","message":message,"retry_at":retry_at})
+                }
             } else {
                 prior.filter(|s|s["at"].as_i64().is_some_and(|t|now.timestamp()-t < 3600))
                     .unwrap_or_else(||json!({"state":"waiting","message":"Queued for an official channel check."}))
@@ -456,9 +537,16 @@ impl MonarrRuntime {
                 _ = self.core_cancel.cancelled() => return,
                 _ = tokio::time::sleep(Duration::from_secs(seconds)) => {}
             }
+            let scoped = if self.media.is_stream_deferred() {
+                let Some(request) = self.completed_request() else {
+                    continue;
+                };
+                Some(request)
+            } else {
+                None
+            };
             if self.gate(ModuleId::MediaTv).is_err()
                 || self.gate(ModuleId::MediaFeeds).is_err()
-                || self.media.is_stream_deferred()
                 || self
                     .ensure_tv_mutations_allowed("youtube_tv_match")
                     .await
@@ -468,8 +556,9 @@ impl MonarrRuntime {
             }
             // Reconcile before the first local scan and periodically catch
             // provider IDs learned between scans. Never fetch on a failed pass.
-            if checked_identities
-                .is_none_or(|at: std::time::Instant| at.elapsed() >= Duration::from_secs(900))
+            if scoped.is_none()
+                && checked_identities
+                    .is_none_or(|at: std::time::Instant| at.elapsed() >= Duration::from_secs(900))
             {
                 if let Err(e) = self.media.reconcile_tv_identities().await {
                     warn!(error=%e,"TV identity reconciliation deferred");
@@ -477,22 +566,54 @@ impl MonarrRuntime {
                 }
                 checked_identities = Some(std::time::Instant::now());
             }
-            if let Err(e) = self.youtube_tv_tick(&mut last).await {
+            if let Err(e) = self.youtube_tv_tick(&mut last, scoped.as_ref()).await {
                 warn!(error = %e, "YouTube TV reconciliation deferred");
             }
         }
     }
 
-    async fn youtube_tv_tick(&self, last: &mut String) -> Result<()> {
+    async fn youtube_tv_tick(
+        &self,
+        last: &mut String,
+        scoped: Option<&CompletedRequest>,
+    ) -> Result<()> {
         let cfg = self.media.media_cfg();
         if !cfg.tv_automation_enabled || cfg.tv_automation_dry_run {
             return Ok(());
         }
-        self.media.reconcile_dated_tv_files().await?;
-        if !cfg.youtube_tv_auto_download || self.media.youtube_matching_pending().await {
-            return Ok(());
-        }
-        let mut shows = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
+        let mut shows = if let Some(request) = scoped {
+            if !request.matched {
+                if !self
+                    .media
+                    .reconcile_youtube_episode_files(&request.item, &request.node)
+                    .await?
+                {
+                    return Ok(());
+                }
+                let mut current = self
+                    .youtube_completed_request
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(active) = current.as_mut().filter(|r| *r == request) {
+                    active.matched = true;
+                }
+            }
+            if !self.completed_match(&request.item, &request.node) {
+                return Ok(());
+            }
+            self.db
+                .get_catalog_item(&request.item)
+                .await?
+                .into_iter()
+                .collect()
+        } else {
+            self.media.reconcile_dated_tv_files().await?;
+            if !cfg.youtube_tv_auto_download || self.media.youtube_matching_pending().await {
+                return Ok(());
+            }
+            self.db.list_catalog_items(Some(MediaKind::Tv)).await?
+        };
+        let only = scoped.map(|r| r.node.as_str());
         shows.retain(|i| enabled(&cfg, i));
         shows.sort_by(|a, b| a.id.cmp(&b.id));
         let offset = shows.partition_point(|i| i.id.as_str() <= last.as_str());
@@ -537,7 +658,7 @@ impl MonarrRuntime {
             let empty = !nodes
                 .iter()
                 .any(|n| n.node_kind == CatalogNodeKind::Episode);
-            if !refreshed && metadata_due(&item, empty, now) {
+            if scoped.is_none() && !refreshed && metadata_due(&item, empty, now) {
                 let stamp = format!("tv.youtube.catalog.{}", item.id);
                 let next = self
                     .db
@@ -564,11 +685,14 @@ impl MonarrRuntime {
                 continue;
             }
             let mut retries = self.youtube_retries(&item.id, now).await?;
-            if next_episode(&nodes, &HashSet::new(), &retries, now).is_none() {
+            if select_episode(&nodes, &HashSet::new(), &retries, now, only).is_none() {
                 continue;
             }
             last.clone_from(&item.id);
-            let Some(mut held) = self.media.youtube_tv_reservations(&item).await? else {
+            let completed = only
+                .filter(|n| self.completed_match(&item.id, n))
+                .map(|_| item.id.as_str());
+            let Some(mut held) = self.media.youtube_tv_reservations(&item, completed).await? else {
                 self.youtube_tv_state(
                     &item.id,
                     "waiting",
@@ -578,7 +702,7 @@ impl MonarrRuntime {
                 continue;
             };
             held.extend(self.media.youtube_local_coverage(&item, &nodes).await?);
-            let Some(node) = next_episode(&nodes, &held, &retries, now) else {
+            let Some(node) = select_episode(&nodes, &held, &retries, now, only) else {
                 self.youtube_tv_state(&item.id,"waiting","Remaining episodes have local matches, pending transfers or scheduled retries.").await?;
                 continue;
             };
@@ -616,7 +740,7 @@ impl MonarrRuntime {
                 "Searching official channels for a released episode.",
             )
             .await?;
-            match self.try_youtube_episode(&item,node,&allowed).await {
+            match self.try_youtube_episode(&item,node,&allowed,scoped.is_some()).await {
                 Ok(true) => self.youtube_tv_state(&item.id,"ready","Episode imported. Monitoring for missing and new episodes.").await?,
                 Ok(false) => self.youtube_tv_state(&item.id,"waiting","No unique official match for the last episode. Other episodes will still be checked.").await?,
                 Err(err) => {
@@ -658,7 +782,9 @@ impl MonarrRuntime {
         if item.kind != MediaKind::Tv
             || (automatic
                 && (!enabled(&self.media.media_cfg(), &item)
-                    || self.media.youtube_matching_pending().await))
+                    || ((self.media.is_stream_deferred()
+                        || self.media.youtube_matching_pending().await)
+                        && !self.completed_match(item_id, node_id))))
         {
             return Err(held());
         }
@@ -675,7 +801,11 @@ impl MonarrRuntime {
         item: &CatalogItem,
         node: &CatalogNode,
         allowed: &[String],
+        scoped: bool,
     ) -> Result<bool> {
+        if scoped && !self.completed_match(&item.id, &node.id) {
+            return Ok(false);
+        }
         let query = episode_query(&item.title, &node.title);
         let results = self
             .youtube
@@ -719,7 +849,9 @@ impl MonarrRuntime {
         let Some(url) = found else { return Ok(false) };
         // Re-resolve all mutable state after remote search, under the same
         // per-item dispatch lock as TV automation.
-        if self.media.youtube_matching_pending().await {
+        if (scoped && !self.completed_match(&item.id, &node.id))
+            || (!scoped && self.media.youtube_matching_pending().await)
+        {
             return Ok(false);
         }
         let _lock = self.media.lock_item_dispatch(&item.id).await;
@@ -737,7 +869,13 @@ impl MonarrRuntime {
         {
             return Ok(false);
         }
-        let Some(mut held) = self.media.youtube_tv_reservations(&fresh).await? else {
+        let completed =
+            (scoped && self.completed_match(&fresh.id, &node.id)).then_some(fresh.id.as_str());
+        let Some(mut held) = self
+            .media
+            .youtube_tv_reservations(&fresh, completed)
+            .await?
+        else {
             return Ok(false);
         };
         let nodes = self.db.list_catalog_nodes(&item.id).await?;
@@ -789,6 +927,25 @@ mod tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    #[test]
+    fn completed_playback_does_not_authorize_another_episode_or_player() {
+        let now = Instant::now();
+        let mut request = CompletedRequest {
+            item: "show".into(),
+            node: "episode".into(),
+            observed: now,
+            issued: now,
+            matched: true,
+        };
+        assert!(request.applies("show", "episode", Some(now)));
+        assert!(!request.applies("other", "episode", Some(now)));
+        assert!(!request.applies("show", "other", Some(now)));
+        assert!(!request.applies("show", "episode", None));
+        assert!(!request.applies("show", "episode", Some(now + Duration::from_secs(1))));
+        request.issued -= Duration::from_secs(601);
+        assert!(!request.applies("show", "episode", Some(now)));
     }
 
     #[test]

@@ -711,6 +711,8 @@ pub struct MonarrRuntime {
     pub racer_supervisor: Arc<RacerNetworkSupervisor>,
     #[cfg(feature = "media-feeds")]
     pub youtube: monarr_arr::domains::youtube::YouTubeEngine,
+    #[cfg(all(feature = "media-feeds", feature = "media-tv"))]
+    youtube_completed_request: std::sync::Mutex<Option<youtube_tv::CompletedRequest>>,
     #[cfg(feature = "media-feeds")]
     pub rss_feeds: monarr_arr::domains::feeds::RssFeedEngine,
 }

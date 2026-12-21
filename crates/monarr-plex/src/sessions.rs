@@ -8,13 +8,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 /// Maximum age of `PlexLiveState::last_sessions_at` before active streams are treated as stale
 /// and no longer defer background maintenance.
 pub const PLEX_SESSIONS_STALE_SECS: i64 = 300;
+// Completion needs stronger evidence than routine maintenance. Never join
+// observations separated by more than two default polling intervals.
+const COMPLETION_FRESHNESS: Duration = Duration::from_secs(60);
+const COMPLETION_SPAN: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -42,6 +46,8 @@ pub struct PlexLiveState {
     pub active_sessions: Vec<PlexSessionSummary>,
     pub last_sync: Option<PlexSyncReport>,
     pub last_sessions_at: Option<DateTime<Utc>>,
+    #[serde(skip)]
+    pub(crate) completed_polls: Option<(Instant, Instant)>,
 }
 
 impl Default for PlexLiveState {
@@ -51,7 +57,65 @@ impl Default for PlexLiveState {
             active_sessions: Vec::new(),
             last_sync: None,
             last_sessions_at: None,
+            completed_polls: None,
         }
+    }
+}
+
+fn completed_identity(rows: &[PlexSessionSummary]) -> Option<(&str, &str, u64)> {
+    let [s] = rows else { return None };
+    (!s.session_key.trim().is_empty()
+        && !s.rating_key.trim().is_empty()
+        && s.state == "playing"
+        && s.decision == "Direct Play"
+        && !s.is_transcode
+        && s.transcode_detail.is_none()
+        && s.duration_ms > 0
+        && s.view_offset_ms == s.duration_ms)
+        .then_some((&s.session_key, &s.rating_key, s.duration_ms))
+}
+
+impl PlexLiveState {
+    pub(crate) fn record_sessions(
+        &mut self,
+        rows: &[PlexSessionSummary],
+        explicit_direct_play: bool,
+        received: Instant,
+    ) {
+        let current = completed_identity(rows);
+        self.completed_polls = if explicit_direct_play && current.is_some() {
+            let first = self
+                .completed_polls
+                .filter(|(_, previous)| {
+                    current == completed_identity(&self.active_sessions)
+                        && received
+                            .checked_duration_since(*previous)
+                            .is_some_and(|gap| gap <= COMPLETION_FRESHNESS)
+                })
+                .map_or(received, |(first, _)| first);
+            Some((first, received))
+        } else {
+            None
+        };
+        self.active_sessions = rows.to_vec();
+        self.last_sessions_at = Some(Utc::now());
+    }
+
+    pub(crate) fn completed_direct_play(&self, observer_since: i64) -> bool {
+        let (Some((first, last)), Some(at)) = (self.completed_polls, self.last_sessions_at) else {
+            return false;
+        };
+        observer_since > 0
+            && at.timestamp_micros() >= observer_since
+            && Utc::now()
+                .signed_duration_since(at)
+                .to_std()
+                .is_ok_and(|age| age <= COMPLETION_FRESHNESS)
+            && Instant::now()
+                .checked_duration_since(last)
+                .is_some_and(|age| age <= COMPLETION_FRESHNESS)
+            && last.duration_since(first) >= COMPLETION_SPAN
+            && completed_identity(&self.active_sessions).is_some()
     }
 }
 
@@ -73,7 +137,15 @@ pub async fn refresh_sessions_once(
     mask_usernames: bool,
     include_ips: bool,
 ) -> Result<Vec<PlexSessionSummary>> {
-    let mut sessions = client.sessions(mask_usernames, include_ips).await?;
+    let (mut sessions, explicit_direct_play) = client
+        .session_poll(mask_usernames, include_ips)
+        .await
+        .inspect_err(|_| {
+            live.write()
+                .unwrap_or_else(|e| e.into_inner())
+                .completed_polls = None;
+        })?;
+    let received = Instant::now();
     if !sessions.is_empty() {
         let mut rating_keys: Vec<String> = Vec::with_capacity(sessions.len() * 2);
         for s in &sessions {
@@ -124,8 +196,7 @@ pub async fn refresh_sessions_once(
 
     {
         let mut g = live.write().unwrap_or_else(|e| e.into_inner());
-        g.active_sessions = sessions.clone();
-        g.last_sessions_at = Some(Utc::now());
+        g.record_sessions(&sessions, explicit_direct_play, received);
     }
 
     if !sessions.is_empty() || prev_count != 0 {
@@ -166,6 +237,7 @@ fn mark_client_error_with_base(
     base_failures: u32,
 ) -> u64 {
     let mut g = live.write().unwrap_or_else(|e| e.into_inner());
+    g.completed_polls = None;
     let sanitized = redact_session_error(&err.to_string());
     match err {
         MonarrError::Policy(msg) if is_auth_policy_error(msg) => {
@@ -327,6 +399,7 @@ pub(crate) async fn run_sse_supervisor_step_with_engine(
     match client.identity().await {
         Ok(id) => {
             let mut g = live.write().unwrap_or_else(|e| e.into_inner());
+            g.completed_polls = None;
             g.health = PlexHealth::Connected {
                 machine_id: id.machine_identifier,
                 version: id.version,
@@ -598,6 +671,7 @@ mod tests {
             }],
             last_sync: None,
             last_sessions_at: Some(Utc::now()),
+            completed_polls: None,
         }));
         let wait = mark_client_error(&live, &MonarrError::Network("timeout".into()));
         assert_eq!(wait, 5);

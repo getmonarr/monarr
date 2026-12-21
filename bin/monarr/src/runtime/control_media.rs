@@ -451,7 +451,23 @@ impl MonarrRuntime {
         }
         if item.kind == MediaKind::Tv {
             let node = parse_tv_library_node(item_id, &req)?;
+            #[cfg(all(feature = "media-tv", feature = "media-feeds"))]
+            let completion = if req["youtube_after_completed_playback"] == true {
+                Some(self.youtube_completion_request(&item, &node)?)
+            } else {
+                None
+            };
             let saved = upsert_tv_library_node(&self.db, node).await?;
+            #[cfg(all(feature = "media-tv", feature = "media-feeds"))]
+            if MediaManager::youtube_series(&item) {
+                self.media.request_youtube_matching().await;
+                if let Some(request) = completion {
+                    *self
+                        .youtube_completed_request
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(request);
+                }
+            }
             return serde_json::to_value(saved).map_err(|e| MonarrError::Internal(e.to_string()));
         }
         let now = chrono::Utc::now();

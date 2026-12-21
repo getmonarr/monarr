@@ -1768,6 +1768,8 @@ impl MonarrRuntime {
             racer_supervisor,
             #[cfg(feature = "media-feeds")]
             youtube,
+            #[cfg(all(feature = "media-feeds", feature = "media-tv"))]
+            youtube_completed_request: Default::default(),
             #[cfg(feature = "media-feeds")]
             rss_feeds,
         });
