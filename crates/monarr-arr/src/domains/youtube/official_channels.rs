@@ -96,6 +96,29 @@ impl YouTubeEngine {
         Ok(videos)
     }
 
+    /// Keep the edition selected by the background worker. Interactive
+    /// discovery can choose a different localized title for the same series.
+    pub async fn search_automatic_episode(
+        &self,
+        item: &CatalogItem,
+        link: &AutomaticLink,
+        episode: &str,
+    ) -> Result<Vec<Value>> {
+        if self.automatic_link(item).await?.as_ref() != Some(link) {
+            return Err(MonarrError::Policy(
+                "The automatic channel has changed.".into(),
+            ));
+        }
+        youtube_native_extractor::search_videos_innertube_at(
+            &self.http,
+            &format!("{} {episode}", link.title),
+            10,
+            std::slice::from_ref(&link.channel_id),
+            self.discovery_test_base(),
+        )
+        .await
+    }
+
     /// True when the native player identified the uploader. When it was
     /// unavailable the caller can go directly to the authorized helper.
     pub(super) async fn verify_catalog_video(
@@ -103,7 +126,23 @@ impl YouTubeEngine {
         item: &CatalogItem,
         video_id: &str,
     ) -> Result<bool> {
-        let (allowed, _) = self.catalog_channels(item, Mode::Recheck).await?;
+        self.verify_catalog_video_for(item, video_id, None)
+            .await
+            .map(|(native, _)| native)
+    }
+
+    pub(super) async fn verify_catalog_video_for(
+        &self,
+        item: &CatalogItem,
+        video_id: &str,
+        expected_channel: Option<&str>,
+    ) -> Result<(bool, String)> {
+        let allowed = if let Some(channel) = expected_channel {
+            self.recheck_automatic_link(item, channel).await?;
+            vec![channel.to_owned()]
+        } else {
+            self.catalog_channels(item, Mode::Recheck).await?.0
+        };
         let (owner, native) = match self.native_episode_details(video_id).await {
             Ok(details) => (details.0, true),
             Err(MonarrError::Network(_)) => (self.helper_episode_details(video_id).await?.0, false),
@@ -116,18 +155,22 @@ impl YouTubeEngine {
             .get_catalog_item(&item.id)
             .await?
             .ok_or_else(|| MonarrError::NotFound("Title not found".into()))?;
-        if !allowed.contains(&owner)
-            || !self
-                .catalog_channels(&current, Mode::Cached)
+        let current_owner = if expected_channel.is_some() {
+            self.automatic_link(&current)
+                .await?
+                .is_some_and(|link| link.channel_id == owner)
+        } else {
+            self.catalog_channels(&current, Mode::Cached)
                 .await?
                 .0
                 .contains(&owner)
-        {
+        };
+        if !allowed.contains(&owner) || !current_owner {
             return Err(MonarrError::Policy(
                 "This video is not from an official YouTube channel for this title.".into(),
             ));
         }
-        Ok(native)
+        Ok((native, owner))
     }
 
     /// Channel ID, title, UTC upload date (YYYYMMDD) and duration in seconds.
@@ -346,6 +389,12 @@ mod tests {
         let count = Arc::new(AtomicU64::new(0));
         let requests = count.clone();
         let app = Router::new()
+            .route("/dereferrer/series/136401", axum::routing::get(||async {
+                r#"<div class="block" id="series_basic_info"><ul class="list-group">
+                <li class="list-group-item clearfix"><strong>TheTVDB.com Series ID</strong><span>136401</span></li>
+                <li class="list-group-item clearfix"><strong>On Other Sites</strong>
+                <span><a href="https://www.facebook.com/ExamplePublisher">Facebook</a></span></li></ul></div>"#
+            }))
             .route("/w/api.php", axum::routing::get(|axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| async move {
                 let title = q["srsearch"].strip_suffix(" haswbstatement:P2397").unwrap();
                 let mut items = vec![json!({"title":"Q2667119"}), json!({"title":"Q4286066"})];
@@ -386,8 +435,17 @@ mod tests {
             .route("/youtubei/v1/browse", post(|Json(req): Json<Value>| async move {
                 let id = &req["browseId"];
                 let name = CHANNELS.iter().find(|c| c.0 == id).map(|c| c.1).unwrap_or("Other");
+                let other = if id == EN { RU } else { EN };
+                let card = json!({"gridChannelRenderer":{"channelId":other,
+                    "navigationEndpoint":{"browseEndpoint":{"browseId":other}}}});
+                let shelf = json!({"shelfRenderer":{"content":{"horizontalListRenderer":{"items":[card]}}}});
+                let home = json!({"tabRenderer":{"title":"Home","selected":true,"content":{"sectionListRenderer":{
+                    "contents":[{"itemSectionRenderer":{"contents":[shelf]}}]
+                }}}});
                 Json(json!({
-                    "metadata":{"channelMetadataRenderer":{"externalId":id,"title":name}},
+                    "metadata":{"channelMetadataRenderer":{"externalId":id,"title":name,
+                        "facebookProfileId":if id==EN {Some("ExamplePublisher")}else{None}}},
+                    "contents":{"twoColumnBrowseResultsRenderer":{"tabs":[home]}},
                     "header":{"c4TabbedHeaderRenderer":{"channelId":id,"title":name,
                     "subscriberCountText":{"simpleText": if id == EN {"21.5M subscribers"} else {"@other"}},
                     "badges":[{"metadataBadgeRenderer":{"style":"BADGE_STYLE_TYPE_VERIFIED"}}]}}
@@ -415,6 +473,195 @@ mod tests {
         let engine = YouTubeEngine::new(FeedsDomainConfig::default(), db, EventBus::default())
             .with_test_endpoints(&base, &base);
         (engine, count, server)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn automatic_episode_publishes_once_and_keeps_regular_tv_sources() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let db = Database::open_in_memory()?;
+        let (engine, _, server) = directory_fixture(db.clone()).await;
+        let mut item = series();
+        item.title = "Masha and the Bear".into();
+        item.metadata_json = json!({"tvdb_id":136401,"imdb_id":"tt1884856"});
+        item.root_path = dir.path().join("show");
+        db.upsert_catalog_item(&item).await?;
+        let now = Utc::now();
+        db.upsert_catalog_nodes_batch(&[CatalogNode {
+            id: "episode".into(),
+            node_kind: monarr_core::CatalogNodeKind::Episode,
+            catalog_item_id: item.id.clone(),
+            parent_node_id: None,
+            index_number: Some(1),
+            secondary_index: Some(1),
+            title: "First episode".into(),
+            monitored: true,
+            air_or_release_at: Some(now - chrono::Duration::days(1)),
+            status: NodeStatus::Missing,
+            cutoff_met: false,
+            domain_meta: json!({}),
+            created_at: now,
+            updated_at: now,
+        }])
+        .await?;
+        let auto = engine.refresh_automatic_link(&item).await?.unwrap();
+        let helper = dir.path().join("helper");
+        let probe = dir.path().join("ffprobe");
+        std::fs::write(
+            &helper,
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = "--version" ]; then echo "2026.12.12"; exit; fi
+case "$*" in *'[language=en]'*english0001) ;; *) exit 1 ;; esac
+echo grab >> "$(dirname "$0")/calls"
+while [ "$1" != "-o" ]; do shift; done
+echo "synthetic payload" > "$(dirname "$2")/english0001.mp4"
+echo 'MONARR_META|{"id":"english0001","title":"First episode","duration":123}'
+"#,
+        )?;
+        std::fs::write(
+            &probe,
+            r#"#!/bin/sh
+echo '{"streams":[{"codec_type":"video"},{"codec_type":"audio","tags":{"language":"eng"}}]}'
+"#,
+        )?;
+        for path in [&helper, &probe] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+        }
+        {
+            let mut cfg = engine.cfg.write().await;
+            cfg.root_path = dir.path().to_path_buf();
+            cfg.yt_dlp_bin = helper.to_string_lossy().into_owned();
+            cfg.ffmpeg_bin = dir.path().join("ffmpeg").to_string_lossy().into_owned();
+            cfg.sleep_between_downloads_secs = 0;
+        }
+        let grab = || {
+            engine.grab_wanted_with_source_check(
+                "show",
+                Some("episode"),
+                "https://youtu.be/english0001",
+                true,
+                Some((&auto.channel_id, &auto.language)),
+                || std::future::ready(Ok(())),
+            )
+        };
+        assert_eq!(grab().await?["node_status"], "available");
+        assert!(grab().await.is_err());
+        assert_eq!(std::fs::read_to_string(dir.path().join("calls"))?, "grab\n");
+        let updated = db.get_catalog_item("show").await?.unwrap();
+        assert!(updated.metadata_json.get("is_youtube").is_none());
+        assert_eq!(updated.metadata_json["tvdb_id"], 136401);
+        assert_eq!(updated.metadata_json["episode_file_count"], 1);
+        assert!(db.list_external_ids("show").await?.is_empty());
+        assert_eq!(engine.automatic_link(&updated).await?, Some(auto));
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn automatic_links_require_independent_evidence_and_are_not_manual_or_feed_links() {
+        let db = Database::open_in_memory().unwrap();
+        let (engine, _, server) = directory_fixture(db.clone()).await;
+        let mut item = series();
+        item.title = "Masha and the Bear".into();
+        item.metadata_json = json!({"tvdb_id":136401,"imdb_id":"tt1884856"});
+        db.upsert_catalog_item(&item).await.unwrap();
+        let auto = engine.refresh_automatic_link(&item).await.unwrap().unwrap();
+        assert_eq!((&*auto.channel_id, &*auto.language), (EN, "en"));
+        assert_eq!(
+            engine.automatic_link_schedule().await.unwrap().get("show"),
+            Some(&true)
+        );
+        assert!(db.list_external_ids("show").await.unwrap().is_empty());
+        assert!(db.get_youtube_channel(EN).await.unwrap().is_none());
+        assert!(db
+            .get_catalog_item("show")
+            .await
+            .unwrap()
+            .unwrap()
+            .metadata_json["is_youtube"]
+            .is_null());
+        let results = engine
+            .search_automatic_episode(&item, &auto, "Test")
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["channel_id"], EN);
+        assert_eq!(
+            engine
+                .verify_catalog_video_for(&item, "english0001", Some(EN))
+                .await
+                .unwrap()
+                .1,
+            EN
+        );
+        assert!(engine
+            .verify_catalog_video_for(&item, "imitator001", Some(EN))
+            .await
+            .is_err());
+        assert!(engine
+            .verify_catalog_video_for(&item, "english0001", Some(RU))
+            .await
+            .is_err());
+
+        let mut ru = item.clone();
+        ru.id = "russian".into();
+        ru.title.push_str(" (RU)");
+        ru.root_path = PathBuf::from("/library").join(&ru.title);
+        db.upsert_catalog_item(&ru).await.unwrap();
+        let selected = engine.refresh_automatic_link(&ru).await.unwrap().unwrap();
+        assert_eq!((&*selected.channel_id, &*selected.language), (RU, "ru"));
+        // The Spanish channel has a verified header and a directory entry
+        // but no reciprocal publisher link.
+        let mut es = ru.clone();
+        es.title = "Masha and the Bear (ES)".into();
+        es.id = "spanish".into();
+        es.root_path = PathBuf::from("/library").join(&es.title);
+        db.upsert_catalog_item(&es).await.unwrap();
+        assert!(engine.refresh_automatic_link(&es).await.unwrap().is_none());
+        assert_eq!(
+            engine
+                .automatic_link_schedule()
+                .await
+                .unwrap()
+                .get("spanish"),
+            Some(&false)
+        );
+
+        let mut unmapped = ru.clone();
+        unmapped.metadata_json = json!({});
+        assert!(engine
+            .refresh_automatic_link(&unmapped)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(engine.refresh_automatic_link(&ru).await.unwrap().is_some());
+        let mut missing_profile = ru.clone();
+        missing_profile.quality_profile = "unresolved".into();
+        assert!(engine
+            .automatic_link(&missing_profile)
+            .await
+            .unwrap()
+            .is_none());
+        ru.monitored = false;
+        assert!(engine.automatic_link(&ru).await.unwrap().is_none());
+        ru.monitored = true;
+        ru.metadata_json["tvdb_id"] = json!(11);
+        assert!(engine.automatic_link(&ru).await.unwrap().is_none());
+        db.upsert_external_id(&link(ExternalIdScheme::YouTubeChannel, OTHER))
+            .await
+            .unwrap();
+        assert!(engine.automatic_link(&item).await.unwrap().is_none());
+        assert!(engine
+            .verify_catalog_video_for(&item, "english0001", Some(EN))
+            .await
+            .is_err());
+        assert_eq!(
+            engine.automatic_link_schedule().await.unwrap().get("show"),
+            Some(&false)
+        );
+        server.abort();
     }
 
     #[tokio::test]

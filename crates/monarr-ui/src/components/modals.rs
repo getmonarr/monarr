@@ -1053,7 +1053,8 @@ fn drawer_scroll() -> Option<web_sys::Element> {
 fn drawer_item(data: &Value) -> Value {
     let mut item = data["item"].clone();
     if YouTubeTarget::for_item(s_field(&item, &["kind"]), false) == YouTubeTarget::Series
-        && (data["youtube_automation"].is_object()
+        && ((data["youtube_automation"].is_object()
+            && data["youtube_automation"]["supplemental"].as_bool() != Some(true))
             || arr_field(data, &["official_youtube_channels"])
                 .iter()
                 .filter_map(Value::as_str)
@@ -4064,7 +4065,7 @@ fn find_add_modal(app: AppState) -> AnyView {
                                 Box::new(|| {
                                     dom::div_t(
                                     "field-hint",
-                                    "A monitored YouTube feed downloads new channel uploads. To monitor episodes, add the TV series and link its official channel in Seasons & Episodes.".into(),
+                                    "A monitored feed downloads new uploads. For missing episodes, monitor the TV series. Check its YouTube channel and language in Seasons & Episodes.".into(),
                                 )
                                 }),
                             ),
@@ -5363,9 +5364,11 @@ mod interactive_search_tests {
             "official_youtube_channels":[]
         });
         let ep = json!({"id":"ep","node_kind":"episode","index_number":1,"secondary_index":3});
-        let prefers_youtube = |data: &Value| {
+        let prefers_youtube = |data: &super::Value| {
             episode_search_target(&super::drawer_item(data), &ep, &[]).prefer_youtube
         };
+        assert!(!prefers_youtube(&provenance));
+        provenance["youtube_automation"] = json!({"supplemental":true,"downloads_enabled":true});
         assert!(!prefers_youtube(&provenance));
         provenance["official_youtube_channels"] = json!(["UC1234567890abcdefghi-_J"]);
         assert!(prefers_youtube(&provenance));

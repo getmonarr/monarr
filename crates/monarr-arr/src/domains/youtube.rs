@@ -5,6 +5,7 @@ use super::feed_recycle::{
 };
 mod channel_grab;
 mod discovery;
+pub use discovery::automatic::AutomaticLink;
 #[cfg(test)]
 mod fallback_tests;
 mod feed_search;
@@ -3942,6 +3943,37 @@ impl YouTubeEngine {
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
+        self.grab_wanted_with_source_check(
+            catalog_item_id,
+            node_id,
+            video_url,
+            monitored,
+            None,
+            check_local,
+        )
+        .await
+    }
+
+    /// A scheduler-selected automatic channel and language are one decision.
+    /// Never silently fall back to manual links if either changes during a wait.
+    pub async fn grab_wanted_with_source_check<F, Fut>(
+        &self,
+        catalog_item_id: &str,
+        node_id: Option<&str>,
+        video_url: &str,
+        monitored: bool,
+        expected: Option<(&str, &str)>,
+        check_local: F,
+    ) -> Result<Value>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        if expected.is_some() && !monitored {
+            return Err(MonarrError::Policy(
+                "An automatic link requires episode monitoring.".into(),
+            ));
+        }
         let (canonical_url, video_id) = validate_wanted_youtube_url(video_url)?;
         let clean_node_id = node_id.map(str::trim).filter(|s| !s.is_empty());
         let _claim = self
@@ -3998,7 +4030,7 @@ impl YouTubeEngine {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| item.title.clone());
 
-        let (produced_file, printed_meta, recovered_dest) = match publication::recover_staging(
+        let recovery = publication::recover_staging(
             &self.db,
             &video_id,
             Some(&item.id),
@@ -4006,8 +4038,8 @@ impl YouTubeEngine {
             &staging_dir,
             &item.root_path,
         )
-        .await?
-        {
+        .await?;
+        let (produced_file, printed_meta, recovered_dest, monitored_source) = match recovery {
             publication::Recovery::Fresh => {
                 let require_monitoring = monitored || item.kind == MediaKind::Tv;
                 // Do not hold a queue slot for an already present or claimed target.
@@ -4022,9 +4054,28 @@ impl YouTubeEngine {
                         .await?;
                     check_local().await?;
                 }
+                if monitored
+                    && expected.is_none()
+                    && official_channels(&item, &self.db.list_external_ids(&item.id).await?)?
+                        .is_empty()
+                {
+                    return Err(MonarrError::Policy(
+                        "This monitored episode no longer has a linked YouTube channel.".into(),
+                    ));
+                }
                 // Verify the uploader before creating staging files. Never use a
                 // stream download to discover whether the channel is authorized.
-                let native_available = self.verify_catalog_video(&item, &video_id).await?;
+                let (native_available, owner) = self
+                    .verify_catalog_video_for(&item, &video_id, expected.map(|p| p.0))
+                    .await?;
+                let source = monitored.then(|| match expected {
+                    Some((_, language)) => wanted::MonitoredSource::Automatic {
+                        channel_id: owner,
+                        language: language.to_owned(),
+                    },
+                    None => wanted::MonitoredSource::Manual { channel_id: owner },
+                });
+                let audio = wanted::required_audio(&item, source.as_ref())?;
                 if require_monitoring {
                     if native_available {
                         check_local().await?;
@@ -4034,6 +4085,9 @@ impl YouTubeEngine {
                 }
                 self.check_wanted_duplicate(&video_id, target_node.as_ref())
                     .await?;
+                if let Some(pin) = &source {
+                    pin.recheck(self, &item).await?;
+                }
                 tokio::fs::create_dir_all(&staging_dir).await.map_err(|e| {
                     MonarrError::Storage(format!("failed creating staging dir: {e}"))
                 })?;
@@ -4087,13 +4141,12 @@ impl YouTubeEngine {
                     .clone()
                     .unwrap_or_else(CancellationToken::new);
                 let timeout_secs = cfg.download_timeout_secs.max(60);
-                // Native selection loses audioTrack identity. Never let a
-                // Russian edition take the highest bitrate or default dub.
-                let russian = wanted::russian_edition(&item);
-                let native_res = if russian {
-                    Err(MonarrError::Policy(
-                        "Russian audio selection requires the configured YouTube helper.".into(),
-                    ))
+                // Native selection loses audioTrack identity. An edition with
+                // a required language cannot fall back to the default dub.
+                let native_res = if let Some(code) = audio {
+                    Err(MonarrError::Policy(format!(
+                        "Selecting {code} audio requires the configured YouTube helper."
+                    )))
                 } else if native_available {
                     self.download_single_video_native(
                         &synth_video,
@@ -4114,7 +4167,7 @@ impl YouTubeEngine {
                     Err(native_err) if !cancel.is_cancelled() => {
                         let (engine, yt_dlp, _) = self.probe_engine_and_binaries().await;
                         if let Some(helper) = authorized_external_fallback(&cfg, &engine, &yt_dlp) {
-                            if !russian {
+                            if audio.is_none() {
                                 warn!(
                                     video_id = %video_id,
                                     helper_bin = %helper.bin,
@@ -4155,8 +4208,11 @@ impl YouTubeEngine {
                                     true,
                                 )?;
                                 args.insert(0, "--ignore-config".into());
-                                if russian {
-                                    wanted::require_russian_audio(&mut args)?;
+                                if let Some(code) = audio {
+                                    wanted::require_audio(&mut args, code)?;
+                                }
+                                if let Some(pin) = &source {
+                                    pin.recheck(self, &item).await?;
                                 }
                                 let result = self
                                     .run_yt_dlp_streaming(
@@ -4169,12 +4225,12 @@ impl YouTubeEngine {
                                         cancel.clone(),
                                     )
                                     .await;
-                                if russian
+                                if audio.is_some()
                                     && matches!(&result, Err(MonarrError::Network(message))
                                     if message == "yt-dlp: The requested format is not available.")
                                 {
                                     break Err(MonarrError::Policy(
-                                        "No Russian audio stream matched the selected video format.".into(),
+                                        "No audio stream matched the required language and video format.".into(),
                                     ));
                                 }
                                 // yt-dlp requests captions before the media streams. If
@@ -4192,7 +4248,18 @@ impl YouTubeEngine {
                                 {
                                     break result;
                                 }
-                                self.verify_catalog_video(&item, &video_id).await?;
+                                let (_, owner) = self
+                                    .verify_catalog_video_for(
+                                        &item,
+                                        &video_id,
+                                        expected.map(|p| p.0),
+                                    )
+                                    .await?;
+                                if source.as_ref().is_some_and(|pin| pin.channel_id() != owner) {
+                                    break Err(MonarrError::Policy(
+                                        "The YouTube uploader changed before retry.".into(),
+                                    ));
+                                }
                                 if cancel.is_cancelled()
                                     || self.auth_revocation_epoch.load(Ordering::Acquire) != epoch
                                 {
@@ -4233,12 +4300,24 @@ impl YouTubeEngine {
                         )));
                     }
                 };
-                (produced_file, printed_meta, None)
+                (produced_file, printed_meta, None, source)
             }
             publication::Recovery::Pending {
                 source,
                 destination,
-            } => (source, None, Some(destination)),
+                monitored_source,
+            } => {
+                if monitored_source
+                    .as_ref()
+                    .is_some_and(|pin| !monitored || !pin.matches_request(expected))
+                    || (expected.is_some() && monitored_source.is_none())
+                {
+                    return Err(MonarrError::Policy(
+                        "Pending episode belongs to a different YouTube source.".into(),
+                    ));
+                }
+                (source, None, Some(destination), monitored_source)
+            }
             publication::Recovery::Committed {
                 file_id,
                 destination,
@@ -4273,6 +4352,13 @@ impl YouTubeEngine {
                 Some(&staging_dir),
                 &spec,
                 recovered_dest.as_deref(),
+                monitored_source.as_ref(),
+                async {
+                    if monitored {
+                        check_local().await?;
+                    }
+                    Ok(())
+                },
             )
             .await;
         if res.is_ok() {
@@ -4330,6 +4416,8 @@ impl YouTubeEngine {
             staging_dir,
             spec,
             None,
+            None,
+            std::future::ready(Ok(())),
         )
         .await
     }
@@ -4346,6 +4434,8 @@ impl YouTubeEngine {
         staging_dir: Option<&Path>,
         spec: &presets::ResolvedDownloadSpec,
         recovered_dest: Option<&Path>,
+        monitored_source: Option<&wanted::MonitoredSource>,
+        check_local: impl std::future::Future<Output = Result<()>>,
     ) -> Result<Value> {
         if item.kind.is_restricted() {
             return Err(MonarrError::Policy(
@@ -4403,17 +4493,22 @@ impl YouTubeEngine {
 
         // Include pending receipts replayed after restart. Never publish or
         // mark the episode available on the strength of selector text alone.
-        if wanted::russian_edition(&item) {
+        if let Some(code) = wanted::required_audio(&item, monitored_source)? {
             let ffmpeg = self.cfg.read().await.ffmpeg_bin.clone();
             let media = if recovered_dest.is_some() && !tokio::fs::try_exists(src_file).await? {
                 &dest_path
             } else {
                 src_file
             };
-            wanted::verify_russian_audio(&ffmpeg, media).await?;
+            wanted::verify_audio(&ffmpeg, media, code).await?;
         }
 
-        let durable_pub = publication::reserve_publication(
+        if let Some(pin) = monitored_source {
+            self.check_monitored_target(&item, target_node.as_ref())
+                .await?;
+            pin.recheck(self, &item).await?;
+        }
+        let durable_pub = publication::reserve_publication_with_source(
             &self.db,
             video_id,
             &item.id,
@@ -4422,8 +4517,14 @@ impl YouTubeEngine {
             &dest_path,
             staging_dir,
             &item.root_path,
+            monitored_source,
         )
         .await?;
+        // Staging and hashing may have waited for disk capacity.
+        check_local.await?;
+        if let Some(pin) = monitored_source {
+            pin.recheck(self, &item).await?;
+        }
 
         let published_sidecars = if spec.write_sidecar_subtitles && !spec.embed_subtitles {
             let staging = staging_dir.ok_or_else(|| {
@@ -4493,11 +4594,18 @@ impl YouTubeEngine {
             }
         }
         item.status = compute_wanted_item_status(&item, &nodes, now);
-        if !item.metadata_json.is_object() {
-            item.metadata_json = json!({});
-        }
-        if let Some(obj) = item.metadata_json.as_object_mut() {
-            obj.insert("is_youtube".to_string(), json!(true));
+        let supplemental = item.kind == MediaKind::Tv
+            && !matches!(
+                monitored_source,
+                Some(wanted::MonitoredSource::Manual { .. })
+            );
+        if !supplemental {
+            if !item.metadata_json.is_object() {
+                item.metadata_json = json!({});
+            }
+            if let Some(obj) = item.metadata_json.as_object_mut() {
+                obj.insert("is_youtube".to_string(), json!(true));
+            }
         }
         item.updated_at = now;
 
@@ -4546,15 +4654,16 @@ impl YouTubeEngine {
                 &required_jobs,
                 claim.as_ref(),
                 move |conn| {
-                    // Persist provenance alongside the file and episode so a
-                    // first manual grab also identifies the series on refresh.
-                    conn.execute(
-                        "UPDATE catalog_items
-                         SET metadata_json = json_set(COALESCE(NULLIF(metadata_json, ''), '{}'), '$.is_youtube', json('true'))
-                         WHERE id = ?1",
-                        params![sidecar_item_id],
-                    )
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    // A supplemental episode must not disable regular TV sources.
+                    if !supplemental {
+                        conn.execute(
+                            "UPDATE catalog_items
+                             SET metadata_json = json_set(COALESCE(NULLIF(metadata_json, ''), '{}'), '$.is_youtube', json('true'))
+                             WHERE id = ?1",
+                            params![sidecar_item_id],
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    }
                     if let Some(ref nid) = cutoff_node_id {
                         conn.execute(
                             "UPDATE catalog_nodes SET cutoff_met = 1 WHERE id = ?1",
@@ -4962,8 +5071,14 @@ impl YouTubeEngine {
                 publication::Recovery::Pending {
                     source,
                     destination,
+                    monitored_source: None,
                 } => {
                     recovered_pending = Some((source, destination, catalog_item_id));
+                }
+                publication::Recovery::Pending { .. } => {
+                    return Err(MonarrError::Policy(
+                        "A monitored episode cannot be published as a feed video.".into(),
+                    ));
                 }
                 publication::Recovery::Committed {
                     file_id: _,
@@ -6259,6 +6374,44 @@ impl YouTubeEngine {
     /// Reconcile any pending/unretired YouTube publication receipts from `kv_settings`
     /// without re-downloading when verified bytes exist on disk.
     pub async fn reconcile_pending_publications(&self) -> Result<usize> {
+        // Startup has no access to TV automation settings and canary gates.
+        self.reconcile_publications(
+            false,
+            |_| std::future::ready(()),
+            |_, _| std::future::ready(Ok(())),
+        )
+        .await
+    }
+
+    /// The scheduler must call this before skipping episodes held by receipts.
+    /// Each pending automatic import needs the current TV and local-file gates.
+    pub async fn recover_automatic_episodes<L, Lock, F, Fut>(
+        &self,
+        lock_item: L,
+        check_local: F,
+    ) -> Result<usize>
+    where
+        L: Fn(String) -> Lock,
+        Lock: std::future::Future<Output = tokio::sync::OwnedMutexGuard<()>>,
+        F: Fn(String, String) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        self.reconcile_publications(true, lock_item, check_local)
+            .await
+    }
+
+    async fn reconcile_publications<L, Lock, Guard, F, Fut>(
+        &self,
+        automatic: bool,
+        lock_item: L,
+        check_local: F,
+    ) -> Result<usize>
+    where
+        L: Fn(String) -> Lock,
+        Lock: std::future::Future<Output = Guard>,
+        F: Fn(String, String) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
         let pending = self
             .db
             .pending_publication_receipts("publication.youtube.v1.")
@@ -6267,6 +6420,11 @@ impl YouTubeEngine {
         let mut recovered = 0usize;
         let mut failures: Vec<String> = Vec::new();
         for (key, val) in pending {
+            let deferred =
+                val["monitored_source"].get("automatic").is_some() && val["committed"] != true;
+            if automatic != deferred {
+                continue;
+            }
             let Some(video_id) = val
                 .get("video_id")
                 .and_then(Value::as_str)
@@ -6293,6 +6451,26 @@ impl YouTubeEngine {
                 .get("node_id")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
+            // Check eligibility before touching staged media. A held episode
+            // must not prevent independent receipts from recovering this tick.
+            let _claim = if automatic {
+                let Some(id) = &node_id else {
+                    failures.push(format!("{key}: missing episode"));
+                    continue;
+                };
+                // Take the same item lock as TV dispatch before the video claim.
+                // Hold both across file checks, hashing and catalog commit.
+                let dispatch = lock_item(owner.clone()).await;
+                let Some(claim) = self.acquisition_claims.acquire(&video_id, Some(id))? else {
+                    continue;
+                };
+                if check_local(owner.clone(), id.clone()).await.is_err() {
+                    continue;
+                }
+                Some((dispatch, claim))
+            } else {
+                None
+            };
             let Some(source_path) = val
                 .get("video")
                 .and_then(|v| v.get("source"))
@@ -6340,7 +6518,20 @@ impl YouTubeEngine {
                 publication::Recovery::Pending {
                     source,
                     destination,
+                    monitored_source,
                 } => {
+                    if automatic
+                        != matches!(
+                            monitored_source,
+                            Some(wanted::MonitoredSource::Automatic { .. })
+                        )
+                    {
+                        continue;
+                    }
+                    if monitored_source.is_some() && node_id.is_none() {
+                        failures.push(format!("{key}: missing episode"));
+                        continue;
+                    }
                     // A channel poll may have discovered this ID since the
                     // restart. A TV receipt must still replay to its own node.
                     let feed = if node_id.is_none() {
@@ -6397,6 +6588,13 @@ impl YouTubeEngine {
                                 Some(&staging_dir),
                                 &spec,
                                 Some(&destination),
+                                monitored_source.as_ref(),
+                                async {
+                                    if let Some(id) = node_id.filter(|_| automatic) {
+                                        check_local(owner, id).await?;
+                                    }
+                                    Ok(())
+                                },
                             )
                             .await
                         {

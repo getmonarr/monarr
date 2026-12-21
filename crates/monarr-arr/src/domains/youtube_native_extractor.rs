@@ -1316,12 +1316,23 @@ pub(super) async fn verified_channel(
     channel_id: &str,
     base: Option<&str>,
 ) -> Result<Option<VerifiedChannel>> {
+    Ok(verified_channel_page(http, channel_id, base)
+        .await?
+        .map(|(channel, _)| channel))
+}
+
+/// Keep publisher links and the verified header bound to the same response.
+pub(super) async fn verified_channel_page(
+    http: &reqwest::Client,
+    channel_id: &str,
+    base: Option<&str>,
+) -> Result<Option<(VerifiedChannel, Value)>> {
     if !is_valid_channel_id(channel_id) {
         return Err(MonarrError::Parse("invalid YouTube channel ID".into()));
     }
     let body = browse_request_body(&innertube_web_context(), None, channel_id, None);
     let page = post_innertube_browse(http, &body, base).await?;
-    Ok(parse_verified_channel(&page, channel_id))
+    Ok(parse_verified_channel(&page, channel_id).map(|channel| (channel, page)))
 }
 
 fn parse_verified_channel(page: &Value, channel_id: &str) -> Option<VerifiedChannel> {
@@ -2090,6 +2101,20 @@ pub async fn resolve_channel_innertube(
     http: &reqwest::Client,
     url: &str,
 ) -> Result<Option<(String, Option<String>)>> {
+    resolve_channel_innertube_at(http, url, None).await
+}
+
+pub(super) async fn resolve_channel_innertube_at(
+    http: &reqwest::Client,
+    url: &str,
+    _base: Option<&str>,
+) -> Result<Option<(String, Option<String>)>> {
+    let endpoint = INNERTUBE_RESOLVE_URL;
+    #[cfg(test)]
+    let endpoint = _base.map_or_else(
+        || endpoint.to_owned(),
+        |base| format!("{base}/youtubei/v1/navigation/resolve_url"),
+    );
     let body = json!({
         "context": {
             "client": {
@@ -2102,7 +2127,7 @@ pub async fn resolve_channel_innertube(
         "url": url.trim()
     });
     let resp = http
-        .post(INNERTUBE_RESOLVE_URL)
+        .post(endpoint)
         .header(reqwest::header::USER_AGENT, UA_WEB)
         .json(&body)
         .send()

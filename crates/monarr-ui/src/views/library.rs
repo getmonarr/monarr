@@ -4524,7 +4524,7 @@ Plex TV Show by Date:
             subtab_bar,
             div_t(
                 "field-hint",
-                "Adding a channel feed enables downloads for new uploads. To monitor TV episodes, open the series in Library → Series and link its official channel under Seasons & Episodes.".into(),
+                "Channel feeds follow new uploads. To fill missing episodes, monitor the series in Library → Series and check its channel under Seasons & Episodes.".into(),
             ),
             tab_body,
             yaml_modal,

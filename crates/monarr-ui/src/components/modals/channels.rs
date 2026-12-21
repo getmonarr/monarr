@@ -132,6 +132,7 @@ pub(super) fn panel(app: AppState, item_id: &str, data: &Value) -> AnyView {
     let mut rows = Vec::new();
     if automation.is_object() {
         let (tone, label) = match s_field(automation, &["state"]) {
+            "verifying" => ("info", "Checking publisher"),
             "matching" => ("info", "Checking local files"),
             "needs_channel" => ("warn", "Channel required"),
             "paused" => ("warn", "Paused"),
@@ -169,8 +170,14 @@ pub(super) fn panel(app: AppState, item_id: &str, data: &Value) -> AnyView {
             .filter(|id| valid_channel_id(id))
             .map(str::to_owned)
             .collect();
-        let found = discovered(data);
-        let heading = if found.is_some() {
+        let automatic = &automation["automatic_link"];
+        let auto_id = automatic["channel_id"]
+            .as_str()
+            .filter(|id| linked.is_empty() && valid_channel_id(id));
+        let found = auto_id.or_else(|| discovered(data));
+        let heading = if auto_id.is_some() {
+            "Official channel linked automatically".into()
+        } else if found.is_some() {
             "YouTube channel found automatically".into()
         } else if linked.is_empty() && is_tv(data) {
             "YouTube channel lookup".into()
@@ -184,13 +191,19 @@ pub(super) fn panel(app: AppState, item_id: &str, data: &Value) -> AnyView {
         } else {
             summary.push(dom::strong_t(heading));
         }
-        let hint = if is_tv(data) {
-            "Monarr looks up the official channel during YouTube searches. Your links take priority and make YouTube the source for this series. With automation enabled, Monarr checks local files first, then downloads missing and new monitored episodes from linked channels. Only link channels you’ve verified."
+        let hint = if auto_id.is_some() {
+            "Monarr checks the publisher and audio language before importing a missing episode. A manual link overrides this selection."
+        } else if is_tv(data) {
+            "Automatic linking requires a confirmed publisher and language. A manual link makes YouTube the source for this series. Only link channels you’ve verified."
         } else {
             "Only link channels confirmed by the creator. Monarr limits YouTube searches and downloads for this title to linked channels."
         };
         rows.push(dom::p_t("field-hint", hint.into()));
-        let details = &data["discovered_youtube_channel_details"];
+        let details = if auto_id.is_some() {
+            automatic
+        } else {
+            &data["discovered_youtube_channel_details"]
+        };
         if found.is_some() && details["channel_id"].as_str() == found {
             let title = s_field(details, &["title"]);
             let facts = facts(details);

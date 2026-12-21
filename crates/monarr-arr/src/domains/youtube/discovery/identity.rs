@@ -19,7 +19,7 @@ pub(in crate::domains::youtube) fn split_locale(title: &str) -> (&str, Option<St
     (title, None)
 }
 
-fn series_ids(item: &CatalogItem, ids: &[ExternalIdRef]) -> Result<Identity> {
+pub(super) fn series_ids(item: &CatalogItem, ids: &[ExternalIdRef]) -> Result<Identity> {
     let mut keys = Identity::new();
     let raw = item.external_id.as_deref().unwrap_or("").trim();
     for (scheme, property) in [

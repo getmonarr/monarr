@@ -606,7 +606,8 @@ impl MediaManager {
         item: &CatalogItem,
         completed_item: Option<&str>,
     ) -> Result<Option<HashSet<String>>> {
-        if !Self::youtube_series(item)
+        if item.kind != MediaKind::Tv
+            || (!Self::youtube_series(item) && !self.media_cfg().youtube_tv_auto_link)
             || (self.is_stream_deferred() && completed_item != Some(item.id.as_str()))
             || !self.failed_search_root_available(item).await
         {

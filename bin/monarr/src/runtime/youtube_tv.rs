@@ -2,7 +2,7 @@
 //! only an aired catalog episode can dispatch a video, never an arbitrary upload.
 use super::*;
 use chrono::{DateTime, Utc};
-use monarr_arr::domains::youtube::{official_channels, validate_wanted_youtube_url};
+use monarr_arr::domains::youtube::{official_channels, validate_wanted_youtube_url, AutomaticLink};
 use monarr_core::{CatalogNode, CatalogNodeKind, NodeStatus, ProvenanceView};
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
@@ -36,7 +36,8 @@ fn enabled(cfg: &monarr_core::config::MediaConfig, item: &CatalogItem) -> bool {
     cfg.tv_automation_enabled
         && !cfg.tv_automation_dry_run
         && cfg.youtube_tv_auto_download
-        && MediaManager::youtube_series(item)
+        && item.kind == MediaKind::Tv
+        && (MediaManager::youtube_series(item) || cfg.youtube_tv_auto_link)
         && item.monitored
         && !matches!(item.status.as_str(), "unmonitored" | "retired")
         && (cfg.tv_canary_item_ids.iter().all(|id| id.trim().is_empty())
@@ -425,16 +426,25 @@ impl MonarrRuntime {
         let linked = val["official_youtube_channels"]
             .as_array()
             .is_some_and(|a| !a.is_empty());
+        let auto = if !linked && cfg.youtube_tv_auto_link {
+            self.youtube.automatic_link(item).await?
+        } else {
+            None
+        };
         let active = enabled(&cfg, item)
-            && linked
+            && (linked || auto.is_some())
             && self.gate(ModuleId::MediaFeeds).is_ok()
             && self.gate(ModuleId::MediaTv).is_ok();
         let mut summary = if !item.monitored
             || matches!(item.status.as_str(), "retired" | "unmonitored")
         {
             json!({"state":"paused","message":"This series is unmonitored. No episodes will be downloaded."})
-        } else if !linked {
-            json!({"state":"needs_channel","message":"Link an official channel to enable automatic downloads. Interactive searches can discover a channel."})
+        } else if !linked && auto.is_none() && enabled(&cfg, item) && cfg.youtube_tv_auto_link {
+            self.db.get_kv(&format!("{STATE}{}", item.id)).await?
+                .filter(|state| state["state"] == "needs_channel" || state["state"] == "verifying")
+                .unwrap_or_else(||json!({"state":"verifying","message":"Waiting for an official publisher and language check."}))
+        } else if !linked && auto.is_none() && !cfg.youtube_tv_auto_link {
+            json!({"state":"needs_channel","message":"Link an official channel or enable automatic channel linking for monitored TV."})
         } else if !cfg.tv_automation_enabled
             || cfg.tv_automation_dry_run
             || self.gate(ModuleId::MediaFeeds).is_err()
@@ -471,12 +481,17 @@ impl MonarrRuntime {
                     json!({"state":"waiting","message":message,"retry_at":retry_at})
                 }
             } else {
-                prior.filter(|s|s["at"].as_i64().is_some_and(|t|now.timestamp()-t < 3600))
+                prior.filter(|s|s["state"] != "needs_channel" && s["state"] != "verifying"
+                    && s["at"].as_i64().is_some_and(|t|now.timestamp()-t < 3600))
                     .unwrap_or_else(||json!({"state":"waiting","message":"Queued for an official channel check."}))
             }
         };
+        if let Some(link) = auto {
+            summary["automatic_link"] = json!(link);
+        }
         summary["matching_pending"] = json!(pending);
         summary["downloads_enabled"] = json!(active);
+        summary["supplemental"] = json!(!MediaManager::youtube_series(item));
         summary["matched"] = json!(matched);
         summary["unmatched_files"] = json!(unlinked);
         Ok(summary)
@@ -526,6 +541,7 @@ impl MonarrRuntime {
     // provider call, rotate shows fairly, then attempt at most one episode.
     pub(super) async fn run_youtube_tv(self: Arc<Self>) {
         let mut last = String::new();
+        let mut last_discovery = String::new();
         let mut checked_identities = None;
         loop {
             let seconds = if self.media.youtube_matching_pending().await {
@@ -566,7 +582,10 @@ impl MonarrRuntime {
                 }
                 checked_identities = Some(std::time::Instant::now());
             }
-            if let Err(e) = self.youtube_tv_tick(&mut last, scoped.as_ref()).await {
+            if let Err(e) = self
+                .youtube_tv_tick(&mut last, &mut last_discovery, scoped.as_ref())
+                .await
+            {
                 warn!(error = %e, "YouTube TV reconciliation deferred");
             }
         }
@@ -575,6 +594,7 @@ impl MonarrRuntime {
     async fn youtube_tv_tick(
         &self,
         last: &mut String,
+        last_discovery: &mut String,
         scoped: Option<&CompletedRequest>,
     ) -> Result<()> {
         let cfg = self.media.media_cfg();
@@ -616,12 +636,66 @@ impl MonarrRuntime {
         let only = scoped.map(|r| r.node.as_str());
         shows.retain(|i| enabled(&cfg, i));
         shows.sort_by(|a, b| a.id.cmp(&b.id));
-        let offset = shows.partition_point(|i| i.id.as_str() <= last.as_str());
-        shows.rotate_left(offset);
         let now = Utc::now();
         let cooling = self.youtube_provider_hold(now).await?.is_some();
+        let mut automatic = HashSet::new();
+        if cfg.youtube_tv_auto_link && scoped.is_none() && !shows.is_empty() {
+            if let Err(e) = self
+                .youtube
+                .recover_automatic_episodes(
+                    |item| async move { self.media.lock_item_dispatch(&item).await },
+                    |item, node| async move { self.check_automatic_coverage(&item, &node).await },
+                )
+                .await
+            {
+                warn!(error=%e,"Automatic YouTube recovery deferred");
+            }
+            let schedule = self.youtube.automatic_link_schedule().await?;
+            automatic.extend(
+                schedule
+                    .iter()
+                    .filter(|(_, linked)| **linked)
+                    .map(|(id, _)| id.clone()),
+            );
+            // One new or expired association per tick. A directory failure
+            // must not stall shows with working manual links.
+            if !cooling {
+                // A failed lookup can expire before we finish a large library.
+                // Rotate independently of successful episode selections.
+                let offset = shows.partition_point(|i| i.id.as_str() <= last_discovery.as_str());
+                if let Some(item) = shows[offset..]
+                    .iter()
+                    .chain(&shows[..offset])
+                    .find(|item| !schedule.contains_key(&item.id))
+                {
+                    if self.core_cancel.is_cancelled() || self.media.is_stream_deferred() {
+                        return Ok(());
+                    }
+                    self.ensure_tv_mutations_allowed("youtube_tv_auto_link")
+                        .await?;
+                    last_discovery.clone_from(&item.id);
+                    match self.youtube.refresh_automatic_link(item).await {
+                        Ok(Some(_)) => {
+                            automatic.insert(item.id.clone());
+                        }
+                        Ok(None) | Err(MonarrError::Policy(_)) => {
+                            self.youtube_tv_state(&item.id,"needs_channel","Could not confirm a unique publisher and audio language. Check the series ID and language, or link a verified channel.").await?;
+                        }
+                        Err(MonarrError::Network(_)) => {
+                            self.youtube_tv_state(&item.id,"verifying","Channel verification is temporarily unavailable. Monarr will retry.").await?;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+        let offset = shows.partition_point(|i| i.id.as_str() <= last.as_str());
+        shows.rotate_left(offset);
         let mut refreshed = false;
         for item in shows {
+            if !automatic.contains(&item.id) && !MediaManager::youtube_series(&item) {
+                continue;
+            }
             if self.core_cancel.is_cancelled() {
                 break;
             }
@@ -635,9 +709,16 @@ impl MonarrRuntime {
                 .await?;
                 continue;
             };
-            if allowed.is_empty() {
-                continue;
-            }
+            let auto = if allowed.is_empty() && automatic.contains(&item.id) {
+                self.youtube.automatic_link(&item).await?
+            } else {
+                None
+            };
+            let allowed = match &auto {
+                Some(link) => vec![link.channel_id.clone()],
+                None if allowed.is_empty() => continue,
+                None => allowed,
+            };
             let nodes = self.db.list_catalog_nodes(&item.id).await?;
             let key = format!("{RETRY}{}", item.id);
             // A new channel invalidates negative searches, never the ownership
@@ -645,7 +726,10 @@ impl MonarrRuntime {
             let sources_key = format!("tv.youtube.channels.{}", item.id);
             let mut links = allowed.clone();
             links.sort_unstable();
-            let sources = json!(links);
+            let sources = match &auto {
+                Some(link) => json!({"automatic":link.channel_id,"language":link.language}),
+                None => json!(links),
+            };
             let previous = self.db.get_kv(&sources_key).await?;
             if previous.as_ref() != Some(&sources) {
                 if previous.is_some() {
@@ -740,7 +824,7 @@ impl MonarrRuntime {
                 "Searching official channels for a released episode.",
             )
             .await?;
-            match self.try_youtube_episode(&item,node,&allowed,scoped.is_some()).await {
+            match self.try_youtube_episode(&item,node,&allowed,auto.as_ref(),scoped.is_some()).await {
                 Ok(true) => self.youtube_tv_state(&item.id,"ready","Episode imported. Monitoring for missing and new episodes.").await?,
                 Ok(false) => self.youtube_tv_state(&item.id,"waiting","No unique official match for the last episode. Other episodes will still be checked.").await?,
                 Err(err) => {
@@ -796,21 +880,37 @@ impl MonarrRuntime {
         Ok(())
     }
 
+    async fn check_automatic_coverage(&self, item: &str, node: &str) -> Result<()> {
+        if !self.media.media_cfg().youtube_tv_auto_link || self.media.is_stream_deferred() {
+            return Err(MonarrError::Policy(
+                "Automatic YouTube linking is paused.".into(),
+            ));
+        }
+        self.check_youtube_episode_coverage(item, Some(node), true)
+            .await
+    }
+
     async fn try_youtube_episode(
         &self,
         item: &CatalogItem,
         node: &CatalogNode,
         allowed: &[String],
+        auto: Option<&AutomaticLink>,
         scoped: bool,
     ) -> Result<bool> {
-        if scoped && !self.completed_match(&item.id, &node.id) {
+        if scoped && (auto.is_some() || !self.completed_match(&item.id, &node.id)) {
             return Ok(false);
         }
-        let query = episode_query(&item.title, &node.title);
-        let results = self
-            .youtube
-            .search_youtube_candidates(item, &query, 10)
-            .await?;
+        let results = if let Some(link) = auto {
+            self.youtube
+                .search_automatic_episode(item, link, &node.title)
+                .await?
+        } else {
+            let query = episode_query(&item.title, &node.title);
+            self.youtube
+                .search_youtube_candidates(item, &query, 10)
+                .await?
+        };
         let mut found = None;
         let mut checked = HashSet::new();
         for r in results {
@@ -896,9 +996,21 @@ impl MonarrRuntime {
         )
         .await?;
         self.youtube
-            .grab_wanted_with_check(&item.id, Some(&node.id), &url, true, || {
-                self.check_youtube_episode_coverage(&item.id, Some(&node.id), true)
-            })
+            .grab_wanted_with_source_check(
+                &item.id,
+                Some(&node.id),
+                &url,
+                true,
+                auto.map(|a| (a.channel_id.as_str(), a.language.as_str())),
+                || async {
+                    if auto.is_some() {
+                        self.check_automatic_coverage(&item.id, &node.id).await
+                    } else {
+                        self.check_youtube_episode_coverage(&item.id, Some(&node.id), true)
+                            .await
+                    }
+                },
+            )
             .await?;
         Ok(true)
     }
@@ -1196,6 +1308,14 @@ mod tests {
         assert!(!enabled(&c, &item));
         item.monitored = true;
         item.metadata_json = json!({"network":"Some other broadcaster"});
+        assert!(!enabled(&c, &item));
+        c.youtube_tv_auto_link = true;
+        assert!(enabled(&c, &item));
+        assert!(!MediaManager::youtube_series(&item));
+        c.tv_canary_item_ids = vec!["another".into()];
+        assert!(!enabled(&c, &item));
+        c.tv_canary_item_ids.clear();
+        c.youtube_tv_auto_download = false;
         assert!(!enabled(&c, &item));
     }
 }

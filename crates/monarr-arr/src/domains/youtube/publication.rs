@@ -1,3 +1,4 @@
+use super::wanted::MonitoredSource;
 use chrono::Utc;
 use monarr_core::{ImportMode, MonarrError, Result};
 use monarr_db::rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -458,6 +459,8 @@ struct YouTubePublicationReceipt {
     retire: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     publication_receipt: Option<PublicationReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    monitored_source: Option<MonitoredSource>,
 }
 
 impl YouTubePublicationReceipt {
@@ -503,6 +506,7 @@ pub(crate) struct DurablePublication {
     video_id: String,
     owner: String,
     node_id: Option<String>,
+    monitored_source: Option<MonitoredSource>,
 }
 
 fn youtube_publication_key(dest: &Path) -> String {
@@ -599,8 +603,14 @@ async fn validate_pending_replay(
     dest: &Path,
     staging_dir: Option<&Path>,
     dest_root: &Path,
+    monitored_source: Option<&MonitoredSource>,
 ) -> Result<DurablePublication> {
     let (pending, receipt) = parse_receipt(raw)?;
+    if receipt.monitored_source.as_ref() != monitored_source {
+        return Err(MonarrError::Policy(
+            "The YouTube publication source changed.".into(),
+        ));
+    }
     if receipt.committed || receipt.retire {
         return Err(MonarrError::Policy(
             "youtube publication receipt already committed".into(),
@@ -700,6 +710,7 @@ async fn validate_pending_replay(
         video_id: receipt.video_id,
         owner: receipt.owner,
         node_id: receipt.node_id,
+        monitored_source: receipt.monitored_source,
     })
 }
 
@@ -716,6 +727,32 @@ pub(crate) async fn reserve_publication(
     dest: &Path,
     staging_dir: Option<&Path>,
     dest_root: &Path,
+) -> Result<DurablePublication> {
+    reserve_publication_with_source(
+        db,
+        video_id,
+        owner,
+        node_id,
+        src,
+        dest,
+        staging_dir,
+        dest_root,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn reserve_publication_with_source(
+    db: &Database,
+    video_id: &str,
+    owner: &str,
+    node_id: Option<&str>,
+    src: &Path,
+    dest: &Path,
+    staging_dir: Option<&Path>,
+    dest_root: &Path,
+    monitored_source: Option<&MonitoredSource>,
 ) -> Result<DurablePublication> {
     if video_id.trim().is_empty() {
         return Err(MonarrError::Config("youtube video_id is empty".into()));
@@ -757,6 +794,7 @@ pub(crate) async fn reserve_publication(
             dest,
             staging_dir,
             dest_root,
+            monitored_source,
         )
         .await;
     }
@@ -781,6 +819,7 @@ pub(crate) async fn reserve_publication(
         committed: false,
         retire: false,
         publication_receipt: Some(storage_receipt),
+        monitored_source: monitored_source.cloned(),
     };
     let pending = serde_json::to_value(&receipt)
         .map_err(|e| MonarrError::Internal(format!("serialize youtube receipt failed: {e}")))?;
@@ -832,6 +871,7 @@ pub(crate) async fn reserve_publication(
             dest,
             staging_dir,
             dest_root,
+            monitored_source,
         )
         .await;
     }
@@ -847,6 +887,7 @@ pub(crate) async fn reserve_publication(
         video_id: video_id.to_owned(),
         owner: owner.to_owned(),
         node_id: node_id.map(str::to_owned),
+        monitored_source: monitored_source.cloned(),
     })
 }
 
@@ -860,6 +901,7 @@ impl DurablePublication {
             || receipt.video_id != self.video_id
             || receipt.owner != self.owner
             || receipt.node_id != self.node_id
+            || receipt.monitored_source != self.monitored_source
             || receipt.video != self.prepared
         {
             return Err(MonarrError::Policy(
@@ -1081,6 +1123,7 @@ pub(crate) enum Recovery {
     Pending {
         source: PathBuf,
         destination: PathBuf,
+        monitored_source: Option<MonitoredSource>,
     },
     Committed {
         file_id: String,
@@ -1271,11 +1314,13 @@ pub(crate) async fn recover_staging(
             &matched.receipt.video.destination,
             Some(staging_dir),
             dest_root,
+            matched.receipt.monitored_source.as_ref(),
         )
         .await?;
         return Ok(Recovery::Pending {
             source: pub_handle.prepared.source,
             destination: pub_handle.prepared.destination,
+            monitored_source: pub_handle.monitored_source,
         });
     }
 
@@ -1322,6 +1367,7 @@ pub(crate) async fn recover_staging(
         video_id: matched.receipt.video_id,
         owner: matched.receipt.owner,
         node_id: matched.receipt.node_id,
+        monitored_source: matched.receipt.monitored_source,
     };
     pub_handle.finish().await?;
 
@@ -1575,7 +1621,11 @@ mod tests {
             Recovery::Fresh
         );
 
-        let pub1 = reserve_publication(
+        let pin = MonitoredSource::Automatic {
+            channel_id: "UCAAAAAAAAAAAAAAAAAAAAAA".into(),
+            language: "es".into(),
+        };
+        let pub1 = reserve_publication_with_source(
             &db,
             "vid-1",
             "cat-1",
@@ -1584,6 +1634,7 @@ mod tests {
             &dest,
             Some(&staging_dir),
             &dest_root,
+            Some(&pin),
         )
         .await?;
         assert!(has_pending_staging(&db, &staging_dir).await?);
@@ -1606,17 +1657,34 @@ mod tests {
             Recovery::Pending {
                 source: src.clone(),
                 destination: dest.clone(),
+                monitored_source: Some(pin.clone()),
             }
         );
 
         let Recovery::Pending {
             source,
             destination,
+            monitored_source,
         } = recovered
         else {
             unreachable!();
         };
-        let pub2 = reserve_publication(
+        // A manual retry cannot silently strip the recorded audio requirement.
+        assert!(matches!(
+            reserve_publication(
+                &db,
+                "vid-1",
+                "cat-1",
+                Some("node-1"),
+                &source,
+                &destination,
+                Some(&staging_dir),
+                &dest_root,
+            )
+            .await,
+            Err(MonarrError::Policy(_))
+        ));
+        let pub2 = reserve_publication_with_source(
             &db,
             "vid-1",
             "cat-1",
@@ -1625,6 +1693,7 @@ mod tests {
             &destination,
             Some(&staging_dir),
             &dest_root,
+            monitored_source.as_ref(),
         )
         .await?;
         assert_eq!(pub2.key, pub1.key);
@@ -1645,6 +1714,7 @@ mod tests {
             Recovery::Pending {
                 source: src,
                 destination: dest,
+                monitored_source: Some(pin.clone()),
             }
         );
         Ok(())

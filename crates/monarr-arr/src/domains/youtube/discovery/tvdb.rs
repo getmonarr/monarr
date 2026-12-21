@@ -23,7 +23,16 @@ enum Reference<'a> {
     Handle(&'a str),
 }
 
-fn reference<'a>(html: &'a str, tvdb_id: &str) -> Option<Reference<'a>> {
+#[derive(Default, Debug)]
+pub(super) struct Sites {
+    pub channel_id: Option<String>,
+    pub facebook: Option<String>,
+    pub website: Option<String>,
+    pub imdb: Option<String>,
+    pub tmdb: Option<String>,
+}
+
+fn parse<'a>(html: &'a str, tvdb_id: &str) -> Option<(Sites, Option<Reference<'a>>)> {
     // Accept only the known structured list. A template change should
     // produce no match rather than widening the scope of the search.
     let marker = r#"<div class="block" id="series_basic_info">"#;
@@ -49,12 +58,18 @@ fn reference<'a>(html: &'a str, tvdb_id: &str) -> Option<Reference<'a>> {
     {
         return None;
     }
-    let mut href = None;
+    let mut links = Sites::default();
+    let mut youtube = None;
+    let mut seen_sites = false;
     for item in rows {
         let body = item.trim().strip_prefix(row)?.trim();
         let Some(sites) = body.strip_prefix("<strong>On Other Sites</strong>") else {
             continue;
         };
+        if seen_sites {
+            return None;
+        }
+        seen_sites = true;
         for entry in sites.trim().strip_suffix("</span>")?.split("</span>") {
             let (url, name) = entry
                 .trim()
@@ -64,12 +79,29 @@ fn reference<'a>(html: &'a str, tvdb_id: &str) -> Option<Reference<'a>> {
             if url.contains(['"', '<', '>']) || name.contains(['<', '>']) {
                 return None;
             }
-            if name.eq_ignore_ascii_case("youtube") && href.replace(url).is_some() {
+            let slot = match name.to_ascii_lowercase().as_str() {
+                "youtube" => {
+                    if youtube.replace(reference(url)?).is_some() {
+                        return None;
+                    }
+                    continue;
+                }
+                "facebook" => &mut links.facebook,
+                "official website" => &mut links.website,
+                "imdb" => &mut links.imdb,
+                "themoviedb.com" => &mut links.tmdb,
+                _ => continue,
+            };
+            if url.len() > 2048 || slot.replace(url.to_owned()).is_some() {
                 return None;
             }
         }
     }
-    let path = href?.strip_prefix("https://www.youtube.com/")?;
+    Some((links, youtube))
+}
+
+fn reference(href: &str) -> Option<Reference<'_>> {
+    let path = href.strip_prefix("https://www.youtube.com/")?;
     if let Some(id) = path.strip_prefix("channel/") {
         return is_valid_channel_id(id).then_some(Reference::Channel(id));
     }
@@ -83,13 +115,24 @@ fn reference<'a>(html: &'a str, tvdb_id: &str) -> Option<Reference<'a>> {
 }
 
 pub(super) async fn channel(engine: &YouTubeEngine, tvdb_id: &str) -> Result<Option<String>> {
+    Ok(sites(engine, tvdb_id).await?.and_then(|s| s.channel_id))
+}
+
+pub(super) async fn sites(engine: &YouTubeEngine, tvdb_id: &str) -> Result<Option<Sites>> {
     if !(1..=10).contains(&tvdb_id.len())
         || tvdb_id.starts_with('0')
         || !tvdb_id.bytes().all(|c| c.is_ascii_digit())
     {
         return Ok(None);
     }
-    let get = |url: String| engine.http.get(url).timeout(Duration::from_secs(3)).send();
+    let get = |url: String| {
+        #[cfg(test)]
+        let url = match &engine.test_api_base {
+            Some(base) => url.replacen(ORIGIN, base, 1),
+            None => url,
+        };
+        engine.http.get(url).timeout(Duration::from_secs(3)).send()
+    };
     let unavailable = |_| MonarrError::Network("TheTVDB series lookup failed".into());
     let mut response = get(format!("{ORIGIN}/dereferrer/series/{tvdb_id}"))
         .await
@@ -115,22 +158,35 @@ pub(super) async fn channel(engine: &YouTubeEngine, tvdb_id: &str) -> Result<Opt
         )));
     }
     let bytes = monarr_kernel::http::read_bounded_bytes(response, MAX_HTML_BODY_BYTES).await?;
-    match std::str::from_utf8(&bytes)
+    let Some((mut links, youtube)) = std::str::from_utf8(&bytes)
         .ok()
-        .and_then(|html| reference(html, tvdb_id))
-    {
-        Some(Reference::Channel(id)) => Ok(Some(id.to_owned())),
+        .and_then(|html| parse(html, tvdb_id))
+    else {
+        return Ok(None);
+    };
+    links.channel_id = match youtube {
+        Some(Reference::Channel(id)) => Some(id.to_owned()),
         Some(Reference::Handle(name)) => {
             let url = format!("https://www.youtube.com/@{name}");
-            Ok(
-                youtube_native_extractor::resolve_channel_innertube(&engine.http, &url)
-                    .await?
-                    .map(|(id, _)| id)
-                    .filter(|id| is_valid_channel_id(id)),
+            let Some((id, _)) = tokio::time::timeout(
+                Duration::from_secs(3),
+                youtube_native_extractor::resolve_channel_innertube_at(
+                    &engine.http,
+                    &url,
+                    engine.discovery_test_base(),
+                ),
             )
+            .await
+            .map_err(|_| MonarrError::Network("YouTube handle lookup timed out".into()))??
+            .filter(|(id, _)| is_valid_channel_id(id)) else {
+                // Never downgrade an unresolvable direct link to a social match.
+                return Ok(None);
+            };
+            Some(id)
         }
-        None => Ok(None),
-    }
+        None => None,
+    };
+    Ok(Some(links))
 }
 
 #[cfg(test)]
@@ -156,6 +212,9 @@ mod tests {
 
     #[test]
     fn requires_a_single_structured_channel_for_the_requested_series() {
+        fn reference<'a>(html: &'a str, id: &str) -> Option<Reference<'a>> {
+            parse(html, id)?.1
+        }
         let page = r#"<div class="block" id="series_basic_info"><ul class="list-group">
             <li class="list-group-item clearfix"><strong>TheTVDB.com Series ID</strong>
             <span>123</span></li>
@@ -166,6 +225,19 @@ mod tests {
             <span><a href="https://www.youtube.com/c/@example">Youtube</a></span></li>
             </ul></div>"#;
         assert_eq!(reference(page, "123"), Some(Reference::Handle("example")));
+        let social = page.replace(
+            "https://www.youtube.com/c/@example\">Youtube",
+            "https://www.facebook.com/Show\">Facebook",
+        );
+        let (sites, direct) = parse(&social, "123").unwrap();
+        assert!(direct.is_none());
+        assert_eq!(
+            sites.facebook.as_deref(),
+            Some("https://www.facebook.com/Show")
+        );
+        assert_eq!(sites.website.as_deref(), Some("https://example.org/"));
+        assert!(parse(&social.replace("Official Website", "Facebook"), "123").is_none());
+        assert!(parse(&page.replace("c/@example", "channel/UCbad"), "123").is_none());
         let id = "UC1234567890abcdefghi-_J";
         assert_eq!(
             reference(&page.replace("c/@example", &format!("channel/{id}")), "123"),

@@ -6,20 +6,174 @@
 use super::*;
 use monarr_core::CatalogNodeKind;
 
-pub(super) fn russian_edition(item: &CatalogItem) -> bool {
-    item.kind == MediaKind::Tv
-        && discovery::identity::split_locale(&item.title).1.as_deref() == Some("ru")
+// ISO 639-1 with the ISO 639-2 bibliographic and terminologic tags used in
+// media containers. Same offline code pairs as monarr-postprocess's subtitle
+// catalog. The feeds-only build does not depend on that crate.
+const LANGUAGE_CODES: &str = "
+aa:aar ab:abk ae:ave af:afr ak:aka am:amh an:arg ar:ara as:asm av:ava ay:aym az:aze ba:bak
+be:bel bg:bul bi:bis bm:bam bn:ben bo:tib:bod br:bre bs:bos ca:cat ce:che ch:cha co:cos
+cr:cre cs:cze:ces cu:chu cv:chv cy:wel:cym da:dan de:ger:deu dv:div dz:dzo ee:ewe el:gre:ell
+en:eng eo:epo es:spa et:est eu:baq:eus fa:per:fas ff:ful fi:fin fj:fij fo:fao fr:fre:fra
+fy:fry ga:gle gd:gla gl:glg gn:grn gu:guj gv:glv ha:hau he:heb hi:hin ho:hmo hr:hrv ht:hat
+hu:hun hy:arm:hye hz:her ia:ina id:ind ie:ile ig:ibo ii:iii ik:ipk io:ido is:ice:isl it:ita
+iu:iku ja:jpn jv:jav ka:geo:kat kg:kon ki:kik kj:kua kk:kaz kl:kal km:khm kn:kan ko:kor
+kr:kau ks:kas ku:kur kv:kom kw:cor ky:kir la:lat lb:ltz lg:lug li:lim ln:lin lo:lao lt:lit
+lu:lub lv:lav mg:mlg mh:mah mi:mao:mri mk:mac:mkd ml:mal mn:mon mr:mar ms:may:msa mt:mlt
+my:bur:mya na:nau nb:nob nd:nde ne:nep ng:ndo nl:dut:nld nn:nno no:nor nr:nbl nv:nav ny:nya
+oc:oci oj:oji om:orm or:ori os:oss pa:pan pi:pli pl:pol ps:pus pt:por qu:que rm:roh rn:run
+ro:rum:ron ru:rus rw:kin sa:san sc:srd sd:snd se:sme sg:sag si:sin sk:slo:slk sl:slv sm:smo
+sn:sna so:som sq:alb:sqi sr:srp ss:ssw st:sot su:sun sv:swe sw:swa ta:tam te:tel tg:tgk
+th:tha ti:tir tk:tuk tl:tgl tn:tsn to:ton tr:tur ts:tso tt:tat tw:twi ty:tah ug:uig uk:ukr
+ur:urd uz:uzb ve:ven vi:vie vo:vol wa:wln wo:wol xh:xho yi:yid yo:yor za:zha zh:chi:zho
+zu:zul
+";
+
+fn audio_codes(code: &str) -> Option<&'static str> {
+    LANGUAGE_CODES.split_ascii_whitespace().find(|entry| {
+        entry
+            .split(':')
+            .any(|alias| alias.eq_ignore_ascii_case(code))
+    })
+}
+
+pub(super) fn normalize_audio_language(code: &str) -> Option<&'static str> {
+    audio_codes(code)?.split(':').next()
+}
+
+pub(super) fn supported_audio_language(code: &str) -> bool {
+    normalize_audio_language(code) == Some(code)
+}
+
+// Keep yt-dlp selectors and ffprobe checks on the same exact language tags.
+// Never treat a partial match, metadata from a subtitle, or "und" as proof.
+fn audio_tags(code: &str) -> impl Iterator<Item = &'static str> {
+    let locales: &[&str] = match code {
+        "ru" => &["ru-RU"],
+        "en" => &["en-US", "en-GB", "en-CA", "en-AU", "en-IN"],
+        "es" => &["es-ES", "es-419", "es-MX", "es-US"],
+        "pt" => &["pt-BR", "pt-PT"],
+        "fr" => &["fr-FR", "fr-CA"],
+        "de" => &["de-DE", "de-AT", "de-CH"],
+        "zh" => &["zh-CN", "zh-TW", "zh-Hans", "zh-Hant"],
+        "ar" => &["ar-SA", "ar-EG"],
+        "hi" => &["hi-IN"],
+        "it" => &["it-IT"],
+        "uk" => &["uk-UA"],
+        "ja" => &["ja-JP"],
+        "ko" => &["ko-KR"],
+        "nl" => &["nl-NL"],
+        "tr" => &["tr-TR"],
+        _ => &[],
+    };
+    audio_codes(code)
+        .into_iter()
+        .flat_map(|entry| entry.split(':'))
+        .chain(locales.iter().copied())
+}
+
+/// A scheduled grab is bound to its verified uploader and source of authority.
+/// Store this with pending media so restart cannot drop the audio requirement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum MonitoredSource {
+    Manual {
+        channel_id: String,
+    },
+    Automatic {
+        channel_id: String,
+        language: String,
+    },
+}
+
+impl MonitoredSource {
+    pub(super) fn channel_id(&self) -> &str {
+        match self {
+            Self::Manual { channel_id } | Self::Automatic { channel_id, .. } => channel_id,
+        }
+    }
+
+    pub(super) fn matches_request(&self, expected: Option<(&str, &str)>) -> bool {
+        match self {
+            Self::Manual { .. } => expected.is_none(),
+            Self::Automatic {
+                channel_id,
+                language,
+            } => expected == Some((channel_id.as_str(), language.as_str())),
+        }
+    }
+
+    pub(super) async fn recheck(&self, engine: &YouTubeEngine, item: &CatalogItem) -> Result<()> {
+        let changed = || {
+            MonarrError::Policy(
+                "The selected YouTube channel or audio language changed. Search again.".into(),
+            )
+        };
+        let current = engine
+            .db
+            .get_catalog_item(&item.id)
+            .await?
+            .ok_or_else(changed)?;
+        if current.kind != MediaKind::Tv
+            || current.title != item.title
+            || current.root_path != item.root_path
+            || !is_valid_channel_id(self.channel_id())
+        {
+            return Err(changed());
+        }
+        let valid = match self {
+            Self::Manual { channel_id } => {
+                let ids = engine.db.list_external_ids(&current.id).await?;
+                official_channels(&current, &ids)?.contains(channel_id)
+            }
+            Self::Automatic {
+                channel_id,
+                language,
+            } => {
+                supported_audio_language(language)
+                    && engine.automatic_link(&current).await?.is_some_and(|link| {
+                        link.channel_id == *channel_id && link.language == *language
+                    })
+            }
+        };
+        if !valid {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn required_audio<'a>(
+    item: &CatalogItem,
+    source: Option<&'a MonitoredSource>,
+) -> Result<Option<&'a str>> {
+    let edition = discovery::identity::split_locale(&item.title).1;
+    if let Some(MonitoredSource::Automatic { language, .. }) = source {
+        if item.kind != MediaKind::Tv
+            || !supported_audio_language(language)
+            || edition.as_deref().is_some_and(|code| code != language)
+        {
+            return Err(MonarrError::Policy(
+                "Invalid YouTube edition language.".into(),
+            ));
+        }
+        return Ok(Some(language));
+    }
+    // Explicit/manual links retain their existing audio policy.
+    Ok((item.kind == MediaKind::Tv && edition.as_deref() == Some("ru")).then_some("ru"))
 }
 
 /// Preserve the existing quality and codec filters. Each alternative
 /// must end in an audio-only stream or a muxed stream. An arbitrary
 /// custom expression could bind the language filter to the wrong track.
-pub(super) fn require_russian_audio(args: &mut Vec<String>) -> Result<()> {
+pub(super) fn require_audio(args: &mut Vec<String>, code: &str) -> Result<()> {
     let unsupported = || {
         MonarrError::Policy(
-            "Russian audio requires a supported video and audio format selector.".into(),
+            "Language selection requires a supported video and audio format selector.".into(),
         )
     };
+    if !supported_audio_language(code) {
+        return Err(unsupported());
+    }
     let index = args
         .iter()
         .position(|arg| arg == "-f")
@@ -35,9 +189,10 @@ pub(super) fn require_russian_audio(args: &mut Vec<String>) -> Result<()> {
         if !supported.is_match(branch) {
             return Err(unsupported());
         }
-        for lang in ["ru", "ru-RU", "rus", "ru-orig"] {
+        for lang in audio_tags(code) {
             choices.push(format!("{branch}[language={lang}]"));
         }
+        choices.push(format!("{branch}[language={code}-orig]"));
     }
     args[index] = choices.join("/");
     // Have yt-dlp carry the selected format metadata into the output.
@@ -46,7 +201,7 @@ pub(super) fn require_russian_audio(args: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
-fn russian_audio_only(probe: &Value) -> bool {
+fn matching_audio_only(probe: &Value, code: &str) -> bool {
     let Some(streams) = probe["streams"].as_array() else {
         return false;
     };
@@ -57,29 +212,31 @@ fn russian_audio_only(probe: &Value) -> bool {
         return false;
     };
     audio.next().is_none()
-        && track["tags"]["language"].as_str().is_some_and(|tag| {
-            ["ru", "ru-RU", "rus"]
-                .iter()
-                .any(|lang| tag.eq_ignore_ascii_case(lang))
-        })
+        && track["tags"]["language"]
+            .as_str()
+            .is_some_and(|tag| audio_tags(code).any(|lang| tag.eq_ignore_ascii_case(lang)))
         && streams.iter().any(|stream| {
             stream["codec_type"] == "video" && stream["disposition"]["attached_pic"] != 1
         })
 }
 
-pub(super) async fn verify_russian_audio(ffmpeg: &str, path: &Path) -> Result<()> {
+pub(super) async fn verify_audio(ffmpeg: &str, path: &Path, code: &str) -> Result<()> {
     let bin = Path::new(ffmpeg).with_file_name("ffprobe");
-    let unavailable = || MonarrError::Policy("Could not verify Russian audio with ffprobe.".into());
+    let unavailable =
+        || MonarrError::Policy(format!("Could not verify {code} audio with ffprobe."));
     let output = monarr_probe::ffprobe(&bin, path, monarr_probe::Profile::Metadata)
         .await
         .map_err(|_| unavailable())?;
     if !output.status.success() {
         return Err(unavailable());
     }
-    if !russian_audio_only(&serde_json::from_slice(&output.stdout).map_err(|_| unavailable())?) {
-        return Err(MonarrError::Policy(
-            "The selected episode must have video and exactly one Russian audio track.".into(),
-        ));
+    if !matching_audio_only(
+        &serde_json::from_slice(&output.stdout).map_err(|_| unavailable())?,
+        code,
+    ) {
+        return Err(MonarrError::Policy(format!(
+            "The selected episode must have video and exactly one {code} audio track."
+        )));
     }
     Ok(())
 }
@@ -397,7 +554,7 @@ mod tests {
             true,
         )
         .unwrap();
-        require_russian_audio(&mut args).unwrap();
+        require_audio(&mut args, "ru").unwrap();
         let selector = &args[args.iter().position(|a| a == "-f").unwrap() + 1];
         assert!(selector.contains("bestvideo[height<=720][vcodec^=avc1]+bestaudio"));
         assert!(selector.contains("[language=ru-RU]"));
@@ -409,7 +566,7 @@ mod tests {
                 .any(|lang| branch.ends_with(&format!("[language={lang}]")))));
         assert!(args.iter().any(|a| a == "--embed-metadata"));
         for custom in ["bv*+ba/b", "bestaudio/best", "137+140", "(bv+ba)/best"] {
-            assert!(require_russian_audio(&mut vec!["-f".into(), custom.into()]).is_err());
+            assert!(require_audio(&mut vec!["-f".into(), custom.into()], "ru").is_err());
         }
     }
 
@@ -417,20 +574,50 @@ mod tests {
     fn russian_audio_checks_the_output_audio_track_not_subtitles_or_cover_art() {
         let mut data = json!({"streams":[{"codec_type":"video"},
             {"codec_type":"audio"},{"codec_type":"subtitle","tags":{"language":"rus"}}]});
-        assert!(!russian_audio_only(&data));
+        assert!(!matching_audio_only(&data, "ru"));
         for tag in ["en", "eng", "und", "", "ru+en"] {
             data["streams"][1]["tags"]["language"] = json!(tag);
-            assert!(!russian_audio_only(&data));
+            assert!(!matching_audio_only(&data, "ru"));
         }
         for tag in ["ru", "ru-RU", "rus"] {
             data["streams"][1]["tags"]["language"] = json!(tag);
-            assert!(russian_audio_only(&data));
+            assert!(matching_audio_only(&data, "ru"));
         }
         data["streams"][0]["disposition"]["attached_pic"] = json!(1);
-        assert!(!russian_audio_only(&data));
+        assert!(!matching_audio_only(&data, "ru"));
         data["streams"][0]["disposition"]["attached_pic"] = json!(0);
         data["streams"][2] = json!({"codec_type":"audio","tags":{"language":"eng"}});
-        assert!(!russian_audio_only(&data));
+        assert!(!matching_audio_only(&data, "ru"));
+    }
+
+    #[test]
+    fn automatic_audio_requires_one_explicit_language_on_every_branch_and_in_media() {
+        for (language, tags) in [
+            ("es", ["es", "es-419", "spa"]),
+            ("de", ["de-DE", "ger", "deu"]),
+            ("fr", ["fr-CA", "fre", "fra"]),
+            ("pt", ["pt-PT", "pt-BR", "por"]),
+        ] {
+            assert!(supported_audio_language(language));
+            let mut args = vec!["-f".into(), "bv[height<=720]+ba/best".into()];
+            require_audio(&mut args, language).unwrap();
+            let selector = args.last().unwrap();
+            assert!(selector
+                .split('/')
+                .all(|branch| branch.contains("[language=")));
+            for tag in tags {
+                assert!(selector.contains(&format!("[language={tag}]")));
+                let probe = json!({"streams":[{"codec_type":"video"},
+                    {"codec_type":"audio","tags":{"language":tag}}]});
+                assert!(matching_audio_only(&probe, language));
+                assert!(!matching_audio_only(&probe, "en"));
+            }
+        }
+        assert_eq!(normalize_audio_language("FRA"), Some("fr"));
+        for invalid in ["", "zz", "und", "mul", "en/best", "en-US", "eng"] {
+            assert!(!supported_audio_language(invalid));
+            assert!(require_audio(&mut vec!["-f".into(), "best".into()], invalid).is_err());
+        }
     }
 
     #[test]
@@ -447,6 +634,105 @@ mod tests {
             youtube_helper_cause("unexpected private data"),
             "YouTube helper failed."
         );
+    }
+
+    #[tokio::test]
+    async fn automatic_receipt_waits_for_scheduler_and_reprobes_audio_on_recovery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Database::open_in_memory()?;
+        let now = Utc::now();
+        let item = CatalogItem {
+            id: "show".into(),
+            kind: MediaKind::Tv,
+            title: "Series (ES)".into(),
+            year: None,
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: dir.path().join("show"),
+            status: "wanted".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_catalog_item(&item).await?;
+        let episode = CatalogNode {
+            id: "episode".into(),
+            node_kind: CatalogNodeKind::Episode,
+            catalog_item_id: item.id.clone(),
+            parent_node_id: None,
+            index_number: Some(1),
+            secondary_index: Some(1),
+            title: "The first episode".into(),
+            monitored: true,
+            air_or_release_at: Some(now - ChronoDuration::days(1)),
+            status: NodeStatus::Missing,
+            cutoff_met: false,
+            domain_meta: json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_catalog_nodes_batch(&[episode]).await?;
+        let staging = item.root_path.join(".staging/wanted-verified001");
+        std::fs::create_dir_all(&staging)?;
+        let source = staging.join("verified001.mp4");
+        let destination = item.root_path.join("Season 01/episode.mp4");
+        std::fs::write(&source, b"unverified bytes")?;
+        let pin = MonitoredSource::Automatic {
+            channel_id: "UCAAAAAAAAAAAAAAAAAAAAAA".into(),
+            language: "es".into(),
+        };
+        publication::reserve_publication_with_source(
+            &db,
+            "verified001",
+            &item.id,
+            Some("episode"),
+            &source,
+            &destination,
+            Some(&staging),
+            &item.root_path,
+            Some(&pin),
+        )
+        .await?;
+        let probe = dir.path().join("ffprobe");
+        std::fs::write(
+            &probe,
+            r#"#!/bin/sh
+echo '{"streams":[{"codec_type":"video"},{"codec_type":"audio","tags":{"language":"eng"}}]}'
+"#,
+        )?;
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755))?;
+        let cfg = FeedsDomainConfig {
+            ffmpeg_bin: dir.path().join("ffmpeg").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let engine = YouTubeEngine::new(cfg, db.clone(), EventBus::default());
+        assert_eq!(engine.reconcile_pending_publications().await?, 0);
+        assert!(matches!(
+            engine.grab_wanted_video(&item.id, Some("episode"), "https://youtu.be/verified001").await,
+            Err(MonarrError::Policy(reason)) if reason.contains("different YouTube source")
+        ));
+        let dispatch = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let lock = |_: String| dispatch.clone().lock_owned();
+        let held = engine
+            .recover_automatic_episodes(lock, |_, _| async {
+                assert!(dispatch.try_lock().is_err());
+                Err(MonarrError::Policy("held".into()))
+            })
+            .await?;
+        assert_eq!(held, 0);
+        let err = engine
+            .recover_automatic_episodes(lock, |_, _| async { Ok(()) })
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("exactly one es audio track"),
+            "{err}"
+        );
+        assert!(!destination.exists());
+        assert!(source.exists());
+        assert!(publication::has_pending_staging(&db, &staging).await?);
+        Ok(())
     }
 
     #[tokio::test]
@@ -468,6 +754,16 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
+        let auto = MonitoredSource::Automatic {
+            channel_id: "UCAAAAAAAAAAAAAAAAAAAAAA".into(),
+            language: "es".into(),
+        };
+        assert_eq!(required_audio(&item, None).unwrap(), None);
+        assert_eq!(required_audio(&item, Some(&auto)).unwrap(), Some("es"));
+        let mut edition = item.clone();
+        edition.title.push_str(" (RU)");
+        assert_eq!(required_audio(&edition, None).unwrap(), Some("ru"));
+        assert!(required_audio(&edition, Some(&auto)).is_err());
         let mut episode = CatalogNode {
             id: "episode".into(),
             node_kind: CatalogNodeKind::Episode,
@@ -566,6 +862,10 @@ esac
         let engine = YouTubeEngine::new(cfg, db.clone(), EventBus::default())
             .with_test_endpoints(&base, &base);
         let grab = |url| engine.grab_monitored_episode("show", "episode", url);
+        // The presence of a manual link does not approve a scheduler pin.
+        assert!(auto.recheck(&engine, &item).await.is_err());
+        assert!(!auto.matches_request(None));
+        assert!(!auto.matches_request(Some((auto.channel_id(), "ru"))));
         let url = "https://youtu.be/verified001";
         let native = engine.episode_video_details("native00001").await.unwrap();
         assert_eq!(native.1, "Native");

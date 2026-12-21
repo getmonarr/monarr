@@ -8,6 +8,8 @@ use monarr_core::ExternalIdRef;
 use monarr_kernel::LruCache;
 use youtube_native_extractor::VerifiedChannel;
 
+pub(super) mod automatic;
+mod corroboration;
 pub(super) mod identity;
 mod tvdb;
 mod wikidata;
