@@ -310,7 +310,7 @@ impl MonarrRuntime {
         {
             json!({"state":"paused","message":"This series is unmonitored. No episodes will be downloaded."})
         } else if !linked {
-            json!({"state":"needs_channel","message":"Link an official channel to search for episodes. Existing files are matched first."})
+            json!({"state":"needs_channel","message":"Link an official channel to enable automatic downloads. Interactive searches can discover a channel."})
         } else if !cfg.tv_automation_enabled
             || cfg.tv_automation_dry_run
             || self.gate(ModuleId::MediaFeeds).is_err()

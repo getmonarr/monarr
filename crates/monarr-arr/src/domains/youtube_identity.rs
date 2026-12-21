@@ -24,20 +24,6 @@ pub fn official_channels(item: &CatalogItem, ids: &[ExternalIdRef]) -> Result<Ve
                 }
                 channels.push(ext.value.clone());
             }
-            // Ms Rachel – Songs for Littles. https://www.msrachel.com/ links
-            // directly to this channel ID. Require an unambiguous TVDB match.
-            if channels.is_empty() && item.kind == MediaKind::Tv {
-                let mut tvdb = ids.iter().filter(|id| id.scheme == ExternalIdScheme::Tvdb);
-                if tvdb.next().is_some_and(|id| id.value == "433067")
-                    && tvdb.next().is_none()
-                    && item
-                        .metadata_json
-                        .get("tvdb_id")
-                        .is_none_or(|v| v == 433067)
-                {
-                    channels.push("UCG2CL6EUjG8TVT1Tpl9nJdg".into());
-                }
-            }
         }
         MediaKind::ChannelFeed
             if item.metadata_json["source"] == "youtube"

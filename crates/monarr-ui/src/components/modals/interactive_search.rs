@@ -35,6 +35,7 @@ impl Search {
             (self.source.get_untracked(), self.query.get_untracked())
         };
         let mut payload = isearch_payload(query.trim(), self.node.get_value(), source == "youtube");
+        let uses_youtube = matches!(source.as_str(), "youtube" | "both");
         payload["source"] = json!(source);
         let token = self.requests.next();
         self.loading.set(true);
@@ -45,6 +46,17 @@ impl Search {
             Some(payload),
             Box::new(move |response| {
                 if self.requests.is_current(token) {
+                    // A lookup can populate the open title's channel even when no videos match.
+                    if uses_youtube
+                        && response.is_ok()
+                        && self.app.detail_target.with_untracked(|target| {
+                            target
+                                .as_ref()
+                                .is_some_and(|t| t.item_id == self.item.get_value())
+                        })
+                    {
+                        self.app.detail_target.notify();
+                    }
                     let data = response.unwrap_or_else(|e| json!({"failure":e.to_string()}));
                     self.report.set(Arc::new(data));
                     self.loading.set(false);
@@ -207,7 +219,7 @@ pub(super) fn modal(app: AppState) -> AnyView {
                     let rep = search.report.get();
                     if rep.is_null() {
                         let hint = match search.source.get().as_str() {
-                            "youtube" => "Search the official YouTube channels linked to this title.",
+                            "youtube" => "Search official YouTube channels. For TV shows, Monarr looks up the channel automatically unless you’ve linked one.",
                             "both" => "Search indexers and official YouTube channels. Indexer searches use your search allowance.",
                             _ => "Search eligible indexers using your quality and download rules. This uses your search allowance.",
                         };

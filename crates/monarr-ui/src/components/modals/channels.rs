@@ -68,13 +68,22 @@ fn link_form(app: AppState, item_id: &str, linked: Vec<String>) -> AnyView {
     vec![controls, hint].into_any()
 }
 
-pub(super) fn panel(
-    app: AppState,
-    item_id: &str,
-    channels: &Value,
-    automation: &Value,
-    is_series: bool,
-) -> AnyView {
+fn is_tv(data: &Value) -> bool {
+    video_kind(s_field(&data["item"], &["kind"])) == Some("tv")
+}
+
+pub(super) fn discovered(data: &Value) -> Option<&str> {
+    if !is_tv(data) || !data["official_youtube_channels"].as_array()?.is_empty() {
+        return None;
+    }
+    data["discovered_youtube_channel"]
+        .as_str()
+        .filter(|id| valid_channel_id(id))
+}
+
+pub(super) fn panel(app: AppState, item_id: &str, data: &Value) -> AnyView {
+    let channels = &data["official_youtube_channels"];
+    let automation = &data["youtube_automation"];
     if !channels.is_array() && !automation.is_object() {
         return dom::empty();
     }
@@ -119,7 +128,12 @@ pub(super) fn panel(
             .filter(|id| valid_channel_id(id))
             .map(str::to_owned)
             .collect();
-        let heading = if linked.is_empty() {
+        let found = discovered(data);
+        let heading = if found.is_some() {
+            "YouTube channel found automatically".into()
+        } else if linked.is_empty() && is_tv(data) {
+            "YouTube channel lookup".into()
+        } else if linked.is_empty() {
             "Link an official YouTube channel".into()
         } else {
             format!("Official YouTube channels ({})", linked.len())
@@ -129,17 +143,17 @@ pub(super) fn panel(
         } else {
             summary.push(dom::strong_t(heading));
         }
-        rows.push(dom::p_t("field-hint",
-            if is_series {
-            "Linking makes YouTube the source for this series. With automation enabled, Monarr checks local files first, then downloads missing and newly released monitored episodes only from linked channels. Use a channel confirmed by the creator."
+        let hint = if is_tv(data) {
+            "Monarr looks up the official channel during YouTube searches. Your links take priority and make YouTube the source for this series. With automation enabled, Monarr checks local files first, then downloads missing and new monitored episodes from linked channels. Only link channels you’ve verified."
         } else {
             "Only link channels confirmed by the creator. Monarr limits YouTube searches and downloads for this title to linked channels."
-        }.into()));
-        for id in &linked {
+        };
+        rows.push(dom::p_t("field-hint", hint.into()));
+        for id in found.into_iter().chain(linked.iter().map(String::as_str)) {
             rows.push(dom::el(
                 "flex wrap",
                 vec![
-                    dom::span_t("mono sensitive-text brk-word", id.clone()),
+                    dom::span_t("mono sensitive-text brk-word", id.to_owned()),
                     dom::ext_link(
                         "btn xs",
                         format!("https://www.youtube.com/channel/{id}"),
@@ -159,4 +173,20 @@ pub(super) fn panel(
         summary.into_any(),
         vec![dom::el("stack", rows)],
     )
+}
+
+#[test]
+fn discovery_only_applies_to_tv_without_a_manual_link() {
+    let id = "UC1234567890abcdefghi-_J";
+    let mut data = json!({
+        "item": {"kind": "tv"},
+        "official_youtube_channels": [],
+        "discovered_youtube_channel": id
+    });
+    assert_eq!(discovered(&data), Some(id));
+    data["official_youtube_channels"] = json!(["UC1234567890abcdefghi-_K"]);
+    assert_eq!(discovered(&data), None);
+    data["official_youtube_channels"] = json!([]);
+    data["item"]["kind"] = json!("movie");
+    assert_eq!(discovered(&data), None);
 }

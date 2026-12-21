@@ -1,3 +1,4 @@
+use super::discovery::Mode;
 use super::*;
 
 /// yt-dlp writes its cookie jar back on exit, including during metadata reads.
@@ -35,14 +36,29 @@ impl Drop for MetadataCookies {
 }
 
 impl YouTubeEngine {
-    async fn catalog_channels(&self, item: &CatalogItem) -> Result<Vec<String>> {
-        let channels = official_channels(item, &self.db.list_external_ids(&item.id).await?)?;
-        if channels.is_empty() {
-            return Err(MonarrError::Policy(
-                "No official YouTube channel is linked. Link a channel in the title overview before searching.".into(),
-            ));
+    async fn catalog_channels(
+        &self,
+        item: &CatalogItem,
+        mode: Mode,
+    ) -> Result<(Vec<String>, Option<String>)> {
+        let ids = self.db.list_external_ids(&item.id).await?;
+        let channels = official_channels(item, &ids)?;
+        if !channels.is_empty() {
+            return Ok((channels, None));
         }
-        Ok(channels)
+        if let Some(channel) = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.discover_series(item, &ids, mode),
+        )
+        .await
+        .map_err(|_| {
+            MonarrError::Network("Channel discovery timed out. Try again later.".into())
+        })?? {
+            return Ok((vec![channel.id], Some(channel.name)));
+        }
+        Err(MonarrError::Policy(
+            "No official YouTube channel could be confirmed. You can link one in the title overview.".into(),
+        ))
     }
 
     pub async fn search_youtube_candidates(
@@ -51,8 +67,24 @@ impl YouTubeEngine {
         query: &str,
         limit: usize,
     ) -> Result<Vec<Value>> {
-        let allowed = self.catalog_channels(item).await?;
-        youtube_native_extractor::search_videos_innertube(&self.http, query, limit, &allowed).await
+        let (allowed, publisher) = self.catalog_channels(item, Mode::Search).await?;
+        // The English directory name of a dubbed edition rarely produces
+        // results on the localized channel. Keep any episode/search suffix.
+        let localized = publisher
+            .filter(|_| discovery::identity::split_locale(&item.title).1.is_some())
+            .and_then(|title| {
+                query
+                    .strip_prefix(&item.title)
+                    .map(|rest| format!("{title}{rest}"))
+            });
+        youtube_native_extractor::search_videos_innertube_at(
+            &self.http,
+            localized.as_deref().unwrap_or(query),
+            limit,
+            &allowed,
+            self.discovery_test_base(),
+        )
+        .await
     }
 
     /// True when the native player identified the uploader. When it was
@@ -62,13 +94,26 @@ impl YouTubeEngine {
         item: &CatalogItem,
         video_id: &str,
     ) -> Result<bool> {
-        let allowed = self.catalog_channels(item).await?;
+        let (allowed, _) = self.catalog_channels(item, Mode::Recheck).await?;
         let (owner, native) = match self.native_episode_details(video_id).await {
             Ok(details) => (details.0, true),
             Err(MonarrError::Network(_)) => (self.helper_episode_details(video_id).await?.0, false),
             Err(e) => return Err(e),
         };
-        if !allowed.contains(&owner) || !self.catalog_channels(item).await?.contains(&owner) {
+        // Re-read links and catalog identity after player/helper latency. Only
+        // accept the publisher freshly verified above for the same identity.
+        let current = self
+            .db
+            .get_catalog_item(&item.id)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound("Title not found".into()))?;
+        if !allowed.contains(&owner)
+            || !self
+                .catalog_channels(&current, Mode::Cached)
+                .await?
+                .0
+                .contains(&owner)
+        {
             return Err(MonarrError::Policy(
                 "This video is not from an official YouTube channel for this title.".into(),
             ));
@@ -252,7 +297,7 @@ mod tests {
         let mut ids = vec![link(ExternalIdScheme::Tvdb, "433067")];
         item.metadata_json["tvdb_id"] = json!(433067);
         item.title = "Renamed series".into();
-        assert_eq!(official_channels(&item, &ids).unwrap(), [OFFICIAL]);
+        assert!(official_channels(&item, &ids).unwrap().is_empty());
         item.metadata_json["tvdb_id"] = json!(1234);
         assert!(official_channels(&item, &ids).unwrap().is_empty());
         item.metadata_json["tvdb_id"] = json!(433067);
@@ -273,6 +318,278 @@ mod tests {
         assert_eq!(official_channels(&item, &[]).unwrap(), [OFFICIAL]);
         item.metadata_json["source_kind"] = json!("playlist");
         assert!(official_channels(&item, &[]).unwrap().is_empty());
+    }
+
+    const EN: &str = "UCu59yAFE8fM0sVNTipR4edw";
+    const RU: &str = "UCRv76wLBC73jiP7LX4C3l8Q";
+    const ES: &str = "UCuSo4gcgxJRf4Bzu43wwVyg";
+    const CHANNELS: [(&str, &str, &str, &str); 3] = [
+        (RU, "Маша и Медведь", "ru", "Russian"),
+        (EN, "Masha and The Bear", "en", "English"),
+        (ES, "Masha y el Oso", "es", "Spanish"),
+    ];
+
+    async fn directory_fixture(
+        db: Database,
+    ) -> (YouTubeEngine, Arc<AtomicU64>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let count = Arc::new(AtomicU64::new(0));
+        let requests = count.clone();
+        let app = Router::new()
+            .route("/sparql", axum::routing::get(move |axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| async move {
+                requests.fetch_add(1, Ordering::Relaxed);
+                let query = &q["query"];
+                let mut rows: Vec<_> = CHANNELS.iter().map(|(id, name, lang, language)| json!({
+                    "item":{"value":"http://www.wikidata.org/entity/Q2667119"},
+                    "channel":{"value":id}, "name":{"value":name}, "label":{"value":"Masha and the Bear"},
+                    "lang":{"value":lang}, "languageName":{"value":language},
+                    "P4835":{"value":"136401"}, "P345":{"value":"tt1884856"}
+                })).collect();
+                if query.contains("mwapi:srsearch") {
+                    // A similarly named band should not supply videos.
+                    rows.push(json!({"item":{"value":"http://www.wikidata.org/entity/Q4286066"},
+                        "label":{"value":"Masha and the Bears"}, "name":{"value":"Other band"},
+                        "channel":{"value":OTHER}}));
+                } else if query.contains("VALUES") {
+                    assert!(query.contains("wdt:P4835 \"136401\""));
+                    assert!(!query.contains("Masha") && !query.contains("library"));
+                }
+                Json(json!({"results":{"bindings":rows}}))
+            }))
+            .route("/youtubei/v1/browse", post(|Json(req): Json<Value>| async move {
+                let id = &req["browseId"];
+                let name = CHANNELS.iter().find(|c| c.0 == id).map(|c| c.1).unwrap_or("Other");
+                Json(json!({
+                    "metadata":{"channelMetadataRenderer":{"externalId":id,"title":name}},
+                    "header":{"c4TabbedHeaderRenderer":{"channelId":id,"title":name,
+                    "badges":[{"metadataBadgeRenderer":{"style":"BADGE_STYLE_TYPE_VERIFIED"}}]}}
+                }))
+            }))
+            .route("/youtubei/v1/search", post(|Json(req): Json<Value>| async move {
+                if req.get("params").is_some() {
+                    return Json(json!({"contents":[
+                        {"channelRenderer":{"channelId":OTHER}},
+                        {"channelRenderer":{"channelId":EN}}
+                    ]}));
+                }
+                assert!(!req["query"].as_str().unwrap().contains("(RU)"));
+                Json(json!({"contents":[
+                    {"videoRenderer":{"videoId":"imitator001","channelId":OTHER}},
+                    {"videoRenderer":{"videoId":"russian0001","channelId":RU}},
+                    {"videoRenderer":{"videoId":"english0001","channelId":EN}}
+                ]}))
+            }))
+            .route("/youtubei/v1/player", post(|Json(req): Json<Value>| async move {
+                let owner = if req["videoId"] == "english0001" { EN } else { OTHER };
+                Json(json!({"videoDetails":{"videoId":req["videoId"],"channelId":owner,"author":"Masha"}}))
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let engine = YouTubeEngine::new(FeedsDomainConfig::default(), db, EventBus::default())
+            .with_test_endpoints(&base, &base);
+        (engine, count, server)
+    }
+
+    #[tokio::test]
+    async fn discover_on_search_separates_language_editions_and_rechecks_before_grab() {
+        let db = Database::open_in_memory().unwrap();
+        let (engine, count, server) = directory_fixture(db.clone()).await;
+        let mut item = series();
+        item.title = "Masha and the Bear".into();
+        item.root_path = PathBuf::from("/library").join(&item.title);
+        item.metadata_json = json!({"tvdb_id":136401,"imdb_id":"tt1884856"});
+        db.upsert_catalog_item(&item).await.unwrap();
+        assert_eq!(engine.cached_youtube_channel(&item, &[]).await, None);
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        let rows = engine
+            .search_youtube_candidates(&item, &item.title, 1)
+            .await
+            .unwrap();
+        assert_eq!(rows[0]["channel_id"], EN);
+        assert_eq!(
+            engine.cached_youtube_channel(&item, &[]).await.as_deref(),
+            Some(EN)
+        );
+        assert!(db.list_external_ids(&item.id).await.unwrap().is_empty());
+        assert!(db.get_youtube_channel(EN).await.unwrap().is_none());
+
+        let mut dubbed = item.clone();
+        dubbed.id = "dub".into();
+        dubbed.title.push_str(" (RU)");
+        dubbed.root_path = item.root_path.with_file_name(&dubbed.title);
+        dubbed.metadata_json = json!({});
+        db.upsert_catalog_item(&dubbed).await.unwrap();
+        let rows = engine
+            .search_youtube_candidates(&dubbed, &dubbed.title, 1)
+            .await
+            .unwrap();
+        assert_eq!(rows[0]["channel_id"], RU);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        dubbed.root_path = PathBuf::from("/elsewhere").join(&dubbed.title);
+        assert!(engine
+            .search_youtube_candidates(&dubbed, &dubbed.title, 1)
+            .await
+            .is_err());
+        assert!(engine
+            .verify_catalog_video(&item, "imitator001")
+            .await
+            .is_err());
+        engine
+            .verify_catalog_video(&item, "english0001")
+            .await
+            .unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+
+        item.metadata_json["imdb_id"] = json!("tt1111111");
+        assert_eq!(engine.cached_youtube_channel(&item, &[]).await, None);
+        assert!(matches!(
+            engine
+                .search_youtube_candidates(&item, &item.title, 1)
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+        item.external_id = Some("tvdb:123".into());
+        assert!(matches!(
+            engine
+                .search_youtube_candidates(&item, &item.title, 1)
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+        db.upsert_external_id(&link(ExternalIdScheme::YouTubeChannel, OTHER))
+            .await
+            .unwrap();
+        let rows = engine
+            .search_youtube_candidates(&item, &item.title, 1)
+            .await
+            .unwrap();
+        assert_eq!(rows[0]["channel_id"], OTHER);
+        assert_eq!(count.load(Ordering::Relaxed), 4);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unified_search_uses_only_confirmed_links_and_localized_channel_ids() {
+        let db = Database::open_in_memory().unwrap();
+        let (engine, count, server) = directory_fixture(db.clone()).await;
+        let search = |q| engine.search_channels_for_unified(q, 8, false, None);
+        for unknown in [
+            "Unknown Show",
+            "The Bear",
+            "the",
+            "Masha and the Bear shorts",
+            "!!!",
+            "PL000000000000",
+            "https://example.org/channel/UCu59yAFE8fM0sVNTipR4edw",
+        ] {
+            assert!(search(unknown).await.unwrap().is_empty());
+        }
+        let rows = engine
+            .search_channels_for_unified("MASHA & the Bear", 1, false, Some("es"))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["channel_id"], "UCuSo4gcgxJRf4Bzu43wwVyg");
+        assert!(rows[0]["subtitle"].as_str().unwrap().contains("Spanish"));
+        let russian = engine
+            .search_channels_for_unified("Маша и Медведь", 8, false, Some("en"))
+            .await
+            .unwrap();
+        assert_eq!(russian.len(), 3);
+        assert_eq!(russian[0]["channel_id"], RU);
+        for (query, id) in [
+            ("Masha and the Bear (EN)", EN),
+            ("Masha and the Bear (RU)", RU),
+            ("masha and the bear (ru)", RU),
+        ] {
+            let rows = search(query).await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["channel_id"], id);
+            assert_eq!(engine.confirm_feed(query, id).await.unwrap().channel_id, id);
+        }
+        assert!(engine
+            .confirm_feed("Masha and the Bear (RU)", EN)
+            .await
+            .is_err());
+        assert!(search("Masha and the Bear (DE)").await.unwrap().is_empty());
+        // Even when official editions alone would fill the entire page.
+        let all = engine
+            .search_channels_for_unified("Masha and the Bear", 2, true, None)
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0]["channel_id"], OTHER);
+        assert_ne!(all[0]["official"], true);
+        assert_eq!(all[1]["channel_id"], EN);
+        assert_eq!(all[1]["official"], true);
+        assert_eq!(search("Masha y el Oso").await.unwrap().len(), 3);
+        assert_eq!(
+            search("https://www.youtube.com/channel/UCu59yAFE8fM0sVNTipR4edw")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let before = count.load(Ordering::Relaxed);
+        assert_eq!(
+            engine
+                .confirm_feed("Masha and the Bear", RU)
+                .await
+                .unwrap()
+                .channel_id,
+            RU
+        );
+        assert_eq!(count.load(Ordering::Relaxed), before + 1);
+        assert!(engine
+            .confirm_feed("Masha and the Bear", OTHER)
+            .await
+            .is_err());
+        let broad = engine
+            .search_channels_for_unified(OTHER, 8, true, None)
+            .await
+            .unwrap();
+        assert_eq!(broad[0]["channel_id"], OTHER);
+        assert_eq!(broad[0]["official"], false);
+        let mut item = series();
+        item.title = "Test Series".into();
+        db.upsert_catalog_item(&item).await.unwrap();
+        db.upsert_manual_youtube_channel(
+            OTHER,
+            "Unrelated Title",
+            None,
+            &format!("https://www.youtube.com/channel/{OTHER}"),
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(search(OTHER).await.unwrap().is_empty());
+        assert!(search("Test Series").await.unwrap().is_empty());
+        db.upsert_external_id(&link(ExternalIdScheme::YouTubeChannel, OTHER))
+            .await
+            .unwrap();
+        let rows = search("test series").await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["channel_id"], OTHER);
+        assert!(search("Unrelated Title").await.unwrap().is_empty());
+        assert!(search("linked to").await.unwrap().is_empty());
+        item.title = "Renamed".into();
+        db.upsert_catalog_item(&item).await.unwrap();
+        assert!(engine.confirm_feed("Test Series", OTHER).await.is_err());
+        assert_eq!(search("renamed").await.unwrap().len(), 1);
+        // A failed refresh invalidates the earlier positive result.
+        assert_eq!(search("Masha and the Bear (EN)").await.unwrap().len(), 1);
+        let missing = format!("{}/missing", engine.test_api_base.as_deref().unwrap());
+        let offline = engine.clone().with_test_endpoints(&missing, &missing);
+        assert!(offline
+            .confirm_feed("Masha and the Bear", EN)
+            .await
+            .is_err());
+        assert!(offline
+            .search_channels_for_unified("Masha and the Bear (EN)", 8, false, None)
+            .await
+            .is_err());
+        server.abort();
     }
 
     #[tokio::test]

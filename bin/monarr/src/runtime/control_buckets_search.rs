@@ -371,6 +371,8 @@ impl MonarrRuntime {
         &self,
         query: &str,
         sources: Option<&str>,
+        #[cfg_attr(not(feature = "media-feeds"), allow(unused_variables))] youtube_all: bool,
+        #[cfg_attr(not(feature = "media-feeds"), allow(unused_variables))] language: Option<&str>,
     ) -> Result<Value> {
         let started = Instant::now();
         let q = query.trim();
@@ -654,7 +656,8 @@ impl MonarrRuntime {
             {
                 match tokio::time::timeout(
                     UNIFIED_SOURCE_TIMEOUT,
-                    self.youtube.search_channels_for_unified(q, 8),
+                    self.youtube
+                        .search_channels_for_unified(q, 8, youtube_all, language),
                 )
                 .await
                 {
@@ -680,6 +683,7 @@ impl MonarrRuntime {
                             items.push(json!({
                                 "source": "youtube",
                                 "external_id": cid,
+                                "official": r.get("official") == Some(&Value::Bool(true)),
                                 "title": title,
                                 "subtitle": r.get("subtitle").cloned().unwrap_or_else(|| json!("YouTube Channel")),
                                 "year": Value::Null,
@@ -1093,7 +1097,36 @@ impl MonarrRuntime {
                     self.gate(ModuleId::MediaFeeds)?;
                     self.ensure_mutations_allowed("unified_search_add_youtube")
                         .await?;
-                    let input = if let Some(url) = req
+                    let official_query = req
+                        .get("youtube_official_query")
+                        .map(|query| {
+                            query
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|q| !q.is_empty())
+                                .ok_or_else(|| {
+                                    MonarrError::Parse(
+                                        "missing official channel search query".into(),
+                                    )
+                                })
+                        })
+                        .transpose()?;
+                    let input = if official_query.is_some() {
+                        let id = req["external_id"]
+                            .as_str()
+                            .filter(|id| monarr_arr::domains::youtube::is_valid_channel_id(id))
+                            .ok_or_else(|| {
+                                MonarrError::Parse("invalid official channel ID".into())
+                            })?;
+                        if req.get("channel_url").is_some_and(|url| {
+                            url != &format!("https://www.youtube.com/channel/{id}")
+                        }) {
+                            return Err(MonarrError::Policy(
+                                "Conflicting YouTube channel URL and ID.".into(),
+                            ));
+                        }
+                        id.to_owned()
+                    } else if let Some(url) = req
                         .get("channel_url")
                         .and_then(Value::as_str)
                         .map(str::trim)
@@ -1112,21 +1145,24 @@ impl MonarrRuntime {
                     };
                     let res = self
                         .youtube
-                        .add_channel(monarr_arr::domains::youtube::AddChannelReq {
-                            input,
-                            download_enabled: Some(
-                                req.get("monitored")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(true),
-                            ),
-                            backfill_limit: None,
-                            preset_id: req
-                                .get("preset_id")
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned),
-                            bucket_id: bucket_id.clone(),
-                            root_path_override: effective_root,
-                        })
+                        .add_searched_channel(
+                            monarr_arr::domains::youtube::AddChannelReq {
+                                input,
+                                download_enabled: Some(
+                                    req.get("monitored")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(true),
+                                ),
+                                backfill_limit: None,
+                                preset_id: req
+                                    .get("preset_id")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned),
+                                bucket_id: bucket_id.clone(),
+                                root_path_override: effective_root,
+                            },
+                            official_query,
+                        )
                         .await?;
                     let ch_id = res
                         .pointer("/channel/channel_id")
@@ -1285,6 +1321,76 @@ mod tests {
             &json!({"tmdb_id": 8, "external_id": "tmdb:7"})
         )
         .is_err());
+    }
+
+    #[cfg(feature = "media-feeds")]
+    #[tokio::test]
+    async fn unified_search_youtube_requires_evidence_and_rechecks_before_adding() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = dir.path().to_owned();
+        cfg.general.db_path = Some(dir.path().join("monarr.db"));
+        cfg.general.lock_runtime_mutations = false;
+        cfg.modules.media_feeds = true;
+        let rt = MonarrRuntime::build(cfg).await.unwrap();
+        let query = "example series";
+        let now = chrono::Utc::now();
+        rt.db
+            .upsert_catalog_item(&monarr_core::CatalogItem {
+                id: "show".into(),
+                kind: MediaKind::Tv,
+                title: "Example Series".into(),
+                year: None,
+                external_id: None,
+                monitored: true,
+                quality_profile: "default".into(),
+                root_path: dir.path().join("show"),
+                status: "wanted".into(),
+                metadata_json: json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        let id = "UCAAAAAAAAAAAAAAAAAAAAAA";
+        for channel in [id, "UCBBBBBBBBBBBBBBBBBBBBBB", "UCCCCCCCCCCCCCCCCCCCCCCC"] {
+            rt.db
+                .upsert_external_id(&monarr_core::ExternalIdRef {
+                    catalog_item_id: "show".into(),
+                    scheme: monarr_core::ExternalIdScheme::YouTubeChannel,
+                    value: channel.into(),
+                })
+                .await
+                .unwrap();
+        }
+        let response = rt.unified_search(query, Some("youtube")).await.unwrap();
+        let rows = response["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(response["source_status"][0]["count"], rows.len());
+        assert!(rows.iter().all(|r| r["official"] == true));
+        assert_eq!(rows[0]["external_id"], id);
+        let fake = "UC1234567890123456789012";
+        let mut add = json!({
+            "source": "youtube", "title": "Submitted name", "monitored": false,
+            "youtube_official_query": query, "external_id": id,
+            "channel_url": format!("https://www.youtube.com/channel/{fake}")
+        });
+        assert!(matches!(
+            rt.unified_search_add(add.clone()).await,
+            Err(MonarrError::Policy(_))
+        ));
+        add["external_id"] = json!(fake);
+        assert!(matches!(
+            rt.unified_search_add(add.clone()).await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(rt.db.get_youtube_channel(fake).await.unwrap().is_none());
+        add["external_id"] = json!(id);
+        add["channel_url"] = rows[0]["channel_url"].clone();
+        assert_eq!(rt.unified_search_add(add).await.unwrap()["id"], id);
+        let saved = rt.db.get_youtube_channel(id).await.unwrap().unwrap();
+        assert_eq!(saved.title, rows[0]["title"]);
+        assert!(!saved.download_enabled);
     }
 
     #[tokio::test]

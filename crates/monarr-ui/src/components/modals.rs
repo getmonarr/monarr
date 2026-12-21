@@ -1418,8 +1418,6 @@ fn detail_drawer(app: AppState) -> AnyView {
                 let monitored = b_field(&item, &["monitored"]);
 
                 let ext_ids = arr_field(&data, &["external_ids"]).to_vec();
-                let official_channels = StoredValue::new(data["official_youtube_channels"].clone());
-                let automation = StoredValue::new(data["youtube_automation"].clone());
                 // A video root represents the title already shown in the header.
                 let mut nodes = arr_field(&data, &["nodes"]).to_vec();
                 if video_kind(&kind).is_some() {
@@ -1704,6 +1702,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                 let show_status = !item.is_null();
                 let movie = video_kind(&kind) == Some("movie");
                 let has_source = data["youtube_automation"].is_object()
+                    || channels::discovered(&data).is_some()
                     || !arr_field(&data, &["official_youtube_channels"]).is_empty();
                 let nodes_sv = StoredValue::new(nodes);
                 let covered_sv = StoredValue::new(covered_ids);
@@ -1722,15 +1721,8 @@ fn detail_drawer(app: AppState) -> AnyView {
                         let iid = item_id_sv.get_value();
                         let item_kind = kind_sv.get_value().to_ascii_lowercase();
                         let mut pane_kids = vec![];
-                        let source = || {
-                            channels::panel(
-                                app,
-                                &iid,
-                                &official_channels.get_value(),
-                                &automation.get_value(),
-                                is_series,
-                            )
-                        };
+                        let source =
+                            || prov.with_untracked(|data| channels::panel(app, &iid, data));
                         let mut file_action = None;
                         if show_status {
                             let mut status = Vec::new();
@@ -3343,10 +3335,26 @@ fn unified_source_badge(src: &str) -> (&'static str, &'static str) {
     match src {
         "tv" => ("badge info", "TV"),
         "movie" => ("badge ok", "Movie"),
-        "youtube" => ("badge danger", "YouTube feed"),
+        "youtube" => ("badge danger", "YouTube"),
         "podcast" => ("badge violet", "Podcast"),
         _ => ("badge", "Media"),
     }
+}
+
+fn unified_result_rows(response: &Value, youtube_all: bool) -> Vec<Value> {
+    let mut rows = arr_field(response, &["results", "items"]).to_vec();
+    // A cached response or older server may include uploaders without a title link.
+    rows.retain(|row| {
+        if s_field(row, &["source"]) != "youtube" {
+            return true;
+        }
+        if !b_field(row, &["official"]) {
+            return youtube_all;
+        }
+        !s_field(response, &["query"]).trim().is_empty()
+            && valid_channel_id(s_field(row, &["external_id"]))
+    });
+    rows
 }
 
 #[inline(never)]
@@ -3355,6 +3363,8 @@ fn find_add_modal(app: AppState) -> AnyView {
     let open_tick = RwSignal::new(0u64);
     let query = dom::sig_str("");
     let src_filter = dom::sig_str("all");
+    let channel_scope = dom::sig_str("official");
+    let result_query = StoredValue::new(String::new());
     let results = dom::sig_vals();
     let src_status = dom::sig_vals();
     let busy = dom::sig_bool(false);
@@ -3392,13 +3402,16 @@ fn find_add_modal(app: AppState) -> AnyView {
             return;
         }
         let sources = src_filter.get_untracked();
+        let youtube_all =
+            matches!(sources.as_str(), "all" | "youtube") && channel_scope.get_untracked() == "all";
         busy.set(true);
         err_msg.set(None);
         let ep = crate::api::sbuf!(
             "/api/v1/search/unified?q=",
             url_encode(&q),
             "&sources=",
-            url_encode(&sources)
+            url_encode(&sources),
+            if youtube_all { "&youtube_all=true" } else { "" }
         );
         spawn_req_res(
             "GET",
@@ -3412,7 +3425,8 @@ fn find_add_modal(app: AppState) -> AnyView {
                 let _ = ran.try_set(true);
                 match res {
                     Ok(v) => {
-                        let _ = results.try_set(arr_field(&v, &["results", "items"]).to_vec());
+                        result_query.set_value(s_field(&v, &["query"]).to_string());
+                        let _ = results.try_set(unified_result_rows(&v, youtube_all));
                         let _ = src_status.try_set(arr_field(&v, &["source_status"]).to_vec());
                     }
                     Err(e) => {
@@ -3424,6 +3438,11 @@ fn find_add_modal(app: AppState) -> AnyView {
             }),
         );
     };
+    let refilter = move || {
+        if !query.get_untracked().trim().is_empty() {
+            run_unified(None);
+        }
+    };
 
     k::effect(Box::new(move || {
         invalidate_search();
@@ -3433,6 +3452,7 @@ fn find_add_modal(app: AppState) -> AnyView {
             let cur_b = app.active_bucket.get_untracked();
             sel_bucket.set(cur_b);
             mode.set("search".to_string());
+            channel_scope.set("official".into());
             added_keys.set(Vec::new());
             new_bucket_open.set(false);
             let trimmed = init_q.trim().to_string();
@@ -3645,13 +3665,42 @@ fn find_add_modal(app: AppState) -> AnyView {
                             move || lbl.to_string(),
                             move || {
                                 src_filter.set(val.to_string());
-                                if !query.get_untracked().trim().is_empty() {
-                                    run_unified(None);
-                                }
+                                refilter();
                             },
                         )
                     })
                     .collect();
+
+                    let channels = k::show_if(
+                        Box::new(move || matches!(src_filter.get().as_str(), "all" | "youtube")),
+                        Box::new(move || {
+                            k::div(
+                                "flex wrap g-6",
+                                vec![
+                                    dom::label_for("find-youtube", "YouTube".into()),
+                                    dom::select_ex(
+                                        "find-youtube",
+                                        "input-sm",
+                                        "YouTube channels",
+                                        Box::new(move || channel_scope.get()),
+                                        Box::new(move |scope| {
+                                            channel_scope.set(scope);
+                                            refilter();
+                                        }),
+                                        Box::new(|| {
+                                            vec![
+                                                (
+                                                    "official".into(),
+                                                    "Official channels only".into(),
+                                                ),
+                                                ("all".into(), "Show all channels".into()),
+                                            ]
+                                        }),
+                                    ),
+                                ],
+                            )
+                        }),
+                    );
 
                     let status_strip = k::dyn_v(Box::new(move || {
                         let mut kids: Vec<AnyView> = Vec::new();
@@ -3659,6 +3708,7 @@ fn find_add_modal(app: AppState) -> AnyView {
                             kids.push(dom::div_t("banner danger", err));
                         }
                         let ss = src_status.get();
+                        let mut no_official = false;
                         if !ss.is_empty() {
                             let pills: Vec<AnyView> = ss
                                 .into_iter()
@@ -3666,7 +3716,20 @@ fn find_add_modal(app: AppState) -> AnyView {
                                     let src = s_field(&s, &["source"]);
                                     let (_, lbl) = unified_source_badge(src);
                                     let ok = b_field(&s, &["ok"]);
-                                    let cnt = i_field(&s, &["count"]);
+                                    let cnt = if src == "youtube"
+                                        && ok
+                                        && channel_scope.get() == "official"
+                                    {
+                                        let count = results.with(|rows| {
+                                            rows.iter()
+                                                .filter(|r| s_field(r, &["source"]) == "youtube")
+                                                .count()
+                                        });
+                                        no_official = count == 0;
+                                        count as i64
+                                    } else {
+                                        i_field(&s, &["count"])
+                                    };
                                     let msg = s_field(&s, &["message"]);
                                     if ok {
                                         dom::span_t(
@@ -3687,11 +3750,23 @@ fn find_add_modal(app: AppState) -> AnyView {
                         }
                         if busy.get() {
                             kids.push(dom::el("skeleton h-120", vec![]));
-                        } else if ran.get() && results.get().is_empty() && err_msg.get().is_none() {
+                        } else if no_official && results.with(Vec::is_empty) {
+                            kids.push(div_role(
+                                "field-hint",
+                                "status",
+                                vec![dom::text(
+                                    "No confirmed official channels found. Try “Show all channels” or link a channel from the title.",
+                                )],
+                            ));
+                        } else if ran.get()
+                            && results.with(Vec::is_empty)
+                            && err_msg.get().is_none()
+                        {
                             kids.push(dom::div_t(
-                        "empty-state",
-                        "No matches found across selected sources. Try another query or paste a YouTube @handle / RSS URL.".to_string(),
-                    ));
+                                "empty-state",
+                                "No matches found across selected sources. Try another query."
+                                    .into(),
+                            ));
                         }
                         k::div("stack g-8", kids)
                     }));
@@ -3700,6 +3775,7 @@ fn find_add_modal(app: AppState) -> AnyView {
                         "stack scroll-md ofy-auto",
                         vec![k::dyn_v(Box::new(move || {
                             let added_now = added_keys.get();
+                            let request = generation.get_untracked();
                             let rows: Vec<AnyView> = results
                                 .get()
                                 .into_iter()
@@ -3731,10 +3807,16 @@ fn find_add_modal(app: AppState) -> AnyView {
                                         crate::api::sbuf!(&src, ":", &ext_id)
                                     };
                                     let was_added = added_now.iter().any(|k| k == &key);
-                                    let (src_cls, src_lbl) = unified_source_badge(&src);
                                     let is_channel = src == "youtube";
+                                    let official = is_channel && b_field(&r, &["official"]);
+                                    let (src_cls, src_lbl) = unified_source_badge(&src);
 
-                                    let thumb = if poster.is_empty() {
+                                    let thumb = if poster.is_empty() && src == "youtube" {
+                                        k::div(
+                                            "poster-fallback thumb-sm-ph",
+                                            vec![dom::icon(IconKind::Youtube, 22)],
+                                        )
+                                    } else if poster.is_empty() {
                                         dom::div_t(
                                             "poster-fallback thumb-sm-ph sensitive-text",
                                             title.chars().take(8).collect(),
@@ -3752,13 +3834,14 @@ fn find_add_modal(app: AppState) -> AnyView {
                                     } else {
                                         title.clone()
                                     };
-                                    let mut info_kids = vec![k::div(
-                                        "flex wrap ai-c g-6",
-                                        vec![
-                                            dom::strong_cls("sensitive-text", heading),
-                                            dom::span_t(src_cls, src_lbl.to_string()),
-                                        ],
-                                    )];
+                                    let mut labels = vec![
+                                        dom::strong_cls("sensitive-text", heading),
+                                        dom::span_t(src_cls, src_lbl.to_string()),
+                                    ];
+                                    if official {
+                                        labels.push(dom::span_t("badge ok", "Official".into()));
+                                    }
+                                    let mut info_kids = vec![k::div("flex wrap ai-c g-6", labels)];
                                     if !subtitle.is_empty() {
                                         info_kids.push(dom::div_t(
                                             "field-hint sensitive-text",
@@ -3809,7 +3892,10 @@ fn find_add_modal(app: AppState) -> AnyView {
                                                 }
                                             },
                                             move || {
-                                                if pending.with_untracked(|v| v.contains(&k_set)) {
+                                                if generation.get_untracked() != request
+                                                    || pending
+                                                        .with_untracked(|v| v.contains(&k_set))
+                                                {
                                                     return;
                                                 }
                                                 let b = sel_bucket.get_untracked();
@@ -3844,6 +3930,12 @@ fn find_add_modal(app: AppState) -> AnyView {
                                                         obj.insert(
                                                             "channel_url".into(),
                                                             json!(channel_url),
+                                                        );
+                                                    }
+                                                    if official {
+                                                        obj.set_str(
+                                                            "youtube_official_query",
+                                                            &result_query.get_value(),
                                                         );
                                                     }
                                                     if !b.trim().is_empty() {
@@ -3906,7 +3998,7 @@ fn find_add_modal(app: AppState) -> AnyView {
                         "stack g-8",
                         vec![
                             search_bar,
-                            k::div("chip-bar", src_chips),
+                            k::div("row", vec![k::div("chip-bar", src_chips), channels]),
                             bucket_bar(),
                             k::show_if(
                                 Box::new(move || {
@@ -5146,9 +5238,32 @@ mod detail_drawer_tests {
 mod interactive_search_tests {
     use super::{
         channel_input_id, episode_search_target, isearch_payload, title_availability,
-        youtube_grab_request, YouTubeTarget,
+        unified_result_rows, youtube_grab_request, YouTubeTarget,
     };
     use crate::json_lite::json;
+
+    #[test]
+    fn find_add_requires_confirmed_youtube_rows_without_hiding_other_sources() {
+        let response = crate::json_lite::json!({
+            "query": "Show",
+            "results": [
+                {"source": "tv", "title": "Show"},
+                {"source": "youtube", "external_id": "UC1234567890abcdefghi-_J", "official": true},
+                {"source": "youtube", "external_id": "UC1234567890abcdefghi-_K"},
+                {"source": "youtube", "external_id": "UC1234567890abcdefghi-_L", "official": false},
+                {"source": "youtube", "external_id": "@show", "official": true}
+            ]
+        });
+        let rows = &response["results"];
+        assert_eq!(
+            unified_result_rows(&response, false),
+            rows.as_array().unwrap()[..2]
+        );
+        assert_eq!(
+            unified_result_rows(&response, true),
+            rows.as_array().unwrap()[..4]
+        );
+    }
 
     #[test]
     fn youtube_downloads_keep_the_episode_and_never_bind_to_a_season() {

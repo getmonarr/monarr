@@ -4,8 +4,10 @@ use super::feed_recycle::{
     FeedRemovalError, FeedSource, ParsedFeedAction, RecycleCommitSummary, RestoreBinding,
 };
 mod channel_grab;
+mod discovery;
 #[cfg(test)]
 mod fallback_tests;
+mod feed_search;
 mod official_channels;
 pub use super::youtube_identity::{is_valid_channel_id, official_channels};
 mod publication;
@@ -279,6 +281,7 @@ type ActiveDownloadTokens = Arc<Mutex<HashMap<String, (Option<String>, Cancellat
 
 #[derive(Clone)]
 pub struct YouTubeEngine {
+    discovery: Arc<discovery::Discovery>,
     cfg: Arc<RwLock<FeedsDomainConfig>>,
     db: Database,
     events: EventBus,
@@ -493,6 +496,7 @@ impl YouTubeEngine {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
+            discovery: Arc::default(),
             cfg: Arc::new(RwLock::new(cfg)),
             db,
             events,
@@ -1275,13 +1279,12 @@ impl YouTubeEngine {
             },
         };
         let spec = presets::ResolvedDownloadSpec::resolve(&cfg, &chain, None);
+        let channel = sample_channel.unwrap_or("Example Channel");
         let ctx = presets::TemplateContext {
-            subscription_name: sample_channel.unwrap_or("Ms Rachel").to_string(),
-            uploader: sample_channel.unwrap_or("Ms Rachel").to_string(),
-            title: sample_title
-                .unwrap_or("Learn to Talk with Ms Rachel")
-                .to_string(),
-            uid: sample_uid.unwrap_or("dQw4w9WgXcQ").to_string(),
+            subscription_name: channel.to_string(),
+            uploader: channel.to_string(),
+            title: sample_title.unwrap_or("Example Episode").to_string(),
+            uid: sample_uid.unwrap_or("VIDEO_ID").to_string(),
             ext: spec.container.clone(),
             published_at: Utc::now(),
             season: Utc::now().year(),
@@ -2840,6 +2843,14 @@ impl YouTubeEngine {
     }
 
     pub async fn add_channel(&self, req: AddChannelReq) -> Result<Value> {
+        self.add_searched_channel(req, None).await
+    }
+
+    pub async fn add_searched_channel(
+        &self,
+        req: AddChannelReq,
+        official_query: Option<&str>,
+    ) -> Result<Value> {
         let raw = req.input.trim();
         if raw.is_empty() {
             return Err(MonarrError::Config("channel input cannot be empty".into()));
@@ -2848,7 +2859,13 @@ impl YouTubeEngine {
             let cfg = self.cfg.read().await.clone();
             presets::validate_output_root(&cfg, Path::new(root_override), &[])?;
         }
-        let resolved = self.resolve_channel_input(raw).await?;
+        let resolved = if let Some(query) = official_query {
+            // Recheck the association immediately before writing. Pin both the ID
+            // and the displayed name to the directory, never a submitted handle.
+            self.confirm_feed(query, raw).await?
+        } else {
+            self.resolve_channel_input(raw).await?
+        };
         let download_enabled = req.download_enabled.unwrap_or(true);
         let download_after = if download_enabled && req.backfill_limit.is_none() {
             Some(Utc::now())
@@ -3894,48 +3911,6 @@ impl YouTubeEngine {
         self.queue_notify.notify_one();
         let row = self.db.get_youtube_video(&video_id).await?;
         Ok(json!({ "queued": true, "video": row }))
-    }
-
-    /// Resolve a direct YouTube URL / `@handle` / `UC...` / `PL...` or search YouTube channels
-    /// via pure-Rust InnerTube for unified multi-source search.
-    pub async fn search_channels_for_unified(
-        &self,
-        query: &str,
-        limit: usize,
-    ) -> Result<Vec<Value>> {
-        let q = query.trim();
-        let looks_direct = q.starts_with('@')
-            || q.starts_with("http://")
-            || q.starts_with("https://")
-            || (q.starts_with("UC")
-                && q.len() == 24
-                && q.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-            || (q.starts_with("PL")
-                && q.len() >= 12
-                && q.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
-        if looks_direct {
-            if let Ok(resolved) = self.resolve_channel_input(q).await {
-                let subtitle = if let Some(ref h) = resolved.handle {
-                    h.clone()
-                } else if resolved.playlist_id.is_some() {
-                    "YouTube Playlist".to_string()
-                } else {
-                    "YouTube Channel".to_string()
-                };
-                return Ok(vec![json!({
-                    "channel_id": resolved.channel_id,
-                    "title": resolved.title,
-                    "subtitle": subtitle,
-                    "handle": resolved.handle,
-                    "thumbnail_url": resolved.thumbnail_url,
-                    "overview": Value::Null,
-                    "channel_url": resolved.channel_url,
-                })]);
-            }
-        }
-        youtube_native_extractor::search_channels_innertube(&self.http, q, limit).await
     }
 
     /// Download and import a specific YouTube video for a wanted catalog item (and optional

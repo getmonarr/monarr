@@ -1244,9 +1244,19 @@ fn browse_request_body(
     body
 }
 
-async fn post_innertube_browse(http: &reqwest::Client, body: &Value) -> Result<Value> {
+async fn post_innertube_browse(
+    http: &reqwest::Client,
+    body: &Value,
+    _base: Option<&str>,
+) -> Result<Value> {
+    let url = INNERTUBE_BROWSE_URL;
+    #[cfg(test)]
+    let url = _base.map_or_else(
+        || url.to_owned(),
+        |base| format!("{base}/youtubei/v1/browse"),
+    );
     let resp = http
-        .post(INNERTUBE_BROWSE_URL)
+        .post(url)
         .header(reqwest::header::USER_AGENT, UA_WEB)
         .json(body)
         .send()
@@ -1264,6 +1274,74 @@ async fn post_innertube_browse(http: &reqwest::Client, body: &Value) -> Result<V
         )));
     }
     monarr_kernel::http::read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES).await
+}
+
+/// Only a badge on the requested channel's own header identifies its publisher.
+/// The caller still needs independent evidence tying that publisher to a show.
+pub(super) async fn verified_channel_title(
+    http: &reqwest::Client,
+    channel_id: &str,
+    base: Option<&str>,
+) -> Result<Option<String>> {
+    if !is_valid_channel_id(channel_id) {
+        return Err(MonarrError::Parse("invalid YouTube channel ID".into()));
+    }
+    let body = browse_request_body(&innertube_web_context(), None, channel_id, None);
+    let page = post_innertube_browse(http, &body, base).await?;
+    Ok(parse_verified_channel_title(&page, channel_id).map(str::to_owned))
+}
+
+fn parse_verified_channel_title<'a>(page: &'a Value, channel_id: &str) -> Option<&'a str> {
+    let metadata = &page["metadata"]["channelMetadataRenderer"];
+    let title = metadata["title"].as_str()?;
+    if !is_valid_channel_id(channel_id)
+        || metadata["externalId"].as_str()? != channel_id
+        || title.trim().is_empty()
+        || title.contains(char::is_control)
+    {
+        return None;
+    }
+    let header = &page["header"];
+    let verified = match (
+        header.get("pageHeaderRenderer"),
+        header.get("c4TabbedHeaderRenderer"),
+    ) {
+        (Some(current), None) => {
+            if current["pageTitle"].as_str()? != title
+                || current.get("channelId").is_some_and(|id| id != channel_id)
+            {
+                return None;
+            }
+            current
+                .pointer(
+                    "/content/pageHeaderViewModel/title/dynamicTextViewModel/text/attachmentRuns",
+                )?
+                .as_array()?
+                .iter()
+                .filter_map(|run| {
+                    run.pointer("/element/type/imageType/image/sources")?
+                        .as_array()
+                })
+                .flatten()
+                .any(|source| source["clientResource"]["imageName"] == "CHECK_CIRCLE_FILLED")
+        }
+        (None, Some(legacy)) => {
+            legacy["channelId"].as_str()? == channel_id
+                && legacy["title"].as_str()? == title
+                && legacy["badges"].as_array()?.iter().any(|badge| {
+                    let renderer = &badge["metadataBadgeRenderer"];
+                    renderer["style"] == "BADGE_STYLE_TYPE_VERIFIED"
+                        && renderer.get("icon").is_none_or(|icon| {
+                            matches!(
+                                icon["iconType"].as_str(),
+                                Some("CHECK_CIRCLE_THICK" | "CHECK_CIRCLE_FILLED")
+                            )
+                        })
+                })
+        }
+        _ => return None,
+    };
+    verified.then_some(title)
 }
 
 #[derive(Debug, Default)]
@@ -1290,7 +1368,7 @@ pub(super) async fn fetch_channel_uploads_page(
         &format!("VL{playlist_id}"),
         None,
     );
-    let page = post_innertube_browse(http, &body).await?;
+    let page = post_innertube_browse(http, &body, None).await?;
     parse_channel_uploads_page(&page, channel_id, &playlist_id).map_err(|err| {
         // Never include response contents, video IDs or continuation tokens in diagnostics.
         tracing::warn!(
@@ -1631,7 +1709,7 @@ pub async fn fetch_channel_videos_innertube(
 
     loop {
         let body = browse_request_body(&client_ctx, continuation.as_deref(), &bid, params);
-        let val = post_innertube_browse(http, &body).await?;
+        let val = post_innertube_browse(http, &body, None).await?;
 
         let prev_len = entries.len();
         let mut next_tokens = Vec::new();
@@ -1944,7 +2022,7 @@ pub async fn fetch_playlist_snapshot_innertube(
     let client_ctx = innertube_web_context();
     collect_playlist_snapshot(&playlist_id, limit, |token: Option<String>| {
         let body = browse_request_body(&client_ctx, token.as_deref(), &browse_id, None);
-        async move { post_innertube_browse(http, &body).await }
+        async move { post_innertube_browse(http, &body, None).await }
     })
     .await
 }
@@ -2127,6 +2205,16 @@ pub async fn search_videos_innertube(
     limit: usize,
     allowed_channels: &[String],
 ) -> Result<Vec<Value>> {
+    search_videos_innertube_at(http, query, limit, allowed_channels, None).await
+}
+
+pub(super) async fn search_videos_innertube_at(
+    http: &reqwest::Client,
+    query: &str,
+    limit: usize,
+    allowed_channels: &[String],
+    _base: Option<&str>,
+) -> Result<Vec<Value>> {
     let clean_query: String = query
         .chars()
         .filter(|c| !c.is_control())
@@ -2151,8 +2239,14 @@ pub async fn search_videos_innertube(
         "query": clean_query,
     });
 
+    let url = INNERTUBE_SEARCH_URL;
+    #[cfg(test)]
+    let url = _base.map_or_else(
+        || url.to_owned(),
+        |base| format!("{base}/youtubei/v1/search"),
+    );
     let resp = http
-        .post(INNERTUBE_SEARCH_URL)
+        .post(url)
         .header(reqwest::header::USER_AGENT, UA_WEB)
         .timeout(Duration::from_secs(20))
         .json(&body)
@@ -2215,20 +2309,29 @@ fn collect_search_channels(
         Value::Object(map) => {
             if let Some(cr) = map.get("channelRenderer") {
                 if let Some(cid) = cr.get("channelId").and_then(Value::as_str) {
-                    if is_valid_channel_id(cid) && seen.insert(cid.to_string()) {
+                    let browse_id = cr.pointer("/navigationEndpoint/browseEndpoint/browseId");
+                    if is_valid_channel_id(cid)
+                        && browse_id.is_none_or(|id| id.as_str() == Some(cid))
+                        && seen.insert(cid.to_string())
+                    {
                         let title =
                             extract_text(cr.get("title")).unwrap_or_else(|| cid.to_string());
+                        // Newer cards put the handle in subscriberCountText and
+                        // the subscriber count in videoCountText.
+                        let (label, subs) = match extract_text(cr.get("subscriberCountText")) {
+                            Some(s) if !s.starts_with('@') => (None, Some(s)),
+                            h => (h, extract_text(cr.get("videoCountText"))),
+                        };
                         let handle = cr
                             .pointer("/navigationEndpoint/browseEndpoint/canonicalBaseUrl")
                             .and_then(Value::as_str)
-                            .map(|s| s.trim_start_matches('/').to_string())
-                            .filter(|s| !s.is_empty());
-                        let subs = extract_text(cr.get("subscriberCountText"))
-                            .or_else(|| extract_text(cr.get("videoCountText")));
-                        let subtitle = match (&handle, &subs) {
-                            (Some(h), Some(s)) if h.starts_with('@') => format!("{h} · {s}"),
-                            (Some(h), None) if h.starts_with('@') => h.clone(),
-                            (_, Some(s)) => s.clone(),
+                            .map(|s| s.trim_start_matches('/'))
+                            .filter(|s| s.starts_with('@'))
+                            .or(label.as_deref());
+                        let subtitle = match (handle, subs) {
+                            (Some(h), Some(s)) => format!("{h} · {s}"),
+                            (Some(h), None) => h.to_owned(),
+                            (None, Some(s)) => s,
                             _ => "YouTube Channel".to_string(),
                         };
                         let overview = extract_text(cr.get("descriptionSnippet"));
@@ -2274,75 +2377,12 @@ fn collect_search_channels(
     }
 }
 
-fn collect_channels_from_videos(
-    node: &Value,
-    seen: &mut HashSet<String>,
-    out: &mut Vec<Value>,
-    limit: usize,
-) {
-    if out.len() >= limit {
-        return;
-    }
-    match node {
-        Value::Object(map) => {
-            if let Some(vr) = map.get("videoRenderer") {
-                let (owner_id, channel) = video_byline(vr);
-                if let Some(cid) = owner_id.filter(|id| is_valid_channel_id(id)) {
-                    if seen.insert(cid.to_string()) {
-                        let channel_title = channel.unwrap_or_else(|| cid.to_string());
-                        let video_title = extract_text(vr.get("title"));
-                        let raw_thumb = vr
-                            .pointer("/channelThumbnailSupportedRenderers/channelThumbnailWithLinkRenderer/thumbnail/thumbnails")
-                            .or_else(|| vr.pointer("/thumbnail/thumbnails"))
-                            .and_then(Value::as_array)
-                            .and_then(|a| a.last())
-                            .and_then(|t| t.get("url"))
-                            .and_then(Value::as_str);
-                        let thumbnail_url = normalize_yt_thumb(raw_thumb);
-                        let channel_url = format!("https://www.youtube.com/channel/{cid}");
-                        out.push(json!({
-                            "channel_id": cid,
-                            "title": channel_title,
-                            "subtitle": "YouTube Channel",
-                            "handle": Value::Null,
-                            "thumbnail_url": thumbnail_url,
-                            "overview": video_title,
-                            "channel_url": channel_url,
-                        }));
-                        if out.len() >= limit {
-                            return;
-                        }
-                    }
-                }
-            }
-            for v in map.values() {
-                collect_channels_from_videos(v, seen, out, limit);
-                if out.len() >= limit {
-                    return;
-                }
-            }
-        }
-        Value::Array(arr) => {
-            for v in arr {
-                collect_channels_from_videos(v, seen, out, limit);
-                if out.len() >= limit {
-                    return;
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Extract deduplicated YouTube channels from an InnerTube `/youtubei/v1/search` response.
+/// Collect unique channel cards. A matching video alone never qualifies its uploader.
 pub fn parse_innertube_channel_search_response(val: &Value, limit: usize) -> Vec<Value> {
     let limit = limit.clamp(1, 10);
     let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(limit);
     collect_search_channels(val, &mut seen, &mut out, limit);
-    if out.len() < limit {
-        collect_channels_from_videos(val, &mut seen, &mut out, limit);
-    }
     out
 }
 
@@ -2351,6 +2391,15 @@ pub async fn search_channels_innertube(
     http: &reqwest::Client,
     query: &str,
     limit: usize,
+) -> Result<Vec<Value>> {
+    search_channels_innertube_at(http, query, limit, None).await
+}
+
+pub(super) async fn search_channels_innertube_at(
+    http: &reqwest::Client,
+    query: &str,
+    limit: usize,
+    _base: Option<&str>,
 ) -> Result<Vec<Value>> {
     let clean_query: String = query
         .chars()
@@ -2372,10 +2421,18 @@ pub async fn search_channels_innertube(
             }
         },
         "query": clean_query,
+        // InnerTube search filter for result type Channel. Still check each renderer.
+        "params": "EgIQAg%3D%3D",
     });
 
+    let url = INNERTUBE_SEARCH_URL;
+    #[cfg(test)]
+    let url = _base.map_or_else(
+        || url.to_owned(),
+        |base| format!("{base}/youtubei/v1/search"),
+    );
     let resp = http
-        .post(INNERTUBE_SEARCH_URL)
+        .post(url)
         .header(reqwest::header::USER_AGENT, UA_WEB)
         .timeout(Duration::from_secs(8))
         .json(&body)
@@ -2745,7 +2802,7 @@ mod tests {
     }
 
     #[test]
-    fn channel_uploads_search_exposes_only_valid_owner_ids() {
+    fn video_search_exposes_valid_owner_ids_without_creating_channel_results() {
         let payload = json!([
             {"videoRenderer": {"videoId": V1, "ownerText": owner_byline(CHANNEL_ID)}},
             {"videoRenderer": {"videoId": V2, "shortBylineText": owner_byline("UCinvalid")}},
@@ -2756,10 +2813,7 @@ mod tests {
         assert!(rows[1]["channel_id"].is_null());
         assert_eq!(rows[1]["channel"], "Sample channel");
         assert_eq!(rows[2]["channel_id"], CHANNEL_ID);
-        assert_eq!(
-            parse_innertube_channel_search_response(&payload, 5).len(),
-            1
-        );
+        assert!(parse_innertube_channel_search_response(&payload, 5).is_empty());
     }
 
     #[test]
@@ -3089,6 +3143,84 @@ mod tests {
     }
 
     #[test]
+    fn verified_channel_requires_the_requested_identity_and_its_own_title_badge() {
+        let source = json!({"clientResource": {"imageName": "CHECK_CIRCLE_FILLED"}});
+        let run = json!({"element": {"type": {"imageType": {"image": {"sources": [source]}}}}});
+        let page = json!({
+            "metadata": {"channelMetadataRenderer": {"externalId": CHANNEL_ID, "title": "Example"}},
+            "header": {"pageHeaderRenderer": {
+                "pageTitle": "Example",
+                "content": {"pageHeaderViewModel": {"title": {"dynamicTextViewModel": {
+                    "text": {"attachmentRuns": [{}, run]}
+                }}}}
+            }}
+        });
+        assert_eq!(
+            parse_verified_channel_title(&page, CHANNEL_ID),
+            Some("Example")
+        );
+        assert_eq!(
+            parse_verified_channel_title(&page, "UCuAXFkgsw1L7xaCfnd5JJOw"),
+            None
+        );
+        let mut wrong = page.clone();
+        wrong["header"]["pageHeaderRenderer"]["pageTitle"] = json!("Unrelated");
+        assert_eq!(parse_verified_channel_title(&wrong, CHANNEL_ID), None);
+        let mut unverified = page.clone();
+        unverified["contents"] = json!([page]);
+        unverified["header"]["pageHeaderRenderer"]["content"] = json!({
+            "pageHeaderViewModel": {"title": {"dynamicTextViewModel": {
+                "text": {"content": "CHECK_CIRCLE_FILLED", "attachmentRuns": [{"label": "Verified"}]}
+            }}}
+        });
+        assert_eq!(parse_verified_channel_title(&unverified, CHANNEL_ID), None);
+    }
+
+    #[test]
+    fn legacy_verified_channel_checks_badge_style_and_header_id() {
+        let mut page = json!({
+            "metadata": {"channelMetadataRenderer": {"externalId": CHANNEL_ID, "title": "Example"}},
+            "header": {"c4TabbedHeaderRenderer": {
+                "title": "Example", "channelId": CHANNEL_ID,
+                "badges": [{"metadataBadgeRenderer": {
+                    "style": "BADGE_STYLE_TYPE_VERIFIED", "icon": {"iconType": "CHECK_CIRCLE_THICK"}
+                }}]
+            }}
+        });
+        assert_eq!(
+            parse_verified_channel_title(&page, CHANNEL_ID),
+            Some("Example")
+        );
+        page["header"]["c4TabbedHeaderRenderer"]["channelId"] = json!("UCuAXFkgsw1L7xaCfnd5JJOw");
+        assert_eq!(parse_verified_channel_title(&page, CHANNEL_ID), None);
+        page["header"]["c4TabbedHeaderRenderer"]["channelId"] = json!(CHANNEL_ID);
+        page["header"]["c4TabbedHeaderRenderer"]["badges"][0]["metadataBadgeRenderer"]["style"] =
+            json!("BADGE_STYLE_TYPE_SIMPLE");
+        assert_eq!(parse_verified_channel_title(&page, CHANNEL_ID), None);
+    }
+
+    #[test]
+    fn channel_search_rejects_invalid_and_conflicting_ids_before_the_result_limit() {
+        let payload = json!([
+            {"channelRenderer": {"channelId": "UCinvalid"}},
+            {"channelRenderer": {
+                "channelId": CHANNEL_ID,
+                "navigationEndpoint": {"browseEndpoint": {"browseId": "UCuAXFkgsw1L7xaCfnd5JJOw"}}
+            }},
+            {"channelRenderer": {
+                "channelId": CHANNEL_ID,
+                "navigationEndpoint": {"browseEndpoint": {"browseId": CHANNEL_ID}},
+                "subscriberCountText": {"simpleText": "@Blippi"},
+                "videoCountText": {"simpleText": "22M subscribers"}
+            }}
+        ]);
+        let rows = parse_innertube_channel_search_response(&payload, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["channel_id"], CHANNEL_ID);
+        assert_eq!(rows[0]["subtitle"], "@Blippi · 22M subscribers");
+    }
+
+    #[test]
     fn parses_and_deduplicates_innertube_channel_search_results() {
         let payload = json!({
             "contents": {
@@ -3108,18 +3240,8 @@ mod tests {
                                                 "thumbnail": { "thumbnails": [{ "url": "//yt3.ggpht.com/blippi=s176" }] }
                                             }
                                         },
-                                        {
-                                            "videoRenderer": {
-                                                "videoId": "RH9qr5iXpIA",
-                                                "title": { "runs": [{ "text": "Blippi Visits the Fire Station" }] },
-                                                "ownerText": {
-                                                    "runs": [{
-                                                        "text": "Blippi - Educational Videos for Kids",
-                                                        "navigationEndpoint": { "browseEndpoint": { "browseId": "UC5PYHgAzJ1wLEidB58SK6Xw" } }
-                                                    }]
-                                                }
-                                            }
-                                        }
+                                        {"channelRenderer": {"channelId": CHANNEL_ID}},
+                                        {"videoRenderer": {"videoId": V1, "ownerText": owner_byline("UCuAXFkgsw1L7xaCfnd5JJOw")}}
                                     ]
                                 }
                             }]

@@ -450,6 +450,61 @@ impl MonarrRuntime {
 
 #[cfg(feature = "media-library")]
 impl MonarrRuntime {
+    // A filesystem dub may have local videos but no episode map of its own.
+    // Only a read-only, whole-series YouTube lookup may use the original's
+    // release calendar. Never infer episode dates or dispatch indexers here.
+    #[cfg(feature = "media-feeds")]
+    async fn youtube_edition_released(
+        &self,
+        id: &str,
+        node: Option<&str>,
+        season: Option<i32>,
+    ) -> Result<bool> {
+        if node.is_some() || season.is_some() {
+            return Ok(false);
+        }
+        let Some(item) = self.db.get_catalog_item(id).await? else {
+            return Ok(false);
+        };
+        if item.kind != MediaKind::Tv
+            || item.status != "available"
+            || item.metadata_json["source_app"] != "filesystem"
+            || !self.db.list_catalog_nodes(id).await?.is_empty()
+        {
+            return Ok(false);
+        }
+        let Some(original) = self.youtube.youtube_edition_source(&item).await? else {
+            return Ok(false);
+        };
+        self.gate_catalog_item(&original).await?;
+        self.media
+            .ensure_search_released(&original, None, None)
+            .await?;
+        let files = self.db.list_media_files(Some(id.into())).await?;
+        // Display evidence only. This never authorizes a media read or download.
+        for batch in files.chunks(100) {
+            let ids = batch.iter().map(|file| file.id.clone()).collect::<Vec<_>>();
+            let verified = self.db.monarr_verified_files(&ids).await?;
+            if batch.iter().any(|file| {
+                let ext = file
+                    .path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .unwrap_or_default();
+                file.size_bytes > 0
+                    && file.path.starts_with(&item.root_path)
+                    && matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "mp4" | "mkv" | "m4v" | "avi" | "webm" | "mov" | "ts" | "m2ts"
+                    )
+                    && file.is_monarr_verified(&verified)
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     async fn resolve_native_file_scope(
         &self,
         catalog_item_id: Option<&str>,
@@ -2757,10 +2812,20 @@ impl ControlPlane for MonarrRuntime {
                 MonarrError::Parse(format!("invalid interactive_search payload: {e}"))
             })?
         };
-        if source == "youtube" || source == "special_title" {
-            self.media
-                .ensure_search_released(item_id, parsed.node_id.as_deref(), parsed.season)
+        #[cfg(feature = "media-feeds")]
+        let local_edition = matches!(source.as_str(), "youtube" | "both")
+            && self.gate(ModuleId::MediaFeeds).is_ok()
+            && self
+                .youtube_edition_released(item_id, parsed.node_id.as_deref(), parsed.season)
                 .await?;
+        #[cfg(not(feature = "media-feeds"))]
+        let local_edition = false;
+        if source == "youtube" || source == "special_title" || local_edition {
+            if !local_edition {
+                self.media
+                    .ensure_search_released(item_id, parsed.node_id.as_deref(), parsed.season)
+                    .await?;
+            }
             let item = self
                 .db
                 .get_catalog_item(item_id)
@@ -2843,9 +2908,11 @@ impl ControlPlane for MonarrRuntime {
                 .map_err(|_| {
                     MonarrError::Network("YouTube timed out. Try again later.".into())
                 })??;
-                return Ok(
-                    json!({"source":"youtube","query":query,"youtube_candidates":Self::interactive_videos(videos),"results":[]}),
-                );
+                let mut result = json!({"source":"youtube","query":query,"youtube_candidates":Self::interactive_videos(videos),"results":[]});
+                if source == "both" {
+                    result["errors"] = json!({"Indexers": "Waiting for episode dates for this edition. Only YouTube was searched."});
+                }
+                return Ok(result);
             }
         }
         if source == "both" {
@@ -4499,9 +4566,12 @@ impl ControlPlane for MonarrRuntime {
         }
         self.gate_media_kind(Some(item.kind))?;
         #[cfg(feature = "media-library")]
-        self.media
-            .ensure_search_released(id, req.get("node_id").and_then(Value::as_str), None)
-            .await?;
+        {
+            let node = req.get("node_id").and_then(Value::as_str);
+            if !self.youtube_edition_released(id, node, None).await? {
+                self.media.ensure_search_released(id, node, None).await?;
+            }
+        }
         let candidates = self
             .youtube
             .search_youtube_candidates(&item, query, limit)
@@ -8157,7 +8227,18 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn unified_search(&self, query: &str, sources: Option<&str>) -> Result<Value> {
-        self.cp_unified_search(query, sources).await
+        self.cp_unified_search(query, sources, false, None).await
+    }
+
+    async fn unified_search_with_options(
+        &self,
+        query: &str,
+        sources: Option<&str>,
+        youtube_all: bool,
+        language: Option<&str>,
+    ) -> Result<Value> {
+        self.cp_unified_search(query, sources, youtube_all, language)
+            .await
     }
 
     async fn unified_search_add(&self, req: Value) -> Result<Value> {
@@ -8185,6 +8266,102 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[cfg(feature = "media-tv")]
+    #[tokio::test]
+    async fn youtube_edition_needs_local_evidence_and_a_released_original() {
+        let tmp = TempDirGuard::new("monarr-yt-edition");
+        let root = tmp.0.canonicalize().unwrap();
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = root.clone();
+        cfg.general.db_path = Some(root.join("monarr.db"));
+        cfg.modules.media_tv = true;
+        cfg.modules.media_feeds = true;
+        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
+        let rt = MonarrRuntime::build(cfg).await.unwrap();
+        let now = Utc::now();
+        let base = CatalogItem {
+            id: "original".into(),
+            kind: MediaKind::Tv,
+            title: "Example".into(),
+            year: Some(2009),
+            external_id: None,
+            monitored: false,
+            quality_profile: "default".into(),
+            root_path: root.join("Example"),
+            status: "partial".into(),
+            metadata_json: json!({"tvdb_id":123}),
+            created_at: now,
+            updated_at: now,
+        };
+        let dub = CatalogItem {
+            id: "edition".into(),
+            title: "Example (RU)".into(),
+            year: None,
+            root_path: root.join("Example (RU)"),
+            status: "available".into(),
+            metadata_json: json!({"source_app":"filesystem","file_count":1}),
+            ..base.clone()
+        };
+        rt.db.upsert_catalog_item(&base).await.unwrap();
+        rt.db.upsert_catalog_item(&dub).await.unwrap();
+        let mut episode = monarr_core::CatalogNode {
+            id: "episode".into(),
+            catalog_item_id: base.id.clone(),
+            parent_node_id: None,
+            node_kind: monarr_core::CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(1),
+            title: "Episode One".into(),
+            monitored: false,
+            air_or_release_at: Some(now),
+            status: monarr_core::NodeStatus::Missing,
+            cutoff_met: false,
+            domain_meta: json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        rt.db
+            .upsert_catalog_nodes_batch(std::slice::from_ref(&episode))
+            .await
+            .unwrap();
+        let eligible = || rt.youtube_edition_released(&dub.id, None, None);
+        assert!(!eligible().await.unwrap());
+        std::fs::create_dir_all(&dub.root_path).unwrap();
+        let path = dub.root_path.join("episode.mp4");
+        std::fs::write(&path, [42; 4096]).unwrap();
+        let file = monarr_db::MediaFileEntry::discovered(
+            &dub.id,
+            path.clone(),
+            &std::fs::metadata(&path).unwrap(),
+        );
+        rt.db.insert_media_file(&file).await.unwrap();
+        assert!(eligible().await.unwrap());
+        assert!(rt
+            .media
+            .ensure_search_released(&dub.id, None, None)
+            .await
+            .is_err());
+        assert!(!rt
+            .youtube_edition_released(&dub.id, Some("missing"), None)
+            .await
+            .unwrap());
+        assert!(!rt
+            .youtube_edition_released(&dub.id, None, Some(1))
+            .await
+            .unwrap());
+        episode.air_or_release_at = Some(now + chrono::Duration::days(10));
+        rt.db
+            .upsert_catalog_nodes_batch(std::slice::from_ref(&episode))
+            .await
+            .unwrap();
+        assert!(matches!(eligible().await, Err(MonarrError::Policy(_))));
+        episode.air_or_release_at = Some(now);
+        rt.db.upsert_catalog_nodes_batch(&[episode]).await.unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(!eligible().await.unwrap());
+        rt.shutdown(std::time::Duration::from_secs(2)).await;
     }
 
     #[tokio::test]

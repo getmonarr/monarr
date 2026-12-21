@@ -20,10 +20,19 @@ impl MonarrRuntime {
         if matches!(kind, MediaKind::Tv | MediaKind::Movie)
             && self.gate(ModuleId::MediaFeeds).is_ok()
         {
-            val["official_youtube_channels"] = json!(
+            let channels =
                 monarr_arr::domains::youtube::official_channels(&prov.item, &prov.external_ids)
-                    .unwrap_or_default()
-            );
+                    .unwrap_or_default();
+            if channels.is_empty() && kind == MediaKind::Tv {
+                if let Some(channel) = self
+                    .youtube
+                    .cached_youtube_channel(&prov.item, &prov.external_ids)
+                    .await
+                {
+                    val["discovered_youtube_channel"] = json!(channel);
+                }
+            }
+            val["official_youtube_channels"] = json!(channels);
         }
         checked::annotate_files(&self.db, &mut val, "files", Some(item_id)).await?;
         if let Ok(enrichment) = self.library_artwork_enrichment().await {

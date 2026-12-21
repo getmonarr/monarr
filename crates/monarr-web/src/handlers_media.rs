@@ -171,6 +171,8 @@ pub(crate) struct LibraryParams {
 pub(crate) struct UnifiedSearchParams {
     q: Option<String>,
     sources: Option<String>,
+    #[serde(default)]
+    youtube_all: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -574,7 +576,18 @@ pub(crate) async fn api_unified_search(
     if q.is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "query 'q' cannot be empty");
     }
-    json_control_result(st.control.unified_search(q, p.sources.as_deref()).await)
+    // Only pass the browser's primary language hint to the local directory.
+    let language = headers
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(['-', ',', ';']).next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    json_control_result(
+        st.control
+            .unified_search_with_options(q, p.sources.as_deref(), p.youtube_all, language)
+            .await,
+    )
 }
 
 pub(crate) async fn api_unified_search_add(

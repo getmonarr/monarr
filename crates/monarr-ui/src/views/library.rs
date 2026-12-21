@@ -4354,10 +4354,10 @@ __preset__:
     merge_output_format: \"mp4\"
 
 Plex TV Show by Date:
-  \"Veritasium\":
-    url: \"https://www.youtube.com/channel/UCHnyfMqiRRG1u-2MsSQLbXA\"
-  \"3Blue1Brown\":
-    url: \"https://www.youtube.com/channel/UCYO_jab_esuFRV4b17AJtAw\"";
+  # Replace CHANNEL_NAME and CHANNEL_ID for each channel.
+  # Use the 24-character ID starting with UC.
+  \"CHANNEL_NAME\":
+    url: \"https://www.youtube.com/channel/CHANNEL_ID\"";
 
         vec![
             div_t(

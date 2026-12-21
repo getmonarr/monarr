@@ -2792,6 +2792,16 @@ pub trait ControlPlane: Send + Sync {
             "unified search not implemented".into(),
         ))
     }
+    /// Broad YouTube discovery requires a separate, explicit opt-in.
+    async fn unified_search_with_options(
+        &self,
+        query: &str,
+        sources: Option<&str>,
+        _youtube_all: bool,
+        _language: Option<&str>,
+    ) -> Result<Value> {
+        self.unified_search(query, sources).await
+    }
     async fn unified_search_add(&self, _req: Value) -> Result<Value> {
         Err(MonarrError::Internal(
             "unified search add not implemented".into(),
