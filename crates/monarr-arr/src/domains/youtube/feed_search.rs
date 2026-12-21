@@ -1,6 +1,7 @@
 //! Find & Add discovers feeds. It must never grant permission to download
 //! episodes for a catalog item (that requires official_channels separately).
 use super::*;
+use discovery::Candidate;
 
 pub(super) fn words(s: &str) -> String {
     s.replace('&', " and ")
@@ -21,20 +22,30 @@ pub(super) fn title_prefix(title: &str, query: &str) -> bool {
 }
 
 struct Feed {
-    id: String,
-    title: String,
+    channel: Candidate,
     linked_title: Option<String>,
-    subtitle: String,
     thumbnail: Option<String>,
 }
 
 impl Feed {
-    fn resolved(self) -> ResolvedChannel {
+    fn result(self) -> Value {
+        let id = &self.channel.id;
+        let subtitle = match &self.linked_title {
+            Some(title) => format!("Linked to {title} · {id}"),
+            None if self.channel.language_name.is_empty() => format!("YouTube · {id}"),
+            None => format!("{} · {id}", self.channel.language_name),
+        };
+        let mut row = result_row(self.resolved(), &subtitle, true);
+        self.channel.annotate(&mut row);
+        row
+    }
+
+    fn resolved(&self) -> ResolvedChannel {
         ResolvedChannel {
-            channel_url: format!("https://www.youtube.com/channel/{}", self.id),
-            channel_id: self.id,
-            title: self.title,
-            thumbnail_url: self.thumbnail,
+            channel_url: format!("https://www.youtube.com/channel/{}", self.channel.id),
+            channel_id: self.channel.id.clone(),
+            title: self.channel.name.clone(),
+            thumbnail_url: self.thumbnail.clone(),
             handle: None,
             fanart_url: None,
             playlist_id: None,
@@ -84,12 +95,12 @@ impl YouTubeEngine {
                         let id: String = r.get(0)?;
                         let title: String = r.get(1)?;
                         Ok(Feed {
-                            subtitle: format!("Linked to {title} · {id}"),
-                            title: r
-                                .get::<_, Option<String>>(2)?
-                                .unwrap_or_else(|| title.clone()),
+                            channel: Candidate::linked(
+                                id,
+                                r.get::<_, Option<String>>(2)?
+                                    .unwrap_or_else(|| title.clone()),
+                            ),
                             linked_title: Some(title),
-                            id,
                             thumbnail: r.get(3)?,
                         })
                     })
@@ -121,7 +132,7 @@ impl YouTubeEngine {
                 .is_some_and(|title| words(title) == needle)
         });
         for feed in linked {
-            if is_valid_channel_id(&feed.id)
+            if is_valid_channel_id(&feed.channel.id)
                 && direct_id.map_or_else(
                     || {
                         feed.linked_title.as_deref().is_some_and(|title| {
@@ -129,9 +140,9 @@ impl YouTubeEngine {
                             title == needle || (!exact && title_prefix(&title, &needle))
                         })
                     },
-                    |cid| cid == feed.id,
+                    |cid| cid == feed.channel.id,
                 )
-                && seen.insert(feed.id.clone())
+                && seen.insert(feed.channel.id.clone())
             {
                 feeds.push(feed);
             }
@@ -153,22 +164,19 @@ impl YouTubeEngine {
             }
             Err(e) => return Err(e),
         };
-        for channel in discovered {
-            if !seen.insert(channel.id.clone()) {
-                continue;
+        for mut channel in discovered {
+            if seen.insert(channel.id.clone()) {
+                feeds.push(Feed {
+                    channel,
+                    linked_title: None,
+                    thumbnail: None,
+                });
+            } else if let Some(link) = feeds.iter_mut().find(|f| f.channel.id == channel.id) {
+                // The linked title stays authoritative, even when a directory
+                // lookup for another edition also returns its publisher.
+                channel.name = std::mem::take(&mut link.channel.name);
+                link.channel = channel;
             }
-            let subtitle = if channel.language_name.is_empty() {
-                format!("YouTube · {}", channel.id)
-            } else {
-                format!("{} · {}", channel.language_name, channel.id)
-            };
-            feeds.push(Feed {
-                id: channel.id,
-                title: channel.name,
-                linked_title: None,
-                subtitle,
-                thumbnail: None,
-            });
         }
         Ok(feeds)
     }
@@ -278,14 +286,7 @@ impl YouTubeEngine {
             Err(MonarrError::Network(_) | MonarrError::Policy(_)) if youtube_all => Vec::new(),
             Err(e) => return Err(e),
         };
-        let mut rows: Vec<_> = feeds
-            .into_iter()
-            .take(limit)
-            .map(|f| {
-                let subtitle = f.subtitle.clone();
-                result_row(f.resolved(), &subtitle, true)
-            })
-            .collect();
+        let mut rows: Vec<_> = feeds.into_iter().take(limit).map(Feed::result).collect();
         if !youtube_all {
             return Ok(rows);
         }
@@ -311,6 +312,16 @@ impl YouTubeEngine {
             {
                 found["official"] = Value::Bool(true);
                 found["subtitle"] = row["subtitle"].clone();
+                for key in [
+                    "language",
+                    "language_name",
+                    "subscriber_count",
+                    "subscriber_text",
+                ] {
+                    if !row[key].is_null() {
+                        found[key] = row[key].clone();
+                    }
+                }
             } else if channels.len() < limit {
                 channels.push(row);
             }
@@ -333,8 +344,8 @@ impl YouTubeEngine {
         self.confirmed_feeds(q, direct, None, 1, Some(id))
             .await?
             .into_iter()
-            .find(|feed| feed.id == id)
-            .map(Feed::resolved)
+            .find(|feed| feed.channel.id == id)
+            .map(|f| f.resolved())
             .ok_or_else(rejected)
     }
 }

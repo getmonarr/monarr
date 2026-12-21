@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
@@ -1276,19 +1276,77 @@ async fn post_innertube_browse(
     monarr_kernel::http::read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES).await
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct VerifiedChannel {
+    pub title: String,
+    pub subscriber_count: Option<u64>,
+    pub subscriber_text: Option<String>,
+}
+
+// Both requests use en-US. Require the entire label because handles and video
+// totals share these fields. Keep YouTube's rounded text for display.
+fn subscribers(text: &str) -> Option<(u64, String)> {
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:([0-9]{1,3}(?:\.[0-9]{1,3})?)([KMB])",
+            r"|([0-9]+|[0-9]{1,3}(?:,[0-9]{3})+))\p{Zs}+subscribers?$"
+        ))
+        .expect("valid subscriber label")
+    });
+    let text = text.trim();
+    let fields = LABEL.captures(text)?;
+    let count = if let Some(full) = fields.get(3) {
+        full.as_str().replace(',', "").parse().ok()?
+    } else {
+        let scale = match &fields[2] {
+            "K" => 1_000.0,
+            "M" => 1_000_000.0,
+            "B" => 1_000_000_000.0,
+            _ => return None,
+        };
+        (fields[1].parse::<f64>().ok()? * scale).round() as u64
+    };
+    Some((count, text.to_owned()))
+}
+
 /// Only a badge on the requested channel's own header identifies its publisher.
 /// The caller still needs independent evidence tying that publisher to a show.
-pub(super) async fn verified_channel_title(
+pub(super) async fn verified_channel(
     http: &reqwest::Client,
     channel_id: &str,
     base: Option<&str>,
-) -> Result<Option<String>> {
+) -> Result<Option<VerifiedChannel>> {
     if !is_valid_channel_id(channel_id) {
         return Err(MonarrError::Parse("invalid YouTube channel ID".into()));
     }
     let body = browse_request_body(&innertube_web_context(), None, channel_id, None);
     let page = post_innertube_browse(http, &body, base).await?;
-    Ok(parse_verified_channel_title(&page, channel_id).map(str::to_owned))
+    Ok(parse_verified_channel(&page, channel_id))
+}
+
+fn parse_verified_channel(page: &Value, channel_id: &str) -> Option<VerifiedChannel> {
+    let title = parse_verified_channel_title(page, channel_id)?;
+    let header = &page["header"];
+    let audience = if let Some(legacy) = header.get("c4TabbedHeaderRenderer") {
+        extract_text(legacy.get("subscriberCountText"))
+            .as_deref()
+            .and_then(subscribers)
+    } else {
+        header
+            .pointer("/pageHeaderRenderer/content/pageHeaderViewModel/metadata/contentMetadataViewModel/metadataRows")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["metadataParts"].as_array())
+            .flatten()
+            .find_map(|part| subscribers(part["text"]["content"].as_str()?))
+    };
+    let (subscriber_count, subscriber_text) = audience.unzip();
+    Some(VerifiedChannel {
+        title: title.to_owned(),
+        subscriber_count,
+        subscriber_text,
+    })
 }
 
 fn parse_verified_channel_title<'a>(page: &'a Value, channel_id: &str) -> Option<&'a str> {
@@ -2318,20 +2376,26 @@ fn collect_search_channels(
                             extract_text(cr.get("title")).unwrap_or_else(|| cid.to_string());
                         // Newer cards put the handle in subscriberCountText and
                         // the subscriber count in videoCountText.
-                        let (label, subs) = match extract_text(cr.get("subscriberCountText")) {
-                            Some(s) if !s.starts_with('@') => (None, Some(s)),
-                            h => (h, extract_text(cr.get("videoCountText"))),
-                        };
+                        let label = extract_text(cr.get("subscriberCountText"));
+                        let (subscriber_count, subscriber_text) = label
+                            .as_deref()
+                            .and_then(subscribers)
+                            .or_else(|| {
+                                extract_text(cr.get("videoCountText"))
+                                    .as_deref()
+                                    .and_then(subscribers)
+                            })
+                            .unzip();
                         let handle = cr
                             .pointer("/navigationEndpoint/browseEndpoint/canonicalBaseUrl")
                             .and_then(Value::as_str)
                             .map(|s| s.trim_start_matches('/'))
                             .filter(|s| s.starts_with('@'))
-                            .or(label.as_deref());
-                        let subtitle = match (handle, subs) {
+                            .or(label.as_deref().filter(|s| s.starts_with('@')));
+                        let subtitle = match (handle, subscriber_text.as_deref()) {
                             (Some(h), Some(s)) => format!("{h} · {s}"),
                             (Some(h), None) => h.to_owned(),
-                            (None, Some(s)) => s,
+                            (None, Some(s)) => s.to_owned(),
                             _ => "YouTube Channel".to_string(),
                         };
                         let overview = extract_text(cr.get("descriptionSnippet"));
@@ -2348,6 +2412,8 @@ fn collect_search_channels(
                             "title": title,
                             "subtitle": subtitle,
                             "handle": handle,
+                            "subscriber_count": subscriber_count,
+                            "subscriber_text": subscriber_text,
                             "thumbnail_url": thumbnail_url,
                             "overview": overview,
                             "channel_url": channel_url,
@@ -3150,22 +3216,32 @@ mod tests {
             "metadata": {"channelMetadataRenderer": {"externalId": CHANNEL_ID, "title": "Example"}},
             "header": {"pageHeaderRenderer": {
                 "pageTitle": "Example",
-                "content": {"pageHeaderViewModel": {"title": {"dynamicTextViewModel": {
-                    "text": {"attachmentRuns": [{}, run]}
-                }}}}
+                "content": {"pageHeaderViewModel": {
+                    "title": {"dynamicTextViewModel": {"text": {"attachmentRuns": [{}, run]}}},
+                    "metadata": {"contentMetadataViewModel": {"metadataRows": [
+                        {"metadataParts": [{"text":{"content":"@Example"}}]},
+                        {"metadataParts": [
+                            {"text":{"content":"50 videos"}},
+                            {"text":{"content":"1.23M subscribers"}}
+                        ]}
+                    ]}}
+                }}
             }}
         });
+        let channel = parse_verified_channel(&page, CHANNEL_ID).unwrap();
+        assert_eq!(channel.title, "Example");
+        assert_eq!(channel.subscriber_count, Some(1_230_000));
         assert_eq!(
-            parse_verified_channel_title(&page, CHANNEL_ID),
-            Some("Example")
+            channel.subscriber_text.as_deref(),
+            Some("1.23M subscribers")
         );
         assert_eq!(
-            parse_verified_channel_title(&page, "UCuAXFkgsw1L7xaCfnd5JJOw"),
+            parse_verified_channel(&page, "UCuAXFkgsw1L7xaCfnd5JJOw"),
             None
         );
         let mut wrong = page.clone();
         wrong["header"]["pageHeaderRenderer"]["pageTitle"] = json!("Unrelated");
-        assert_eq!(parse_verified_channel_title(&wrong, CHANNEL_ID), None);
+        assert_eq!(parse_verified_channel(&wrong, CHANNEL_ID), None);
         let mut unverified = page.clone();
         unverified["contents"] = json!([page]);
         unverified["header"]["pageHeaderRenderer"]["content"] = json!({
@@ -3173,7 +3249,7 @@ mod tests {
                 "text": {"content": "CHECK_CIRCLE_FILLED", "attachmentRuns": [{"label": "Verified"}]}
             }}}
         });
-        assert_eq!(parse_verified_channel_title(&unverified, CHANNEL_ID), None);
+        assert_eq!(parse_verified_channel(&unverified, CHANNEL_ID), None);
     }
 
     #[test]
@@ -3187,16 +3263,24 @@ mod tests {
                 }}]
             }}
         });
+        let channel = parse_verified_channel(&page, CHANNEL_ID).unwrap();
+        assert_eq!(channel.title, "Example");
+        assert_eq!(channel.subscriber_count, None);
+        assert_eq!(channel.subscriber_text, None);
+        page["header"]["c4TabbedHeaderRenderer"]["subscriberCountText"] =
+            json!({"runs": [{"text":"4.56K"}, {"text":" subscribers"}]});
+        let channel = parse_verified_channel(&page, CHANNEL_ID).unwrap();
+        assert_eq!(channel.subscriber_count, Some(4_560));
         assert_eq!(
-            parse_verified_channel_title(&page, CHANNEL_ID),
-            Some("Example")
+            channel.subscriber_text.as_deref(),
+            Some("4.56K subscribers")
         );
         page["header"]["c4TabbedHeaderRenderer"]["channelId"] = json!("UCuAXFkgsw1L7xaCfnd5JJOw");
-        assert_eq!(parse_verified_channel_title(&page, CHANNEL_ID), None);
+        assert_eq!(parse_verified_channel(&page, CHANNEL_ID), None);
         page["header"]["c4TabbedHeaderRenderer"]["channelId"] = json!(CHANNEL_ID);
         page["header"]["c4TabbedHeaderRenderer"]["badges"][0]["metadataBadgeRenderer"]["style"] =
             json!("BADGE_STYLE_TYPE_SIMPLE");
-        assert_eq!(parse_verified_channel_title(&page, CHANNEL_ID), None);
+        assert_eq!(parse_verified_channel(&page, CHANNEL_ID), None);
     }
 
     #[test]
@@ -3218,6 +3302,22 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["channel_id"], CHANNEL_ID);
         assert_eq!(rows[0]["subtitle"], "@Blippi · 22M subscribers");
+        assert_eq!(rows[0]["subscriber_count"], 22_000_000);
+        assert_eq!(rows[0]["subscriber_text"], "22M subscribers");
+    }
+
+    #[test]
+    fn channel_search_ignores_video_totals_and_unrelated_subscriber_mentions() {
+        let payload = json!({"channelRenderer": {
+            "channelId": CHANNEL_ID,
+            "subscriberCountText": {"simpleText": "@Example"},
+            "videoCountText": {"simpleText": "150 videos"},
+            "descriptionSnippet": {"simpleText": "1B subscribers"}
+        }});
+        let rows = parse_innertube_channel_search_response(&payload, 1);
+        assert_eq!(rows[0]["subtitle"], "@Example");
+        assert!(rows[0]["subscriber_count"].is_null());
+        assert!(rows[0]["subscriber_text"].is_null());
     }
 
     #[test]
@@ -3234,7 +3334,7 @@ mod tests {
                                             "channelRenderer": {
                                                 "channelId": "UC5PYHgAzJ1wLEidB58SK6Xw",
                                                 "title": { "simpleText": "Blippi - Educational Videos for Kids" },
-                                                "subscriberCountText": { "simpleText": "22M subscribers" },
+                                                "subscriberCountText": { "simpleText": "22,000,000 subscribers" },
                                                 "descriptionSnippet": { "runs": [{ "text": "Learn with Blippi!" }] },
                                                 "navigationEndpoint": { "browseEndpoint": { "canonicalBaseUrl": "/@Blippi" } },
                                                 "thumbnail": { "thumbnails": [{ "url": "//yt3.ggpht.com/blippi=s176" }] }
@@ -3254,7 +3354,9 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["channel_id"], "UC5PYHgAzJ1wLEidB58SK6Xw");
         assert_eq!(rows[0]["title"], "Blippi - Educational Videos for Kids");
-        assert_eq!(rows[0]["subtitle"], "@Blippi · 22M subscribers");
+        assert_eq!(rows[0]["subtitle"], "@Blippi · 22,000,000 subscribers");
+        assert_eq!(rows[0]["subscriber_count"], 22_000_000);
+        assert_eq!(rows[0]["subscriber_text"], "22,000,000 subscribers");
         assert_eq!(
             rows[0]["channel_url"],
             "https://www.youtube.com/channel/UC5PYHgAzJ1wLEidB58SK6Xw"

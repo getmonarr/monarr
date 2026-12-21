@@ -838,11 +838,12 @@ fn youtube_results(search: Search, rep: &Value, jobs: &[Job]) -> AnyView {
         let title = s_field(video, &["title"]);
         let channel = s_field(video, &["channel"]);
         let seconds = i_field(video, &["duration_secs"]);
-        let sub = if seconds > 0 {
-            format!("{channel} · {}", fmt_duration(seconds))
-        } else {
-            channel.to_owned()
-        };
+        let mut info = vec![channel.to_owned(), channels::facts(video)];
+        if seconds > 0 {
+            info.push(fmt_duration(seconds));
+        }
+        info.retain(|s| !s.is_empty());
+        let sub = info.join(" · ");
         let thumb = s_field(video, &["thumbnail_url"]);
         let thumb = if thumb.is_empty() {
             k::div(

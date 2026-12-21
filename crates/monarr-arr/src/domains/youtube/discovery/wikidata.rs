@@ -112,6 +112,7 @@ fn parse(key: &Lookup, data: &Value) -> Result<Vec<Candidate>> {
             lang: field("lang").to_owned(),
             language_name: field("languageName").to_owned(),
             original: !field("lang").is_empty() && field("lang") == field("original"),
+            ..Candidate::default()
         };
         if let Some(other) = group.iter_mut().find(|c| c.id == id) {
             // A multilingual series may have more than one original language.

@@ -18,6 +18,8 @@ pub struct MetadataLookupCandidate {
     pub kind: String,
     pub title: String,
     pub year: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_language: Option<String>,
     pub overview: Option<String>,
     pub network_or_studio: Option<String>,
     pub poster_url: Option<String>,
@@ -373,6 +375,7 @@ impl TmdbClient {
                 kind: "movie".to_string(),
                 title,
                 year: year_u,
+                original_language: super::lookup_language(&row["original_language"]),
                 overview: row
                     .get("overview")
                     .and_then(Value::as_str)
@@ -442,6 +445,7 @@ impl TmdbClient {
                 kind: "tv".to_string(),
                 title,
                 year: year_u,
+                original_language: super::lookup_language(&row["original_language"]),
                 overview: row
                     .get("overview")
                     .and_then(Value::as_str)

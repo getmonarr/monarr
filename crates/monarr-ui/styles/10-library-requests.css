@@ -646,6 +646,21 @@
 .request-discovery .poster-card .poster-title { margin-bottom: auto; }
 .request-discovery .poster-card .poster-sub { color: var(--ink-2); }
 .request-discovery .discover-status { font-size: var(--text-sm); font-weight: 600; }
+.modal-card.req-detail-modal { overflow-y:auto; overscroll-behavior:contain; }
+.req-detail-modal > .stack { flex:none; }
+.req-detail-head-meta :is(.badge,h3) { white-space:normal; overflow-wrap:anywhere; }
+.channel-options select { min-width:0; max-width:100%; }
+.channel-facts {
+  font-size:var(--text-sm);
+  font-weight:600;
+  font-variant-numeric:tabular-nums;
+  color:var(--ink-1);
+  overflow-wrap:anywhere;
+  margin-block:3px;
+}
+@media (max-width:740px), (pointer:coarse) {
+  .channel-options select { min-height:44px; }
+}
 
 /* Keep whole-show settings distinct from the selected video's controls. */
 .series-caption-fields {

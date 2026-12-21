@@ -3364,6 +3364,7 @@ fn find_add_modal(app: AppState) -> AnyView {
     let query = dom::sig_str("");
     let src_filter = dom::sig_str("all");
     let channel_scope = dom::sig_str("official");
+    let channel_order = dom::sig_str("best");
     let result_query = StoredValue::new(String::new());
     let results = dom::sig_vals();
     let src_status = dom::sig_vals();
@@ -3447,15 +3448,17 @@ fn find_add_modal(app: AppState) -> AnyView {
     k::effect(Box::new(move || {
         invalidate_search();
         open_tick.update(|n| *n = n.wrapping_add(1));
-        if let Some(init_q) = app.find_add_open.get() {
+        if let Some(target) = app.find_add_open.get() {
             app.refresh_buckets();
             let cur_b = app.active_bucket.get_untracked();
             sel_bucket.set(cur_b);
             mode.set("search".to_string());
+            src_filter.set(target.source.into());
             channel_scope.set("official".into());
+            channel_order.set("best".into());
             added_keys.set(Vec::new());
             new_bucket_open.set(false);
-            let trimmed = init_q.trim().to_string();
+            let trimmed = target.query.trim().to_string();
             query.set(trimmed.clone());
             if !trimmed.is_empty() {
                 run_unified(Some(trimmed));
@@ -3675,7 +3678,7 @@ fn find_add_modal(app: AppState) -> AnyView {
                         Box::new(move || matches!(src_filter.get().as_str(), "all" | "youtube")),
                         Box::new(move || {
                             k::div(
-                                "flex wrap g-6",
+                                "channel-options flex wrap g-6",
                                 vec![
                                     dom::label_for("find-youtube", "YouTube".into()),
                                     dom::select_ex(
@@ -3695,6 +3698,30 @@ fn find_add_modal(app: AppState) -> AnyView {
                                                 ),
                                                 ("all".into(), "Show all channels".into()),
                                             ]
+                                        }),
+                                    ),
+                                    k::show_if(
+                                        Box::new(move || {
+                                            results.with(|rows| {
+                                                rows.iter()
+                                                    .filter(|row| {
+                                                        s_field(row, &["source"]) == "youtube"
+                                                    })
+                                                    .nth(1)
+                                                    .is_some()
+                                            })
+                                        }),
+                                        Box::new(move || {
+                                            dom::select_static(
+                                                "input-sm",
+                                                "Sort YouTube channels",
+                                                channel_order,
+                                                &[
+                                                    ("best", "Best match"),
+                                                    ("subscribers", "Most subscribers"),
+                                                    ("language", "Language (A–Z)"),
+                                                ],
+                                            )
                                         }),
                                     ),
                                 ],
@@ -3776,14 +3803,15 @@ fn find_add_modal(app: AppState) -> AnyView {
                         vec![k::dyn_v(Box::new(move || {
                             let added_now = added_keys.get();
                             let request = generation.get_untracked();
-                            let rows: Vec<AnyView> = results
-                                .get()
+                            let mut matches = results.get();
+                            channels::sort_matches(&mut matches, &channel_order.get());
+                            let rows: Vec<AnyView> = matches
                                 .into_iter()
                                 .map(|r| {
                                     let src = s_field(&r, &["source"]).to_string();
                                     let ext_id = s_field(&r, &["external_id"]).to_string();
                                     let title = s_field(&r, &["title"]).to_string();
-                                    let subtitle = s_field(&r, &["subtitle"]).to_string();
+                                    let mut subtitle = s_field(&r, &["subtitle"]).to_string();
                                     let yr = i_field(&r, &["year"]);
                                     let poster = s_field(&r, &["poster_url"]).to_string();
                                     let ov = s_field(&r, &["overview"]).to_string();
@@ -3841,7 +3869,32 @@ fn find_add_modal(app: AppState) -> AnyView {
                                     if official {
                                         labels.push(dom::span_t("badge ok", "Official".into()));
                                     }
+                                    if matches!(src.as_str(), "tv" | "movie") {
+                                        let language = dom::original_language(&r);
+                                        if !language.is_empty() {
+                                            labels.push(dom::span_t("badge", language));
+                                        }
+                                    }
                                     let mut info_kids = vec![k::div("flex wrap ai-c g-6", labels)];
+                                    if src == "youtube" {
+                                        let facts = channels::facts(&r);
+                                        if !facts.is_empty() {
+                                            info_kids.push(dom::div_t(
+                                                "channel-facts sensitive-text",
+                                                facts,
+                                            ));
+                                            // The compatibility subtitle can repeat both facts.
+                                            // Keep the publisher identifier or explicit library link.
+                                            if !subtitle.starts_with("Linked to ") {
+                                                let handle = s_field(&r, &["handle"]);
+                                                subtitle = if handle.is_empty() {
+                                                    ext_id.clone()
+                                                } else {
+                                                    handle.to_owned()
+                                                };
+                                            }
+                                        }
+                                    }
                                     if !subtitle.is_empty() {
                                         info_kids.push(dom::div_t(
                                             "field-hint sensitive-text",
