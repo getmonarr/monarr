@@ -1877,11 +1877,62 @@ fn explicit_direct_play(m: &Value) -> bool {
         && json_rating_key(m).is_some()
         && m.pointer("/Player/state").and_then(Value::as_str) == Some("playing")
         && m.get("TranscodeSession").is_none()
-        && m.pointer("/Media/0/Part/0/decision")
+        && (m
+            .pointer("/Media/0/Part/0/decision")
             .and_then(Value::as_str)
             .is_some_and(|d| {
                 d.eq_ignore_ascii_case("directplay") || d.eq_ignore_ascii_case("direct play")
             })
+            || finished_local_player(m))
+}
+
+// Plex can remove the transport Session and all playback decisions before
+// removing the local Player at EOF. Require one original video part and
+// agreement at all three duration levels. A missing decision alone is
+// insufficient. The observer still requires repeated, fresh, identical polls.
+fn finished_local_player(m: &Value) -> bool {
+    let Some([media]) = m["Media"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    let Some([part]) = media["Part"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    let Some(streams) = part["Stream"].as_array() else {
+        return false;
+    };
+    let clean = |row: &Value| {
+        [
+            "decision",
+            "videoDecision",
+            "audioDecision",
+            "TranscodeSession",
+        ]
+        .iter()
+        .all(|field| row.get(*field).is_none())
+    };
+    m.get("Session").is_none()
+        && m["Player"]["local"] == true
+        && m["Player"]["relayed"] == false
+        && m["duration"].as_u64().is_some_and(|d| d > 0)
+        && m["viewOffset"] == m["duration"]
+        && media["duration"] == m["duration"]
+        && part["duration"] == m["duration"]
+        && part["size"].as_u64().is_some_and(|s| s > 0)
+        && part["key"]
+            .as_str()
+            .is_some_and(|k| k.starts_with("/library/parts/"))
+        && media["container"].as_str().is_some_and(|s| !s.is_empty())
+        && media["container"] == part["container"]
+        && [m, media, part].into_iter().chain(streams).all(clean)
+        && streams.iter().any(|s| {
+            s["streamType"] == 1 && s["codec"].is_string() && s["codec"] == media["videoCodec"]
+        })
+        && streams.iter().any(|s| {
+            s["streamType"] == 2
+                && s["selected"] == true
+                && s["codec"].is_string()
+                && s["codec"] == media["audioCodec"]
+        })
 }
 
 fn parse_session_item(m: &Value, mask_usernames: bool, include_ips: bool) -> PlexSessionSummary {
@@ -2761,6 +2812,41 @@ mod tests {
                 "expected select_poster rejection for {bad_poster}"
             );
         }
+    }
+
+    #[test]
+    fn completed_direct_play_local_player_can_outlive_its_transport_at_eof() {
+        let row = serde_json::json!({
+            "sessionKey":"s","ratingKey":"r","viewOffset":1000,"duration":1000,
+            "Player":{"state":"playing","local":true,"relayed":false},
+            "Media":[{"duration":1000,"container":"mkv","videoCodec":"h264","audioCodec":"ac3",
+                "Part":[{"key":"/library/parts/12/file.mkv","duration":1000,"size":123,"container":"mkv",
+                    "Stream":[{"streamType":1,"codec":"h264"},{"streamType":2,"codec":"ac3","selected":true}]}]}]
+        });
+        assert!(explicit_direct_play(&row));
+        for path in [
+            "/viewOffset",
+            "/Media/0/duration",
+            "/Media/0/Part/0/duration",
+            "/Media/0/Part/0/Stream/1/selected",
+            "/Player/local",
+            "/Player/relayed",
+            "/Media/0/Part/0/key",
+            "/Media/0/Part/0/size",
+        ] {
+            let mut incomplete = row.clone();
+            *incomplete.pointer_mut(path).unwrap() = Value::Null;
+            assert!(!explicit_direct_play(&incomplete), "{path}");
+        }
+        let mut changed = row.clone();
+        changed["Session"] = serde_json::json!({"id":"active"});
+        assert!(!explicit_direct_play(&changed));
+        let mut changed = row.clone();
+        changed["Media"][0]["Part"][0]["Stream"][0]["decision"] = serde_json::json!("transcode");
+        assert!(!explicit_direct_play(&changed));
+        let mut changed = row;
+        changed["viewOffset"] = serde_json::json!(999);
+        assert!(!explicit_direct_play(&changed));
     }
 
     #[test]
