@@ -100,6 +100,37 @@ impl MonarrRuntime {
                 );
                 core_tasks.push(("library_storage", handle));
             }
+            #[cfg(all(
+                feature = "guardian",
+                feature = "media-tv",
+                feature = "bt-external",
+                feature = "indexers"
+            ))]
+            if serving {
+                let worker = Arc::clone(self);
+                let handle = scheduler.spawn_job(
+                    monarr_kernel::PeriodicJobSpec {
+                        name: "cleanuperr_tv_recovery",
+                        module_id: Some(ModuleId::Guardian),
+                        cadence: std::time::Duration::from_secs(
+                            cfg.guardian.cleanuperr.check_interval_secs.clamp(60, 86400),
+                        ),
+                        initial_delay: std::time::Duration::from_secs(120),
+                        jitter_pct: 10,
+                        admission: None,
+                        timeout: std::time::Duration::from_secs(600),
+                    },
+                    move || {
+                        let worker = Arc::clone(&worker);
+                        async move {
+                            if let Err(error) = Box::pin(worker.stall_recovery_tick()).await {
+                                warn!(error = %monarr_core::redact_text_secrets(&error.to_string()), "Cleanuperr TV recovery pass held");
+                            }
+                        }
+                    },
+                );
+                core_tasks.push(("cleanuperr_tv_recovery", handle));
+            }
             let maint_db = runtime.db.clone();
             let maint_tel = runtime.telemetry_db.clone();
             let maint_cfg = Arc::clone(&runtime.config);

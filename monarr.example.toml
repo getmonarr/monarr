@@ -348,6 +348,18 @@ audit_retention_days = 14
 # min_ratio = 1.0
 # bonus_point_keep = true
 
+[guardian.cleanuperr]
+# Live TV and Guardian automation may acquire a different 720p torrent after
+# three checks with no progress and cleared tracker obligations. This never stops or removes a job.
+# The separate cleanup worker stays disabled. Its preview mode prevents live
+# recovery too if you enable that worker with dry_run = true.
+recover_stalled_tv = true
+stalled_threshold_minutes = 60
+check_interval_secs = 900
+allowed_categories = ["tv-sonarr", "radarr"]
+enabled = false
+dry_run = true
+
 [maker]
 default_private = true
 created_by = "Monarr/0.1.0"

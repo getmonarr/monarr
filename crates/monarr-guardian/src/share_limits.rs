@@ -233,6 +233,26 @@ pub fn inspect_transfer_links(t: &TransferInfo) -> (u32, u64, usize) {
     (shared_hardlinks, max_nlink, missing_files)
 }
 
+/// A private alternate needs a known, enforced seeding policy before
+/// admission. This is never evidence that its obligations have been met.
+pub fn recovery_tracker_allowed(
+    host: &str,
+    category: &str,
+    cfg: &GuardianConfig,
+    rules: &GuardianRuleSet,
+) -> bool {
+    let transfer = TransferInfo {
+        is_private: true,
+        tracker_domain: Some(host.to_owned()),
+        category: Some(category.to_owned()),
+        ..Default::default()
+    };
+    let policy = resolve_tracker_policy(&transfer, cfg, rules);
+    policy.rule_name.is_some()
+        && policy.enforce_hnr
+        && (policy.min_seed_hours > 0.0 || policy.min_ratio > 0.0)
+}
+
 /// Evaluate whether a transfer has satisfied all private-tracker HnR obligations.
 pub fn is_hnr_satisfied_with_rules(
     t: &TransferInfo,

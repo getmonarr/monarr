@@ -1,4 +1,7 @@
 use super::*;
+
+#[cfg(all(feature = "media-tv", feature = "bt-external", feature = "indexers"))]
+mod stall_recovery;
 use chrono::Utc;
 use monarr_core::{BatchReviewReceipt, ReviewScopeKind};
 use monarr_guardian::{

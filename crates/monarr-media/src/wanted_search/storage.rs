@@ -45,7 +45,7 @@ pub(crate) fn prefer_720p(profile: &mut ArrQualityProfile) {
     }
 }
 
-fn protected(meta: &Value) -> bool {
+pub(super) fn protected(meta: &Value) -> bool {
     [
         "keep_original",
         "keep_existing",
@@ -128,16 +128,16 @@ pub(crate) fn matches_downloaded_video(
     }
 }
 
-struct Version {
-    file: MediaFileEntry,
-    detail: Option<MediaFileDetailsRow>,
-    px: u32,
+pub(super) struct Version {
+    pub(super) file: MediaFileEntry,
+    pub(super) detail: Option<MediaFileDetailsRow>,
+    pub(super) px: u32,
 }
 
 impl MediaManager {
     // Include ambiguous mappings, which can veto a replacement but never
     // authorize one. Avoid quadratic scans over long series.
-    async fn storage_versions(
+    pub(super) async fn storage_versions(
         &self,
         item: &CatalogItem,
         targets: &[String],

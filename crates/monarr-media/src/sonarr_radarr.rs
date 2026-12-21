@@ -1067,6 +1067,21 @@ impl MediaManager {
         #[cfg_attr(not(any(feature = "tv", feature = "movies")), allow(unused_variables))]
         intent: IndexerSearchIntent,
     ) -> Result<InteractiveSearchReport> {
+        self.search_with_incumbent(item_id, req, supplied, intent, None)
+            .await
+    }
+
+    // Only a proven Cleanuperr source may be omitted from queue scoring.
+    // Its release stays excluded, as do all blocklisted releases.
+    pub(crate) async fn search_with_incumbent(
+        &self,
+        item_id: &str,
+        req: InteractiveSearchRequest,
+        supplied: Option<&ReleaseCandidate>,
+        #[cfg_attr(not(any(feature = "tv", feature = "movies")), allow(unused_variables))]
+        intent: IndexerSearchIntent,
+        incumbent: Option<&str>,
+    ) -> Result<InteractiveSearchReport> {
         let started = Instant::now();
         let item =
             self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
@@ -1107,7 +1122,7 @@ impl MediaManager {
         };
 
         let blocklist_rows = self.db.list_blocklist_entries(None).await?;
-        let bindings = self.db.list_transfer_bindings_for_item(item_id).await?;
+        let mut bindings = self.db.list_transfer_bindings_for_item(item_id).await?;
         let mut bl_hashes = HashSet::new();
         let mut bl_titles = HashSet::new();
         for b in &blocklist_rows {
@@ -1117,12 +1132,15 @@ impl MediaManager {
             bl_titles.insert(b.source_title.clone());
         }
         for tb in &bindings {
-            if tb.blocklisted {
+            if tb.blocklisted || incumbent == Some(tb.id.as_str()) {
                 bl_hashes.insert(tb.info_hash.to_ascii_lowercase());
                 bl_titles.insert(tb.release_title.clone());
             }
         }
 
+        if let Some(id) = incumbent {
+            bindings.retain(|b| b.id != id);
+        }
         #[cfg(any(feature = "tv", feature = "movies"))]
         let files = self.db.list_media_files(Some(item_id.to_string())).await?;
         #[cfg(any(feature = "tv", feature = "movies"))]

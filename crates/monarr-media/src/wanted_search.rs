@@ -1,4 +1,8 @@
+#[cfg(feature = "tv")]
+pub(crate) mod recovery_manifest;
 mod repair;
+#[cfg(feature = "tv")]
+pub(crate) mod stall;
 #[cfg(any(feature = "tv", feature = "movies"))]
 pub(crate) mod storage;
 
@@ -1409,6 +1413,7 @@ mod tests {
 
     struct MockTransferBackend {
         dispatched: AtomicUsize,
+        controls: AtomicUsize,
         transfers: Mutex<Vec<TransferInfo>>,
     }
 
@@ -1416,6 +1421,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 dispatched: AtomicUsize::new(0),
+                controls: AtomicUsize::new(0),
                 transfers: Mutex::new(Vec::new()),
             }
         }
@@ -1444,6 +1450,9 @@ mod tests {
         async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
             let idx = self.dispatched.fetch_add(1, Ordering::SeqCst) + 1;
             let info_hash = match req.source {
+                monarr_core::TransferSource::TorrentBytes(_) => {
+                    TransferRouter::verified_release_hash(&req, None)?
+                }
                 monarr_core::TransferSource::Magnet(ref m) => m
                     .split("btih:")
                     .nth(1)
@@ -1460,6 +1469,7 @@ mod tests {
                 instance_id: "mock-qb".into(),
                 state: TransferState::Downloading,
                 progress: 0.5,
+                save_path: req.save_path.unwrap_or_default(),
                 category: req.category,
                 tags: req.tags,
                 added_at: Utc::now(),
@@ -1474,6 +1484,7 @@ mod tests {
             _action: TransferAction,
             _delete_policy: DeletePolicy,
         ) -> Result<()> {
+            self.controls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
         async fn health_check(&self) -> Result<()> {
@@ -1534,6 +1545,11 @@ mod tests {
     #[cfg(all(feature = "tv", feature = "movies"))]
     mod storage_tests {
         include!("wanted_search/storage_tests.rs");
+    }
+
+    #[cfg(all(feature = "tv", feature = "movies"))]
+    mod stall_tests {
+        include!("wanted_search/stall_tests.rs");
     }
 
     #[tokio::test]

@@ -473,6 +473,11 @@ enum TorrentOwnerMode {
     Replacement,
 }
 
+enum ReplacementSource {
+    Exact(String),
+    StalledTv(Box<TransferBinding>),
+}
+
 impl TorrentOwnerMode {
     fn explicit_owner(self) -> bool {
         match self {
@@ -496,7 +501,7 @@ fn is_valid_btih_hex(hash: &str) -> bool {
 
 // Migration 43 preserves seeding states even on held bindings. Slot holds
 // carry their own hash:index key and can outlive their parent binding.
-fn has_resolution_hold(conn: &rusqlite::Connection, hash: &str) -> Result<bool> {
+pub(crate) fn has_resolution_hold(conn: &rusqlite::Connection, hash: &str) -> Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM transfer_bindings b JOIN transfer_resolution_holds h
             ON h.source='binding' AND h.row_key=b.id WHERE b.info_hash=?1 COLLATE NOCASE)
@@ -913,6 +918,56 @@ impl Database {
         .map(|(a, _)| a)
     }
 
+    /// Only the scoped TV recovery path may pair individual episodes with an
+    /// incumbent pack. Normal reservations retain the incumbent's entire scope.
+    pub async fn reserve_stall_recovery_torrent(
+        &self,
+        source: &TransferBinding,
+        instance: &str,
+        category: Option<String>,
+        binding: &TransferBinding,
+        tracker_or_indexer: Option<&str>,
+        download_url: Option<&str>,
+    ) -> Result<(TorrentAttempt, i64)> {
+        if instance.trim().is_empty()
+            || category.as_deref().is_none_or(|s| s.trim().is_empty())
+            || binding.id.trim().is_empty()
+            || binding.blocklisted
+            || !is_valid_btih_hex(&source.info_hash)
+            || !is_valid_btih_hex(&binding.info_hash)
+            || source.info_hash.eq_ignore_ascii_case(&binding.info_hash)
+            || source.catalog_item_id != binding.catalog_item_id
+            || binding.grab_explanation["cleanuperr_recovery_v1"].as_str() != Some(&source.id)
+        {
+            return Err(MonarrError::Policy("invalid stalled TV replacement".into()));
+        }
+        let (_, locator, _, title_key) = canonical_release_identity(
+            Some(&binding.info_hash),
+            None,
+            tracker_or_indexer.or(binding.indexer_id.as_deref()),
+            download_url,
+            Some(&binding.release_title),
+        );
+        self.reserve_torrent_dispatch(
+            None,
+            None,
+            "stall_recovery",
+            TransferBackendKind::Qbittorrent,
+            instance,
+            category,
+            &binding.info_hash,
+            None,
+            None,
+            locator.as_deref(),
+            title_key.as_deref(),
+            Some(&binding.release_title),
+            Some(binding),
+            TorrentOwnerMode::Pinned,
+            Some(ReplacementSource::StalledTv(Box::new(source.clone()))),
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn reserve_validated_torrent_target(
         &self,
@@ -952,7 +1007,8 @@ impl Database {
             release_title.or(Some(binding.release_title.as_str())),
             Some(binding),
             mode,
-            replacement_source_hash,
+            replacement_source_hash
+                .map(|h| ReplacementSource::Exact(h.trim().to_ascii_lowercase())),
         )
         .await
     }
@@ -1286,7 +1342,7 @@ impl Database {
         release_title: Option<&str>,
         binding: Option<&TransferBinding>,
         mode: TorrentOwnerMode,
-        replacement_source_hash: Option<&str>,
+        replacement: Option<ReplacementSource>,
     ) -> Result<(TorrentAttempt, i64)> {
         let explicit_owner = mode.explicit_owner();
         let allow_active_duplicate = mode.allow_active_duplicate();
@@ -1331,10 +1387,6 @@ impl Database {
             .unwrap_or_default();
         let request_scope = self.request_scope.clone();
         let provision_session = self.provision_session;
-        let replacement_source_hash = replacement_source_hash
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase);
         let binding = binding.cloned();
         let repair = crate::TorrentRepairClaim::current();
         if let Some(ref claim) = repair {
@@ -1359,7 +1411,7 @@ impl Database {
                     if !permit || !matches!(mode, TorrentOwnerMode::Pinned)
                         || !node_ids.is_empty() || driver != "qbittorrent"
                         || instance != o.instance_id || category.as_ref() != Some(&o.category)
-                        || replacement_source_hash.is_some()
+                        || replacement.is_some()
                     {
                         return Err(monarr_core::movie_owner::denied());
                     }
@@ -1458,14 +1510,23 @@ impl Database {
                 }
             }
 
-            if let Some(ref src_hash) = replacement_source_hash {
-                check_reservation_ownership(&tx, src_hash)?;
+            if let Some(ref source) = replacement {
                 let Some(ref target_binding) = binding else {
                     return Err(MonarrError::Policy(
                         "replacement torrent reservation requires a catalog target binding".into(),
                     ));
                 };
-                validate_replacement_target_tx(&tx, src_hash, &hash, target_binding)?;
+                match source {
+                    ReplacementSource::Exact(src_hash) => {
+                        check_reservation_ownership(&tx, src_hash)?;
+                        validate_replacement_target_tx(&tx, src_hash, &hash, target_binding)?;
+                    }
+                    ReplacementSource::StalledTv(source) => {
+                        crate::video_reservations::stall_recovery::validate(
+                            &tx, source, target_binding, &instance, category.as_deref(),
+                        )?;
+                    }
+                }
                 // Replacement intentionally ignores its own incumbent, but
                 // never another catalog owner of the same series.
                 if crate::video_reservations::tv_acquisition_blocked(

@@ -108,6 +108,196 @@ fn accept_info(attempt: &crate::TorrentAttempt, remote_id: &str) -> TransferInfo
     }
 }
 
+async fn stalled_pack(db: &Database, root: &Path) -> Result<TransferBinding> {
+    db.upsert_catalog_item(&tv_item("sonarr:123", root)).await?;
+    for ep in 1..=3 {
+        db.upsert_catalog_node(&episode_node(
+            &format!("sonarr:123:s01e0{ep}"),
+            "sonarr:123",
+            1,
+            ep,
+        ))
+        .await?;
+    }
+    let source = binding(
+        "original",
+        &"01".repeat(20),
+        "sonarr:123",
+        (1..=3).map(|ep| format!("sonarr:123:s01e0{ep}")).collect(),
+        "Fixture.Show.S01.720p.WEB-GRP",
+    );
+    let attempt = db
+        .reserve_torrent(
+            TransferBackendKind::Qbittorrent,
+            "qbit-1",
+            Some("tv-sonarr".into()),
+            &source,
+        )
+        .await?;
+    assert!(db.stall_recovery_reserved_nodes(&source).await?.is_none());
+    let mut receipt = accept_info(&attempt, &source.info_hash);
+    receipt.is_private = true;
+    db.accept_torrent(&source.id, &receipt).await?;
+    Ok(db
+        .bindings_for_attempt(&source.info_hash, Some(&source.id))
+        .await?
+        .remove(0))
+}
+
+fn alternate(source: &TransferBinding, hash: &str, nodes: &[String]) -> TransferBinding {
+    let mut alt = binding(
+        hash,
+        &hash.repeat(20),
+        &source.catalog_item_id,
+        nodes.to_vec(),
+        "Fixture.Show.S01.720p.WEB-ALT",
+    );
+    alt.grab_explanation = json!({"cleanuperr_recovery_v1":source.id});
+    alt
+}
+
+#[tokio::test]
+async fn stall_recovery_serializes_pack_and_single_claims_and_retains_source() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("db");
+    let db = Database::open(&path)?;
+    let source = stalled_pack(&db, dir.path()).await?;
+    let category = Some("tv-sonarr".to_owned());
+    let pack = alternate(&source, "02", &source.node_ids);
+    let single = alternate(&source, "03", &source.node_ids[..1]);
+    assert!(db
+        .stall_recovery_reserved_nodes(&source)
+        .await?
+        .unwrap()
+        .is_empty());
+    // Same target still blocks an ordinary dispatch. A paired reservation
+    // covers the exact season until the client *confirms* rejection.
+    assert!(db
+        .reserve_torrent(
+            TransferBackendKind::Qbittorrent,
+            "qbit-1",
+            category.clone(),
+            &pack
+        )
+        .await
+        .is_err());
+    let (pending, rev) = db
+        .reserve_stall_recovery_torrent(&source, "qbit-1", category.clone(), &pack, None, None)
+        .await?;
+    assert!(db
+        .reserve_stall_recovery_torrent(&source, "qbit-1", category.clone(), &single, None, None,)
+        .await
+        .is_err());
+    assert!(
+        db.reject_torrent_fenced(&pending.reference()?, Some(rev))
+            .await?
+    );
+    let (one, rev) = db
+        .reserve_stall_recovery_torrent(&source, "qbit-1", category.clone(), &single, None, None)
+        .await?;
+    db.accept_torrent_fenced(&one.job_id, &accept_info(&one, &one.info_hash), Some(rev))
+        .await?;
+    assert!(db.stall_recovery_reserved_nodes(&single).await?.is_none());
+    db.update_transfer_import_state(&single, TransferBindingState::Imported)
+        .await?;
+    drop(db);
+
+    let db = Database::open(&path)?;
+    let held = db.stall_recovery_reserved_nodes(&source).await?.unwrap();
+    assert_eq!(held, HashSet::from([source.node_ids[0].clone()]));
+    let again = alternate(&source, "04", &source.node_ids[..1]);
+    for duplicate in [&again, &pack] {
+        assert!(db
+            .reserve_stall_recovery_torrent(
+                &source,
+                "qbit-1",
+                category.clone(),
+                duplicate,
+                None,
+                None,
+            )
+            .await
+            .is_err());
+    }
+    let sibling = alternate(&source, "05", &source.node_ids[1..2]);
+    db.reserve_stall_recovery_torrent(&source, "qbit-1", category, &sibling, None, None)
+        .await?;
+    let retained = db
+        .bindings_for_attempt(&source.info_hash, Some(&source.id))
+        .await?;
+    assert!(
+        matches!(&retained[..], [b] if b.hnr_protected && !b.blocklisted && b.state == TransferBindingState::Snatched)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stall_recovery_rechecks_scope_identity_and_competing_fetch() -> Result<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    let source = stalled_pack(&db, dir.path()).await?;
+    let category = Some("tv-sonarr".to_owned());
+    let pack = alternate(&source, "02", &source.node_ids);
+    let stale = TransferBinding {
+        id: "stale".into(),
+        ..source.clone()
+    };
+    assert!(db.stall_recovery_reserved_nodes(&stale).await?.is_none());
+    for invalid in [
+        alternate(&source, "01", &source.node_ids),
+        alternate(&source, "02", &source.node_ids[..2]),
+        alternate(&source, "02", &["other-episode".into()]),
+        alternate(&source, "02", &[]),
+        alternate(&stale, "02", &source.node_ids),
+    ] {
+        assert!(db
+            .reserve_stall_recovery_torrent(
+                &source,
+                "qbit-1",
+                category.clone(),
+                &invalid,
+                None,
+                None,
+            )
+            .await
+            .is_err());
+    }
+    assert!(db
+        .reserve_stall_recovery_torrent(&source, "qbit-2", category.clone(), &pack, None, None,)
+        .await
+        .is_err());
+    let (lease, rev, _, _) = db
+        .reserve_canonical_release(
+            "catalog",
+            Some("idx-2"),
+            None,
+            "Fixture.Show.S01E03.720p.WEB-B",
+            Some(&"ab".repeat(20)),
+            Some("sonarr:123:sonarr:123:s01e03"),
+            false,
+            Some("sonarr:123"),
+        )
+        .await?;
+    assert!(db
+        .reserve_stall_recovery_torrent(&source, "qbit-1", category.clone(), &pack, None, None,)
+        .await
+        .is_err());
+    db.release_canonical_reservation(&lease, Some(rev), "released")
+        .await?;
+    assert!(db
+        .stall_recovery_reserved_nodes(&source)
+        .await?
+        .unwrap()
+        .is_empty());
+    db.update_transfer_import_state(&source, TransferBindingState::ReadyToImport)
+        .await?;
+    assert!(db
+        .reserve_stall_recovery_torrent(&source, "qbit-1", category, &pack, None, None,)
+        .await
+        .is_err());
+    Ok(())
+}
+
 async fn assert_tv_dispatch_blocked(db: &Database, item_id: &str, node_id: &str) -> Result<()> {
     let target = binding(
         "second-grab",

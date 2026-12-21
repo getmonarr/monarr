@@ -35,6 +35,10 @@ mod tv_rss_runtime;
 #[cfg(any(feature = "tv", feature = "movies"))]
 mod video_rescan;
 mod wanted_search;
+#[cfg(feature = "tv")]
+use wanted_search::stall::Recovery;
+#[cfg(feature = "tv")]
+pub use wanted_search::stall::StallRecheck;
 
 pub use catalog_runtime::CatalogMediaModule;
 pub use domain_automation::{ManualImportExecuteItem, MovieRssSyncReport};
@@ -579,6 +583,23 @@ impl MediaManager {
         item_id: &str,
         node_ids: &[String],
     ) -> Result<()> {
+        self.verify_grab_guard(
+            guard,
+            item_id,
+            node_ids,
+            #[cfg(feature = "tv")]
+            None,
+        )
+        .await
+    }
+
+    async fn verify_grab_guard(
+        &self,
+        guard: crate::AutomationGuard,
+        item_id: &str,
+        node_ids: &[String],
+        #[cfg(feature = "tv")] recovery: Option<&Recovery<'_>>,
+    ) -> Result<()> {
         if *self.cfg_watch.borrow() != guard.cfg_generation {
             return Err(MonarrError::Policy(
                 "automation configuration changed during decision".into(),
@@ -648,8 +669,25 @@ impl MediaManager {
         }
 
         #[cfg(any(feature = "tv", feature = "movies"))]
-        Box::pin(self.check_storage_automation(&item, node_ids, guard.storage_replacement_bytes))
-            .await?;
+        {
+            #[cfg(feature = "tv")]
+            let recovered = if let Some(ctx) = recovery {
+                Box::pin(ctx.validate(self, &item, node_ids)).await?;
+                true
+            } else {
+                false
+            };
+            #[cfg(not(feature = "tv"))]
+            let recovered = false;
+            if !recovered {
+                Box::pin(self.check_storage_automation(
+                    &item,
+                    node_ids,
+                    guard.storage_replacement_bytes,
+                ))
+                .await?;
+            }
+        }
 
         if *self.cfg_watch.borrow() != guard.cfg_generation {
             return Err(MonarrError::Policy(
@@ -1292,8 +1330,16 @@ impl MediaManager {
         intent: Option<&mut TransferBinding>,
         target: GrabTarget<'_>,
     ) -> Result<TransferInfo> {
-        self.submit_candidate_guarded(candidate, category, intent, target, None)
-            .await
+        self.submit_candidate_guarded(
+            candidate,
+            category,
+            intent,
+            target,
+            None,
+            #[cfg(feature = "tv")]
+            None,
+        )
+        .await
     }
 
     async fn submit_candidate_guarded(
@@ -1303,6 +1349,7 @@ impl MediaManager {
         mut intent: Option<&mut TransferBinding>,
         target: GrabTarget<'_>,
         guard: Option<AutomationGuard>,
+        #[cfg(feature = "tv")] recovery: Option<&Recovery<'_>>,
     ) -> Result<TransferInfo> {
         Box::pin(async move {
             let owner = monarr_core::movie_owner::current()?;
@@ -1371,8 +1418,7 @@ impl MediaManager {
                     candidate.info_hash.as_deref(),
                     Some(ledger_id),
                 )
-                .await
-                .unwrap_or(false)
+                .await?
         {
             return Err(MonarrError::Policy(format!(
                 "refusing repeat BTN snatch for '{}' (id={}): already recorded in tracker_snatches (rules.php 1.11)",
@@ -1456,6 +1502,10 @@ impl MediaManager {
                     timeout_override: None,
                 })
                 .await?;
+            #[cfg(feature = "tv")]
+            if let Some(ctx) = recovery {
+                ctx.record_fetch(self, candidate).await?;
+            }
             if let Some(id) = payload.resolved_indexer_id.filter(|s| !s.trim().is_empty()) {
                 effective_indexer_id = id;
             }
@@ -1469,6 +1519,10 @@ impl MediaManager {
             return Err(MonarrError::Policy("720p replacement requires a torrent".into()));
         }
         let mut add_req = AddTransferRequest::from_source(source);
+        #[cfg(feature = "tv")]
+        if recovery.is_some() && !matches!(add_req.source, TransferSource::TorrentBytes(_)) {
+            return Err(MonarrError::Policy("TV recovery requires verifiable torrent metadata".into()));
+        }
         add_req.category = category;
         if let Some(o) = pilot {
             add_req.save_path = Some(o.save_path.clone());
@@ -1541,24 +1595,32 @@ impl MediaManager {
             }
             binding.info_hash = hash;
             binding.indexer_id = Some(effective_indexer_id.clone());
-            if let Some(guard) = guard {
-                self.verify_automation_guard(guard, &binding.catalog_item_id, &binding.node_ids)
-                    .await?;
+            #[cfg(feature = "tv")]
+            if let Some(ctx) = recovery {
+                ctx.prepare(self, backend.as_ref(), binding, &mut add_req).await?;
             }
-            let (attempt, claim_rev) = self
-                .db
-                .reserve_torrent_target_with_context(
-                    backend.kind(),
-                    backend.instance_id(),
-                    add_req.category.clone(),
-                    binding,
-                    matches!(target, GrabTarget::Explicit(_)),
-                    matches!(target, GrabTarget::Pinned(_)),
-                    source_kind,
-                    tracker_or_indexer.as_deref(),
-                    (!dl_trimmed.is_empty()).then_some(dl_trimmed),
-                )
-                .await?;
+            if let Some(guard) = guard {
+                self.verify_grab_guard(guard, &binding.catalog_item_id, &binding.node_ids,
+                    #[cfg(feature = "tv")] recovery).await?;
+            }
+            let locator = (!dl_trimmed.is_empty()).then_some(dl_trimmed);
+            #[cfg(feature = "tv")]
+            let paired = if let Some(ctx) = recovery {
+                Some(self.db.reserve_stall_recovery_torrent(ctx.source, backend.instance_id(),
+                    add_req.category.clone(), binding, tracker_or_indexer.as_deref(), locator).await?)
+            } else {
+                None
+            };
+            #[cfg(not(feature = "tv"))]
+            let paired = None;
+            let (attempt, claim_rev) = match paired {
+                Some(pair) => pair,
+                None => self.db.reserve_torrent_target_with_context(
+                    backend.kind(), backend.instance_id(), add_req.category.clone(), binding,
+                    matches!(target, GrabTarget::Explicit(_)), matches!(target, GrabTarget::Pinned(_)),
+                    source_kind, tracker_or_indexer.as_deref(), locator,
+                ).await?,
+            };
             Box::pin(self.submit_bound_torrent_attempt(
                 backend.as_ref(),
                 add_req,
@@ -2184,6 +2246,8 @@ impl MediaManager {
             category,
             None,
             Some(guard),
+            #[cfg(feature = "tv")]
+            None,
         ))
         .await
     }
@@ -2198,7 +2262,15 @@ impl MediaManager {
         instance: Option<&str>,
     ) -> Result<TransferBinding> {
         Box::pin(self.grab_candidate_on_instance_guarded(
-            item_id, node_ids, candidate, eval, category, instance, None,
+            item_id,
+            node_ids,
+            candidate,
+            eval,
+            category,
+            instance,
+            None,
+            #[cfg(feature = "tv")]
+            None,
         ))
         .await
     }
@@ -2213,6 +2285,7 @@ impl MediaManager {
         category: Option<String>,
         instance: Option<&str>,
         guard: Option<AutomationGuard>,
+        #[cfg(feature = "tv")] recovery: Option<&Recovery<'_>>,
     ) -> Result<TransferBinding> {
         if instance.is_some_and(|s| !monarr_core::config::is_valid_instance_id(s)) {
             return Err(MonarrError::Parse("invalid instance_id".into()));
@@ -2224,8 +2297,14 @@ impl MediaManager {
             None => None,
         };
         if let Some(guard) = guard {
-            self.verify_automation_guard(guard, item_id, &node_ids)
-                .await?;
+            self.verify_grab_guard(
+                guard,
+                item_id,
+                &node_ids,
+                #[cfg(feature = "tv")]
+                recovery,
+            )
+            .await?;
         }
         let item =
             self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
@@ -2291,6 +2370,20 @@ impl MediaManager {
         } else {
             None
         };
+        #[cfg(feature = "tv")]
+        let configured_pin = if let Some(ctx) = recovery {
+            if guard.is_none()
+                || instance.is_some()
+                || configured_pin
+                    .as_ref()
+                    .is_some_and(|id| id != &ctx.live.instance_id)
+            {
+                return Err(MonarrError::Policy("Stall recovery client changed".into()));
+            }
+            Some(ctx.live.instance_id.clone())
+        } else {
+            configured_pin
+        };
         let target = match (instance, configured_pin.as_deref()) {
             (Some(inst), _) => GrabTarget::Explicit(inst),
             (None, Some(pin)) => GrabTarget::Pinned(pin),
@@ -2341,6 +2434,10 @@ impl MediaManager {
             grab_explanation[wanted_search::storage::REPLACEMENT_MARKER] = Value::Bool(true);
         }
         #[cfg(feature = "tv")]
+        if let Some(ctx) = recovery {
+            grab_explanation[wanted_search::stall::MARKER] = Value::String(ctx.source.id.clone());
+        }
+        #[cfg(feature = "tv")]
         if let Some(ref gate) = replay_gate {
             let obj = grab_explanation.as_object_mut().ok_or_else(|| {
                 MonarrError::Internal("grab_explanation must be a JSON object".into())
@@ -2371,8 +2468,15 @@ impl MediaManager {
             updated_at: now,
         };
         let job_id = binding.id.clone();
-        let submit =
-            self.submit_candidate_guarded(candidate, category, Some(&mut binding), target, guard);
+        let submit = self.submit_candidate_guarded(
+            candidate,
+            category,
+            Some(&mut binding),
+            target,
+            guard,
+            #[cfg(feature = "tv")]
+            recovery,
+        );
         let transfer = if pilot.is_some() {
             monarr_core::movie_owner::dispatch(job_id, submit).await?
         } else {
@@ -4005,6 +4109,17 @@ impl MediaManager {
             }
             self.ensure_domain_mutation_allowed(catalog_kind, "process_completed_transfer")?;
             self.db.ensure_catalog_acquisition_allowed(&item.id).await?;
+            #[cfg(feature = "tv")]
+            if catalog_kind == MediaKind::Tv
+                && torrent.is_some()
+                && self.db.recovery_peer_published(&binding).await?
+            {
+                self.db.record_transfer_hold(&binding.id,"recovery_overlap",
+                    "Another release has already supplied these episodes. Both torrents were retained.",
+                    &binding.info_hash).await?;
+                incomplete_import = true;
+                continue;
+            }
             if needs_unpack {
                 self.db
                     .update_transfer_import_state(&binding, TransferBindingState::PendingUnpack)
@@ -4164,6 +4279,30 @@ impl MediaManager {
                     (&live_candidates.0, live_candidates.1)
                 };
 
+            #[cfg(feature = "tv")]
+            if binding
+                .grab_explanation
+                .get(wanted_search::stall::MARKER)
+                .is_some()
+                && (missing_files
+                    || binding_detail.is_none_or(|d| {
+                        d.info
+                            .files
+                            .iter()
+                            .any(|f| f.priority == TransferFilePriority::DoNotDownload)
+                    })
+                    || !wanted_search::recovery_manifest::matches_import(
+                        &self.db, &binding, candidates,
+                    )
+                    .await?)
+            {
+                warn!(binding_id = %binding.id, "Cleanuperr alternate does not match the selected 720p episodes, holding for review");
+                self.db
+                    .update_transfer_import_state(&binding, TransferBindingState::ReadyToImport)
+                    .await?;
+                incomplete_import = true;
+                continue;
+            }
             #[cfg(any(feature = "tv", feature = "movies"))]
             if binding.grab_explanation[wanted_search::storage::REPLACEMENT_MARKER] == true
                 && (missing_files
@@ -16230,6 +16369,8 @@ mod tests {
             &eval,
             None,
             None,
+            None,
+            #[cfg(feature = "tv")]
             None,
         );
         let instance_fut =

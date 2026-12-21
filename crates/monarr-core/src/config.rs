@@ -2141,6 +2141,9 @@ impl Default for CrossSeedConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CleanuperrConfig {
+    /// Permit alternate TV acquisitions under live Guardian and TV automation.
+    /// Independent of the cleanup worker and its removal permissions.
+    pub recover_stalled_tv: bool,
     pub enabled: bool,
     pub dry_run: bool,
     pub check_interval_secs: u64,
@@ -2157,6 +2160,7 @@ pub struct CleanuperrConfig {
 impl Default for CleanuperrConfig {
     fn default() -> Self {
         Self {
+            recover_stalled_tv: true,
             enabled: false,
             dry_run: true,
             check_interval_secs: 900,

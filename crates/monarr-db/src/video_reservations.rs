@@ -11,6 +11,7 @@ fn db_err(err: impl std::fmt::Display) -> MonarrError {
 
 #[path = "reviewed_episodes.rs"]
 mod reviewed_episodes;
+pub(crate) mod stall_recovery;
 pub use reviewed_episodes::pinned_episode_orders;
 
 // Preflight and admission share one decision. An unresolved file selection
