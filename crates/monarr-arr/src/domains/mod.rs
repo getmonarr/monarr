@@ -19,6 +19,8 @@ pub mod reading;
 pub mod sonarr;
 #[cfg(feature = "feeds")]
 pub mod youtube;
+#[cfg(any(feature = "feeds", feature = "sonarr"))]
+pub mod youtube_identity;
 #[cfg(feature = "feeds")]
 pub mod youtube_native_extractor;
 #[cfg(feature = "feeds")]

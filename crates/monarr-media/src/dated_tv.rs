@@ -573,6 +573,103 @@ impl MediaManager {
         .map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
+    // Only for complete local archives. Some providers list a different
+    // premiere date. Never broaden remote searches or infer the channel
+    // from the title. Read the matching yt-dlp sidecar only for a long
+    // exact title with a known runtime and a small date discrepancy.
+    async fn archive_evidence(
+        &self,
+        owner: &CatalogItem,
+        item: &CatalogItem,
+        node: &CatalogNode,
+        path: &Path,
+    ) -> bool {
+        use monarr_arr::domains::youtube_identity::official_channels;
+        let Some((date, raw)) = dated_title(path, owner) else {
+            return false;
+        };
+        let Some((aired, title)) = airing(node) else {
+            return false;
+        };
+        let Some(minutes) = node.domain_meta["runtime"].as_u64() else {
+            return false;
+        };
+        if !(2..=31).contains(&(date - aired).num_days().abs())
+            || !(5..=720).contains(&minutes)
+            || title.chars().count() < 60
+            || title.split_whitespace().count() < 8
+            || words(&raw) != title
+            || !Self::youtube_series(item)
+            || !Self::youtube_series(owner)
+        {
+            return false;
+        }
+        let mut channel = None;
+        for source in [owner, item] {
+            let Ok(ids) = self.db.list_external_ids(&source.id).await else {
+                return false;
+            };
+            let Ok(allowed) = official_channels(source, &ids) else {
+                return false;
+            };
+            let [id] = allowed.as_slice() else {
+                return false;
+            };
+            if channel.replace(id.clone()).is_some_and(|old| old != *id) {
+                return false;
+            }
+            if owner.id == item.id {
+                break;
+            }
+        }
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            #[derive(serde::Deserialize)]
+            struct Upload {
+                id: String,
+                channel_id: String,
+                title: String,
+                upload_date: String,
+                duration: u64,
+            }
+            const MAX: u64 = 4 * 1024 * 1024;
+            let info = path.with_extension("info.json");
+            let Ok(meta) = info.symlink_metadata() else {
+                return false;
+            };
+            if !meta.is_file()
+                || meta.len() > MAX
+                || crate::is_restricted_catalog_path(&info)
+                || !info.canonicalize().is_ok_and(|p| p == info)
+            {
+                return false;
+            }
+            let Ok(file) = std::fs::File::open(info) else {
+                return false;
+            };
+            let mut bytes = Vec::new();
+            if file.take(MAX + 1).read_to_end(&mut bytes).ok() != Some(meta.len() as usize) {
+                return false;
+            }
+            let Ok(upload) = serde_json::from_slice::<Upload>(&bytes) else {
+                return false;
+            };
+            channel.as_ref() == Some(&upload.channel_id)
+                && path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.strip_suffix(']'))
+                    .and_then(|s| s.rsplit_once(" ["))
+                    .is_some_and(|(_, id)| id == upload.id)
+                && upload.upload_date == date.format("%Y%m%d").to_string()
+                && words(&upload.title) == title
+                && (minutes * 60).abs_diff(upload.duration) <= 30
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     /// Read-only resolution. A stale or manually forged marker alone is not proof.
     pub(crate) async fn dated_tv_aliases(
         &self,
@@ -628,31 +725,43 @@ impl MediaManager {
                 numbered_airings.insert(&file.id, key);
             }
         }
-        Ok(nodes
-            .iter()
-            .filter_map(|n| {
-                let id = marker(n)?;
-                let f = files.get(id).or_else(|| {
-                    let (f, stamp) = legacy.get(id)?;
-                    (n.domain_meta[OBSERVED]["file_id"] == id
-                        && n.domain_meta[OBSERVED]["stamp"] == *stamp
-                        && n.domain_meta[OBSERVED]["sha256"].as_str()?.len() == 64)
-                        .then_some(f)
-                })?;
-                let owner = items.get(&f.catalog_item_id)?;
-                let matches = if let Some((date, title)) = dated_title(&f.path, owner) {
-                    dated_match(date, &title, owner, n)
-                } else {
-                    numbered_airings.get(&f.id) == Some(&airing(n)?)
-                };
-                (n.node_kind == CatalogNodeKind::Episode
-                    && n.status == NodeStatus::Available
-                    && f.source_info_hash.is_none()
-                    && same_series(owner, items.get(&n.catalog_item_id)?, &aliases)
-                    && matches)
-                    .then(|| (n.id.clone(), f.clone()))
-            })
-            .collect())
+        let mut resolved = HashMap::new();
+        for n in nodes {
+            let Some(id) = marker(n) else {
+                continue;
+            };
+            let Some(f) = files.get(id).or_else(|| {
+                let (f, stamp) = legacy.get(id)?;
+                (n.domain_meta[OBSERVED]["file_id"] == id
+                    && n.domain_meta[OBSERVED]["stamp"] == *stamp
+                    && n.domain_meta[OBSERVED]["sha256"].as_str()?.len() == 64)
+                    .then_some(f)
+            }) else {
+                continue;
+            };
+            let (Some(owner), Some(target)) =
+                (items.get(&f.catalog_item_id), items.get(&n.catalog_item_id))
+            else {
+                continue;
+            };
+            if n.node_kind != CatalogNodeKind::Episode
+                || n.status != NodeStatus::Available
+                || f.source_info_hash.is_some()
+                || !same_series(owner, target, &aliases)
+            {
+                continue;
+            }
+            let matches = if let Some((date, title)) = dated_title(&f.path, owner) {
+                dated_match(date, &title, owner, n)
+                    || self.archive_evidence(owner, target, n, &f.path).await
+            } else {
+                airing(n).is_some_and(|key| numbered_airings.get(&f.id) == Some(&key))
+            };
+            if matches {
+                resolved.insert(n.id.clone(), f.clone());
+            }
+        }
+        Ok(resolved)
     }
 
     /// Exclusion only. Ambiguity, a pending integrity read, and an unbound file
@@ -825,6 +934,7 @@ impl MediaManager {
             .await?;
         let aliases = self.db.with_conn(|conn| tvdb_aliases(conn, None)).await?;
         let mut by_date = HashMap::<NaiveDate, Vec<_>>::new();
+        let mut archives = HashMap::<String, Vec<_>>::new();
         let mut owners = HashSet::new();
         let mut source_nodes = HashMap::new();
         let mut native = HashSet::new();
@@ -901,6 +1011,12 @@ impl MediaManager {
                 .or_default()
                 .push((fid, source, title, path, pair));
         }
+        for candidate in by_date.values().flatten().filter(|v| v.4.is_none()) {
+            archives
+                .entry(words(&candidate.2))
+                .or_default()
+                .push(candidate);
+        }
         let mut proposals = Vec::new();
         let mut used = HashMap::new();
         let mut ambiguous = HashSet::new();
@@ -922,48 +1038,71 @@ impl MediaManager {
                 {
                     continue;
                 }
-                let mut matches = node
-                    .air_or_release_at
-                    .filter(|d| *d <= now)
-                    .into_iter()
-                    .flat_map(|d| neighboring_dates(d.date_naive()))
-                    .flat_map(|day| {
-                        by_date
-                            .get(&day)
-                            .into_iter()
-                            .flatten()
-                            .map(move |v| (day, v))
-                    })
-                    .filter_map(|(day, candidate)| {
-                        let (_, source, title, _, pair) = candidate;
-                        (same_series(source, item, &aliases)
-                            && match pair {
-                                Some(_) => airing(&node)
-                                    .is_some_and(|(aired, text)| aired == day && text == *title),
-                                None => dated_match(day, title, source, &node),
-                            })
-                        .then_some(candidate)
-                    });
-                // Two copies can legitimately exist under separate aliases.
-                // Prefer a single exact copy on this item's own root only if
-                // every competing sibling also identifies the full airing.
-                let matched = matches.next().and_then(|first| {
-                    let Some(second) = matches.next() else {
-                        return Some(first);
-                    };
-                    let mut local = None;
-                    let title = words(&node.title);
-                    for candidate in [first, second].into_iter().chain(matches) {
-                        let (_, source, label, _, pair) = candidate;
-                        if pair.is_none() && words(label) != title {
-                            return None;
+                let (no_direct_match, mut matched) = {
+                    let mut matches = node
+                        .air_or_release_at
+                        .filter(|d| *d <= now)
+                        .into_iter()
+                        .flat_map(|d| neighboring_dates(d.date_naive()))
+                        .flat_map(|day| {
+                            by_date
+                                .get(&day)
+                                .into_iter()
+                                .flatten()
+                                .map(move |v| (day, v))
+                        })
+                        .filter_map(|(day, candidate)| {
+                            let (_, source, title, _, pair) = candidate;
+                            (same_series(source, item, &aliases)
+                                && match pair {
+                                    Some(_) => airing(&node).is_some_and(|(aired, text)| {
+                                        aired == day && text == *title
+                                    }),
+                                    None => dated_match(day, title, source, &node),
+                                })
+                            .then_some(candidate)
+                        });
+                    // Two copies can legitimately exist under separate aliases.
+                    // Prefer a single exact copy on this item's own root only if
+                    // every competing sibling also identifies the full airing.
+                    let first = matches.next();
+                    let matched = first.and_then(|first| {
+                        let Some(second) = matches.next() else {
+                            return Some(first);
+                        };
+                        let mut local = None;
+                        let title = words(&node.title);
+                        for candidate in [first, second].into_iter().chain(matches) {
+                            let (_, source, label, _, pair) = candidate;
+                            if pair.is_none() && words(label) != title {
+                                return None;
+                            }
+                            if source.id == item.id && local.replace(candidate).is_some() {
+                                return None;
+                            }
                         }
-                        if source.id == item.id && local.replace(candidate).is_some() {
-                            return None;
+                        local
+                    });
+                    (first.is_none(), matched)
+                };
+                // Never resolve a contested date or choose between multiple
+                // uploads of the same title by looking at the sidecar.
+                if no_direct_match && node.air_or_release_at.is_some_and(|t| t <= now) {
+                    if let Some(rows) = archives.get(&words(&node.title)) {
+                        let mut related = rows
+                            .iter()
+                            .copied()
+                            .filter(|v| same_series(v.1, item, &aliases));
+                        if let (Some(candidate), None) = (related.next(), related.next()) {
+                            if self
+                                .archive_evidence(candidate.1, item, &node, Path::new(&candidate.3))
+                                .await
+                            {
+                                matched = Some(candidate);
+                            }
                         }
                     }
-                    local
-                });
+                }
                 if let Some((id, ..)) = matched {
                     let key = airing(&node);
                     if let Some(prior) = used.insert(id, key.clone()) {
@@ -1802,6 +1941,49 @@ mod tests {
                 invalid
             ));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn date_shift_needs_matching_archive_id_channel_title_and_runtime() -> Result<()> {
+        let (tmp, db, mgr) = manager()?;
+        let item = show(
+            &tmp.path().canonicalize()?,
+            "School",
+            json!({"network":"YouTube"}),
+        );
+        let title = "Learning about the seasons with our teacher on a trip to the forest";
+        let file = owned(&item, title)?;
+        let info = file.path.with_extension("info.json");
+        db.register_discovered_media(std::slice::from_ref(&item), vec![file.clone()])
+            .await?;
+        db.with_conn(|conn|conn.execute(
+            "INSERT INTO external_ids VALUES ('y','School','youtube_channel','UCAAAAAAAAAAAAAAAAAAAAAA')",[]
+        ).map_err(db_err)).await?;
+        let mut ep = episode(&item, title);
+        ep.air_or_release_at = Some("2020-11-17T00:00:00Z".parse().unwrap());
+        db.upsert_catalog_nodes_batch(std::slice::from_ref(&ep))
+            .await?;
+        let upload = json!({"title":title,"id":"Z0Qu4mje6YE","channel_id":"UCAAAAAAAAAAAAAAAAAAAAAA","upload_date":"20201217","duration":421});
+        for (k, v) in [
+            ("title", json!("Another video")),
+            ("id", json!("Z0Qu4mje6YF")),
+            ("channel_id", json!("UCBBBBBBBBBBBBBBBBBBBBBB")),
+            ("upload_date", json!("20201117")),
+            ("duration", json!(155)),
+        ] {
+            let mut wrong = upload.clone();
+            wrong[k] = v;
+            std::fs::write(&info, wrong.to_string())?;
+            assert!(!mgr.archive_evidence(&item, &item, &ep, &file.path).await);
+        }
+        std::fs::write(&info, upload.to_string())?;
+        assert!(mgr.archive_evidence(&item, &item, &ep, &file.path).await);
+        assert_eq!(mgr.reconcile_dated_tv_files().await?, 1);
+        let rows = db.list_catalog_nodes(&item.id).await?;
+        assert_eq!(mgr.dated_tv_aliases(&rows).await?[&ep.id].id, file.id);
+        std::fs::remove_file(info)?;
+        assert!(mgr.dated_tv_aliases(&rows).await?.is_empty());
         Ok(())
     }
 

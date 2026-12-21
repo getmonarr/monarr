@@ -7,7 +7,7 @@ mod channel_grab;
 #[cfg(test)]
 mod fallback_tests;
 mod official_channels;
-pub use official_channels::official_channels;
+pub use super::youtube_identity::{is_valid_channel_id, official_channels};
 mod publication;
 #[cfg(test)]
 mod recovery_tests;
@@ -9391,13 +9391,6 @@ async fn find_staged_media_file(staging_dir: &Path) -> Result<Option<PathBuf>> {
         }
     }
     Ok(best.map(|(_, p)| p))
-}
-
-pub fn is_valid_channel_id(s: &str) -> bool {
-    s.starts_with("UC")
-        && s.len() == 24
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 fn is_valid_playlist_id(s: &str) -> bool {

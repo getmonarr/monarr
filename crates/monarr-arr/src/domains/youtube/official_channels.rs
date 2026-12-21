@@ -1,54 +1,4 @@
 use super::*;
-use monarr_core::{ExternalIdRef, ExternalIdScheme};
-
-/// A title, handle, subscription or YouTube badge is not proof of an
-/// association with this catalog item. Explicit catalog links take precedence.
-pub fn official_channels(item: &CatalogItem, ids: &[ExternalIdRef]) -> Result<Vec<String>> {
-    let mut channels = Vec::new();
-    match item.kind {
-        MediaKind::Tv | MediaKind::Movie => {
-            for ext in ids
-                .iter()
-                .filter(|id| id.scheme == ExternalIdScheme::YouTubeChannel)
-            {
-                if !is_valid_channel_id(&ext.value) {
-                    return Err(MonarrError::Policy(
-                        "Invalid linked YouTube channel ID.".into(),
-                    ));
-                }
-                channels.push(ext.value.clone());
-            }
-            // Ms Rachel – Songs for Littles. https://www.msrachel.com/ links
-            // directly to this channel ID. Require an unambiguous TVDB match.
-            if channels.is_empty() && item.kind == MediaKind::Tv {
-                let mut tvdb = ids.iter().filter(|id| id.scheme == ExternalIdScheme::Tvdb);
-                if tvdb.next().is_some_and(|id| id.value == "433067")
-                    && tvdb.next().is_none()
-                    && item
-                        .metadata_json
-                        .get("tvdb_id")
-                        .is_none_or(|v| v == 433067)
-                {
-                    channels.push("UCG2CL6EUjG8TVT1Tpl9nJdg".into());
-                }
-            }
-        }
-        MediaKind::ChannelFeed
-            if item.metadata_json["source"] == "youtube"
-                && item.metadata_json["source_kind"] == "channel" =>
-        {
-            if let Some(id) = item
-                .external_id
-                .as_deref()
-                .filter(|id| is_valid_channel_id(id) && item.metadata_json["channel_id"] == *id)
-            {
-                channels.push(id.to_string());
-            }
-        }
-        _ => {}
-    }
-    Ok(channels)
-}
 
 /// yt-dlp writes its cookie jar back on exit, including during metadata reads.
 /// Never point it at the user's file. Own the private directory through cleanup
@@ -265,6 +215,7 @@ impl YouTubeEngine {
 mod tests {
     use super::*;
     use axum::{routing::post, Json, Router};
+    use monarr_core::{ExternalIdRef, ExternalIdScheme};
 
     const OFFICIAL: &str = "UCG2CL6EUjG8TVT1Tpl9nJdg";
     const OTHER: &str = "UC5PYHgAzJ1wLEidB58SK6Xw";
