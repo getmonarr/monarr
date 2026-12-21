@@ -19,6 +19,23 @@ struct Change {
     review_digest: Option<String>,
 }
 
+// A repair can commit while the report checks retired paths on disk.
+// Use a choice only if its file was already the reference in this inventory.
+// Otherwise both rows must reflect the earlier snapshot until the next read.
+pub(super) fn snapshot_preferences<'a>(
+    files: &'a [Video],
+    verified: &HashMap<String, String>,
+) -> HashMap<&'a str, &'a str> {
+    files
+        .iter()
+        .filter(|f| f.episode_reference && !f.superseded)
+        .filter_map(|f| {
+            let node = f.node.as_deref()?;
+            (verified.get(node) == Some(&f.id)).then_some((node, f.id.as_str()))
+        })
+        .collect()
+}
+
 impl Video {
     fn in_scope(&self, cfg: &MonarrConfig) -> bool {
         let (enabled, dry_run, canary) = if self.kind == MediaKind::Movie {
@@ -331,7 +348,8 @@ impl MonarrRuntime {
         }
         let target = policy.target_resolution;
         let videos = self.video_inventory(Inventory::Full, target).await?;
-        let preferences = self.db.verified_episode_preferences(None).await?;
+        let preferences =
+            snapshot_preferences(&videos, &self.db.verified_episode_preferences(None).await?);
         let mut files = Vec::with_capacity(videos.len());
         let mut library = 0u64;
         let mut potential = 0u64;
@@ -416,7 +434,7 @@ impl MonarrRuntime {
                     .as_bytes(),
                 );
             }
-            let preferred = f.node.as_ref().and_then(|n| preferences.get(n));
+            let preferred = f.node.as_deref().and_then(|n| preferences.get(n));
             files.push(json!({"id":f.id,"episode_reference":f.episode_reference,"preferred_episode_file_id":preferred,"item_id":f.item,"title":f.title,"path":f.path,
                 "episode":f.episode,"edition":f.edition,"resolution":resolution(f.px),"bytes":f.bytes,"off_target":off_target,
                 "potential_bytes":if f.replacement.is_some() { f.bytes } else { 0 },

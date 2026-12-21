@@ -376,6 +376,20 @@ mod tests {
         assert_eq!(first["items"][1]["duplicate_count"], 0);
         rt.db.with_conn(|c| c.execute("UPDATE media_file_details SET node_ids_json='[\"ep1\"]' WHERE media_file_id='c'",[]).map_err(db_err)).await?;
         rt.db.with_conn(|c| c.execute(r#"UPDATE catalog_nodes SET domain_meta_json='{"episode_file_id":"c"}' WHERE id='ep1'"#,[]).map_err(db_err)).await?;
+        // The new receipt arrives after the catalog snapshot. Only the
+        // next inventory can report the choice, consistently on both rows.
+        let mut rows = rt
+            .video_inventory(Inventory::Full, StorageResolution::default())
+            .await?;
+        let incoming = HashMap::from([("ep1".to_owned(), "a".to_owned())]);
+        assert!(automation::snapshot_preferences(&rows, &incoming).is_empty());
+        for file in &mut rows {
+            file.episode_reference = file.id == "a";
+        }
+        assert_eq!(
+            automation::snapshot_preferences(&rows, &incoming).get("ep1"),
+            Some(&"a")
+        );
         let q = rt.library_quality().await?;
         assert_eq!(q["items"][1]["duplicate_count"], 2);
         assert_eq!(q["items"][1]["potential_bytes"], 30);
