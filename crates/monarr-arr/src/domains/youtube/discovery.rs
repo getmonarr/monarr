@@ -1,7 +1,7 @@
 //! On-demand channel discovery. A series lookup is keyed by catalog identity,
 //! never by search terms. Find & Add has its own namespace and cannot authorize
 //! a catalog download. Automatic evidence stays out of manual external IDs.
-use super::feed_search::words;
+use super::feed_search::{title_prefix, words};
 use super::*;
 use identity::{split_locale, Identity};
 use monarr_core::ExternalIdRef;
@@ -291,10 +291,15 @@ impl YouTubeEngine {
                 && edition.as_deref().is_none_or(|lang| c.lang == lang)
         });
         rows.sort_by_key(|c| {
-            let exact = channel_name(&c.name) == needle;
+            let name = channel_name(&c.name);
+            let label = words(&c.label);
+            let exact = name == needle;
+            let localized = (exact || title_prefix(&name, &needle))
+                && label != needle
+                && !title_prefix(&label, &needle);
             (
                 // A localized channel name is a stronger hint than the UI locale.
-                !(exact && words(&c.label) != needle),
+                !localized,
                 !language.is_some_and(|lang| c.lang.eq_ignore_ascii_case(lang)),
                 !exact,
                 !c.original,

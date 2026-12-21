@@ -11,6 +11,15 @@ pub(super) fn words(s: &str) -> String {
         .join(" ")
 }
 
+/// Normalized title at a word boundary. An abbreviated title can select a
+/// search result, but cannot establish a channel association.
+pub(super) fn title_prefix(title: &str, query: &str) -> bool {
+    !query.is_empty()
+        && title
+            .strip_prefix(query)
+            .is_some_and(|rest| rest.starts_with(' '))
+}
+
 struct Feed {
     id: String,
     title: String,
@@ -105,13 +114,20 @@ impl YouTubeEngine {
         }
         let mut seen = HashSet::new();
         let mut feeds = Vec::new();
-        for feed in self.linked_feeds().await? {
+        let linked = self.linked_feeds().await?;
+        let exact = linked.iter().any(|feed| {
+            feed.linked_title
+                .as_deref()
+                .is_some_and(|title| words(title) == needle)
+        });
+        for feed in linked {
             if is_valid_channel_id(&feed.id)
                 && direct_id.map_or_else(
                     || {
-                        feed.linked_title
-                            .as_deref()
-                            .is_some_and(|title| words(title) == needle)
+                        feed.linked_title.as_deref().is_some_and(|title| {
+                            let title = words(title);
+                            title == needle || (!exact && title_prefix(&title, &needle))
+                        })
                     },
                     |cid| cid == feed.id,
                 )
@@ -120,14 +136,27 @@ impl YouTubeEngine {
                 feeds.push(feed);
             }
         }
-        // A manually curated result set is authoritative, including on Add.
-        if !feeds.is_empty() {
+        // Exact links are authoritative. A partial match to a linked edition
+        // must not hide other independently confirmed language editions.
+        if !feeds.is_empty()
+            && (direct_id.is_some() || exact || recheck.is_some_and(|id| seen.contains(id)))
+        {
             return Ok(feeds);
         }
-        for channel in self
+        let discovered = match self
             .discover_feeds(q, direct_id, language, limit, recheck)
-            .await?
+            .await
         {
+            Ok(rows) => rows,
+            Err(MonarrError::Network(_) | MonarrError::Policy(_)) if !feeds.is_empty() => {
+                return Ok(feeds)
+            }
+            Err(e) => return Err(e),
+        };
+        for channel in discovered {
+            if !seen.insert(channel.id.clone()) {
+                continue;
+            }
             let subtitle = if channel.language_name.is_empty() {
                 format!("YouTube · {}", channel.id)
             } else {

@@ -337,6 +337,16 @@ mod tests {
         let count = Arc::new(AtomicU64::new(0));
         let requests = count.clone();
         let app = Router::new()
+            .route("/w/api.php", axum::routing::get(|axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| async move {
+                let title = q["srsearch"].strip_suffix(" haswbstatement:P2397").unwrap();
+                let mut items = vec![json!({"title":"Q2667119"}), json!({"title":"Q4286066"})];
+                if title == "masha and the" {
+                    items.push(json!({"title":"Q123"}));
+                } else if title == "invalid entity" {
+                    items.push(json!({"title":"Q123}"}));
+                }
+                Json(json!({"query":{"search":items}}))
+            }))
             .route("/sparql", axum::routing::get(move |axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| async move {
                 requests.fetch_add(1, Ordering::Relaxed);
                 let query = &q["query"];
@@ -344,9 +354,16 @@ mod tests {
                     "item":{"value":"http://www.wikidata.org/entity/Q2667119"},
                     "channel":{"value":id}, "name":{"value":name}, "label":{"value":"Masha and the Bear"},
                     "lang":{"value":lang}, "languageName":{"value":language},
-                    "P4835":{"value":"136401"}, "P345":{"value":"tt1884856"}
+                    "P4835":{"value":"136401"}, "P345":{"value":"tt1884856"},
+                    "series":{"value":"true"}
                 })).collect();
-                if query.contains("mwapi:srsearch") {
+                if query.contains("VALUES ?item") {
+                    assert!(query.contains("wd:Q2667119") && !query.contains("masha"));
+                    if query.contains("wd:Q123 ") {
+                        rows.push(json!({"item":{"value":"http://www.wikidata.org/entity/Q123"},
+                            "label":{"value":"Masha and the Moon"}, "series":{"value":"true"},
+                            "channel":{"value":OTHER}}));
+                    }
                     // A similarly named band should not supply videos.
                     rows.push(json!({"item":{"value":"http://www.wikidata.org/entity/Q4286066"},
                         "label":{"value":"Masha and the Bears"}, "name":{"value":"Other band"},
@@ -483,6 +500,27 @@ mod tests {
         ] {
             assert!(search(unknown).await.unwrap().is_empty());
         }
+        assert!(search("invalid entity").await.is_err());
+        // An ID supplied on Add must not disambiguate two candidate series.
+        assert!(matches!(
+            search("masha and the").await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(engine.confirm_feed("masha and the", EN).await.is_err());
+        assert!(search("mash").await.unwrap().is_empty());
+        let partial = search("masha").await.unwrap();
+        assert_eq!(partial.len(), 3);
+        assert!(partial
+            .iter()
+            .all(|c| c["official"] == true && c["channel_id"] != OTHER));
+        assert_eq!(partial[0]["channel_id"], EN);
+        assert_eq!(
+            engine.confirm_feed("masha", RU).await.unwrap().channel_id,
+            RU
+        );
+        assert!(engine.confirm_feed("masha", OTHER).await.is_err());
+        assert_eq!(search("Masha and").await.unwrap().len(), 3);
+        assert_eq!(search("Маша").await.unwrap()[0]["channel_id"], RU);
         let rows = engine
             .search_channels_for_unified("MASHA & the Bear", 1, false, Some("es"))
             .await
@@ -500,6 +538,7 @@ mod tests {
             ("Masha and the Bear (EN)", EN),
             ("Masha and the Bear (RU)", RU),
             ("masha and the bear (ru)", RU),
+            ("masha (ru)", RU),
         ] {
             let rows = search(query).await.unwrap();
             assert_eq!(rows.len(), 1);
@@ -571,12 +610,24 @@ mod tests {
         let rows = search("test series").await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["channel_id"], OTHER);
+        assert_eq!(search("test").await.unwrap()[0]["channel_id"], OTHER);
         assert!(search("Unrelated Title").await.unwrap().is_empty());
         assert!(search("linked to").await.unwrap().is_empty());
         item.title = "Renamed".into();
         db.upsert_catalog_item(&item).await.unwrap();
         assert!(engine.confirm_feed("Test Series", OTHER).await.is_err());
         assert_eq!(search("renamed").await.unwrap().len(), 1);
+        item.title = "Masha and the Bear (RU)".into();
+        db.upsert_catalog_item(&item).await.unwrap();
+        db.upsert_external_id(&link(ExternalIdScheme::YouTubeChannel, RU))
+            .await
+            .unwrap();
+        for q in ["masha", "Masha and the Bear"] {
+            let mixed = search(q).await.unwrap();
+            assert_eq!(mixed.iter().filter(|c| c["channel_id"] == RU).count(), 1);
+            assert!(mixed.iter().any(|c| c["channel_id"] == EN));
+            assert_eq!(engine.confirm_feed(q, EN).await.unwrap().channel_id, EN);
+        }
         // A failed refresh invalidates the earlier positive result.
         assert_eq!(search("Masha and the Bear (EN)").await.unwrap().len(), 1);
         let missing = format!("{}/missing", engine.test_api_base.as_deref().unwrap());
