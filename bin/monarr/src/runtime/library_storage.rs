@@ -1,6 +1,7 @@
 //! Inventory is a catalog read. It never inspects a download client when the
 //! poster wall opens. Only the separate review and background job need seeds.
 use super::*;
+use monarr_core::StorageResolution;
 use monarr_db::rusqlite::{self, params};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -27,7 +28,7 @@ struct Video {
     monitored: bool,
     exact: bool,
     superseded: bool,
-    // Exact active successor, independent of the optional 720p search feature.
+    // Exact active successor, independent of the optional resolution search feature.
     successor: Option<String>,
     standalone: bool,
     duplicate: bool,
@@ -110,14 +111,14 @@ impl Video {
         })
     }
 
-    fn candidate(&self) -> bool {
-        self.px >= 1080 && self.exact && self.counted && self.bytes > 0
+    fn candidate(&self, target: StorageResolution) -> bool {
+        target.is_mismatch(self.px) && self.exact && self.counted && self.bytes > 0
     }
 }
 
 // A collection is not a duplicate. Match the same edition or the same exact
 // episode ID within a single item. Missing mappings and packs stay visible.
-fn group(files: &mut [Video]) {
+fn group(files: &mut [Video], target: StorageResolution) {
     let mut identities = HashSet::new();
     let mut groups = HashMap::new();
     for (i, file) in files.iter_mut().enumerate() {
@@ -144,7 +145,7 @@ fn group(files: &mut [Video]) {
         let preferred: Vec<_> = indices
             .iter()
             .map(|i| &files[*i])
-            .filter(|f| f.px == 720 && !f.superseded && f.bytes > 0 && f.counted)
+            .filter(|f| f.px == target.px() && !f.superseded && f.bytes > 0 && f.counted)
             .map(|f| f.id.clone())
             .collect();
         for &i in indices {
@@ -155,7 +156,7 @@ fn group(files: &mut [Video]) {
                 }
             }
             if let [id] = preferred.as_slice() {
-                if files[i].candidate() {
+                if files[i].candidate(target) {
                     files[i].replacement = Some(id.clone());
                 }
             }
@@ -168,6 +169,7 @@ async fn inventory(
     tv: bool,
     movies: bool,
     include_retired: bool,
+    target: StorageResolution,
 ) -> Result<Vec<Video>> {
     let mut files = db.with_conn_background(move |conn| {
         let mut stmt = conn.prepare_cached(
@@ -225,22 +227,28 @@ async fn inventory(
         .await
         .map_err(|e| MonarrError::Internal(e.to_string()))?;
     }
-    group(&mut files);
+    group(&mut files, target);
     Ok(files)
 }
 
 #[derive(Default)]
 struct Summary {
     resolutions: BTreeSet<u32>,
+    off_target: usize,
     duplicates: usize,
     potential: u64,
 }
 
-fn summary(files: &[Video]) -> Value {
+fn summary(files: &[Video], target: StorageResolution) -> Value {
     let mut items = BTreeMap::new();
+    let mut off_target = 0;
     for f in files {
         let s = items.entry(&f.item).or_insert_with(Summary::default);
         s.resolutions.insert(f.px);
+        if target.is_mismatch(f.px) && f.counted {
+            s.off_target += 1;
+            off_target += 1;
+        }
         if f.duplicate && f.counted {
             s.duplicates += 1;
         }
@@ -258,26 +266,37 @@ fn summary(files: &[Video]) -> Value {
                 "mixed"
             };
             json!({"item_id":id,"resolution":label,"resolutions":resolutions,
-            "duplicate_count":s.duplicates,"potential_bytes":s.potential})
+            "duplicate_count":s.duplicates,"potential_bytes":s.potential,"off_target_count":s.off_target})
         })
         .collect();
-    json!({"items":items})
+    json!({"items":items,"target_resolution":target,"off_target_count":off_target})
 }
 
 impl MonarrRuntime {
-    async fn video_inventory(&self, include_retired: bool) -> Result<Vec<Video>> {
+    async fn video_inventory(
+        &self,
+        include_retired: bool,
+        target: StorageResolution,
+    ) -> Result<Vec<Video>> {
         self.gate_media_kind(None)?;
         inventory(
             &self.db,
             self.registry.is_enabled_sync(ModuleId::MediaTv),
             self.registry.is_enabled_sync(ModuleId::MediaMovies),
             include_retired,
+            target,
         )
         .await
     }
 
     pub(super) async fn video_quality_summary(&self) -> Result<Value> {
-        Ok(summary(&self.video_inventory(false).await?))
+        #[cfg(feature = "guardian")]
+        let target = monarr_guardian::StoragePolicy::load(&self.db)
+            .await?
+            .target_resolution;
+        #[cfg(not(feature = "guardian"))]
+        let target = StorageResolution::default();
+        Ok(summary(&self.video_inventory(false, target).await?, target))
     }
 }
 
@@ -320,6 +339,8 @@ mod tests {
               ('a','["ep1"]','1'), ('b','["ep2"]','1'), ('c','["ep1","ep2"]','1'), ('f','["ep2"]','1');
         "#).map_err(db_err)).await?;
         let first = rt.library_quality().await?;
+        assert_eq!(first["target_resolution"], 720);
+        assert_eq!(first["off_target_count"], 3);
         assert_eq!(first["items"][0]["duplicate_count"], 0);
         assert_eq!(first["items"][1]["resolution"], "mixed");
         assert_eq!(first["items"][1]["duplicate_count"], 0);
@@ -333,6 +354,8 @@ mod tests {
             .library_storage("A", Some(json!({"policy":policy})))
             .await?;
         assert_eq!(preview["library_bytes"], 100);
+        assert_eq!(preview["policy"]["target_resolution"], 720);
+        assert_eq!(preview["policy"]["permanent_delete"], false);
         assert_eq!(preview["ready_bytes"], 0);
         assert_eq!(preview["potential_bytes"], 30);
         assert_eq!(
@@ -357,6 +380,111 @@ mod tests {
             true
         );
         assert!(rt.library_storage("A", Some(apply)).await.is_err());
+
+        // A preview uses the proposed target, while the poster wall continues
+        // to use the saved one. Switching the target reverses the pair.
+        let mut hd = policy.clone();
+        hd["target_resolution"] = json!(1080);
+        let preview = rt.library_storage("A", Some(json!({"policy":hd}))).await?;
+        assert_eq!(preview["potential_bytes"], 10);
+        assert_eq!(preview["off_target_count"], 2);
+        assert_eq!(
+            rt.library_quality().await?["items"][1]["potential_bytes"],
+            30
+        );
+        let mut uhd = hd.clone();
+        uhd["target_resolution"] = json!(2160);
+        let switched = json!({"policy":uhd,"review_digest":preview["review_digest"]});
+        assert!(rt.library_storage("A", Some(switched)).await.is_err());
+        assert_eq!(rt.library_quality().await?["target_resolution"], 720);
+        let fresh = rt.library_storage("A", Some(json!({"policy":hd}))).await?;
+        let apply = json!({"policy":hd,"review_digest":fresh["review_digest"]});
+        assert_eq!(
+            rt.library_storage("A", Some(apply)).await?["confirmed"],
+            true
+        );
+        let q = rt.library_quality().await?;
+        assert_eq!(q["target_resolution"], 1080);
+        assert_eq!(q["items"][1]["off_target_count"], 1);
+        assert_eq!(q["items"][1]["potential_bytes"], 10);
+        let legacy = rt
+            .library_storage("A", Some(json!({"policy":policy})))
+            .await?;
+        assert_eq!(legacy["policy"]["target_resolution"], 1080);
+        // Recovery consent cannot authorize an irreversible policy, even
+        // for the same target, owner and inventory.
+        let mut delete = hd.clone();
+        delete["permanent_delete"] = json!(true);
+        let switched = json!({"policy":delete,"review_digest":legacy["review_digest"]});
+        assert!(rt.library_storage("A", Some(switched)).await.is_err());
+        let preview = rt
+            .library_storage("A", Some(json!({"policy":delete})))
+            .await?;
+        assert_eq!(preview["policy"]["permanent_delete"], true);
+        assert_eq!(
+            rt.db.get_kv(STORAGE_POLICY_KEY).await?.unwrap()["permanent_delete"],
+            false
+        );
+        // File c is the retained 1080p copy. Replacing it invalidates review.
+        rt.db
+            .with_conn(|c| {
+                c.execute("UPDATE media_files SET ino=42 WHERE id='c'", [])
+                    .map_err(db_err)
+            })
+            .await?;
+        let stale = json!({"policy":delete,"review_digest":preview["review_digest"]});
+        assert!(rt.library_storage("A", Some(stale)).await.is_err());
+        let fresh = rt
+            .library_storage("A", Some(json!({"policy":delete})))
+            .await?;
+        let apply = json!({"policy":delete,"review_digest":fresh["review_digest"]});
+        assert_eq!(
+            rt.library_storage("A", Some(apply)).await?["confirmed"],
+            true
+        );
+        assert!(
+            monarr_guardian::StoragePolicy::load(&rt.db)
+                .await?
+                .permanent_delete
+        );
+        delete["enabled"] = json!(false);
+        assert!(rt
+            .library_storage("A", Some(json!({"policy":delete})))
+            .await
+            .is_err());
+        for invalid in [
+            json!(0),
+            json!(480),
+            json!(1440),
+            json!("720p"),
+            Value::Null,
+        ] {
+            hd["target_resolution"] = invalid;
+            assert!(rt
+                .library_storage("A", Some(json!({"policy":hd})))
+                .await
+                .is_err());
+        }
+        rt.db
+            .with_conn(|c| {
+                c.execute_batch(
+                    r#"
+            UPDATE media_files SET quality_label='480p' WHERE id='d';
+            UPDATE media_files SET quality_label='' WHERE id='e';
+        "#,
+                )
+                .map_err(db_err)
+            })
+            .await?;
+        let report = rt.library_storage("A", Some(json!({"policy":uhd}))).await?;
+        assert_eq!(report["policy"]["target_resolution"], 2160);
+        assert_eq!(report["potential_bytes"], 0);
+        assert_eq!(report["off_target_count"], 4);
+        let files = report["files"].as_array().unwrap();
+        let file = |id: &str| files.iter().find(|f| f["id"] == id).unwrap();
+        assert_eq!(file("d")["off_target"], true);
+        assert_eq!(file("e")["off_target"], false);
+        assert_eq!(file("e")["status"], "review");
         // A retired file with no remaining source binding must stay visible
         // for review. A policy receipt cannot switch cleanup into search.
         let dir = tmp.path().join("retired.mkv");

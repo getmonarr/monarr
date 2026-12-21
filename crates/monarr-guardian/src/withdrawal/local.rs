@@ -2,7 +2,7 @@
 //! insufficient proof. Require unambiguous catalog ownership, a baseline
 //! digest for each copy, a single original link, and a complete client check.
 use super::*;
-use crate::withdrawal_proof::{no_sidecars, stream};
+use crate::withdrawal_proof::{no_sidecars, stream, streams_match};
 use monarr_core::MediaKind;
 use monarr_db::{
     rusqlite::{params, OptionalExtension},
@@ -48,18 +48,21 @@ fn languages(raw: &str) -> Option<std::collections::HashSet<Language>> {
         .collect()
 }
 
-async fn pair(db: &Database, old: &str, new: &str) -> Result<Option<LocalPair>> {
-    lookup(db, old, new, false).await
+// A staged resolution replacement is checked against the active pair from
+// this operation. A previously superseded file instead requires both import
+// receipts and a separately recorded upgrade.
+#[derive(Clone, Copy, PartialEq)]
+enum Original {
+    Active,
+    Staged,
+    Replaced,
 }
 
-// Permanent cleanup only accepts a superseded local publication and a
-// separately recorded upgrade. An absent hash on a migrated file is not
-// proof of how it arrived. Bind both import receipts to the stored digests.
 async fn lookup(
     db: &Database,
     old: &str,
     new: &str,
-    superseded: bool,
+    original: Original,
 ) -> Result<Option<LocalPair>> {
     let owner = monarr_core::movie_owner::current()?;
     let (old, new) = (old.to_owned(), new.to_owned());
@@ -76,7 +79,7 @@ async fn lookup(
          JOIN media_file_details j ON j.media_file_id=k.id AND j.node_ids_json=d.node_ids_json
          LEFT JOIN catalog_nodes n ON n.catalog_item_id=c.id AND n.id=json_extract(d.node_ids_json,'$[0]')
          WHERE f.id=?1 AND f.id<>k.id AND f.superseded=?3 AND k.superseded=0
-           AND (?3=0 OR (
+           AND (?4=0 OR (
              julianday(k.imported_at)>julianday(f.imported_at)
              AND EXISTS (SELECT 1 FROM import_effects o WHERE o.media_file_id=f.id
                 AND o.catalog_item_id=c.id AND o.kind=c.kind AND o.imported_at=f.imported_at
@@ -84,14 +87,14 @@ async fn lookup(
              AND EXISTS (SELECT 1 FROM import_effects u WHERE u.media_file_id=k.id
                 AND u.catalog_item_id=c.id AND u.kind=c.kind AND u.imported_at=k.imported_at
                 AND u.revision=s.sha256 AND u.is_upgrade=1 AND u.state='done')
-             AND NOT EXISTS (SELECT 1 FROM transfer_file_bindings WHERE relative_path=f.path)
-             AND NOT EXISTS (SELECT 1 FROM inode_index i WHERE i.dev=f.dev AND i.ino=f.ino
-                  AND coalesce(i.source_transfer_hash,'')<>'')
-             AND NOT EXISTS (SELECT 1 FROM crossseed_records x WHERE x.link_path=f.path)
-             AND NOT EXISTS (SELECT 1 FROM catalog_nodes z WHERE z.catalog_item_id=c.id
-                AND (json_extract(z.domain_meta_json,'$.episode_file_id')=f.id
-                  OR json_extract(z.domain_meta_json,'$.dated_tv_file_id')=f.id))
            ))
+           AND NOT EXISTS (SELECT 1 FROM transfer_file_bindings WHERE relative_path=f.path)
+           AND NOT EXISTS (SELECT 1 FROM inode_index i WHERE i.dev=f.dev AND i.ino=f.ino
+                AND coalesce(i.source_transfer_hash,'')<>'')
+           AND NOT EXISTS (SELECT 1 FROM crossseed_records x WHERE x.link_path=f.path)
+           AND NOT EXISTS (SELECT 1 FROM catalog_nodes z WHERE z.catalog_item_id=c.id
+              AND (json_extract(z.domain_meta_json,'$.episode_file_id')=f.id
+                OR json_extract(z.domain_meta_json,'$.dated_tv_file_id')=f.id))
            AND f.source_info_hash IS NULL AND f.dev>0 AND f.ino>0 AND f.size_bytes>0 AND k.size_bytes>0
            AND c.monitored=1 AND c.status NOT IN ('retired','unmonitored')
            AND c.kind IN ('movie','tv') AND NOT monarr_restricted_kind(c.kind)
@@ -122,7 +125,7 @@ async fn lookup(
            AND NOT EXISTS(SELECT 1 FROM postprocess_jobs WHERE catalog_item_id=c.id AND status IN ('queued','pending','running','retry_wait'))
            AND NOT EXISTS(SELECT 1 FROM import_effects WHERE catalog_item_id=c.id AND state NOT IN ('suppressed','done'))
            AND NOT EXISTS(SELECT 1 FROM kv_settings WHERE key IN ('publication.rename.v1.'||f.id,'publication.rename.v1.'||k.id))",
-         params![old,new,superseded], |r| Ok(LocalPair {
+         params![old,new,original != Original::Active,original == Original::Replaced], |r| Ok(LocalPair {
             original_digest:r.get(8)?,
             item:r.get(0)?,kind:if r.get::<_,String>(1)?=="movie" {MediaKind::Movie} else {MediaKind::Tv},
             root:PathBuf::from(r.get::<_,String>(2)?),original:PathBuf::from(r.get::<_,String>(3)?),
@@ -163,7 +166,7 @@ impl LocalPair {
 
 impl GuardianEngine {
     pub async fn local_pair_eligible(&self, old: &str, new: &str) -> Result<bool> {
-        let Some(pair) = pair(&self.db, old, new).await? else {
+        let Some(pair) = lookup(&self.db, old, new, Original::Active).await? else {
             return Ok(false);
         };
         if self
@@ -179,7 +182,7 @@ impl GuardianEngine {
             .map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    pub async fn recycle_local_720p(
+    pub async fn recycle_local_resolution(
         &self,
         policy: &StoragePolicy,
         old: &str,
@@ -187,11 +190,11 @@ impl GuardianEngine {
         bin: &Path,
     ) -> Result<bool> {
         let _lock = self.audit_lock.lock().await;
-        let Some(p) = pair(&self.db, old, new).await? else {
+        let Some(p) = lookup(&self.db, old, new, Original::Active).await? else {
             return Ok(false);
         };
         if !policy.enabled
-            || !self.storage_recycling_allowed()
+            || !self.storage_recycling_allowed(policy)
             || StoragePolicy::load(&self.db).await? != *policy
             || self.playback_hold().is_none_or(|check| check())
             || self.transfers.qbit_backends().await.is_empty()
@@ -218,13 +221,7 @@ impl GuardianEngine {
         if a.path != p.original || b.path != p.kept {
             return Ok(false);
         }
-        let Some((old_px, old_duration)) = stream(bin, &a.path).await else {
-            return Ok(false);
-        };
-        let Some((px, duration)) = stream(bin, &b.path).await else {
-            return Ok(false);
-        };
-        if old_px < 1080 || px != 720 || (duration / old_duration - 1.).abs() > 0.02 {
+        if !streams_match(bin, &a.path, &b.path, policy.target_resolution).await {
             return Ok(false);
         }
         let token =
@@ -250,20 +247,15 @@ impl GuardianEngine {
             return Ok(false);
         }
         let receipt = |state: &str| {
-            json!({"state":state,"old":old,"replacement":new,"original":a.path,
+            json!({"state":state,"target_resolution":policy.target_resolution,"old":old,"replacement":new,"original":a.path,
+            "permanent_delete":policy.permanent_delete,"freed_bytes":if state=="deleted" {identity.size_bytes} else {0},
             "destination":dest,"identity":identity,"at":Utc::now()})
         };
         self.transfers.verify_unseeded_payload(&identity).await?;
-        gate.check_write_authority("library_storage", Some(p.kind))
-            .await?;
+        self.check_storage_authority(&gate, p.kind, policy).await?;
         self.db.ensure_catalog_acquisition_allowed(&p.item).await?;
-        if !self.storage_recycling_allowed()
-            || self.transfers.qbit_backends().await.is_empty()
-            || self
-                .scheduled_write_gate()
-                .is_none_or(|g| !Arc::ptr_eq(&g, &gate))
-            || StoragePolicy::load(&self.db).await? != *policy
-            || pair(&self.db, old, new).await?.as_ref() != Some(&p)
+        if self.transfers.qbit_backends().await.is_empty()
+            || lookup(&self.db, old, new, Original::Active).await?.as_ref() != Some(&p)
             || p.inspect().as_ref() != Some(&identity)
             || self.playback_hold().is_none_or(|check| check())
         {
@@ -276,13 +268,42 @@ impl GuardianEngine {
         {
             return Err(held());
         }
-        rb.check_current(&b)?;
-        if pair(&self.db, old, new).await?.as_ref() != Some(&p)
-            || self.db.mark_media_file_superseded(old).await? != 1
-        {
-            return Err(held());
+        let after = async {
+            rb.check_current(&b)?;
+            if lookup(&self.db, old, new, Original::Active).await?.as_ref() != Some(&p)
+                || self.db.mark_media_file_superseded(old).await? != 1
+            {
+                return Err(held());
+            }
+            if !policy.permanent_delete {
+                return Ok("recycled");
+            }
+            self.db.set_kv(&key, &receipt("delete_pending")).await?;
+            self.transfers.verify_unseeded_payload(&identity).await?;
+            self.db.ensure_catalog_acquisition_allowed(&p.item).await?;
+            if self.transfers.qbit_backends().await.is_empty()
+                || lookup(&self.db, old, new, Original::Staged).await?.as_ref() != Some(&p)
+                || no_sidecars(&a.path) != Some(true)
+            {
+                return Err(held());
+            }
+            let _commit = self.lock_storage_policy().await;
+            self.check_storage_authority(&gate, p.kind, policy).await?;
+            if b.path.canonicalize()? != b.path {
+                return Err(held());
+            }
+            rb.check_current(&b)?;
+            StorageEngine::purge_staged_original(&a.path, &dest, None, &identity)?;
+            Ok("deleted")
         }
-        self.db.set_kv(&key, &receipt("recycled")).await?;
+        .await;
+        self.db
+            .set_kv(
+                &key,
+                &receipt(after.as_deref().unwrap_or("review_after_staging")),
+            )
+            .await?;
+        after?;
         Ok(true)
     }
 }
@@ -291,7 +312,7 @@ impl GuardianEngine {
     /// Read-only estimate. The scheduler must repeat this and verify both
     /// byte revisions before a physical removal.
     pub async fn replaced_local_eligible(&self, old: &str, new: &str) -> Result<bool> {
-        let Some(p) = lookup(&self.db, old, new, true).await? else {
+        let Some(p) = lookup(&self.db, old, new, Original::Replaced).await? else {
             return Ok(false);
         };
         self.db.ensure_catalog_acquisition_allowed(&p.item).await?;
@@ -312,7 +333,7 @@ impl GuardianEngine {
         let _lock = self.audit_lock.lock().await;
         let permitted = || {
             policy.cleanup_replaced
-                && self.storage_recycling_allowed()
+                && self.storage_mutation_allowed(false)
                 && self.playback_hold().is_some_and(|playing| !playing())
         };
         if !permitted()
@@ -321,7 +342,7 @@ impl GuardianEngine {
         {
             return Ok(false);
         }
-        let Some(p) = lookup(&self.db, old, new, true).await? else {
+        let Some(p) = lookup(&self.db, old, new, Original::Replaced).await? else {
             return Ok(false);
         };
         let gate = self.scheduled_write_gate().ok_or_else(held)?;
@@ -393,7 +414,10 @@ impl GuardianEngine {
             .is_none_or(|g| !Arc::ptr_eq(&g, &gate))
             || self.transfers.qbit_backends().await.is_empty()
             || StoragePolicy::load(&self.db).await? != *policy
-            || lookup(&self.db, old, new, true).await?.as_ref() != Some(&p)
+            || lookup(&self.db, old, new, Original::Replaced)
+                .await?
+                .as_ref()
+                != Some(&p)
             || p.inspect().as_ref() != Some(&identity)
             || !permitted()
         {

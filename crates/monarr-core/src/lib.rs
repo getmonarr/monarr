@@ -39,7 +39,10 @@ pub use irc_locator::{
     is_valid_irc_tracker_host, AnnounceDownloadResolver, BtnTorrentIdResolver, IrcAnnounceLocator,
     IrcDownloadLocator, ResolvedTorrentBytes,
 };
-pub use mediainfo::{mediainfo_fingerprint, MediaAudioTrack, MediaInfoSummary, MediaSubtitleTrack};
+pub use mediainfo::{
+    mediainfo_fingerprint, MediaAudioTrack, MediaInfoSummary, MediaSubtitleTrack,
+    StorageResolution, STORAGE_POLICY_KEY,
+};
 pub use net::{
     canonicalize_ip, is_globally_routable_v4, is_globally_routable_v6, is_ip_blocked,
     is_link_local_or_metadata_ip, is_non_public_ip, is_restricted_hostname,

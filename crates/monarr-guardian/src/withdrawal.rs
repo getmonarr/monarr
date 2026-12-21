@@ -10,7 +10,7 @@ use chrono::Utc;
 use monarr_clients::QbittorrentBackend;
 use monarr_core::{
     DeletePolicy, GuardianClassification, MonarrError, MonarrEvent, Result, SafetyDecision,
-    ScheduledWritePermit, TransferBackend, TransferInfo, TransferTrackerInfo,
+    ScheduledWritePermit, StorageResolution, TransferBackend, TransferInfo, TransferTrackerInfo,
 };
 use monarr_storage::{RecycleLocation, StorageEngine};
 use serde_json::json;
@@ -18,7 +18,7 @@ use std::path::Path;
 use std::sync::Arc;
 mod local;
 
-pub const STORAGE_POLICY_KEY: &str = "library.storage.v1";
+pub use monarr_core::STORAGE_POLICY_KEY;
 
 #[derive(Clone, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,11 +26,22 @@ pub struct StoragePolicy {
     pub enabled: bool,
     #[serde(default)]
     pub cleanup_replaced: bool,
+    /// Opt-in for new, individually verified retirements only. Existing
+    /// recovery entries are never a source of deletion candidates.
+    #[serde(default)]
+    pub permanent_delete: bool,
+    #[serde(default)]
+    pub target_resolution: StorageResolution,
     pub rules: Vec<SeedRule>,
 }
 
 impl StoragePolicy {
     pub fn validate(&mut self) -> Result<()> {
+        if self.permanent_delete && !self.enabled {
+            return Err(MonarrError::Config(
+                "Enable automatic replacement before permanent deletion".into(),
+            ));
+        }
         if self.rules.len() > 256 {
             return Err(MonarrError::Config("Too many tracker rules".into()));
         }
@@ -124,18 +135,9 @@ impl Guard {
         let engine = &self.engine;
         let t = &self.original;
         if let Some(policy) = &self.storage {
-            self.gate
-                .check_write_authority("library_storage", Some(self.evidence.kind()))
+            engine
+                .check_storage_authority(&self.gate, self.evidence.kind(), policy)
                 .await?;
-            if !engine.storage_recycling_allowed()
-                || !policy.enabled
-                || engine
-                    .scheduled_write_gate()
-                    .is_none_or(|live| !Arc::ptr_eq(&live, &self.gate))
-                || StoragePolicy::load(&engine.db).await? != *policy
-            {
-                return Err(held());
-            }
             engine.set_rule_set(engine.store().load_rule_set().await?);
         } else {
             recheck_writer(engine, &self.gate).await?;
@@ -163,8 +165,8 @@ impl Guard {
         if self.client.translate_remote_to_local(&t.files[0].path)? != t.files[0].path {
             return Err(held());
         }
-        let decision = if self.storage.is_some() {
-            engine.storage_decision(t)?
+        let decision = if let Some(policy) = &self.storage {
+            engine.storage_decision(t, policy)?
         } else {
             engine.withdrawal_decision(t)?
         };
@@ -236,8 +238,12 @@ impl Guard {
         if recycle(false)? != RecycleLocation::Original {
             return Err(held());
         }
+        let target = self.storage.as_ref().map(|p| p.target_resolution);
+        let deletion = self.storage.as_ref().filter(|p| p.permanent_delete);
         let journal = |state: &str| {
-            json!({"state":state,"storage_720p":self.storage.is_some(),"binding_id":p.binding_id,"info_hash":t.info_hash,
+            json!({"state":state,"target_resolution":target,"storage_720p":target.is_some_and(|r| r.px()==720),
+            "permanent_delete":deletion.is_some(),"freed_bytes":if state=="deleted" {p.old_identity.size_bytes} else {0},
+            "binding_id":p.binding_id,"info_hash":t.info_hash,
             "generation":p.generation,"old":p.media_file_id,"replacement":p.replacement_id,
             "identity":p.old_identity,"download":file,"library":p.old_library,
             "download_bin":download_bin,"library_bin":library_bin,"at":Utc::now()})
@@ -259,6 +265,7 @@ impl Guard {
         if deleted != 0 || owner.job_id != p.binding_id || owner.generation != p.generation {
             return Err(held());
         }
+        let mut staged = false;
         let after = async {
             e.db.set_kv(&key, &journal("detached")).await?;
             e.transfers
@@ -268,31 +275,49 @@ impl Guard {
             if recycle(true)? != RecycleLocation::Staged {
                 return Err(held());
             }
+            staged = true;
             if self.storage.is_some()
                 && e.db.mark_media_file_superseded(&p.media_file_id).await? != 1
             {
                 return Err(held());
+            }
+            if let Some(policy) = deletion {
+                e.db.set_kv(&key, &journal("delete_pending")).await?;
+                e.transfers.verify_detached_payload(t, &p.old_identity).await?;
+                if !p.staged_catalog_matches(&e.db).await?
+                    || e.db.transfer_hash_is_restricted(&t.info_hash).await?
+                    || !matches!(e.transfers.qbit_backends().await.as_slice(), [qb] if Arc::ptr_eq(qb, &self.client))
+                {
+                    return Err(held());
+                }
+                let _commit = e.lock_storage_policy().await;
+                e.check_storage_authority(&self.gate, p.kind(), policy).await?;
+                if e.active_reader_check().is_none_or(|check| check(t)) || !p.replacement_unchanged() {
+                    return Err(held());
+                }
+                match (&p.old_library, &library_bin) {
+                    (Some(lib), Some(bin)) => StorageEngine::purge_staged_original(
+                        lib, bin, Some((file, &download_bin)), &p.old_identity,
+                    )?,
+                    (None, None) => StorageEngine::purge_staged_original(
+                        file, &download_bin, None, &p.old_identity,
+                    )?,
+                    _ => return Err(held()),
+                }
             }
             Ok(())
         }
         .await;
         // Even if staging failed, a confirmed client detach must not be replayed.
         e.db.confirm_torrent_removal(&owner).await?;
-        let state = if after.is_ok() {
-            "recycled"
-        } else {
-            "review_after_detach"
+        let state = match &after {
+            Ok(()) if deletion.is_some() => "deleted",
+            Ok(()) => "recycled",
+            Err(_) if staged => "review_after_staging",
+            Err(_) => "review_after_detach",
         };
         e.db.set_kv(&key, &journal(state)).await?;
-        e.withdrawal_event(
-            t,
-            if self.storage.is_some() && after.is_ok() {
-                "recycled_for_720p"
-            } else {
-                state
-            },
-        )
-        .await?;
+        e.withdrawal_event(t, state, target).await?;
         after
     }
 }
@@ -337,10 +362,45 @@ async fn inspect(client: &QbittorrentBackend, t: &TransferInfo) -> Result<Transf
 }
 
 impl GuardianEngine {
-    pub fn storage_recycling_allowed(&self) -> bool {
+    /// Serialize the policy save and final policy check through unlink.
+    /// Hashing and client calls stay outside so users can opt out mid-job.
+    pub async fn lock_storage_policy(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.storage_policy_lock.lock().await
+    }
+
+    async fn check_storage_authority(
+        &self,
+        gate: &Arc<dyn monarr_core::ScheduledWriteGate>,
+        kind: monarr_core::MediaKind,
+        policy: &StoragePolicy,
+    ) -> Result<()> {
+        gate.check_write_authority("library_storage", Some(kind))
+            .await?;
+        if !policy.enabled
+            || !self.storage_recycling_allowed(policy)
+            || self
+                .scheduled_write_gate()
+                .is_none_or(|g| !Arc::ptr_eq(&g, gate))
+            || StoragePolicy::load(&self.db).await? != *policy
+            || (policy.permanent_delete && self.playback_hold().is_none_or(|check| check()))
+        {
+            return Err(held());
+        }
+        Ok(())
+    }
+
+    /// The reviewed storage policy grants only exact resolution replacements.
+    /// Alongside withdrawal repair, require its full safety checks as well.
+    /// General cleanup, pruning and all dry-run locks remain independent.
+    pub fn storage_recycling_allowed(&self, policy: &StoragePolicy) -> bool {
+        self.storage_mutation_allowed(policy.enabled)
+    }
+
+    fn storage_mutation_allowed(&self, resolution_replacement: bool) -> bool {
         let c = self.config();
         !c.dry_run
-            && !c.general_cleanup_locked()
+            && (!c.general_cleanup_locked()
+                || (resolution_replacement && c.effective_withdrawal_repair()))
             && c.enforce_hnr
             && c.automation_enabled
             && !self.mutation_policy().lock_runtime_mutations
@@ -351,8 +411,9 @@ impl GuardianEngine {
         hash: &str,
         old: &str,
         replacement: &str,
+        target: StorageResolution,
     ) -> Result<bool> {
-        super::withdrawal_proof::storage_pair(&self.db, hash, old, replacement).await
+        super::withdrawal_proof::storage_pair(&self.db, hash, old, replacement, target).await
     }
 
     async fn inspect_storage_seed(
@@ -369,7 +430,9 @@ impl GuardianEngine {
             || d.verified_seed_routes().is_none()
             || d.info.tracker_domain.as_deref().is_none_or(str::is_empty)
             || statuses.is_empty()
-            || statuses.iter().any(|s| !s.satisfied)
+            || statuses
+                .iter()
+                .any(|s| s.storage_hold(policy.permanent_delete).is_some())
             || !matches!(d.info.files.as_slice(), [file] if client.translate_remote_to_local(&file.path)? == file.path)
         {
             return Err(held());
@@ -377,11 +440,11 @@ impl GuardianEngine {
         Ok(d.info)
     }
 
-    fn storage_decision(&self, t: &TransferInfo) -> Result<SafetyDecision> {
+    fn storage_decision(&self, t: &TransferInfo, policy: &StoragePolicy) -> Result<SafetyDecision> {
         let [file] = t.files.as_slice() else {
             return Err(held());
         };
-        if !self.storage_recycling_allowed()
+        if !self.storage_recycling_allowed(policy)
             || self.active_reader_check().is_none_or(|check| check(t))
         {
             return Err(held());
@@ -416,7 +479,7 @@ impl GuardianEngine {
 
     /// Called only by the scheduled job. An inventory row never authorizes a
     /// removal. Reconstruct ownership and recheck the tracker at the final RPC.
-    pub async fn recycle_for_720p(
+    pub async fn recycle_for_resolution(
         &self,
         policy: &StoragePolicy,
         hash: &str,
@@ -426,7 +489,7 @@ impl GuardianEngine {
     ) -> Result<bool> {
         let _lock = self.audit_lock.lock().await;
         if !policy.enabled
-            || !self.storage_recycling_allowed()
+            || !self.storage_recycling_allowed(policy)
             || StoragePolicy::load(&self.db).await? != *policy
             || self.db.transfer_hash_is_restricted(hash).await?
         {
@@ -452,8 +515,10 @@ impl GuardianEngine {
         }
         let fresh = self.inspect_storage_seed(client, hash, policy).await?;
         client.validate_removal(&fresh)?;
-        let decision = self.storage_decision(&fresh)?;
-        let Some(evidence) = super::withdrawal_proof::storage_proof(&self.db, &fresh, bin).await?
+        let decision = self.storage_decision(&fresh, policy)?;
+        let Some(evidence) =
+            super::withdrawal_proof::storage_proof(&self.db, &fresh, bin, policy.target_resolution)
+                .await?
         else {
             return Ok(false);
         };
@@ -532,24 +597,54 @@ impl GuardianEngine {
         Ok(decision)
     }
 
-    async fn withdrawal_event(&self, t: &TransferInfo, action: &str) -> Result<()> {
-        let reason = match action {
-            "replacement_requested" => {
-                "Confirmed tracker withdrawal. Search queued with original preserved."
-            }
-            "recycled_for_720p" => "Verified 720p copy retained. Larger version moved to recovery.",
-            "recycled" => "Replacement verified. Obsolete download detached and moved to recovery.",
-            _ => "Client removal confirmed. Check the recovery journal before moving files.",
+    async fn withdrawal_event(
+        &self,
+        t: &TransferInfo,
+        state: &str,
+        target: Option<StorageResolution>,
+    ) -> Result<()> {
+        let (action, reason) = match (state, target) {
+            ("deleted", Some(resolution)) => (
+                format!("deleted_for_{}p", resolution.px()),
+                format!(
+                    "Verified {}p copy retained. Original permanently deleted after seeding checks.",
+                    resolution.px()
+                ),
+            ),
+            ("recycled", Some(resolution)) => (
+                format!("recycled_for_{}p", resolution.px()),
+                format!(
+                    "Verified {}p copy retained. Original moved to recovery.",
+                    resolution.px()
+                ),
+            ),
+            ("replacement_requested", _) => (
+                state.to_owned(),
+                "Confirmed tracker withdrawal. Search queued with original preserved.".into(),
+            ),
+            ("recycled", None) => (
+                state.to_owned(),
+                "Replacement verified. Obsolete download detached and moved to recovery.".into(),
+            ),
+            _ => (
+                state.to_owned(),
+                "Client removal confirmed. Check the recovery journal before moving files.".into(),
+            ),
         };
         let count = self
             .db
             .record_guardian_audit_batch(
                 vec![(
                     t.info_hash.clone(),
-                    "Unregistered".into(),
-                    action.to_owned(),
+                    if target.is_some() {
+                        "LibraryStorage"
+                    } else {
+                        "Unregistered"
+                    }
+                    .into(),
+                    action.clone(),
                     false,
-                    reason.to_owned(),
+                    reason.clone(),
                 )],
                 self.config().audit_retention_days,
             )
@@ -559,9 +654,9 @@ impl GuardianEngine {
         }
         self.events.publish(MonarrEvent::GuardianAction {
             info_hash: t.info_hash.clone(),
-            action: action.into(),
+            action,
             dry_run: false,
-            reason: reason.into(),
+            reason,
             at: Utc::now(),
         });
         Ok(())
@@ -639,7 +734,7 @@ impl GuardianEngine {
                     .await?
                 {
                     remaining -= 1;
-                    self.withdrawal_event(&fresh, "replacement_requested")
+                    self.withdrawal_event(&fresh, "replacement_requested", None)
                         .await?;
                 }
             } else if !search_only.contains(&entry.info_hash) {

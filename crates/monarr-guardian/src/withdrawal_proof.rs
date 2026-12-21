@@ -3,7 +3,7 @@
 //! Re-read it before every irreversible step, including after client detach.
 use monarr_core::{
     contains_ownership_tag, is_restricted_catalog_path, MediaKind, MonarrError, Result,
-    TransferBackendKind, TransferFilePriority, TransferInfo, TransferState,
+    StorageResolution, TransferBackendKind, TransferFilePriority, TransferInfo, TransferState,
 };
 use monarr_db::rusqlite::{self, Connection, OptionalExtension};
 use monarr_db::Database;
@@ -53,16 +53,52 @@ fn change_time(_: &Path) -> Option<(i64, i64)> {
 
 impl WithdrawalProof {
     pub(super) async fn recheck(&self, db: &Database, t: &TransferInfo) -> Result<bool> {
-        Ok(inspect(db, t, Some(self), self.evidence.storage)
+        Ok(inspect(db, t, Some(self), self.evidence.target)
             .await?
             .as_ref()
             == Some(self))
+    }
+
+    // After staging, the original is no longer at its published path. Only
+    // the superseded bit may change in the catalog before the final unlink.
+    pub(super) async fn staged_catalog_matches(&self, db: &Database) -> Result<bool> {
+        let Some(target) = self.evidence.target else {
+            return Ok(false);
+        };
+        let mut expected = self.evidence.clone();
+        expected.old.superseded = true;
+        if self.changes.replacement.is_none() {
+            let Some(new) = expected.replacement.clone() else {
+                return Ok(false);
+            };
+            tokio::task::spawn_blocking(move || new.video.verify_bytes())
+                .await
+                .map_err(|e| MonarrError::Internal(e.to_string()))??;
+        }
+        let hash = expected.old.hash.clone();
+        let actual = db
+            .with_conn_background(move |conn| evidence(conn, &hash, Some(target)))
+            .await?;
+        Ok(actual.as_ref() == Some(&expected)
+            && expected.policy(db).await?.as_ref() == Some(&self.policy))
+    }
+
+    pub(super) fn replacement_unchanged(&self) -> bool {
+        let Some(new) = &self.evidence.replacement else {
+            return false;
+        };
+        let old = &self.evidence.old.video;
+        self.replacement_identity.is_some()
+            && no_sidecars(&old.destination) == Some(true)
+            && no_sidecars(&old.source) == Some(true)
+            && new.identity() == self.replacement_identity
+            && change_time(&new.video.destination) == self.changes.replacement
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Evidence {
-    storage: bool,
+    target: Option<StorageResolution>,
     old: Published,
     replacement: Option<Published>,
 }
@@ -225,7 +261,11 @@ fn published(conn: &Connection, hash: &str) -> Result<Option<Published>> {
 
 // Select the only active movie or overlapping episode BEFORE filtering on
 // eligibility. A second, incomplete row must not silently disappear.
-fn evidence(conn: &Connection, hash: &str, storage: bool) -> Result<Option<Evidence>> {
+fn evidence(
+    conn: &Connection,
+    hash: &str,
+    target: Option<StorageResolution>,
+) -> Result<Option<Evidence>> {
     let Some(old) = published(conn, hash)? else {
         return Ok(None);
     };
@@ -244,11 +284,7 @@ fn evidence(conn: &Connection, hash: &str, storage: bool) -> Result<Option<Evide
         .then(|| old.nodes.first())
         .flatten();
     let mut rows = stmt
-        .query(rusqlite::params![
-            old.item,
-            node,
-            storage.then_some(&old.file)
-        ])
+        .query(rusqlite::params![old.item, node, target.map(|_| &old.file)])
         .map_err(db_error)?;
     let Some(row) = rows.next().map_err(db_error)? else {
         return Ok(None);
@@ -260,7 +296,7 @@ fn evidence(conn: &Connection, hash: &str, storage: bool) -> Result<Option<Evide
     if rows.next().map_err(db_error)?.is_some() {
         return Ok(None);
     }
-    let replacement = if old.superseded || storage {
+    let replacement = if old.superseded || target.is_some() {
         if active == hash {
             return Ok(None);
         }
@@ -269,7 +305,7 @@ fn evidence(conn: &Connection, hash: &str, storage: bool) -> Result<Option<Evide
         };
         if new.file != id
             || new.superseded
-            || (!storage && !new.upgrade)
+            || (target.is_none() && !new.upgrade)
             || new.item != old.item
             || new.nodes != old.nodes
             || new.edition != old.edition
@@ -291,17 +327,18 @@ fn evidence(conn: &Connection, hash: &str, storage: bool) -> Result<Option<Evide
         }
         None
     };
-    if storage
-        && (!storage_eligible(conn, &old)?
+    if let Some(target) = target {
+        if !storage_eligible(conn, &old)?
             || replacement
                 .as_ref()
-                .is_none_or(|new| new.quality.quality.resolution_px() != 720)
-            || old.quality.quality.resolution_px() < 1080)
-    {
-        return Ok(None);
+                .is_none_or(|new| new.quality.quality.resolution_px() != target.px())
+            || !target.is_mismatch(old.quality.quality.resolution_px())
+        {
+            return Ok(None);
+        }
     }
     Ok(Some(Evidence {
-        storage,
+        target,
         old,
         replacement,
     }))
@@ -448,8 +485,10 @@ impl Evidence {
             }
             _ => return Ok(None),
         };
+        // The old copy can predate a stricter profile. Storage still requires
+        // the retained release to satisfy the current profile below.
         if !profile.upgrade_allowed
-            || !profile.is_quality_allowed(item.quality.quality)
+            || (self.target.is_none() && !profile.is_quality_allowed(item.quality.quality))
             || profile
                 .language
                 .as_ref()
@@ -490,11 +529,11 @@ impl Evidence {
             let next = &other.quality;
             let old_px = current.quality.resolution_px();
             let px = next.quality.resolution_px();
-            if (!self.storage && ((px >= 2160) != (old_px >= 2160) || px < old_px))
+            if (self.target.is_none() && ((px >= 2160) != (old_px >= 2160) || px < old_px))
                 || !profile.is_quality_allowed(next.quality)
                 || (current.quality == next.quality && next.revision < current.revision)
                 || new_score < profile.min_format_score
-                || (!self.storage
+                || (self.target.is_none()
                     && UpgradableSpecification::is_upgradable(
                         &profile,
                         ProperDownloadTypes::PreferAndUpgrade,
@@ -554,32 +593,49 @@ pub(super) fn no_sidecars(video: &Path) -> Option<bool> {
 }
 
 pub(super) async fn proof(db: &Database, t: &TransferInfo) -> Result<Option<WithdrawalProof>> {
-    inspect(db, t, None, false).await
+    inspect(db, t, None, None).await
 }
 
 pub(super) async fn storage_proof(
     db: &Database,
     t: &TransferInfo,
     bin: &Path,
+    target: StorageResolution,
 ) -> Result<Option<WithdrawalProof>> {
-    let Some(proof) = inspect(db, t, None, true).await? else {
+    let Some(proof) = inspect(db, t, None, Some(target)).await? else {
         return Ok(None);
     };
     let Some(new) = &proof.evidence.replacement else {
         return Ok(None);
     };
-    // Reject incomplete, mislabelled or wrong-cut replacements, even if the
-    // release name and the downloaded bytes agree. No transcoder is involved.
-    let Some((old_px, old_duration)) = stream(bin, &proof.evidence.old.video.source).await else {
-        return Ok(None);
+    let verified = streams_match(
+        bin,
+        &proof.evidence.old.video.source,
+        &new.video.destination,
+        target,
+    )
+    .await;
+    Ok(verified.then_some(proof))
+}
+
+// Reject incomplete, mislabelled or wrong-cut replacements, even if the
+// release name and the downloaded bytes agree. No transcoder is involved.
+pub(super) async fn streams_match(
+    bin: &Path,
+    old: &Path,
+    new: &Path,
+    target: StorageResolution,
+) -> bool {
+    let Some((old_px, old_duration)) = stream(bin, old).await else {
+        return false;
     };
-    let Some((px, duration)) = stream(bin, &new.video.destination).await else {
-        return Ok(None);
-    };
-    if old_px < 1080 || px != 720 || (duration / old_duration - 1.).abs() > 0.02 {
-        return Ok(None);
+    if !target.is_mismatch(old_px) {
+        return false;
     }
-    Ok(Some(proof))
+    let Some((px, duration)) = stream(bin, new).await else {
+        return false;
+    };
+    px == target.px() && (duration / old_duration - 1.).abs() <= 0.02
 }
 
 pub(super) async fn stream(bin: &Path, path: &Path) -> Option<(u32, f64)> {
@@ -628,10 +684,11 @@ pub(super) async fn storage_pair(
     hash: &str,
     old: &str,
     replacement: &str,
+    target: StorageResolution,
 ) -> Result<bool> {
     let hash = hash.to_owned();
     let Some(pair) = db
-        .with_conn_background(move |conn| evidence(conn, &hash, true))
+        .with_conn_background(move |conn| evidence(conn, &hash, Some(target)))
         .await?
     else {
         return Ok(false);
@@ -660,7 +717,7 @@ async fn inspect(
     db: &Database,
     t: &TransferInfo,
     previous: Option<&WithdrawalProof>,
-    storage: bool,
+    target: Option<StorageResolution>,
 ) -> Result<Option<WithdrawalProof>> {
     let [f] = t.files.as_slice() else {
         return Ok(None);
@@ -689,7 +746,7 @@ async fn inspect(
     }
     let read = || {
         let hash = t.info_hash.clone();
-        db.with_conn_background(move |conn| evidence(conn, &hash, storage))
+        db.with_conn_background(move |conn| evidence(conn, &hash, target))
     };
     let Some(before) = read().await? else {
         return Ok(None);
@@ -728,7 +785,7 @@ async fn inspect(
         generation: before.old.generation,
         media_file_id: before.old.file.clone(),
         replacement_id: before.replacement.as_ref().map(|p| p.file.clone()),
-        old_library: ((before.old.superseded || storage) && old_identity.nlink == 2)
+        old_library: ((before.old.superseded || target.is_some()) && old_identity.nlink == 2)
             .then(|| before.old.video.destination.clone()),
         old_identity,
         evidence: before,
@@ -752,26 +809,26 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn publish(db: &Database, base: &Path, upgrade: bool) -> Result<TransferInfo> {
-        publish_quality(db, base, upgrade, false).await
+        let (id, quality) = if upgrade {
+            ("new", ArrQuality::Bluray1080p)
+        } else {
+            ("old", ArrQuality::Webdl1080p)
+        };
+        publish_quality(db, base, id, quality, upgrade).await
     }
 
     pub(crate) async fn publish_quality(
         db: &Database,
         base: &Path,
+        id: &'static str,
+        quality: ArrQuality,
         upgrade: bool,
-        storage: bool,
     ) -> Result<TransferInfo> {
-        let (id, hash, quality, bytes) = if storage {
-            ("new", "b".repeat(40), ArrQuality::Webdl720p, "small")
-        } else if upgrade {
-            (
-                "new",
-                "b".repeat(40),
-                ArrQuality::Bluray1080p,
-                "larger replacement",
-            )
-        } else {
-            ("old", "a".repeat(40), ArrQuality::Webdl1080p, "original")
+        let (hash, bytes) = match (id, quality) {
+            ("old", _) => ("a".repeat(40), "original"),
+            ("new", ArrQuality::Webdl720p) => ("b".repeat(40), "small"),
+            ("new", _) => ("b".repeat(40), "larger replacement"),
+            _ => unreachable!(),
         };
         let library = base.join("library");
         let downloads = base.join("downloads");
@@ -919,7 +976,9 @@ pub(crate) mod tests {
         let one = proof(&db, &t).await?.unwrap();
         assert_eq!(one.old_identity.nlink, 1);
         assert!(one.old_library.is_none() && one.replacement_id.is_some());
+        assert!(one.replacement_unchanged());
         fs::write(base.join("library/new.mkv"), "damaged")?;
+        assert!(!one.replacement_unchanged());
         assert!(!one.recheck(&db, &t).await?);
         assert!(proof(&db, &t).await?.is_none());
         Ok(())

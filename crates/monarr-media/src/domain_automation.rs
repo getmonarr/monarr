@@ -1609,7 +1609,7 @@ impl MediaManager {
         dry_run_override: Option<bool>,
     ) -> Result<MovieRssSyncReport> {
         let guard = self.automation_guard(MediaKind::Movie);
-        let storage = self.storage_720p_enabled().await?;
+        let storage = self.storage_resolution().await?;
         let _rss = self.rss_locks[1].lock().await;
         let started = Instant::now();
         let domain_cfg = self.media_cfg().domain_automation(MediaKind::Movie);
@@ -1701,6 +1701,9 @@ impl MediaManager {
         for item in &monitored {
             let meta = RadarrMovieMeta::from_catalog_item(item);
             let files = files_by_item.remove(&item.id).unwrap_or_default();
+            if storage.is_some() && !files.is_empty() {
+                continue; // Let the storage worker verify the original before searching.
+            }
             if files.is_empty() && !RadarrDomain::can_search_missing_item(item, &meta, now) {
                 skipped.push(json!({
                     "catalog_item_id": item.id,
@@ -1739,8 +1742,8 @@ impl MediaManager {
                 &movie_profiles,
                 &movie_qdefs,
             );
-            if storage {
-                crate::wanted_search::storage::prefer_720p(&mut profile);
+            if let Some(target) = storage {
+                crate::wanted_search::storage::require_resolution(&mut profile, target);
             }
             let delay_profile = DelayProfile::best_for_tags(&delay_profiles, &item_tags).clone();
 
@@ -6981,13 +6984,16 @@ impl MediaManager {
                 "rejections": ["Release already reserved or in queue"],
             }]));
         }
-        let binding = self
-            .grab_candidate_for_item(
-                &item.id,
-                Vec::new(),
-                &cand,
-                &eval,
-                Some(self.media_cfg().movie_download_category),
+        let binding = crate::sonarr_radarr::catalog_review::ACTIVE_GRAB_SEARCH_INTENT
+            .scope(
+                IndexerSearchIntent::RssSync,
+                self.grab_candidate_for_item(
+                    &item.id,
+                    Vec::new(),
+                    &cand,
+                    &eval,
+                    Some(self.media_cfg().movie_download_category),
+                ),
             )
             .await?;
         Ok(json!([{

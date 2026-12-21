@@ -8,6 +8,7 @@ pub(super) struct CatalogQuality {
     pub resolution: RwSignal<String>,
     pub copies: RwSignal<String>,
     pub sort: RwSignal<String>,
+    target: RwSignal<u64>,
     failed: RwSignal<bool>,
 }
 
@@ -18,12 +19,14 @@ impl CatalogQuality {
             resolution: sig_str(""),
             copies: sig_str(""),
             sort: sig_str(""),
+            target: RwSignal::new(0),
             failed: sig_bool(false),
         }
     }
 
     pub fn load(self, epoch: RwSignal<u64>, id: u64) {
         self.failed.set(false);
+        self.target.set(0);
         self.summaries.update(BTreeMap::clear);
         crate::api::spawn_req_res(
             "GET",
@@ -35,6 +38,8 @@ impl CatalogQuality {
                 }
                 match result {
                     Ok(mut v) if v["items"].is_array() => {
+                        self.target
+                            .set(v["target_resolution"].as_u64().unwrap_or_default());
                         if let Value::Array(rows) = v["items"].take() {
                             self.summaries.set(
                                 rows.into_iter()
@@ -59,15 +64,21 @@ impl CatalogQuality {
     }
 
     pub fn notice(self) -> AnyView {
-        show_if(
-            move || self.failed.get(),
-            || {
+        dyn_v(move || {
+            if self.failed.get() {
                 div_t(
                     "banner warn",
                     "Resolution and duplicate details are unavailable. Refresh to retry.".into(),
                 )
-            },
-        )
+            } else if self.resolution.get() == "off_target" && self.target.get() > 0 {
+                div_t(
+                    "field-hint",
+                    format!("Showing titles with files outside the {}p target. Manage replacements in Storage & seeding.", self.target.get()),
+                )
+            } else {
+                empty()
+            }
+        })
     }
 
     pub fn controls(self) -> AnyView {
@@ -78,6 +89,7 @@ impl CatalogQuality {
                 self.resolution,
                 &[
                     ("", "All resolutions"),
+                    ("off_target", "Outside target"),
                     ("720p", "Includes 720p"),
                     ("1080p", "Includes 1080p"),
                     ("2160p", "Includes 2160p"),
@@ -126,6 +138,7 @@ pub(super) fn matches(
             && (resolution.is_empty() || resolution == "unknown" && is_video(item));
     };
     (resolution.is_empty()
+        || resolution == "off_target" && i_field(q, &["off_target_count"]) > 0
         || s_field(q, &["resolution"]) == resolution
         || arr_field(q, &["resolutions"])
             .iter()
@@ -163,8 +176,10 @@ pub(super) fn badges(item: &Value) -> AnyView {
         return empty();
     }
     let (class, resolution) = match s_field(q, &["resolution"]) {
-        "720p" => ("badge ok", "720p"),
-        "1080p" => ("badge info", "1080p"),
+        px @ ("720p" | "1080p" | "2160p") if q["off_target_count"].as_u64() == Some(0) => {
+            ("badge ok", px)
+        }
+        px @ ("720p" | "1080p") => ("badge info", px),
         "2160p" => ("badge violet", "2160p"),
         "mixed" => ("badge warn", "Mixed"),
         "unknown" | "" => ("badge", "Unknown"),
@@ -196,9 +211,16 @@ mod tests {
     use super::*;
     #[test]
     fn mixed_resolutions_do_not_imply_duplicates_or_savings() {
-        let summary =
-            json!({"resolution": "mixed", "resolutions": ["720p", "1080p"], "duplicate_count": 0});
+        let summary = json!({"resolution": "mixed", "resolutions": ["720p", "1080p"], "off_target_count": 1, "duplicate_count": 0});
         let show = json!({"kind":"tv"});
+        assert!(matches(&show, Some(&summary), "off_target", ""));
+        assert!(!matches(&show, None, "off_target", ""));
+        assert!(!matches(
+            &show,
+            Some(&json!({"resolution":"unknown", "off_target_count":0})),
+            "off_target",
+            ""
+        ));
         assert!(matches(&show, Some(&summary), "720p", ""));
         assert!(matches(&show, Some(&summary), "mixed", ""));
         assert!(!matches(&show, Some(&summary), "720p", "duplicates"));

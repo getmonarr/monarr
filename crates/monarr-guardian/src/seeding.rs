@@ -145,6 +145,21 @@ pub struct SeedStatus {
     pub reason: String,
 }
 
+impl SeedStatus {
+    pub fn storage_hold(&self, permanent_delete: bool) -> Option<&str> {
+        if !self.satisfied {
+            return Some(&self.reason);
+        }
+        (permanent_delete
+            && self
+                .other_seeders
+                .is_none_or(|n| n < self.minimum_other_seeders))
+        .then_some(
+            "Permanent deletion requires confirmed seeder counts meeting every tracker minimum",
+        )
+    }
+}
+
 #[derive(Default)]
 struct Swarm {
     working: bool,
@@ -518,7 +533,7 @@ impl GuardianEngine {
 }
 
 // Storage goals are an extra veto. Do not replace Guardian's original HnR,
-// tag, reader, writer and ownership checks or mandate a 720p policy on other
+// tag, reader, writer and ownership checks or mandate a resolution on other
 // trackers. A mixed-tracker torrent can hide a protected secondary tracker.
 fn configured_hold(detail: &TransferDetailView, rules: &[SeedRule]) -> Option<&'static str> {
     let t = &detail.info;

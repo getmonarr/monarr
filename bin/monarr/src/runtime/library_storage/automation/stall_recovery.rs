@@ -86,17 +86,20 @@ impl MonarrRuntime {
         self.db.set_kv(cursor, &json!(n + 1)).await?;
         let source = &sources[n];
         let policy = StoragePolicy::load(&self.db).await?;
+        if policy.enabled && policy.target_resolution.px() != 720 {
+            return Ok(());
+        }
         let mut eligible = HashSet::new();
         if policy.enabled {
             // Reuse the storage worker's original-file protections. No
             // permission to detach or recycle is required or implied here.
-            let originals = self.video_inventory(true).await?;
+            let originals = self.video_inventory(true, policy.target_resolution).await?;
             let clients = self.transfers.qbit_backends().await.len();
             let inventory = self.guardian.seed_inventory(&policy.rules).await?;
             let cfg = self.config.read().await;
             for f in originals.iter().filter(|f| {
                 f.kind == MediaKind::Tv
-                    && f.search_target()
+                    && f.search_target(policy.target_resolution)
                     && f.in_scope(&cfg)
                     && (f.hash.is_none() || clients == 1)
             }) {
@@ -108,7 +111,11 @@ impl MonarrRuntime {
                     && seeds.first().is_some_and(|first| {
                         seeds.iter().all(|s| s.transfer_id == first.transfer_id)
                     });
-                if (f.owns_seeds(&seeds) || linked) && seeds.iter().all(|s| s.satisfied) {
+                if (f.owns_seeds(&seeds) || linked)
+                    && seeds
+                        .iter()
+                        .all(|s| s.storage_hold(policy.permanent_delete).is_none())
+                {
                     eligible.insert(f.id.clone());
                 }
             }

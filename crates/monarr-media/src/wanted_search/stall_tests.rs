@@ -213,7 +213,11 @@ async fn exercise_recovery(scenario: Scenario) -> Result<()> {
     if scenario == Scenario::Profile {
         // Already preferred by the user's TV profile. No storage override.
         let mut profile = monarr_scoring::ArrQualityProfile::preset("HD-1080p", MediaKind::Tv);
-        storage::prefer_720p(&mut profile);
+        let mut preferred = profile.clone();
+        storage::require_resolution(&mut preferred, StorageResolution::default());
+        storage::require_resolution(&mut profile, StorageResolution::try_from(1080).unwrap());
+        profile.items.extend(preferred.items);
+        profile.cutoff_id = preferred.cutoff_id;
         profile.name = "720p First TV".into();
         profile.upgrade_allowed = true;
         profile.cutoff_format_score = 5000;
@@ -382,6 +386,20 @@ async fn exercise_recovery(scenario: Scenario) -> Result<()> {
         )
         .await?;
         assert!(db.recovery_other_season_files("alpha", 2).await?.is_empty());
+    }
+    if scenario == Scenario::Pack {
+        db.set_kv(
+            STORAGE_POLICY_KEY,
+            &json!({"enabled":true, "target_resolution":2160}),
+        )
+        .await?;
+        assert!(
+            !mgr.recover_stalled_tv(&transfer, &eligible, &stalled)
+                .await?
+        );
+        assert!(downloaded.lock().unwrap().is_empty());
+        db.set_kv(STORAGE_POLICY_KEY, &json!({"enabled":true}))
+            .await?;
     }
     let first = mgr.recover_stalled_tv(&transfer, &eligible, &stalled).await;
     if scenario == Scenario::Resumed {

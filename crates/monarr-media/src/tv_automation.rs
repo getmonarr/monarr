@@ -671,7 +671,7 @@ impl MediaManager {
         dry_run_override: Option<bool>,
     ) -> Result<TvRssSyncReport> {
         let guard = self.automation_guard(MediaKind::Tv);
-        let storage = self.storage_720p_enabled().await?;
+        let storage = self.storage_resolution().await?;
         let _rss = self.rss_locks[0].lock().await;
         let started = Instant::now();
         let cfg = self.media_cfg();
@@ -877,8 +877,8 @@ impl MediaManager {
                 &tv_profiles,
                 &tv_qdefs,
             );
-            if storage {
-                crate::wanted_search::storage::prefer_720p(&mut profile);
+            if let Some(target) = storage {
+                crate::wanted_search::storage::require_resolution(&mut profile, target);
             }
             let delay_profile = DelayProfile::best_for_tags(&delay_profiles, &item_tags).clone();
             let meta = SonarrSeriesMeta::from_catalog_item(item);
@@ -918,6 +918,7 @@ impl MediaManager {
                     n.node_kind == CatalogNodeKind::Episode
                         && n.monitored
                         && !reserved.contains(&n.id)
+                        && (storage.is_none() || !existing_by_node.contains_key(&n.id))
                         && requested.is_none_or(|list| {
                             list.as_array().is_some_and(|seasons| {
                                 n.index_number.is_some_and(|s| {
@@ -12021,7 +12022,7 @@ impl MediaManager {
 
         let now = Utc::now();
         let eff_limit = batch_limit.clamp(1, 50);
-        let storage = self.storage_720p_enabled().await?;
+        let storage = self.storage_resolution().await?;
         let mut items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
         items.sort_by(|a, b| a.id.cmp(&b.id));
         let canary_ids =
@@ -12103,8 +12104,8 @@ impl MediaManager {
             let mut profile = self
                 .resolve_arr_quality_profile(MediaKind::Tv, &item.quality_profile)
                 .await;
-            if storage {
-                crate::wanted_search::storage::prefer_720p(&mut profile);
+            if let Some(target) = storage {
+                crate::wanted_search::storage::require_resolution(&mut profile, target);
             }
             let files = self.db.list_media_files(Some(item.id.clone())).await?;
             let file_details = self.db.list_media_file_details_for_item(&item.id).await?;
@@ -12153,10 +12154,10 @@ impl MediaManager {
                         return matches!(node.status, NodeStatus::Wanted | NodeStatus::Missing)
                             .then(|| node.clone());
                     }
-                    // Storage owns existing HD versions. Do not spend the
+                    // Storage owns existing copies. Do not spend the
                     // regular missing-episode budget on them as well.
-                    if storage && matches!(node.status, NodeStatus::Available | NodeStatus::Upgradeable)
-                        && existing_by_node.get(&node.id).is_some_and(|disk| disk.quality.quality.resolution_px() >= 720)
+                    if storage.is_some() && matches!(node.status, NodeStatus::Available | NodeStatus::Upgradeable)
+                        && existing_by_node.contains_key(&node.id)
                     {
                         return None;
                     }

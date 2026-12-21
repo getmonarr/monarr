@@ -129,6 +129,24 @@ fn estimates_use_seed_time_and_reported_swarm_not_connected_peers_or_age() {
 }
 
 #[test]
+fn permanent_removal_requires_confirmed_other_seeders_on_every_mirror() {
+    let mut d = detail("tracker.example");
+    let mut r = rule("tracker.example");
+    r.mode = SeedMode::Time;
+    let rules = [r];
+    d.info.num_complete = Some(100);
+    d.trackers[0].num_seeds = Some(6);
+    assert!(statuses(&d, &rules)[0].storage_hold(true).is_none());
+    for count in [None, Some(-1), Some(5)] {
+        d.trackers.push(tracker("tracker.example", count));
+        let row = &statuses(&d, &rules)[0];
+        assert!(row.storage_hold(false).is_some());
+        assert!(row.storage_hold(true).is_some());
+        d.trackers.pop();
+    }
+}
+
+#[test]
 fn unknown_swarm_and_shared_counters_never_waive_protection() {
     let mut d = detail("tracker.example");
     let mut r = rule("tracker.example");
@@ -241,6 +259,8 @@ async fn tracker_scrape_drives_preview_and_fresh_guardian_recheck() -> Result<()
     let mut policy = crate::StoragePolicy {
         enabled: false,
         cleanup_replaced: false,
+        permanent_delete: false,
+        target_resolution: Default::default(),
         rules: vec![goal],
     };
     db.set_kv(crate::STORAGE_POLICY_KEY, &json!(policy)).await?;

@@ -90,13 +90,55 @@ impl StorageEngine {
             Err(hold("exclusive rename unsupported"))
         }
     }
+
+    /// Permanently remove a previously staged original. The caller must
+    /// authorize and journal this separately from staging. A pair is ordered
+    /// library, download. An error can mean a partial purge, never retry it.
+    pub fn purge_staged_original(
+        original: &Path,
+        staged: &Path,
+        second: Option<(&Path, &Path)>,
+        expected: &FileIdentity,
+    ) -> Result<()> {
+        #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
+        {
+            if let Some((download, download_bin)) = second {
+                let (lib, dl) = Self::superseded_destinations(original, download, expected)?;
+                if lib.as_os_str() != staged.as_os_str()
+                    || dl.as_os_str() != download_bin.as_os_str()
+                {
+                    return Err(hold("purge destinations do not match the staged pair"));
+                }
+            } else {
+                let leaf = staged
+                    .file_name()
+                    .ok_or_else(|| hold("missing staged name"))?;
+                if expected.nlink != 1
+                    || expected.dev == 0
+                    || expected.ino == 0
+                    || expected.size_bytes == 0
+                    || leaf.as_encoded_bytes().starts_with(b"superseded-")
+                    || parent(original)?.join(BIN).join(leaf).as_os_str() != staged.as_os_str()
+                    || monarr_core::is_restricted_catalog_path(staged)
+                {
+                    return Err(hold("invalid single-file purge destination or identity"));
+                }
+            }
+            exclusive::purge((original, staged), second, expected)
+        }
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "android")))]
+        {
+            let _ = (original, staged, second, expected);
+            Err(hold("descriptor-based purge unsupported"))
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
 mod exclusive {
     use super::*;
     use rustix::fs::{
-        flock, fstat, fsync, mkdirat, openat, renameat_with, statat, AtFlags, FileType,
+        flock, fstat, fsync, mkdirat, openat, renameat_with, statat, unlinkat, AtFlags, FileType,
         FlockOperation, Mode, OFlags, RawMode, RenameFlags, CWD,
     };
     use rustix::io::Errno;
@@ -198,11 +240,7 @@ mod exclusive {
                 .ok_or_else(|| hold("missing recycle directory"))
         }
 
-        fn location(
-            &self,
-            expected: &FileIdentity,
-            dirs: &mut Vec<u64>,
-        ) -> Result<RecycleLocation> {
+        fn names(&self, expected: &FileIdentity, dirs: &mut Vec<u64>) -> Result<(bool, bool)> {
             let current = open_parent(self.path)?;
             let id = directory(&self.from, expected.dev, false)?;
             if directory(&current, expected.dev, false)? != id || dirs.contains(&id) {
@@ -221,7 +259,15 @@ mod exclusive {
                 }
                 _ => return Err(hold("recycle directory changed")),
             };
-            match (present(&self.from, self.source, expected)?, staged) {
+            Ok((present(&self.from, self.source, expected)?, staged))
+        }
+
+        fn location(
+            &self,
+            expected: &FileIdentity,
+            dirs: &mut Vec<u64>,
+        ) -> Result<RecycleLocation> {
+            match self.names(expected, dirs)? {
                 (true, false) => Ok(Original),
                 (false, true) => Ok(Staged),
                 _ => Err(hold("missing or ambiguous link")),
@@ -256,6 +302,51 @@ mod exclusive {
             pair[0].location(expected, &mut dirs)?,
             pair[1].location(expected, &mut dirs)?,
         ])
+    }
+
+    // After removing the download, only the library's staged name may remain.
+    // Check even the emptied side for directory swaps or reappearing names.
+    fn check_purge(sides: &[Side<'_>], expected: &FileIdentity) -> Result<()> {
+        let mut dirs = Vec::with_capacity(4);
+        for (index, side) in sides.iter().enumerate() {
+            if side.names(expected, &mut dirs)? != (false, (index as u64) < expected.nlink) {
+                return Err(hold(
+                    "original reappeared or staged name changed during purge",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn purge(
+        first: (&Path, &Path),
+        second: Option<(&Path, &Path)>,
+        expected: &FileIdentity,
+    ) -> Result<()> {
+        let mut sides = vec![Side::open(first)?];
+        if let Some(paths) = second {
+            sides.push(Side::open(paths)?);
+        }
+        check_purge(&sides, expected)?;
+        // Both names refer to the same inode. Keep it pinned and locked even
+        // after the last unlink so the final zero link count is observable.
+        let lock = sides[0].lock(Staged, expected)?;
+        let mut current = expected.clone();
+        check_purge(&sides, &current)?;
+        for side in sides.iter().rev() {
+            let to = side.destination()?;
+            if !present(to, side.target, &current)? {
+                return Err(hold("staged file vanished before purge"));
+            }
+            unlinkat(to, side.target, AtFlags::empty()).map_err(IoError::from)?;
+            fsync(to).map_err(IoError::from)?;
+            current.nlink -= 1;
+            if StorageEngine::identity_from_stat(&fstat(&lock).map_err(IoError::from)?) != current {
+                return Err(hold("unexpected file revision or link count after purge"));
+            }
+            check_purge(&sides, &current)?;
+        }
+        Ok(())
     }
 
     pub(super) fn run(
@@ -330,6 +421,95 @@ mod tests {
         fs::hard_link(&dl, &lib)?;
         let expected = StorageEngine::inspect_file(&lib)?;
         Ok((dir, lib, dl, expected))
+    }
+
+    #[test]
+    fn purge_requires_both_staged_names_and_removes_only_the_expected_pair() -> Result<()> {
+        let (_dir, lib, dl, expected) = fixture()?;
+        let (a, b) = StorageEngine::superseded_destinations(&lib, &dl, &expected)?;
+        let purge = || StorageEngine::purge_staged_original(&lib, &a, Some((&dl, &b)), &expected);
+        assert!(purge().is_err());
+        assert!(lib.exists() && dl.exists());
+        StorageEngine::recycle_superseded_pair(&lib, &dl, &expected, true)?;
+        let kept = lib.with_file_name("replacement.mkv");
+        fs::write(&kept, b"new video")?;
+        let alternate = b.with_file_name("other");
+        fs::rename(&b, &alternate)?;
+        assert!(
+            StorageEngine::purge_staged_original(&lib, &a, Some((&dl, &alternate)), &expected)
+                .is_err()
+        );
+        assert!(purge().is_err());
+        fs::rename(&alternate, &b)?;
+        fs::write(&lib, b"new occupant")?;
+        assert!(purge().is_err());
+        assert_eq!(fs::read(&lib)?, b"new occupant");
+        fs::remove_file(&lib)?;
+        fs::hard_link(&b, &alternate)?;
+        assert!(purge().is_err());
+        assert!(a.exists() && b.exists());
+        fs::remove_file(&alternate)?;
+        purge()?;
+        assert!(!a.exists() && !b.exists());
+        assert_eq!(fs::read(&kept)?, b"new video");
+        assert!(purge().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn purge_single_requires_private_locked_unaliased_stage_and_unchanged_revision() -> Result<()> {
+        let (_dir, lib, dl, _) = fixture()?;
+        fs::remove_file(&dl)?;
+        let expected = StorageEngine::inspect_file(&lib)?;
+        let bin = lib.parent().unwrap().join(BIN);
+        let stage = bin.join("receipt");
+        let purge = || StorageEngine::purge_staged_original(&lib, &stage, None, &expected);
+        StorageEngine::recycle_file(&lib, &stage, &expected, true)?;
+        let other = dl.with_file_name("receipt");
+        assert!(StorageEngine::purge_staged_original(&lib, &other, None, &expected).is_err());
+        let alias = lib.parent().unwrap().with_file_name("alias");
+        symlink(lib.parent().unwrap(), &alias)?;
+        assert!(StorageEngine::purge_staged_original(
+            &alias.join("episode.mkv"),
+            &alias.join(BIN).join("receipt"),
+            None,
+            &expected
+        )
+        .is_err());
+        fs::rename(&stage, &other)?;
+        symlink(&other, &stage)?;
+        assert!(purge().is_err());
+        assert!(stage.is_symlink());
+        fs::remove_file(&stage)?;
+        fs::rename(&other, &stage)?;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
+        assert!(purge().is_err());
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
+        let lock = StorageEngine::lock_recycle_pair(&lib, &stage, &expected)?;
+        assert!(purge().is_err());
+        drop(lock);
+        assert_eq!(fs::read(&stage)?, b"video");
+        purge()?;
+        assert!(!stage.exists());
+        assert!(purge().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn purge_holds_modified_or_partially_removed_pair_without_retrying() -> Result<()> {
+        let (_dir, lib, dl, expected) = fixture()?;
+        let (a, b) = StorageEngine::superseded_destinations(&lib, &dl, &expected)?;
+        StorageEngine::recycle_superseded_pair(&lib, &dl, &expected, true)?;
+        let purge = || StorageEngine::purge_staged_original(&lib, &a, Some((&dl, &b)), &expected);
+        fs::write(&b, b"changed revision")?;
+        assert!(purge().is_err());
+        assert_eq!(fs::read(&b)?, b"changed revision");
+        fs::remove_file(&b)?;
+        assert!(purge().is_err());
+        let remaining = StorageEngine::inspect_file(&a)?;
+        assert!(StorageEngine::purge_staged_original(&lib, &a, None, &remaining).is_err());
+        assert_eq!(fs::read(&a)?, b"changed revision");
+        Ok(())
     }
 
     #[test]
@@ -434,4 +614,21 @@ mod tests {
         assert!(!b.exists());
         Ok(())
     }
+}
+
+#[cfg(all(
+    test,
+    not(any(target_os = "linux", target_vendor = "apple", target_os = "android"))
+))]
+#[test]
+fn purge_unsupported_platform_keeps_the_staged_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let original = dir.path().join("video.mkv");
+    let stage = dir.path().join(BIN).join("receipt");
+    std::fs::create_dir(stage.parent().unwrap())?;
+    std::fs::write(&stage, b"video")?;
+    let expected = StorageEngine::inspect_file(&stage)?;
+    assert!(StorageEngine::purge_staged_original(&original, &stage, None, &expected).is_err());
+    assert_eq!(std::fs::read(&stage)?, b"video");
+    Ok(())
 }

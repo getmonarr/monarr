@@ -8,40 +8,22 @@ use monarr_scoring::{library_resolution, ArrQualityProfile};
 use std::collections::HashMap;
 use std::path::Path;
 
-/// Preserve the allowed sources, size limits and custom formats of the item's
-/// profile. Split mixed groups so promoting 720p never promotes 1080p with it.
-/// Only the in-memory search profile changes. Stored profiles stay intact.
-pub(crate) fn prefer_720p(profile: &mut ArrQualityProfile) {
-    let mut preferred = Vec::new();
+/// Restrict the in-memory search profile without changing the user's source
+/// preferences, size bounds or custom formats. Off-target copies rank below
+/// the cutoff even if the original profile already considered them complete.
+pub(crate) fn require_resolution(profile: &mut ArrQualityProfile, target: StorageResolution) {
     profile.items.retain_mut(|group| {
         if !group.allowed {
-            return true;
+            return false;
         }
         if let Some(quality) = group.quality {
-            if quality.resolution_px() == 720 {
-                preferred.push(group.clone());
-                return false;
-            }
-            return true;
+            return quality.resolution_px() == target.px();
         }
-        let mut hd = group.clone();
-        hd.items.retain(|q| q.resolution_px() == 720);
-        if hd.items.is_empty() {
-            return true;
-        }
-        group.items.retain(|q| q.resolution_px() != 720);
-        if !group.items.is_empty() {
-            hd.id = match profile.kind {
-                MediaKind::Movie => hd.items[0].radarr_id(),
-                _ => hd.items[0].sonarr_id(),
-            };
-        }
-        preferred.push(hd);
+        group.items.retain(|q| q.resolution_px() == target.px());
         !group.items.is_empty()
     });
-    if let Some(first) = preferred.first() {
+    if let Some(first) = profile.items.first() {
         profile.cutoff_id = first.id;
-        profile.items.extend(preferred);
     }
 }
 
@@ -56,15 +38,18 @@ pub(super) fn protected(meta: &Value) -> bool {
     .any(|key| meta.get(key).is_some_and(|v| v.as_bool() != Some(false)))
 }
 
-fn candidate_matches(row: &InteractiveSearchResultItem, node_id: Option<&str>, bytes: u64) -> bool {
+fn candidate_matches(
+    row: &InteractiveSearchResultItem,
+    node_id: Option<&str>,
+    resolution: StorageResolution,
+) -> bool {
     let c = &row.candidate;
     if !row.approved
         || row.temporarily_rejected
         || !row.title_matched
-        || row.quality.quality.resolution_px() != 720
-        || library_resolution(None, &Value::Null, &c.title, Path::new("")) != 720
+        || row.quality.quality.resolution_px() != resolution.px()
+        || library_resolution(None, &Value::Null, &c.title, Path::new("")) != resolution.px()
         || c.size_bytes == 0
-        || c.size_bytes >= bytes
         || !c.protocol.eq_ignore_ascii_case("torrent")
         || c.seeders == Some(0)
     {
@@ -84,7 +69,24 @@ fn candidate_matches(row: &InteractiveSearchResultItem, node_id: Option<&str>, b
     }
 }
 
-pub(crate) const REPLACEMENT_MARKER: &str = "storage_720p_replacement";
+pub(crate) const REPLACEMENT_MARKER: &str = "storage_replacement_resolution";
+
+/// Preserve the exact target across restarts. Older queued jobs always asked
+/// for 720p and cannot be reinterpreted when a new policy is saved.
+pub(crate) fn replacement_resolution(explanation: &Value) -> Result<Option<StorageResolution>> {
+    if let Some(raw) = explanation.get(REPLACEMENT_MARKER) {
+        return serde_json::from_value(raw.clone())
+            .map(Some)
+            .map_err(|_| MonarrError::Policy("Invalid storage replacement target".into()));
+    }
+    Ok((explanation["storage_720p_replacement"] == true).then(StorageResolution::default))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StorageReplacement {
+    pub resolution: StorageResolution,
+    original: (u64, u64, u64),
+}
 
 /// The release description is not the downloaded video. A misleading title,
 /// extra video, pack or different cut must never enter ordinary upgrade logic.
@@ -92,12 +94,13 @@ pub(crate) fn matches_downloaded_video(
     kind: MediaKind,
     title: &str,
     files: &[std::path::PathBuf],
+    resolution: StorageResolution,
 ) -> bool {
     let [file] = files else { return false };
     let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else {
         return false;
     };
-    if library_resolution(None, &Value::Null, "", file) != 720 {
+    if library_resolution(None, &Value::Null, "", file) != resolution.px() {
         return false;
     }
     match kind {
@@ -189,19 +192,22 @@ impl MediaManager {
         name: &str,
     ) -> Result<ArrQualityProfile> {
         let mut profile = self.resolve_arr_quality_profile(kind, name).await;
-        if matches!(kind, MediaKind::Movie | MediaKind::Tv) && self.storage_720p_enabled().await? {
-            prefer_720p(&mut profile);
+        if matches!(kind, MediaKind::Movie | MediaKind::Tv) {
+            if let Some(target) = self.storage_resolution().await? {
+                require_resolution(&mut profile, target);
+            }
         }
         Ok(profile)
     }
 
-    /// Require exactly one higher-resolution original. Ambiguous TV mappings,
+    /// Require exactly one known off-target original. Ambiguous TV mappings,
     /// multiple editions, incomplete imports and protected titles are held.
     async fn replacement_source(
         &self,
         item: &CatalogItem,
         node_id: Option<&str>,
-    ) -> Result<Option<u64>> {
+        resolution: StorageResolution,
+    ) -> Result<Option<StorageReplacement>> {
         if !item_is_active_monitored(item)
             || protected(&item.metadata_json)
             || !self.failed_search_root_available(item).await
@@ -255,7 +261,7 @@ impl MediaManager {
                 }
             }
             (MediaKind::Movie, None) if cfg!(feature = "movies") => {
-                if reserved.blocks_movie("standard", &[], Some(false))
+                if reserved.blocks_movie("standard", &[], Some(resolution.px() == 2160))
                     || monarr_core::movie_owner::current()?.is_some_and(|o| o.item_id == item.id)
                 {
                     return Ok(None);
@@ -272,7 +278,7 @@ impl MediaManager {
             .as_ref()
             .map(|d| d.node_ids.as_slice())
             .unwrap_or_default();
-        if *px <= 720
+        if !resolution.is_mismatch(*px)
             || ids != targets
             || !file.path.starts_with(&item.root_path)
             || crate::is_restricted_catalog_path(&file.path)
@@ -297,49 +303,48 @@ impl MediaManager {
         {
             return Ok(None);
         }
-        Ok(Some(file.size_bytes))
+        Ok(Some(StorageReplacement {
+            resolution,
+            original: (file.dev, file.ino, file.size_bytes),
+        }))
     }
 
-    /// Check again after admission and after obtaining a release payload. A
-    /// stale feed or a change in settings must not undo an existing 720p copy.
+    /// Repeat after admission and after obtaining the payload. A stale search
+    /// cannot authorize a different target or replace a different original.
     pub(crate) async fn check_storage_automation(
         &self,
         item: &CatalogItem,
         node_ids: &[String],
-        replacement: Option<u64>,
+        candidate_px: u32,
+        replacement: Option<StorageReplacement>,
     ) -> Result<()> {
-        if !matches!(item.kind, MediaKind::Movie | MediaKind::Tv) {
-            return Ok(());
-        }
-        let enabled = self.storage_720p_enabled().await?;
-        if let Some(bytes) = replacement {
-            if !enabled
-                || self.is_stream_deferred()
+        let active = self.storage_resolution().await?;
+        if let Some(plan) = replacement {
+            if active != Some(plan.resolution)
+                || candidate_px != plan.resolution.px()
                 || self
-                    .replacement_source(item, node_ids.first().map(String::as_str))
+                    .replacement_source(item, node_ids.first().map(String::as_str), plan.resolution)
                     .await?
-                    .is_none_or(|size| bytes >= size)
+                    != Some(plan)
             {
                 return Err(MonarrError::Policy(
-                    "720p replacement is no longer eligible".into(),
+                    "Resolution replacement is no longer eligible".into(),
                 ));
             }
             return Ok(());
         }
-        if !enabled || protected(&item.metadata_json) {
-            return Ok(());
+        let Some(target) = active else { return Ok(()) };
+        if candidate_px != target.px() {
+            return Err(MonarrError::Policy(format!(
+                "Storage automation requires a {}p release",
+                target.px()
+            )));
         }
-        // A normal RSS or wanted pass cannot authorize a space-saving
-        // replacement. Only the storage worker has checked the original's
-        // seeding obligations, and only its grab carries the import marker.
-        if self
-            .storage_versions(item, node_ids)
-            .await?
-            .iter()
-            .any(|v| v.px >= 720)
-        {
+        // Only the storage worker checks seeding obligations before searching
+        // for a replacement. Ordinary automation may fill missing titles.
+        if !self.storage_versions(item, node_ids).await?.is_empty() {
             return Err(MonarrError::Policy(
-                "existing HD copy is managed by 720p storage automation".into(),
+                "Existing copy is managed by storage automation".into(),
             ));
         }
         Ok(())
@@ -347,12 +352,13 @@ impl MediaManager {
 
     /// One bounded backlog lookup. Never forces a rejected release, changes
     /// profile settings, transcodes a file, or removes the original.
-    pub async fn search_720p_replacement(
+    pub async fn search_resolution_replacement(
         &self,
         item_id: &str,
         node_id: Option<&str>,
+        resolution: StorageResolution,
     ) -> Result<bool> {
-        if !self.storage_720p_enabled().await? {
+        if self.storage_resolution().await? != Some(resolution) {
             return Ok(false);
         }
         let Some(item) = self.db.get_catalog_item(item_id).await? else {
@@ -372,13 +378,15 @@ impl MediaManager {
         {
             return Ok(false);
         }
-        let Some(bytes) = self.replacement_source(&item, node_id).await? else {
+        let Some(plan) = self.replacement_source(&item, node_id, resolution).await? else {
             return Ok(false);
         };
         let profile = self
             .search_quality_profile(item.kind, &item.quality_profile)
             .await?;
-        if !profile.upgrade_allowed || profile.last_allowed_quality().resolution_px() != 720 {
+        if !profile.upgrade_allowed
+            || profile.last_allowed_quality().resolution_px() != resolution.px()
+        {
             return Ok(false);
         }
         let target = WantedTarget {
@@ -413,11 +421,11 @@ impl MediaManager {
         let Some(best) = report
             .results
             .into_iter()
-            .find(|r| candidate_matches(r, node_id, bytes))
+            .find(|r| candidate_matches(r, node_id, resolution))
         else {
             return Ok(false);
         };
-        guard.storage_replacement_bytes = Some(best.candidate.size_bytes);
+        guard.storage_replacement = Some(plan);
         let _lock = self.lock_item_dispatch(&item.id).await;
         // Repeat the decision with backlog semantics (including delay
         // profiles), without a second provider query or a manual override.
@@ -432,7 +440,7 @@ impl MediaManager {
         let Some(row) = review
             .results
             .iter()
-            .find(|r| candidate_matches(r, node_id, bytes))
+            .find(|r| candidate_matches(r, node_id, resolution))
         else {
             self.release_wanted_target_cooldown(&claim).await;
             return Ok(false);

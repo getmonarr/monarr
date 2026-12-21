@@ -23,7 +23,7 @@ pub(crate) struct Recovery<'a> {
     pub(crate) live: &'a TransferInfo,
     originals: &'a HashSet<String>,
     check: &'a dyn StallRecheck,
-    storage_enabled: bool,
+    storage_resolution: Option<StorageResolution>,
     target: &'a Target,
 }
 
@@ -132,9 +132,14 @@ impl Recovery<'_> {
         if self.source.catalog_item_id != item.id
             || self.target.ids.len() != ids.len()
             || !ids.iter().all(|id| self.target.ids.contains(id))
-            || mgr.storage_720p_enabled().await? != self.storage_enabled
+            || mgr.storage_resolution().await? != self.storage_resolution
             || !mgr
-                .stall_targets(item, self.source, self.originals, self.storage_enabled)
+                .stall_targets(
+                    item,
+                    self.source,
+                    self.originals,
+                    self.storage_resolution.is_some(),
+                )
                 .await?
                 .contains(self.target)
             || !self.check.still_stalled(self.live).await?
@@ -254,9 +259,14 @@ impl MediaManager {
         let Some(item) = self.db.get_catalog_item(&source.catalog_item_id).await? else {
             return Ok(false);
         };
-        let storage_enabled = self.storage_720p_enabled().await?;
+        // Recovery verifies 720p manifests only. Do not start a 720p
+        // alternate when storage automation now requires another target.
+        let storage_resolution = self.storage_resolution().await?;
+        if storage_resolution.is_some_and(|target| target.px() != 720) {
+            return Ok(false);
+        }
         let targets = self
-            .stall_targets(&item, source, originals, storage_enabled)
+            .stall_targets(&item, source, originals, storage_resolution.is_some())
             .await?;
         if targets.is_empty() {
             tracing::info!(job_id = %source.id, "Cleanuperr found no eligible episodes under the current profile, library and reservations");
@@ -336,7 +346,7 @@ impl MediaManager {
                 live,
                 originals,
                 check,
-                storage_enabled,
+                storage_resolution,
                 target: &target,
             };
             Box::pin(self.grab_candidate_on_instance_guarded(

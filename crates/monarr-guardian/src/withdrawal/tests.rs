@@ -3,7 +3,7 @@
 #![cfg(unix)]
 
 use super::*;
-use crate::withdrawal_proof::tests::publish;
+use crate::withdrawal_proof::tests::{publish, publish_quality};
 use axum::{
     extract::State,
     http::Uri,
@@ -16,19 +16,29 @@ use monarr_core::{
     EventBus, MediaKind, ScheduledWriteGate,
 };
 use monarr_db::Database;
+use monarr_scoring::ArrQuality;
 use serde_json::Value;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{collections::BTreeMap, fs, sync::Mutex};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Removal {
+    Recycle,
+    Delete,
+    PlaybackAfterDetach,
+    OptOutAfterStaging,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Scenario {
     Normal,
-    Storage,
+    Storage(ArrQuality, ArrQuality, Removal),
     Reader,
     Alias,
     Revoked,
 }
 
-struct Permit(Option<Database>);
+struct Permit(Option<Database>, Scenario);
 impl ScheduledWriteGate for Permit {
     fn check_write_authority<'a>(
         &'a self,
@@ -38,8 +48,15 @@ impl ScheduledWriteGate for Permit {
         Box::pin(async move {
             assert!(matches!(action, "guardian_withdrawal" | "library_storage"));
             if let Some(db) = &self.0 {
-                if db.get_kv("guardian.withdrawal.v1.old.1").await?.is_some() {
-                    return Err(MonarrError::Policy("writer revoked".into()));
+                if let Some(journal) = db.get_kv("guardian.withdrawal.v1.old.1").await? {
+                    if self.1 == Scenario::Revoked {
+                        return Err(MonarrError::Policy("writer revoked".into()));
+                    }
+                    if journal["state"] == "delete_pending" {
+                        let mut saved = StoragePolicy::load(db).await?;
+                        saved.permanent_delete = false;
+                        db.set_kv(STORAGE_POLICY_KEY, &json!(saved)).await?;
+                    }
                 }
             }
             Ok(())
@@ -50,13 +67,14 @@ impl ScheduledWriteGate for Permit {
 #[derive(Clone)]
 struct ClientState {
     torrent: Value,
+    seeders: Arc<AtomicUsize>,
     deletes: Arc<Mutex<Vec<String>>>,
     alias: Option<std::path::PathBuf>,
 }
 
-fn trackers(storage: bool) -> Value {
+fn trackers(storage: bool, seeders: usize) -> Value {
     if storage {
-        return json!([{"url":"https://tracker.example/announce","status":2,"tier":0,"msg":"","num_seeds":6}]);
+        return json!([{"url":"https://tracker.example/announce","status":2,"tier":0,"msg":"","num_seeds":seeders}]);
     }
     json!([{"url":"https://tracker.example/announce","status":4,"tier":0,"msg":"Unregistered torrent"}])
 }
@@ -76,8 +94,10 @@ async fn info(State(s): State<ClientState>, uri: Uri) -> Json<Value> {
         row["content_path"] = json!(alias.join("old.mkv"));
     }
     let query = uri.query().unwrap_or_default();
+    let seeders = s.seeders.load(Ordering::SeqCst);
+    row["num_complete"] = json!(seeders);
     if query.contains("includeTrackers=true") {
-        row["trackers"] = trackers(row["has_tracker_error"] == false);
+        row["trackers"] = trackers(row["has_tracker_error"] == false, seeders);
     }
     if query.contains("includeFiles=true") {
         row["files"] = files();
@@ -94,7 +114,11 @@ async fn exercise(scenario: Scenario) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let base = tmp.path().canonicalize()?;
     let db = Database::open_in_memory()?;
-    let old = publish(&db, &base, false).await?;
+    let old = if let Scenario::Storage(source, ..) = scenario {
+        publish_quality(&db, &base, "old", source, false).await?
+    } else {
+        publish(&db, &base, false).await?
+    };
     let hash = old.info_hash.clone();
     let seed = &old.files[0].path;
     let library = base.join("library/old.mkv");
@@ -107,16 +131,26 @@ async fn exercise(scenario: Scenario) -> Result<()> {
     }
     // qBittorrent may omit the current tracker when none is working.
     // Its identity and failure must then come from the live tracker list.
-    // Use a healthy tracker for interruption and recovery paths. An
-    // unregistered tracker can never prove five peers will remain.
+    // Interruption scenarios use a healthy tracker. An unregistered tracker
+    // cannot prove five other seeders would remain after detachment.
     let storage = scenario != Scenario::Normal;
+    let permanent = matches!(
+        scenario,
+        Scenario::Storage(
+            _,
+            _,
+            Removal::Delete | Removal::PlaybackAfterDetach | Removal::OptOutAfterStaging
+        )
+    );
+    let seeders = Arc::new(AtomicUsize::new(if permanent { 7 } else { 6 }));
     let server_state = ClientState {
+        seeders: seeders.clone(),
         torrent: json!({
             "hash":hash,"name":"old.mkv","category":"movies","tags":"monarr-old",
             "save_path":old.save_path,"content_path":seed,"progress":1.0,"amount_left":0,
             "size":8,"downloaded":8,"uploaded":16,"ratio":2.0,"state":"stalledUP",
             "added_on":Utc::now().timestamp()-500000,"seeding_time":400000,"private":true,
-            "tracker":if storage {"https://tracker.example/announce"} else {""},"has_tracker_error":!storage,"num_complete":6
+            "tracker":if storage {"https://tracker.example/announce"} else {""},"has_tracker_error":!storage
         }),
         deletes: deletes.clone(),
         alias,
@@ -129,7 +163,9 @@ async fn exercise(scenario: Scenario) -> Result<()> {
         .route("/api/v2/torrents/info", get(info))
         .route(
             "/api/v2/torrents/trackers",
-            get(move || async move { Json(trackers(storage)) }),
+            get(move |State(s): State<ClientState>| async move {
+                Json(trackers(storage, s.seeders.load(Ordering::SeqCst)))
+            }),
         )
         .route("/api/v2/torrents/files", get(|| async { Json(files()) }))
         .route(
@@ -162,10 +198,11 @@ async fn exercise(scenario: Scenario) -> Result<()> {
         })?))
         .await;
     let observed = deletes.clone();
+    let playback = deletes.clone();
     let g = GuardianEngine::new(
         GuardianConfig {
             dry_run: false,
-            auto_replace_unregistered: !storage,
+            auto_replace_unregistered: !storage || permanent,
             exhaustive_client_audit: true,
             orphan_recycle_dir: Some(base.join(".monarr-recycle")),
             ..Default::default()
@@ -176,25 +213,72 @@ async fn exercise(scenario: Scenario) -> Result<()> {
         EventBus::default(),
     )
     .with_scheduled_write_gate(Some(Arc::new(Permit(
-        (scenario == Scenario::Revoked).then(|| db.clone()),
+        matches!(
+            scenario,
+            Scenario::Revoked | Scenario::Storage(_, _, Removal::OptOutAfterStaging)
+        )
+        .then(|| db.clone()),
+        scenario,
     ))))
+    .with_playback_hold(Arc::new(move || {
+        matches!(
+            scenario,
+            Scenario::Storage(_, _, Removal::PlaybackAfterDetach)
+        ) && !playback.lock().unwrap().is_empty()
+    }))
     .with_active_reader_check(Arc::new(move |_| {
         scenario == Scenario::Reader && !observed.lock().unwrap().is_empty()
     }));
     if storage {
-        use crate::withdrawal_proof::tests::publish_quality;
+        let (source, kept, removal) = match scenario {
+            Scenario::Storage(source, kept, removal) => (source, kept, removal),
+            _ => (
+                ArrQuality::Webdl1080p,
+                ArrQuality::Webdl720p,
+                Removal::Recycle,
+            ),
+        };
         use std::os::unix::fs::PermissionsExt;
-        publish_quality(&db, &base, false, true).await?;
+        let new = publish_quality(&db, &base, "new", kept, false).await?;
+        let kept_identity = StorageEngine::inspect_file(&new.files[0].path)?;
+        let target = StorageResolution::try_from(kept.resolution_px()).unwrap();
         let probe = base.join("probe");
         let mut policy: StoragePolicy = serde_json::from_value(json!({"enabled":true,"rules":[{
             "tracker_domain":"tracker.example","min_seed_hours":72.0,"min_ratio":1.0,"mode":"both",
-            "protect_below":6
+            "protect_below":8
         }]}))
         .unwrap();
+        assert_eq!(policy.target_resolution.px(), 720);
+        assert!(!policy.permanent_delete);
+        policy.permanent_delete = permanent;
+        policy.target_resolution = target;
+        if permanent {
+            let cfg = g.config();
+            assert!(cfg.general_cleanup_locked() && !cfg.effective_auto_prune());
+            assert!(!g.storage_recycling_allowed(&StoragePolicy::default()));
+            for change in [
+                (|c: &mut GuardianConfig| c.lock_dry_run = true) as fn(&mut GuardianConfig),
+                |c| c.dry_run = true,
+                |c| c.enforce_hnr = false,
+                |c| c.auto_prune = true,
+                |c| c.exhaustive_client_audit = false,
+                |c| c.automation_enabled = false,
+            ] {
+                let mut gated = cfg.clone();
+                change(&mut gated);
+                g.update_config(gated);
+                assert!(!g.storage_recycling_allowed(&policy));
+            }
+            g.update_config(cfg);
+            assert!(g.storage_recycling_allowed(&policy));
+        }
         db.set_kv(STORAGE_POLICY_KEY, &json!(policy)).await?;
-        assert!(g.storage_pair_eligible(&hash, "old", "new").await?);
+        assert!(g.storage_pair_eligible(&hash, "old", "new", target).await?);
+        let other =
+            StorageResolution::try_from(if target.px() == 720 { 1080 } else { 720 }).unwrap();
+        assert!(!g.storage_pair_eligible(&hash, "old", "new", other).await?);
         assert!(g
-            .recycle_for_720p(&policy, &hash, "old", "new", &probe)
+            .recycle_for_resolution(&policy, &hash, "old", "new", &probe)
             .await
             .is_err());
         assert!(deletes.lock().unwrap().is_empty());
@@ -214,7 +298,7 @@ async fn exercise(scenario: Scenario) -> Result<()> {
             !rows[0].satisfied && rows[0].reason.contains("tracker confirmation"),
             "{rows:?}"
         );
-        assert!(!g.storage_pair_eligible(&hash, "old", "new").await?);
+        assert!(!g.storage_pair_eligible(&hash, "old", "new", target).await?);
         db.upsert_tracker_snatch(&monarr_db::TrackerSnatchRecord {
             tracker_domain: "tracker.example".into(),
             torrent_id: Some("01".into()),
@@ -232,27 +316,69 @@ async fn exercise(scenario: Scenario) -> Result<()> {
         })
         .await?;
         assert!(g.seed_inventory(&policy.rules).await?.by_hash(&hash)[0].satisfied);
-        assert!(g.storage_pair_eligible(&hash, "old", "new").await?);
+        assert!(g.storage_pair_eligible(&hash, "old", "new", target).await?);
         assert!(
-            !g.recycle_for_720p(&policy, &hash, "old", "new", &probe)
+            !g.recycle_for_resolution(&policy, &hash, "old", "new", &probe)
                 .await?
         );
         assert!(deletes.lock().unwrap().is_empty());
-        for width in [1920, 1280] {
-            let script = r#"#!/bin/sh
+        let stream = |height: u32| {
+            let width = match height {
+                480 => 720,
+                720 => 1280,
+                1080 => 1920,
+                1440 => 2560,
+                2160 => 3840,
+                _ => 0,
+            };
+            json!({"format":{"duration":"3600.0"},"streams":[{"codec_type":"video","width":width,"height":height},{"codec_type":"audio"}]})
+        };
+        let (original_px, target_px) = (source.resolution_px(), target.px());
+        for (original, replacement, should_recycle) in [
+            (original_px, 1440, false),
+            (target_px, target_px, false),
+            (0, target_px, false),
+            (original_px, target_px, true),
+        ] {
+            let script = format!(
+                r#"#!/bin/sh
 case "$*" in
-*new.mkv) width=WIDTH; height=720 ;;
-*) width=1920; height=1080 ;;
+*new.mkv) echo '{}' ;;
+*) echo '{}' ;;
 esac
-echo '{"format":{"duration":"3600.0"},"streams":[{"codec_type":"video","width":'"$width"',"height":'"$height"'},{"codec_type":"audio"}]}'
-"#;
-            fs::write(&probe, script.replace("WIDTH", &width.to_string()))?;
+"#,
+                stream(replacement),
+                stream(original)
+            );
+            fs::write(&probe, script)?;
             fs::set_permissions(&probe, fs::Permissions::from_mode(0o700))?;
-            let done = g
-                .recycle_for_720p(&policy, &hash, "old", "new", &probe)
+            if should_recycle && permanent {
+                // A previously approved destructive policy cannot outlive an opt-out.
+                let mut saved = policy.clone();
+                saved.permanent_delete = false;
+                db.set_kv(STORAGE_POLICY_KEY, &json!(saved)).await?;
+                assert!(
+                    !g.recycle_for_resolution(&policy, &hash, "old", "new", &probe)
+                        .await?
+                );
+                db.set_kv(STORAGE_POLICY_KEY, &json!(policy)).await?;
+
+                // The tracker counts this client. Five total leaves only four others.
+                seeders.store(5, Ordering::SeqCst);
+                let scarce = g
+                    .recycle_for_resolution(&policy, &hash, "old", "new", &probe)
+                    .await;
+                assert!(matches!(scarce, Ok(false) | Err(MonarrError::Policy(_))));
+                assert!(deletes.lock().unwrap().is_empty());
+                assert_eq!(StorageEngine::inspect_file(&library)?, identity);
+                assert_eq!(StorageEngine::inspect_file(seed)?, identity);
+                seeders.store(7, Ordering::SeqCst);
+            }
+            let result = g
+                .recycle_for_resolution(&policy, &hash, "old", "new", &probe)
                 .await;
-            if width == 1280 && scenario != Scenario::Storage {
-                assert!(done.is_err());
+            if should_recycle && !matches!(scenario, Scenario::Storage(..)) {
+                assert!(result.is_err());
                 let receipt = db.get_kv("guardian.withdrawal.v1.old.1").await?.unwrap();
                 if scenario == Scenario::Revoked {
                     assert_eq!(receipt["state"], "detach_pending");
@@ -261,7 +387,7 @@ echo '{"format":{"duration":"3600.0"},"streams":[{"codec_type":"video","width":'
                     assert_eq!(receipt["state"], "review_after_detach");
                     assert_eq!(deletes.lock().unwrap().len(), 1);
                     assert!(
-                        !g.recycle_for_720p(&policy, &hash, "old", "new", &probe)
+                        !g.recycle_for_resolution(&policy, &hash, "old", "new", &probe)
                             .await?
                     );
                     assert_eq!(deletes.lock().unwrap().len(), 1);
@@ -273,7 +399,16 @@ echo '{"format":{"duration":"3600.0"},"streams":[{"codec_type":"video","width":'
                 server.abort();
                 return Ok(());
             }
-            assert_eq!(done?, width == 1280);
+            if should_recycle
+                && matches!(
+                    removal,
+                    Removal::PlaybackAfterDetach | Removal::OptOutAfterStaging
+                )
+            {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result?, should_recycle);
+            }
         }
         let requests = deletes.lock().unwrap().clone();
         assert_eq!(requests.len(), 1);
@@ -283,18 +418,59 @@ echo '{"format":{"duration":"3600.0"},"streams":[{"codec_type":"video","width":'
         assert_eq!(form["hashes"], hash);
         assert_eq!(form["deleteFiles"], "false");
         check_removed(&db).await?;
+        let receipt = db.get_kv("guardian.withdrawal.v1.old.1").await?.unwrap();
+        assert_eq!(receipt["target_resolution"], target_px);
         assert_eq!(
-            db.get_kv("guardian.withdrawal.v1.old.1").await?.unwrap()["state"],
-            "recycled"
+            StorageEngine::inspect_file(&new.files[0].path)?,
+            kept_identity
         );
-        assert_eq!(StorageEngine::inspect_file(&a)?, identity);
-        assert_eq!(StorageEngine::inspect_file(&b)?, identity);
+        assert_eq!(
+            StorageEngine::inspect_file(&base.join("library/new.mkv"))?,
+            kept_identity
+        );
+        match removal {
+            Removal::OptOutAfterStaging => {
+                assert!(!StoragePolicy::load(&db).await?.permanent_delete);
+                assert_eq!(receipt["state"], "review_after_staging");
+                assert_eq!(receipt["freed_bytes"], 0);
+                assert_eq!(StorageEngine::inspect_file(&a)?, identity);
+                assert_eq!(StorageEngine::inspect_file(&b)?, identity);
+                server.abort();
+                return Ok(());
+            }
+            Removal::PlaybackAfterDetach => {
+                assert_eq!(receipt["state"], "review_after_detach");
+                assert_eq!(StorageEngine::inspect_file(&library)?, identity);
+                assert_eq!(StorageEngine::inspect_file(seed)?, identity);
+                assert!(!a.exists() && !b.exists());
+                server.abort();
+                return Ok(());
+            }
+            Removal::Delete => {
+                assert_eq!(receipt["state"], "deleted");
+                // Two hardlinks only free one file's worth of space.
+                assert_eq!(receipt["freed_bytes"], identity.size_bytes);
+                assert!(!a.exists() && !b.exists());
+            }
+            Removal::Recycle => {
+                assert_eq!(receipt["state"], "recycled");
+                assert_eq!(StorageEngine::inspect_file(&a)?, identity);
+                assert_eq!(StorageEngine::inspect_file(&b)?, identity);
+            }
+        }
         assert!(!library.exists() && !seed.exists());
-        assert_eq!(fs::read(base.join("library/new.mkv"))?, b"small");
+        assert_eq!(
+            fs::read_to_string(base.join("library/new.mkv"))?,
+            if target_px == 720 {
+                "small"
+            } else {
+                "larger replacement"
+            }
+        );
         let active = db.list_media_files(Some("movie".into())).await?;
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].id, "new");
-        standalone(&g, &base, &probe, &policy).await?;
+        standalone(&g, &base, &probe, &policy, original_px).await?;
         assert_eq!(deletes.lock().unwrap().len(), 1);
         server.abort();
         return Ok(());
@@ -367,9 +543,46 @@ async fn check_removed(db: &Database) -> Result<()> {
 }
 
 #[tokio::test]
-async fn storage_720p_requires_seed_clearance_and_matching_streams_before_recycling() -> Result<()>
-{
-    exercise(Scenario::Storage).await
+async fn storage_requires_seed_clearance_and_matching_streams_before_recycling() -> Result<()> {
+    use ArrQuality::{Webdl1080p, Webdl2160p, Webdl480p, Webdl720p};
+    for (source, kept) in [
+        (Webdl1080p, Webdl720p),
+        (Webdl480p, Webdl1080p),
+        (Webdl720p, Webdl2160p),
+    ] {
+        exercise(Scenario::Storage(source, kept, Removal::Recycle)).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn storage_permanent_delete_clears_verified_hardlinks_and_local_original() -> Result<()> {
+    exercise(Scenario::Storage(
+        ArrQuality::Webdl1080p,
+        ArrQuality::Webdl720p,
+        Removal::Delete,
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn storage_permanent_delete_honors_opt_out_after_staging() -> Result<()> {
+    exercise(Scenario::Storage(
+        ArrQuality::Webdl1080p,
+        ArrQuality::Webdl720p,
+        Removal::OptOutAfterStaging,
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn storage_permanent_delete_stops_if_playback_starts_after_detach() -> Result<()> {
+    exercise(Scenario::Storage(
+        ArrQuality::Webdl720p,
+        ArrQuality::Webdl2160p,
+        Removal::PlaybackAfterDetach,
+    ))
+    .await
 }
 
 #[tokio::test]
@@ -457,6 +670,7 @@ async fn standalone(
     base: &Path,
     probe: &Path,
     policy: &StoragePolicy,
+    original_px: u32,
 ) -> Result<()> {
     let g = g.clone().with_playback_hold(Arc::new(|| false));
     let db = &g.db;
@@ -473,7 +687,7 @@ async fn standalone(
         Ok(())
     })
     .await?;
-    for (id, quality) in [("old", "1080p"), ("new", "720p")] {
+    for (id, quality) in [("old", original_px), ("new", policy.target_resolution.px())] {
         let path = root.join(format!("{id}.mkv"));
         fs::write(&path, id)?;
         let stat = StorageEngine::inspect_file(&path)?;
@@ -487,7 +701,7 @@ async fn standalone(
             imported_at: Utc::now(),
             score: 0,
             source_info_hash: None,
-            quality_label: quality.into(),
+            quality_label: format!("{quality}p"),
         };
         let id = db.insert_media_file(&file).await?;
         db.with_conn(move |c| {
@@ -515,12 +729,47 @@ async fn standalone(
             eligible
         );
     }
+    let original = StorageEngine::inspect_file(&root.join("old.mkv"))?;
+    let kept = StorageEngine::inspect_file(&root.join("new.mkv"))?;
+    if policy.permanent_delete {
+        let mut saved = policy.clone();
+        saved.permanent_delete = false;
+        db.set_kv(STORAGE_POLICY_KEY, &json!(saved)).await?;
+        assert!(
+            !g.recycle_local_resolution(policy, "local-old", "local-new", probe)
+                .await?
+        );
+        db.set_kv(STORAGE_POLICY_KEY, &json!(policy)).await?;
+        assert!(
+            !g.recycle_local_resolution(policy, "local-old", "local-new", &base.join("no-probe"))
+                .await?
+        );
+        assert_eq!(
+            StorageEngine::inspect_file(&root.join("old.mkv"))?,
+            original
+        );
+    }
     assert!(
-        g.recycle_local_720p(policy, "local-old", "local-new", probe)
+        g.recycle_local_resolution(policy, "local-old", "local-new", probe)
             .await?
     );
     assert!(!root.join("old.mkv").exists());
     assert_eq!(fs::read(root.join("new.mkv"))?, b"new");
+    assert_eq!(StorageEngine::inspect_file(&root.join("new.mkv"))?, kept);
+    let key = db.with_conn(|conn| {
+        conn.query_row("SELECT key FROM kv_settings WHERE key LIKE 'library.storage.recycle.v1.%' AND json_extract(value_json,'$.old')='local-old'", [], |row| row.get::<_,String>(0))
+            .map_err(|e| MonarrError::Database(e.to_string()))
+    }).await?;
+    let receipt = db.get_kv(&key).await?.unwrap();
+    let staged = Path::new(receipt["destination"].as_str().unwrap());
+    if policy.permanent_delete {
+        assert_eq!(receipt["state"], "deleted");
+        assert_eq!(receipt["freed_bytes"], original.size_bytes);
+        assert!(!staged.exists());
+    } else {
+        assert_eq!(receipt["state"], "recycled");
+        assert_eq!(StorageEngine::inspect_file(staged)?, original);
+    }
     assert_eq!(db.list_media_files(Some("local".into())).await?.len(), 1);
     // Exercise the independent cleanup-only path with real files. A legacy
     // standalone file needs positive publication evidence for both revisions.
@@ -562,6 +811,21 @@ async fn standalone(
         !g.reclaim_replaced_local(policy, "prior", "local-new", probe)
             .await?
     );
+    if policy.permanent_delete {
+        // The withdrawal-repair exception is scoped to resolution replacements.
+        let both = StoragePolicy {
+            cleanup_replaced: true,
+            ..policy.clone()
+        };
+        db.set_kv(STORAGE_POLICY_KEY, &json!(both)).await?;
+        assert!(g.storage_recycling_allowed(&both));
+        assert!(
+            !g.reclaim_replaced_local(&both, "prior", "local-new", probe)
+                .await?
+        );
+        assert_eq!(fs::read(&path)?, b"prior");
+        return Ok(());
+    }
     let cleanup = StoragePolicy {
         cleanup_replaced: true,
         ..StoragePolicy::default()

@@ -1,5 +1,41 @@
 use serde::{Deserialize, Serialize};
 
+pub const STORAGE_POLICY_KEY: &str = "library.storage.v1";
+
+/// Exact TV and movie resolution requested by the library storage policy.
+/// Keep the wire value numeric and reject unsupported choices at deserialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u32")]
+pub struct StorageResolution(u32);
+
+impl Default for StorageResolution {
+    fn default() -> Self {
+        Self(720)
+    }
+}
+
+impl TryFrom<u32> for StorageResolution {
+    type Error = String;
+
+    fn try_from(px: u32) -> Result<Self, Self::Error> {
+        match px {
+            720 | 1080 | 2160 => Ok(Self(px)),
+            _ => Err("Target resolution must be 720, 1080 or 2160".into()),
+        }
+    }
+}
+
+impl StorageResolution {
+    pub fn px(self) -> u32 {
+        self.0
+    }
+
+    /// An unidentified original is never evidence of a mismatch.
+    pub fn is_mismatch(self, px: u32) -> bool {
+        px != 0 && px != self.0
+    }
+}
+
 fn default_schema_version() -> u32 {
     1
 }

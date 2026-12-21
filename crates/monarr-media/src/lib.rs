@@ -1,6 +1,9 @@
 // Scoped across awaits, never inherited by unrelated tasks. Publication
 // receipts distinguish a deliberate new attempt from a replay of the old one.
 tokio::task_local! { static IMPORT_BINDING: String; }
+// A storage grab can only publish a second copy, even if the policy changes
+// during probing. Only Guardian can retire the original after verification.
+tokio::task_local! { static STORAGE_IMPORT: Option<monarr_core::StorageResolution>; }
 tokio::task_local! { pub(crate) static DEFER_TRANSFER_FINISH: (); }
 
 mod catalog_coverage;
@@ -246,7 +249,9 @@ pub(crate) struct AutomationGuard {
     cfg_generation: u64,
     reviewed_movie: bool,
     #[cfg(any(feature = "tv", feature = "movies"))]
-    storage_replacement_bytes: Option<u64>,
+    storage_replacement: Option<wanted_search::storage::StorageReplacement>,
+    #[cfg(any(feature = "tv", feature = "movies"))]
+    video_candidate_px: Option<u32>,
 }
 
 #[async_trait]
@@ -573,7 +578,9 @@ impl MediaManager {
             cfg_generation: *self.cfg_watch.borrow(),
             reviewed_movie: false,
             #[cfg(any(feature = "tv", feature = "movies"))]
-            storage_replacement_bytes: None,
+            storage_replacement: None,
+            #[cfg(any(feature = "tv", feature = "movies"))]
+            video_candidate_px: None,
         }
     }
 
@@ -679,11 +686,12 @@ impl MediaManager {
             };
             #[cfg(not(feature = "tv"))]
             let recovered = false;
-            if !recovered {
+            if let Some(px) = guard.video_candidate_px.filter(|_| !recovered) {
                 Box::pin(self.check_storage_automation(
                     &item,
                     node_ids,
-                    guard.storage_replacement_bytes,
+                    px,
+                    guard.storage_replacement,
                 ))
                 .await?;
             }
@@ -1513,10 +1521,10 @@ impl MediaManager {
         };
 
         #[cfg(any(feature = "tv", feature = "movies"))]
-        if guard.is_some_and(|g| g.storage_replacement_bytes.is_some())
+        if guard.is_some_and(|g| g.storage_replacement.is_some())
             && matches!(source, TransferSource::NzbBytes(_))
         {
-            return Err(MonarrError::Policy("720p replacement requires a torrent".into()));
+            return Err(MonarrError::Policy("Resolution replacement requires a torrent".into()));
         }
         let mut add_req = AddTransferRequest::from_source(source);
         #[cfg(feature = "tv")]
@@ -1588,10 +1596,10 @@ impl MediaManager {
                 }
             };
             #[cfg(any(feature = "tv", feature = "movies"))]
-            if guard.is_some_and(|g| g.storage_replacement_bytes.is_some())
+            if guard.is_some_and(|g| g.storage_replacement.is_some())
                 && backend.kind() != TransferBackendKind::Qbittorrent
             {
-                return Err(MonarrError::Policy("720p replacement needs a managed qBittorrent route".into()));
+                return Err(MonarrError::Policy("Resolution replacement needs a managed qBittorrent route".into()));
             }
             binding.info_hash = hash;
             binding.indexer_id = Some(effective_indexer_id.clone());
@@ -2225,6 +2233,28 @@ impl MediaManager {
                 .grab_automated_candidate(guard, item_id, node_ids, candidate, eval, category)
                 .await;
         }
+        // Compatibility backlog searches and release pushes also use this
+        // entry point. Keep manually selected releases on their normal path.
+        #[cfg(any(feature = "tv", feature = "movies"))]
+        if sonarr_radarr::catalog_review::ACTIVE_GRAB_SEARCH_INTENT
+            .try_with(|intent| {
+                matches!(
+                    intent,
+                    monarr_core::IndexerSearchIntent::BacklogHunt
+                        | monarr_core::IndexerSearchIntent::RssSync
+                )
+            })
+            .unwrap_or(false)
+            && self.storage_resolution().await?.is_some()
+        {
+            let item = self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
+                MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
+            })?;
+            let guard = self.automation_guard(item.kind);
+            return self
+                .grab_automated_candidate(guard, item_id, node_ids, candidate, eval, category)
+                .await;
+        }
         self.grab_candidate_on_instance(item_id, node_ids, candidate, eval, category, None)
             .await
     }
@@ -2238,6 +2268,18 @@ impl MediaManager {
         eval: &ScoreExplanation,
         category: Option<String>,
     ) -> Result<TransferBinding> {
+        #[cfg(any(feature = "tv", feature = "movies"))]
+        let guard = AutomationGuard {
+            video_candidate_px: matches!(guard.kind, MediaKind::Tv | MediaKind::Movie).then(|| {
+                monarr_scoring::library_resolution(
+                    None,
+                    &Value::Null,
+                    &candidate.title,
+                    Path::new(""),
+                )
+            }),
+            ..guard
+        };
         Box::pin(self.grab_candidate_on_instance_guarded(
             item_id,
             node_ids,
@@ -2430,8 +2472,9 @@ impl MediaManager {
         };
         let mut grab_explanation = serde_json::to_value(eval).unwrap_or_default();
         #[cfg(any(feature = "tv", feature = "movies"))]
-        if guard.is_some_and(|g| g.storage_replacement_bytes.is_some()) {
-            grab_explanation[wanted_search::storage::REPLACEMENT_MARKER] = Value::Bool(true);
+        if let Some(plan) = guard.and_then(|g| g.storage_replacement) {
+            grab_explanation[wanted_search::storage::REPLACEMENT_MARKER] =
+                Value::from(plan.resolution.px());
         }
         #[cfg(feature = "tv")]
         if let Some(ctx) = recovery {
@@ -4304,20 +4347,28 @@ impl MediaManager {
                 continue;
             }
             #[cfg(any(feature = "tv", feature = "movies"))]
-            if binding.grab_explanation[wanted_search::storage::REPLACEMENT_MARKER] == true
-                && (missing_files
+            let replacement =
+                wanted_search::storage::replacement_resolution(&binding.grab_explanation)?;
+            #[cfg(not(any(feature = "tv", feature = "movies")))]
+            let replacement = None;
+            #[cfg(any(feature = "tv", feature = "movies"))]
+            if let Some(resolution) = replacement {
+                if missing_files
+                    || self.storage_resolution().await? != Some(resolution)
                     || !wanted_search::storage::matches_downloaded_video(
                         item.kind,
                         &binding.release_title,
                         candidates,
-                    ))
-            {
-                warn!(binding_id = %binding.id, "720p download disagrees with the selected release, holding for review");
-                self.db
-                    .update_transfer_import_state(&binding, TransferBindingState::ReadyToImport)
-                    .await?;
-                incomplete_import = true;
-                continue;
+                        resolution,
+                    )
+                {
+                    warn!(binding_id = %binding.id, "Storage policy or downloaded video disagrees with the selected release, holding for review");
+                    self.db
+                        .update_transfer_import_state(&binding, TransferBindingState::ReadyToImport)
+                        .await?;
+                    incomplete_import = true;
+                    continue;
+                }
             }
 
             // A transfer hash represents the whole pack. Only skip the exact
@@ -4691,12 +4742,15 @@ impl MediaManager {
                 match IMPORT_BINDING
                     .scope(
                         binding.id.clone(),
-                        self.import_file_with_nodes_and_safety(
-                            &binding.catalog_item_id,
-                            file_path,
-                            release_hint,
-                            Some(binding.info_hash.clone()),
-                            &target_nodes,
+                        STORAGE_IMPORT.scope(
+                            replacement,
+                            self.import_file_with_nodes_and_safety(
+                                &binding.catalog_item_id,
+                                file_path,
+                                release_hint,
+                                Some(binding.info_hash.clone()),
+                                &target_nodes,
+                            ),
                         ),
                     )
                     .await

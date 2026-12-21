@@ -94,27 +94,64 @@ fn size(row: &Value, key: &str) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
+fn target_resolution(policy: &Value) -> u64 {
+    policy["target_resolution"].as_u64().unwrap_or(720)
+}
+
 fn metrics(data: &Value, preview: bool) -> AnyView {
-    let mut body = vec![el(
-        "storage-totals",
+    let policy = &data["policy"];
+    let px = target_resolution(policy);
+    let enabled = b_field(policy, &["enabled"]);
+    let permanent = enabled && b_field(policy, &["permanent_delete"]);
+    let mut totals = vec![el(
+        "",
+        vec![
+            text_s(format!("Files outside {px}p")),
+            strong_t(
+                data["off_target_count"]
+                    .as_u64()
+                    .map_or_else(|| "—".into(), |n| n.to_string()),
+            ),
+        ],
+    )];
+    totals.extend(
         [
             ("library_bytes", "Library size"),
-            ("potential_bytes", "Estimated savings"),
-            ("cleanup_ready_bytes", "Eligible for deletion"),
-            ("ready_bytes", "Ready to recycle"),
+            ("potential_bytes", "Originals with a match"),
+            ("cleanup_ready_bytes", "Replaced local originals"),
+            ("ready_bytes", "Eligible originals"),
             ("waiting_bytes", "Waiting on seeds"),
-            ("awaiting_bytes", "Awaiting 720p"),
+            ("awaiting_bytes", "Awaiting replacement"),
         ]
         .into_iter()
-        .map(|(key, label)| el("", vec![text(label), strong_t(size(data, key))]))
-        .collect(),
-    )];
-    body.push(div_t("field-hint", "Estimates include protected originals. Eligible files still occupy space. Permanent cleanup frees storage after final checks. Recycling moves files to recovery and leaves them on disk.".into()));
+        .map(|(key, label)| el("", vec![text(label), strong_t(size(data, key))])),
+    );
+    let mut body = vec![el("storage-totals", totals)];
+    body.push(div_t("field-hint", "Totals show original file sizes. Eligible files still need final checks. Higher resolutions can require more space.".into()));
     body.push(div_t("banner info", "Protected transfers keep seeding. Torrent cleanup requires at least 5 other seeders per tracker. Your copy is excluded. An unknown count blocks cleanup.".into()));
     if preview {
+        let cleanup = b_field(policy, &["cleanup_replaced"]);
+        let action = if permanent {
+            "Permanently delete eligible originals after replacement and seeding checks. This cannot be undone."
+        } else if enabled {
+            "Move eligible originals to recovery after replacement and seeding checks."
+        } else {
+            "Keep resolution automation off."
+        };
+        let local = if cleanup {
+            " Permanently delete eligible superseded local originals after verification."
+        } else {
+            ""
+        };
         body.push(div_t(
-            "banner info",
-            "Preview only. Review the proposed changes below before saving.".into(),
+            if permanent || cleanup {
+                "banner danger"
+            } else {
+                "banner info"
+            },
+            format!(
+                "Preview only · {px}p target. {action}{local} Review the file list before saving."
+            ),
         ));
     }
     body.extend(
@@ -263,8 +300,14 @@ fn rule_input(label: &'static str, hint: &'static str, signal: RwSignal<String>)
 }
 
 fn policy_form(app: AppState, data: &Value, preview: RwSignal<Value>) -> AnyView {
-    let enabled = sig_bool(b_field(&data["policy"], &["enabled"]));
-    let cleanup = sig_bool(b_field(&data["policy"], &["cleanup_replaced"]));
+    let saved_enabled = b_field(&data["policy"], &["enabled"]);
+    let saved_delete = saved_enabled && b_field(&data["policy"], &["permanent_delete"]);
+    let saved_cleanup = b_field(&data["policy"], &["cleanup_replaced"]);
+    let cleanup = sig_bool(saved_cleanup);
+    let enabled = sig_bool(saved_enabled);
+    let permanent = sig_bool(saved_delete);
+    let saved_target = target_resolution(&data["policy"]);
+    let target = sig_str(&saved_target.to_string());
     let rules = arr_field(&data["policy"], &["rules"]);
     let mut domains: BTreeSet<_> = str_list(data, "trackers").into_iter().collect();
     domains.extend(
@@ -292,6 +335,9 @@ fn policy_form(app: AppState, data: &Value, preview: RwSignal<Value>) -> AnyView
             return;
         }
         error.set(String::new());
+        let Ok(px @ (720 | 1080 | 2160)) = target.get_untracked().parse::<u64>() else {
+            return error.set("Select a target resolution.".into());
+        };
         let mut rules = vec![];
         for draft in &drafts {
             match draft.value() {
@@ -301,10 +347,13 @@ fn policy_form(app: AppState, data: &Value, preview: RwSignal<Value>) -> AnyView
             }
         }
         busy.set(true);
-        let search = enabled.get_untracked();
-        let delete = cleanup.get_untracked();
-        let payload =
-            json!({"policy": {"enabled": search, "cleanup_replaced": delete, "rules": rules}});
+        let on = enabled.get_untracked();
+        let delete = on && permanent.get_untracked();
+        let local = cleanup.get_untracked();
+        let payload = json!({"policy": {
+            "enabled": on, "target_resolution": px, "permanent_delete": delete,
+            "cleanup_replaced": local, "rules": rules
+        }});
         spawn_req_res(
             "POST",
             ENDPOINT.into(),
@@ -314,29 +363,67 @@ fn policy_form(app: AppState, data: &Value, preview: RwSignal<Value>) -> AnyView
                     return;
                 }
                 match result {
-                    Ok(v) if valid_preview(&v, search, delete) => preview.set(v),
-                    Ok(_) => error.set(
-                        "Incomplete or mismatched preview. Refresh before trying again.".into(),
-                    ),
+                    Ok(v) if valid_preview(&v, on, local, px, delete) => preview.set(v),
+                    Ok(_) => {
+                        error.set("Invalid storage preview. Refresh before trying again.".into())
+                    }
                     Err(e) => error.set(e.to_string()),
                 }
             }),
         );
     };
-    let state = |v: RwSignal<bool>| if v.get_untracked() { "on" } else { "off" };
-    let header = format!(
-        "Tracker rules · Local cleanup {} · 720p search {}",
-        state(cleanup),
-        state(enabled)
+    let header = span_dyn(
+        "",
+        Box::new(move || {
+            let (px, on, delete, local) = preview.with(|p| {
+                if p.is_null() {
+                    (saved_target, saved_enabled, saved_delete, saved_cleanup)
+                } else {
+                    (
+                        target_resolution(&p["policy"]),
+                        b_field(&p["policy"], &["enabled"]),
+                        b_field(&p["policy"], &["permanent_delete"]),
+                        b_field(&p["policy"], &["cleanup_replaced"]),
+                    )
+                }
+            });
+            let state = if delete {
+                "on · permanent deletion"
+            } else if on {
+                "on · recovery"
+            } else {
+                "off"
+            };
+            let local = if local { "on" } else { "off" };
+            format!("Resolution & tracker rules · {px}p automation {state} · Local cleanup {local}")
+        }),
     );
-    details_box("card storage-policy", "", text_s(header), vec![
+    details_box("card storage-policy", "", header, vec![
         view! {
             <fieldset class="stack" disabled=move || busy.get() || show_preview()
                 on:input=move |_| error.set(String::new())>
+                {field_select("Target resolution", target, &[("720", "720p"), ("1080", "1080p"), ("2160", "2160p")])}
+                {check_ex(
+                    "Automatically replace other resolutions",
+                    Box::new(move || enabled.get()),
+                    Box::new(|| false),
+                    Box::new(move |on| {
+                        enabled.set(on);
+                        if !on {
+                            permanent.set(false);
+                        }
+                    }),
+                )}
+                <div class="field-hint">"Monarr checks monitored movies and TV episodes in the background. Automatic downloads must match the target and the title’s quality profile. Replacements can be larger or smaller. By default, eligible originals move to recovery after verification and seeding checks."</div>
+                {check_ex(
+                    "Permanently delete eligible originals instead of moving them to recovery",
+                    Box::new(move || permanent.get()),
+                    Box::new(move || !enabled.get()),
+                    Box::new(move |delete| permanent.set(delete && enabled.get_untracked())),
+                )}
+                {show_if(move || permanent.get(), || div_t("banner danger", "Permanent deletion cannot be undone. This applies to current and future matches. Files already in recovery stay there.".into()))}
                 {checkbox_row("check-row", "Permanently delete eligible local originals after replacement", cleanup)}
-                <div class="field-hint">"Applies to current and future replacements. Only standalone files with no torrent history qualify. Guardian checks file identity and episode coverage. This option never searches, downloads or stops seeding."</div>
-                {checkbox_row("check-row", "Automatically download 720p releases and recycle eligible duplicates", enabled)}
-                <div class="field-hint">"Monarr searches for monitored titles whose profile allows 720p. It checks the replacement and seeding rules before moving eligible originals to recovery."</div>
+                <div class="field-hint">"This separate rule applies to superseded standalone files with no torrent history. Guardian verifies the replacement and file identity. It also works with resolution automation off and never starts downloads or stops seeding."</div>
                 {rows}
                 <div class="field-hint">"Leave the seeder minimum blank for 5, or set a higher minimum per tracker. Guardian still checks seeding time, ratio and other protections. Solo bonuses are estimates."</div>
             </fieldset>
@@ -348,7 +435,7 @@ fn policy_form(app: AppState, data: &Value, preview: RwSignal<Value>) -> AnyView
         }),
         dyn_v(move || if show_preview() {
             el("flex wrap", vec![
-                btn("btn", "Edit rules", move || preview.set(Value::Null)),
+                btn("btn", "Edit settings", move || preview.set(Value::Null)),
                 btn("btn primary", "Review & save", move || preview.with_untracked(|p| confirm(app, p))),
             ])
         } else {
@@ -357,11 +444,20 @@ fn policy_form(app: AppState, data: &Value, preview: RwSignal<Value>) -> AnyView
     ])
 }
 
-fn valid_preview(preview: &Value, search: bool, cleanup: bool) -> bool {
+fn valid_preview(
+    preview: &Value,
+    search: bool,
+    cleanup: bool,
+    target: u64,
+    permanent: bool,
+) -> bool {
     let policy = &preview["policy"];
     !s_field(preview, &["review_digest"]).is_empty()
         && policy["rules"].is_array()
         && policy["enabled"].as_bool() == Some(search)
+        && policy["target_resolution"].as_u64() == Some(target)
+        && policy["permanent_delete"].as_bool() == Some(permanent)
+        && (!permanent || (search && preview["ready_bytes"].as_u64().is_some()))
         && policy["cleanup_replaced"].as_bool() == Some(cleanup)
         && (!cleanup || preview["cleanup_ready_bytes"].as_u64().is_some())
 }
@@ -373,34 +469,42 @@ fn confirm(app: AppState, preview: &Value) {
     }
     let policy = &preview["policy"];
     let enabled = b_field(policy, &["enabled"]);
+    let permanent = enabled && b_field(policy, &["permanent_delete"]);
+    let px = target_resolution(policy);
     let cleanup = b_field(policy, &["cleanup_replaced"]);
-    let mut summary = if cleanup {
-        format!("Monarr will permanently delete replaced standalone originals with no torrent history after Guardian checks. This preview identifies {}. The rule also applies to future replacements. ", size(preview, "cleanup_ready_bytes"))
+    let mut summary = if enabled {
+        let action = if permanent {
+            "Monarr may permanently delete eligible originals after verifying the replacement and seeding requirements. Files already in recovery stay there."
+        } else {
+            "Monarr may move eligible originals to recovery after verifying the replacement and seeding requirements."
+        };
+        format!("Monarr will keep checking for {px}p copies in the background. Replacements may use more space. {action} This preview shows {} of eligible originals, pending final checks.", size(preview, "ready_bytes"))
     } else {
-        "Permanent cleanup will be off. ".to_string()
+        format!("Save the {px}p target and tracker rules with automatic replacement off.")
     };
-    if enabled {
-        summary.push_str(&format!(
-            "720p search and downloads will run automatically. {} is eligible to move to recovery.",
-            size(preview, "ready_bytes")
-        ));
-    } else {
-        summary.push_str("Additional 720p searches and recycling will be off.");
+    if cleanup {
+        summary.push_str(&format!(" Separately, permanently delete eligible superseded standalone files with no torrent history after Guardian checks. This preview identifies {}.", size(preview, "cleanup_ready_bytes")));
     }
     app.danger_confirm.set(Some(DangerConfirmReq {
-        title: match (cleanup, enabled) {
-            (true, true) => "Allow permanent cleanup and 720p downloads?",
-            (true, false) => "Allow permanent cleanup?",
-            (false, true) => "Enable 720p automation?",
-            (false, false) => "Save seeding rules?",
-        }
-        .into(),
+        title: if cleanup && enabled {
+            format!("Allow permanent cleanup and {px}p automation?")
+        } else if cleanup {
+            "Allow permanent cleanup?".into()
+        } else if permanent {
+            format!("Enable permanent deletion for {px}p replacements?")
+        } else if enabled {
+            format!("Enable {px}p automation?")
+        } else {
+            "Save storage settings?".into()
+        },
         subtitle: format!(
-            "{} tracker rules · Eligible monitored movies and episodes",
+            "Tracker rules ({}) · Eligible monitored movies and episodes",
             arr_field(policy, &["rules"]).len()
         ),
         blast_summary: summary,
-        confirm_label: if cleanup {
+        confirm_label: if permanent {
+            "Enable permanent deletion"
+        } else if cleanup {
             "Allow permanent cleanup"
         } else if enabled {
             "Save and enable"
@@ -408,14 +512,11 @@ fn confirm(app: AppState, preview: &Value) {
             "Save with automation off"
         }
         .into(),
-        ack_label: Some(
-            if cleanup {
-                "I reviewed the eligible files and understand that deletion is permanent."
-            } else {
-                "I reviewed the file list and tracker requirements."
-            }
-            .into(),
-        ),
+        ack_label: Some(if permanent || cleanup {
+            "I understand that permanent deletion of current and future eligible originals cannot be undone."
+        } else {
+            "I reviewed the file list and tracker requirements."
+        }.into()),
         endpoint: ENDPOINT.into(),
         method: "POST".into(),
         payload: json!({"policy": policy, "review_digest": digest}),
@@ -432,7 +533,8 @@ fn inventory(report: Signal<RwSignal<Value>>) -> AnyView {
     Effect::new(move |_| {
         report.get().with_untracked(|data| {
             if !s_field(data, &["review_digest"]).is_empty()
-                && b_field(&data["policy"], &["cleanup_replaced"])
+                && (b_field(&data["policy"], &["cleanup_replaced"])
+                    || b_field(&data["policy"], &["permanent_delete"]))
             {
                 tab.set("files".into());
                 query.set(String::new());
@@ -518,11 +620,12 @@ fn inventory(report: Signal<RwSignal<Value>>) -> AnyView {
                                     scope,
                                     &[
                                         ("", "All files"),
+                                        ("off_target", "Outside target"),
                                         ("duplicate", "Duplicates"),
-                                        ("cleanup_ready", "Eligible for deletion"),
-                                        ("ready", "Ready to recycle"),
+                                        ("cleanup_ready", "Eligible for local deletion"),
+                                        ("ready", "Eligible for resolution cleanup"),
                                         ("waiting", "Waiting on seeds"),
-                                        ("awaiting", "Awaiting 720p"),
+                                        ("awaiting", "Awaiting replacement"),
                                         ("review", "Needs review"),
                                         ("old", "Imported ≥ 1 year ago"),
                                         ("keep", "Keep"),
@@ -620,7 +723,7 @@ fn matches_row(row: &Value, filter: &str, search: &str) -> bool {
         "bonus" => row["bonus_per_day"].is_number() || row["bonus_multiplier"].is_number(),
         "hold" => !b_field(row, &["satisfied"]),
         "unknown" => row["other_seeders"].as_u64().is_none(),
-        "duplicate" | "rare" | "sole_seeder" => b_field(row, &[filter]),
+        "off_target" | "duplicate" | "rare" | "sole_seeder" => b_field(row, &[filter]),
         status => s_field(row, &["status"]) == status,
     };
     selected
@@ -675,10 +778,10 @@ fn age(row: &Value) -> String {
 
 fn file_row(file: &Value) -> AnyView {
     let (cls, status) = match s_field(file, &["status"]) {
-        "cleanup_ready" => ("badge warn", "Eligible for deletion"),
-        "ready" => ("badge ok", "Ready to recycle"),
+        "cleanup_ready" => ("badge warn", "Eligible for local deletion"),
+        "ready" => ("badge ok", "Eligible for resolution cleanup"),
         "waiting" => ("badge warn", "Waiting on seeds"),
-        "awaiting" => ("badge info", "Awaiting 720p"),
+        "awaiting" => ("badge info", "Awaiting replacement"),
         "keep" => ("badge", "Keep"),
         _ => ("badge warn", "Needs review"),
     };
@@ -861,13 +964,22 @@ mod tests {
     fn local_cleanup_preview_requires_matching_switches_and_explicit_scope() {
         let mut preview = json!({
             "review_digest": "review",
-            "policy": {"enabled": false, "cleanup_replaced": true, "rules": []}
+            "policy": {"enabled": false, "cleanup_replaced": true, "rules": [],
+                "target_resolution": 720, "permanent_delete": false}
         });
-        assert!(!valid_preview(&preview, false, true));
+        assert!(!valid_preview(&preview, false, true, 720, false));
         preview["cleanup_ready_bytes"] = json!(0);
-        assert!(valid_preview(&preview, false, true));
-        assert!(!valid_preview(&preview, true, true));
-        assert!(!valid_preview(&preview, false, false));
+        assert!(valid_preview(&preview, false, true, 720, false));
+        assert!(!valid_preview(&preview, true, true, 720, false));
+        assert!(!valid_preview(&preview, false, false, 720, false));
+        assert!(!valid_preview(&preview, false, true, 1080, false));
+        assert!(!valid_preview(&preview, false, true, 720, true));
+        preview["policy"]["enabled"] = json!(true);
+        preview["policy"]["permanent_delete"] = json!(true);
+        assert!(!valid_preview(&preview, true, true, 720, true));
+        preview["ready_bytes"] = json!(100);
+        assert!(valid_preview(&preview, true, true, 720, true));
+        assert!(!valid_preview(&preview, true, true, 720, false));
         let local = json!({"status": "cleanup_ready"});
         let protected = json!({"status": "waiting"});
         assert!(matches_row(&local, "cleanup_ready", ""));

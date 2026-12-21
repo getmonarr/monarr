@@ -77,8 +77,8 @@ impl Video {
         .flatten()
     }
 
-    fn search_target(&self) -> bool {
-        self.candidate()
+    fn search_target(&self, target: StorageResolution) -> bool {
+        self.candidate(target)
             && self.monitored
             && !self.superseded
             && self.edition.is_none()
@@ -92,10 +92,12 @@ impl Video {
 
     async fn disposition(
         &self,
+        policy: &StoragePolicy,
         guardian: &GuardianEngine,
         seeds: &[SeedStatus],
         recycling_available: bool,
     ) -> (&'static str, String) {
+        let target = policy.target_resolution;
         let status = |key, message: &str| (key, message.to_string());
         if !self.exact {
             return status(
@@ -120,7 +122,7 @@ impl Video {
                 let Some(new) = self.cleanup_target() else {
                     return status("review", "No unique active replacement for this original.");
                 };
-                if !recycling_available {
+                if !recycling_available || guardian.config().general_cleanup_locked() {
                     return status(
                         "review",
                         "Cleanup blocked by Guardian, client access or automation settings.",
@@ -142,17 +144,23 @@ impl Video {
         if self.px == 0 {
             return status("review", "Resolution unknown");
         }
-        if self.px == 720 && !self.superseded {
-            return status("keep", "Preferred 720p copy");
+        if self.px == target.px() && !self.superseded {
+            return ("keep", format!("Preferred {}p copy", target.px()));
         }
-        if !self.candidate() || !self.monitored {
+        if !self.candidate(target) || !self.monitored {
             return status("keep", "Outside automatic replacement scope");
         }
-        if self.replacement.is_none() && !self.search_target() {
-            return status("review", "No unique matching 720p copy");
+        if self.replacement.is_none() && !self.search_target(target) {
+            return (
+                "review",
+                format!("No unique matching {}p copy", target.px()),
+            );
         }
-        if let Some(s) = seeds.iter().find(|s| !s.satisfied) {
-            return status("waiting", &s.reason);
+        if let Some(reason) = seeds
+            .iter()
+            .find_map(|s| s.storage_hold(policy.permanent_delete))
+        {
+            return status("waiting", reason);
         }
         if !recycling_available {
             return status("review", "Automation unavailable. Check client access, Guardian and media automation settings.");
@@ -161,7 +169,10 @@ impl Video {
             return status("review", "Missing or shared transfer ownership");
         }
         let Some(replacement) = &self.replacement else {
-            return status("awaiting", "Keep until a matching 720p release is verified");
+            return (
+                "awaiting",
+                format!("Keep until a matching {}p release is verified", target.px()),
+            );
         };
         let Some(hash) = &self.hash else {
             if guardian
@@ -177,7 +188,7 @@ impl Video {
             return status("review", "No verified source transfer");
         };
         if !guardian
-            .storage_pair_eligible(hash, &self.id, replacement)
+            .storage_pair_eligible(hash, &self.id, replacement, target)
             .await
             .unwrap_or(false)
         {
@@ -186,7 +197,7 @@ impl Video {
                 "Check ownership, file identity, language, profile or sidecars",
             );
         }
-        status("ready","Seed goals met. Live client, streams and file integrity will be checked before recycling.")
+        status("ready","Seed goals met. Live client, streams and file integrity will be checked before removal.")
     }
 }
 
@@ -198,10 +209,18 @@ impl MonarrRuntime {
     ) -> Result<Value> {
         let saved = StoragePolicy::load(&self.db).await?;
         let change = request
-            .map(serde_json::from_value::<Change>)
+            .map(|mut request| {
+                // Older clients can still edit tracker rules without resetting
+                // a previously configured resolution.
+                if let Some(policy) = request.get_mut("policy").and_then(Value::as_object_mut) {
+                    policy.entry("cleanup_replaced").or_insert_with(|| json!(saved.cleanup_replaced));
+                    policy.entry("target_resolution").or_insert_with(|| json!(saved.target_resolution));
+                }
+                serde_json::from_value::<Change>(request)
+            })
             .transpose()
             .map_err(|_| {
-                MonarrError::Parse("Expected a storage policy and optional preview receipt".into())
+                MonarrError::Parse("Expected a storage policy with a target resolution of 720, 1080 or 2160 and an optional preview receipt".into())
             })?;
         let mut policy = change
             .as_ref()
@@ -219,7 +238,7 @@ impl MonarrRuntime {
                     if verified_clients == 0 {
                         warnings.push("Connect qBittorrent to verify file ownership.");
                     } else if verified_clients > 1 {
-                        warnings.push("Automatic recycling of seeding torrents requires a single qBittorrent client.");
+                        warnings.push("Automatic removal of seeding torrents requires a single qBittorrent client.");
                     }
                     inv
                 }
@@ -231,14 +250,15 @@ impl MonarrRuntime {
                 }
             }
         } else {
-            warnings.push("Guardian and an external torrent client must be enabled to check seeds and recycle files.");
+            warnings.push("Guardian and an external torrent client must be enabled to check seeds and remove files.");
             SeedInventory::default()
         };
-        let guardian_ready = self.guardian.storage_recycling_allowed();
-        if self.guardian.config().auto_replace_unregistered {
-            warnings.push("Guardian permits scheduled cleanup only for tracker withdrawals. Standalone replacements are on hold.");
-        } else if !guardian_ready {
-            warnings.push("Recycling is blocked by Guardian settings. Check dry run, automation, withdrawal-only mode and hit-and-run enforcement.");
+        let guardian_ready = self.guardian.storage_recycling_allowed(&policy);
+        if policy.cleanup_replaced && self.guardian.config().general_cleanup_locked() {
+            warnings.push("Guardian blocks separate cleanup of previously replaced local files.");
+        }
+        if !guardian_ready {
+            warnings.push("Removal is blocked by Guardian settings. Check dry run, automation, withdrawal safeguards and hit-and-run enforcement.");
         }
         let cfg = self.config.read().await.clone();
         if cfg.general.lock_runtime_mutations {
@@ -279,7 +299,8 @@ impl MonarrRuntime {
                 trackers.insert(monarr_guardian::canonical_tracker_group(host));
             }
         }
-        let videos = self.video_inventory(true).await?;
+        let target = policy.target_resolution;
+        let videos = self.video_inventory(true, target).await?;
         let mut files = Vec::with_capacity(videos.len());
         let mut library = 0u64;
         let mut potential = 0u64;
@@ -287,21 +308,40 @@ impl MonarrRuntime {
         let mut cleanup_ready = 0u64;
         let mut waiting = 0u64;
         let mut awaiting = 0u64;
+        let mut off_target_count = 0;
         let mut review = ring::digest::Context::new(&ring::digest::SHA256);
         review.update(
             json!([STORAGE_POLICY_KEY, saved, policy])
                 .to_string()
                 .as_bytes(),
         );
-        for f in videos {
+        // Bind both sides of each proposed removal to the review, including
+        // changes to a retained file that keeps its original catalog ID.
+        let replacements: HashSet<_> = videos
+            .iter()
+            .flat_map(|f| {
+                f.replacement
+                    .as_deref()
+                    .filter(|_| policy.enabled)
+                    .into_iter()
+                    .chain(f.successor.as_deref().filter(|_| policy.cleanup_replaced))
+            })
+            .collect();
+        for f in &videos {
             let seeds = f.seeds(&inventory);
             let available = guardian_ready
                 && verified_clients > 0
                 && (f.hash.is_none() || verified_clients == 1)
                 && f.in_scope(&cfg);
-            let (status, reason) = f.disposition(&self.guardian, &seeds, available).await;
+            let (status, reason) = f
+                .disposition(&policy, &self.guardian, &seeds, available)
+                .await;
+            let off_target = target.is_mismatch(f.px);
             if f.counted {
                 library = library.saturating_add(f.bytes);
+                if off_target {
+                    off_target_count += 1;
+                }
             }
             if f.replacement.is_some() {
                 potential = potential.saturating_add(f.bytes);
@@ -314,11 +354,19 @@ impl MonarrRuntime {
                 _ => {}
             }
             if change.is_some()
-                && ((policy.enabled && f.candidate()) || (policy.cleanup_replaced && f.superseded))
+                && ((policy.enabled && f.candidate(target))
+                    || (policy.cleanup_replaced && f.superseded)
+                    || replacements.contains(f.id.as_str()))
             {
                 review.update(
                     json!([
                         f.id,
+                        f.path,
+                        f.monitored,
+                        f.item,
+                        f.node,
+                        f.edition,
+                        f.px,
                         f.inode,
                         f.bytes,
                         f.hash,
@@ -332,14 +380,14 @@ impl MonarrRuntime {
                 );
             }
             files.push(json!({"id":f.id,"item_id":f.item,"title":f.title,"path":f.path,
-                "episode":f.episode,"edition":f.edition,"resolution":resolution(f.px),"bytes":f.bytes,
+                "episode":f.episode,"edition":f.edition,"resolution":resolution(f.px),"bytes":f.bytes,"off_target":off_target,
                 "potential_bytes":if f.replacement.is_some() { f.bytes } else { 0 },
                 "counted":f.counted,"monitored":f.monitored,"replacement_id":f.replacement,"superseded":f.superseded,"successor_id":f.successor,
                 "age_days":f.age_days,"duplicate":f.duplicate,"status":status,"reason":reason,"seed":seeds}));
         }
         let mut report = json!({"library_bytes":library,"potential_bytes":potential,
             "ready_bytes":ready,"cleanup_ready_bytes":cleanup_ready,"waiting_bytes":waiting,"awaiting_bytes":awaiting,
-            "policy":policy,"trackers":trackers,"seeds":inventory.all(),"warnings":warnings});
+            "policy":policy,"off_target_count":off_target_count,"trackers":trackers,"seeds":inventory.all(),"warnings":warnings});
         report["files"] = Value::Array(files);
         if let Some(change) = change {
             let digest = hex::encode(review.finish().as_ref());
@@ -352,6 +400,7 @@ impl MonarrRuntime {
                     self.try_acquire_transition_read_gate("library_storage_policy")?;
                 self.ensure_mutations_allowed("library_storage_policy")
                     .await?;
+                let _commit = self.guardian.lock_storage_policy().await;
                 if StoragePolicy::load(&self.db).await? != saved {
                     return Err(MonarrError::Policy(
                         "Storage policy changed. Preview again.".into(),
@@ -395,15 +444,19 @@ impl MonarrRuntime {
         self.gate(ModuleId::BtExternal)?;
         self.ensure_mutations_allowed("library_storage").await?;
         let clients = self.transfers.qbit_backends().await.len();
-        if !self.guardian.storage_recycling_allowed() || clients == 0 {
+        if !self.guardian.storage_recycling_allowed(&policy) || clients == 0 {
             return Ok(());
         }
-        let videos = self.video_inventory(true).await?;
+        let target = policy.target_resolution;
+        let videos = self.video_inventory(true, target).await?;
         let cfg = self.config.read().await;
         let cleanup: Vec<_> = videos
             .iter()
             .filter_map(|f| {
-                if policy.cleanup_replaced && f.in_scope(&cfg) {
+                if policy.cleanup_replaced
+                    && !self.guardian.config().general_cleanup_locked()
+                    && f.in_scope(&cfg)
+                {
                     f.cleanup_target().map(|new| (f, new))
                 } else {
                     None
@@ -415,11 +468,11 @@ impl MonarrRuntime {
             .filter(|f| {
                 policy.enabled
                     && (!f.superseded || f.hash.is_some())
-                    && f.candidate()
+                    && f.candidate(target)
                     && f.monitored
                     && f.in_scope(&cfg)
                     && (f.hash.is_none() || clients == 1)
-                    && (f.replacement.is_some() || f.search_target())
+                    && (f.replacement.is_some() || f.search_target(target))
             })
             .collect();
         drop(cfg);
@@ -450,7 +503,10 @@ impl MonarrRuntime {
             .into_iter()
             .filter(|f| {
                 let seeds = f.seeds(&inventory);
-                f.owns_seeds(&seeds) && seeds.iter().all(|s| s.satisfied)
+                f.owns_seeds(&seeds)
+                    && seeds
+                        .iter()
+                        .all(|s| s.storage_hold(policy.permanent_delete).is_none())
             })
             .collect();
         if candidates.iter().any(|f| f.replacement.is_some()) {
@@ -470,28 +526,28 @@ impl MonarrRuntime {
                 let bin = self.config.read().await.media.ffprobe_bin.clone();
                 let attempt = if let Some(hash) = &f.hash {
                     self.guardian
-                        .recycle_for_720p(&policy, hash, &f.id, new, Path::new(&bin))
+                        .recycle_for_resolution(&policy, hash, &f.id, new, Path::new(&bin))
                         .await
                 } else {
                     self.guardian
-                        .recycle_local_720p(&policy, &f.id, new, Path::new(&bin))
+                        .recycle_local_resolution(&policy, &f.id, new, Path::new(&bin))
                         .await
                 };
                 if let Err(e) = attempt {
-                    warn!(error=%e,"720p recycle held. Check Guardian before retrying.");
+                    warn!(error=%e, target_resolution=target.px(), "Removal held. Check Guardian before retrying.");
                 }
                 break;
             }
         }
         let targets: Vec<_> = candidates
             .into_iter()
-            .filter(|f| f.search_target())
+            .filter(|f| f.search_target(target))
             .collect();
         if !targets.is_empty() {
             self.gate(ModuleId::Indexers)?;
             let cursor = "library.storage.search.cursor";
             let start = self.storage_offset(cursor, targets.len()).await?;
-            for (n, target) in targets
+            for (n, file) in targets
                 .iter()
                 .cycle()
                 .skip(start)
@@ -502,12 +558,12 @@ impl MonarrRuntime {
                 {
                     break;
                 }
-                self.ensure_mutations_allowed_for_kind(target.kind, "library_storage_search")
+                self.ensure_mutations_allowed_for_kind(file.kind, "library_storage_search")
                     .await?;
                 self.db.set_kv(cursor, &json!(start + n + 1)).await?;
                 if self
                     .media
-                    .search_720p_replacement(&target.item, target.node.as_deref())
+                    .search_resolution_replacement(&file.item, file.node.as_deref(), target)
                     .await?
                 {
                     break;

@@ -21,7 +21,7 @@ use monarr_core::CatalogNodeKind;
 use monarr_core::IndexerSearchIntent;
 #[cfg(any(feature = "tv", feature = "movies"))]
 use monarr_core::{CatalogItem, CatalogNode, NodeStatus};
-use monarr_core::{MediaKind, MonarrError, Result};
+use monarr_core::{MediaKind, MonarrError, Result, StorageResolution, STORAGE_POLICY_KEY};
 #[cfg(any(feature = "tv", feature = "movies"))]
 use monarr_db::rusqlite::params;
 #[cfg(any(feature = "tv", feature = "movies"))]
@@ -329,19 +329,28 @@ fn wanted_targets(listed: &Value, canary_ids: &[String]) -> Vec<WantedTarget> {
 }
 
 impl MediaManager {
-    pub(crate) async fn storage_720p_enabled(&self) -> Result<bool> {
-        Ok(self
-            .db
-            .get_kv("library.storage.v1")
-            .await?
-            .is_some_and(|value| value["enabled"].as_bool() == Some(true)))
+    // Read only the acquisition settings. Guardian owns tracker policy validation.
+    pub(crate) async fn storage_resolution(&self) -> Result<Option<StorageResolution>> {
+        #[derive(serde::Deserialize)]
+        struct Settings {
+            enabled: bool,
+            #[serde(default)]
+            target_resolution: StorageResolution,
+        }
+        let Some(value) = self.db.get_kv(STORAGE_POLICY_KEY).await? else {
+            return Ok(None);
+        };
+        let settings: Settings = serde_json::from_value(value)
+            .map_err(|_| MonarrError::Config("Invalid saved storage policy".into()))?;
+        Ok(settings.enabled.then_some(settings.target_resolution))
     }
 
     #[cfg(not(any(feature = "tv", feature = "movies")))]
-    pub async fn search_720p_replacement(
+    pub async fn search_resolution_replacement(
         &self,
         _item_id: &str,
         _node_id: Option<&str>,
+        _resolution: StorageResolution,
     ) -> Result<bool> {
         Ok(false)
     }
@@ -860,6 +869,11 @@ impl MediaManager {
         target: &WantedTarget,
     ) -> Result<WantedOutcome> {
         let domain_cfg = self.ensure_live_wanted_domain_allowed(kind)?;
+        // The storage worker shares the cutoff cooldown. Do not use up its
+        // daily search on a grab that cannot replace the existing file.
+        if cutoff && self.storage_resolution().await?.is_some() {
+            return Ok(WantedOutcome::Held);
+        }
         let canary_ids = normalized_canary_ids(&domain_cfg.canary_item_ids);
         if !canary_ids.is_empty() && !canary_ids.contains(&target.catalog_item_id) {
             return Ok(WantedOutcome::Held);

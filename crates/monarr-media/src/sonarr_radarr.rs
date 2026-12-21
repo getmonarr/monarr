@@ -1106,7 +1106,12 @@ impl MediaManager {
         #[cfg(any(feature = "tv", feature = "movies"))]
         let profile_name = req.profile.as_deref().unwrap_or(&item.quality_profile);
         #[cfg(any(feature = "tv", feature = "movies"))]
-        let profile = self.search_quality_profile(item.kind, profile_name).await?;
+        let profile = if intent == IndexerSearchIntent::Interactive {
+            self.resolve_arr_quality_profile(item.kind, profile_name)
+                .await
+        } else {
+            self.search_quality_profile(item.kind, profile_name).await?
+        };
         #[cfg(any(feature = "tv", feature = "movies"))]
         let custom_formats = self.load_custom_formats_for(item.kind).await;
         #[cfg(any(feature = "tv", feature = "movies"))]
@@ -3687,12 +3692,20 @@ impl MediaManager {
         let next: QualityModel = serde_json::from_value(incoming.quality_json.clone())
             .map_err(|e| MonarrError::Parse(e.to_string()))?;
         let next_px = next.quality.resolution_px();
+        if let Ok(Some(resolution)) = crate::STORAGE_IMPORT.try_with(|target| *target) {
+            if next_px != resolution.px() || self.storage_resolution().await? != Some(resolution) {
+                return Err(MonarrError::Policy(
+                    "Storage replacement target changed".into(),
+                ));
+            }
+            return Ok(covered);
+        }
         if next_px == 0 || (item.kind == MediaKind::Tv && incoming.node_ids.is_empty()) {
             return Ok(covered);
         }
         // The storage workflow needs both copies visible until the separate
         // cleanup pass has verified the replacement and all seeding obligations.
-        let storage = self.storage_720p_enabled().await?;
+        let storage = self.storage_resolution().await?;
         let protects = |key: &str| {
             item.metadata_json
                 .get(key)
@@ -3740,7 +3753,9 @@ impl MediaManager {
             {
                 continue;
             }
-            if storage && ((next_px == 720 && old_px > 720) || (old_px == 720 && next_px > 720)) {
+            if storage.is_some_and(|target| {
+                next_px != old_px && (next_px == target.px() || old_px == target.px())
+            }) {
                 continue;
             }
             let rank = profile.compare_quality(next.quality, current.quality);
