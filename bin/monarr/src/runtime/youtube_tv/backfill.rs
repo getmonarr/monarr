@@ -86,6 +86,34 @@ fn valid_index(channel: &str, rows: &[ReviewedUpload]) -> bool {
         })
 }
 
+// The previous detector used the seven-day delay only for speech failures.
+// Only re-evaluate recent speech holds for the reviewed publisher. Search,
+// transfer, unavailable-video and provider delays are all at most one day.
+// This migration neither changes the source nor touches global cooldowns.
+pub(super) fn recheck_speech_holds(
+    nodes: &[CatalogNode],
+    channel: &str,
+    now: i64,
+    retries: &mut Retries,
+) {
+    for n in nodes {
+        if n.node_kind != CatalogNodeKind::Episode
+            || !n.monitored
+            || !matches!(n.status, NodeStatus::Missing | NodeStatus::Wanted)
+            || n.domain_meta["edition_upload"]["channel_id"] != channel
+        {
+            continue;
+        }
+        let slot = airing(n);
+        if retries.get(&slot).is_some_and(|until| {
+            let remaining = until.saturating_sub(now);
+            remaining > 6 * 86400 && remaining <= 7 * 86400
+        }) {
+            retries.remove(&slot);
+        }
+    }
+}
+
 impl MonarrRuntime {
     pub(in crate::runtime) async fn setup_edition_schedule(
         &self,
@@ -137,7 +165,7 @@ impl MonarrRuntime {
                     &json!({
                         "source": req.youtube_edition_source, "channel": req.channel_id,
                         "root": item.root_path, "created":item.created_at,
-                        "next":Utc::now().timestamp()+3600
+                        "speech_revision":2, "next":Utc::now().timestamp()+3600
                     }),
                 )
                 .await?;
@@ -182,15 +210,41 @@ impl MonarrRuntime {
             || binding["channel"] != channels[0]
             || binding["root"] != json!(item.root_path)
             || binding["created"] != json!(item.created_at)
-            || binding["next"].as_i64().is_some_and(|t| t > now)
         {
             return Ok(false);
         }
-        let source = binding["source"].as_str().ok_or_else(invalid)?;
+        let due = binding["next"].as_i64().is_none_or(|t| t <= now);
+        if !due && !binding["speech_revision"].is_null() {
+            return Ok(false);
+        }
         let _guard = self.media.lock_item_dispatch(&item.id).await;
         if self.media.is_stream_deferred() {
             return Ok(false);
         }
+        // Re-read under the item lock so a concurrent source edit wins.
+        if self.db.get_kv(&key).await?.as_ref() != Some(&binding) {
+            return Ok(false);
+        }
+        if binding["speech_revision"].is_null() {
+            let retry_key = format!("{RETRY}{}", item.id);
+            let mut retries = self.youtube_retries(&item.id, Utc::now()).await?;
+            let old_len = retries.len();
+            recheck_speech_holds(
+                &self.db.list_catalog_nodes(&item.id).await?,
+                &channels[0],
+                now,
+                &mut retries,
+            );
+            if retries.len() != old_len {
+                self.db.set_kv(&retry_key, &json!(retries)).await?;
+            }
+            binding["speech_revision"] = json!(2);
+            self.db.set_kv(&key, &binding).await?;
+        }
+        if !due {
+            return Ok(false);
+        }
+        let source = binding["source"].as_str().ok_or_else(invalid)?;
         let result = self.sync_edition_schedule(item, source, true, &[]).await;
         binding["next"] = json!(now + 3600);
         self.db.set_kv(&key, &binding).await?;

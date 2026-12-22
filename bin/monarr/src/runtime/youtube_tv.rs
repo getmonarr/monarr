@@ -1228,6 +1228,34 @@ mod tests {
     }
 
     #[test]
+    fn speech_upgrade_keeps_other_retries_and_covered_files() {
+        let now = 1_700_000_000;
+        let mut nodes = Vec::new();
+        let mut retries = Retries::new();
+        for (title, delay) in [
+            ("review", 604500),
+            ("private", 86400),
+            ("limited", 1800),
+            ("future", 700000),
+            ("foreign", 604500),
+            ("present", 604500),
+            ("old", 400000),
+        ] {
+            let mut n = episode(title, title, 0);
+            n.domain_meta = json!({"edition_upload":{"channel_id": if title=="foreign" {"other"}else{"local"}}});
+            if title == "present" {
+                n.status = NodeStatus::Available;
+            }
+            retries.insert(airing(&n), now + delay);
+            nodes.push(n);
+        }
+        let mut expected = retries.clone();
+        expected.remove(&airing(&nodes[0]));
+        backfill::recheck_speech_holds(&nodes, "local", now, &mut retries);
+        assert_eq!(retries, expected);
+    }
+
+    #[test]
     fn completed_playback_does_not_authorize_another_episode_or_player() {
         let now = Instant::now();
         let mut request = CompletedRequest {

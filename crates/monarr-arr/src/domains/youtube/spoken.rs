@@ -42,7 +42,7 @@ fn confirmed(samples: &[(u32, Evidence)]) -> bool {
 
 // Require exactly one result per invocation. An invalid result is a failed
 // check, not a low-confidence vote that can be discarded.
-fn evidence(log: &[u8]) -> Result<Evidence> {
+fn detection(log: &[u8]) -> Result<(&str, f64)> {
     let mut lines = std::str::from_utf8(log)
         .map_err(|_| uncertain())?
         .lines()
@@ -64,11 +64,94 @@ fn evidence(log: &[u8]) -> Result<Evidence> {
     {
         return Err(uncertain());
     }
+    Ok((lang, p))
+}
+
+fn evidence(log: &[u8]) -> Result<Evidence> {
+    let (lang, p) = detection(log)?;
     Ok(match lang {
         "ru" if p >= 0.90 => Evidence::Russian,
         "ru" => Evidence::Inconclusive,
         _ if p >= 0.80 => Evidence::Other,
         _ => Evidence::Inconclusive,
+    })
+}
+
+// The short classifier sometimes assigns a character voice a different
+// language. Escalate a single disputed window only after the complete primary
+// screen. The disputed audio cannot count towards the three supporting cuts.
+fn disputed_window(samples: &[(u32, Evidence)]) -> Result<Option<u32>> {
+    let conflict =
+        || MonarrError::Policy("Conflicting speech language in the Russian episode.".into());
+    let mut disputed = samples.iter().filter(|(_, v)| *v == Evidence::Other);
+    let Some(&(at, _)) = disputed.next() else {
+        return Ok(None);
+    };
+    if disputed.next().is_some() || !STARTS.contains(&at) {
+        return Err(conflict());
+    }
+    let mut last: Option<u32> = None;
+    let mut count = 0;
+    for &(offset, ref vote) in samples {
+        if *vote == Evidence::Russian
+            && STARTS.contains(&offset)
+            && offset.abs_diff(at) >= WINDOW
+            && last.is_none_or(|p| offset >= p + WINDOW)
+        {
+            count += 1;
+            last = Some(offset);
+        }
+    }
+    if count < 3 {
+        return Err(conflict());
+    }
+    Ok(Some(at))
+}
+
+// Only accept an independently transcribed, high-confidence Russian result
+// on the same cut. Do not force a language or record the transcript.
+fn reviewed(log: &[u8], transcript: &[u8]) -> Result<Evidence> {
+    let (lang, p) = detection(log)?;
+    if lang != "ru" || p < 0.98 {
+        return Ok(Evidence::Other);
+    }
+    let text = std::str::from_utf8(transcript)
+        .map_err(|_| uncertain())?
+        .to_lowercase();
+    if !text.chars().all(|c| {
+        matches!(
+            c,
+            'а'..='я' | 'ё' | '.' | ',' | '?' | '!' | ':' | '-' | '—' | '–' | '«' | '»' | '…'
+        ) || c.is_whitespace()
+    }) || [
+        "музык",
+        "субтитр",
+        "продолжение следует",
+        "редактор",
+        "подпис",
+        "аплодисмент",
+        "смех",
+        "благодарим за просмотр",
+        "спасибо за просмотр",
+        "реклам",
+        "перевод",
+        "заставк",
+        "песн",
+        "звучит",
+    ]
+    .iter()
+    .any(|v| text.contains(v))
+    {
+        return Ok(Evidence::Other);
+    }
+    let words: std::collections::HashSet<_> = text
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| w.chars().count() >= 2)
+        .collect();
+    Ok(if words.len() >= 4 {
+        Evidence::Russian
+    } else {
+        Evidence::Other
     })
 }
 
@@ -114,7 +197,13 @@ fn decoder(ffmpeg: &Path) -> Command {
     cmd
 }
 
-async fn sample(ffmpeg: &Path, path: &Path, model: &Path, start: u32) -> Result<Evidence> {
+async fn sample(
+    ffmpeg: &Path,
+    path: &Path,
+    model: &Path,
+    start: u32,
+    review: bool,
+) -> Result<Evidence> {
     // Bound both the audio pipe and diagnostic stream. A partial final clip
     // cannot supply an independent vote.
     const PCM_BYTES: u64 = 30 * 16_000 * 2;
@@ -143,29 +232,43 @@ async fn sample(ffmpeg: &Path, path: &Path, model: &Path, start: u32) -> Result<
         .stdout(Stdio::piped())
         .spawn()?;
     let cli = std::env::var_os("MONARR_WHISPER_CLI").unwrap_or_else(|| "whisper-cli".into());
-    let mut whisper = local_tool(Path::new(&cli))
-        .args(["-t", "2", "-m"])
-        .arg(model)
-        .args(["-l", "auto", "-dl", "-f", "-"])
+    let mut cmd = local_tool(Path::new(&cli));
+    cmd.args(["-t", "2", "-m"]).arg(model).args(["-l", "auto"]);
+    if review {
+        cmd.args(["-nt", "-bs", "1", "-bo", "1"]);
+    } else {
+        cmd.arg("-dl");
+    }
+    let mut whisper = cmd
+        .args(["-f", "-"])
+        .stdout(Stdio::piped())
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let mut wav = audio.stdout.take().ok_or_else(uncertain)?.take(WAV_LIMIT);
     let mut input = whisper.stdin.take().ok_or_else(uncertain)?;
     let mut diagnostics = whisper.stderr.take().ok_or_else(uncertain)?.take(65537);
+    let mut output = whisper.stdout.take().ok_or_else(uncertain)?.take(8193);
+    let mut transcript = Vec::new();
     let mut log = Vec::new();
-    let (bytes, size) = tokio::try_join!(
+    let (bytes, size, length) = tokio::try_join!(
         async move { tokio::io::copy(&mut wav, &mut input).await },
-        diagnostics.read_to_end(&mut log)
+        diagnostics.read_to_end(&mut log),
+        output.read_to_end(&mut transcript)
     )?;
     if !(PCM_BYTES..WAV_LIMIT).contains(&bytes)
         || size > 65536
+        || length > 8192
         || !audio.wait().await?.success()
         || !whisper.wait().await?.success()
     {
         return Err(uncertain());
     }
-    evidence(&log)
+    if review {
+        reviewed(&log, &transcript)
+    } else {
+        evidence(&log)
+    }
 }
 
 async fn probe(ffmpeg: &Path, path: &Path) -> Result<(f64, bool)> {
@@ -225,21 +328,39 @@ async fn verify(ffmpeg: &Path, path: &Path) -> Result<()> {
         if f64::from(start + WINDOW) > duration {
             continue;
         }
-        // Always finish the primary screen. Never use a second pass to
-        // override clear evidence of a different language.
-        if !STARTS.contains(&start) && confirmed(&samples) {
+        // Always finish the primary screen. Shifted cuts cannot outvote
+        // another language or be used to justify escalation.
+        if !STARTS.contains(&start)
+            && (confirmed(&samples) || samples.iter().any(|(_, v)| *v == Evidence::Other))
+        {
             break;
         }
-        let result =
-            tokio::time::timeout(Duration::from_secs(20), sample(ffmpeg, path, &model, start))
-                .await
-                .map_err(|_| uncertain())??;
-        if result == Evidence::Other {
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            sample(ffmpeg, path, &model, start, false),
+        )
+        .await
+        .map_err(|_| uncertain())??;
+        samples.push((start, result));
+    }
+    if let Some(start) = disputed_window(&samples)? {
+        let large = model.with_file_name("ggml-large-v3-turbo-q5_0.bin");
+        if !large.is_file() || StorageEngine::inspect_file(path)? != original {
+            return Err(uncertain());
+        }
+        let decision = tokio::time::timeout(
+            Duration::from_secs(240),
+            sample(ffmpeg, path, &large, start, true),
+        )
+        .await
+        .map_err(|_| uncertain())??;
+        if decision != Evidence::Russian {
             return Err(MonarrError::Policy(
                 "Conflicting speech language in the Russian episode.".into(),
             ));
         }
-        samples.push((start, result));
+        // Exclude this cut entirely from the positive count.
+        samples.retain(|(at, _)| *at != start);
     }
     if !confirmed(&samples) || StorageEngine::inspect_file(path)? != original {
         return Err(uncertain());
@@ -305,7 +426,7 @@ async fn verify(ffmpeg: &Path, path: &Path) -> Result<()> {
 
 pub(super) async fn verify_russian(ffmpeg: &Path, path: &Path) -> Result<()> {
     let file = std::path::absolute(path)?;
-    tokio::time::timeout(Duration::from_secs(180), verify(ffmpeg, &file))
+    tokio::time::timeout(Duration::from_secs(420), verify(ffmpeg, &file))
         .await
         .map_err(|_| uncertain())?
 }
@@ -338,6 +459,50 @@ mod tests {
         samples.push((244, detect("en (p = 0.80)")));
         assert!(!confirmed(&samples));
         assert_eq!(detect("ko (p = 0.99)"), Evidence::Other);
+    }
+
+    #[test]
+    fn only_one_disputed_cut_with_three_independent_primary_confirmations() {
+        use Evidence::*;
+        let mut samples = vec![
+            (103, Russian),
+            (148, Russian),
+            (166, Russian),
+            (200, Inconclusive),
+            (244, Other),
+            (265, Russian),
+        ];
+        assert!(disputed_window(&samples).is_err());
+        samples.push((333, Russian));
+        assert_eq!(disputed_window(&samples).unwrap(), Some(244));
+        samples.push((359, Other));
+        assert!(disputed_window(&samples).is_err());
+    }
+    #[test]
+    fn independent_review_requires_confident_unprompted_dialogue() {
+        let check = |detect: &str, text: &str| {
+            reviewed(
+                format!("whisper_full_with_state: auto-detected language: {detect}\n").as_bytes(),
+                text.as_bytes(),
+            )
+            .unwrap()
+        };
+        let good = "Куда же мы пойдём сегодня?";
+        let ru = "ru (p = 0.998270)";
+        assert_eq!(check(ru, good), Evidence::Russian);
+        for wrong in [
+            "",
+            "Ах ах ах ах ах",
+            "Играет весёлая музыка на улице",
+            "Всем спасибо за просмотр",
+            "Куда же мы пойдём? 歌",
+            "Куда же мы пойдём сегодня? Stop",
+        ] {
+            assert_eq!(check(ru, wrong), Evidence::Other);
+        }
+        assert_eq!(check("ru (p = 0.979999)", good), Evidence::Other);
+        assert_eq!(check("zh (p = 0.998270)", good), Evidence::Other);
+        assert!(reviewed(b"", good.as_bytes()).is_err());
     }
 
     #[test]
