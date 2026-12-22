@@ -971,6 +971,7 @@ pub struct BtnJsonRpcClient {
     // Bound to this client's credentials. An IP refusal prevents a fresh userInfo lookup.
     profile_id: Arc<AtomicU64>,
     cache_ttl: Duration,
+    archive_review: bool,
     cache: Arc<RwLock<HashMap<String, (Instant, serde_json::Value)>>>,
     intel_cache: Arc<RwLock<Option<(Instant, BtnIntelSnapshot)>>>,
     intel_lock: Arc<tokio::sync::Mutex<()>>,
@@ -1019,6 +1020,7 @@ impl BtnJsonRpcClient {
             next_id: Arc::new(AtomicU64::new(1)),
             profile_id: Arc::new(AtomicU64::new(0)),
             cache_ttl: Duration::from_secs(BTN_DEFAULT_TTL_SECS),
+            archive_review: false,
             cache: Arc::new(RwLock::new(HashMap::new())),
             intel_cache: Arc::new(RwLock::new(None)),
             intel_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1057,6 +1059,21 @@ impl BtnJsonRpcClient {
     pub fn with_cache_ttl(mut self, ttl: Duration) -> Self {
         self.cache_ttl = ttl;
         self
+    }
+
+    /// Keep the configured account, quota and provider gate. Local test
+    /// endpoints and cached search results cannot authorize archive cleanup.
+    pub fn for_archive_review(&self) -> Option<Self> {
+        if !matches!(
+            self.endpoint.as_str(),
+            BTN_DEFAULT_API_URL | "https://api.broadcasthe.net"
+        ) || self.gate.read().ok()?.is_none()
+        {
+            return None;
+        }
+        let mut reader = self.clone().with_cache_ttl(Duration::ZERO);
+        reader.archive_review = true;
+        Some(reader)
     }
 
     fn should_cache_raw_method(method: &str) -> bool {
@@ -1160,23 +1177,21 @@ impl BtnJsonRpcClient {
             id: req_id,
         };
 
-        let resp = self
-            .http
-            .post(&self.endpoint)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| {
-                let err_no_url = e.without_url();
-                BtnRpcCallError::Other(MonarrError::Indexer {
-                    indexer: self.indexer_id.clone(),
-                    message: format!(
-                        "BTN JSON-RPC request failed ({}): {}",
-                        redact_url_secrets(&self.endpoint),
-                        monarr_core::redact_embedded_urls(&err_no_url.to_string())
-                    ),
-                })
-            })?;
+        let mut request = self.http.post(&self.endpoint);
+        if self.archive_review {
+            request = request.header(reqwest::header::CACHE_CONTROL, "no-cache, no-store");
+        }
+        let resp = request.json(&payload).send().await.map_err(|e| {
+            let err_no_url = e.without_url();
+            BtnRpcCallError::Other(MonarrError::Indexer {
+                indexer: self.indexer_id.clone(),
+                message: format!(
+                    "BTN JSON-RPC request failed ({}): {}",
+                    redact_url_secrets(&self.endpoint),
+                    monarr_core::redact_embedded_urls(&err_no_url.to_string())
+                ),
+            })
+        })?;
 
         if !resp.status().is_success() {
             let err = crate::http_status_error(
@@ -1186,6 +1201,23 @@ impl BtnJsonRpcClient {
                 "BTN JSON-RPC ",
             );
             return Err(BtnRpcCallError::Other(err));
+        }
+
+        if self.archive_review {
+            use reqwest::header::{AGE, DATE};
+            if resp.url().as_str() != BTN_DEFAULT_API_URL
+                || resp.headers().get_all(AGE).iter().any(|v| v != "0")
+                || resp.headers().get_all(DATE).iter().any(|v| {
+                    v.to_str()
+                        .ok()
+                        .and_then(|raw| DateTime::parse_from_rfc2822(raw).ok())
+                        .is_none_or(|ts| (Utc::now().timestamp() - ts.timestamp()).abs() > 60)
+                })
+            {
+                return Err(BtnRpcCallError::Other(MonarrError::Policy(
+                    "BTN response freshness is unverified".into(),
+                )));
+            }
         }
 
         let body_bytes =

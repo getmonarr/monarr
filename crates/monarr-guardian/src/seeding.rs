@@ -90,7 +90,7 @@ impl SeedRule {
         Ok(())
     }
 
-    fn met(&self, hours: f64, ratio: f64) -> bool {
+    pub(crate) fn met(&self, hours: f64, ratio: f64) -> bool {
         let time_ok = hours >= self.min_seed_hours;
         let ratio_ok = ratio >= self.min_ratio;
         match self.mode {

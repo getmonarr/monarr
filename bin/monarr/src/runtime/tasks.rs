@@ -145,6 +145,10 @@ impl MonarrRuntime {
                     move || {
                         let worker = Arc::clone(&worker);
                         async move {
+                            #[cfg(feature = "media-tv")]
+                            if Box::pin(worker.archive_tick()).await.is_err() {
+                                warn!("archived original review held");
+                            }
                             if let Err(error) = Box::pin(worker.video_local_cleanup_tick()).await {
                                 warn!(%error, "replaced local file cleanup held");
                             }

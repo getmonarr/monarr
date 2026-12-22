@@ -23,6 +23,35 @@ impl Video {
 }
 
 impl MonarrRuntime {
+    // Only a local administrator can stage an archive and approve a
+    // particular preview. The normal retention playback veto still applies.
+    pub(in crate::runtime) async fn archive_tick(self: &Arc<Self>) -> Result<()> {
+        let (dir, bin) = {
+            let cfg = self.config.read().await;
+            (
+                cfg.general.data_dir.join("archive-review"),
+                cfg.media.ffprobe_bin.clone(),
+            )
+        };
+        if !dir.join("request.json").try_exists()? {
+            return Ok(());
+        }
+        self.ensure_mutations_allowed_for_kind(MediaKind::Tv, "library_storage")
+            .await?;
+        let worker = Arc::clone(self);
+        let stop = Arc::new(move || {
+            worker.preference_hold()
+                || worker.config.try_read().map_or(true, |cfg| {
+                    !cfg.media.tv_automation_enabled
+                        || cfg.media.tv_automation_dry_run
+                        || !cfg.media.tv_canary_item_ids.is_empty()
+                })
+        });
+        self.guardian
+            .review_archive(&dir, Path::new(&bin), stop)
+            .await
+    }
+
     fn preference_hold(&self) -> bool {
         if self.core_cancel.is_cancelled()
             || self.gate(ModuleId::MediaTv).is_err()

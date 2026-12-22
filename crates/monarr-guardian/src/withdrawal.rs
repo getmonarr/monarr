@@ -16,6 +16,7 @@ use monarr_storage::{RecycleLocation, StorageEngine};
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
+mod archive;
 pub(super) mod episode;
 mod local;
 mod preference;

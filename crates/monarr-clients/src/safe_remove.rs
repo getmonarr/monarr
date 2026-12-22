@@ -965,9 +965,16 @@ struct PlannedTarget {
 
 impl TransferRouter {
     async fn scoped_inventory(&self, with_files: bool) -> Result<Vec<ScopedTransfer>> {
+        Self::scoped_inventory_for(&self.active_backends().await, with_files).await
+    }
+
+    async fn scoped_inventory_for(
+        backends: &[Arc<dyn TransferBackend>],
+        with_files: bool,
+    ) -> Result<Vec<ScopedTransfer>> {
         let mut inventory = Vec::new();
         let mut instances = HashSet::new();
-        for backend in self.active_backends().await {
+        for backend in backends {
             let instance = backend.instance_id().trim();
             if instance.is_empty() || !instances.insert(instance.to_ascii_lowercase()) {
                 return Err(MonarrError::Policy(format!(
@@ -979,7 +986,7 @@ impl TransferRouter {
                 // The backend which supplied this row owns its routing and path mapping.
                 info.instance_id = instance.to_string();
                 inventory.push(ScopedTransfer {
-                    backend: Arc::clone(&backend),
+                    backend: Arc::clone(backend),
                     info,
                 });
             }
@@ -1046,6 +1053,65 @@ impl TransferRouter {
         .await
     }
 
+    /// An archived torrent must be absent even if re-added paused, in another
+    /// category, or under another path. Pin the client fleet and use the same
+    /// fresh removal inventory for both the swarm and filesystem checks.
+    pub async fn verify_archived_payload(
+        &self,
+        hash: &str,
+        expected: &FileIdentity,
+        current: &Path,
+        original: &Path,
+    ) -> Result<()> {
+        use monarr_core::TransferBackendKind::Usenet;
+        let held = || MonarrError::Policy("Archived transfer absence is unverified".into());
+        let valid_v1 = |s: &str| {
+            s.len() == 40
+                && s.bytes().all(|b| b.is_ascii_hexdigit())
+                && s.bytes().any(|b| b != b'0')
+        };
+        let clients = self.active_backends().await;
+        if !valid_v1(hash)
+            || expected.nlink != 1
+            || !clients.iter().any(|c| c.kind() != Usenet)
+            || clients.len() != self.backends.read().await.len()
+        {
+            return Err(held());
+        }
+        let rows = Self::scoped_inventory_for(&clients, true).await?;
+        for transfer in &rows {
+            let row = &transfer.info;
+            if row.backend != transfer.backend.kind()
+                || (row.backend != Usenet && !valid_v1(&row.info_hash))
+                || [
+                    Some(row.id.as_str()),
+                    Some(row.info_hash.as_str()),
+                    row.info_hash_v2.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|id| id.trim().eq_ignore_ascii_case(hash))
+            {
+                return Err(held());
+            }
+        }
+        Self::verify_payload_paths(
+            rows,
+            expected,
+            Some((current.to_owned(), original.to_owned())),
+        )
+        .await?;
+        let registered = self.backends.read().await;
+        if registered.len() != clients.len()
+            || registered.iter().zip(&clients).any(|(now, prior)| {
+                !Arc::ptr_eq(now, prior) || !self.is_backend_enabled(now.kind())
+            })
+        {
+            return Err(held());
+        }
+        Ok(())
+    }
+
     async fn verify_absent_payload(
         &self,
         original: Option<&TransferInfo>,
@@ -1058,26 +1124,37 @@ impl TransferRouter {
             ));
         }
         let rows = self.scoped_inventory(true).await?;
+        if let Some(original) = original {
+            if rows.iter().any(|s| {
+                let row = &s.info;
+                (row.id == original.id && row.instance_id == original.instance_id)
+                    || [Some(row.info_hash.as_str()), row.info_hash_v2.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .any(|h| {
+                            h.eq_ignore_ascii_case(&original.info_hash)
+                                || original
+                                    .info_hash_v2
+                                    .as_ref()
+                                    .is_some_and(|v| !v.is_empty() && v.eq_ignore_ascii_case(h))
+                        })
+            }) {
+                return Err(MonarrError::Policy(
+                    "withdrawn payload still in use or uncertain".into(),
+                ));
+            }
+        }
+        Self::verify_payload_paths(rows, expected, local).await
+    }
+
+    async fn verify_payload_paths(
+        rows: Vec<ScopedTransfer>,
+        expected: &FileIdentity,
+        local: Option<(PathBuf, PathBuf)>,
+    ) -> Result<()> {
         let (dev, ino) = (expected.dev, expected.ino);
         let conflict = || MonarrError::Policy("withdrawn payload still in use or uncertain".into());
-        if ino == 0
-            || rows.iter().any(|s| {
-                let row = &s.info;
-                row.files.is_empty()
-                    || original.is_some_and(|original| {
-                        (row.id == original.id && row.instance_id == original.instance_id)
-                            || [Some(row.info_hash.as_str()), row.info_hash_v2.as_deref()]
-                                .into_iter()
-                                .flatten()
-                                .any(|h| {
-                                    h.eq_ignore_ascii_case(&original.info_hash)
-                                        || original.info_hash_v2.as_ref().is_some_and(|v| {
-                                            !v.is_empty() && v.eq_ignore_ascii_case(h)
-                                        })
-                                })
-                    })
-            })
-        {
+        if ino == 0 || rows.iter().any(|s| s.info.files.is_empty()) {
             return Err(conflict());
         }
         let expected = expected.clone();
@@ -2563,6 +2640,19 @@ mod tests {
         }
         let r = router(row.clone()).await;
         r.verify_unseeded_payload_at(&id, &old).await?;
+        let archived = "a".repeat(40);
+        r.verify_archived_payload(&archived, &id, &old, &old)
+            .await?;
+        // A re-added torrent can point at a different, still uncreated path.
+        // Neither the path exception nor a case difference can clear its hash.
+        assert!(r
+            .verify_archived_payload(&row.info_hash.to_uppercase(), &id, &old, &old)
+            .await
+            .is_err());
+        assert!(r
+            .verify_archived_payload("", &id, &old, &old)
+            .await
+            .is_err());
         assert!(r.verify_unseeded_payload(&id).await.is_err());
         assert!(r
             .verify_detached_payload(&TransferInfo::default(), &id)
@@ -2624,12 +2714,18 @@ mod tests {
         std::fs::rename(&old, &dest)?;
         assert!(r.verify_unseeded_payload_at(&id, &old).await.is_err());
         r.verify_unseeded_staged_payload(&id, &dest, &old).await?;
+        r.verify_archived_payload(&archived, &id, &dest, &old)
+            .await?;
         let mut bound = row;
         bound.save_path = library;
         bound.files[0].path = old.clone();
-        assert!(router(bound)
-            .await
+        let rebound = router(bound).await;
+        assert!(rebound
             .verify_unseeded_staged_payload(&id, &dest, &old)
+            .await
+            .is_err());
+        assert!(rebound
+            .verify_archived_payload(&archived, &id, &dest, &old)
             .await
             .is_err());
         assert_eq!(std::fs::read(dest)?, b"keep");

@@ -2346,7 +2346,9 @@ impl QbittorrentBackend {
                 .map(
                     |(idx, hash, save_path, progress, want_f, want_t)| async move {
                         let files_res = if want_f {
-                            if progress >= 1.0 {
+                            // A rename within the same save root keeps both cache keys.
+                            // Removal must re-fetch when inline files were unavailable.
+                            if progress >= 1.0 && !require_complete {
                                 let key = (hash.clone(), save_path.clone());
                                 let cached = self.file_cache.read().await.get(&key).cloned();
                                 if let Some(cached) = cached {

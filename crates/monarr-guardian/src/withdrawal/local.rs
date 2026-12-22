@@ -13,16 +13,16 @@ use monarr_storage::FileIdentity;
 use std::path::PathBuf;
 
 #[derive(Debug, PartialEq)]
-struct LocalPair {
-    item: String,
+pub(super) struct LocalPair {
+    pub(super) item: String,
     kind: MediaKind,
     episode: Option<episode::Episode>,
     root: PathBuf,
-    original: PathBuf,
-    kept: PathBuf,
+    pub(super) original: PathBuf,
+    pub(super) kept: PathBuf,
     languages: (String, String),
-    revision: String,
-    original_digest: String,
+    pub(super) revision: String,
+    pub(super) original_digest: String,
 }
 
 // Sonarr and Radarr persist {id,name} objects. Native imports use names.
@@ -57,6 +57,7 @@ enum Original {
     Active,
     Staged,
     Replaced,
+    Archive,
 }
 
 async fn lookup(
@@ -65,10 +66,19 @@ async fn lookup(
     new: &str,
     original: Original,
 ) -> Result<Option<LocalPair>> {
-    let owner = monarr_core::movie_owner::current()?;
     let (old, new) = (old.to_owned(), new.to_owned());
-    db.with_conn_background(move |c| {
-        c.query_row("SELECT c.id,c.kind,c.root_path,f.path,k.path,
+    db.with_conn_background(move |c| lookup_bound(c, &old, &new, original))
+        .await
+}
+
+fn lookup_bound(
+    c: &monarr_db::rusqlite::Connection,
+    old: &str,
+    new: &str,
+    original: Original,
+) -> Result<Option<LocalPair>> {
+    let owner = monarr_core::movie_owner::current()?;
+    c.query_row("SELECT c.id,c.kind,c.root_path,f.path,k.path,
             json_array(c.metadata_json,c.updated_at,c.quality_profile,n.updated_at,n.domain_meta_json,
                f.imported_at,f.dev,f.ino,f.size_bytes,hex(r.sha256),d.updated_at,
                k.imported_at,k.dev,k.ino,k.size_bytes,hex(s.sha256),j.updated_at,d.node_ids_json),d.languages_json,j.languages_json,lower(hex(r.sha256)),
@@ -81,10 +91,26 @@ async fn lookup(
          JOIN media_file_details j ON j.media_file_id=k.id AND j.node_ids_json=d.node_ids_json
          LEFT JOIN catalog_nodes n ON n.catalog_item_id=c.id AND n.id=json_extract(d.node_ids_json,'$[0]')
          WHERE f.id=?1 AND f.id<>k.id AND f.superseded=?3 AND k.superseded=0
-           AND EXISTS (SELECT 1 FROM import_effects o WHERE o.media_file_id=f.id
+           AND ((?5 AND f.id LIKE 'sonarr:ef:%' AND c.kind='tv'
+             AND NOT EXISTS(SELECT 1 FROM import_effects WHERE media_file_id=f.id)
+             AND n.domain_meta_json->>'episode_file_id'=k.id
+             AND n.domain_meta_json->>'dated_tv_file_id' IS NULL
+             AND EXISTS (SELECT 1 FROM kv_settings a
+                WHERE a.key='library.storage.episode_preference.v1.'||n.id
+                AND a.value_json->>'prior_id'=f.id AND a.value_json->>'file_id'=k.id
+                AND a.value_json->>'prior_sha256'=lower(hex(r.sha256))
+                AND a.value_json->>'sha256'=lower(hex(s.sha256))
+                AND a.value_json->>'episode_title'=n.title AND a.value_json->>'series_title'=c.title
+                AND a.value_json->>'season'=n.index_number AND a.value_json->>'episode'=n.secondary_index
+                AND a.value_json->>'item_id'=c.id AND a.value_json->>'node_id'=n.id
+                AND a.value_json->>'identity'=json_array(k.dev,k.ino,k.size_bytes)
+                AND a.value_json->>'prior_identity'=json_array(f.dev,f.ino,f.size_bytes))
+             AND EXISTS(SELECT 1 FROM import_effects e WHERE e.media_file_id=k.id AND e.catalog_item_id=c.id
+                AND e.kind=c.kind AND e.revision=s.sha256 AND e.imported_at=k.imported_at))
+           OR (NOT ?5 AND EXISTS (SELECT 1 FROM import_effects o WHERE o.media_file_id=f.id
               AND o.catalog_item_id=c.id AND o.kind=c.kind AND o.imported_at=f.imported_at
               AND o.revision=r.sha256 AND o.hardlinked=0
-              AND (o.state='done' OR (o.state='suppressed' AND o.reason IN ('email_disabled','no_matching_channel'))))
+              AND (o.state='done' OR (o.state='suppressed' AND o.reason IN ('email_disabled','no_matching_channel'))))))
            AND (?4=0 OR (
              julianday(k.imported_at)>julianday(f.imported_at)
              AND EXISTS (SELECT 1 FROM import_effects u WHERE u.media_file_id=k.id
@@ -126,10 +152,15 @@ async fn lookup(
            AND NOT EXISTS(SELECT 1 FROM subtitle_tracks WHERE media_file_id=f.id)
            AND NOT EXISTS(SELECT 1 FROM reader_deliveries WHERE media_file_id=f.id)
            AND NOT EXISTS(SELECT 1 FROM retention_queue WHERE catalog_item_id=c.id AND status IN ('staging','restoring','queued'))
-           AND NOT EXISTS(SELECT 1 FROM postprocess_jobs WHERE catalog_item_id=c.id AND status IN ('queued','pending','running','retry_wait'))
-           AND NOT EXISTS(SELECT 1 FROM import_effects WHERE catalog_item_id=c.id AND state NOT IN ('suppressed','done'))
+           AND NOT EXISTS(SELECT 1 FROM postprocess_jobs WHERE catalog_item_id=c.id AND status IN ('queued','pending','running','retry_wait')
+               AND (NOT ?5 OR media_file_id IS NULL OR media_file_id IN (f.id,k.id) OR job_kind<>'subtitle_fetch'
+                    OR NOT EXISTS(SELECT 1 FROM media_files x JOIN media_file_details y ON y.media_file_id=x.id
+                         WHERE x.id=postprocess_jobs.media_file_id AND x.catalog_item_id=c.id
+                           AND x.ino>0 AND x.dev>0 AND (x.dev,x.ino) NOT IN ((f.dev,f.ino),(k.dev,k.ino))
+                           AND json_array_length(y.node_ids_json)=1 AND y.node_ids_json->>0<>n.id)))
+           AND NOT EXISTS(SELECT 1 FROM import_effects WHERE catalog_item_id=c.id AND state NOT IN ('suppressed','done') AND (NOT ?5 OR state<>'preview'))
            AND NOT EXISTS(SELECT 1 FROM kv_settings WHERE key IN ('publication.rename.v1.'||f.id,'publication.rename.v1.'||k.id))",
-         params![old,new,original != Original::Active,original == Original::Replaced], |r| Ok(LocalPair {
+         params![old,new,matches!(original,Original::Staged|Original::Replaced),original == Original::Replaced, original==Original::Archive], |r| Ok(LocalPair {
             original_digest:r.get(8)?,
             episode: if r.get::<_,String>(1)? == "tv" { Some(episode::Episode {
                 series:r.get(9)?, season:r.get(10)?, number:r.get(11)?, title:r.get(12)?,
@@ -138,15 +169,26 @@ async fn lookup(
             root:PathBuf::from(r.get::<_,String>(2)?),original:PathBuf::from(r.get::<_,String>(3)?),
             kept:PathBuf::from(r.get::<_,String>(4)?),revision:r.get(5)?,languages:(r.get(6)?,r.get(7)?)
          })).optional().map_err(|e| MonarrError::Database(e.to_string()))
-    }).await.map(|p| p.filter(|item| {
+    .map(|p| p.filter(|item| {
         owner.is_none_or(|o|o.item_id!=item.item)
             && item.episode.as_ref().is_none_or(|e|e.can_retire(&item.original, &item.kept))
             && languages(&item.languages.0).is_some_and(|old| Some(old)==languages(&item.languages.1))
     }))
 }
 
+pub(super) async fn archive_pair(db: &Database, old: &str, new: &str) -> Result<Option<LocalPair>> {
+    lookup(db, old, new, Original::Archive).await
+}
+pub(super) fn archive_unchanged(
+    c: &monarr_db::rusqlite::Connection,
+    old: &str,
+    new: &str,
+    p: &LocalPair,
+) -> Result<bool> {
+    Ok(lookup_bound(c, old, new, Original::Archive)?.as_ref() == Some(p))
+}
 impl LocalPair {
-    fn inspect(&self) -> Option<FileIdentity> {
+    pub(super) fn inspect(&self) -> Option<FileIdentity> {
         let roots = std::slice::from_ref(&self.root);
         if self.root.parent().is_none() || !self.root.is_absolute() {
             return None;

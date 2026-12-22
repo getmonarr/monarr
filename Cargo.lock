@@ -1711,6 +1711,7 @@ dependencies = [
  "monarr-db",
  "monarr-indexers",
  "monarr-kernel",
+ "monarr-metainfo",
  "monarr-probe",
  "monarr-scoring",
  "monarr-storage",
