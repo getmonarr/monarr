@@ -199,13 +199,11 @@ fn next_episode<'a>(
     select_episode(nodes, held, retries, now, None)
 }
 
-fn select_episode<'a>(
+fn eligible_episodes<'a>(
     nodes: &'a [CatalogNode],
     held: &HashSet<String>,
-    retries: &Retries,
     now: DateTime<Utc>,
-    only: Option<&str>,
-) -> Option<&'a CatalogNode> {
+) -> impl Iterator<Item = &'a CatalogNode> {
     let seasons: HashSet<_> = nodes
         .iter()
         .filter(|n| {
@@ -231,21 +229,31 @@ fn select_episode<'a>(
         })
         .map(airing)
         .collect();
-    nodes
-        .iter()
+    nodes.iter().filter(move |n| {
+        n.node_kind == CatalogNodeKind::Episode
+            && n.monitored
+            && matches!(n.status, NodeStatus::Missing | NodeStatus::Wanted)
+            && n.parent_node_id
+                .as_ref()
+                .is_none_or(|p| seasons.contains(p))
+            && n.air_or_release_at.is_some_and(|d| d <= now)
+            && n.index_number.is_some()
+            && n.secondary_index.is_some()
+            && !words(&n.title).is_empty()
+            && !covered.contains(&airing(n))
+    })
+}
+
+fn select_episode<'a>(
+    nodes: &'a [CatalogNode],
+    held: &HashSet<String>,
+    retries: &Retries,
+    now: DateTime<Utc>,
+    only: Option<&str>,
+) -> Option<&'a CatalogNode> {
+    eligible_episodes(nodes, held, now)
         .filter(|n| {
             only.is_none_or(|id| n.id == id)
-                && n.node_kind == CatalogNodeKind::Episode
-                && n.monitored
-                && matches!(n.status, NodeStatus::Missing | NodeStatus::Wanted)
-                && n.parent_node_id
-                    .as_ref()
-                    .is_none_or(|p| seasons.contains(p))
-                && n.air_or_release_at.is_some_and(|d| d <= now)
-                && n.index_number.is_some()
-                && n.secondary_index.is_some()
-                && !words(&n.title).is_empty()
-                && !covered.contains(&airing(n))
                 && retries
                     .get(&airing(n))
                     .is_none_or(|at| *at <= now.timestamp())
@@ -261,6 +269,31 @@ fn select_episode<'a>(
                 std::cmp::Reverse((n.index_number, n.secondary_index, &n.id)),
             )
         })
+}
+
+// Successful downloads keep a short-lived reservation. It must not
+// become the next retry time for a completely different missing episode.
+fn pending_retry(
+    nodes: &[CatalogNode],
+    retries: &Retries,
+    now: DateTime<Utc>,
+) -> Option<(i64, usize, bool)> {
+    let mut next = i64::MAX;
+    let mut count = 0;
+    let mut speech = true;
+    for n in eligible_episodes(nodes, &HashSet::new(), now) {
+        let at = *retries.get(&airing(n))?;
+        if at <= now.timestamp() {
+            return None;
+        }
+        next = next.min(at);
+        count += 1;
+        // Only speech deferrals last longer than a day. Use neutral wording
+        // once the remaining delay is indistinguishable from another hold.
+        speech &= n.domain_meta["edition_upload"].is_object()
+            && at.saturating_sub(now.timestamp()) > 86400;
+    }
+    (count > 0).then_some((next, count, speech))
 }
 
 // A provider-wide challenge must not trigger the same failed request for
@@ -553,23 +586,28 @@ impl MonarrRuntime {
                     && s["at"].as_i64().is_some_and(|t| now.timestamp() - t < 600)
             }) {
                 state.clone()
-            } else if next_episode(&prov.nodes, &HashSet::new(), &retries, now).is_none() {
-                let retry_at = retries.values().min().copied();
-                if let Some(mut status) =
-                    prior.filter(|s| s["state"] == "error" && retry_at.is_some())
-                {
+            } else if let Some((retry_at, count, speech)) =
+                pending_retry(&prov.nodes, &retries, now)
+            {
+                if let Some(mut status) = prior.filter(|s| !speech && s["state"] == "error") {
                     status["retry_at"] = json!(retry_at);
                     status
                 } else {
-                    let message = retry_at
-                        .and_then(|t| DateTime::from_timestamp(t, 0))
-                        .map(|t| {
-                            format!(
-                                "No unique match yet. Next retry from {} UTC.",
-                                t.format("%b %d, %H:%M")
-                            )
-                        })
-                        .unwrap_or_else(|| "Waiting for an official match.".into());
+                    let mut message = if speech {
+                        if count == 1 {
+                            "Russian speech could not be confirmed for one episode.".to_string()
+                        } else {
+                            format!("Russian speech could not be confirmed for {count} episodes.")
+                        }
+                    } else {
+                        "Waiting to retry missing episodes.".to_string()
+                    };
+                    if let Some(t) = DateTime::from_timestamp(retry_at, 0) {
+                        message.push_str(&format!(
+                            " Next check from {} UTC.",
+                            t.format("%b %d, %H:%M")
+                        ));
+                    }
                     json!({"state":"waiting","message":message,"retry_at":retry_at})
                 }
             } else {
@@ -1504,6 +1542,38 @@ mod tests {
         assert!(!title_agrees("123", "123"));
         assert!(title_agrees("#127 - Un titre", "#127 - Translated title"));
         assert!(!title_agrees("#127 - Un titre", "#12 - Translated title"));
+    }
+
+    #[test]
+    fn retry_time_excludes_published_and_unmonitored_episodes() {
+        let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let mut nodes = [
+            episode("a", "Published", -5),
+            episode("b", "Off", -4),
+            episode("c", "Missing", -2),
+            episode("d", "Missing again", -1),
+        ];
+        nodes[0].status = NodeStatus::Available;
+        nodes[1].monitored = false;
+        for n in &mut nodes {
+            n.domain_meta = json!({"edition_upload":{}});
+        }
+        let mut retries = Retries::new();
+        for (n, delay) in nodes.iter().zip([7200, 9000, 500000, 400000]) {
+            retries.insert(airing(n), now.timestamp() + delay);
+        }
+        assert_eq!(
+            pending_retry(&nodes, &retries, now),
+            Some((now.timestamp() + 400000, 2, true))
+        );
+        retries.remove(&airing(&nodes[2]));
+        assert!(pending_retry(&nodes, &retries, now).is_none());
+        nodes[2].status = NodeStatus::Available;
+        nodes[3].domain_meta = json!({});
+        assert_eq!(
+            pending_retry(&nodes, &retries, now),
+            Some((now.timestamp() + 400000, 1, false))
+        );
     }
 
     #[test]
