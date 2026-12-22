@@ -12,6 +12,11 @@ use monarr_core::{CatalogNode, CatalogNodeKind, NodeStatus, ProvenanceView};
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
+const LEGACY_AUTH_HOLD: &str = concat!(
+    "YouTube asked the video downloader to sign in. A connected subscription account does not ",
+    "sign in the downloader. Check the yt-dlp runtime and download cookies. ",
+    "Automatic retries pause for one hour."
+);
 const COOLDOWN: &str = "tv.youtube.provider_cooldown";
 const STATE: &str = "tv.youtube.state.";
 const RETRY: &str = "tv.youtube.retry.";
@@ -260,42 +265,68 @@ fn select_episode<'a>(
 
 // A provider-wide challenge must not trigger the same failed request for
 // every missing episode. A private or unavailable video only holds its airing.
-fn retry_policy(error: &str) -> (i64, bool, &'static str) {
+fn retry_policy(error: &str) -> (i64, Option<i64>, &'static str) {
     if error.contains("Could not confirm spoken Russian")
         || error.contains("Conflicting speech language")
     {
         // Let the rest of this series finish before retrying a sparse or
         // incorrectly labelled upload. Do not redownload it every hour.
-        (604800,false,"Russian speech could not be confirmed. This episode is held for seven days. Other episodes will still be checked.")
+        (604800,None,"Russian speech could not be confirmed. This episode is held for seven days. Other episodes will still be checked.")
     } else if error.contains("Sign in to confirm")
         || error.contains("HTTP Error 401")
         || error.contains("YouTube authentication needs attention")
     {
-        (3600,true,"YouTube asked the video downloader to sign in. A connected subscription account does not sign in the downloader. Check the yt-dlp runtime and download cookies. Automatic retries pause for one hour.")
+        (
+            86400,
+            Some(3600),
+            "YouTube asked the downloader to sign in. Automatic checks pause for an hour. The affected episode will retry in a day. Check the download cookies if this continues.",
+        )
     } else if error.contains("HTTP Error 429") {
         (
             1800,
-            true,
+            Some(1800),
             "YouTube is limiting requests. Automatic checks will resume after a 30-minute pause.",
         )
     } else if error.contains("HTTP Error 403") {
         (
             7200,
-            false,
+            None,
             "YouTube refused this video. Other episodes will still be checked.",
         )
     } else if error.contains("Private video") || error.contains("This video is not available") {
         (
             86400,
-            false,
+            None,
             "This video is private or unavailable. Other episodes will still be checked.",
         )
     } else {
         (
             3600,
-            false,
+            None,
             "Source verification or download failed. Monarr will retry later.",
         )
+    }
+}
+
+// Older versions retried the blocked episode as soon as the shared pause
+// ended. Carry forward only an unambiguous legacy sign-in failure. Never
+// change the provider deadline or postpone another episode on that title.
+fn previous_auth_retry(retries: &mut Retries, state: &Value, now: i64) {
+    if state["state"] != "error" || state["message"] != LEGACY_AUTH_HOLD {
+        return;
+    }
+    let Some(failed) = state["at"].as_i64() else {
+        return;
+    };
+    if !(0..86400).contains(&now.saturating_sub(failed)) {
+        return;
+    }
+    let mut hits = retries
+        .values_mut()
+        .filter(|end| (3598..=3600).contains(&end.saturating_sub(failed)));
+    let Some(hit) = hits.next() else { return };
+    if hits.next().is_none() {
+        *hit = failed.saturating_add(86400);
     }
 }
 
@@ -575,6 +606,14 @@ impl MonarrRuntime {
             .transpose()
             .map_err(|e| MonarrError::Database(e.to_string()))?
             .unwrap_or_default();
+        if retries
+            .values()
+            .any(|t| (0..86400).contains(&now.timestamp().saturating_sub(*t)))
+        {
+            if let Some(state) = self.db.get_kv(&format!("{STATE}{id}")).await? {
+                previous_auth_retry(&mut retries, &state, now.timestamp());
+            }
+        }
         retries.retain(|_, until| *until > now.timestamp());
         Ok(retries)
     }
@@ -974,11 +1013,12 @@ impl MonarrRuntime {
                 Ok(true) => self.youtube_tv_state(&item.id,"ready","Episode imported. Monitoring for missing and new episodes.").await?,
                 Ok(false) => self.youtube_tv_state(&item.id,"waiting","No unique official match for the last episode. Other episodes will still be checked.").await?,
                 Err(err) => {
-                    let (delay,global,message)=retry_policy(&err.to_string());
-                    let until=Utc::now().timestamp()+delay;
+                    let (delay,provider_delay,message)=retry_policy(&err.to_string());
+                    let failed_at=Utc::now().timestamp();
+                    let until=failed_at+delay;
                     retries.insert(airing(node),until);
-                    if global {
-                        self.db.set_kv(COOLDOWN,&json!({"state":"waiting","message":message,"retry_at":until})).await?;
+                    if let Some(pause)=provider_delay {
+                        self.db.set_kv(COOLDOWN,&json!({"state":"waiting","message":message,"retry_at":failed_at+pause})).await?;
                     }
                     self.db.set_kv(&key,&json!(retries)).await?;
                     warn!(item_id=%item.id,node_id=%node.id,reason=message,retry_at=until,"YouTube TV acquisition deferred");
@@ -1467,15 +1507,35 @@ mod tests {
     }
 
     #[test]
+    fn older_auth_challenge_waits_without_blocking_the_next_airing() {
+        let state = json!({"state":"error","message":LEGACY_AUTH_HOLD,"at":10});
+        let mut retries = Retries::from([("A".into(), 3610), ("B".into(), 7200)]);
+        previous_auth_retry(
+            &mut retries,
+            &json!({"state":"error","message":"timeout","at":10}),
+            3611,
+        );
+        assert_eq!(retries["A"], 3610);
+        let mut ambiguous = retries.clone();
+        ambiguous.insert("C".into(), 3609);
+        previous_auth_retry(&mut ambiguous, &state, 3611);
+        assert_eq!(ambiguous["A"], 3610);
+        previous_auth_retry(&mut retries, &state, 3611);
+        assert_eq!(retries["A"], 86410);
+        assert_eq!(retries["B"], 7200);
+    }
+
+    #[test]
     fn provider_challenges_cool_down_all_shows_but_a_private_video_does_not() {
-        assert!(retry_policy("Sign in to confirm the YouTube session.").1);
-        assert!(retry_policy("HTTP Error 429").1);
-        assert!(!retry_policy("Private video").1);
+        let (episode, provider, _) = retry_policy("Sign in to confirm the YouTube session.");
+        assert_eq!((episode, provider), (86400, Some(3600)));
+        assert_eq!(retry_policy("HTTP Error 429").1, Some(1800));
+        assert!(retry_policy("Private video").1.is_none());
         let (delay, global, _) =
             retry_policy("Could not confirm spoken Russian on the episode's audio track.");
         assert_eq!(delay, 7 * 86400);
-        assert!(!global);
-        assert!(!retry_policy("This video is not available").1);
+        assert!(global.is_none());
+        assert!(retry_policy("This video is not available").1.is_none());
         assert!(title_agrees("Learn 123", "Learn １２３"));
     }
 
