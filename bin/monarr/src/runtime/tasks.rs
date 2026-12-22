@@ -129,6 +129,33 @@ impl MonarrRuntime {
                     core_tasks.push(("episode_preferences", handle));
                 }
 
+                // Read-only tracker queries can wait for provider capacity.
+                // Keep them off the time-sensitive retirement worker.
+                #[cfg(feature = "media-tv")]
+                {
+                    let worker = Arc::clone(self);
+                    let handle = scheduler.spawn_job(
+                        monarr_kernel::PeriodicJobSpec {
+                            name: "library_tracker_discovery",
+                            module_id: Some(ModuleId::Guardian),
+                            cadence: std::time::Duration::from_secs(60),
+                            initial_delay: std::time::Duration::from_secs(30),
+                            jitter_pct: 10,
+                            admission: None,
+                            timeout: std::time::Duration::from_secs(1560),
+                        },
+                        move || {
+                            let worker = Arc::clone(&worker);
+                            async move {
+                                if Box::pin(worker.discovery_tick()).await.is_err() {
+                                    warn!("tracker discovery held");
+                                }
+                            }
+                        },
+                    );
+                    core_tasks.push(("library_tracker_discovery", handle));
+                }
+
                 // This worker only checks already published replacements. It
                 // has no search or torrent detach step, even in cleanup-only mode.
                 let worker = Arc::clone(self);

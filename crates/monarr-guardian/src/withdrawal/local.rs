@@ -12,15 +12,15 @@ use monarr_scoring::Language;
 use monarr_storage::FileIdentity;
 use std::path::PathBuf;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct LocalPair {
     pub(super) item: String,
     kind: MediaKind,
-    episode: Option<episode::Episode>,
+    pub(super) episode: Option<episode::Episode>,
     root: PathBuf,
     pub(super) original: PathBuf,
     pub(super) kept: PathBuf,
-    languages: (String, String),
+    pub(super) languages: (String, String),
     pub(super) revision: String,
     pub(super) original_digest: String,
 }
@@ -58,6 +58,8 @@ enum Original {
     Staged,
     Replaced,
     Archive,
+    Reordered,
+    ReorderedRetired,
 }
 
 async fn lookup(
@@ -160,7 +162,7 @@ fn lookup_bound(
                            AND json_array_length(y.node_ids_json)=1 AND y.node_ids_json->>0<>n.id)))
            AND NOT EXISTS(SELECT 1 FROM import_effects WHERE catalog_item_id=c.id AND state NOT IN ('suppressed','done') AND (NOT ?5 OR state<>'preview'))
            AND NOT EXISTS(SELECT 1 FROM kv_settings WHERE key IN ('publication.rename.v1.'||f.id,'publication.rename.v1.'||k.id))",
-         params![old,new,matches!(original,Original::Staged|Original::Replaced),original == Original::Replaced, original==Original::Archive], |r| Ok(LocalPair {
+         params![old,new,matches!(original,Original::Staged|Original::Replaced|Original::ReorderedRetired),original == Original::Replaced, matches!(original,Original::Archive|Original::Reordered|Original::ReorderedRetired)], |r| Ok(LocalPair {
             original_digest:r.get(8)?,
             episode: if r.get::<_,String>(1)? == "tv" { Some(episode::Episode {
                 series:r.get(9)?, season:r.get(10)?, number:r.get(11)?, title:r.get(12)?,
@@ -171,21 +173,70 @@ fn lookup_bound(
          })).optional().map_err(|e| MonarrError::Database(e.to_string()))
     .map(|p| p.filter(|item| {
         owner.is_none_or(|o|o.item_id!=item.item)
-            && item.episode.as_ref().is_none_or(|e|e.can_retire(&item.original, &item.kept))
+            && item.episode.as_ref().is_none_or(|e|match original {
+              Original::Reordered|Original::ReorderedRetired => e.conflict(&item.original,&item.kept),
+              _=> e.can_retire(&item.original, &item.kept)
+            })
             && languages(&item.languages.0).is_some_and(|old| Some(old)==languages(&item.languages.1))
     }))
 }
 
-pub(super) async fn archive_pair(db: &Database, old: &str, new: &str) -> Result<Option<LocalPair>> {
-    lookup(db, old, new, Original::Archive).await
+pub(super) async fn retired_story(
+    db: &Database,
+    old: &str,
+    new: &str,
+) -> Result<Option<LocalPair>> {
+    lookup(db, old, new, Original::ReorderedRetired).await
+}
+pub(super) async fn archive_pair(
+    db: &Database,
+    old: &str,
+    new: &str,
+    reordered: bool,
+) -> Result<Option<LocalPair>> {
+    lookup(
+        db,
+        old,
+        new,
+        if reordered {
+            Original::Reordered
+        } else {
+            Original::Archive
+        },
+    )
+    .await
 }
 pub(super) fn archive_unchanged(
     c: &monarr_db::rusqlite::Connection,
     old: &str,
     new: &str,
     p: &LocalPair,
+    reordered: bool,
 ) -> Result<bool> {
-    Ok(lookup_bound(c, old, new, Original::Archive)?.as_ref() == Some(p))
+    Ok(lookup_bound(
+        c,
+        old,
+        new,
+        if reordered {
+            Original::Reordered
+        } else {
+            Original::Archive
+        },
+    )?
+    .as_ref()
+        == Some(p))
+}
+
+// A different slot may already have retired its old file in this same plan.
+// This lookup only validates its keeper. It never authorizes an unlink.
+pub(super) fn story_unchanged(
+    c: &monarr_db::rusqlite::Connection,
+    old: &str,
+    new: &str,
+    p: &LocalPair,
+) -> Result<bool> {
+    Ok(archive_unchanged(c, old, new, p, true)?
+        || lookup_bound(c, old, new, Original::ReorderedRetired)?.as_ref() == Some(p))
 }
 impl LocalPair {
     pub(super) fn inspect(&self) -> Option<FileIdentity> {

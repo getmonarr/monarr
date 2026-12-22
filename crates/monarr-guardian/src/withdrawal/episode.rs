@@ -114,6 +114,23 @@ impl Episode {
         )
     }
 
+    // A disagreement is never an ordinary match. A separate archive review
+    // must resolve every title and verify the actual retained audio.
+    pub(super) fn conflict(&self, old: &Path, new: &Path) -> bool {
+        self.label(old) == Some(Label::ConflictingTitle) && self.label(new) == Some(Label::Titled)
+    }
+    pub(super) fn matches_story(&self, old: &Path, other: &Self) -> bool {
+        self.series == other.series
+            && self.season == other.season
+            && self.number != other.number
+            && Self {
+                title: other.title.clone(),
+                ..self.clone()
+            }
+            .label(old)
+                == Some(Label::Titled)
+    }
+
     pub fn can_retire(&self, old: &Path, new: &Path) -> bool {
         [old, new]
             .iter()
@@ -137,6 +154,28 @@ mod tests {
         let right = Path::new("Example.S01E02.Teachers.Pet.720p.WEB-DL.mkv");
         let plain = Path::new("Example.S01E02.1080p.WEB-DL.mkv");
         assert!(episode.can_prefer(old, right));
+        let pilot = Episode {
+            number: 1,
+            title: "Pilot".into(),
+            ..episode.clone()
+        };
+        assert!(episode.conflict(old, right));
+        assert!(episode.matches_story(old, &pilot));
+        assert!(!episode.matches_story(
+            old,
+            &Episode {
+                season: 2,
+                ..pilot.clone()
+            }
+        ));
+        assert!(!episode.matches_story(
+            old,
+            &Episode {
+                series: "Unrelated".into(),
+                ..pilot
+            }
+        ));
+        assert!(!episode.conflict(plain, right));
         assert!(!episode.can_retire(old, right));
         assert!(episode.can_prefer(plain, right));
         assert!(episode.can_retire(plain, right));

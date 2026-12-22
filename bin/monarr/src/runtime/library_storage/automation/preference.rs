@@ -23,14 +23,34 @@ impl Video {
 }
 
 impl MonarrRuntime {
+    pub(in crate::runtime) async fn discovery_tick(self: &Arc<Self>) -> Result<()> {
+        let dir = self
+            .config
+            .read()
+            .await
+            .general
+            .data_dir
+            .join("archive-review");
+        if !dir.join("discover.json").try_exists()? {
+            return Ok(());
+        }
+        self.ensure_mutations_allowed_for_kind(MediaKind::Tv, "library_storage")
+            .await?;
+        let worker = Arc::clone(self);
+        self.guardian
+            .discover_archives(&dir, Arc::new(move || worker.preference_hold()))
+            .await
+    }
+
     // Only a local administrator can stage an archive and approve a
     // particular preview. The normal retention playback veto still applies.
     pub(in crate::runtime) async fn archive_tick(self: &Arc<Self>) -> Result<()> {
-        let (dir, bin) = {
+        let (dir, bin, ffmpeg) = {
             let cfg = self.config.read().await;
             (
                 cfg.general.data_dir.join("archive-review"),
                 cfg.media.ffprobe_bin.clone(),
+                cfg.mediaserver.ffmpeg_bin.clone(),
             )
         };
         if !dir.join("request.json").try_exists()? {
@@ -48,7 +68,7 @@ impl MonarrRuntime {
                 })
         });
         self.guardian
-            .review_archive(&dir, Path::new(&bin), stop)
+            .review_archive(&dir, (Path::new(&bin), Path::new(&ffmpeg)), stop)
             .await
     }
 

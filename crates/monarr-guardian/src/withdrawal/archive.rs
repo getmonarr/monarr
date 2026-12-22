@@ -6,7 +6,10 @@ use monarr_db::{MediaFileEntry, MediaRevision};
 use monarr_storage::FileIdentity;
 use serde_json::Value;
 use std::{collections::HashSet, fs, time::Instant};
+mod discovery;
 mod evidence;
+mod order;
+mod pack;
 mod tracker;
 use evidence::Archive;
 
@@ -28,6 +31,10 @@ struct Request {
 struct Slot {
     original: String,
     replacement: String,
+    #[serde(default)]
+    snapshot: bool,
+    #[serde(default)]
+    content_replacement: Option<String>,
 }
 struct Candidate {
     slot: Slot,
@@ -35,6 +42,8 @@ struct Candidate {
     source: MediaFileEntry,
     identity: FileIdentity,
     kept: MediaFileEntry,
+    story: Option<order::Story>,
+    revisions: (MediaRevision, MediaRevision),
     digest: String,
 }
 struct Plan {
@@ -111,17 +120,6 @@ fn request(dir: &Path) -> Result<Request> {
     Ok(r)
 }
 
-fn matching_slot(file: &MediaFileEntry, slot: &monarr_metainfo::metainfo::MetainfoFile) -> bool {
-    file.source_info_hash.is_none()
-        && file.size_bytes > 0
-        && file.size_bytes == slot.length
-        && file.ino != 0
-        && file.dev != 0
-        && !slot.is_padding
-        && file.path.file_name().is_some()
-        && file.path.file_name() == slot.relative_path.file_name()
-}
-
 fn permitted(dir: &Path, digest: &str) -> bool {
     read(dir, "approve", 128).is_ok_and(|v| v == digest.as_bytes())
 }
@@ -131,83 +129,25 @@ impl GuardianEngine {
         self.db.get_kv(STATUS).await
     }
 
-    async fn verify_pack(
-        &self,
-        r: &Request,
-        archive: &Archive,
-        reader: &Reader,
-    ) -> Result<Vec<(MediaFileEntry, MediaRevision)>> {
-        let meta = &archive.meta;
-        require(
-            meta.info_hash_v1_hex == r.hash && meta.files.len() == r.files.len(),
-            "manifest",
-        )?;
-        let mut entries = Vec::new();
-        let mut seen = HashSet::new();
-        for (s, slot) in r.files.iter().zip(&meta.files) {
-            require(!reader(), "reader")?;
-            let file = self
-                .db
-                .get_media_file(&s.original)
-                .await?
-                .ok_or_else(held)?;
-            require(
-                matching_slot(&file, slot)
-                    && seen.insert((file.dev, file.ino))
-                    && StorageEngine::inspect_file(&file.path)?.nlink == 1
-                    && file.path.canonicalize()? == file.path,
-                "pack slot",
-            )?;
-            StorageEngine::new(self.db.clone())
-                .ensure_public_paths(&[&file.path])
-                .await?;
-            let rev = self
-                .db
-                .verified_media_file_revision(&file.id)
-                .await?
-                .ok_or_else(held)?;
-            require(
-                rev.0.path == file.path && rev.0.catalog_item_id == file.catalog_item_id,
-                "pack owner",
-            )?;
-            rev.1.check_current(&file)?;
-            entries.push((file, rev.1));
-        }
-        require(
-            entries
-                .iter()
-                .all(|(f, _)| f.catalog_item_id == entries[0].0.catalog_item_id),
-            "multiple owners",
-        )?;
-        let paths: Vec<_> = entries.iter().map(|(f, _)| f.path.clone()).collect();
-        let meta = meta.clone();
-        let (verified, total) =
-            tokio::task::spawn_blocking(move || meta.verify_pieces_against_paths(&paths))
-                .await
-                .map_err(|_| held())??;
-        require(
-            verified > 0 && verified == total && total == archive.meta.pieces_v1.len(),
-            "incomplete pack",
-        )?;
-        for (file, proof) in &entries {
-            proof.check_current(file)?;
-        }
-        Ok(entries)
-    }
-
     async fn plan(
         &self,
+        dir: &Path,
         r: &Request,
         archive: &Archive,
         policy: &StoragePolicy,
-        bin: &Path,
+        tools: (&Path, &Path),
         reader: &Reader,
     ) -> Result<Plan> {
-        let entries = self.verify_pack(r, archive, reader).await?;
-        let prefs = self
-            .db
-            .verified_episode_preferences(Some(entries[0].0.catalog_item_id.clone()))
-            .await?;
+        let entries = self.verify_pack(dir, r, archive, reader).await?;
+        let item = entries
+            .iter()
+            .flatten()
+            .next()
+            .ok_or_else(held)?
+            .0
+            .catalog_item_id
+            .clone();
+        let prefs = self.db.verified_episode_preferences(Some(item)).await?;
         let mut candidates = Vec::new();
         let mut evidence = vec![json!([
             r,
@@ -217,7 +157,15 @@ impl GuardianEngine {
             archive.downloaded,
             archive.category
         ])];
-        for ((source, rev), s) in entries.into_iter().zip(&r.files) {
+        for (entry, s) in entries.into_iter().zip(&r.files) {
+            let Some((source, rev)) = entry else {
+                require(
+                    s.snapshot && s.content_replacement.is_none(),
+                    "invalid snapshot slot",
+                )?;
+                continue;
+            };
+
             require(!reader(), "reader")?;
             evidence.push(json!([
                 source.id,
@@ -227,32 +175,58 @@ impl GuardianEngine {
                 source.size_bytes,
                 rev.sha256()
             ]));
-            let Some(pair) = local::archive_pair(&self.db, &s.original, &s.replacement).await?
-            else {
-                continue;
+            let (pair, identity) = if s.snapshot {
+                require(s.content_replacement.is_some(), "incomplete prior story")?;
+                let pair = local::retired_story(&self.db, &s.original, &s.replacement)
+                    .await?
+                    .ok_or_else(held)?;
+                require(
+                    pair.kept.canonicalize()? == pair.kept && pair.original_digest == rev.sha256(),
+                    "changed prior story",
+                )?;
+                StorageEngine::new(self.db.clone())
+                    .ensure_public_paths(&[&pair.kept])
+                    .await?;
+                (pair, StorageEngine::inspect_file(&source.path)?)
+            } else {
+                let Some(pair) = local::archive_pair(
+                    &self.db,
+                    &s.original,
+                    &s.replacement,
+                    s.content_replacement.is_some(),
+                )
+                .await?
+                else {
+                    continue;
+                };
+                let Some(identity) = pair.inspect() else {
+                    continue;
+                };
+                if !prefs.values().any(|v| v == &s.replacement)
+                    || pair.original != source.path
+                    || pair.original_digest != rev.sha256()
+                {
+                    continue;
+                }
+                self.transfers
+                    .verify_archived_payload(&r.hash, &identity, &source.path, &source.path)
+                    .await?;
+                (pair, identity)
             };
-            let Some(identity) = pair.inspect() else {
-                continue;
-            };
-            if !prefs.values().any(|v| v == &s.replacement)
-                || pair.original != source.path
-                || pair.original_digest != rev.sha256()
-            {
-                continue;
-            }
             let Some((kept, proof)) = self.db.verified_media_file_revision(&s.replacement).await?
             else {
                 continue;
             };
             if kept.path != pair.kept
                 || kept.catalog_item_id != pair.item
-                || !crate::withdrawal_proof::streams_match(
-                    bin,
-                    &source.path,
-                    &kept.path,
-                    policy.target_resolution,
-                )
-                .await
+                || (s.content_replacement.is_none()
+                    && !crate::withdrawal_proof::streams_match(
+                        tools.0,
+                        &source.path,
+                        &kept.path,
+                        policy.target_resolution,
+                    )
+                    .await)
             {
                 continue;
             }
@@ -261,19 +235,26 @@ impl GuardianEngine {
             self.db
                 .ensure_catalog_acquisition_allowed(&pair.item)
                 .await?;
-            self.transfers
-                .verify_archived_payload(&r.hash, &identity, &source.path, &source.path)
-                .await?;
             evidence.push(json!([s, pair.revision, identity, proof.sha256()]));
             candidates.push(Candidate {
                 slot: s.clone(),
+                story: None,
                 pair,
                 source,
                 identity,
                 kept,
                 digest: proof.sha256(),
+                revisions: (rev, proof),
             });
         }
+        order::verify(&mut candidates, r, policy, tools, reader, &mut evidence).await?;
+        for c in &candidates {
+            c.revisions.0.check_current(&c.source)?;
+            c.revisions.1.check_current(&c.kept)?;
+        }
+        // Snapshot inputs participate only in verification, never in
+        // reported eligibility, approval counts or retirement.
+        candidates.retain(|c| !c.slot.snapshot);
         require(!candidates.is_empty(), "no eligible originals")?;
         Ok(Plan {
             digest: compute_policy_digest(&json!(evidence).to_string(), None),
@@ -306,7 +287,12 @@ fn permit_for(last: &Value, dir: &Path, r: &Request) -> Result<Option<String>> {
 }
 
 impl GuardianEngine {
-    pub async fn review_archive(&self, dir: &Path, bin: &Path, stop: Reader) -> Result<()> {
+    pub async fn review_archive(
+        &self,
+        dir: &Path,
+        tools: (&Path, &Path),
+        stop: Reader,
+    ) -> Result<()> {
         let r = request(dir)?;
         let last = self.archive_cleanup_report().await?.unwrap_or(Value::Null);
         if last["review_id"] == r.review_id
@@ -338,7 +324,9 @@ impl GuardianEngine {
             self.check_storage_authority(&gate, MediaKind::Tv, &policy)
                 .await?;
             report["step"] = json!("verify files and clients");
-            let plan = self.plan(&r, &archive, &policy, bin, &reader).await?;
+            let plan = self
+                .plan(dir, &r, &archive, &policy, tools, &reader)
+                .await?;
             require(
                 approval.as_ref().is_none_or(|d| *d == plan.digest),
                 "changed preview",
@@ -349,6 +337,16 @@ impl GuardianEngine {
                 .iter()
                 .map(|c| &c.slot.original)
                 .collect::<Vec<_>>());
+            report["content_matches"] = json!(plan
+                .candidates
+                .iter()
+                .filter_map(|c| c
+                    .story
+                    .as_ref()
+                    .map(|story| json!({"original":c.source.id,"kept":story.file.id})))
+                .collect::<Vec<_>>());
+            report["verified_snapshot_slots"] =
+                json!(r.files.iter().filter(|s| s.snapshot).count());
             report["eligible_bytes"] = json!(plan
                 .candidates
                 .iter()

@@ -446,6 +446,9 @@ impl MonarrRuntime {
             "local_cleanup_allowed":local_ready && verified_clients > 0 && !cfg.general.lock_runtime_mutations,
             "policy":policy,"off_target_count":off_target_count,"trackers":trackers,"seeds":inventory.all(),"warnings":warnings});
         report["files"] = Value::Array(files);
+        if let Some(search) = self.guardian.tracker_discovery_report().await? {
+            report["tracker_discovery"] = search;
+        }
         if let Some(review) = self.guardian.archive_cleanup_report().await? {
             report["archive_review"] = review;
         }

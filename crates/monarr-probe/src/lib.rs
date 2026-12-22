@@ -330,6 +330,80 @@ async fn bounded_read(
     Ok(bytes)
 }
 
+/// Hash the compressed packets of the first audio stream, without decoding,
+/// transcoding or including container metadata. The caller must independently
+/// check stream count, codec, file revision and the identity of the episode.
+pub async fn single_audio_sha256(ffmpeg_bin: &Path, path: &Path) -> Option<String> {
+    // Bind the verified descriptor as a seekable local file. Fail closed
+    // on platforms without that facility instead of reopening a mutable path.
+    if !cfg!(unix) {
+        return None;
+    }
+    let source = regular_file_nofollow(path).ok()??;
+    if source.metadata().ok()?.len() == 0 {
+        return None;
+    }
+    let mut child = sanitized_command(ffmpeg_bin)
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-xerror",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            "matroska",
+            "-i",
+            "/dev/fd/0",
+            "-map",
+            "0:a:0",
+            "-c:a",
+            "copy",
+            "-f",
+            "hash",
+            "-hash",
+            "SHA256",
+            "pipe:1",
+        ])
+        .stdin(Stdio::from(source))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let result = tokio::time::timeout(Duration::from_secs(90), async {
+        let stdout = child.stdout.take()?;
+        let stderr = child.stderr.take()?;
+        let (digest, errors) = tokio::try_join!(
+            bounded_read(stdout, "stdout", 80),
+            bounded_read(stderr, "stderr", 4096)
+        )
+        .ok()?;
+        let success = child.wait().await.ok()?.success();
+        Some((success, digest, errors))
+    })
+    .await;
+    let Ok(Some((success, bytes, errors))) = result else {
+        kill_and_reap(&mut child).await;
+        return None;
+    };
+    if !success || !errors.is_empty() {
+        return None;
+    }
+    // The hash muxer writes one line. An empty audio track must never
+    // establish equality between unrelated releases.
+    let line = std::str::from_utf8(&bytes).ok()?;
+    let line = line
+        .strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line);
+    let digest = line.strip_prefix("SHA256=")?.to_ascii_lowercase();
+    (digest.len() == 64
+        && digest.bytes().all(|b| b.is_ascii_hexdigit())
+        && digest != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        .then_some(digest)
+}
+
 /// Drain both pipes concurrently under a single deadline, using a cleared minimal child
 /// environment (`sanitized_command`), pre-spawn non-symlink regular-file verification
 /// (rejecting FIFOs/devices/symlinks immediately), `-format_whitelist` (excluding `hls`,
@@ -415,6 +489,46 @@ pub async fn ffprobe(bin: &Path, path: &Path, profile: Profile) -> Result<Output
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn single_audio_hash_requires_a_clean_nonempty_stream_on_bound_input() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("ffmpeg");
+        let media = dir.path().join("sample.mkv");
+        let link = dir.path().join("link.mkv");
+        std::fs::write(&media, b"fixture").unwrap();
+        symlink(&media, &link).unwrap();
+        let good = "A".repeat(64);
+        let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        for (line, finish, expected) in [
+            (
+                format!("SHA256={good}"),
+                "exit 0",
+                Some(good.to_ascii_lowercase()),
+            ),
+            (format!("SHA256={empty}"), "exit 0", None),
+            (format!("SHA256={good}"), "exit 1", None),
+            (format!("SHA256={good}"), "echo corrupt >&2", None),
+            (format!("SHA256={good}\nextra"), "exit 0", None),
+            (format!("SHA256={good}{good}"), "exit 0", None),
+            (format!("SHA256={}", "z".repeat(64)), "exit 0", None),
+        ] {
+            std::fs::write(&bin,format!(r#"#!/bin/sh
+[ "$(cat /dev/fd/0)" = fixture ] || exit 2
+case "$*" in
+    *"-protocol_whitelist file -f matroska -i /dev/fd/0 -map 0:a:0 -c:a copy -f hash -hash SHA256 pipe:1") ;;
+    *) exit 3 ;;
+esac
+echo '{line}'
+{finish}
+"#)).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(single_audio_sha256(&bin, &media).await, expected);
+            assert_eq!(single_audio_sha256(&bin, &link).await, None);
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]

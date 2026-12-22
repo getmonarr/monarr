@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-fn audio_languages(report: &Value, catalog: &str) -> Option<HashSet<Language>> {
+pub(super) fn audio_languages(report: &Value, catalog: &str) -> Option<HashSet<Language>> {
     let expected = local::languages(catalog)?;
     let tracks: Vec<_> = report["streams"]
         .as_array()?

@@ -33,6 +33,8 @@ fn reconcile(prior: &Value, next: &Value) -> bool {
             .as_str()
             .is_some_and(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
         && prior["digest"] != next["digest"]
+        && prior["content_replacement"] == next["content_replacement"]
+        && prior["content_sha256"] == next["content_sha256"]
         && [
             "old",
             "replacement",
@@ -81,8 +83,16 @@ impl GuardianEngine {
             kept: b,
             identity,
             digest: kept_digest,
+            story,
+            slot,
             ..
         } = c;
+        require(
+            !slot.snapshot
+                && a.path == p.original
+                && story.as_ref().map(|s| &s.file.id) == slot.content_replacement.as_ref(),
+            "story changed",
+        )?;
         let hash = &archive.meta.info_hash_v1_hex;
         let token = compute_policy_digest(
             &json!([hash, a.id, b.id, p.original_digest]).to_string(),
@@ -125,7 +135,10 @@ impl GuardianEngine {
             .verify_archived_payload(hash, &identity, &a.path, &a.path)
             .await?;
         require(
-            local::archive_pair(&self.db, &a.id, &b.id).await?.as_ref() == Some(&p)
+            local::archive_pair(&self.db, &a.id, &b.id, story.is_some())
+                .await?
+                .as_ref()
+                == Some(&p)
                 && p.inspect().as_ref() == Some(&identity),
             "changed pair",
         )?;
@@ -135,6 +148,14 @@ impl GuardianEngine {
         let mut receipt = json!({"state":"pending","digest":digest,"old":a.id,"replacement":b.id,
             "original":a.path,"destination":dest,"identity":identity,"at":Utc::now(),"hash":hash,
             "verified_pieces":archive.meta.pieces_v1.len(),"seed_secs":archive.seed_secs});
+        let story = if let Some(story) = story {
+            receipt["content_replacement"] = json!(story.file.id);
+            receipt["content_sha256"] = json!(story.digest);
+            let revision = story.recheck(&self.db).await?;
+            Some((story, revision))
+        } else {
+            None
+        };
         if let Some(prior) = self.db.get_kv(&key).await? {
             require(
                 reconcile(&prior, &receipt),
@@ -182,9 +203,15 @@ impl GuardianEngine {
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(db_error)?;
                 require(
-                    local::archive_unchanged(&tx, &a.id, &b.id, &p)?,
+                    local::archive_unchanged(&tx, &a.id, &b.id, &p, story.is_some())?,
                     "changed owner",
                 )?;
+                if let Some((s, _)) = &story {
+                    require(
+                        local::story_unchanged(&tx, &s.original, &s.file.id, &s.pair)?,
+                        "changed story owner",
+                    )?;
+                }
                 require(
                     tx.execute(
                         "UPDATE media_files SET superseded=1 WHERE id=?1 AND superseded=0",
@@ -211,6 +238,13 @@ impl GuardianEngine {
                                 && Instant::now() < until,
                             "commit guard",
                         )?;
+                        if let Some((s, revision)) = &story {
+                            require(
+                                s.file.path.canonicalize()? == s.file.path,
+                                "story path changed",
+                            )?;
+                            revision.check_current(&s.file)?;
+                        }
                         rb.check_current(&b)?;
                         ra.check_current(&a)
                     },
