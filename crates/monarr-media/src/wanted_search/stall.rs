@@ -7,6 +7,7 @@ use monarr_core::{
     TransferBinding, TransferInfo, TransferState,
 };
 use monarr_scoring::parse_episode_title;
+use std::time::Duration;
 
 pub(crate) const MARKER: &str = "cleanuperr_recovery_v1";
 
@@ -25,11 +26,13 @@ pub(crate) struct Recovery<'a> {
     check: &'a dyn StallRecheck,
     storage_resolution: Option<StorageResolution>,
     target: &'a Target,
+    claim: &'a (String, String),
 }
 
 #[derive(PartialEq, Eq)]
 struct Target {
     season: i32,
+    episode: Option<i32>,
     ids: Vec<String>,
     max_bytes: u64,
 }
@@ -68,7 +71,7 @@ impl Target {
             && if self.ids.len() > 1 {
                 parsed.full_season && parsed.episode_numbers.is_empty()
             } else {
-                !parsed.full_season && parsed.episode_numbers.len() == 1
+                !parsed.full_season && parsed.episode_numbers.as_slice() == self.episode.as_slice()
             }
     }
 }
@@ -113,6 +116,10 @@ fn changed() -> MonarrError {
 }
 
 impl Recovery<'_> {
+    pub(crate) async fn release_deferred_fetch(&self, mgr: &MediaManager) {
+        mgr.release_wanted_target_cooldown(self.claim).await;
+    }
+
     pub(crate) async fn record_fetch(
         &self,
         mgr: &MediaManager,
@@ -204,6 +211,28 @@ impl Recovery<'_> {
 }
 
 impl MediaManager {
+    // Do not hold a daily claim during a refill. A restart or cancellation
+    // while waiting must leave the scope eligible for the next pass.
+    pub(crate) async fn wait_recovery_budget(&self) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+        while let Some(wait) = self.indexers.tv_backlog_ready_in().await {
+            if wait.is_zero() {
+                break;
+            }
+            if self.is_stream_deferred()
+                || wait > deadline.saturating_duration_since(tokio::time::Instant::now())
+            {
+                return false;
+            }
+            tracing::info!(
+                wait_ms = wait.as_millis() as u64,
+                "Cleanuperr waiting for TV search capacity"
+            );
+            tokio::time::sleep(wait).await;
+        }
+        !self.is_stream_deferred()
+    }
+
     /// One pack lookup followed by at most one episode lookup. Each scope has
     /// its own persistent daily claim, so misses rotate to the next episode.
     pub async fn recover_stalled_tv(
@@ -270,12 +299,46 @@ impl MediaManager {
             .await?;
         if targets.is_empty() {
             tracing::info!(job_id = %source.id, "Cleanuperr found no eligible episodes under the current profile, library and reservations");
+            return Ok(false);
         }
+        let turn = if self.indexers.tv_backlog_ready_in().await.is_some() {
+            Some(self.tv_hunt_turn.lock().await)
+        } else {
+            None
+        };
         for target in targets {
             let scope = WantedTarget {
                 catalog_item_id: format!("cleanuperr.{}", source.id),
                 node_id: target.request().node_id,
             };
+            if turn.is_some() {
+                // Skip cooled scopes without holding the regular backlog
+                // through a refill. The atomic claim below is authoritative.
+                let key = Self::wanted_cooldown_kv_key(MediaKind::Tv, true, &scope);
+                let cutoff = (Utc::now() - ChronoDuration::hours(24)).to_rfc3339();
+                let cooling: bool = self
+                    .db
+                    .with_conn(move |conn| {
+                        conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM kv_settings
+                         WHERE key=?1 AND updated_at>?2)",
+                            params![key, cutoff],
+                            |row| row.get(0),
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))
+                    })
+                    .await?;
+                if cooling {
+                    continue;
+                }
+                if !self.wait_recovery_budget().await || !check.still_stalled(live).await? {
+                    tracing::info!(job_id = %source.id, "Cleanuperr deferred TV recovery before search");
+                    return Ok(false);
+                }
+            }
+            if self.is_stream_deferred() || guard.cfg_generation != *self.cfg_watch.borrow() {
+                return Ok(false);
+            }
             let Some(claim) = self
                 .begin_wanted_target_cooldown(MediaKind::Tv, true, &scope)
                 .await?
@@ -304,6 +367,7 @@ impl MediaManager {
                 report.results.is_empty(),
             ) {
                 self.release_wanted_target_cooldown(&claim).await;
+                tracing::info!(job_id = %source.id, episodes = target.ids.len(), "Cleanuperr deferred search at the indexer gate");
                 return Ok(false);
             }
             let mut pick = None;
@@ -316,7 +380,20 @@ impl MediaManager {
                     break;
                 }
             }
+            let mut packs = 0;
+            let mut singles = 0;
+            for row in &report.results {
+                if row.quality.quality.resolution_px() == 720 {
+                    let parsed = parse_episode_title(&row.candidate.title);
+                    if parsed.full_season {
+                        packs += 1;
+                    } else if parsed.episode_numbers.len() == 1 {
+                        singles += 1;
+                    }
+                }
+            }
             tracing::info!(job_id = %source.id, episodes = target.ids.len(),
+                season = target.season, episode = target.episode, packs_720p = packs, singles_720p = singles,
                 results = report.results.len(), selected = pick.is_some(),
                 "Cleanuperr searched for a 720p alternate");
             let Some(candidate) = pick else {
@@ -342,6 +419,7 @@ impl MediaManager {
                 return Err(changed());
             };
             let context = Recovery {
+                claim: &claim,
                 source,
                 live,
                 originals,
@@ -563,6 +641,7 @@ impl MediaManager {
             };
             singles.push(Target {
                 season,
+                episode: ep.secondary_index,
                 ids: vec![ep.id.clone()],
                 max_bytes,
             });
@@ -580,6 +659,7 @@ impl MediaManager {
                 0,
                 Target {
                     season,
+                    episode: None,
                     ids,
                     max_bytes,
                 },

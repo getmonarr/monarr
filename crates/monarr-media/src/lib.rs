@@ -291,6 +291,10 @@ pub struct MediaManager {
     dated_tv_scan: Arc<tokio::sync::Mutex<Option<dated_tv::Scan>>>,
     #[cfg(feature = "tv")]
     paired_tv_scan: Arc<tokio::sync::Mutex<Option<Instant>>>,
+    // Periodic backlog and recovery share BTN's next refill. Interactive
+    // requests never wait on this lock and each send still uses the gate.
+    #[cfg(feature = "tv")]
+    tv_hunt_turn: Arc<tokio::sync::Mutex<()>>,
     shared_runtime: Arc<tokio::sync::Mutex<MediaSharedRuntime>>,
     // Serialize completion, blocklist and recovery writes across event and polling paths.
     completion_lock: Arc<tokio::sync::Mutex<()>>,
@@ -447,6 +451,8 @@ impl MediaManager {
             dated_tv_scan: Default::default(),
             #[cfg(feature = "tv")]
             paired_tv_scan: Default::default(),
+            #[cfg(feature = "tv")]
+            tv_hunt_turn: Default::default(),
             shared_runtime: Arc::new(tokio::sync::Mutex::new(MediaSharedRuntime::default())),
             completion_lock: Arc::new(tokio::sync::Mutex::new(())),
             transfer_visibility: Arc::new(tokio::sync::RwLock::new(())),
@@ -1509,7 +1515,16 @@ impl MediaManager {
                     extra_headers: &[],
                     timeout_override: None,
                 })
-                .await?;
+                .await;
+            #[cfg(feature = "tv")]
+            if let (Some(ctx), Err(error)) = (recovery, &payload) {
+                if Self::tv_hunt_download_deferred(error) {
+                    // Only the indexer has been contacted. Never release a
+                    // claim on ambiguous client submission or after a fetch.
+                    ctx.release_deferred_fetch(self).await;
+                }
+            }
+            let payload = payload?;
             #[cfg(feature = "tv")]
             if let Some(ctx) = recovery {
                 ctx.record_fetch(self, candidate).await?;

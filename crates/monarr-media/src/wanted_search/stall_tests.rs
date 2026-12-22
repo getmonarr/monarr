@@ -1,6 +1,8 @@
 use super::repair_tests::seed_tv_show_and_episodes;
 use super::*;
+use axum::{http::StatusCode, response::IntoResponse};
 use monarr_core::{TransferBinding, TransferBindingState, TransferFile, TransferSource};
+use std::sync::atomic::AtomicBool;
 
 const ORIGINAL: &str = "Show.Alpha.S01.720p.WEB-DL-ORIG";
 const PACK: &str = "Show.Alpha.S01.720p.WEB-DL-NEW";
@@ -58,6 +60,7 @@ fn metainfo(title: &str, announce: &str) -> Vec<u8> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scenario {
     Pack,
+    Throttled,
     Episodes,
     Profile,
     Resumed,
@@ -148,12 +151,19 @@ async fn exercise_recovery(scenario: Scenario) -> Result<()> {
                 <torznab:attr name="seeders" value="{seeders}" /></item>"#
         ));
         let downloads = downloaded.clone();
+        let refuse_once = Arc::new(AtomicBool::new(
+            scenario == Scenario::Throttled && title == PACK,
+        ));
         routes = routes.route(
             &format!("/{hash}.torrent"),
             get(move || {
+                if refuse_once.swap(false, Ordering::SeqCst) {
+                    return std::future::ready(
+                        (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "30")]).into_response(),
+                    );
+                }
                 downloads.lock().unwrap().push(title);
-                let bytes = bytes.clone();
-                async move { bytes }
+                std::future::ready(bytes.clone().into_response())
             }),
         );
     }
@@ -167,7 +177,7 @@ async fn exercise_recovery(scenario: Scenario) -> Result<()> {
     let tv = dir.path().join("tv");
     let save_path = dir.path().join("downloads");
     std::fs::create_dir_all(&save_path)?;
-    let (mgr, db, backend) = setup_manager(
+    let (mut mgr, db, backend) = setup_manager(
         MediaConfig {
             tv_root: tv.clone(),
             tv_automation_enabled: true,
@@ -401,6 +411,37 @@ async fn exercise_recovery(scenario: Scenario) -> Result<()> {
         db.set_kv(STORAGE_POLICY_KEY, &json!({"enabled":true}))
             .await?;
     }
+    if scenario == Scenario::Throttled {
+        let clock = Arc::new(monarr_indexers::ControllableIndexerClock::new(Utc::now()));
+        mgr.indexers = IndexerHub::from_configs_with_clock(
+            &[IndexerConfig {
+                id: "mock-torznab".into(),
+                name: "Mock Torznab".into(),
+                kind: IndexerKind::Torznab,
+                url: format!("{origin}/api"),
+                enabled: true,
+                categories: vec![5000],
+                hunt_enabled: true,
+                ..Default::default()
+            }],
+            db.clone(),
+            mgr.events.clone(),
+            clock.clone(),
+        )?;
+        let denied = mgr.recover_stalled_tv(&transfer, &eligible, &stalled).await;
+        assert!(matches!(
+            denied,
+            Err(MonarrError::RateLimited {
+                retry_after_ms: 30_000
+            })
+        ));
+        assert!(downloaded.lock().unwrap().is_empty());
+        assert_eq!(backend.dispatched.load(Ordering::SeqCst), 0);
+        assert_eq!(db.list_transfer_bindings_for_item("alpha").await?.len(), 1);
+        // Let the real indexer breaker expire. The daily recovery cooldown
+        // must not force episode fallback after a refused pack request.
+        clock.advance_secs(31);
+    }
     let first = mgr.recover_stalled_tv(&transfer, &eligible, &stalled).await;
     if scenario == Scenario::Resumed {
         assert!(stalled.calls.load(Ordering::SeqCst) > 0);
@@ -521,6 +562,11 @@ async fn exercise_recovery(scenario: Scenario) -> Result<()> {
 #[tokio::test]
 async fn stall_recovery_prefers_seeded_720p_pack_over_busy_singles() -> Result<()> {
     exercise_recovery(Scenario::Pack).await
+}
+
+#[tokio::test]
+async fn stall_recovery_retries_the_same_pack_after_payload_throttle() -> Result<()> {
+    exercise_recovery(Scenario::Throttled).await
 }
 
 #[tokio::test]

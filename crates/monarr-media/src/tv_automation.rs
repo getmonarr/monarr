@@ -11904,6 +11904,16 @@ impl MediaManager {
         if let Some(wait) = ready.filter(|wait| !wait.is_zero()) {
             return wait.clamp(Duration::from_secs(1), NORMAL);
         }
+        // A stalled transfer may already be waiting for this same refill.
+        // Leave its turn intact, then recompute readiness on the next cycle.
+        let _turn = if ready.is_some() {
+            let Ok(turn) = self.tv_hunt_turn.try_lock() else {
+                return MIN_SCAN;
+            };
+            Some(turn)
+        } else {
+            None
+        };
         let batch = if ready.is_some() { 1 } else { 3 };
         match self.run_tv_backlog_hunt(batch, None).await {
             Ok(report) => {
@@ -11944,7 +11954,7 @@ impl MediaManager {
         Ok(report)
     }
 
-    fn tv_hunt_download_deferred(error: &MonarrError) -> bool {
+    pub(crate) fn tv_hunt_download_deferred(error: &MonarrError) -> bool {
         // Only an indexer throttle before submission is safe to defer here.
         // A policy refusal or an ambiguous client response keeps the cooldown.
         match error {
@@ -17306,6 +17316,14 @@ mod tests {
         }
         mgr.sync_tv_episodes_from_tvmaze_array(&item, &episodes)
             .await?;
+        // Even with two available tokens, a scheduled backlog scan must
+        // yield to recovery across manager clones. No provider call or claim.
+        let recovery = mgr.clone();
+        let turn = recovery.tv_hunt_turn.lock().await;
+        assert_eq!(mgr.tv_backlog_cycle().await.as_secs(), 30);
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(db.get_kv("tv.hunt.false.series:s02").await?.is_none());
+        drop(turn);
         // S03 has a future episode. S02 is the newest wholly missing pack.
         // A clean miss spends the lookup and the title fallback, then stops.
         let wait = mgr.tv_backlog_cycle().await;
@@ -17318,7 +17336,17 @@ mod tests {
         assert_eq!(mgr.tv_backlog_cycle().await.as_secs(), 30);
         assert!(db.get_kv("tv.hunt.false.series:s01").await?.is_none());
         assert_eq!(seen.lock().unwrap().len(), 2);
+        // Pending recovery waits for both tokens. Local readiness checks
+        // spend neither request and can be cancelled without a claim.
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(25),
+            recovery.wait_recovery_budget()
+        )
+        .await
+        .is_err());
         clock.advance_secs(30);
+        assert!(recovery.wait_recovery_budget().await);
+        assert_eq!(seen.lock().unwrap().len(), 2);
         mgr.tv_backlog_cycle().await;
         assert_eq!(seen.lock().unwrap()[2]["name"], "Season 1");
         assert!(db.get_kv("tv.hunt.false.series:s01").await?.is_some());
