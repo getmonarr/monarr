@@ -166,6 +166,13 @@ pub(super) fn required_audio<'a>(
 /// must end in an audio-only stream or a muxed stream. An arbitrary
 /// custom expression could bind the language filter to the wrong track.
 pub(super) fn require_audio(args: &mut Vec<String>, code: &str) -> Result<()> {
+    select_audio(args, code, false)
+}
+
+/// Some legacy uploads expose exactly the wrong language tag. The normal
+/// selector always wins. Staging another rendition is only useful if speech
+/// will be verified independently before the file can enter the library.
+pub(super) fn select_audio(args: &mut Vec<String>, code: &str, verify_speech: bool) -> Result<()> {
     let unsupported = || {
         MonarrError::Policy(
             "Language selection requires a supported video and audio format selector.".into(),
@@ -194,6 +201,9 @@ pub(super) fn require_audio(args: &mut Vec<String>, code: &str) -> Result<()> {
         }
         choices.push(format!("{branch}[language={code}-orig]"));
     }
+    if verify_speech && code == "ru" {
+        choices.push(selector.clone());
+    }
     args[index] = choices.join("/");
     // Have yt-dlp carry the selected format metadata into the output.
     // Do not force a language tag onto bytes of unknown origin.
@@ -201,7 +211,7 @@ pub(super) fn require_audio(args: &mut Vec<String>, code: &str) -> Result<()> {
     Ok(())
 }
 
-fn matching_audio_only(probe: &Value, code: &str) -> bool {
+pub(super) fn matching_audio_only(probe: &Value, code: &str) -> bool {
     let Some(streams) = probe["streams"].as_array() else {
         return false;
     };
@@ -331,6 +341,7 @@ impl YouTubeEngine {
             || ep.domain_meta["absolute_episode_number"]
                 != node.domain_meta["absolute_episode_number"]
             || ep.domain_meta["runtime"] != node.domain_meta["runtime"]
+            || ep.domain_meta["edition_upload"] != node.domain_meta["edition_upload"]
             || !ep.domain_meta["dated_tv_file_id"].is_null()
             || !ep.domain_meta["episode_file_id"].is_null()
             || ep.parent_node_id.as_ref().is_some_and(|id| {

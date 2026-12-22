@@ -15,6 +15,7 @@ mod publication;
 #[cfg(test)]
 mod recovery_tests;
 mod sidecar_publication;
+mod spoken;
 mod wanted;
 use crate::domains::feeds::{poll_inventory, FeedsDomain, YouTubeAtomEntry};
 use crate::domains::{youtube_native_extractor, youtube_native_muxer, youtube_qr};
@@ -4076,6 +4077,14 @@ impl YouTubeEngine {
                     None => wanted::MonitoredSource::Manual { channel_id: owner },
                 });
                 let audio = wanted::required_audio(&item, source.as_ref())?;
+                let verify_speech = audio == Some("ru")
+                    && require_monitoring
+                    && matches!(source.as_ref(), Some(wanted::MonitoredSource::Manual{channel_id})
+                    if target_node.as_ref().is_some_and(|n| {
+                        let r=&n.domain_meta["edition_upload"];
+                        r["video_id"] == video_id && r["channel_id"].as_str()==Some(channel_id.as_str())
+                            && r["title"]==n.title && r["duration"].as_u64().is_some_and(|s|(300..=1800).contains(&s))
+                    }));
                 if require_monitoring {
                     if native_available {
                         check_local().await?;
@@ -4209,7 +4218,11 @@ impl YouTubeEngine {
                                 )?;
                                 args.insert(0, "--ignore-config".into());
                                 if let Some(code) = audio {
-                                    wanted::require_audio(&mut args, code)?;
+                                    if verify_speech {
+                                        wanted::select_audio(&mut args, code, true)?;
+                                    } else {
+                                        wanted::require_audio(&mut args, code)?;
+                                    }
                                 }
                                 if let Some(pin) = &source {
                                     pin.recheck(self, &item).await?;
@@ -4230,7 +4243,7 @@ impl YouTubeEngine {
                                 let result = loop {
                                     tokio::select! {
                                         result=&mut download => break result,
-                                        _=tokio::time::sleep(Duration::from_secs(5)), if expected.is_some() => {
+                                        _=tokio::time::sleep(Duration::from_secs(5)), if expected.is_some() || verify_speech => {
                                             if let Err(err)=check_local().await {
                                                 transfer.cancel();
                                                 let _ = download.await;
@@ -4314,6 +4327,24 @@ impl YouTubeEngine {
                         )));
                     }
                 };
+                if verify_speech {
+                    let verification =
+                        spoken::verify_russian(Path::new(&cfg.ffmpeg_bin), &produced_file);
+                    tokio::pin!(verification);
+                    let verified = loop {
+                        tokio::select! {
+                            result=&mut verification=>break result,
+                            _=cancel.cancelled()=>break Err(MonarrError::Policy("Speech check cancelled.".into())),
+                            _=tokio::time::sleep(Duration::from_secs(5))=>{
+                                if let Err(e)=check_local().await {break Err(e)}
+                            }
+                        }
+                    };
+                    if let Err(e) = verified {
+                        let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+                        return Err(e);
+                    }
+                }
                 (produced_file, printed_meta, None, source)
             }
             publication::Recovery::Pending {

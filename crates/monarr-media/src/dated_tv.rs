@@ -193,6 +193,28 @@ fn words(text: &str) -> String {
 
 // Require the date in the actual channel naming scheme, including the optional ordinal,
 // source video ID and year directory. An ordinary SxxExx cannot enter this path.
+fn archive_video(path: &Path) -> Option<&str> {
+    let (_, id) = path
+        .file_stem()?
+        .to_str()?
+        .strip_suffix(']')?
+        .rsplit_once(" [")?;
+    (id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)))
+    .then_some(id)
+}
+
+fn reviewed_video(n: &CatalogNode) -> Option<&str> {
+    let r = &n.domain_meta["edition_upload"];
+    (r["season"].as_i64() == Some(i64::from(n.index_number?))
+        && r["episode"].as_i64() == Some(i64::from(n.secondary_index?))
+        && r["title"] == n.title)
+        .then_some(())?;
+    r["video_id"].as_str()
+}
+
 fn dated_title(
     path: &Path,
     owner: &CatalogItem,
@@ -861,10 +883,16 @@ impl MediaManager {
         let mut archives = HashMap::<String, Vec<_>>::new();
         let mut numbers = HashMap::<String, HashSet<_>>::new();
         let russian = russian_archive(item);
+        let mut local_ids = HashSet::new();
         for f in files {
             let Some(owner) = owners.get(&f.catalog_item_id) else {
                 continue;
             };
+            if russian && owner.id == item.id {
+                if let Some(id) = archive_video(&f.path) {
+                    local_ids.insert(id.to_owned());
+                }
+            }
             if let Some((date, title)) = dated_title(&f.path, owner, &locations) {
                 if title.len() >= 60 {
                     archives
@@ -905,6 +933,7 @@ impl MediaManager {
                     }
                 }
                 let mut covered = n.status == NodeStatus::Available
+                    || (russian && reviewed_video(n).is_some_and(|id| local_ids.contains(id)))
                     || marker(n).is_some()
                     || !n.domain_meta["episode_file_id"].is_null()
                     || held.contains(&n.id)
@@ -999,13 +1028,25 @@ impl MediaManager {
         node_id: &str,
     ) -> Result<bool> {
         Ok(self
-            .scan_dated_tv_files(Some((item_id, node_id)))
+            .scan_dated_tv_files(Some((item_id, Some(node_id))))
+            .await?
+            .is_some())
+    }
+
+    /// One bounded pass over one linked archive. Never touch siblings or
+    /// advance the cursor of the normal library-wide scan.
+    pub async fn reconcile_youtube_edition(&self, item_id: &str) -> Result<bool> {
+        Ok(self
+            .scan_dated_tv_files(Some((item_id, None)))
             .await?
             .is_some())
     }
 
     // None means the requested pass was not admitted or could not finish.
-    async fn scan_dated_tv_files(&self, scope: Option<(&str, &str)>) -> Result<Option<usize>> {
+    async fn scan_dated_tv_files(
+        &self,
+        scope: Option<(&str, Option<&str>)>,
+    ) -> Result<Option<usize>> {
         let guard = self.automation_guard(MediaKind::Tv);
         let cfg = self.media_cfg();
         if !cfg.tv_automation_enabled
@@ -1202,7 +1243,16 @@ impl MediaManager {
                 .or_default()
                 .push((fid, source, title, path, pair));
         }
+        let mut reviewed = HashMap::new();
         for candidate in by_date.values().flatten().filter(|v| v.4.is_none()) {
+            if russian_archive(candidate.1) {
+                if let Some(id) = archive_video(Path::new(&candidate.3)) {
+                    reviewed
+                        .entry((&candidate.1.id, id))
+                        .and_modify(|v| *v = None)
+                        .or_insert(Some(candidate));
+                }
+            }
             archives
                 .entry(words(&candidate.2))
                 .or_default()
@@ -1221,7 +1271,7 @@ impl MediaManager {
                 continue;
             };
             let nodes = self.db.list_catalog_nodes(&target).await?;
-            if let Some((id, requested)) = scope {
+            if let Some((id, Some(requested))) = scope {
                 if !nodes.iter().any(|n| {
                     n.id == requested
                         && n.catalog_item_id == id
@@ -1257,7 +1307,20 @@ impl MediaManager {
                 {
                     continue;
                 }
-                let (no_direct_match, mut matched) = {
+                // The same publisher can release a localized upload years after
+                // broadcast. Require its exact reviewed ID in this root. Keep the
+                // usual conflict, revision and transactional admission checks.
+                let review = russian_archive(item)
+                    .then(|| reviewed_video(&node))
+                    .flatten();
+                let (no_direct_match, mut matched) = if let Some(id) = review {
+                    let file = reviewed
+                        .get(&(&item.id, id))
+                        .copied()
+                        .flatten()
+                        .filter(|_| node.air_or_release_at.is_some_and(|d| d <= now));
+                    (false, file)
+                } else {
                     let mut matches = node
                         .air_or_release_at
                         .filter(|d| *d <= now)
@@ -1347,7 +1410,7 @@ impl MediaManager {
                 }
                 // Keep all same-series comparisons above to detect a file claimed
                 // by competing episodes. Only prove and publish the selected one.
-                if let Some((_, requested)) = scope {
+                if let Some((_, Some(requested))) = scope {
                     if node.id != requested {
                         continue;
                     }
@@ -1500,6 +1563,9 @@ impl MediaManager {
                     .is_some_and(|ids| ids.contains(&item.id))
             });
             changed += self.publish_dated_match(node, proof, alternate).await?;
+        }
+        if let Some((_, None)) = scope {
+            return Ok((!pending).then_some(changed));
         }
         if scope.is_some() {
             return Ok((!pending && (!proof_required || changed == 1)).then_some(changed));
@@ -1750,6 +1816,41 @@ mod tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    #[tokio::test]
+    async fn reviewed_edition_holds_and_proves_shifted_archive_once() -> Result<()> {
+        let (tmp, db, mgr) = manager()?;
+        let ru = show(tmp.path(), "Winter (RU)", json!({"is_youtube":true}));
+        let file = owned(&ru, "Снег (Серия 3)")?;
+        db.register_discovered_media(std::slice::from_ref(&ru), vec![file.clone()])
+            .await?;
+        let mut cfg = mgr.media_cfg();
+        cfg.youtube_tv_auto_download = true;
+        mgr.update_media_config(cfg);
+        let channel = "UCAAAAAAAAAAAAAAAAAAAAAA";
+        mgr.add_external_id(monarr_core::ExternalIdRef {
+            catalog_item_id: ru.id.clone(),
+            scheme: monarr_core::ExternalIdScheme::YouTubeChannel,
+            value: channel.into(),
+        })
+        .await?;
+        let mut node = episode(&ru, "Снег");
+        node.air_or_release_at = Some("2017-01-01T00:00:00Z".parse().unwrap());
+        node.domain_meta["edition_upload"] = json!({"season":7,"episode":11,"title":"Снег",
+            "video_id":"Z0Qu4mje6YE","channel_id":channel});
+        db.upsert_catalog_node(&node).await?;
+        assert!(mgr
+            .youtube_local_coverage(&ru, std::slice::from_ref(&node))
+            .await?
+            .contains(&node.id));
+        assert!(mgr.reconcile_youtube_edition(&ru.id).await?);
+        let rows = db.list_catalog_nodes(&ru.id).await?;
+        assert_eq!(marker(&rows[0]), Some(file.id.as_str()));
+        assert_eq!(rows[0].status, NodeStatus::Available);
+        assert!(mgr.reconcile_youtube_edition(&ru.id).await?);
+        assert_eq!(mgr.reconcile_dated_tv_files().await?, 0);
+        Ok(())
     }
 
     #[tokio::test]

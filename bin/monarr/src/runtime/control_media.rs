@@ -456,6 +456,10 @@ impl MonarrRuntime {
         }
         if item.kind == MediaKind::Tv {
             #[cfg(all(feature = "media-tv", feature = "media-feeds"))]
+            if req.get("youtube_edition_source").is_some() {
+                return self.setup_edition_schedule(&item, req).await;
+            }
+            #[cfg(all(feature = "media-tv", feature = "media-feeds"))]
             if let Some(id) = req.get("check_existing_episode_id") {
                 let id = id
                     .as_str()

@@ -1,5 +1,8 @@
 //! Monitored TV acquisition. Channel subscriptions are deliberately independent:
 //! only an aired catalog episode can dispatch a video, never an arbitrary upload.
+mod backfill;
+mod edition;
+use backfill::ReviewedUpload;
 mod dub;
 mod localized;
 use super::*;
@@ -22,6 +25,7 @@ pub(super) struct CompletedRequest {
     node: String,
     observed: Instant,
     issued: Instant,
+    batch: Option<String>,
     matched: bool,
     automatic: bool,
 }
@@ -383,6 +387,7 @@ impl MonarrRuntime {
             node: node.id.clone(),
             observed,
             issued: Instant::now(),
+            batch: None,
             matched: false,
             automatic,
         })
@@ -460,11 +465,12 @@ impl MonarrRuntime {
             && !self.completed_request().is_some_and(|r| {
                 r.item == item.id
                     && r.matched
-                    && prov.nodes.iter().all(|n| {
-                        n.id == r.node
-                            || !n.monitored
-                            || !matches!(n.status, NodeStatus::Wanted | NodeStatus::Missing)
-                    })
+                    && (r.batch.is_some()
+                        || prov.nodes.iter().all(|n| {
+                            n.id == r.node
+                                || !n.monitored
+                                || !matches!(n.status, NodeStatus::Wanted | NodeStatus::Missing)
+                        }))
             });
         let now = Utc::now();
         let linked = val["official_youtube_channels"]
@@ -505,7 +511,12 @@ impl MonarrRuntime {
         } else {
             let prior = self.db.get_kv(&format!("{STATE}{}", item.id)).await?;
             let retries = self.youtube_retries(&item.id, now).await?;
-            if next_episode(&prov.nodes, &HashSet::new(), &retries, now).is_none() {
+            if let Some(state) = prior.as_ref().filter(|s| {
+                matches!(s["state"].as_str(), Some("searching" | "downloading"))
+                    && s["at"].as_i64().is_some_and(|t| now.timestamp() - t < 600)
+            }) {
+                state.clone()
+            } else if next_episode(&prov.nodes, &HashSet::new(), &retries, now).is_none() {
                 let retry_at = retries.values().min().copied();
                 if let Some(mut status) =
                     prior.filter(|s| s["state"] == "error" && retry_at.is_some())
@@ -597,7 +608,7 @@ impl MonarrRuntime {
                 _ = self.core_cancel.cancelled() => return,
                 _ = tokio::time::sleep(Duration::from_secs(seconds)) => {}
             }
-            let scoped = if self.media.is_stream_deferred() {
+            let mut scoped = if self.media.is_stream_deferred() {
                 let Some(request) = self.completed_request() else {
                     continue;
                 };
@@ -613,6 +624,16 @@ impl MonarrRuntime {
                     .is_err()
             {
                 continue;
+            }
+            if let Some(request) = scoped {
+                scoped = match self.prepare_edition_turn(request).await {
+                    Ok(Some(turn)) => Some(turn),
+                    Ok(None) => continue,
+                    Err(e) => {
+                        warn!(error=%e, "Edition scan deferred");
+                        continue;
+                    }
+                };
             }
             // Reconcile before the first local scan and periodically catch
             // provider IDs learned between scans. Never fetch on a failed pass.
@@ -834,6 +855,10 @@ impl MonarrRuntime {
                 None if allowed.is_empty() => continue,
                 None => allowed,
             };
+            if scoped.is_none() && self.refresh_edition(&item, &allowed).await? {
+                self.media.request_youtube_matching().await;
+                return Ok(());
+            }
             let nodes = self.db.list_catalog_nodes(&item.id).await?;
             let key = format!("{RETRY}{}", item.id);
             // A new channel invalidates negative searches, never the ownership
@@ -1034,7 +1059,15 @@ impl MonarrRuntime {
         } else {
             None
         };
-        let results = if localized.is_some() {
+        let reviewed = if auto.is_none() && !node.domain_meta["edition_upload"].is_null() {
+            let Some(url) = self.reviewed_premiere(item, node, allowed).await? else {
+                return Ok(false);
+            };
+            Some(url)
+        } else {
+            None
+        };
+        let results = if localized.is_some() || reviewed.is_some() {
             Vec::new()
         } else if let Some(link) = auto {
             self.youtube
@@ -1046,7 +1079,7 @@ impl MonarrRuntime {
                 .search_youtube_candidates(item, &query, 10)
                 .await?
         };
-        let mut found = localized.as_ref().map(|release| release.url.clone());
+        let mut found = reviewed.or_else(|| localized.as_ref().map(|release| release.url.clone()));
         let mut checked = HashSet::new();
         for r in results {
             let (Some(url), Some(channel), Some(title)) = (
@@ -1119,6 +1152,7 @@ impl MonarrRuntime {
             return Ok(false);
         };
         if target.updated_at != node.updated_at
+            || target.domain_meta["edition_upload"] != node.domain_meta["edition_upload"]
             || target.domain_meta["absolute_episode_number"]
                 != node.domain_meta["absolute_episode_number"]
             || target.domain_meta["runtime"] != node.domain_meta["runtime"]
@@ -1195,6 +1229,7 @@ mod tests {
             node: "episode".into(),
             observed: now,
             issued: now,
+            batch: None,
             matched: true,
             automatic: false,
         };
