@@ -834,10 +834,16 @@ impl MediaManager {
                 continue;
             }
             let matches = if let Some((date, title)) = dated_title(&f.path, owner, &locations) {
-                dated_match(date, &title, owner, n)
-                    || self
-                        .archive_evidence(owner, target, n, &f.path, &locations)
-                        .await
+                if let Some(video) = reviewed_video(n).filter(|_| russian_archive(target)) {
+                    // Use the same edition and release identity as the writer.
+                    // A shifted upload day cannot invalidate a proven local file.
+                    owner.id == target.id && archive_video(&f.path) == Some(video)
+                } else {
+                    dated_match(date, &title, owner, n)
+                        || self
+                            .archive_evidence(owner, target, n, &f.path, &locations)
+                            .await
+                }
             } else {
                 airing(n).is_some_and(|key| numbered_airings.get(&f.id) == Some(&key))
             };
@@ -1850,6 +1856,11 @@ mod tests {
         assert_eq!(rows[0].status, NodeStatus::Available);
         assert!(mgr.reconcile_youtube_edition(&ru.id).await?);
         assert_eq!(mgr.reconcile_dated_tv_files().await?, 0);
+        let links = mgr.current_episode_files(&ru.id).await?;
+        assert_eq!(links[&file.id], vec![node.id.clone()]);
+        let mut stale = rows[0].clone();
+        stale.domain_meta["edition_upload"]["video_id"] = json!("xxxxxxxxxxx");
+        assert!(mgr.dated_tv_aliases(&[stale]).await?.is_empty());
         Ok(())
     }
 
