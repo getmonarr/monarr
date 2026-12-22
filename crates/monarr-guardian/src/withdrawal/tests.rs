@@ -459,6 +459,8 @@ esac
         check_removed(&db).await?;
         let receipt = db.get_kv("guardian.withdrawal.v1.old.1").await?.unwrap();
         assert_eq!(receipt["target_resolution"], target_px);
+        assert_eq!(receipt["logical_removed_bytes"], receipt["freed_bytes"]);
+        assert_eq!(receipt.get("physical_reclaimed_bytes"), Some(&Value::Null));
         assert_eq!(
             StorageEngine::inspect_file(&new.files[0].path)?,
             kept_identity
@@ -487,7 +489,7 @@ esac
             }
             Removal::Delete | Removal::DeleteIgnoringBonus => {
                 assert_eq!(receipt["state"], "deleted");
-                // Two hardlinks only free one file's worth of space.
+                // The two hardlinks represent one logical removal.
                 assert_eq!(receipt["freed_bytes"], identity.size_bytes);
                 assert!(!a.exists() && !b.exists());
             }
@@ -902,6 +904,8 @@ async fn standalone(
             .map_err(|e| MonarrError::Database(e.to_string()))
     }).await?;
     let receipt = db.get_kv(&key).await?.unwrap();
+    assert_eq!(receipt["logical_removed_bytes"], receipt["freed_bytes"]);
+    assert_eq!(receipt.get("physical_reclaimed_bytes"), Some(&Value::Null));
     let staged = Path::new(receipt["destination"].as_str().unwrap());
     if policy.permanent_delete {
         assert_eq!(receipt["state"], "deleted");

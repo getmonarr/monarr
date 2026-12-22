@@ -21,7 +21,7 @@ pub(super) fn progress(report: &Value, c: &Candidate) -> Result<Value> {
         .push(json!(c.source.id));
     next["freed_bytes"] =
         json!(report["freed_bytes"].as_u64().ok_or_else(held)? + c.identity.size_bytes);
-    Ok(next)
+    Ok(accounting::annotate(next))
 }
 
 // A pending receipt can predate a failed exclusive rename. Never retry it
@@ -145,9 +145,11 @@ impl GuardianEngine {
         self.validate_clearance(policy, archive, clearance).await?;
         self.check_storage_authority(&gate, MediaKind::Tv, policy)
             .await?;
-        let mut receipt = json!({"state":"pending","digest":digest,"old":a.id,"replacement":b.id,
+        let mut receipt = accounting::annotate(
+            json!({"state":"pending","digest":digest,"old":a.id,"replacement":b.id,
             "original":a.path,"destination":dest,"identity":identity,"at":Utc::now(),"hash":hash,
-            "verified_pieces":archive.meta.pieces_v1.len(),"seed_secs":archive.seed_secs});
+            "verified_pieces":archive.meta.pieces_v1.len(),"seed_secs":archive.seed_secs}),
+        );
         let story = if let Some(story) = story {
             receipt["content_replacement"] = json!(story.file.id);
             receipt["content_sha256"] = json!(story.digest);
@@ -196,6 +198,7 @@ impl GuardianEngine {
         receipt["state"] = json!("deleted");
         receipt["other_seeders"] = json!(clearance.others);
         receipt["freed_bytes"] = json!(identity.size_bytes);
+        let receipt = accounting::annotate(receipt);
         self.db
             .with_conn(move |conn| {
                 let db_error = |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());

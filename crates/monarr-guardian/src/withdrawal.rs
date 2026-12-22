@@ -16,6 +16,7 @@ use monarr_storage::{RecycleLocation, StorageEngine};
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
+mod accounting;
 mod archive;
 pub(super) mod episode;
 mod local;
@@ -282,12 +283,14 @@ impl Guard {
         let target = self.storage.as_ref().map(|p| p.target_resolution);
         let deletion = self.storage.as_ref().filter(|p| p.permanent_delete);
         let journal = |state: &str| {
-            json!({"state":state,"target_resolution":target,"storage_720p":target.is_some_and(|r| r.px()==720),
+            accounting::annotate(
+                json!({"state":state,"target_resolution":target,"storage_720p":target.is_some_and(|r| r.px()==720),
             "permanent_delete":deletion.is_some(),"freed_bytes":if state=="deleted" {p.old_identity.size_bytes} else {0},
             "binding_id":p.binding_id,"info_hash":t.info_hash,
             "generation":p.generation,"old":p.media_file_id,"replacement":p.replacement_id,
             "identity":p.old_identity,"download":file,"library":p.old_library,
-            "download_bin":download_bin,"library_bin":library_bin,"at":Utc::now()})
+            "download_bin":download_bin,"library_bin":library_bin,"at":Utc::now()}),
+            )
         };
         // An interrupted or uncertain remote effect is held, never replayed.
         e.db.set_kv(&key, &journal("detach_pending")).await?;

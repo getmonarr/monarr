@@ -348,9 +348,11 @@ impl GuardianEngine {
             return Ok(false);
         }
         let receipt = |state: &str| {
-            json!({"state":state,"target_resolution":policy.target_resolution,"old":old,"replacement":new,"original":a.path,
+            accounting::annotate(
+                json!({"state":state,"target_resolution":policy.target_resolution,"old":old,"replacement":new,"original":a.path,
             "permanent_delete":policy.permanent_delete,"freed_bytes":if state=="deleted" {identity.size_bytes} else {0},
-            "destination":dest,"identity":identity,"at":Utc::now()})
+            "destination":dest,"identity":identity,"at":Utc::now()}),
+            )
         };
         self.transfers
             .verify_unseeded_payload_at(&identity, &a.path)
@@ -531,9 +533,9 @@ impl GuardianEngine {
             return Err(held());
         }
         let receipt = |state: &str| {
-            json!({"state":state,"old":old,"replacement":new,
+            accounting::annotate(json!({"state":state,"old":old,"replacement":new,
             "identity":identity,"freed_bytes":if state=="reclaimed" {identity.size_bytes} else {0},
-            "at":Utc::now()})
+            "at":Utc::now()}))
         };
         self.db.set_kv(&key, &receipt("pending")).await?;
         rb.check_current(&b)?;

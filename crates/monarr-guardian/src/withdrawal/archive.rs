@@ -126,7 +126,7 @@ fn permitted(dir: &Path, digest: &str) -> bool {
 
 impl GuardianEngine {
     pub async fn archive_cleanup_report(&self) -> Result<Option<Value>> {
-        self.db.get_kv(STATUS).await
+        Ok(self.db.get_kv(STATUS).await?.map(accounting::annotate))
     }
 
     async fn plan(
@@ -306,8 +306,10 @@ impl GuardianEngine {
         if reader() {
             return Ok(());
         }
-        let mut report = json!({"review_id":r.review_id, "state":if approval.is_some(){"applying"}else{"checking"},
-            "deleted":[],"freed_bytes":0,"step":"archive"});
+        let mut report = accounting::annotate(
+            json!({"review_id":r.review_id, "state":if approval.is_some(){"applying"}else{"checking"},
+            "deleted":[],"freed_bytes":0,"step":"archive"}),
+        );
         self.db.set_kv(STATUS, &report).await?;
         let result = async {
             let archive = evidence::parse(

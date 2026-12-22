@@ -99,12 +99,12 @@ impl CatalogQuality {
             ),
             select_static(
                 "input-sm",
-                "Filter by duplicates or savings",
+                "Filter by duplicate or matched files",
                 self.copies,
                 &[
                     ("", "All copies"),
                     ("duplicates", "Duplicates"),
-                    ("savings", "Potential savings"),
+                    ("savings", "Originals with matches"),
                 ],
             ),
             select_static(
@@ -115,7 +115,7 @@ impl CatalogQuality {
                     ("", "Title A–Z"),
                     ("resolution", "Highest resolution"),
                     ("duplicate_count", "Most duplicates"),
-                    ("potential_bytes", "Largest savings"),
+                    ("potential_bytes", "Largest matched originals"),
                 ],
             ),
         ]
@@ -200,7 +200,7 @@ pub(super) fn badges(item: &Value) -> AnyView {
     if potential > 0 {
         labels.push(span_t(
             "field-hint",
-            format!("{} potential savings", fmt_bytes(potential as u64)),
+            format!("{} in matched originals", fmt_bytes(potential as u64)),
         ));
     }
     el("flex wrap g-4 library-quality", labels)

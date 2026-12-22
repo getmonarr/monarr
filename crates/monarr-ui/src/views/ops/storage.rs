@@ -112,6 +112,31 @@ fn replacement_seeding(policy: &Value) -> String {
     format!("Resolution replacements require at least {minimum} other seeders per tracker. Stricter tracker rules take priority. Unknown counts block cleanup. {bonus}")
 }
 
+// Changes in available space can include unrelated writes or releases.
+fn replacement_history(space: &Value) -> String {
+    let removed = match (
+        space["files"].as_u64(),
+        space["logical_removed_bytes"].as_u64(),
+    ) {
+        (Some(0), Some(0)) => "No recorded removals.".to_string(),
+        (Some(n), Some(bytes)) if n > 0 && bytes > 0 => {
+            let unit = if n == 1 { "original" } else { "originals" };
+            format!("{n} {unit} removed ({}).", fmt_bytes(bytes))
+        }
+        _ => "Removal history unavailable.".to_string(),
+    };
+    let available = space["available_bytes"]
+        .as_u64()
+        .map(|bytes| format!(" {} available now.", fmt_bytes(bytes)))
+        .unwrap_or_default();
+    let reason = if b_field(space, &["zfs"]) {
+        "ZFS snapshots can retain removed files until the last snapshot containing them expires. Monarr keeps these restore points intact."
+    } else {
+        "Snapshots and other links can retain file data after removal."
+    };
+    format!("{removed}{available} Disk space recovered is unverified. {reason}")
+}
+
 fn metrics(data: &Value, preview: bool) -> AnyView {
     let policy = &data["policy"];
     let px = target_resolution(policy);
@@ -141,7 +166,17 @@ fn metrics(data: &Value, preview: bool) -> AnyView {
         .map(|(key, label)| el("", vec![text(label), strong_t(size(data, key))])),
     );
     let mut body = vec![el("storage-totals", totals)];
-    body.push(div_t("field-hint", "Totals show original file sizes. Eligible files still need final checks. Higher resolutions can require more space.".into()));
+    body.push(div_t(
+        "field-hint",
+        "Totals show file sizes. Eligible originals still need final checks.".into(),
+    ));
+    body.push(el(
+        "banner info",
+        vec![
+            strong_t("Replacement history".into()),
+            div_t("", replacement_history(&data["replacement_space"])),
+        ],
+    ));
     body.push(div_t("banner info", replacement_seeding(policy)));
     if preview {
         let cleanup = b_field(policy, &["cleanup_replaced"]);
@@ -1002,6 +1037,21 @@ fn seed_details(seed: &Value) -> AnyView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_labels_separate_removed_files_from_space_recovered() {
+        let space =
+            json!({"files":1,"logical_removed_bytes":1048576,"zfs":true,"available_bytes":0});
+        let line = replacement_history(&space);
+        assert!(
+            line.contains("1 original removed (1.00 MiB)")
+                && line.contains("0 B available now")
+                && line.contains("ZFS snapshots")
+        );
+        assert!(line.contains("recovered is unverified"));
+        let missing = replacement_history(&Value::Null);
+        assert!(missing.contains("unavailable") && !missing.contains("0 B"));
+    }
 
     #[test]
     fn local_cleanup_preview_requires_matching_switches_and_explicit_scope() {

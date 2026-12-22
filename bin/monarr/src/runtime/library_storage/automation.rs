@@ -5,6 +5,7 @@ mod stall_recovery;
 
 #[cfg(feature = "media-tv")]
 mod preference;
+mod space;
 use chrono::Utc;
 use monarr_core::{BatchReviewReceipt, ReviewScopeKind};
 use monarr_guardian::{
@@ -446,6 +447,7 @@ impl MonarrRuntime {
             "local_cleanup_allowed":local_ready && verified_clients > 0 && !cfg.general.lock_runtime_mutations,
             "policy":policy,"off_target_count":off_target_count,"trackers":trackers,"seeds":inventory.all(),"warnings":warnings});
         report["files"] = Value::Array(files);
+        report["replacement_space"] = self.replacement_space(&videos).await;
         if let Some(search) = self.guardian.tracker_discovery_report().await? {
             report["tracker_discovery"] = search;
         }
