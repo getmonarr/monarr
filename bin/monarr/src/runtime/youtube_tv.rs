@@ -261,7 +261,13 @@ fn select_episode<'a>(
 // A provider-wide challenge must not trigger the same failed request for
 // every missing episode. A private or unavailable video only holds its airing.
 fn retry_policy(error: &str) -> (i64, bool, &'static str) {
-    if error.contains("Sign in to confirm")
+    if error.contains("Could not confirm spoken Russian")
+        || error.contains("Conflicting speech language")
+    {
+        // Let the rest of this series finish before retrying a sparse or
+        // incorrectly labelled upload. Do not redownload it every hour.
+        (604800,false,"Russian speech could not be confirmed. This episode is held for seven days. Other episodes will still be checked.")
+    } else if error.contains("Sign in to confirm")
         || error.contains("HTTP Error 401")
         || error.contains("YouTube authentication needs attention")
     {
@@ -1437,6 +1443,10 @@ mod tests {
         assert!(retry_policy("Sign in to confirm the YouTube session.").1);
         assert!(retry_policy("HTTP Error 429").1);
         assert!(!retry_policy("Private video").1);
+        let (delay, global, _) =
+            retry_policy("Could not confirm spoken Russian on the episode's audio track.");
+        assert_eq!(delay, 7 * 86400);
+        assert!(!global);
         assert!(!retry_policy("This video is not available").1);
         assert!(title_agrees("Learn 123", "Learn １２３"));
     }

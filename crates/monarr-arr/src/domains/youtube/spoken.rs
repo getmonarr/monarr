@@ -7,6 +7,11 @@ use tokio::io::AsyncReadExt;
 // Skip opening music and keep every 30-second window within the first episode
 // even for uploads that append more episodes. Never run two models at once.
 const STARTS: [u32; 6] = [103, 148, 200, 244, 293, 333];
+// Quiet stories may have only a few lines between songs or sound effects.
+// Only use these shifted cuts when the main sample is inconclusive. Overlap
+// cannot turn the same line of dialogue into two independent votes.
+const EXTRA: [u32; 9] = [40, 71, 123, 166, 184, 222, 265, 311, 359];
+const WINDOW: u32 = 30;
 static ONE_MODEL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn uncertain() -> MonarrError {
@@ -20,9 +25,19 @@ enum Evidence {
     Inconclusive,
 }
 
-fn confirmed(samples: &[Evidence]) -> bool {
-    !samples.contains(&Evidence::Other)
-        && samples.iter().filter(|s| **s == Evidence::Russian).count() >= 2
+fn confirmed(samples: &[(u32, Evidence)]) -> bool {
+    if samples.iter().any(|(_, v)| *v == Evidence::Other) {
+        return false;
+    }
+    let mut positive = samples
+        .iter()
+        .filter(|(_, v)| *v == Evidence::Russian)
+        .map(|(offset, _)| *offset);
+    let Some(first) = positive.next() else {
+        return false;
+    };
+    let (low, high) = positive.fold((first, first), |(a, b), at| (a.min(at), b.max(at)));
+    high - low >= WINDOW
 }
 
 // Require exactly one result per invocation. An invalid result is a failed
@@ -205,21 +220,26 @@ async fn verify(ffmpeg: &Path, path: &Path) -> Result<()> {
         })?;
     let original = StorageEngine::inspect_file(path)?;
     let (duration, tagged) = probe(ffmpeg, path).await?;
-    let mut samples = Vec::with_capacity(STARTS.len());
-    for start in STARTS {
-        if f64::from(start + 30) > duration {
+    let mut samples = Vec::with_capacity(STARTS.len() + EXTRA.len());
+    for start in STARTS.into_iter().chain(EXTRA) {
+        if f64::from(start + WINDOW) > duration {
+            continue;
+        }
+        // Always finish the primary screen. Never use a second pass to
+        // override clear evidence of a different language.
+        if !STARTS.contains(&start) && confirmed(&samples) {
             break;
         }
-        // Finish the entire window even after two votes, so a later
-        // conflicting language still vetoes publication.
         let result =
             tokio::time::timeout(Duration::from_secs(20), sample(ffmpeg, path, &model, start))
                 .await
                 .map_err(|_| uncertain())??;
-        samples.push(result);
-        if samples.last() == Some(&Evidence::Other) {
-            break;
+        if result == Evidence::Other {
+            return Err(MonarrError::Policy(
+                "Conflicting speech language in the Russian episode.".into(),
+            ));
         }
+        samples.push((start, result));
     }
     if !confirmed(&samples) || StorageEngine::inspect_file(path)? != original {
         return Err(uncertain());
@@ -306,14 +326,16 @@ mod tests {
             .unwrap()
         };
         let mut samples = vec![
-            detect("ru (p = 0.984082)"),
-            detect("ru (p = 0.899999)"),
-            detect("zh (p = 0.32)"),
+            (103, detect("ru (p = 0.984082)")),
+            (148, detect("ru (p = 0.899999)")),
+            (200, detect("zh (p = 0.32)")),
         ];
         assert!(!confirmed(&samples));
-        samples.push(detect("ru (p = 0.900000)"));
+        samples.push((123, detect("ru (p = 0.998000)")));
+        assert!(!confirmed(&samples));
+        samples.push((40, detect("ru (p = 0.900000)")));
         assert!(confirmed(&samples));
-        samples.push(detect("en (p = 0.80)"));
+        samples.push((244, detect("en (p = 0.80)")));
         assert!(!confirmed(&samples));
         assert_eq!(detect("ko (p = 0.99)"), Evidence::Other);
     }
