@@ -538,6 +538,42 @@ fn resolve_and_validate_roots(
     Ok((vec![staging_root], vec![dest_root.to_path_buf()]))
 }
 
+/// Snapshot the exact post-remux file whose audio was reviewed. A source
+/// pathname alone cannot identify the media across async admission waits.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ReviewedFile {
+    identity: FileIdentity,
+    sha256: String,
+}
+
+impl ReviewedFile {
+    pub(super) async fn capture(path: &Path) -> Result<Self> {
+        let path = std::path::absolute(path)?;
+        tokio::task::spawn_blocking(move || {
+            let parent = path
+                .parent()
+                .ok_or_else(|| MonarrError::Policy("Missing review staging directory.".into()))?;
+            ensure_real_dir_strict(parent, "review staging directory")?;
+            let roots = [parent.to_path_buf()];
+            let identity = StorageEngine::catalog_source_identity(&path, &roots)?;
+            let sha256 = sha256_regular_file(&path)?;
+            if StorageEngine::catalog_source_identity(&path, &roots)? != identity {
+                return Err(MonarrError::Storage(
+                    "YouTube review source changed during verification.".into(),
+                ));
+            }
+            Ok(Self { identity, sha256 })
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("YouTube review verification failed: {e}")))?
+    }
+
+    fn matches(&self, prepared: &PreparedFile) -> bool {
+        // Storage can hardlink the temporary sibling or copy across devices.
+        self.identity.same_revision(&prepared.original) && self.sha256 == prepared.sha256
+    }
+}
+
 fn sha256_regular_file(path: &Path) -> Result<String> {
     let meta = fs::symlink_metadata(path).map_err(|e| {
         MonarrError::Storage(format!("failed inspecting publication file ({})", e.kind()))
@@ -547,13 +583,35 @@ fn sha256_regular_file(path: &Path) -> Result<String> {
             "publication file is not a regular non-empty file".into(),
         ));
     }
-    let mut file = fs::File::open(path).map_err(|e| {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(unix_nofollow_nonblock_flags());
+    }
+    let mut file = options.open(path).map_err(|e| {
         MonarrError::Storage(format!("failed opening publication file ({})", e.kind()))
     })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = file.metadata()?;
+        if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+            return Err(MonarrError::Storage(
+                "Publication file changed on open.".into(),
+            ));
+        }
+    }
     let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher).map_err(|e| {
+    let bytes = std::io::copy(&mut file, &mut hasher).map_err(|e| {
         MonarrError::Storage(format!("failed hashing publication file ({})", e.kind()))
     })?;
+    if bytes != meta.len() {
+        return Err(MonarrError::Storage(
+            "Publication file changed during hashing.".into(),
+        ));
+    }
     Ok(hex::encode(hasher.finalize()))
 }
 
@@ -604,6 +662,7 @@ async fn validate_pending_replay(
     staging_dir: Option<&Path>,
     dest_root: &Path,
     monitored_source: Option<&MonitoredSource>,
+    reviewed: Option<&ReviewedFile>,
 ) -> Result<DurablePublication> {
     let (pending, receipt) = parse_receipt(raw)?;
     if receipt.monitored_source.as_ref() != monitored_source {
@@ -617,6 +676,11 @@ async fn validate_pending_replay(
         ));
     }
     check_receipt_identity(&receipt, video_id, owner, node_id, src, dest)?;
+    if reviewed.is_some_and(|proof| !proof.matches(&receipt.video)) {
+        return Err(MonarrError::Policy(
+            "Pending YouTube publication differs from the reviewed file.".into(),
+        ));
+    }
 
     let temp_path = pending
         .get("video")
@@ -754,6 +818,34 @@ pub(super) async fn reserve_publication_with_source(
     dest_root: &Path,
     monitored_source: Option<&MonitoredSource>,
 ) -> Result<DurablePublication> {
+    reserve_reviewed_publication(
+        db,
+        video_id,
+        owner,
+        node_id,
+        src,
+        dest,
+        staging_dir,
+        dest_root,
+        monitored_source,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn reserve_reviewed_publication(
+    db: &Database,
+    video_id: &str,
+    owner: &str,
+    node_id: Option<&str>,
+    src: &Path,
+    dest: &Path,
+    staging_dir: Option<&Path>,
+    dest_root: &Path,
+    monitored_source: Option<&MonitoredSource>,
+    reviewed: Option<&ReviewedFile>,
+) -> Result<DurablePublication> {
     if video_id.trim().is_empty() {
         return Err(MonarrError::Config("youtube video_id is empty".into()));
     }
@@ -795,6 +887,7 @@ pub(super) async fn reserve_publication_with_source(
             staging_dir,
             dest_root,
             monitored_source,
+            reviewed,
         )
         .await;
     }
@@ -803,6 +896,14 @@ pub(super) async fn reserve_publication_with_source(
         let _permit = db.acquire_byte_verify_permit(true).await?;
         prepare_media_publication(src, dest, staging_dir, dest_root).await?
     };
+    // Once inserted, a pending receipt can be replayed without the original
+    // caller. Only reserve the revision and digest that passed review.
+    if reviewed.is_some_and(|proof| !proof.matches(&staged.prepared)) {
+        staged.discard_uncommitted().await;
+        return Err(MonarrError::Policy(
+            "The staged YouTube file changed after review.".into(),
+        ));
+    }
     let file_id = Uuid::new_v4().to_string();
     let storage_receipt = staged.prepared.to_receipt(
         PublicationMode::Move,
@@ -872,6 +973,7 @@ pub(super) async fn reserve_publication_with_source(
             staging_dir,
             dest_root,
             monitored_source,
+            reviewed,
         )
         .await;
     }
@@ -1315,6 +1417,9 @@ pub(crate) async fn recover_staging(
             Some(staging_dir),
             dest_root,
             matched.receipt.monitored_source.as_ref(),
+            // Replay revalidates the recorded source revision and hashes
+            // both the source and the prepared or already-installed media.
+            None,
         )
         .await?;
         return Ok(Recovery::Pending {
@@ -1452,6 +1557,82 @@ mod tests {
             Ok(())
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn reviewed_publication_pins_revision_and_bytes_through_recovery() -> Result<()> {
+        let (_dir, db, staging_dir, dest_root, src, dest) = setup_fixture().await?;
+        // Use a whole second so restoring the original mtime does not
+        // depend on the platform's timestamp setter precision.
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let restore_mtime = || {
+            OpenOptions::new()
+                .write(true)
+                .open(&src)?
+                .set_modified(modified)
+        };
+        restore_mtime()?;
+        let reviewed = ReviewedFile::capture(&src).await?;
+        let write = |bytes: &[u8]| -> Result<()> {
+            fs::write(&src, bytes)?;
+            restore_mtime()?;
+            Ok(())
+        };
+        let reserve = || {
+            reserve_reviewed_publication(
+                &db,
+                "vid-1",
+                "cat-1",
+                Some("node-1"),
+                &src,
+                &dest,
+                Some(&staging_dir),
+                &dest_root,
+                None,
+                Some(&reviewed),
+            )
+        };
+        let recover = || {
+            recover_staging(
+                &db,
+                "vid-1",
+                Some("cat-1"),
+                Some("node-1"),
+                &staging_dir,
+                &dest_root,
+            )
+        };
+
+        #[cfg(unix)]
+        {
+            // Same name, bytes and mtime, but a different inode.
+            let saved = staging_dir.join("saved");
+            fs::rename(&src, &saved)?;
+            write(b"youtube-video-bytes-v1")?;
+            assert!(matches!(reserve().await, Err(MonarrError::Policy(_))));
+            assert_eq!(recover().await?, Recovery::Fresh);
+            fs::rename(saved, &src)?;
+        }
+        // Same inode, size and mtime, but only the digest differs.
+        write(b"youtube-video-bytes-v2")?;
+        assert!(reviewed
+            .identity
+            .same_revision(&StorageEngine::inspect_file(&src)?));
+        assert!(matches!(reserve().await, Err(MonarrError::Policy(_))));
+        assert_eq!(recover().await?, Recovery::Fresh);
+        assert_eq!(fs::read(&src)?, b"youtube-video-bytes-v2");
+        assert_eq!(fs::read_dir(dest.parent().unwrap())?.count(), 0);
+
+        write(b"youtube-video-bytes-v1")?;
+        let receipt = reserve().await?;
+        assert_eq!(receipt.sha256_hex(), reviewed.sha256);
+        assert!(matches!(recover().await?, Recovery::Pending { .. }));
+        assert_eq!(reserve().await?.file_id, receipt.file_id);
+        write(b"youtube-video-bytes-v2")?;
+        assert!(recover().await.is_err());
+        assert!(receipt.publish().await.is_err());
+        assert!(!dest.exists());
+        Ok(())
     }
 
     #[tokio::test]

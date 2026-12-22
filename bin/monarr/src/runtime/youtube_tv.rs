@@ -7,7 +7,9 @@ mod dub;
 mod localized;
 use super::*;
 use chrono::{DateTime, Utc};
-use monarr_arr::domains::youtube::{official_channels, validate_wanted_youtube_url, AutomaticLink};
+use monarr_arr::domains::youtube::{
+    official_channels, validate_wanted_youtube_url, AutomaticLink, SpeechReview,
+};
 use monarr_core::{CatalogNode, CatalogNodeKind, NodeStatus, ProvenanceView};
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
@@ -269,6 +271,15 @@ fn select_episode<'a>(
                 std::cmp::Reverse((n.index_number, n.secondary_index, &n.id)),
             )
         })
+}
+
+// Keep all holds in the persistent map. A local approval applies to one
+// episode ID, even if another episode has the same airing key.
+fn speech_deadline(node: &CatalogNode, channel: &str, retries: &Retries, now: i64) -> Option<i64> {
+    let at = *retries.get(&airing(node))?;
+    (node.domain_meta["edition_upload"]["channel_id"] == channel
+        && (86401..=604800).contains(&at.saturating_sub(now)))
+    .then_some(at)
 }
 
 // Successful downloads keep a short-lived reservation. It must not
@@ -992,7 +1003,22 @@ impl MonarrRuntime {
                 continue;
             }
             let mut retries = self.youtube_retries(&item.id, now).await?;
-            if select_episode(&nodes, &HashSet::new(), &retries, now, only).is_none() {
+            let review = match (scoped, auto.as_ref(), allowed.as_slice()) {
+                (None, None, [channel])
+                    if MediaManager::youtube_series(&item)
+                        && MediaManager::russian_youtube_edition(&item.title) =>
+                {
+                    eligible_episodes(&nodes, &HashSet::new(), now).find_map(|node| {
+                        let at = speech_deadline(node, channel, &retries, now.timestamp())?;
+                        SpeechReview::pending(&item, node, channel, at)
+                            .map(|r| (node.id.as_str(), r))
+                    })
+                }
+                _ => None,
+            };
+            if review.is_none()
+                && select_episode(&nodes, &HashSet::new(), &retries, now, only).is_none()
+            {
                 continue;
             }
             last.clone_from(&item.id);
@@ -1009,7 +1035,15 @@ impl MonarrRuntime {
                 continue;
             };
             held.extend(self.media.youtube_local_coverage(&item, &nodes).await?);
-            let Some(node) = select_episode(&nodes, &held, &retries, now, only) else {
+            let selected = review.and_then(|(id, request)| {
+                select_episode(&nodes, &held, &Retries::new(), now, Some(id))
+                    .map(|node| (node, Some(request)))
+            });
+            // Local coverage or a transfer may block the approved episode. A
+            // different airing still uses its own deadline and normal checks.
+            let Some((node, review)) = selected.or_else(|| {
+                select_episode(&nodes, &held, &retries, now, only).map(|node| (node, None))
+            }) else {
                 self.youtube_tv_state(&item.id,"waiting","Remaining episodes have local matches, pending transfers or scheduled retries.").await?;
                 continue;
             };
@@ -1019,8 +1053,10 @@ impl MonarrRuntime {
                 .await?
             {
                 // Give other airings a turn without searching for a duplicate.
-                retries.insert(airing(node), now.timestamp() + 300);
-                self.db.set_kv(&key, &json!(retries)).await?;
+                if review.is_none() {
+                    retries.insert(airing(node), now.timestamp() + 300);
+                    self.db.set_kv(&key, &json!(retries)).await?;
+                }
                 self.youtube_tv_state(
                     &item.id,
                     "waiting",
@@ -1039,7 +1075,19 @@ impl MonarrRuntime {
             } else {
                 86400
             };
-            retries.insert(airing(node), now.timestamp() + delay);
+            if review.is_some()
+                && (self.media.is_stream_deferred()
+                    || self.media.youtube_matching_pending().await
+                    || self.youtube_provider_hold(Utc::now()).await?.is_some())
+            {
+                return Ok(());
+            }
+            // A review is bound to the exact old deadline. Advance it once at
+            // attempt start so an early return or restart cannot replay it.
+            let review_floor = review
+                .as_ref()
+                .map_or(0, |r| r.retry_at().saturating_add(1));
+            retries.insert(airing(node), (now.timestamp() + delay).max(review_floor));
             self.db.set_kv(&key, &json!(retries)).await?;
             self.youtube_tv_state(
                 &item.id,
@@ -1047,13 +1095,13 @@ impl MonarrRuntime {
                 "Searching official channels for a released episode.",
             )
             .await?;
-            match self.try_youtube_episode(&item,node,&allowed,auto.as_ref(),scoped.is_some()).await {
+            match self.try_youtube_episode(&item,node,&allowed,auto.as_ref(),scoped.is_some(),review).await {
                 Ok(true) => self.youtube_tv_state(&item.id,"ready","Episode imported. Monitoring for missing and new episodes.").await?,
                 Ok(false) => self.youtube_tv_state(&item.id,"waiting","No unique official match for the last episode. Other episodes will still be checked.").await?,
                 Err(err) => {
                     let (delay,provider_delay,message)=retry_policy(&err.to_string());
                     let failed_at=Utc::now().timestamp();
-                    let until=failed_at+delay;
+                    let until=(failed_at+delay).max(review_floor);
                     retries.insert(airing(node),until);
                     if let Some(pause)=provider_delay {
                         self.db.set_kv(COOLDOWN,&json!({"state":"waiting","message":message,"retry_at":failed_at+pause})).await?;
@@ -1127,6 +1175,7 @@ impl MonarrRuntime {
         allowed: &[String],
         auto: Option<&AutomaticLink>,
         scoped: bool,
+        review: Option<SpeechReview>,
     ) -> Result<bool> {
         if scoped
             && !self.completed_request().is_some_and(|r| {
@@ -1245,6 +1294,32 @@ impl MonarrRuntime {
         {
             return Ok(false);
         }
+        if let Some(request) = &review {
+            let [channel] = allowed else { return Ok(false) };
+            if scoped
+                || auto.is_some()
+                || fresh.title != item.title
+                || fresh.year != item.year
+                || fresh.created_at != item.created_at
+                || fresh.external_id != item.external_id
+                || fresh.metadata_json != item.metadata_json
+                || target.title != node.title
+                || target.index_number != node.index_number
+                || target.secondary_index != node.secondary_index
+                || target.parent_node_id != node.parent_node_id
+                || target.created_at != node.created_at
+                || target.air_or_release_at != node.air_or_release_at
+                || self.media.is_stream_deferred()
+                || self.media.youtube_matching_pending().await
+                || self.youtube_provider_hold(Utc::now()).await?.is_some()
+                || official_channels(&fresh, &self.db.list_external_ids(&fresh.id).await?)?
+                    != allowed
+                || SpeechReview::pending(&fresh, target, channel, request.retry_at()).as_ref()
+                    != Some(request)
+            {
+                return Ok(false);
+            }
+        }
         self.youtube_tv_state(
             &item.id,
             "downloading",
@@ -1258,6 +1333,7 @@ impl MonarrRuntime {
                 &url,
                 true,
                 auto.map(|a| (a.channel_id.as_str(), a.language.as_str())),
+                review,
                 || async {
                     if let Some(release) = &localized {
                         if self.dub_on_disk(&item.id, release).await? {
@@ -1303,6 +1379,46 @@ mod tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    #[test]
+    fn speech_review_is_limited_to_one_pinned_airing_and_never_overrides_local_coverage() {
+        let mut pinned = episode("pinned", "Premiere", 0);
+        pinned.domain_meta = json!({"edition_upload":{"channel_id":"publisher"}});
+        let other = episode("another", "Premiere", 0);
+        let now = pinned.air_or_release_at.unwrap();
+        let nodes = [other, pinned];
+        let slot = airing(&nodes[1]);
+        let mut retries = Retries::new();
+        for (remaining, accepted) in [
+            (86400, false),
+            (86401, true),
+            (604800, true),
+            (604801, false),
+        ] {
+            let at = now.timestamp() + remaining;
+            retries.insert(slot.clone(), at);
+            assert_eq!(
+                speech_deadline(&nodes[1], "publisher", &retries, now.timestamp()),
+                accepted.then_some(at)
+            );
+            assert_eq!(
+                speech_deadline(&nodes[1], "other", &retries, now.timestamp()),
+                None
+            );
+            assert_eq!(
+                speech_deadline(&nodes[0], "publisher", &retries, now.timestamp()),
+                None
+            );
+        }
+        retries.insert(slot, now.timestamp() + 604800);
+        assert!(next_episode(&nodes, &HashSet::new(), &retries, now).is_none());
+        let exact = |held: &HashSet<String>| {
+            select_episode(&nodes, held, &Retries::new(), now, Some("pinned"))
+                .map(|node| node.id.as_str())
+        };
+        assert_eq!(exact(&HashSet::new()), Some("pinned"));
+        assert_eq!(exact(&HashSet::from(["another".to_owned()])), None);
     }
 
     #[test]

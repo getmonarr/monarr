@@ -11,10 +11,12 @@ mod fallback_tests;
 mod feed_search;
 mod official_channels;
 pub use super::youtube_identity::{is_valid_channel_id, official_channels};
+mod listening;
 mod publication;
 #[cfg(test)]
 mod recovery_tests;
 mod sidecar_publication;
+pub use listening::SpeechReview;
 mod spoken;
 mod wanted;
 use crate::domains::feeds::{poll_inventory, FeedsDomain, YouTubeAtomEntry};
@@ -3950,6 +3952,7 @@ impl YouTubeEngine {
             video_url,
             monitored,
             None,
+            None,
             check_local,
         )
         .await
@@ -3957,6 +3960,7 @@ impl YouTubeEngine {
 
     /// A scheduler-selected automatic channel and language are one decision.
     /// Never silently fall back to manual links if either changes during a wait.
+    #[allow(clippy::too_many_arguments)]
     pub async fn grab_wanted_with_source_check<F, Fut>(
         &self,
         catalog_item_id: &str,
@@ -3964,6 +3968,7 @@ impl YouTubeEngine {
         video_url: &str,
         monitored: bool,
         expected: Option<(&str, &str)>,
+        review: Option<SpeechReview>,
         check_local: F,
     ) -> Result<Value>
     where
@@ -4040,6 +4045,12 @@ impl YouTubeEngine {
             &item.root_path,
         )
         .await?;
+        let mut reviewed = None;
+        if review.is_some() && !matches!(&recovery, publication::Recovery::Fresh) {
+            return Err(MonarrError::Policy(
+                "An episode receipt already exists.".into(),
+            ));
+        }
         let (produced_file, printed_meta, recovered_dest, monitored_source) = match recovery {
             publication::Recovery::Fresh => {
                 let require_monitoring = monitored || item.kind == MediaKind::Tv;
@@ -4085,6 +4096,14 @@ impl YouTubeEngine {
                         r["video_id"] == video_id && r["channel_id"].as_str()==Some(channel_id.as_str())
                             && r["title"]==n.title && r["duration"].as_u64().is_some_and(|s|(300..=1800).contains(&s))
                     }));
+                if let Some(request) = &review {
+                    if !verify_speech {
+                        return Err(MonarrError::Policy(
+                            "The reviewed Russian edition changed.".into(),
+                        ));
+                    }
+                    request.consume(&item, target_node.as_ref(), &video_id)?;
+                }
                 if require_monitoring {
                     if native_available {
                         check_local().await?;
@@ -4328,8 +4347,11 @@ impl YouTubeEngine {
                     }
                 };
                 if verify_speech {
-                    let verification =
-                        spoken::verify_russian(Path::new(&cfg.ffmpeg_bin), &produced_file);
+                    let verification = spoken::verify_russian(
+                        Path::new(&cfg.ffmpeg_bin),
+                        &produced_file,
+                        review.as_ref(),
+                    );
                     tokio::pin!(verification);
                     let verified = loop {
                         tokio::select! {
@@ -4340,9 +4362,14 @@ impl YouTubeEngine {
                             }
                         }
                     };
-                    if let Err(e) = verified {
-                        let _ = tokio::fs::remove_dir_all(&staging_dir).await;
-                        return Err(e);
+                    match verified {
+                        Ok(file) if file.is_some() == review.is_some() => reviewed = file,
+                        other => {
+                            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+                            return Err(other.err().unwrap_or_else(|| {
+                                MonarrError::Policy("Missing audio review evidence.".into())
+                            }));
+                        }
                     }
                 }
                 (produced_file, printed_meta, None, source)
@@ -4398,6 +4425,7 @@ impl YouTubeEngine {
                 &spec,
                 recovered_dest.as_deref(),
                 monitored_source.as_ref(),
+                reviewed.as_ref(),
                 async {
                     if monitored {
                         check_local().await?;
@@ -4462,6 +4490,7 @@ impl YouTubeEngine {
             spec,
             None,
             None,
+            None,
             std::future::ready(Ok(())),
         )
         .await
@@ -4480,6 +4509,7 @@ impl YouTubeEngine {
         spec: &presets::ResolvedDownloadSpec,
         recovered_dest: Option<&Path>,
         monitored_source: Option<&wanted::MonitoredSource>,
+        reviewed: Option<&publication::ReviewedFile>,
         check_local: impl std::future::Future<Output = Result<()>>,
     ) -> Result<Value> {
         if item.kind.is_restricted() {
@@ -4553,7 +4583,7 @@ impl YouTubeEngine {
                 .await?;
             pin.recheck(self, &item).await?;
         }
-        let durable_pub = publication::reserve_publication_with_source(
+        let durable_pub = publication::reserve_reviewed_publication(
             &self.db,
             video_id,
             &item.id,
@@ -4563,6 +4593,7 @@ impl YouTubeEngine {
             staging_dir,
             &item.root_path,
             monitored_source,
+            reviewed,
         )
         .await?;
         // Staging and hashing may have waited for disk capacity.
@@ -6634,6 +6665,7 @@ impl YouTubeEngine {
                                 &spec,
                                 Some(&destination),
                                 monitored_source.as_ref(),
+                                None,
                                 async {
                                     if let Some(id) = node_id.filter(|_| automatic) {
                                         check_local(owner, id).await?;

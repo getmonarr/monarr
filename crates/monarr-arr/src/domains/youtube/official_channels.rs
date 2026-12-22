@@ -550,6 +550,7 @@ echo '{"streams":[{"codec_type":"video"},{"codec_type":"audio","tags":{"language
                 "https://youtu.be/english0001",
                 true,
                 Some((&auto.channel_id, &auto.language)),
+                None,
                 || std::future::ready(Ok(())),
             )
         };

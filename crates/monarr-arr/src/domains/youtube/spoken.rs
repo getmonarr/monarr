@@ -1,7 +1,8 @@
 //! Local audio proof for a pinned Russian episode. The uploader, title and
 //! container tags cannot establish which dub is actually in the selected stream.
+use super::publication::ReviewedFile;
 use super::*;
-use monarr_storage::StorageEngine;
+use monarr_storage::{FileIdentity, StorageEngine};
 use tokio::io::AsyncReadExt;
 
 // Skip opening music and keep every 30-second window within the first episode
@@ -300,7 +301,36 @@ async fn sample(
     }
 }
 
-async fn probe(ffmpeg: &Path, path: &Path) -> Result<(f64, bool)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AudioFormat {
+    rate: u32,
+    channels: u32,
+}
+
+impl AudioFormat {
+    fn from_stream(stream: &Value) -> Option<Self> {
+        let rate = stream["sample_rate"].as_str()?.parse().ok()?;
+        let channels = u32::try_from(stream["channels"].as_u64()?).ok()?;
+        (rate > 0 && channels > 0).then_some(Self { rate, channels })
+    }
+
+    fn complete(self, bytes: u64, expected: u64, duration: f64) -> bool {
+        let frame = u64::from(self.channels) * 4;
+        let seconds = (bytes / frame) as f64 / f64::from(self.rate);
+        bytes > 0
+            && bytes.is_multiple_of(frame)
+            && (seconds - expected as f64).abs() <= 3.0
+            && (seconds - duration).abs() <= 3.0
+    }
+}
+
+struct Probe {
+    duration: f64,
+    tagged: bool,
+    audio: Option<AudioFormat>,
+}
+
+async fn probe(ffmpeg: &Path, path: &Path) -> Result<Probe> {
     let output = monarr_probe::ffprobe(
         &ffmpeg.with_file_name("ffprobe"),
         path,
@@ -315,19 +345,66 @@ async fn probe(ffmpeg: &Path, path: &Path) -> Result<(f64, bool)> {
         .and_then(|d| d.parse::<f64>().ok())
         .filter(|d| d.is_finite())
         .ok_or_else(uncertain)?;
+    let mut tracks = streams.iter().filter(|s| s["codec_type"] == "audio");
+    let track = tracks.next().ok_or_else(uncertain)?;
     if !output.status.success()
-        || streams
-            .iter()
-            .filter(|s| s["codec_type"] == "audio")
-            .count()
-            != 1
+        || tracks.next().is_some()
         || !streams
             .iter()
             .any(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1)
     {
         return Err(uncertain());
     }
-    Ok((duration, wanted::matching_audio_only(&data, "ru")))
+    Ok(Probe {
+        duration,
+        tagged: wanted::matching_audio_only(&data, "ru"),
+        audio: AudioFormat::from_stream(track),
+    })
+}
+
+// Bind listening to the entire selected track. Do not downmix or resample
+// here: two different dubs must not share a review through their preview.
+async fn pcm_digest(ffmpeg: &Path, path: &Path, info: &Probe, expected: u64) -> Result<String> {
+    const MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+    let format = info.audio.ok_or_else(uncertain)?;
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let mut decoder = decoder(ffmpeg)
+            .arg("-i")
+            .arg(path)
+            .args([
+                "-map",
+                "0:a:0",
+                "-vn",
+                "-c:a",
+                "pcm_s32le",
+                "-f",
+                "s32le",
+                "pipe:1",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut pcm = decoder.stdout.take().ok_or_else(uncertain)?;
+        let mut buffer = vec![0; 64 * 1024];
+        let mut bytes = 0;
+        let mut hash = Sha256::new();
+        loop {
+            let n = pcm.read(&mut buffer).await?;
+            if n == 0 {
+                break;
+            }
+            bytes += n as u64;
+            if bytes > MAX_BYTES {
+                return Err(uncertain());
+            }
+            hash.update(&buffer[..n]);
+        }
+        if !decoder.wait().await?.success() || !format.complete(bytes, expected, info.duration) {
+            return Err(uncertain());
+        }
+        Ok(hex::encode(hash.finalize()))
+    })
+    .await
+    .map_err(|_| uncertain())?
 }
 
 struct PartialRemux(PathBuf);
@@ -338,25 +415,18 @@ impl Drop for PartialRemux {
     }
 }
 
-async fn verify(ffmpeg: &Path, path: &Path) -> Result<()> {
-    let _guard = ONE_MODEL.lock().await;
-    let model = std::env::var_os("MONARR_WHISPER_MODELS")
-        .map(PathBuf::from)
-        .map(|dir| dir.join("ggml-base.bin"))
-        .filter(|p| p.is_absolute() && p.is_file())
-        .ok_or_else(|| {
-            MonarrError::Config(
-                "Russian speech verification requires ggml-base.bin in MONARR_WHISPER_MODELS."
-                    .into(),
-            )
-        })?;
-    let original = StorageEngine::inspect_file(path)?;
-    let (duration, tagged) = probe(ffmpeg, path).await?;
+async fn automatic(
+    ffmpeg: &Path,
+    path: &Path,
+    model: &Path,
+    duration: f64,
+    original: &FileIdentity,
+) -> Result<()> {
     let mut samples = Vec::with_capacity(STARTS.len() + EXTRA.len());
     while let Some(start) = next_cut(&samples, duration) {
         let result = tokio::time::timeout(
             Duration::from_secs(20),
-            sample(ffmpeg, path, &model, start, false),
+            sample(ffmpeg, path, model, start, false),
         )
         .await
         .map_err(|_| uncertain())??;
@@ -364,7 +434,7 @@ async fn verify(ffmpeg: &Path, path: &Path) -> Result<()> {
     }
     if let Some(start) = disputed_window(&samples)? {
         let large = model.with_file_name("ggml-large-v3-turbo-q5_0.bin");
-        if !large.is_file() || StorageEngine::inspect_file(path)? != original {
+        if !large.is_file() || StorageEngine::inspect_file(path)? != *original {
             return Err(uncertain());
         }
         let decision = tokio::time::timeout(
@@ -381,13 +451,13 @@ async fn verify(ffmpeg: &Path, path: &Path) -> Result<()> {
         // Exclude this cut entirely from the positive count.
         samples.retain(|(at, _)| *at != start);
     }
-    if !confirmed(&samples) || StorageEngine::inspect_file(path)? != original {
+    if !confirmed(&samples) {
         return Err(uncertain());
     }
-    if tagged {
-        return Ok(());
-    }
+    Ok(())
+}
 
+fn staging_dir<'a>(path: &'a Path, original: &FileIdentity) -> Result<&'a Path> {
     // Only rewrite fresh, private wanted media. In particular, receipt replay
     // may point at an installed library file, which must never be replaced.
     let dir = path.parent().ok_or_else(uncertain)?;
@@ -405,6 +475,96 @@ async fn verify(ffmpeg: &Path, path: &Path) -> Result<()> {
     {
         return Err(uncertain());
     }
+    Ok(dir)
+}
+
+async fn checked_pcm(
+    ffmpeg: &Path,
+    path: &Path,
+    info: &Probe,
+    identity: &FileIdentity,
+    expected: u64,
+    digest: &str,
+) -> Result<ReviewedFile> {
+    staging_dir(path, identity)?;
+    if StorageEngine::inspect_file(path)? != *identity {
+        return Err(uncertain());
+    }
+    let before = ReviewedFile::capture(path).await?;
+    let actual = pcm_digest(ffmpeg, path, info, expected).await?;
+    let after = ReviewedFile::capture(path).await?;
+    staging_dir(path, identity)?;
+    if before != after || actual != digest || StorageEngine::inspect_file(path)? != *identity {
+        return Err(uncertain());
+    }
+    Ok(after)
+}
+
+async fn verify(
+    ffmpeg: &Path,
+    path: &Path,
+    review: Option<&super::SpeechReview>,
+) -> Result<Option<ReviewedFile>> {
+    let guard = ONE_MODEL.lock().await;
+    let model = std::env::var_os("MONARR_WHISPER_MODELS")
+        .map(PathBuf::from)
+        .map(|dir| dir.join("ggml-base.bin"))
+        .filter(|p| p.is_absolute() && p.is_file())
+        .ok_or_else(|| {
+            MonarrError::Config(
+                "Russian speech verification requires ggml-base.bin in MONARR_WHISPER_MODELS."
+                    .into(),
+            )
+        })?;
+    let original = StorageEngine::inspect_file(path)?;
+    let info = probe(ffmpeg, path).await?;
+    let listened = if let Some(review) = review {
+        staging_dir(path, &original)?;
+        let expected = review.duration();
+        if (info.duration - expected as f64).abs() > 3.0 {
+            return Err(uncertain());
+        }
+        // A listener must hear every flagged passage, even if an earlier cut
+        // would have stopped automatic verification. A failed cut is fatal.
+        let mut conflicts = Vec::new();
+        for start in STARTS.into_iter().chain(EXTRA) {
+            if f64::from(start + WINDOW) > info.duration {
+                return Err(uncertain());
+            }
+            let result = tokio::time::timeout(
+                Duration::from_secs(20),
+                sample(ffmpeg, path, &model, start, false),
+            )
+            .await
+            .map_err(|_| uncertain())??;
+            if result == Evidence::Other {
+                conflicts.push(start);
+            }
+        }
+        drop(guard);
+        conflicts.sort_unstable();
+        let digest = pcm_digest(ffmpeg, path, &info, expected).await?;
+        staging_dir(path, &original)?;
+        if StorageEngine::inspect_file(path)? != original {
+            return Err(uncertain());
+        }
+        review.listen(path, &digest, &conflicts).await?;
+        let checked = checked_pcm(ffmpeg, path, &info, &original, expected, &digest).await?;
+        if info.tagged {
+            return Ok(Some(checked));
+        }
+        Some((expected, digest))
+    } else {
+        automatic(ffmpeg, path, &model, info.duration, &original).await?;
+        None
+    };
+    if StorageEngine::inspect_file(path)? != original {
+        return Err(uncertain());
+    }
+    if info.tagged {
+        return Ok(None);
+    }
+    let dir = staging_dir(path, &original)?;
     let format = match path.extension().and_then(|s| s.to_str()) {
         Some("mp4") => "mp4",
         Some("mkv") => "matroska",
@@ -431,21 +591,42 @@ async fn verify(ffmpeg: &Path, path: &Path) -> Result<()> {
     if !status.success() {
         return Err(uncertain());
     }
-    let (length, corrected) = probe(ffmpeg, &temp.0).await?;
-    if !corrected
-        || (length - duration).abs() > 1.0
-        || StorageEngine::inspect_file(path)? != original
-        || std::fs::canonicalize(path)? != path
-    {
+    let remux = probe(ffmpeg, &temp.0).await?;
+    if !remux.tagged || (remux.duration - info.duration).abs() > 1.0 {
+        return Err(uncertain());
+    }
+    let reviewed_output = if let Some((expected, digest)) = listened {
+        let output = StorageEngine::inspect_file(&temp.0)?;
+        if remux.audio != info.audio || (remux.duration - expected as f64).abs() > 3.0 {
+            return Err(uncertain());
+        }
+        checked_pcm(ffmpeg, &temp.0, &remux, &output, expected, &digest).await?;
+        Some((expected, digest, output))
+    } else {
+        None
+    };
+    if StorageEngine::inspect_file(path)? != original || std::fs::canonicalize(path)? != path {
         return Err(uncertain());
     }
     std::fs::rename(&temp.0, path)?;
-    Ok(())
+    if let Some((expected, digest, output)) = reviewed_output {
+        // Rename may update ctime. Capture the publication binding on the
+        // final staged name, after verifying the temporary copy separately.
+        return checked_pcm(ffmpeg, path, &remux, &output, expected, &digest)
+            .await
+            .map(Some);
+    }
+    Ok(None)
 }
 
-pub(super) async fn verify_russian(ffmpeg: &Path, path: &Path) -> Result<()> {
+pub(super) async fn verify_russian(
+    ffmpeg: &Path,
+    path: &Path,
+    review: Option<&super::SpeechReview>,
+) -> Result<Option<ReviewedFile>> {
     let file = std::path::absolute(path)?;
-    tokio::time::timeout(Duration::from_secs(420), verify(ffmpeg, &file))
+    let timeout = Duration::from_secs(if review.is_some() { 1200 } else { 420 });
+    tokio::time::timeout(timeout, verify(ffmpeg, &file, review))
         .await
         .map_err(|_| uncertain())?
 }
@@ -453,6 +634,20 @@ pub(super) async fn verify_russian(ffmpeg: &Path, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listening_requires_complete_audio_at_the_original_rate_and_channel_count() {
+        let stream = json!({"sample_rate":"48000","channels":2});
+        let format = AudioFormat::from_stream(&stream).unwrap();
+        let second = 48_000 * 2 * 4;
+        assert!(format.complete(439 * second, 439, 439.1));
+        assert!(format.complete(436 * second, 439, 439.0));
+        assert!(!format.complete(439 * second - 1, 439, 439.0));
+        assert!(!format.complete(435 * second, 439, 439.0));
+        assert!(!format.complete(443 * second, 439, 439.0));
+        assert!(!format.complete(439 * second / 2, 439, 439.0));
+        assert!(AudioFormat::from_stream(&json!({"sample_rate":"0","channels":2})).is_none());
+    }
 
     #[test]
     fn only_confident_russian_votes_and_other_confident_speech_vetoes() {
