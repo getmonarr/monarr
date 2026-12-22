@@ -3,16 +3,16 @@ use crate::api::{
     fmt_trimmed2, format_event_summary, get_token, i_field, s_field, short_iso_time, spawn_req_res,
     url_encode, window,
 };
-use crate::components::dom;
 use crate::components::icons::IconKind;
 use crate::components::modals::ui_kit as k;
 use crate::components::primitives::{calc_virtual_window, on_virtual_scroll};
+use crate::components::{dom, seasons};
 use crate::json_lite::{json, Value};
 use crate::state::{AppState, DangerConfirmReq, LiveTvSubTab, OpsTab, Route, SettingsTab};
 use crate::views::schedule::kit as sk;
 use crate::views::settings_setup::set_kit as hk;
 use leptos::prelude::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 
@@ -6210,6 +6210,86 @@ fn live_tv_dvr(app: AppState) -> AnyView {
 // Sub-View 6: On-Demand VOD & Series Explorer + Server Download Queue
 // ---------------------------------------------------------------------------
 
+struct VodEpisode {
+    id: String,
+    number: i64,
+    title: String,
+}
+
+impl VodEpisode {
+    fn row(
+        &self,
+        app: AppState,
+        watch_target: RwSignal<Option<Value>>,
+        vid: &str,
+        s_n: i64,
+    ) -> AnyView {
+        let ep_n = self.number;
+        let label = crate::api::sbuf!("S", s_n, "E", ep_n, " · ", &self.title);
+        let vid_w = vid.to_owned();
+        let eid_w = self.id.clone();
+        let t_w = label.clone();
+        let vid_dl = vid.to_owned();
+        let eid_dl = self.id.clone();
+        let vid_q = vid.to_owned();
+        let eid_q = self.id.clone();
+        let et_q = self.title.clone();
+        k::div(
+            "row subbox",
+            vec![
+                lt::strong_sens(label),
+                k::div(
+                    "flex wrap",
+                    vec![
+                        k::btn(
+                            "btn xs",
+                            "Watch",
+                            Box::new(move || {
+                                watch_target.set(Some(json!({
+                                    "scope": "vod",
+                                    "id": vid_w,
+                                    "episode_id": eid_w,
+                                    "title": t_w,
+                                })));
+                            }),
+                        ),
+                        k::btn(
+                            "btn xs",
+                            "Save File",
+                            Box::new(move || {
+                                trigger_vod_download(app, vid_dl.clone(), eid_dl.clone())
+                            }),
+                        ),
+                        k::btn(
+                            "btn xs primary",
+                            "Queue",
+                            Box::new(move || {
+                                run_api(
+                                    app,
+                                    "POST",
+                                    "/api/v1/livetv/vod/downloads".into(),
+                                    json!({
+                                        "vod_id": vid_q,
+                                        "episode_id": eid_q,
+                                        "season_num": s_n,
+                                        "episode_num": ep_n,
+                                        "title": et_q,
+                                    }),
+                                    "Episode queued",
+                                    "Queue failed",
+                                    true,
+                                    None,
+                                    None,
+                                );
+                            }),
+                        ),
+                    ],
+                ),
+            ],
+        )
+    }
+}
+
 fn live_tv_vod(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyView {
     let kind = hk::sig_str("movie");
     let cat = hk::sig_str("");
@@ -6608,87 +6688,53 @@ fn live_tv_vod(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyView 
             let vod = data.get("vod").cloned().unwrap_or(Value::Null);
             let vid = s_field(&vod, &["id"]).to_string();
             let vtitle = s_field(&vod, &["title"]).to_string();
-            let mut ep_rows: Vec<AnyView> = Vec::new();
+            let mut groups = BTreeMap::<(bool, i64), Vec<VodEpisode>>::new();
             if let Some(obj) = data.get("episodes").and_then(Value::as_object) {
-                for (skey, sarr) in obj {
-                    for ep in sarr.as_array().map(Vec::as_slice).unwrap_or(&[]) {
-                        let eid = s_field(ep, &["id"]).to_string();
-                        if eid.is_empty() {
+                for (key, rows) in obj {
+                    for ep in rows.as_array().map(Vec::as_slice).unwrap_or(&[]) {
+                        let id = s_field(ep, &["id"]);
+                        if id.is_empty() {
                             continue;
                         }
-                        let ep_n = i_field(ep, &["episode_num"]);
-                        let s_n = skey
+                        let number = key
                             .parse::<i64>()
                             .unwrap_or_else(|_| i_field(ep, &["season"]));
-                        let etitle = s_field(ep, &["title"]).to_string();
-                        let label = crate::api::sbuf!("S", s_n, "E", ep_n, " · ", etitle);
-                        let vid_w = vid.clone();
-                        let eid_w = eid.clone();
-                        let t_w = label.clone();
-                        let vid_dl = vid.clone();
-                        let eid_dl = eid.clone();
-                        let vid_q = vid.clone();
-                        let eid_q = eid;
-                        let et_q = etitle;
-                        ep_rows.push(k::div(
-                            "row subbox",
-                            vec![
-                                lt::strong_sens(label),
-                                k::div(
-                                    "flex wrap",
-                                    vec![
-                                        k::btn(
-                                            "btn xs",
-                                            "Watch",
-                                            Box::new(move || {
-                                                watch_target.set(Some(json!({
-                                                    "scope": "vod",
-                                                    "id": vid_w,
-                                                    "episode_id": eid_w,
-                                                    "title": t_w,
-                                                })));
-                                            }),
-                                        ),
-                                        k::btn(
-                                            "btn xs",
-                                            "Save File",
-                                            Box::new(move || {
-                                                trigger_vod_download(
-                                                    app,
-                                                    vid_dl.clone(),
-                                                    eid_dl.clone(),
-                                                )
-                                            }),
-                                        ),
-                                        k::btn(
-                                            "btn xs primary",
-                                            "Queue",
-                                            Box::new(move || {
-                                                run_api(
-                                                    app,
-                                                    "POST",
-                                                    "/api/v1/livetv/vod/downloads".into(),
-                                                    json!({
-                                                        "vod_id": vid_q,
-                                                        "episode_id": eid_q,
-                                                        "season_num": s_n,
-                                                        "episode_num": ep_n,
-                                                        "title": et_q,
-                                                    }),
-                                                    "Episode queued",
-                                                    "Queue failed",
-                                                    true,
-                                                    None,
-                                                    None,
-                                                );
-                                            }),
-                                        ),
-                                    ],
-                                ),
-                            ],
-                        ));
+                        groups
+                            .entry((number == 0, number))
+                            .or_default()
+                            .push(VodEpisode {
+                                id: id.to_owned(),
+                                number: i_field(ep, &["episode_num"]),
+                                title: s_field(ep, &["title"]).to_owned(),
+                            });
                     }
                 }
+            }
+            let mut ep_rows = Vec::new();
+            for ((_, number), episodes) in groups {
+                let open = dom::sig_bool(false);
+                let vid = vid.clone();
+                let count = match episodes.len() {
+                    1 => "1 episode".into(),
+                    n => format!("{n} episodes"),
+                };
+                let disclosure = seasons::Disclosure {
+                    expanded: Memo::new(move |_| open.get()),
+                    toggle: Box::new(move || open.update(|v| *v = !*v)),
+                    episodes: Box::new(move || {
+                        let rows = episodes
+                            .iter()
+                            .map(|ep| ep.row(app, watch_target, &vid, number))
+                            .collect();
+                        k::div("stack", rows)
+                    }),
+                };
+                ep_rows.push(seasons::section(
+                    seasons::label(number),
+                    count,
+                    vec![],
+                    Some(disclosure),
+                ));
             }
             if ep_rows.is_empty() {
                 ep_rows.push(k::div_text(

@@ -1544,11 +1544,37 @@ async function runTvPilot() {
       const epProvResp = await epProvReload;
       assert.equal(epProvResp.status(), 200, 'drawer provenance reload after episode create failed');
 
+      // A manually added episode may be the only record for this season.
+      const season = drawer.getByRole('button', { name: /^Season 1\b/ });
       const epRow = drawer.locator('.episode-row', { hasText: 'S01E01' });
+      await season.waitFor({ state: 'visible' });
+      assert.equal(await season.getAttribute('aria-expanded'), 'false');
+      assert.equal(await epRow.isVisible(), false);
+      const filter = drawer.getByRole('searchbox', { name: 'Find an episode by title or number' });
+      await filter.fill('S01E01');
       await epRow.waitFor({ state: 'visible' });
+      assert.equal(await season.getAttribute('aria-expanded'), 'true');
+      await filter.clear();
+      await epRow.waitFor({ state: 'hidden' });
+      await season.press('Enter');
+      await epRow.waitFor({ state: 'visible' });
+      await season.press('Space');
+      await epRow.waitFor({ state: 'hidden' });
+      await season.click();
       await epRow.getByText('Missing').waitFor({ state: 'visible' });
       await epRow.locator('.episode-summary[aria-expanded="false"]').click();
       await epRow.getByRole('button', { name: 'Unmonitor S01E01', exact: true }).waitFor({ state: 'visible' });
+
+      // Manual entry has no air-date field. Supply the fixture's confirmed date
+      // on the same node before testing release search and the imported file.
+      const episode = await epCreateResp.json();
+      assert.ok(episode.id && episode.node_kind === 'episode');
+      const dated = await context.request.post(epCreateResp.url(), {
+        headers: { Authorization: `Bearer ${token}` },
+        data: { ...episode, air_or_release_at: '2025-01-01T00:00:00Z' },
+      });
+      assert.equal(dated.status(), 201, 'fixture air date was not saved');
+      assert.equal((await dated.json()).id, episode.id);
     }
 
     setStage('interactive_search');
@@ -1624,6 +1650,10 @@ async function runTvPilot() {
     await drawer.waitFor({ state: 'visible' });
     await drawer.getByRole('heading', { name: targetTitle }).waitFor({ state: 'visible' });
     if (!movieMode) {
+      const season = drawer.getByRole('button', { name: /^Season 1\b/, expanded: false });
+      await season.waitFor({ state: 'visible' });
+      assert.equal(await drawer.locator('.episode-row', { hasText: 'S01E01' }).isVisible(), false);
+      await season.click();
       await drawer.locator('.episode-row', { hasText: 'S01E01' }).waitFor({ state: 'visible' });
     }
 

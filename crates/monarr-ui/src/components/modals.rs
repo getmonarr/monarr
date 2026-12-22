@@ -1097,7 +1097,7 @@ fn title_availability(
     let mut total = 0;
     let mut have = 0;
     for node in nodes {
-        if s_field(node, &["node_kind"]) == "episode" {
+        if episodes::is_episode(node) {
             total += 1;
             if episodes::available(node, false) {
                 have += 1;
@@ -1208,7 +1208,7 @@ fn detail_drawer(app: AppState) -> AnyView {
     let tag_data = dom::sig_null();
     let request_epoch = RwSignal::new(0u64);
     let loading = dom::sig_bool(false);
-    let episode_panel = episodes::PanelState::default();
+    let episode_panel = episodes::PanelState::new();
     let can_play = Memo::new(move |_| app.module_active("media-server"));
     let active_tab = dom::sig_str("overview");
     let mon_edit = dom::sig_bool(true);
@@ -1769,20 +1769,18 @@ fn detail_drawer(app: AppState) -> AnyView {
                             }));
                         }
                         if !ns.is_empty() {
-                            pane_kids.push(files_sv.with_value(|files| {
-                                episodes::entries(
+                            pane_kids.push(episodes::entries(
+                                episodes::List {
                                     app,
-                                    &item_sv.get_value(),
-                                    &ns,
-                                    files,
-                                    &cov,
-                                    episodes::List {
-                                        panel: episode_panel,
-                                        can_play: can_play.get(),
-                                        links: pending_links,
-                                    },
-                                )
-                            }));
+                                    item: item_sv,
+                                    nodes: nodes_sv,
+                                    files: files_sv,
+                                    panel: episode_panel,
+                                    can_play: can_play.get(),
+                                    links: pending_links,
+                                },
+                                &cov,
+                            ));
                         } else if show_status && !movie {
                             pane_kids.push(k::div_text(
                                 "field-hint",
@@ -3162,25 +3160,25 @@ fn episode_search_target(item: &Value, node: &Value, nodes: &[Value]) -> ISearch
     } else {
         show.to_owned()
     };
-    let group = s_field(node, &["node_kind", "kind"]);
-    let mut specials = nodes.iter().filter(|ep| {
-        s_field(ep, &["node_kind", "kind"]) == "episode" && ep["index_number"].as_i64() == Some(0)
-    });
-    let selected =
-        if group == "special" || (group == "season" && node["index_number"].as_i64() == Some(0)) {
-            match (specials.next(), specials.next()) {
-                (Some(only), None) => only,
-                _ => node,
-            }
-        } else {
-            node
-        };
+    let selected = if episodes::is_season(node) && node["index_number"].as_i64() == Some(0) {
+        let mut specials = nodes
+            .iter()
+            .filter(|ep| episodes::is_episode(ep) && ep["index_number"].as_i64() == Some(0));
+        match (specials.next(), specials.next()) {
+            (Some(only), None) => only,
+            _ => node,
+        }
+    } else {
+        node
+    };
     let number = format_node_label(s_field(item, &["kind"]), selected);
     let label = s_field(selected, &["title"]);
-    let title = match s_field(selected, &["node_kind", "kind"]) {
-        "season" | "special" => format!("{series} › {number} · Season pack"),
-        _ if label.is_empty() => format!("{series} › {number}"),
-        _ => format!("{series} › {number} · {label}"),
+    let title = if episodes::is_season(selected) {
+        format!("{series} › {number} · Season pack")
+    } else if label.is_empty() {
+        format!("{series} › {number}")
+    } else {
+        format!("{series} › {number} · {label}")
     };
     ISearchTarget {
         title,
@@ -5409,6 +5407,10 @@ mod interactive_search_tests {
         let show = crate::json_lite::json!({"id":"tv","kind":"tv","title":"1883","year":2021});
         let group = crate::json_lite::json!({"id":"g","node_kind":"special","index_number":0,"title":"Specials"});
         let ep = crate::json_lite::json!({"id":"e","node_kind":"episode","index_number":0,"secondary_index":1,"title":"The Road West"});
+        let extra = crate::json_lite::json!({"id":"x","node_kind":"special","index_number":0,"secondary_index":2,"title":"Behind the scenes"});
+        let direct = episode_search_target(&show, &extra, std::slice::from_ref(&ep));
+        assert_eq!(direct.node_id.as_deref(), Some("x"));
+        assert!(direct.title.ends_with("S00E02 · Behind the scenes"));
         let scoped = episode_search_target(&show, &group, &[ep]);
         assert_eq!(scoped.node_id.as_deref(), Some("e"));
         assert!(scoped.title.contains("1883 (2021) › S00E01"));

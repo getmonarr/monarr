@@ -1,4 +1,5 @@
 use super::*;
+use crate::components::seasons;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn matches_panel(app: AppState, ids: &[Value]) -> AnyView {
@@ -80,6 +81,20 @@ fn season(n: &Value) -> Option<i64> {
     opt_i_field(n, &["index_number", "season"])
 }
 
+// The catalog uses "special" for both the season and individual numbered entries.
+pub(super) fn is_season(n: &Value) -> bool {
+    matches!(s_field(n, &["node_kind", "kind"]), "season" | "special")
+        && opt_i_field(n, &["secondary_index"]).is_none()
+}
+
+pub(super) fn is_episode(n: &Value) -> bool {
+    match s_field(n, &["node_kind", "kind"]) {
+        "episode" => true,
+        "special" => !is_season(n),
+        _ => false,
+    }
+}
+
 pub(super) fn available(node: &Value, covered: bool) -> bool {
     node_status_badge(node, covered).1 == "Available" || s_field(node, &["status"]) == "upgradeable"
 }
@@ -87,7 +102,7 @@ pub(super) fn available(node: &Value, covered: bool) -> bool {
 fn episode_stats(nodes: &[Value], covered: &BTreeSet<&str>, now: f64) -> BTreeMap<i64, Season> {
     let mut by_season = BTreeMap::<i64, Season>::new();
     for n in nodes {
-        if s_field(n, &["node_kind"]) != "episode" {
+        if !is_episode(n) {
             continue;
         }
         let Some(num) = season(n) else { continue };
@@ -239,13 +254,28 @@ pub(super) struct PanelState {
     query: RwSignal<String>,
     season: RwSignal<String>,
     missing: RwSignal<bool>,
+    open_seasons: RwSignal<BTreeSet<i64>>,
+    folded_matches: RwSignal<BTreeSet<i64>>,
     expanded: RwSignal<Option<String>>,
     busy: RwSignal<Option<String>>,
 }
 
 impl PanelState {
+    pub(super) fn new() -> Self {
+        let panel = Self::default();
+        // Reveal fresh results without changing the user's unfiltered seasons.
+        k::effect(Box::new(move || {
+            panel.query.track();
+            panel.season.track();
+            panel.missing.track();
+            panel.folded_matches.update(BTreeSet::clear);
+        }));
+        panel
+    }
+
     pub(super) fn clear(self) {
         self.busy.set(None);
+        self.open_seasons.update(BTreeSet::clear);
         self.reset_filters();
     }
 
@@ -265,14 +295,7 @@ impl PanelState {
                 .filter(|&&s| s != 0)
                 .chain(seasons.keys().filter(|&&s| s == 0))
             {
-                choices.push((
-                    num.to_string(),
-                    if num == 0 {
-                        "Specials".into()
-                    } else {
-                        format!("Season {num}")
-                    },
-                ));
+                choices.push((num.to_string(), seasons::label(num)));
             }
             controls.push(dom::select_ex(
                 "",
@@ -358,12 +381,12 @@ fn monitor_button(
         return None;
     }
     let monitored = n.get("monitored").and_then(Value::as_bool)?;
-    let group = matches!(kind, "season" | "special");
+    let group = is_season(n);
     let action = if monitored { "Unmonitor" } else { "Monitor" };
     let aria = if group {
         Some(format!("Monitor {label}"))
     } else {
-        (kind == "episode").then(|| format!("{action} {label}"))
+        is_episode(n).then(|| format!("{action} {label}"))
     };
     let pressed = group.then(|| monitored.to_string());
     let caption = if group {
@@ -455,103 +478,59 @@ fn file_actions(
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct List {
+    pub(super) app: AppState,
+    pub(super) item: StoredValue<Value>,
+    pub(super) nodes: StoredValue<Vec<Value>>,
+    pub(super) files: StoredValue<Vec<Value>>,
     pub(super) panel: PanelState,
     pub(super) can_play: bool,
     pub(super) links: Option<RwSignal<LinkState>>,
 }
 
-pub(super) fn entries(
-    app: AppState,
-    item: &Value,
-    nodes: &[Value],
-    files: &[Value],
-    covered: &[String],
-    List {
-        panel,
-        can_play,
-        links,
-    }: List,
-) -> AnyView {
-    let item_kind = s_field(item, &["kind"]);
-    let tv = video_kind(item_kind) == Some("tv");
-    let now = js_sys::Date::now();
-    let covered: BTreeSet<&str> = covered.iter().map(String::as_str).collect();
-    let stats = episode_stats(nodes, &covered, now);
-    let mut sequence: Vec<_> = nodes.iter().collect();
-    if tv {
-        sequence.sort_by_key(|row| {
-            let number = season(row).unwrap_or(i64::MAX);
-            (
-                number == 0,
-                number,
-                s_field(row, &["node_kind"]) == "episode",
-                i_field(row, &["secondary_index"]),
-            )
-        });
-    }
-    let mut by_node = BTreeMap::<&str, Option<&Value>>::new();
-    for file in files {
-        for nid in arr_field(file, &["node_ids"])
-            .iter()
-            .filter_map(Value::as_str)
-        {
-            by_node
-                .entry(nid)
-                .and_modify(|f| *f = None)
-                .or_insert(Some(file));
-        }
-    }
-    let item_sv = StoredValue::new(item.clone());
-    let nodes_sv = StoredValue::new(nodes.to_vec());
-    let mut index = Vec::new();
-    let mut rows = Vec::new();
-    let mut controls = Vec::new();
-    let matching = StoredValue::new(Vec::new());
-    let visible = Memo::new(move |_| {
-        let query = panel.query.get();
-        let selected = panel.season.get();
-        let missing = panel.missing.get();
-        matching.with_value(|idx| matching_rows(idx, &query, &selected, missing))
-    });
-    for (row, n) in sequence.into_iter().enumerate() {
-        let nkind = s_field(n, &["node_kind"]);
+enum ActionTarget {
+    Season,
+    Episode,
+    PlayableEpisode,
+    Other,
+}
+
+struct Entry {
+    row: usize,
+    label: String,
+    status: (&'static str, &'static str),
+    file: Option<usize>,
+    episode: bool,
+}
+
+#[derive(Default)]
+struct Group {
+    label: Option<String>,
+    actions: Vec<AnyView>,
+    episodes: Vec<Entry>,
+}
+
+impl List {
+    fn actions(self, n: &Value, label: &str, target: ActionTarget) -> (Vec<AnyView>, AnyView) {
+        let Self { app, panel, .. } = self;
         let nid = s_field(n, &["id"]);
-        let number = season(n);
-        let group = tv
-            && matches!(nkind, "season" | "special")
-            && opt_i_field(n, &["secondary_index"]).is_none();
-        let ep = tv && nkind == "episode";
-        let label = if group && number == Some(0) {
-            "Specials".to_owned()
-        } else {
-            format_node_label(item_kind, n)
-        };
-        let mon = n.get("monitored").and_then(Value::as_bool);
-        let monitoring = match mon {
-            Some(true) => "Monitored",
-            Some(false) => "Unmonitored",
-            None => "",
-        };
-        let mut actions: Vec<_> = monitor_button(app, item, n, panel.busy, &label)
+        let mut actions: Vec<_> = self
+            .item
+            .with_value(|item| monitor_button(app, item, n, panel.busy, label))
             .into_iter()
             .collect();
-        let file = if ep && !nid.is_empty() {
-            by_node.get(nid).copied().flatten()
-        } else {
-            None
-        };
-        let playable = file.filter(|f| !s_field(f, &["media_file_id"]).is_empty() && can_play);
         let mut quick = sk::empty();
         if !nid.is_empty() {
             let node = n.clone();
             let search = move || {
-                let target = item_sv.with_value(|item| {
-                    nodes_sv.with_value(|nodes| episode_search_target(item, &node, nodes))
+                let target = self.item.with_value(|item| {
+                    self.nodes
+                        .with_value(|nodes| episode_search_target(item, &node, nodes))
                 });
                 app.isearch_target.set(Some(target));
             };
-            if group || (ep && playable.is_none()) {
+            if matches!(target, ActionTarget::Season | ActionTarget::Episode) {
                 let hint = format!("Search for {label}");
                 let button = dom::btn_kids(
                     "btn ghost episode-search",
@@ -560,12 +539,12 @@ pub(super) fn entries(
                     Box::new(search),
                     vec![dom::icon(IconKind::Search, 17)],
                 );
-                if group {
+                if matches!(target, ActionTarget::Season) {
                     actions.push(button);
                 } else {
                     quick = button;
                 }
-            } else if ep {
+            } else if matches!(target, ActionTarget::PlayableEpisode) {
                 actions.push(dom::btn_aria(
                     "btn xs",
                     "Search".into(),
@@ -578,17 +557,52 @@ pub(super) fn entries(
                 actions.push(dom::btn("btn xs", "Search", search));
             }
         }
+        (actions, quick)
+    }
+
+    fn entry(self, entry: &Entry, visible: Memo<Option<Matches>>) -> AnyView {
+        self.nodes.with_value(|nodes| {
+            self.files.with_value(|files| {
+                let n = &nodes[entry.row];
+                let file = entry.file.map(|i| &files[i]);
+                self.render(entry, n, file, visible)
+            })
+        })
+    }
+
+    fn render(
+        self,
+        entry: &Entry,
+        n: &Value,
+        file: Option<&Value>,
+        visible: Memo<Option<Matches>>,
+    ) -> AnyView {
+        let Self {
+            app, panel, links, ..
+        } = self;
+        let row = entry.row;
+        let label = entry.label.clone();
+        let (tone, status) = entry.status;
+        let nid = s_field(n, &["id"]);
         let title = s_field(n, &["title"]).trim();
         let date = s_field(n, &["air_or_release_at", "air_date", "release_date"]);
         let date = date.get(..10).unwrap_or(date).to_owned();
-        let (tone, status) = episode_status(n, covered.contains(nid), now);
-        if ep {
-            index.push(EpisodeIndex {
-                row,
-                number,
-                search: format!("{label} {title}").to_lowercase(),
-                missing: status == "Missing",
-            });
+        let playable = file.filter(|f| !s_field(f, &["media_file_id"]).is_empty() && self.can_play);
+        let target = if playable.is_some() {
+            ActionTarget::PlayableEpisode
+        } else if entry.episode {
+            ActionTarget::Episode
+        } else {
+            ActionTarget::Other
+        };
+        let (mut actions, mut quick) = self.actions(n, &label, target);
+        let mon = n.get("monitored").and_then(Value::as_bool);
+        let monitoring = match mon {
+            Some(true) => "Monitored",
+            Some(false) => "Unmonitored",
+            None => "",
+        };
+        if entry.episode {
             let mut meta = Vec::new();
             if !date.is_empty() {
                 meta.push(date);
@@ -623,11 +637,11 @@ pub(super) fn entries(
                     .set((!expanded.get_untracked()).then(|| key.clone()));
             };
             let title = if title.is_empty() {
-                label.clone()
+                label.to_owned()
             } else {
                 title.to_owned()
             };
-            rows.push(view!{
+            view!{
                 <div class="episode-row" role="listitem" hidden=move || visible.with(|set|set.as_ref().is_some_and(|s|!s.rows.contains(&row)))>
                     <button class="episode-summary" type="button" aria-expanded=move || expanded.get().to_string() on:click=toggle>
                         {dom::icon(IconKind::ChevronRight,16)}
@@ -641,21 +655,10 @@ pub(super) fn entries(
                     {quick}
                     <div class="episode-more" hidden=move || !expanded.get()>{more}</div>
                 </div>
-            }.into_any());
-        } else if group {
-            let stats = number.and_then(|s| stats.get(&s));
-            let counts = stats
-                .map(Season::summary)
-                .unwrap_or_else(|| "No episode information".into());
-            rows.push(view!{
-                <div class="season-heading" role="listitem" hidden=move || visible.with(|set|set.as_ref().is_some_and(|s| !s.seasons.contains(&number)))>
-                    <div class="season-name"><h3>{label}</h3><span>{counts}</span></div>
-                    <div class="flex wrap">{actions}</div>
-                </div>
-            }.into_any());
+            }.into_any()
         } else {
             let name = (!title.is_empty()).then(|| sk::sensitive(title.to_owned()));
-            rows.push(view!{
+            view!{
                 <div class="item-entry" role="listitem" hidden=move || visible.with(Option::is_some)>
                     <div class="item-entry-label"><strong>{label}</strong>{name}
                         <span class="field-hint">{date}</span>
@@ -663,9 +666,153 @@ pub(super) fn entries(
                     <div class="item-entry-status">{dom::status_badge(tone,status.into())}<span class="field-hint">{monitoring}</span></div>
                     <div class="flex wrap item-entry-actions">{actions}</div>
                 </div>
-            }.into_any());
+            }.into_any()
         }
     }
+
+    fn group(
+        self,
+        number: i64,
+        group: Group,
+        counts: String,
+        visible: Memo<Option<Matches>>,
+    ) -> AnyView {
+        let panel = self.panel;
+        let label = group.label.unwrap_or_else(|| seasons::label(number));
+        let disclosure = (!group.episodes.is_empty()).then(|| {
+            let expanded = Memo::new(move |_| {
+                visible.with(|matches| match matches {
+                    Some(hits) => {
+                        hits.seasons.contains(&Some(number))
+                            && panel.folded_matches.with(|set| !set.contains(&number))
+                    }
+                    None => panel.open_seasons.with(|set| set.contains(&number)),
+                })
+            });
+            let toggle = Box::new(move || {
+                let seasons = if visible.with_untracked(Option::is_some) {
+                    panel.folded_matches
+                } else {
+                    panel.open_seasons
+                };
+                seasons.update(|set| {
+                    if !set.remove(&number) {
+                        set.insert(number);
+                    }
+                });
+            });
+            let episodes = Box::new(move || {
+                let rows = group
+                    .episodes
+                    .iter()
+                    .map(|ep| self.entry(ep, visible))
+                    .collect();
+                div_role("season-episodes", "list", rows)
+            });
+            seasons::Disclosure {
+                expanded,
+                toggle,
+                episodes,
+            }
+        });
+        let section = seasons::section(label, counts, group.actions, disclosure);
+        view! {
+            <div class="season-group" role="listitem" hidden=move || visible.with(|set|set.as_ref().is_some_and(|s| !s.seasons.contains(&Some(number))))>
+                {section}
+            </div>
+        }.into_any()
+    }
+}
+
+pub(super) fn entries(list: List, covered: &[String]) -> AnyView {
+    let List {
+        item: item_sv,
+        panel,
+        links,
+        ..
+    } = list;
+    let item_kind = item_sv.with_value(|item| s_field(item, &["kind"]).to_owned());
+    let tv = video_kind(&item_kind) == Some("tv");
+    let now = js_sys::Date::now();
+    let covered: BTreeSet<&str> = covered.iter().map(String::as_str).collect();
+    let mut index = Vec::new();
+    let mut ungrouped = Vec::new();
+    let mut controls = Vec::new();
+    let mut groups = BTreeMap::<(bool, i64), Group>::new();
+    let stats = list.nodes.with_value(|nodes| {
+        let stats = episode_stats(nodes, &covered, now);
+        let mut by_node = BTreeMap::new();
+        list.files.with_value(|files| {
+            for (i, file) in files.iter().enumerate() {
+                for nid in arr_field(file, &["node_ids"])
+                    .iter()
+                    .filter_map(Value::as_str)
+                {
+                    by_node
+                        .entry(nid.to_owned())
+                        .and_modify(|f| *f = None)
+                        .or_insert(Some(i));
+                }
+            }
+        });
+        for (row, n) in nodes.iter().enumerate() {
+            let nid = s_field(n, &["id"]);
+            let number = season(n);
+            let parent = tv && is_season(n);
+            let episode = tv && is_episode(n);
+            let label = if parent && number == Some(0) {
+                "Specials".to_owned()
+            } else {
+                format_node_label(&item_kind, n)
+            };
+            if let Some(num) = number.filter(|_| parent) {
+                let group = groups.entry((num == 0, num)).or_default();
+                group
+                    .actions
+                    .extend(list.actions(n, &label, ActionTarget::Season).0);
+                group.label = Some(label);
+                continue;
+            }
+            let status = episode_status(n, covered.contains(nid), now);
+            let file = if episode && !nid.is_empty() {
+                by_node.get(nid).copied().flatten()
+            } else {
+                None
+            };
+            let entry = Entry {
+                row,
+                label,
+                status,
+                file,
+                episode,
+            };
+            if episode {
+                let title = s_field(n, &["title"]).trim();
+                index.push(EpisodeIndex {
+                    row,
+                    number,
+                    search: format!("{} {title}", entry.label).to_lowercase(),
+                    missing: status.1 == "Missing",
+                });
+                // A manual import can supply episodes without a parent node.
+                if let Some(num) = number {
+                    groups
+                        .entry((num == 0, num))
+                        .or_default()
+                        .episodes
+                        .push(entry);
+                    continue;
+                }
+            }
+            ungrouped.push(entry);
+        }
+        for group in groups.values_mut() {
+            group
+                .episodes
+                .sort_by_key(|ep| i_field(&nodes[ep.row], &["secondary_index"]));
+        }
+        stats
+    });
     if !index.is_empty() {
         if panel.season.with_untracked(|s| {
             !s.is_empty()
@@ -677,7 +824,25 @@ pub(super) fn entries(
         }
         controls.push(panel.controls(&stats, index.iter().any(|ep| ep.missing)));
     }
-    matching.set_value(index);
+    let visible = Memo::new(move |_| {
+        matching_rows(
+            &index,
+            &panel.query.get(),
+            &panel.season.get(),
+            panel.missing.get(),
+        )
+    });
+    let mut rows: Vec<_> = ungrouped
+        .iter()
+        .map(|entry| list.entry(entry, visible))
+        .collect();
+    for ((_, number), group) in groups {
+        let counts = stats
+            .get(&number)
+            .map(Season::summary)
+            .unwrap_or_else(|| "No episode information".into());
+        rows.push(list.group(number, group, counts, visible));
+    }
     let status = links.map(|state| dom::dyn_v(move || state.with(|status| match status {
         LinkState::Looking => view!{<span role="status" class="field-hint">"Checking for matching torrents…"</span>}.into_any(),
         LinkState::Retry => dom::btn("btn sm", "Retry torrent lookup", move || {
@@ -717,6 +882,8 @@ mod tests {
             .map(|_| json!({"node_kind":"episode","index_number":1,"status":"available"}))
             .collect();
         nodes.push(json!({"node_kind":"season","index_number":1,"status":"wanted"}));
+        nodes.push(json!({"node_kind":"special","index_number":0}));
+        nodes.push(json!({"node_kind":"special","index_number":0,"secondary_index":2,"status":"available"}));
         nodes.push(json!({"node_kind":"episode","index_number":0,"monitored":false}));
         nodes
             .push(json!({"node_kind":"episode","id":"covered","index_number":2,"status":"wanted"}));
@@ -724,10 +891,10 @@ mod tests {
         let counts = episode_stats(&nodes, &BTreeSet::from(["covered"]), 0.);
         assert_eq!(counts[&3].summary(), "1 of 1 available");
         let (label, progress) = title_availability(&Value::Null, &nodes, 0);
-        assert_eq!(label, "131 of 133 episodes available");
-        assert_eq!(progress, Some((131, 133)));
+        assert_eq!(label, "132 of 134 episodes available");
+        assert_eq!(progress, Some((132, 134)));
         assert_eq!(counts[&1].summary(), "130 of 130 available");
-        assert_eq!(counts[&0].summary(), "0 of 1 available");
+        assert_eq!(counts[&0].summary(), "1 of 2 available");
         assert_eq!(counts[&2].summary(), "1 of 1 available");
         assert_eq!(Season::default().summary(), "No episode information");
     }
