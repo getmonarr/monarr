@@ -40,6 +40,32 @@ fn confirmed(samples: &[(u32, Evidence)]) -> bool {
     high - low >= WINDOW
 }
 
+// Dialogue often continues immediately after a positive window. Sample
+// either side of that passage before searching farther away. Keep a hard
+// bound on work and never follow a long upload into the next story.
+fn next_cut(samples: &[(u32, Evidence)], duration: f64) -> Option<u32> {
+    let fresh = |start: &u32| {
+        (40..=360).contains(start)
+            && f64::from(start + WINDOW) <= duration
+            && !samples.iter().any(|(old, _)| old == start)
+    };
+    if let Some(at) = STARTS.into_iter().find(fresh) {
+        return Some(at);
+    }
+    if confirmed(samples)
+        || samples.iter().any(|(_, v)| *v == Evidence::Other)
+        || samples.len() >= STARTS.len() + EXTRA.len() + 4
+    {
+        return None;
+    }
+    let adjacent = samples
+        .iter()
+        .rev()
+        .filter(|(_, v)| *v == Evidence::Russian)
+        .flat_map(|(at, _)| [at + WINDOW, at.saturating_sub(WINDOW)]);
+    adjacent.chain(EXTRA).find(fresh)
+}
+
 // Require exactly one result per invocation. An invalid result is a failed
 // check, not a low-confidence vote that can be discarded.
 fn detection(log: &[u8]) -> Result<(&str, f64)> {
@@ -327,17 +353,7 @@ async fn verify(ffmpeg: &Path, path: &Path) -> Result<()> {
     let original = StorageEngine::inspect_file(path)?;
     let (duration, tagged) = probe(ffmpeg, path).await?;
     let mut samples = Vec::with_capacity(STARTS.len() + EXTRA.len());
-    for start in STARTS.into_iter().chain(EXTRA) {
-        if f64::from(start + WINDOW) > duration {
-            continue;
-        }
-        // Always finish the primary screen. Shifted cuts cannot outvote
-        // another language or be used to justify escalation.
-        if !STARTS.contains(&start)
-            && (confirmed(&samples) || samples.iter().any(|(_, v)| *v == Evidence::Other))
-        {
-            break;
-        }
+    while let Some(start) = next_cut(&samples, duration) {
         let result = tokio::time::timeout(
             Duration::from_secs(20),
             sample(ffmpeg, path, &model, start, false),
@@ -506,6 +522,26 @@ mod tests {
         assert_eq!(check("ru (p = 0.979999)", good), Evidence::Other);
         assert_eq!(check("zh (p = 0.998270)", good), Evidence::Other);
         assert!(reviewed(b"", good.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn disjoint_continuation_waits_for_every_primary_cut_and_respects_vetoes() {
+        use Evidence::*;
+        let mut votes = vec![
+            (103, Russian),
+            (148, Inconclusive),
+            (200, Inconclusive),
+            (244, Inconclusive),
+            (293, Inconclusive),
+        ];
+        assert_eq!(next_cut(&votes, 430.), Some(333));
+        votes.push((333, Inconclusive));
+        assert_eq!(next_cut(&votes, 430.), Some(133));
+        votes.push((133, Inconclusive));
+        assert_eq!(next_cut(&votes, 430.), Some(73));
+        votes.push((73, Other));
+        assert_eq!(next_cut(&votes, 430.), None);
+        assert!(!confirmed(&votes));
     }
 
     #[test]

@@ -34,7 +34,7 @@ fn invalid() -> MonarrError {
     )
 }
 
-const SPEECH_REVISION: u64 = 3;
+const SPEECH_REVISION: u64 = 4;
 
 fn schedule_key(id: &str) -> String {
     format!("tv.youtube.edition_schedule.{id}")
@@ -302,8 +302,9 @@ impl MonarrRuntime {
             return Ok(false);
         }
         let due = binding["next"].as_i64().is_none_or(|t| t <= now);
-        let upgrade =
+        let prior_titles =
             binding["speech_revision"].is_null() || binding["speech_revision"].as_u64() == Some(2);
+        let upgrade = prior_titles || binding["speech_revision"].as_u64() == Some(3);
         if !due && !upgrade {
             return Ok(false);
         }
@@ -325,7 +326,7 @@ impl MonarrRuntime {
             // unmatched for a day. Recheck only a fresh title miss whose
             // official player now independently proves the missing title.
             // No change to playback, availability or provider backoff.
-            if self.youtube_provider_hold(Utc::now()).await?.is_none() {
+            if prior_titles && self.youtube_provider_hold(Utc::now()).await?.is_none() {
                 let mut budget = 8;
                 for node in nodes.iter().filter(|n| {
                     n.node_kind == CatalogNodeKind::Episode
