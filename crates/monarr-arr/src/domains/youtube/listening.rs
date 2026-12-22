@@ -21,6 +21,37 @@ struct Decision {
     dialogue: [u32; 2],
     reviewed_conflicts: Vec<u32>,
     foreign_speech: bool,
+    wordless: Option<WordlessStory>,
+}
+
+/// When there is no dialogue in the story, don't count speech in an
+/// appended segment as dialogue in the story. Require a separate review
+/// of the *entire* upload, the localized picture and the original track.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WordlessStory {
+    title_card: String,
+    russian_credits_at: u32,
+    story_end: u32,
+    whole_upload_heard: bool,
+    no_spoken_lines_in_story: bool,
+}
+impl WordlessStory {
+    fn verified(&self, pin: &Value, tagged: bool, dialogue: [u32; 2]) -> bool {
+        let [first, second] = dialogue;
+        tagged
+            && self.whole_upload_heard
+            && self.no_spoken_lines_in_story
+            && self
+                .title_card
+                .chars()
+                .any(|c| matches!(c, 'А'..='я' | 'Ё' | 'ё'))
+            && pin["title"] == self.title_card
+            && (390..=self.story_end).contains(&self.russian_credits_at)
+            && self.story_end <= first
+            && second.saturating_sub(first) >= 30
+            && u64::from(second) + 30 <= pin["duration"].as_u64().unwrap_or_default()
+    }
 }
 fn held() -> MonarrError {
     MonarrError::Policy(
@@ -54,14 +85,26 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 impl Decision {
-    fn confirms(&self, id: &str, digest: &str, conflicts: &[u32]) -> bool {
+    fn confirms(
+        &self,
+        id: &str,
+        digest: &str,
+        conflicts: &[u32],
+        pin: &Value,
+        tagged: bool,
+    ) -> bool {
         self.challenge_id == id
             && self.pcm_sha256 == digest
             && self.language == "ru"
             && !self.foreign_speech
             && self.reviewed_conflicts == conflicts
-            && self.dialogue.iter().all(|s| (40..=360).contains(s))
-            && self.dialogue[1] >= self.dialogue[0] + 30
+            && match &self.wordless {
+                None => {
+                    self.dialogue.iter().all(|s| (40..=360).contains(s))
+                        && self.dialogue[1] >= self.dialogue[0] + 30
+                }
+                Some(story) => conflicts.is_empty() && story.verified(pin, tagged, self.dialogue),
+            }
     }
 }
 struct OpenReview(PathBuf, PathBuf);
@@ -123,7 +166,13 @@ impl SpeechReview {
         fs::remove_file(Path::new(CONTROL).join("request.json")).map_err(|_| held())?;
         Ok(())
     }
-    pub(super) async fn listen(&self, path: &Path, digest: &str, conflicts: &[u32]) -> Result<()> {
+    pub(super) async fn listen(
+        &self,
+        path: &Path,
+        digest: &str,
+        conflicts: &[u32],
+        tagged: bool,
+    ) -> Result<()> {
         use std::io::Write;
         let dir = Path::new(CONTROL);
         if !private(dir, true) || !self.valid_time(self.retry_at, Utc::now().timestamp()) {
@@ -152,7 +201,7 @@ impl SpeechReview {
             if review.1.try_exists()? {
                 let answer: Decision = read(&review.1).ok_or_else(held)?;
                 return answer
-                    .confirms(&id, digest, conflicts)
+                    .confirms(&id, digest, conflicts, &self.upload, tagged)
                     .then_some(())
                     .ok_or_else(held);
             }
@@ -174,12 +223,13 @@ mod tests {
             dialogue: [55, 151],
             reviewed_conflicts: vec![120, 293],
             foreign_speech: false,
+            wordless: None,
         };
-        let valid = |v: &Decision| v.confirms("once", "digest", &[120, 293]);
+        let valid = |v: &Decision| v.confirms("once", "digest", &[120, 293], &Value::Null, false);
         assert!(valid(&d));
-        assert!(!d.confirms("other", "digest", &[120, 293]));
-        assert!(!d.confirms("once", "changed", &[120, 293]));
-        assert!(!d.confirms("once", "digest", &[120, 293, 333]));
+        assert!(!d.confirms("other", "digest", &[120, 293], &Value::Null, false));
+        assert!(!d.confirms("once", "changed", &[120, 293], &Value::Null, false));
+        assert!(!d.confirms("once", "digest", &[120, 293, 333], &Value::Null, false));
         d.dialogue = [150, 179];
         assert!(!valid(&d));
         d.dialogue = [150, 180];
@@ -188,6 +238,47 @@ mod tests {
         d.foreign_speech = false;
         d.language = "en".into();
         assert!(!valid(&d));
+    }
+    #[test]
+    fn appended_dialogue_cannot_substitute_for_a_full_wordless_edition_review() {
+        let mut decision = Decision {
+            challenge_id: "review".into(),
+            pcm_sha256: "pcm".into(),
+            language: "ru".into(),
+            dialogue: [430, 510],
+            reviewed_conflicts: vec![],
+            foreign_speech: false,
+            wordless: None,
+        };
+        let pin = json!({"title":"Без слов","duration":620});
+        let check = |d: &Decision| d.confirms("review", "pcm", &[], &pin, true);
+        assert!(!check(&decision));
+        decision.wordless = Some(WordlessStory {
+            title_card: "Без слов".into(),
+            russian_credits_at: 400,
+            story_end: 415,
+            whole_upload_heard: true,
+            no_spoken_lines_in_story: true,
+        });
+        assert!(check(&decision));
+        assert!(!decision.confirms("review", "pcm", &[], &pin, false));
+        assert!(!decision.confirms(
+            "review",
+            "pcm",
+            &[],
+            &json!({"title":"Другая","duration":620}),
+            true
+        ));
+        decision.reviewed_conflicts = vec![100];
+        assert!(!decision.confirms("review", "pcm", &[100], &pin, true));
+        decision.reviewed_conflicts.clear();
+        decision.dialogue = [390, 470];
+        assert!(!check(&decision));
+        decision.dialogue = [440, 600];
+        assert!(!check(&decision));
+        decision.dialogue = [430, 510];
+        decision.wordless.as_mut().unwrap().whole_upload_heard = false;
+        assert!(!check(&decision));
     }
     #[test]
     fn only_a_fresh_request_for_the_exact_long_hold_is_valid() {

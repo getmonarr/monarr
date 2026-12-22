@@ -548,7 +548,9 @@ async fn verify(
         if StorageEngine::inspect_file(path)? != original {
             return Err(uncertain());
         }
-        review.listen(path, &digest, &conflicts).await?;
+        review
+            .listen(path, &digest, &conflicts, info.tagged)
+            .await?;
         let checked = checked_pcm(ffmpeg, path, &info, &original, expected, &digest).await?;
         if info.tagged {
             return Ok(Some(checked));
