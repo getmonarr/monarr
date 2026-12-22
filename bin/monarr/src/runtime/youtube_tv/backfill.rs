@@ -34,6 +34,8 @@ fn invalid() -> MonarrError {
     )
 }
 
+const SPEECH_REVISION: u64 = 3;
+
 fn schedule_key(id: &str) -> String {
     format!("tv.youtube.edition_schedule.{id}")
 }
@@ -165,7 +167,7 @@ impl MonarrRuntime {
                     &json!({
                         "source": req.youtube_edition_source, "channel": req.channel_id,
                         "root": item.root_path, "created":item.created_at,
-                        "speech_revision":2, "next":Utc::now().timestamp()+3600
+                        "speech_revision":SPEECH_REVISION, "next":Utc::now().timestamp()+3600
                     }),
                 )
                 .await?;
@@ -214,7 +216,9 @@ impl MonarrRuntime {
             return Ok(false);
         }
         let due = binding["next"].as_i64().is_none_or(|t| t <= now);
-        if !due && !binding["speech_revision"].is_null() {
+        let upgrade =
+            binding["speech_revision"].is_null() || binding["speech_revision"].as_u64() == Some(2);
+        if !due && !upgrade {
             return Ok(false);
         }
         let _guard = self.media.lock_item_dispatch(&item.id).await;
@@ -225,7 +229,7 @@ impl MonarrRuntime {
         if self.db.get_kv(&key).await?.as_ref() != Some(&binding) {
             return Ok(false);
         }
-        if binding["speech_revision"].is_null() {
+        if upgrade {
             let retry_key = format!("{RETRY}{}", item.id);
             let mut retries = self.youtube_retries(&item.id, Utc::now()).await?;
             let old_len = retries.len();
@@ -238,7 +242,7 @@ impl MonarrRuntime {
             if retries.len() != old_len {
                 self.db.set_kv(&retry_key, &json!(retries)).await?;
             }
-            binding["speech_revision"] = json!(2);
+            binding["speech_revision"] = json!(SPEECH_REVISION);
             self.db.set_kv(&key, &binding).await?;
         }
         if !due {

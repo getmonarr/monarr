@@ -235,7 +235,10 @@ async fn sample(
     let mut cmd = local_tool(Path::new(&cli));
     cmd.args(["-t", "2", "-m"]).arg(model).args(["-l", "auto"]);
     if review {
-        cmd.args(["-nt", "-bs", "1", "-bo", "1"]);
+        // With stdin as input, whisper-cli inherits "-" as its output
+        // basename and suppresses the console transcript. Supply a basename
+        // without enabling any file output. Only the bounded pipe is read.
+        cmd.args(["-nt", "-of", "review", "-bs", "1", "-bo", "1"]);
     } else {
         cmd.arg("-dl");
     }
