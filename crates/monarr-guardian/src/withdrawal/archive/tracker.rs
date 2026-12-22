@@ -26,6 +26,19 @@ impl Clearance {
 }
 const BTN: &str = "broadcasthe.net";
 
+// Never persist provider error bodies, credentials or URLs in the review.
+fn provider_error(e: MonarrError, fallback: &str) -> MonarrError {
+    policy_error(match e {
+        MonarrError::Policy(ref s) if s == "BTN response freshness is unverified" => {
+            "response freshness"
+        }
+        MonarrError::Indexer { ref message, .. } if message.starts_with("rate limited") => {
+            "rate window changed"
+        }
+        _ => fallback,
+    })
+}
+
 fn same_release(a: &str, b: &str) -> bool {
     let normalize = |s: &str| {
         s.chars()
@@ -162,9 +175,6 @@ fn required_others(
 }
 
 impl GuardianEngine {
-    pub(super) async fn clearance(&self, policy: &StoragePolicy, a: &Archive) -> Result<Clearance> {
-        self.archive_tracker_clearance(policy, a).await
-    }
     pub(super) async fn validate_clearance(
         &self,
         policy: &StoragePolicy,
@@ -194,16 +204,12 @@ impl GuardianEngine {
         a: &Archive,
         c: &mut Clearance,
     ) -> Result<()> {
-        if c.until.saturating_duration_since(Instant::now()) < Duration::from_secs(20) {
+        if c.until.saturating_duration_since(Instant::now()) < Duration::from_secs(14) {
             *c = self.clearance(policy, a).await?;
         }
         self.validate_clearance(policy, a, c).await
     }
-    async fn archive_tracker_clearance(
-        &self,
-        policy: &StoragePolicy,
-        a: &Archive,
-    ) -> Result<Clearance> {
+    pub(super) async fn clearance(&self, policy: &StoragePolicy, a: &Archive) -> Result<Clearance> {
         let hash = &a.meta.info_hash_v1_hex;
         let pack = &a.meta.name;
         let (total, seed_secs, uploaded, downloaded) =
@@ -242,13 +248,17 @@ impl GuardianEngine {
 
         // Keep quota, cancellation and provider isolation. One account check
         // and one exact query, no snatchlist scan, retries or metadata download.
+        reader
+            .wait_archive_capacity(true)
+            .await
+            .map_err(|_| policy_error("tracker busy"))?;
         let review = async {
             let until = Instant::now() + Duration::from_secs(50);
             let intent = IndexerSearchIntent::BacklogHunt;
             let account = reader
                 .user_info_with_intent(intent)
                 .await
-                .map_err(|_| policy_error("account unavailable"))?;
+                .map_err(|e| provider_error(e, "account unavailable"))?;
             if account.hn_r != Some(0) {
                 return Err(policy_error("account obligation"));
             }
@@ -256,10 +266,14 @@ impl GuardianEngine {
                 hash: Some(json!([t.info_hash])),
                 ..Default::default()
             };
+            reader
+                .wait_archive_capacity(false)
+                .await
+                .map_err(|_| policy_error("swarm check busy"))?;
             let result = reader
                 .get_torrents(&filter, 2, 0, intent)
                 .await
-                .map_err(|_| policy_error("swarm unavailable"))?;
+                .map_err(|e| provider_error(e, "swarm unavailable"))?;
             let Some((tid, others)) = confirmed_swarm(&t, &result, minimum) else {
                 return Err(policy_error("original swarm"));
             };

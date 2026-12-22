@@ -1076,6 +1076,45 @@ impl BtnJsonRpcClient {
         Some(reader)
     }
 
+    // This is advisory. Never reserve calls, manufacture burst tokens,
+    // or bypass the arbiter, quota or breaker at the actual send boundary.
+    pub(crate) async fn archive_ready_in(&self, count: u32) -> Option<Duration> {
+        if !self.archive_review || !(1..=2).contains(&count) {
+            return None;
+        }
+        let gate = self.gate.read().ok()?.clone()?;
+        gate.breaker.check_ready().ok()?;
+        let (used, cap, reserve, _) = gate.quota.snapshot_shared().await.ok()?;
+        if cap.saturating_sub(reserve).saturating_sub(used) < count {
+            return None;
+        }
+        Some(gate.bucket.ready_in(count))
+    }
+
+    /// Wait for the local rate bucket before starting verification. Only wait
+    /// for admission, never retry a provider response or spend the reserve.
+    pub async fn wait_archive_capacity(&self, pair: bool) -> Result<()> {
+        let blocked = || MonarrError::Policy("BTN review capacity unavailable".into());
+        let start = Instant::now();
+        loop {
+            crate::gate::check_cancelled()?;
+            let count = if pair { 2 } else { 1 };
+            let mut wait = self.archive_ready_in(count).await.ok_or_else(blocked)?;
+            // A busy tracker may only have room for one call at a time.
+            // The account evidence must still be fresh after the second call.
+            if pair && start.elapsed() >= Duration::from_secs(65) {
+                wait = self.archive_ready_in(1).await.ok_or_else(blocked)?;
+            }
+            if wait.is_zero() {
+                return Ok(());
+            }
+            if start.elapsed() >= Duration::from_secs(120) {
+                return Err(blocked());
+            }
+            tokio::time::sleep(wait.min(Duration::from_secs(5))).await;
+        }
+    }
+
     fn should_cache_raw_method(method: &str) -> bool {
         !matches!(
             method,

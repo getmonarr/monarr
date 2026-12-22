@@ -57,6 +57,9 @@ impl GuardianEngine {
             digest,
             clearance,
         } = review;
+        // No catalog, audit or file locks while waiting for tracker capacity.
+        require(!reader() && permitted(dir, digest), "approval withdrawn")?;
+        self.refresh_clearance(policy, archive, clearance).await?;
         let _audit = self.audit_lock.lock().await;
         let gate = self.scheduled_write_gate().ok_or_else(held)?;
         let _permit = ScheduledWritePermit::acquire(
@@ -122,7 +125,7 @@ impl GuardianEngine {
                 && p.inspect().as_ref() == Some(&identity),
             "changed pair",
         )?;
-        self.refresh_clearance(policy, archive, clearance).await?;
+        self.validate_clearance(policy, archive, clearance).await?;
         self.check_storage_authority(&gate, MediaKind::Tv, policy)
             .await?;
         let mut receipt = json!({"state":"pending","digest":digest,"old":a.id,"replacement":b.id,

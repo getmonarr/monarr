@@ -7872,11 +7872,21 @@ mod tests {
         )?;
         assert_eq!(hub.tv_backlog_ready_in().await, Some(Duration::ZERO));
         let gate = hub.indexers.read().await[0].gate_core(clock.clone());
+        let archive = hub.btn_rpc_client().unwrap().for_archive_review().unwrap();
+        archive.wait_archive_capacity(true).await?;
         let cancel = CancellationToken::new();
         for seconds in [30, 60] {
             gate.authorize_send(IndexerSearchIntent::BacklogHunt, &cancel, true)
                 .await
                 .unwrap();
+            assert_eq!(
+                archive.archive_ready_in(2).await,
+                Some(Duration::from_secs(seconds))
+            );
+            assert_eq!(
+                archive.archive_ready_in(1).await,
+                Some(Duration::from_secs(seconds - 30))
+            );
             assert_eq!(
                 hub.tv_backlog_ready_in().await,
                 Some(Duration::from_secs(seconds))
@@ -7889,7 +7899,9 @@ mod tests {
             hub.tv_backlog_ready_in().await,
             Some(Duration::from_secs(90))
         );
+        assert!(archive.wait_archive_capacity(true).await.is_err());
         clock.advance_secs(90);
+        archive.wait_archive_capacity(true).await?;
         assert_eq!(hub.tv_backlog_ready_in().await, Some(Duration::ZERO));
 
         // Another consumer leaves one background call, enough for the search
@@ -7906,6 +7918,7 @@ mod tests {
             .try_acquire(IndexerSearchIntent::Interactive)
             .await
             .unwrap();
+        assert!(archive.wait_archive_capacity(true).await.is_err());
         assert_eq!(
             hub.tv_backlog_ready_in().await,
             Some(Duration::from_secs(3510))
