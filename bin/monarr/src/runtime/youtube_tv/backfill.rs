@@ -88,6 +88,92 @@ fn valid_index(channel: &str, rows: &[ReviewedUpload]) -> bool {
         })
 }
 
+// Playlist cards can be translated while the same video's player retains
+// the original title. Only allow a second spelling if the exact Russian
+// series, episode title and number are independently supported by the index.
+fn translated_card(r: &ReviewedUpload) -> bool {
+    let cyrillic = |c: char| matches!(c, 'а'..='я' | 'ё');
+    let label = words(&r.upload_title);
+    words(&r.title).chars().any(cyrillic)
+        && !label.chars().any(cyrillic)
+        && label.split_whitespace().any(|w| w == "episode")
+        && r.number.map_or_else(
+            || !label.chars().any(|c| c.is_numeric()),
+            |n| {
+                label
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                    .any(|w| w[0] == "episode" && w[1].parse::<u32>() == Ok(n))
+            },
+        )
+}
+
+fn localized_label(review: &ReviewedUpload, actual: &str, pins: &[ReviewedUpload]) -> bool {
+    if !translated_card(review) {
+        return false;
+    }
+    let normalized = words(actual);
+    let Some((stem, n)) = normalized.rsplit_once(" серия ") else {
+        return false;
+    };
+    let Ok(number) = n.parse::<u32>() else {
+        return false;
+    };
+    let Some(prefix) = stem.strip_suffix(&format!(" {}", words(&review.title))) else {
+        return false;
+    };
+    if number == 0 || prefix.is_empty() || n != number.to_string() {
+        return false;
+    }
+    let mut anchors = HashSet::new();
+    let mut before = false;
+    let mut after = false;
+    for other in pins {
+        if other.channel_id != review.channel_id
+            || other.season != review.season
+            || other.video_id == review.video_id
+        {
+            continue;
+        }
+        let Some(seq) = other.number else { continue };
+        if seq == number {
+            return false;
+        }
+        if other.episode.checked_add(1) == Some(review.episode)
+            && seq.checked_add(1) == Some(number)
+        {
+            before = true;
+        }
+        if review.episode.checked_add(1) == Some(other.episode)
+            && number.checked_add(1) == Some(seq)
+        {
+            after = true;
+        }
+        if words(&other.upload_title) == format!("{prefix} {} серия {seq}", words(&other.title))
+        {
+            anchors.insert(&other.video_id);
+        }
+    }
+    anchors.len() >= 2 && review.number.map_or(before && after, |seq| seq == number)
+}
+
+fn accepts_localized(nodes: &[CatalogNode], review: &ReviewedUpload, title: &str) -> bool {
+    let pins = nodes
+        .iter()
+        .filter_map(|n| {
+            let pin: ReviewedUpload =
+                serde_json::from_value(n.domain_meta["edition_upload"].clone()).ok()?;
+            (pin.title == n.title
+                && Some(pin.season) == n.index_number
+                && Some(pin.episode) == n.secondary_index
+                && json!(pin.number) == n.domain_meta["absolute_episode_number"])
+                .then_some(pin)
+        })
+        .collect::<Vec<_>>();
+    valid_index(&review.channel_id, &pins) && localized_label(review, title, &pins)
+}
+
 // The previous detector used the seven-day delay only for speech failures.
 // Only re-evaluate recent speech holds for the reviewed publisher. Search,
 // transfer, unavailable-video and provider delays are all at most one day.
@@ -233,12 +319,61 @@ impl MonarrRuntime {
             let retry_key = format!("{RETRY}{}", item.id);
             let mut retries = self.youtube_retries(&item.id, Utc::now()).await?;
             let old_len = retries.len();
-            recheck_speech_holds(
-                &self.db.list_catalog_nodes(&item.id).await?,
-                &channels[0],
-                now,
-                &mut retries,
-            );
+            let nodes = self.db.list_catalog_nodes(&item.id).await?;
+            recheck_speech_holds(&nodes, &channels[0], now, &mut retries);
+            // The previous exact-title matcher treated translated cards as
+            // unmatched for a day. Recheck only a fresh title miss whose
+            // official player now independently proves the missing title.
+            // No change to playback, availability or provider backoff.
+            if self.youtube_provider_hold(Utc::now()).await?.is_none() {
+                let mut budget = 8;
+                for node in nodes.iter().filter(|n| {
+                    n.node_kind == CatalogNodeKind::Episode
+                        && n.monitored
+                        && matches!(n.status, NodeStatus::Missing | NodeStatus::Wanted)
+                }) {
+                    let slot = airing(node);
+                    if !retries
+                        .get(&slot)
+                        .is_some_and(|end| (82801..=86400).contains(&end.saturating_sub(now)))
+                    {
+                        continue;
+                    }
+                    let Ok(card) = serde_json::from_value::<ReviewedUpload>(
+                        node.domain_meta["edition_upload"].clone(),
+                    ) else {
+                        continue;
+                    };
+                    if !translated_card(&card)
+                        || card.channel_id != channels[0]
+                        || card.title != node.title
+                    {
+                        continue;
+                    }
+                    if self.media.is_stream_deferred() {
+                        return Ok(false);
+                    }
+                    if budget == 0 {
+                        break;
+                    }
+                    budget -= 1;
+                    let Ok(Ok((owner, title, _, duration))) = tokio::time::timeout(
+                        Duration::from_secs(12),
+                        self.youtube.episode_video_details(&card.video_id),
+                    )
+                    .await
+                    else {
+                        break;
+                    };
+                    if owner == card.channel_id
+                        && duration == card.duration
+                        && words(&title) != words(&card.upload_title)
+                        && accepts_localized(&nodes, &card, &title)
+                    {
+                        retries.remove(&slot);
+                    }
+                }
+            }
             if retries.len() != old_len {
                 self.db.set_kv(&retry_key, &json!(retries)).await?;
             }
@@ -326,11 +461,20 @@ impl MonarrRuntime {
         }
         let (owner, title, _, duration) =
             self.youtube.episode_video_details(&review.video_id).await?;
-        if owner != review.channel_id
-            || words(&title) != words(&review.upload_title)
-            || duration.abs_diff(review.duration) > 3
-        {
+        if owner != review.channel_id || duration.abs_diff(review.duration) > 3 {
             return Ok(None);
+        }
+        if words(&title) != words(&review.upload_title) {
+            if !translated_card(&review) {
+                return Ok(None);
+            }
+            if !accepts_localized(
+                &self.db.list_catalog_nodes(&item.id).await?,
+                &review,
+                &title,
+            ) {
+                return Ok(None);
+            }
         }
         Ok(Some(format!(
             "https://www.youtube.com/watch?v={}",
@@ -342,6 +486,42 @@ impl MonarrRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn translated_card_requires_exact_label_number_and_publisher_anchors() {
+        let pin = |ep: i32, name: &str| ReviewedUpload {
+            channel_id: "UCaaaaaaaaaaaaaaaaaaaaaa".into(),
+            season: 2,
+            episode: ep,
+            number: Some(ep as u32 + 10),
+            title: name.into(),
+            upload_title: format!("Пример - {name} (Серия {})", ep + 10),
+            duration: 400,
+            video_id: format!("{ep:011}"),
+        };
+        let mut card = pin(4, "До встречи");
+        card.upload_title = "Example – See you! (Episode 14)".into();
+        let pins = [
+            pin(1, "Лето"),
+            pin(2, "Зима"),
+            pin(3, "Дождь"),
+            pin(5, "Ручей"),
+        ];
+        let native = "Пример - До встречи! (Серия 14)";
+        assert!(localized_label(&card, native, &pins));
+        for mismatch in [
+            "Чужой - До встречи (Серия 14)",
+            "Пример - До встречи сборник (Серия 14)",
+            "Пример - До встречи (Серия 13)",
+            "Пример - До встречи (Серия 16)",
+        ] {
+            assert!(!localized_label(&card, mismatch, &pins));
+        }
+        assert!(!localized_label(&card, native, &pins[..1]));
+        card.number = None;
+        card.upload_title = "Example - See You (New Episode)".into();
+        assert!(!localized_label(&card, native, &pins[..3]));
+        assert!(localized_label(&card, native, &pins));
+    }
     #[test]
     fn edition_index_rejects_duplicate_ownership_and_trailers() {
         let channel = "UCaaaaaaaaaaaaaaaaaaaaaa";
