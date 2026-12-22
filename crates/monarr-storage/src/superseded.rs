@@ -30,6 +30,40 @@ fn parent(path: &Path) -> Result<&Path> {
 }
 
 impl StorageEngine {
+    /// Commit a permanent archive retirement while the already reviewed inode
+    /// is pinned. No rename, staging emulation, transfer mutation or path-only
+    /// fallback. Ordinary recycling still requires exclusive rename support.
+    pub fn purge_archived_original(
+        original: &Path,
+        recovery: &Path,
+        expected: &FileIdentity,
+        lock: &std::fs::File,
+        final_check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
+        {
+            let leaf = recovery
+                .file_name()
+                .ok_or_else(|| hold("missing recovery name"))?;
+            if expected.nlink != 1
+                || expected.dev == 0
+                || expected.ino == 0
+                || expected.size_bytes == 0
+                || leaf.as_encoded_bytes().len() != 64
+                || !leaf.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit)
+                || parent(original)?.join(BIN).join(leaf).as_os_str() != recovery.as_os_str()
+            {
+                return Err(hold("invalid archive retirement"));
+            }
+            exclusive::purge_archived(original, recovery, expected, lock, final_check)
+        }
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "android")))]
+        {
+            let _ = (original, recovery, expected, lock, final_check);
+            Err(hold("descriptor-based purge unsupported"))
+        }
+    }
+
     /// Compute both journal destinations without accessing or creating anything.
     /// A change of role, path or file revision changes both opaque names.
     pub fn superseded_destinations(
@@ -304,6 +338,42 @@ mod exclusive {
         ])
     }
 
+    pub(super) fn purge_archived(
+        original: &Path,
+        recovery: &Path,
+        expected: &FileIdentity,
+        lock: &std::fs::File,
+        final_check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let side = Side::open((original, recovery))?;
+        let check = || -> Result<()> {
+            let st = fstat(lock).map_err(IoError::from)?;
+            if StorageEngine::identity_from_stat(&st) != *expected
+                || side.location(expected, &mut Vec::new())? != Original
+            {
+                return Err(hold("archive identity or recovery state changed"));
+            }
+            Ok(())
+        };
+        // The same open file description has been locked since before
+        // verification. Keep it open across unlink to prove the last link fell.
+        flock(lock, FlockOperation::NonBlockingLockExclusive)
+            .map_err(|_| hold("archive file busy"))?;
+        check()?;
+        final_check()?;
+        check()?;
+        unlinkat(&side.from, side.source, AtFlags::empty()).map_err(IoError::from)?;
+        fsync(&side.from).map_err(IoError::from)?;
+        let mut removed = expected.clone();
+        removed.nlink = 0;
+        if StorageEngine::identity_from_stat(&fstat(lock).map_err(IoError::from)?) != removed
+            || side.names(&removed, &mut Vec::new())? != (false, false)
+        {
+            return Err(hold("archive file still linked or name reused"));
+        }
+        Ok(())
+    }
+
     // After removing the download, only the library's staged name may remain.
     // Check even the emptied side for directory swaps or reappearing names.
     fn check_purge(sides: &[Side<'_>], expected: &FileIdentity) -> Result<()> {
@@ -421,6 +491,58 @@ mod tests {
         fs::hard_link(&dl, &lib)?;
         let expected = StorageEngine::inspect_file(&lib)?;
         Ok((dir, lib, dl, expected))
+    }
+
+    #[test]
+    fn archive_purge_binds_lock_owner_names_and_final_authority() -> Result<()> {
+        let (_dir, old, link, _) = fixture()?;
+        fs::remove_file(&link)?;
+        let expected = StorageEngine::inspect_file(&old)?;
+        let recovery = old.parent().unwrap().join(BIN).join("a".repeat(64));
+        let lock = StorageEngine::lock_recycle_pair(&old, &recovery, &expected)?;
+        let purge =
+            || StorageEngine::purge_archived_original(&old, &recovery, &expected, &lock, || Ok(()));
+        assert!(
+            StorageEngine::purge_archived_original(&old, &recovery, &expected, &lock, || Err(
+                hold("revoked")
+            ))
+            .is_err()
+        );
+        assert_eq!(fs::read(&old)?, b"video");
+        fs::hard_link(&old, &link)?;
+        assert!(purge().is_err());
+        fs::remove_file(&link)?;
+        fs::rename(&old, &link)?;
+        fs::write(&old, b"other")?;
+        assert!(purge().is_err());
+        assert_eq!(fs::read(&old)?, b"other");
+        fs::remove_file(&old)?;
+        fs::rename(&link, &old)?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(recovery.parent().unwrap())?;
+        fs::write(&recovery, b"held")?;
+        assert!(purge().is_err());
+        assert_eq!(fs::read(&recovery)?, b"held");
+        let other = fs::File::open(&recovery)?;
+        fs::remove_file(&recovery)?;
+        assert!(
+            StorageEngine::purge_archived_original(&old, &recovery, &expected, &other, || Ok(()))
+                .is_err()
+        );
+        assert!(
+            StorageEngine::purge_archived_original(&old, &recovery, &expected, &lock, || {
+                fs::hard_link(&old, &link)?;
+                Ok(())
+            })
+            .is_err()
+        );
+        fs::remove_file(&link)?;
+        purge()?;
+        assert!(!old.exists() && !recovery.exists());
+        assert_eq!(std::os::unix::fs::MetadataExt::nlink(&lock.metadata()?), 0);
+        assert!(purge().is_err());
+        Ok(())
     }
 
     #[test]

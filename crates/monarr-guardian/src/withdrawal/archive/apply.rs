@@ -1,5 +1,6 @@
-//! Retire a single approved file. Only staged, single-link inodes may be
-//! unlinked. Keep the pending receipt on ambiguous failures, never retry.
+//! Keep the reviewed inode locked in place through the database commit.
+//! Only a new, independently verified approval can reconcile an interrupted
+//! attempt. Nothing is moved before the last safety checks succeed.
 use super::*;
 use crate::withdrawal_proof::no_sidecars;
 use monarr_db::{rusqlite::TransactionBehavior, Database};
@@ -23,23 +24,27 @@ pub(super) fn progress(report: &Value, c: &Candidate) -> Result<Value> {
     Ok(next)
 }
 
-struct Stage {
-    original: PathBuf,
-    dest: PathBuf,
-    identity: FileIdentity,
-    armed: bool,
-}
-impl Drop for Stage {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = StorageEngine::restore_recycled_file(
-                &self.original,
-                &self.dest,
-                &self.identity,
-                None,
-            );
-        }
-    }
+// A pending receipt can predate a failed exclusive rename. Never retry it
+// directly. The caller requires the original name, no recovery entry, the
+// same bytes, and an independently approved full pack review.
+fn reconcile(prior: &Value, next: &Value) -> bool {
+    prior["state"] == "pending"
+        && prior["digest"]
+            .as_str()
+            .is_some_and(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+        && prior["digest"] != next["digest"]
+        && [
+            "old",
+            "replacement",
+            "original",
+            "destination",
+            "identity",
+            "hash",
+            "verified_pieces",
+            "seed_secs",
+        ]
+        .iter()
+        .all(|k| !prior[*k].is_null() && prior[*k] == next[*k])
 }
 
 impl GuardianEngine {
@@ -93,7 +98,6 @@ impl GuardianEngine {
         let live = || !reader() && permitted(dir, digest) && self.category_clear(archive);
         require(
             live()
-                && self.db.get_kv(&key).await?.is_none()
                 && StorageEngine::recycle_file(&a.path, &dest, &identity, false)?
                     == RecycleLocation::Original,
             "staging preflight",
@@ -131,30 +135,27 @@ impl GuardianEngine {
         let mut receipt = json!({"state":"pending","digest":digest,"old":a.id,"replacement":b.id,
             "original":a.path,"destination":dest,"identity":identity,"at":Utc::now(),"hash":hash,
             "verified_pieces":archive.meta.pieces_v1.len(),"seed_secs":archive.seed_secs});
-        self.db.set_kv(&key, &receipt).await?;
+        if let Some(prior) = self.db.get_kv(&key).await? {
+            require(
+                reconcile(&prior, &receipt),
+                "conflicting retirement receipt",
+            )?;
+            let archive_key = format!("{key}.prior.{}", prior["digest"].as_str().ok_or_else(held)?);
+            require(
+                self.db.get_kv(&archive_key).await?.is_none(),
+                "used approval",
+            )?;
+            self.db
+                .set_kv_batch(&[(&archive_key, &prior), (&key, &receipt)])
+                .await?;
+        } else {
+            self.db.set_kv(&key, &receipt).await?;
+        }
         ra.check_current(&a)?;
         rb.check_current(&b)?;
         require(live() && clearance.fresh(), "review interrupted")?;
-        let mut stage = Stage {
-            original: a.path.clone(),
-            dest: dest.clone(),
-            identity: identity.clone(),
-            armed: true,
-        };
-        require(
-            StorageEngine::recycle_file(&a.path, &dest, &identity, true)?
-                == RecycleLocation::Staged,
-            "staging",
-        )?;
-        let mut staged = a.clone();
-        staged.path = dest.clone();
-        let staged_revision = self.db.capture_file_revision(&staged).await?;
-        require(
-            staged_revision.sha256() == p.original_digest,
-            "staged bytes",
-        )?;
         self.transfers
-            .verify_archived_payload(hash, &identity, &dest, &a.path)
+            .verify_archived_payload(hash, &identity, &a.path, &a.path)
             .await?;
         self.db.ensure_catalog_acquisition_allowed(&p.item).await?;
         let _commit = self.lock_storage_policy().await;
@@ -195,59 +196,57 @@ impl GuardianEngine {
                 )?;
                 Database::set_kv_tx(&tx, &key, &receipt)?;
                 Database::set_kv_tx(&tx, STATUS, &next)?;
-                rb.check_current(&b)?;
-                staged_revision.check_current(&staged)?;
-                require(
-                    no_sidecars(&a.path) == Some(true)
-                        && b.path.canonicalize()? == b.path
-                        && permitted(&dir, &digest)
-                        && !reader()
-                        && Instant::now() < until,
-                    "commit guard",
-                )?;
-                // The descriptor-based purge takes its own exclusive flock,
-                // reopens both names and checks the exact staged identity.
-                drop(file_lock);
-                StorageEngine::purge_staged_original(&a.path, &dest, None, &identity)?;
-                stage.armed = false;
-                drop(stage);
+                StorageEngine::purge_archived_original(
+                    &a.path,
+                    &dest,
+                    &identity,
+                    &file_lock,
+                    || {
+                        require(
+                            no_sidecars(&a.path) == Some(true)
+                                && b.path.canonicalize()? == b.path
+                                && a.path.canonicalize()? == a.path
+                                && permitted(&dir, &digest)
+                                && !reader()
+                                && Instant::now() < until,
+                            "commit guard",
+                        )?;
+                        rb.check_current(&b)?;
+                        ra.check_current(&a)
+                    },
+                )
+                .map_err(|e| match e {
+                    MonarrError::Storage(_) => policy_error("locked file identity"),
+                    MonarrError::Io(_) => policy_error("filesystem"),
+                    other => other,
+                })?;
                 tx.commit().map_err(db_error)
             })
             .await
     }
 }
 
-#[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
+#[cfg(test)]
 #[test]
-fn archive_interrupted_after_staging_restores_original() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let original = root.path().canonicalize()?.join("old.mkv");
-    fs::write(&original, b"preserve this payload")?;
-    let dest = original
-        .parent()
-        .unwrap()
-        .join(".monarr-recycle")
-        .join("0".repeat(64));
-    let identity = StorageEngine::inspect_file(&original)?;
-    {
-        let _guard = Stage {
-            original: original.clone(),
-            dest: dest.clone(),
-            identity: identity.clone(),
-            armed: true,
-        };
-        assert_eq!(
-            StorageEngine::recycle_file(&original, &dest, &identity, true)?,
-            RecycleLocation::Staged
-        );
-        assert!(!original.exists() && dest.is_file());
+fn archive_prior_attempt_requires_independent_approval_and_identical_payload() {
+    let mut prior = json!({"state":"pending","digest":"a".repeat(64),"old":"o","replacement":"k","original":"/a",
+        "destination":"/b","identity":[1,2,3],"hash":"h","verified_pieces":12,"seed_secs":123});
+    assert!(!reconcile(&prior, &prior));
+    let mut next = prior.clone();
+    next["digest"] = json!("b".repeat(64));
+    assert!(reconcile(&prior, &next));
+    for field in [
+        "replacement",
+        "original",
+        "destination",
+        "identity",
+        "hash",
+        "seed_secs",
+    ] {
+        let mut changed = prior.clone();
+        changed[field] = Value::Null;
+        assert!(!reconcile(&changed, &next));
     }
-    assert!(!dest.exists());
-    assert_eq!(identity, StorageEngine::inspect_file(&original)?);
-    let lock = StorageEngine::lock_recycle_pair(&original, &dest, &identity)?;
-    StorageEngine::recycle_file(&original, &dest, &identity, true)?;
-    drop(lock);
-    StorageEngine::purge_staged_original(&original, &dest, None, &identity)?;
-    assert!(!original.exists() && !dest.exists());
-    Ok(())
+    prior["state"] = json!("deleted");
+    assert!(!reconcile(&prior, &next));
 }

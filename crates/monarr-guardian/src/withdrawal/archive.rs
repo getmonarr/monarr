@@ -5,7 +5,7 @@ use monarr_core::{compute_policy_digest, MediaKind};
 use monarr_db::{MediaFileEntry, MediaRevision};
 use monarr_storage::FileIdentity;
 use serde_json::Value;
-use std::{collections::HashSet, fs, path::PathBuf, time::Instant};
+use std::{collections::HashSet, fs, time::Instant};
 mod evidence;
 mod tracker;
 use evidence::Archive;
