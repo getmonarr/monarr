@@ -333,6 +333,19 @@ impl ControlPlane for TestControl {
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
         Ok(self.transfers.read().await.clone())
     }
+    async fn transfer_titles(&self, hashes: &[String]) -> Result<HashMap<String, Value>> {
+        // A library item with the transfer's hash as its ID stands in for the link.
+        let library = self.library.read().await;
+        Ok(library
+            .iter()
+            .filter(|item| hashes.contains(&item.id))
+            .map(|item| {
+                let mut title = item.metadata_json.clone();
+                title["title"] = json!(item.title);
+                (item.id.clone(), title)
+            })
+            .collect())
+    }
     async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
         if self.cfg.read().await.general.lock_runtime_mutations {
             return Err(MonarrError::Policy("runtime mutations locked".into()));
@@ -2115,6 +2128,90 @@ async fn dashboard_summaries_count_visible_matches_before_paging_without_sending
             "{uri}"
         );
     }
+}
+
+#[tokio::test]
+async fn home_frames_add_titles_progress_and_the_soonest_arrivals() {
+    let tc = TestControl::with_cfg(MonarrConfig::default());
+    let signed = "/api/v1/artwork/two?exp=9999999999&sig=good";
+    let mut show = make_catalog_item("stuck", "tv", "Glass Harbor", 2024, None, "/tv");
+    show.metadata_json = json!({ "poster_url": signed });
+    let mut film = make_catalog_item("eta-60", "movie", "Night Ferry", 2024, None, "/movies");
+    film.metadata_json = json!({ "poster_url": "/api/v1/artwork/unsigned" });
+    *tc.library.write().await = vec![show, film];
+    let mut stuck = make_transfer("stuck", "Glass.Harbor.S01E04.WEB", None, &[], "error", None);
+    stuck.progress = 0.62;
+    let mut transfers = vec![
+        stuck,
+        make_transfer("done", "Done", None, &[], "seeding", None),
+    ];
+    for (eta, progress) in [
+        (Some(300), 0.1),
+        (None, 0.2),
+        (Some(60), 0.5),
+        // The client's value for "no estimate" must not read as 100 days.
+        (Some(8_640_000), 0.9),
+        (Some(900), 0.3),
+        (Some(1200), 0.3),
+        (Some(1500), 0.3),
+    ] {
+        let hash = format!("eta-{}", eta.unwrap_or_default());
+        let mut t = make_transfer(&hash, "Some.Release", None, &[], "downloading", None);
+        (t.eta_secs, t.progress) = (eta, progress);
+        transfers.push(t);
+    }
+    *tc.transfers.write().await = transfers;
+    let app = build_router(
+        WebAppState {
+            cfg: WebConfig::default(),
+            control: Arc::new(tc),
+            mcp: None,
+            events: EventBus::default(),
+        },
+        None,
+    );
+    let uri = "/api/v1/transfers?summary=true&attention=true&frames=true";
+    let response = app
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        body["attention"],
+        json!([{
+            "info_hash": "stuck", "name": "Glass.Harbor.S01E04.WEB", "state": "Error",
+            "backend": "qbittorrent", "progress": 0.62,
+            "title": "Glass Harbor", "part": "S01E04", "poster_url": signed,
+        }])
+    );
+    let arriving = body["arriving"].as_array().unwrap();
+    let order: Vec<_> = arriving.iter().map(|t| t["info_hash"].as_str()).collect();
+    assert_eq!(
+        order,
+        [
+            "eta-60",
+            "eta-300",
+            "eta-900",
+            "eta-1200",
+            "eta-1500",
+            "eta-8640000"
+        ]
+        .map(Some)
+    );
+    assert_eq!(body["arriving_total"], 7);
+    assert_eq!(
+        arriving[0],
+        json!({
+            "info_hash": "eta-60", "name": "Some.Release", "title": "Night Ferry",
+            "progress": 0.5, "eta_secs": 60, "backend": "qbittorrent",
+        }),
+        "an unsigned picture link must not leave the server"
+    );
+    assert_eq!(arriving[5]["eta_secs"], Value::Null);
 }
 
 #[tokio::test]

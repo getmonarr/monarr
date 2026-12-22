@@ -977,6 +977,13 @@ impl ControlPlane for MonarrRuntime {
         Ok(transfers)
     }
 
+    async fn transfer_titles(
+        &self,
+        hashes: &[String],
+    ) -> Result<std::collections::HashMap<String, Value>> {
+        self.cp_transfer_titles(hashes).await
+    }
+
     #[cfg(all(feature = "bt-external", feature = "media-library"))]
     async fn annotate_transfer_rows(&self, rows: &mut [TransferInfo]) {
         checked::annotate_rows(self, rows).await;

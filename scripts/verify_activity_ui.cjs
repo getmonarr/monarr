@@ -143,6 +143,43 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   assert.deepEqual(errors, []);
   console.log('PASS cold Home tracker inspection, private lock and focus restoration after refresh');
 
+  // Posters are a choice. Home asks for them only once the user turns them on.
+  const poster = '/api/v1/artwork/glass?exp=9999999999&sig=example';
+  await page.route(base + poster, route => route.fulfill({
+    contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2 3"/>',
+  }));
+  const framed = { title: 'Glass Harbor', part: 'Season 1', poster_url: poster, progress: 0.62 };
+  await mock('transfers?summary=true&attention=true&frames=true', () => ({
+    total: 3, active: 1, blocked: 1, download_rate_bps: 900000, upload_rate_bps: 0, arriving_total: 1,
+    attention: [{ ...stalled, ...framed, state: 'Stalled' }],
+    arriving: [{ ...rows()[0], ...framed, title: 'Night Ferry', part: null, eta_secs: 120 }],
+  }));
+  await page.goto(base + '/overview');
+  await alert.filter({ hasText: 'Glass Harbor S01 · 720p' }).waitFor();
+  assert.equal(await page.locator('.frame').count(), 0);
+  const posters = page.getByRole('checkbox', { name: 'Show faults and arriving titles as posters' });
+  const setPosters = async on => {
+    await page.getByRole('button', { name: 'Customize Home' }).click();
+    assert.equal(await posters.isChecked(), !on);
+    await posters.setChecked(on);
+    await page.getByRole('button', { name: 'Save layout' }).click();
+  };
+  await setPosters(true);
+  await alert.filter({ hasText: 'Glass Harbor Season 1' }).filter({ hasText: 'Stalled at 62%' }).waitFor();
+  await alert.getByRole('button', { name: 'View trackers' }).waitFor();
+  const arrival = page.getByRole('button', { name: /^Night Ferry 62%\s2m\sleft$/ });
+  await arrival.click();
+  await report.waitFor();
+  await page.keyboard.press('Escape');
+  await report.waitFor({ state: 'detached' });
+  assert.ok(await arrival.evaluate(el => el === document.activeElement));
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await setPosters(false);
+  await alert.filter({ hasText: 'Glass Harbor S01 · 720p' }).waitFor();
+  assert.equal(await page.locator('.frame').count(), 0);
+  assert.deepEqual(errors, []);
+  console.log('PASS Home posters stay off until chosen and keep the same actions');
+
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(base + '/pipeline/transfers');
   const queue = page.getByRole('region', { name: 'Transfer queue' });

@@ -213,6 +213,14 @@ pub trait ControlPlane: Send + Sync {
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
+    /// Library `title` and signed `poster_url` by transfer hash. Pass visible
+    /// transfers only. A transfer without one clear title is left out.
+    async fn transfer_titles(
+        &self,
+        _hashes: &[String],
+    ) -> Result<std::collections::HashMap<String, Value>> {
+        Ok(Default::default())
+    }
     async fn add_transfer(&self, _req: AddTransferRequest) -> Result<TransferInfo> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }

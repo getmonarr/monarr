@@ -4,6 +4,7 @@ use crate::state::RequestsTab;
 use std::sync::Arc;
 
 const STORAGE_KEY: &str = "monarr_home_widgets";
+const POSTERS_KEY: &str = "monarr_home_posters";
 
 fn read_layout() -> Layout {
     get_stored(STORAGE_KEY)
@@ -68,6 +69,7 @@ pub(crate) fn pin_action(app: AppState) -> AnyView {
 #[derive(Clone, Copy)]
 pub(super) struct Dashboard {
     saved: RwSignal<Layout>,
+    posters: RwSignal<bool>,
     editing: RwSignal<bool>,
 }
 
@@ -75,8 +77,14 @@ impl Dashboard {
     pub(super) fn new() -> Self {
         Self {
             saved: RwSignal::new(read_layout()),
+            posters: sig_bool(get_stored(POSTERS_KEY).as_deref() == Some("true")),
             editing: sig_bool(false),
         }
+    }
+
+    /// Off unless the user chose it: Home then lists transfers in words only.
+    pub(super) fn posters(self) -> bool {
+        self.posters.get()
     }
 
     pub(super) fn customize(self) -> AnyView {
@@ -96,12 +104,16 @@ impl Dashboard {
 
     fn editor_content(self, app: AppState) -> AnyView {
         let draft = RwSignal::new(self.saved.get_untracked());
+        let posters = sig_bool(self.posters.get_untracked());
         let dragging = RwSignal::new(None::<Widget>);
         let target = RwSignal::new(None::<Widget>);
         let close = move || self.editing.set(false);
         let save = move || {
             let layout = draft.get_untracked();
             if save_layout(app, &layout) {
+                let on = posters.get_untracked();
+                set_stored(POSTERS_KEY, if on { "true" } else { "false" }, true);
+                self.posters.set(on);
                 self.saved.set(layout);
                 close();
             }
@@ -111,7 +123,8 @@ impl Dashboard {
             "Choose widths and drag or use the arrows to reorder. Saved in this browser.",
             vec![
                 btn("btn sm ghost", "Reset layout", move || {
-                    draft.set(Layout::default())
+                    draft.set(Layout::default());
+                    posters.set(false);
                 }),
                 btn("btn sm", "Cancel", close),
                 btn("btn sm primary", "Save layout", save),
@@ -145,6 +158,7 @@ impl Dashboard {
                 {head}
                 <div class="home-grid">{previews}</div>
                 {available}
+                {checkbox_row("check-row", "Show faults and arriving titles as posters", posters)}
             </section>
         }
         .into_any()

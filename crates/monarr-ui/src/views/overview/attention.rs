@@ -66,6 +66,7 @@ fn guidance(row: &Value) -> Guidance {
 pub(super) fn card(
     app: AppState,
     row: &Value,
+    poster: Option<frames::Fault>,
     can_request: bool,
     requests: PeerRequests,
 ) -> AnyView {
@@ -84,7 +85,10 @@ pub(super) fn card(
         (div_t("field-hint", guide.hint.into()), action)
     };
     let name = s_field(row, &["name"]);
-    let title = transfer_title(name);
+    let (picture, title, state) = match poster {
+        Some(fault) => (Some(fault.poster), fault.title, fault.state),
+        None => (None, transfer_title(name), state.into()),
+    };
     let release = if name.is_empty() || title == name {
         strong_cls("sensitive-text", title)
     } else {
@@ -102,34 +106,40 @@ pub(super) fn card(
             vec![div_t("sensitive-text mono", name.into())],
         )
     };
+    let reason = vec![
+        release,
+        el(
+            "transfer-status",
+            vec![span_t("transfer-state", state), hint],
+        ),
+    ];
+    match picture {
+        Some(picture) => alert_card("transfer-alert pictured", picture, reason, actions),
+        None => alert_row(error, reason, actions),
+    }
+}
+
+fn alert_row(danger: bool, reason: Vec<AnyView>, actions: AnyView) -> AnyView {
+    let (class, kind) = if danger {
+        ("transfer-alert danger", IconKind::Alert)
+    } else {
+        ("transfer-alert warn", IconKind::Warn)
+    };
+    let symbol = span_kids("transfer-symbol", vec![icon(kind, 20)]);
+    alert_card(class, symbol, reason, actions)
+}
+
+fn alert_card(
+    class: &'static str,
+    symbol: AnyView,
+    reason: Vec<AnyView>,
+    actions: AnyView,
+) -> AnyView {
     el(
-        if error {
-            "transfer-alert danger"
-        } else {
-            "transfer-alert warn"
-        },
+        class,
         vec![
-            span_kids(
-                "transfer-symbol",
-                vec![icon(
-                    if error {
-                        IconKind::Alert
-                    } else {
-                        IconKind::Warn
-                    },
-                    20,
-                )],
-            ),
-            el(
-                "transfer-reason",
-                vec![
-                    release,
-                    el(
-                        "transfer-status",
-                        vec![span_t("transfer-state", state.into()), hint],
-                    ),
-                ],
-            ),
+            symbol,
+            el("transfer-reason", reason),
             el("flex wrap transfer-actions", vec![actions]),
         ],
     )

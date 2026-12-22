@@ -1,4 +1,5 @@
 mod attention;
+mod frames;
 mod layout;
 mod widgets;
 
@@ -173,8 +174,13 @@ pub fn overview_view() -> AnyView {
             transfers.set(None);
             return;
         }
+        let path = if dashboard.posters() {
+            "/api/v1/transfers?summary=true&attention=true&frames=true"
+        } else {
+            "/api/v1/transfers?summary=true&attention=true"
+        };
         load(
-            "/api/v1/transfers?summary=true&attention=true",
+            path,
             Box::new(move |res| {
                 if queue_read.try_get_untracked() != Some(epoch) {
                     return;
@@ -379,8 +385,16 @@ pub fn overview_view() -> AnyView {
         }
         let rows = arr_field(&queue, &["attention"]);
         let can_request = peer_requests.writable.get();
+        let posters = dashboard.posters();
         for row in rows {
-            list.push(attention::card(app, row, can_request, peer_requests));
+            let poster = posters.then(|| frames::fault(row)).flatten();
+            list.push(attention::card(
+                app,
+                row,
+                poster,
+                can_request,
+                peer_requests,
+            ));
         }
         list.extend(setup);
         let current = incidents.get();
@@ -582,6 +596,7 @@ pub fn overview_view() -> AnyView {
                 ],
             ),
             el("overview-attention", vec![banners, incident_rows]),
+            frames::arriving(app, dashboard, attention),
             inspector.on_home(app),
             dashboard.editor(app),
             dashboard.grid(move |widget| match widget {

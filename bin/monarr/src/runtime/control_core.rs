@@ -3482,11 +3482,11 @@ impl MonarrRuntime {
                         }
                         let mut top_sources: Vec<monarr_core::GlobeCityRank> =
                             flows.iter().filter(|f| f.bytes_in > 0).cloned().collect();
-                        top_sources.sort_by(|a, b| b.bytes_in.cmp(&a.bytes_in));
+                        top_sources.sort_by_key(|a| std::cmp::Reverse(a.bytes_in));
                         top_sources.truncate(10);
                         let mut top_destinations: Vec<monarr_core::GlobeCityRank> =
                             flows.iter().filter(|f| f.bytes_out > 0).cloned().collect();
-                        top_destinations.sort_by(|a, b| b.bytes_out.cmp(&a.bytes_out));
+                        top_destinations.sort_by_key(|a| std::cmp::Reverse(a.bytes_out));
                         top_destinations.truncate(10);
                         let res = monarr_core::GlobeCumulativeResponse {
                             range: range_owned,
@@ -4258,6 +4258,97 @@ impl MonarrRuntime {
         }
     }
 
+    /// Choose one title's signed picture, its source and whether it is pinned.
+    /// The library and Home both use this, so they always show the same one.
+    fn artwork_slot(
+        &self,
+        metadata: &Value,
+        (cid, kind, meta_key): (&str, &str, &str),
+        row: Option<&monarr_db::CatalogArtworkRow>,
+        px_has: bool,
+        plex_mode: &str,
+    ) -> (Option<String>, Option<String>, bool) {
+        let meta_has = metadata
+            .get(meta_key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let (source, pinned) = match row {
+            Some(row) if row.pinned => (row.source.as_str(), true),
+            _ if plex_mode == "prefer_plex" && px_has => ("plex", false),
+            Some(row) if row.source == "plex" && plex_mode == "off" && !meta_has => {
+                return (None, None, false)
+            }
+            Some(row) => (row.source.as_str(), false),
+            None if meta_has => ("native", false),
+            None if plex_mode != "off" && px_has => ("plex", false),
+            None => return (None, None, false),
+        };
+        let mut signed = self.artwork_store.sign_url_for(cid, kind, -1);
+        if let Some(row) = row.filter(|_| pinned) {
+            // Two pins in one second share a signature. Vary the
+            // cache URL with the stored selection, even on rapid changes.
+            signed.push_str(&format!("&revision={}", row.updated_at.timestamp_micros()));
+        }
+        (Some(signed), Some(source.to_string()), pinned)
+    }
+
+    /// Name the title each transfer was grabbed for. Leave out a transfer with
+    /// no link, several owners or several titles instead of guessing.
+    pub(super) async fn cp_transfer_titles(
+        &self,
+        hashes: &[String],
+    ) -> Result<std::collections::HashMap<String, Value>> {
+        let mut linked = Vec::new();
+        for hash in hashes {
+            let Ok(bindings) = self.db.find_transfer_bindings_by_hash(hash).await else {
+                continue;
+            };
+            let mut ids = bindings.into_iter().map(|b| b.catalog_item_id);
+            if let Some(id) = ids.next() {
+                if ids.all(|other| other == id) {
+                    linked.push((hash.clone(), id));
+                }
+            }
+        }
+        let ids: Vec<String> = linked.iter().map(|(_, id)| id.clone()).collect();
+        // This lookup never returns a restricted title.
+        let items = self.db.get_catalog_items_by_ids(&ids).await?;
+        let plex_mode = if self.registry.is_enabled_sync(ModuleId::Plex) {
+            let plex = self.config.read().await.effective_plex_config();
+            plex.artwork_mode.to_ascii_lowercase()
+        } else {
+            "off".to_string()
+        };
+        let mut titles = std::collections::HashMap::new();
+        for item in items {
+            if self.gate_media_kind(Some(item.kind)).is_err() {
+                continue;
+            }
+            let rows = self.db.list_catalog_artwork_for_item(&item.id).await?;
+            let row = rows
+                .iter()
+                .find(|r| r.kind == "poster" && r.season_number < 0);
+            let px_has = plex_mode != "off"
+                && self
+                    .db
+                    .get_plex_item_for_catalog(&item.id)
+                    .await?
+                    .and_then(|p| p.thumb_path)
+                    .is_some_and(|s| !s.is_empty());
+            let slot = (item.id.as_str(), "poster", "poster_url");
+            let (poster, ..) =
+                self.artwork_slot(&item.metadata_json, slot, row, px_has, &plex_mode);
+            let mut title = json!({ "title": item.title });
+            if let Some(url) = poster {
+                title["poster_url"] = json!(url);
+            }
+            for (hash, _) in linked.iter().filter(|(_, id)| *id == item.id) {
+                titles.insert(hash.clone(), title.clone());
+            }
+        }
+        Ok(titles)
+    }
+
     pub(super) async fn build_library_artwork_enrichment(&self) -> Result<Value> {
         let plex_cfg = self.config.read().await.effective_plex_config();
         let plex_mode = if self.registry.is_enabled_sync(ModuleId::Plex) {
@@ -4300,55 +4391,22 @@ impl MonarrRuntime {
             let cid = it.id;
             let px_opt = plex_map.get(&cid);
 
-            let resolve_slot = |kind: &str,
-                                meta_key: &str|
-             -> (Option<String>, Option<String>, bool) {
-                let row_opt = art_map.get(&(cid.clone(), kind.to_string()));
+            let resolve_slot = |kind: &str, meta_key: &str| {
                 let px_has = px_opt.is_some_and(|p| {
-                    if kind == "fanart" {
-                        p.art_path.as_deref().is_some_and(|s| !s.is_empty())
+                    let path = if kind == "fanart" {
+                        &p.art_path
                     } else {
-                        p.thumb_path.as_deref().is_some_and(|s| !s.is_empty())
-                    }
+                        &p.thumb_path
+                    };
+                    path.as_deref().is_some_and(|s| !s.is_empty())
                 });
-                let meta_has = it
-                    .metadata_json
-                    .get(meta_key)
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty());
-
-                if let Some(row) = row_opt {
-                    if row.pinned {
-                        let mut signed = self.artwork_store.sign_url_for(&cid, kind, -1);
-                        // Two pins in one second share a signature. Vary the
-                        // cache URL with the stored selection, even on rapid changes.
-                        signed
-                            .push_str(&format!("&revision={}", row.updated_at.timestamp_micros()));
-                        return (Some(signed), Some(row.source.clone()), true);
-                    }
-                    if plex_mode == "prefer_plex" && px_has {
-                        let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
-                        return (Some(signed), Some("plex".to_string()), false);
-                    }
-                    if row.source == "plex" && plex_mode == "off" && !meta_has {
-                        return (None, None, false);
-                    }
-                    let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
-                    return (Some(signed), Some(row.source.clone()), false);
-                }
-                if plex_mode == "prefer_plex" && px_has {
-                    let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
-                    return (Some(signed), Some("plex".to_string()), false);
-                }
-                if meta_has {
-                    let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
-                    return (Some(signed), Some("native".to_string()), false);
-                }
-                if plex_mode != "off" && px_has {
-                    let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
-                    return (Some(signed), Some("plex".to_string()), false);
-                }
-                (None, None, false)
+                self.artwork_slot(
+                    &it.metadata_json,
+                    (&cid, kind, meta_key),
+                    art_map.get(&(cid.clone(), kind.to_string())),
+                    px_has,
+                    &plex_mode,
+                )
             };
 
             let (signed_poster, poster_src, poster_pinned) = resolve_slot("poster", "poster_url");

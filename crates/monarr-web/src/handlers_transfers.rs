@@ -167,6 +167,9 @@ pub(crate) struct TransfersParams {
     summary: bool,
     #[serde(default)]
     attention: bool,
+    /// With `attention`, add library titles, posters, progress and what is arriving.
+    #[serde(default)]
+    frames: bool,
     q: Option<String>,
     category: Option<String>,
     tag: Option<String>,
@@ -443,6 +446,80 @@ fn attention_row(t: &TransferInfo, stalled: bool) -> Value {
     row
 }
 
+const MAX_ARRIVING: usize = 6;
+
+/// qBittorrent reports 100 days when it cannot estimate a finish.
+fn finish_estimate(t: &TransferInfo) -> Option<i64> {
+    t.eta_secs.filter(|secs| (1..8_640_000).contains(secs))
+}
+
+/// The part of a series that a release covers, such as `S03E04` or `Season 3`.
+fn release_part(name: &str) -> Option<String> {
+    let parsed = monarr_scoring::parse_episode_title(name);
+    let &[season] = parsed.season_numbers.as_slice() else {
+        return None;
+    };
+    Some(match parsed.episode_numbers.as_slice() {
+        [] => format!("Season {season}"),
+        [one] => format!("S{season:02}E{one:02}"),
+        [first, .., last] => format!("S{season:02}E{first:02}\u{2013}E{last:02}"),
+    })
+}
+
+/// Show what a transfer is and how much of it is here. The picture is optional:
+/// a failed lookup must not hide a fault.
+async fn add_frames(st: &WebAppState, summary: &mut Value, mut arriving: Vec<&TransferInfo>) {
+    let total = arriving.len();
+    arriving.sort_by(|a, b| {
+        let soonest = |t: &TransferInfo| finish_estimate(t).unwrap_or(i64::MAX);
+        soonest(a)
+            .cmp(&soonest(b))
+            .then(b.progress.total_cmp(&a.progress))
+    });
+    let mut coming: Vec<Value> = arriving
+        .into_iter()
+        .take(MAX_ARRIVING)
+        .map(|t| {
+            json!({
+                "name": t.name, "info_hash": t.info_hash, "backend": t.backend,
+                "progress": t.progress, "eta_secs": finish_estimate(t),
+            })
+        })
+        .collect();
+    let mut faults = summary["attention"]
+        .as_array_mut()
+        .map(std::mem::take)
+        .unwrap_or_default();
+    let hashes: Vec<String> = faults
+        .iter()
+        .chain(&coming)
+        .filter_map(|row| row["info_hash"].as_str().map(str::to_owned))
+        .collect();
+    let titles = st
+        .control
+        .transfer_titles(&hashes)
+        .await
+        .unwrap_or_default();
+    for row in faults.iter_mut().chain(&mut coming) {
+        let Some(title) = row["info_hash"].as_str().and_then(|hash| titles.get(hash)) else {
+            continue;
+        };
+        let part = row["name"].as_str().and_then(release_part);
+        for key in ["title", "poster_url"] {
+            if let Some(value) = title.get(key) {
+                row[key] = value.clone();
+            }
+        }
+        if let Some(part) = part {
+            row["part"] = json!(part);
+        }
+    }
+    summary["attention"] = json!(faults);
+    summary["arriving"] = json!(coming);
+    summary["arriving_total"] = json!(total);
+    crate::handlers_media::sanitize_unsigned_artwork_urls(summary);
+}
+
 pub(crate) async fn api_transfers_list(
     State(st): State<WebAppState>,
     Extension(cache): Extension<Arc<WebReadCache>>,
@@ -542,6 +619,7 @@ pub(crate) async fn api_transfers_list(
         let (mut total, mut active) = (0usize, 0usize);
         let (mut dl, mut ul) = (0u64, 0u64);
         let mut attention = Vec::new();
+        let mut arriving = Vec::new();
         let mut blocked = 0;
         for t in matched {
             if p.attention {
@@ -552,8 +630,14 @@ pub(crate) async fn api_transfers_list(
                 if t.state == TransferState::Error || stalled {
                     blocked += 1;
                     if attention.len() < 3 {
-                        attention.push(attention_row(t, stalled));
+                        let mut row = attention_row(t, stalled);
+                        if p.frames {
+                            row["progress"] = json!(t.progress);
+                        }
+                        attention.push(row);
                     }
+                } else if p.frames && t.state == TransferState::Downloading && t.progress < 1.0 {
+                    arriving.push(t);
                 }
             }
             total += 1;
@@ -573,6 +657,9 @@ pub(crate) async fn api_transfers_list(
         if p.attention {
             summary["attention"] = json!(attention);
             summary["blocked"] = json!(blocked);
+            if p.frames {
+                add_frames(&st, &mut summary, arriving).await;
+            }
         }
         return Json(summary).into_response();
     }

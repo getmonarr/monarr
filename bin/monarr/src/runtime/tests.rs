@@ -1241,6 +1241,98 @@ async fn library_artwork_enrichment_uses_ttl_cache_and_invalidates() {
     );
 }
 
+#[tokio::test]
+async fn transfer_titles_name_only_one_clear_visible_title_with_the_library_poster() {
+    let tmp = TempDirGuard::new("monarr-transfer-titles");
+    let rt = build_test_runtime(&tmp.0).await;
+    let now = chrono::Utc::now();
+    let poster = json!({ "poster_url": "https://image.tmdb.org/t/p/w342/a.jpg" });
+    for (id, kind, metadata_json) in [
+        ("movie", MediaKind::Movie, poster.clone()),
+        ("bare", MediaKind::Movie, json!({})),
+        ("other", MediaKind::Movie, json!({})),
+        ("hidden", MediaKind::Adult, poster),
+    ] {
+        let item = CatalogItem {
+            id: id.into(),
+            kind,
+            title: format!("Title {id}"),
+            year: None,
+            external_id: None,
+            monitored: true,
+            quality_profile: "HD".into(),
+            root_path: std::path::PathBuf::from("/movies"),
+            status: "wanted".into(),
+            metadata_json,
+            created_at: now,
+            updated_at: now,
+        };
+        // Public writes refuse a restricted title. Restored libraries can hold one.
+        if kind.is_restricted() {
+            rt.db
+                .with_conn(move |conn| {
+                    conn.execute(
+                        "INSERT INTO catalog_items (id, kind, title, monitored, quality_profile,
+                            root_path, status, metadata_json, created_at, updated_at)
+                         VALUES (?1, 'adult', ?2, 1, 'HD', '/movies', 'wanted', ?3, ?4, ?4)",
+                        [
+                            item.id,
+                            item.title,
+                            item.metadata_json.to_string(),
+                            now.to_rfc3339(),
+                        ],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+                })
+                .await
+                .unwrap();
+        } else {
+            rt.db.upsert_catalog_item(&item).await.unwrap();
+        }
+    }
+    let hash = |c: char| c.to_string().repeat(40);
+    for (n, (c, item)) in [
+        ('a', "movie"),
+        ('b', "bare"),
+        ('c', "bare"),
+        ('c', "other"),
+        ('d', "hidden"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (id, hash) = (format!("binding-{n}"), hash(c));
+        rt.db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO transfer_bindings (id, info_hash, catalog_item_id, node_ids_json,
+                        release_title, grab_explanation_json, state, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, '[]', 'release', '{}', 'snatched', ?4, ?4)",
+                    [id, hash, item.into(), now.to_rfc3339()],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+    }
+    let titles = rt
+        .transfer_titles(&['a', 'b', 'c', 'd', 'e'].map(hash))
+        .await
+        .unwrap();
+    let library = rt.library_artwork_enrichment().await.unwrap();
+    assert_eq!(
+        titles[&hash('a')],
+        json!({
+            "title": "Title movie",
+            "poster_url": library["items"]["movie"]["signed_poster_url"],
+        })
+    );
+    assert!(titles[&hash('a')]["poster_url"].is_string());
+    assert_eq!(titles[&hash('b')], json!({ "title": "Title bare" }));
+    // Two titles, a restricted title and an unknown transfer all stay unnamed.
+    assert_eq!(titles.len(), 2);
+}
+
 fn assert_no_unsigned_artwork_urls(val: &Value) {
     match val {
         Value::String(s) => {
