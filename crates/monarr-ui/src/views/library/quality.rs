@@ -40,10 +40,16 @@ impl CatalogQuality {
                     Ok(mut v) if v["items"].is_array() => {
                         self.target
                             .set(v["target_resolution"].as_u64().unwrap_or_default());
+                        let supported = v["duplicate_review"].as_bool() != Some(false);
                         if let Value::Array(rows) = v["items"].take() {
                             self.summaries.set(
                                 rows.into_iter()
-                                    .map(|r| (s_field(&r, &["item_id"]).to_string(), r))
+                                    .map(|mut r| {
+                                        if !supported {
+                                            r["review_disabled"] = json!(true);
+                                        }
+                                        (s_field(&r, &["item_id"]).to_string(), r)
+                                    })
                                     .collect(),
                             );
                         }
@@ -69,6 +75,14 @@ impl CatalogQuality {
                 div_t(
                     "banner warn",
                     "Resolution and duplicate details are unavailable. Refresh to retry.".into(),
+                )
+            } else if self.copies.get() == "duplicates" {
+                div_t("field-hint", "Review duplicates on a title to compare copies of the same episode or movie. File counts include the copy you keep.".into())
+            } else if self.copies.get() == "recovery" {
+                div_t(
+                    "field-hint",
+                    "Open a title’s recovery list to restore a file or permanently delete reviewed copies to free space."
+                        .into(),
                 )
             } else if self.resolution.get() == "off_target" && self.target.get() > 0 {
                 div_t(
@@ -104,6 +118,7 @@ impl CatalogQuality {
                 &[
                     ("", "All copies"),
                     ("duplicates", "Duplicates"),
+                    ("recovery", "In recovery"),
                     ("savings", "Originals with matches"),
                 ],
             ),
@@ -145,6 +160,7 @@ pub(super) fn matches(
             .any(|v| v.as_str() == Some(resolution)))
         && match copies {
             "duplicates" => i_field(q, &["duplicate_count"]) > 0,
+            "recovery" => i_field(q, &["recycled_count"]) > 0,
             "savings" => i_field(q, &["potential_bytes"]) > 0,
             _ => true,
         }
@@ -193,8 +209,18 @@ pub(super) fn badges(item: &Value) -> AnyView {
         ));
     }
     let copies = i_field(q, &["duplicate_count"]);
+    let recycled = i_field(q, &["recycled_count"]);
     if copies > 0 {
-        labels.push(span_t("badge warn", format!("Duplicates · {copies} files")));
+        let groups = i_field(q, &["duplicate_groups"]);
+        let label = if groups > 0 && canonical_item_kind(item) == "tv" {
+            format!(
+                "{groups} episode{} · {copies} files",
+                if groups == 1 { "" } else { "s" }
+            )
+        } else {
+            format!("Duplicates · {copies} files")
+        };
+        labels.push(span_t("badge warn", label));
     }
     let potential = i_field(q, &["potential_bytes"]);
     if potential > 0 {
@@ -202,6 +228,12 @@ pub(super) fn badges(item: &Value) -> AnyView {
             "field-hint",
             format!("{} in matched originals", fmt_bytes(potential as u64)),
         ));
+    }
+    if recycled > 0 {
+        labels.push(span_t("badge info", format!("{recycled} in recovery")));
+    }
+    if (copies > 0 || recycled > 0) && !b_field(q, &["review_disabled"]) {
+        labels.push(expect_context::<duplicates::Review>().button(item, copies > 0));
     }
     el("flex wrap g-4 library-quality", labels)
 }

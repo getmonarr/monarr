@@ -8,6 +8,8 @@ use std::path::Path;
 
 #[cfg(feature = "guardian")]
 mod automation;
+#[cfg(feature = "guardian")]
+mod duplicates;
 
 #[derive(Debug)]
 #[cfg_attr(not(feature = "guardian"), allow(dead_code))]
@@ -35,6 +37,11 @@ struct Video {
     duplicate: bool,
     replacement: Option<String>,
     counted: bool,
+    recovery_at: Option<String>,
+    recovery_state: Option<String>,
+    has_keeper_proof: bool,
+    checksum: Option<Vec<u8>>,
+    has_languages: bool,
 }
 
 fn resolution(px: u32) -> String {
@@ -110,6 +117,11 @@ impl Video {
             duplicate: false,
             replacement: None,
             counted: true,
+            recovery_at: row.get(21)?,
+            checksum: row.get(22)?,
+            has_languages: row.get(23)?,
+            recovery_state: row.get(24)?,
+            has_keeper_proof: row.get(25)?,
         })
     }
 
@@ -124,6 +136,9 @@ fn group(files: &mut [Video], target: StorageResolution) {
     let mut identities = HashSet::new();
     let mut groups = HashMap::new();
     for (i, file) in files.iter_mut().enumerate() {
+        if file.recovery_at.is_some() {
+            continue;
+        }
         if file.inode.0 != 0 && file.inode.1 != 0 {
             file.counted = identities.insert(file.inode);
         }
@@ -181,6 +196,7 @@ async fn inventory(
     movies: bool,
     scope: Inventory,
     target: StorageResolution,
+    item: Option<String>,
 ) -> Result<Vec<Video>> {
     let include_retired = scope != Inventory::Summary;
     // Select whole titles so that competing local versions remain visible.
@@ -204,23 +220,32 @@ async fn inventory(
              CASE WHEN json_valid(n.domain_meta_json) THEN
                coalesce(json_extract(n.domain_meta_json,'$.episode_file_id')=f.id,0)
                OR coalesce(json_extract(n.domain_meta_json,'$.dated_tv_file_id')=f.id,0)
-             ELSE 0 END
+             ELSE 0 END,
+             CASE WHEN recovery.key IS NOT NULL THEN coalesce(json_extract(recovery.value_json,'$.at'),'') END,
+             CASE WHEN ?5 IS NOT NULL THEN (SELECT sha256 FROM media_file_revisions WHERE media_file_id=f.id) END,
+             coalesce(d.languages_json,'[]') <> '[]',json_extract(recovery.value_json,'$.state'),
+             json_type(recovery.value_json,'$.keeper') IS 'object'
              FROM catalog_items c JOIN media_files f ON c.id=f.catalog_item_id
              LEFT JOIN media_file_details d ON d.media_file_id=f.id
+             LEFT JOIN kv_settings recovery ON recovery.key='library.duplicates.v1.'||f.id
+               AND json_extract(recovery.value_json,'$.item_id')=c.id
+               AND json_extract(recovery.value_json,'$.state') IN ('recycled','pending','restoring','delete_pending')
              LEFT JOIN catalog_nodes n ON n.catalog_item_id=c.id AND c.kind='tv'
                 AND n.node_kind IN ('episode','special') AND n.id=CASE WHEN json_valid(d.node_ids_json)
                   THEN CASE WHEN json_type(d.node_ids_json)='array' AND json_array_length(d.node_ids_json)=1
                     AND json_type(d.node_ids_json,'$[0]')='text' THEN json_extract(d.node_ids_json,'$[0]') END END
              WHERE ((?1 AND c.kind='tv') OR (?2 AND c.kind='movie')) AND NOT monarr_restricted_kind(c.kind)
+               AND (?5 IS NULL OR c.id=?5)
+               AND (NOT ?3 OR recovery.key IS NULL)
                AND (NOT ?4 OR c.id IN (
                     SELECT o.catalog_item_id FROM media_files o
                     JOIN import_effects v ON v.media_file_id=o.id
                     WHERE o.superseded=1 AND o.source_info_hash IS NULL AND v.hardlinked=0))
-               AND (?3 OR f.superseded=0 OR (f.superseded=1 AND f.source_info_hash IS NOT NULL
+               AND (?3 OR recovery.key IS NOT NULL OR f.superseded=0 OR (f.superseded=1 AND f.source_info_hash IS NOT NULL
                     AND EXISTS (SELECT 1 FROM transfer_bindings b WHERE b.info_hash=f.source_info_hash
                                  AND b.catalog_item_id=c.id AND b.state='seeding')))
              ORDER BY c.id,f.superseded,f.id").map_err(db_err)?;
-        let rows = stmt.query_map(params![tv,movies,include_retired,local_only], Video::from_row).map_err(db_err)?;
+        let rows = stmt.query_map(params![tv,movies,include_retired,local_only,item], Video::from_row).map_err(db_err)?;
         rows.filter_map(|row| match row {
             Ok(f) if monarr_core::is_restricted_catalog_path(Path::new(&f.path)) => None,
             other => Some(other.map_err(db_err))
@@ -263,6 +288,8 @@ struct Summary {
     resolutions: BTreeSet<u32>,
     off_target: usize,
     duplicates: usize,
+    groups: HashSet<(Option<String>, Option<String>)>,
+    recycled: usize,
     potential: u64,
 }
 
@@ -271,6 +298,10 @@ fn summary(files: &[Video], target: StorageResolution) -> Value {
     let mut off_target = 0;
     for f in files {
         let s = items.entry(&f.item).or_insert_with(Summary::default);
+        if f.recovery_at.is_some() {
+            s.recycled += 1;
+            continue;
+        }
         s.resolutions.insert(f.px);
         if target.is_mismatch(f.px) && f.counted {
             s.off_target += 1;
@@ -278,6 +309,7 @@ fn summary(files: &[Video], target: StorageResolution) -> Value {
         }
         if f.duplicate && f.counted {
             s.duplicates += 1;
+            s.groups.insert((f.node.clone(), f.edition.clone()));
         }
         if f.replacement.is_some() {
             s.potential = s.potential.saturating_add(f.bytes);
@@ -287,12 +319,13 @@ fn summary(files: &[Video], target: StorageResolution) -> Value {
         .into_iter()
         .map(|(id, s)| {
             let resolutions: Vec<_> = s.resolutions.into_iter().map(resolution).collect();
-            let label = if resolutions.len() == 1 {
-                resolutions[0].as_str()
-            } else {
-                "mixed"
+            let label = match resolutions.as_slice() {
+                [] => "unknown",
+                [one] => one.as_str(),
+                _ => "mixed",
             };
             json!({"item_id":id,"resolution":label,"resolutions":resolutions,
+            "duplicate_groups":s.groups.len(),"recycled_count":s.recycled,
             "duplicate_count":s.duplicates,"potential_bytes":s.potential,"off_target_count":s.off_target})
         })
         .collect();
@@ -312,6 +345,25 @@ impl MonarrRuntime {
             self.registry.is_enabled_sync(ModuleId::MediaMovies),
             scope,
             target,
+            None,
+        )
+        .await
+    }
+
+    #[cfg(feature = "guardian")]
+    async fn catalog_videos(
+        &self,
+        target: StorageResolution,
+        item: Option<String>,
+    ) -> Result<Vec<Video>> {
+        self.gate_media_kind(None)?;
+        inventory(
+            &self.db,
+            self.registry.is_enabled_sync(ModuleId::MediaTv),
+            self.registry.is_enabled_sync(ModuleId::MediaMovies),
+            Inventory::Summary,
+            target,
+            item,
         )
         .await
     }
@@ -323,10 +375,12 @@ impl MonarrRuntime {
             .target_resolution;
         #[cfg(not(feature = "guardian"))]
         let target = StorageResolution::default();
-        Ok(summary(
+        let mut report = summary(
             &self.video_inventory(Inventory::Summary, target).await?,
             target,
-        ))
+        );
+        report["duplicate_review"] = json!(cfg!(feature = "guardian"));
+        Ok(report)
     }
 }
 

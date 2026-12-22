@@ -33,6 +33,7 @@ enum Removal {
 #[derive(Clone, Copy, PartialEq)]
 enum Scenario {
     Normal,
+    Manual(bool),
     Storage(ArrQuality, ArrQuality, Removal),
     Reader,
     Alias,
@@ -138,14 +139,15 @@ async fn exercise(scenario: Scenario) -> Result<()> {
     let storage = scenario != Scenario::Normal;
     let permanent = matches!(
         scenario,
-        Scenario::Storage(
-            _,
-            _,
-            Removal::Delete
-                | Removal::DeleteIgnoringBonus
-                | Removal::PlaybackAfterDetach
-                | Removal::OptOutAfterStaging
-        )
+        Scenario::Manual(true)
+            | Scenario::Storage(
+                _,
+                _,
+                Removal::Delete
+                    | Removal::DeleteIgnoringBonus
+                    | Removal::PlaybackAfterDetach
+                    | Removal::OptOutAfterStaging
+            )
     );
     let seeders = Arc::new(AtomicUsize::new(if permanent { 7 } else { 6 }));
     let alias = Arc::new(Mutex::new(alias));
@@ -235,6 +237,20 @@ async fn exercise(scenario: Scenario) -> Result<()> {
     .with_active_reader_check(Arc::new(move |_| {
         scenario == Scenario::Reader && !observed.lock().unwrap().is_empty()
     }));
+    if let Scenario::Manual(permanent_delete) = scenario {
+        let policy = StoragePolicy {
+            enabled: permanent_delete,
+            permanent_delete,
+            ..StoragePolicy::default()
+        };
+        db.set_kv(STORAGE_POLICY_KEY, &json!(policy)).await?;
+        let px = if permanent_delete { 1080 } else { 720 };
+        standalone(&g, &base, &base.join("probe"), &policy, px, &alias, true).await?;
+        assert_eq!(StoragePolicy::load(&db).await?, policy);
+        assert!(deletes.lock().unwrap().is_empty());
+        server.abort();
+        return Ok(());
+    }
     if storage {
         let (source, kept, removal) = match scenario {
             Scenario::Storage(source, kept, removal) => (source, kept, removal),
@@ -511,7 +527,7 @@ esac
         let active = db.list_media_files(Some("movie".into())).await?;
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].id, "new");
-        standalone(&g, &base, &probe, &policy, original_px, &alias).await?;
+        standalone(&g, &base, &probe, &policy, original_px, &alias, false).await?;
         assert_eq!(deletes.lock().unwrap().len(), 1);
         server.abort();
         return Ok(());
@@ -799,6 +815,7 @@ async fn standalone(
     policy: &StoragePolicy,
     original_px: u32,
     client_alias: &Mutex<Option<std::path::PathBuf>>,
+    manual: bool,
 ) -> Result<()> {
     let g = g.clone().with_playback_hold(Arc::new(|| false));
     let db = &g.db;
@@ -817,7 +834,14 @@ async fn standalone(
     .await?;
     for (id, quality) in [("old", original_px), ("new", policy.target_resolution.px())] {
         let path = root.join(format!("{id}.mkv"));
-        fs::write(&path, id)?;
+        fs::write(
+            &path,
+            if manual && original_px == policy.target_resolution.px() {
+                "new"
+            } else {
+                id
+            },
+        )?;
         let stat = StorageEngine::inspect_file(&path)?;
         let file = monarr_db::MediaFileEntry {
             id: format!("local-{id}"),
@@ -849,7 +873,18 @@ async fn standalone(
         !g.recycle_local_resolution(policy, "local-old", "local-new", probe)
             .await?
     );
-    assert_eq!(fs::read(root.join("old.mkv"))?, b"old");
+    assert!(g
+        .local_duplicate_review("local-old", "local-new")
+        .await?
+        .is_none());
+    assert_eq!(
+        fs::read(root.join("old.mkv"))?,
+        if manual && original_px == policy.target_resolution.px() {
+            b"new"
+        } else {
+            b"old"
+        }
+    );
     db.with_conn(|c| {
         c.execute_batch("INSERT INTO import_effects(media_file_id,catalog_item_id,kind,revision,imported_at,state)
             SELECT m.id,m.catalog_item_id,'movie',r.sha256,m.imported_at,'done'
@@ -873,6 +908,9 @@ async fn standalone(
     }
     let original = StorageEngine::inspect_file(&root.join("old.mkv"))?;
     let kept = StorageEngine::inspect_file(&root.join("new.mkv"))?;
+    if manual {
+        return manual_round_trip(&g, policy, &root, probe, original_px).await;
+    }
     if policy.permanent_delete {
         let mut saved = policy.clone();
         saved.permanent_delete = false;
@@ -907,6 +945,7 @@ async fn standalone(
     assert_eq!(receipt["logical_removed_bytes"], receipt["freed_bytes"]);
     assert_eq!(receipt.get("physical_reclaimed_bytes"), Some(&Value::Null));
     let staged = Path::new(receipt["destination"].as_str().unwrap());
+    assert!(g.delete_duplicate_review("local-old").await?.is_none());
     if policy.permanent_delete {
         assert_eq!(receipt["state"], "deleted");
         assert_eq!(receipt["freed_bytes"], original.size_bytes);
@@ -1211,5 +1250,202 @@ async fn episode_preference_verifies_streams_revisions_and_reader_without_retiri
         assert_eq!(fs::read(&file)?, name.as_bytes());
         assert_eq!(StorageEngine::inspect_file(&file)?.nlink, 2);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_duplicates_support_identical_files_without_enabling_automation() -> Result<()> {
+    exercise(Scenario::Manual(false)).await
+}
+
+#[tokio::test]
+async fn manual_duplicates_override_permanent_removal_and_protect_undo() -> Result<()> {
+    exercise(Scenario::Manual(true)).await
+}
+
+async fn manual_round_trip(
+    g: &GuardianEngine,
+    policy: &StoragePolicy,
+    root: &Path,
+    probe: &Path,
+    px: u32,
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let db = &g.db;
+    let old = root.join("old.mkv");
+    let new = root.join("new.mkv");
+    let bytes = fs::read(&old)?;
+    let key = "library.duplicates.v1.local-old";
+    let review = || g.local_duplicate_review("local-old", "local-new");
+    let before = review().await?.unwrap();
+    assert!(db.get_kv(key).await?.is_none());
+    let sidecar = root.join("old.en.srt");
+    fs::write(&sidecar, b"subtitle")?;
+    assert!(review().await?.is_none());
+    fs::remove_file(&sidecar)?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE media_files SET source_info_hash='held' WHERE id='local-old'",
+            [],
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await?;
+    assert!(review().await?.is_none());
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE media_files SET source_info_hash=NULL WHERE id='local-old'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE media_file_details SET updated_at='2' WHERE media_file_id='local-new'",
+            [],
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await?;
+    let token = review().await?.unwrap();
+    assert_ne!(token, before);
+    let stage = |expected: String| async move {
+        g.recycle_duplicate(policy, "local-old", "local-new", probe, &expected)
+            .await
+    };
+    let write_probe = |extras: &str| -> Result<()> {
+        let video = |px: u32| {
+            format!(
+                r#"{{"codec_type":"video","width":{},"height":{px}}},{{"codec_type":"audio"}}"#,
+                if px == 720 { 1280 } else { 1920 }
+            )
+        };
+        fs::write(
+            probe,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+*new.mkv) echo '{{"format":{{"duration":"3600"}},"streams":[{}]}}' ;;
+*) echo '{{"format":{{"duration":"3600"}},"streams":[{}{extras}]}}' ;;
+esac
+"#,
+                video(720),
+                video(px)
+            ),
+        )?;
+        fs::set_permissions(probe, fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    };
+    write_probe(r#",{"codec_type":"subtitle","tags":{"language":"eng"}}"#)?;
+    assert!(!stage(token.clone()).await?);
+    write_probe("")?;
+    assert!(!stage(before).await?);
+    assert!(db.get_kv(key).await?.is_none());
+    assert!(stage(token.clone()).await?);
+    assert!(!old.exists());
+    assert_eq!(fs::read(&new)?, b"new");
+    assert_eq!(db.list_media_files(Some("local".into())).await?.len(), 1);
+    let receipt = db.get_kv(key).await?.unwrap();
+    assert_eq!(receipt["state"], "recycled");
+    assert_eq!(receipt["permanent_delete"], false);
+    assert_eq!(receipt["freed_bytes"], 0);
+    let staged = Path::new(receipt["destination"].as_str().unwrap());
+    assert_eq!(fs::read(staged)?, bytes);
+    let delete_review = || g.delete_duplicate_review("local-old");
+    let delete = |digest: String| async move {
+        g.delete_duplicate(policy, "local-old", probe, &digest)
+            .await
+    };
+    let (keeper, first_delete) = delete_review().await?.unwrap();
+    assert_eq!(keeper, "local-new");
+    let restore = g.restore_duplicate_review("local-old").await?.unwrap();
+    assert!(!delete(restore.clone()).await?);
+    assert!(
+        !g.restore_duplicate(policy, "local-old", &first_delete)
+            .await?
+    );
+    assert!(
+        !g.clone()
+            .with_playback_hold(Arc::new(|| true))
+            .delete_duplicate(policy, "local-old", probe, &first_delete)
+            .await?
+    );
+    fs::write(&sidecar, "subtitle")?;
+    assert!(delete_review().await?.is_none());
+    fs::remove_file(&sidecar)?;
+    fs::hard_link(staged, &sidecar)?;
+    assert!(!delete(first_delete.clone()).await?);
+    fs::remove_file(&sidecar)?;
+    // A changed file can retain both size and mtime. Check the bytes against
+    // the original move before even writing a deletion intent.
+    for path in [new.as_path(), staged] {
+        let original = fs::read(path)?;
+        let mtime = fs::metadata(path)?.modified()?;
+        fs::write(path, b"bad")?;
+        fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(mtime)?;
+        assert!(delete_review().await?.is_some());
+        assert!(!delete(first_delete.clone()).await?);
+        assert_eq!(fs::read(path)?, b"bad");
+        fs::write(path, original)?;
+        fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(mtime)?;
+    }
+    write_probe(r#",{"codec_type":"subtitle","tags":{"language":"eng"}}"#)?;
+    assert!(!delete(first_delete.clone()).await?);
+    write_probe("")?;
+    assert_eq!(db.get_kv(key).await?.unwrap(), receipt);
+    fs::write(&old, b"new owner")?;
+    assert!(!g.restore_duplicate(policy, "local-old", &restore).await?);
+    assert!(!delete(first_delete.clone()).await?);
+    assert_eq!(fs::read(&old)?, b"new owner");
+    fs::remove_file(&old)?;
+    // Old journals and interrupted deletion attempts can be restored, never
+    // deleted. A fresh move requires an independent confirmation.
+    let mut interrupted = receipt.clone();
+    if policy.permanent_delete {
+        interrupted["state"] = json!("delete_pending");
+    } else {
+        interrupted.as_object_mut().unwrap().remove("keeper");
+    }
+    db.set_kv(key, &interrupted).await?;
+    assert!(delete_review().await?.is_none());
+    assert!(!delete(first_delete.clone()).await?);
+    let restore = g.restore_duplicate_review("local-old").await?.unwrap();
+    assert!(g.restore_duplicate(policy, "local-old", &restore).await?);
+    assert!(!staged.exists());
+    assert_eq!(fs::read(&old)?, bytes);
+    assert!(db.verified_media_file("local-old").await?.is_some());
+    assert_eq!(db.list_media_files(Some("local".into())).await?.len(), 2);
+    assert_eq!(db.get_kv(key).await?.unwrap()["state"], "restored");
+    assert!(g.restore_duplicate_review("local-old").await?.is_none());
+    assert!(!g.local_pair_eligible("local-old", "local-new").await?);
+    assert!(
+        !g.recycle_local_resolution(policy, "local-old", "local-new", probe)
+            .await?
+    );
+    assert!(!stage(token).await?);
+    assert!(delete_review().await?.is_none());
+    assert!(stage(review().await?.unwrap()).await?);
+    let (_, fresh) = delete_review().await?.unwrap();
+    assert_ne!(fresh, first_delete);
+    assert!(!delete(first_delete).await?);
+    let keeper = StorageEngine::inspect_file(&new)?;
+    assert!(delete(fresh.clone()).await?);
+    let completed = db.get_kv(key).await?.unwrap();
+    assert_eq!(completed["state"], "deleted");
+    assert_eq!(completed["freed_bytes"], bytes.len());
+    assert_eq!(completed["permanent_delete"], true);
+    assert!(!old.exists() && !staged.exists());
+    assert_eq!(fs::read(&new)?, b"new");
+    assert_eq!(StorageEngine::inspect_file(&new)?, keeper);
+    assert!(db.verified_media_file("local-new").await?.is_some());
+    assert!(delete_review().await?.is_none());
+    assert!(!delete(fresh).await?);
+    assert!(g.restore_duplicate_review("local-old").await?.is_none());
     Ok(())
 }

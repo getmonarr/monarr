@@ -280,6 +280,9 @@ pub trait ControlPlane: Send + Sync {
     async fn library_storage(&self, _principal: &str, _request: Option<Value>) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
     }
+    async fn library_duplicates(&self, _principal: &str, _request: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
+    }
     async fn list_library(&self, _kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }

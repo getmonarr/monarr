@@ -261,6 +261,31 @@ pub(crate) async fn api_library_quality(
     json_control_result(st.control.library_quality().await)
 }
 
+pub(crate) async fn api_library_duplicates(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    Json(request): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let principal = crate::handlers_transfers::derive_web_principal(&st.cfg, &headers);
+    let apply = matches!(
+        request["action"].as_str(),
+        Some("move" | "restore" | "delete")
+    );
+    let result = st.control.library_duplicates(&principal, request).await;
+    if apply {
+        // An interrupted operation may have reached the journal or catalog.
+        cache.invalidate_library_and_wanted().await;
+    }
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => crate::handlers_transfers::review_conflict_or_err(&e),
+    }
+}
+
 pub(crate) async fn api_library_storage(
     State(st): State<WebAppState>,
     headers: HeaderMap,

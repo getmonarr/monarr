@@ -2,7 +2,7 @@
 //! insufficient proof. Require unambiguous catalog ownership, a baseline
 //! digest for each copy, a single original link, and a complete client check.
 use super::*;
-use crate::withdrawal_proof::{no_sidecars, stream, streams_match};
+use crate::withdrawal_proof::{duplicate_streams_match, no_sidecars, stream, streams_match};
 use monarr_core::MediaKind;
 use monarr_db::{
     rusqlite::{params, OptionalExtension},
@@ -10,9 +10,13 @@ use monarr_db::{
 };
 use monarr_scoring::Language;
 use monarr_storage::FileIdentity;
+use serde_json::Value;
 use std::path::PathBuf;
 
-#[derive(Clone, Debug, PartialEq)]
+mod recovery;
+use recovery::{journal_key, Recovery};
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub(super) struct LocalPair {
     pub(super) item: String,
     kind: MediaKind,
@@ -23,6 +27,29 @@ pub(super) struct LocalPair {
     pub(super) languages: (String, String),
     pub(super) revision: String,
     pub(super) original_digest: String,
+    dimensions: [u32; 2],
+    mapping: [(u64, u64, u64); 2],
+    identical: bool,
+    kept_sha256: String,
+    kept_source: Option<String>,
+    nodes: String,
+}
+
+fn dimensions(
+    row: &monarr_db::rusqlite::Row<'_>,
+    col: usize,
+    path: &Path,
+) -> monarr_db::rusqlite::Result<u32> {
+    let json = |i| {
+        row.get::<_, Option<String>>(i)
+            .map(|s| s.and_then(|v| serde_json::from_str::<Value>(&v).ok()))
+    };
+    Ok(monarr_scoring::library_resolution(
+        json(col)?.as_ref(),
+        &json(col + 1)?.unwrap_or_default(),
+        &row.get::<_, String>(col + 2)?,
+        path,
+    ))
 }
 
 // Sonarr and Radarr persist {id,name} objects. Native imports use names.
@@ -56,6 +83,8 @@ pub(super) fn languages(raw: &str) -> Option<std::collections::HashSet<Language>
 enum Original {
     Active,
     Staged,
+    Manual,
+    ManualStaged,
     Replaced,
     Archive,
     Reordered,
@@ -84,7 +113,10 @@ fn lookup_bound(
             json_array(c.metadata_json,c.updated_at,c.quality_profile,n.updated_at,n.domain_meta_json,
                f.imported_at,f.dev,f.ino,f.size_bytes,hex(r.sha256),d.updated_at,
                k.imported_at,k.dev,k.ino,k.size_bytes,hex(s.sha256),j.updated_at,d.node_ids_json),d.languages_json,j.languages_json,lower(hex(r.sha256)),
-            c.title,n.index_number,n.secondary_index,n.title
+            c.title,n.index_number,n.secondary_index,n.title,
+               d.mediainfo_json,d.quality_json,f.quality_label,j.mediainfo_json,j.quality_json,k.quality_label,
+               f.dev,f.ino,f.size_bytes,k.dev,k.ino,k.size_bytes,r.sha256=s.sha256,
+               lower(hex(s.sha256)),k.source_info_hash,json_array(d.node_ids_json,n.index_number,n.secondary_index)
          FROM media_files f JOIN catalog_items c ON c.id=f.catalog_item_id
          JOIN media_files k ON k.catalog_item_id=c.id AND k.id=?2
          JOIN media_file_revisions r ON r.media_file_id=f.id
@@ -93,6 +125,9 @@ fn lookup_bound(
          JOIN media_file_details j ON j.media_file_id=k.id AND j.node_ids_json=d.node_ids_json
          LEFT JOIN catalog_nodes n ON n.catalog_item_id=c.id AND n.id=json_extract(d.node_ids_json,'$[0]')
          WHERE f.id=?1 AND f.id<>k.id AND f.superseded=?3 AND k.superseded=0
+           AND ((?6 AND k.dev>0 AND k.ino>0 AND length(r.sha256)=32 AND length(s.sha256)=32)
+             OR (NOT ?6 AND NOT EXISTS(SELECT 1 FROM kv_settings
+                 WHERE key IN ('library.duplicates.v1.'||f.id,'library.duplicates.v1.'||k.id))))
            AND ((?5 AND f.id LIKE 'sonarr:ef:%' AND c.kind='tv'
              AND NOT EXISTS(SELECT 1 FROM import_effects WHERE media_file_id=f.id)
              AND n.domain_meta_json->>'episode_file_id'=k.id
@@ -162,15 +197,21 @@ fn lookup_bound(
                            AND json_array_length(y.node_ids_json)=1 AND y.node_ids_json->>0<>n.id)))
            AND NOT EXISTS(SELECT 1 FROM import_effects WHERE catalog_item_id=c.id AND state NOT IN ('suppressed','done') AND (NOT ?5 OR state<>'preview'))
            AND NOT EXISTS(SELECT 1 FROM kv_settings WHERE key IN ('publication.rename.v1.'||f.id,'publication.rename.v1.'||k.id))",
-         params![old,new,matches!(original,Original::Staged|Original::Replaced|Original::ReorderedRetired),original == Original::Replaced, matches!(original,Original::Archive|Original::Reordered|Original::ReorderedRetired)], |r| Ok(LocalPair {
+         params![old,new,matches!(original,Original::Staged|Original::ManualStaged|Original::Replaced|Original::ReorderedRetired),original == Original::Replaced, matches!(original,Original::Archive|Original::Reordered|Original::ReorderedRetired), matches!(original, Original::Manual|Original::ManualStaged)], |r| {
+            let original = PathBuf::from(r.get::<_,String>(3)?);
+            let kept = PathBuf::from(r.get::<_,String>(4)?);
+            Ok(LocalPair {
+            dimensions:[dimensions(r,13,&original)?, dimensions(r,16,&kept)?],
+            mapping:[(r.get(19)?,r.get(20)?,r.get(21)?),(r.get(22)?,r.get(23)?,r.get(24)?)],
+            identical:r.get(25)?,kept_sha256:r.get(26)?,kept_source:r.get(27)?,nodes:r.get(28)?,
+
             original_digest:r.get(8)?,
             episode: if r.get::<_,String>(1)? == "tv" { Some(episode::Episode {
                 series:r.get(9)?, season:r.get(10)?, number:r.get(11)?, title:r.get(12)?,
             }) } else { None },
             item:r.get(0)?,kind:if r.get::<_,String>(1)?=="movie" {MediaKind::Movie} else {MediaKind::Tv},
-            root:PathBuf::from(r.get::<_,String>(2)?),original:PathBuf::from(r.get::<_,String>(3)?),
-            kept:PathBuf::from(r.get::<_,String>(4)?),revision:r.get(5)?,languages:(r.get(6)?,r.get(7)?)
-         })).optional().map_err(|e| MonarrError::Database(e.to_string()))
+            root:PathBuf::from(r.get::<_,String>(2)?),original,kept,revision:r.get(5)?,languages:(r.get(6)?,r.get(7)?)
+         })}).optional().map_err(|e| MonarrError::Database(e.to_string()))
     .map(|p| p.filter(|item| {
         owner.is_none_or(|o|o.item_id!=item.item)
             && item.episode.as_ref().is_none_or(|e|match original {
@@ -240,13 +281,25 @@ pub(super) fn story_unchanged(
 }
 impl LocalPair {
     pub(super) fn inspect(&self) -> Option<FileIdentity> {
+        self.inspect_at(&self.original)
+            .map(|[original, _]| original)
+    }
+
+    fn reviewed_files(&self, source: &Path) -> Option<[FileIdentity; 2]> {
+        let files = self.inspect_at(source)?;
+        (self.mapping == files.each_ref().map(|f| (f.dev, f.ino, f.size_bytes))).then_some(files)
+    }
+
+    fn inspect_at(&self, source: &Path) -> Option<[FileIdentity; 2]> {
         let roots = std::slice::from_ref(&self.root);
         if self.root.parent().is_none() || !self.root.is_absolute() {
             return None;
         }
+        if source.canonicalize().ok()? != source || self.kept.canonicalize().ok()? != self.kept {
+            return None;
+        }
         for p in [&self.original, &self.kept] {
-            if p.canonicalize().ok()? != *p
-                || monarr_core::is_restricted_catalog_path(p)
+            if monarr_core::is_restricted_catalog_path(p)
                 || (self.kind == MediaKind::Movie
                     && monarr_core::edition::movie_release_edition(p.file_name()?.to_str()?)
                         .is_some())
@@ -254,14 +307,37 @@ impl LocalPair {
                 return None;
             }
         }
-        let original = StorageEngine::catalog_source_identity(&self.original, roots).ok()?;
+        let original = StorageEngine::catalog_source_identity(source, roots).ok()?;
         let new = StorageEngine::catalog_source_identity(&self.kept, roots).ok()?;
         (no_sidecars(&self.original)?
             && original.nlink == 1
             && original.ino != 0
             && new.ino != 0
             && (original.dev, original.ino) != (new.dev, new.ino))
-            .then_some(original)
+            .then_some([original, new])
+    }
+
+    fn manual_match(&self, target: StorageResolution) -> bool {
+        let [old, kept] = self.dimensions;
+        old != 0
+            && if self.identical {
+                old == kept
+            } else {
+                target.is_mismatch(old) && kept == target.px()
+            }
+    }
+
+    fn fingerprint(
+        &self,
+        old: &str,
+        new: &str,
+        identities: &[FileIdentity; 2],
+        previous: &Option<Value>,
+    ) -> String {
+        monarr_core::compute_policy_digest(
+            &json!(["duplicates.v1", old, new, self, identities, previous]).to_string(),
+            None,
+        )
     }
 }
 
@@ -283,6 +359,31 @@ impl GuardianEngine {
             .map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
+    /// Return the review fingerprint only for pairs eligible for a manual move.
+    pub async fn local_duplicate_review(&self, old: &str, new: &str) -> Result<Option<String>> {
+        let Some(pair) = lookup(&self.db, old, new, Original::Manual).await? else {
+            return Ok(None);
+        };
+        let previous = self.db.get_kv(&journal_key(old)).await?;
+        if previous.as_ref().is_some_and(|v| v["state"] != "restored")
+            || !pair.manual_match(StoragePolicy::load(&self.db).await?.target_resolution)
+            || self
+                .db
+                .ensure_catalog_acquisition_allowed(&pair.item)
+                .await
+                .is_err()
+        {
+            return Ok(None);
+        }
+        let (old, new) = (old.to_owned(), new.to_owned());
+        tokio::task::spawn_blocking(move || {
+            pair.reviewed_files(&pair.original)
+                .map(|files| pair.fingerprint(&old, &new, &files, &previous))
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
     pub async fn recycle_local_resolution(
         &self,
         policy: &StoragePolicy,
@@ -290,11 +391,45 @@ impl GuardianEngine {
         new: &str,
         bin: &Path,
     ) -> Result<bool> {
+        self.recycle_local(policy, old, new, bin, None).await
+    }
+
+    /// Single reviewed pair only. No client detach and no path to purge,
+    /// even when the independently saved policy opts into permanent removal.
+    pub async fn recycle_duplicate(
+        &self,
+        policy: &StoragePolicy,
+        old: &str,
+        new: &str,
+        bin: &Path,
+        expected: &str,
+    ) -> Result<bool> {
+        self.recycle_local(policy, old, new, bin, Some(expected))
+            .await
+    }
+
+    async fn recycle_local(
+        &self,
+        policy: &StoragePolicy,
+        old: &str,
+        new: &str,
+        bin: &Path,
+        expected: Option<&str>,
+    ) -> Result<bool> {
         let _lock = self.audit_lock.lock().await;
-        let Some(p) = lookup(&self.db, old, new, Original::Active).await? else {
+        let mode = if expected.is_some() {
+            Original::Manual
+        } else {
+            Original::Active
+        };
+        let Some(p) = lookup(&self.db, old, new, mode).await? else {
             return Ok(false);
         };
-        if !policy.enabled
+        let previous = self.db.get_kv(&journal_key(old)).await?;
+        // A restored version is an explicit user choice. Only a fresh manual
+        // review can move it again, even if the target later changes.
+        if (expected.is_none() && !policy.enabled)
+            || previous.as_ref().is_some_and(|v| v["state"] != "restored")
             || !self.storage_recycling_allowed(policy)
             || StoragePolicy::load(&self.db).await? != *policy
             || self.playback_hold().is_none_or(|check| check())
@@ -310,9 +445,17 @@ impl GuardianEngine {
         StorageEngine::new(self.db.clone())
             .ensure_public_paths(&[&p.original, &p.kept])
             .await?;
-        let Some(identity) = p.inspect() else {
+        let Some(files) = p.inspect_at(&p.original) else {
             return Ok(false);
         };
+        let identity = &files[0];
+        if expected.is_some_and(|review| {
+            !p.manual_match(policy.target_resolution)
+                || p.mapping != files.each_ref().map(|f| (f.dev, f.ino, f.size_bytes))
+                || review != p.fingerprint(old, new, &files, &previous)
+        }) {
+            return Ok(false);
+        }
         let (Some((a, ra)), Some((b, rb))) = (
             self.db.verified_media_file_revision(old).await?,
             self.db.verified_media_file_revision(new).await?,
@@ -322,7 +465,14 @@ impl GuardianEngine {
         if a.path != p.original || b.path != p.kept {
             return Ok(false);
         }
-        if !streams_match(bin, &a.path, &b.path, policy.target_resolution).await {
+        let matches = if expected.is_some() {
+            p.kept_sha256 == rb.sha256()
+                && p.identical == (ra.sha256() == p.kept_sha256)
+                && duplicate_streams_match(bin, &a.path, &b.path, p.dimensions).await
+        } else {
+            streams_match(bin, &a.path, &b.path, policy.target_resolution).await
+        };
+        if !matches {
             return Ok(false);
         }
         let token =
@@ -335,7 +485,7 @@ impl GuardianEngine {
             .join(".monarr-recycle")
             .join(&token);
         if self.db.get_kv(&key).await?.is_some()
-            || StorageEngine::recycle_file(&a.path, &dest, &identity, false)?
+            || StorageEngine::recycle_file(&a.path, &dest, identity, false)?
                 != RecycleLocation::Original
         {
             return Ok(false);
@@ -347,6 +497,50 @@ impl GuardianEngine {
         {
             return Ok(false);
         }
+        self.transfers
+            .verify_unseeded_payload_at(identity, &a.path)
+            .await?;
+        let _commit = if expected.is_some() {
+            Some(self.lock_storage_policy().await)
+        } else {
+            None
+        };
+        if expected.is_some() {
+            self.check_recycle_authority(&gate, p.kind, policy).await?;
+        } else {
+            self.check_storage_authority(&gate, p.kind, policy).await?;
+        }
+        self.db.ensure_catalog_acquisition_allowed(&p.item).await?;
+        if self.transfers.qbit_backends().await.is_empty()
+            || lookup(&self.db, old, new, mode).await?.as_ref() != Some(&p)
+            || p.inspect_at(&p.original).as_ref() != Some(&files)
+            || self.playback_hold().is_none_or(|check| check())
+        {
+            return Err(held());
+        }
+        if expected.is_some() {
+            let journal = Recovery::new(&p, &a, new, &files, &ra, policy)?;
+            let _file = StorageEngine::lock_recycle_pair(&a.path, &journal.destination, identity)?;
+            journal.begin(&self.db, previous).await?;
+            ra.check_current(&a)?;
+            rb.check_current(&b)?;
+            if StorageEngine::recycle_file_under_parent(
+                &a.path,
+                &journal.destination,
+                identity,
+                Some(journal.parent),
+                true,
+            )? != RecycleLocation::Staged
+            {
+                return Err(held());
+            }
+            rb.check_current(&b)?;
+            if lookup(&self.db, old, new, mode).await?.as_ref() != Some(&p) {
+                return Err(held());
+            }
+            journal.finish(&self.db, None).await?;
+            return Ok(true);
+        }
         let receipt = |state: &str| {
             accounting::annotate(
                 json!({"state":state,"target_resolution":policy.target_resolution,"old":old,"replacement":new,"original":a.path,
@@ -354,23 +548,10 @@ impl GuardianEngine {
             "destination":dest,"identity":identity,"at":Utc::now()}),
             )
         };
-        self.transfers
-            .verify_unseeded_payload_at(&identity, &a.path)
-            .await?;
-        self.check_storage_authority(&gate, p.kind, policy).await?;
-        self.db.ensure_catalog_acquisition_allowed(&p.item).await?;
-        if self.transfers.qbit_backends().await.is_empty()
-            || lookup(&self.db, old, new, Original::Active).await?.as_ref() != Some(&p)
-            || p.inspect().as_ref() != Some(&identity)
-            || self.playback_hold().is_none_or(|check| check())
-        {
-            return Err(held());
-        }
         self.db.set_kv(&key, &receipt("pending")).await?;
         ra.check_current(&a)?;
         rb.check_current(&b)?;
-        if StorageEngine::recycle_file(&a.path, &dest, &identity, true)? != RecycleLocation::Staged
-        {
+        if StorageEngine::recycle_file(&a.path, &dest, identity, true)? != RecycleLocation::Staged {
             return Err(held());
         }
         let after = async {
@@ -385,7 +566,7 @@ impl GuardianEngine {
             }
             self.db.set_kv(&key, &receipt("delete_pending")).await?;
             self.transfers
-                .verify_unseeded_staged_payload(&identity, &dest, &a.path)
+                .verify_unseeded_staged_payload(identity, &dest, &a.path)
                 .await?;
             self.db.ensure_catalog_acquisition_allowed(&p.item).await?;
             if self.transfers.qbit_backends().await.is_empty()
@@ -400,7 +581,7 @@ impl GuardianEngine {
                 return Err(held());
             }
             rb.check_current(&b)?;
-            StorageEngine::purge_staged_original(&a.path, &dest, None, &identity)?;
+            StorageEngine::purge_staged_original(&a.path, &dest, None, identity)?;
             Ok("deleted")
         }
         .await;

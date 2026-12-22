@@ -1456,6 +1456,7 @@ impl BatchReviewReceipt {
 #[serde(rename_all = "snake_case")]
 pub enum ReviewScopeKind {
     LibraryStorage,
+    LibraryDuplicates,
     TransferRemove,
     GuardianPrune,
     RetentionExecute,

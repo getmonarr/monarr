@@ -193,6 +193,7 @@ Monarr separates compile-time Cargo features (`compiled`) from runtime activatio
 
 | Document | Audience & Topics |
 |---|---|
+| [Review duplicates and free disk space](./docs/DUPLICATE_REVIEW.md) | Compare episode and movie copies, restore files, or permanently delete reviewed copies from recovery |
 | [`docs/QBITTORRENT_INTEGRATION.md`](./docs/QBITTORRENT_INTEGRATION.md) | Unmodified qBittorrent v5.3.1 Modes A/B/C, pinned release manifest, `MigrationVersion=12`, Bearer/Cookie sync split, BTN/PTP compliance, single-`SIGTERM` shutdown, and `torrents.db` backups |
 | [`docs/MCP_AND_API_AGENT_GUIDE.md`](./docs/MCP_AND_API_AGENT_GUIDE.md) | MCP toolsets, qBittorrent fleet tools, resources, prompts, REST security guards, and agent constitution |
 | [`docs/arr-ecosystem-architecture.md`](./docs/arr-ecosystem-architecture.md) | 6-archetype decomposition, SQLite schema graph, quota lanes, and inode safety |

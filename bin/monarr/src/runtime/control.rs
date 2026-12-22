@@ -1290,6 +1290,11 @@ impl ControlPlane for MonarrRuntime {
         self.video_storage_report(principal, request).await
     }
 
+    #[cfg(all(feature = "media-library", feature = "guardian"))]
+    async fn library_duplicates(&self, principal: &str, request: Value) -> Result<Value> {
+        self.review_duplicates(principal, request).await
+    }
+
     #[cfg(feature = "media-library")]
     async fn list_library(&self, kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
         self.gate_media_kind(kind)?;

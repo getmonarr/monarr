@@ -17,6 +17,7 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 
+mod duplicates;
 mod quality;
 
 const MAX_UPLOAD_BYTES: f64 = 2.0 * 1024.0 * 1024.0;
@@ -893,6 +894,8 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
     let view_mode = sig_str("posters");
     let active_letter = sig_str("");
     let mass_edit = sig_bool(false);
+    let review = duplicates::Review::new(app, mass_edit);
+    provide_context(review);
     let batch_busy = sig_bool(false);
     let batch_message = sig_str("");
     let tag_index = crate::components::show_tags::TagIndexes::new();
@@ -1392,6 +1395,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
             ],
         ),
         quality.notice(),
+        review.dialog(),
     ];
     let main_section = dyn_v(move || {
         let catalog_body = dyn_v(move || {

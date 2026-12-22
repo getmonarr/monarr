@@ -40,6 +40,67 @@
 }
 .library-tools .bucket-bar-wrap { padding: 10px 0 0; }
 .library-quality .badge { white-space: normal; overflow-wrap: anywhere; }
+.library-quality .duplicate-open {
+  min-width: 0;
+  max-width: 100%;
+  padding-inline: .4rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--accent-fg);
+  background: var(--accent-bg);
+  border-color: var(--accent-border);
+}
+.duplicate-review:not([open]), .duplicate-review .modal-foot:empty { display: none; }
+.duplicate-review::backdrop { background: var(--bg-backdrop); }
+dialog.duplicate-review {
+  width: min(820px, 96vw);
+  max-width: 96vw;
+  max-height: 92dvh;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.duplicate-review .modal-head > div { min-width: 0; }
+.duplicate-review .modal-body { overscroll-behavior: contain; gap: 12px; }
+.duplicate-review .modal-body > * { flex-shrink: 0; }
+.duplicate-review .modal-foot [role=status] { margin-right: auto; }
+.duplicate-review :is(.btn, .badge) { white-space: normal; max-width: 100%; }
+.duplicate-review .field-hint { font-size: var(--text-sm); color: var(--ink-2); }
+.dup-line, .dup-file, .dup-pick {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+.dup-line { justify-content: space-between; }
+.dup-pick { cursor: pointer; font-weight: 650; padding-right: 1rem; min-height: 44px; }
+.dup-pick input { width: 1.2rem; height: 1.2rem; margin: 0; }
+.dup-pick:has(:disabled) { cursor: default; color: var(--ink-2); }
+.dup-ack { flex-wrap: nowrap; }
+.dup-ack input { flex-shrink: 0; }
+.duplicate-review .btn.danger:disabled { background: var(--bg-elevated); border-color: var(--border); color: var(--ink-3); }
+.dup-group, .dup-note {
+  border: 1px solid var(--border-subtle);
+  padding: 12px;
+  background: var(--bg-elevated);
+  border-radius: var(--radius-md);
+}
+.dup-group { display: grid; gap: 8px; grid-template-columns: minmax(0,1fr); }
+.dup-group:has(:checked) { border-color: var(--accent); }
+.dup-pair { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 16px; }
+.dup-file { align-content: flex-start; }
+.dup-path { flex-basis: 100%; min-width: 0; color: var(--ink-2); font-size: var(--text-sm); white-space: pre-wrap; }
+@media (max-width: 900px), (pointer: coarse) {
+  .duplicate-review .btn, .library-quality .duplicate-open { min-height: 44px; min-width: 44px; }
+}
+@media (max-width: 620px) {
+  .duplicate-review :is(.modal-head,.modal-body,.modal-foot) { padding: 10px 12px; }
+  .dup-pair { grid-template-columns: minmax(0,1fr); gap: 10px; }
+  .dup-pair .dup-file + .dup-file { border-top: 1px solid var(--border-subtle); padding-top: 10px; }
+}
+@media (max-height: 460px) {
+  dialog.duplicate-review { overflow-y: auto; }
+  .duplicate-review .modal-body { flex: none; overflow: visible; }
+}
 
 .library-storage { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .library-storage .field-hint { font-size: var(--text-sm); line-height: 1.5; }

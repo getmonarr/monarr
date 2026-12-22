@@ -647,6 +647,48 @@ pub(super) async fn streams_match(
     px == target.px() && (duration / old_duration - 1.).abs() <= 0.02
 }
 
+/// Manual duplicate review compares the displayed resolutions to both live
+/// streams. Preserve each audio and subtitle track by role and language,
+/// including the count of untagged tracks.
+pub(super) async fn duplicate_streams_match(
+    bin: &Path,
+    old: &Path,
+    kept: &Path,
+    expected: [u32; 2],
+) -> bool {
+    let Some((a, before, original)) = probed_stream(bin, old).await else {
+        return false;
+    };
+    let Some((b, after, replacement)) = probed_stream(bin, kept).await else {
+        return false;
+    };
+    if a == 0 || b == 0 || [a, b] != expected || (after / before - 1.).abs() > 0.02 {
+        return false;
+    }
+    let tracks = |report: &Value| {
+        let mut counts = std::collections::HashMap::new();
+        for stream in report["streams"].as_array().into_iter().flatten() {
+            if !matches!(stream["codec_type"].as_str(), Some("audio" | "subtitle")) {
+                continue;
+            }
+            let key = serde_json::json!([
+                stream["codec_type"],
+                stream["tags"]["language"],
+                stream["disposition"]["forced"],
+                stream["disposition"]["hearing_impaired"],
+                stream["disposition"]["visual_impaired"],
+                stream["disposition"]["comment"]
+            ]);
+            *counts.entry(key.to_string()).or_insert(0usize) += 1;
+        }
+        counts
+    };
+    let kept = tracks(&replacement);
+    tracks(&original)
+        .iter()
+        .all(|(track, count)| kept.get(track).is_some_and(|n| n >= count))
+}
+
 pub(super) async fn stream(bin: &Path, path: &Path) -> Option<(u32, f64)> {
     let (px, duration, _) = probed_stream(bin, path).await?;
     Some((px, duration))

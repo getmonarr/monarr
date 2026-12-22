@@ -30,8 +30,8 @@ pub struct StoragePolicy {
     pub enabled: bool,
     #[serde(default)]
     pub cleanup_replaced: bool,
-    /// Opt-in for new, individually verified retirements only. Existing
-    /// recovery entries are never a source of deletion candidates.
+    /// Opt-in for new, individually verified retirements only. This setting
+    /// never authorizes deletion of an existing recovery entry.
     #[serde(default)]
     pub permanent_delete: bool,
     /// Only relax bonus retention on the reviewed resolution replacement path.
@@ -418,10 +418,23 @@ impl GuardianEngine {
         kind: monarr_core::MediaKind,
         policy: &StoragePolicy,
     ) -> Result<()> {
+        if !policy.enabled {
+            return Err(held());
+        }
+        self.check_recycle_authority(gate, kind, policy).await
+    }
+
+    // A reviewed recovery move does not require opting in to ongoing automation.
+    // Keep all of the live authority and Guardian safeguards for both paths.
+    async fn check_recycle_authority(
+        &self,
+        gate: &Arc<dyn monarr_core::ScheduledWriteGate>,
+        kind: monarr_core::MediaKind,
+        policy: &StoragePolicy,
+    ) -> Result<()> {
         gate.check_write_authority("library_storage", Some(kind))
             .await?;
-        if !policy.enabled
-            || !self.storage_recycling_allowed(policy)
+        if !self.storage_recycling_allowed(policy)
             || self
                 .scheduled_write_gate()
                 .is_none_or(|g| !Arc::ptr_eq(&g, gate))

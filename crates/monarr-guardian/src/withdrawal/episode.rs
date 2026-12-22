@@ -3,7 +3,7 @@
 use monarr_scoring::{canonical_title_matches, parse_episode_title};
 use std::path::Path;
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct Episode {
     pub series: String,
     pub season: i64,

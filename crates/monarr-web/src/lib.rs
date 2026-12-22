@@ -443,6 +443,10 @@ fn build_router_with_telemetry_live_config_and_livetv(
             get(handlers_media::api_library_quality),
         )
         .route(
+            "/api/v1/library/duplicates",
+            post(handlers_media::api_library_duplicates),
+        )
+        .route(
             "/api/v1/library/storage",
             get(handlers_media::api_library_storage)
                 .post(handlers_media::api_library_storage_review),
