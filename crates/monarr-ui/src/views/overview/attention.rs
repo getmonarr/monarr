@@ -145,6 +145,87 @@ fn alert_card(
     )
 }
 
+/// A client that lost the network interface it is set to use.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct VpnFault {
+    id: String,
+    name: String,
+    interface: String,
+    missing: bool,
+    /// The client keeps its last VPN reading after Monarr loses contact.
+    stale: bool,
+}
+
+/// Unbound, firewalled and unknown readings do not show a lost interface.
+pub(super) fn vpn_faults(instances: &[Value], poll_failed: bool) -> Vec<VpnFault> {
+    instances
+        .iter()
+        .filter_map(|inst| {
+            let vpn = inst.get("vpn")?;
+            let missing = match s_field(vpn, &["health"]) {
+                "interface_missing" => true,
+                "bound_disconnected" => false,
+                _ => return None,
+            };
+            let fresh = inst
+                .get("freshness")
+                .is_some_and(|f| s_field(f, &["state"]) == "fresh");
+            Some(VpnFault {
+                id: s_field(inst, &["instance_id"]).into(),
+                name: s_field(inst, &["display_name", "instance_id"]).into(),
+                interface: s_field(vpn, &["configured_interface"]).into(),
+                missing,
+                stale: poll_failed || !fresh || !b_field(inst, &["reachable"]),
+            })
+        })
+        .collect()
+}
+
+impl VpnFault {
+    /// The state, then what the client reported about its interface.
+    fn wording(&self) -> (&'static str, &'static str) {
+        match (self.missing, self.stale) {
+            (false, false) => ("Disconnected", " but reports no connection."),
+            (false, true) => ("Last seen disconnected", " but reported no connection."),
+            (true, false) => ("Interface missing", " but cannot find it."),
+            (true, true) => ("Interface last seen missing", " but could not find it."),
+        }
+    }
+}
+
+pub(super) fn vpn_card(app: AppState, fault: &VpnFault) -> AnyView {
+    let (state, problem) = fault.wording();
+    let id = fault.id.clone();
+    alert_row(
+        true,
+        vec![
+            strong_cls("sensitive-text", fault.name.clone()),
+            el(
+                "field-hint",
+                vec![
+                    span_t("fw-600 fg-danger", state.into()),
+                    text(" · qBittorrent is set to use "),
+                    span_t("sensitive-text", fault.interface.clone()),
+                    text(problem),
+                    text(" The VPN may be down. Monarr cannot tell whether traffic is protected."),
+                ],
+            ),
+        ],
+        btn_aria(
+            "btn sm",
+            "Check VPN".into(),
+            format!("Check VPN for {}", fault.name),
+            String::new(),
+            false,
+            move || {
+                app.qbit_active_instance.set(id.clone());
+                app.qbit_drawer_open.set(true);
+                open_workspace(app, Route::Pipeline(PipelineTab::Transfers));
+            },
+        ),
+    )
+}
+
 fn peer_actions(
     app: AppState,
     requests: PeerRequests,
@@ -227,6 +308,91 @@ mod tests {
         );
         assert_eq!(transfer_title("Mr. Robot (2015)"), "Mr. Robot (2015)");
         assert_eq!(transfer_title("archive.2026.12.zip"), "archive.2026.12.zip");
+    }
+
+    fn client(id: &str, vpn: Value) -> Value {
+        json!({"instance_id": id, "display_name": format!("Client {id}"), "reachable": true,
+            "freshness": {"state": "fresh"}, "vpn": vpn})
+    }
+
+    #[test]
+    fn home_lists_each_client_that_lost_its_interface() {
+        let faults = vpn_faults(
+            &[
+                client(
+                    "a",
+                    json!({"health": "bound_connected", "configured_interface": "wg0"}),
+                ),
+                client(
+                    "b",
+                    json!({"health": "bound_disconnected", "configured_interface": "wg1"}),
+                ),
+                client(
+                    "c",
+                    json!({"health": "interface_missing", "configured_interface": "tun0"}),
+                ),
+            ],
+            false,
+        );
+        let seen: Vec<_> = faults
+            .iter()
+            .map(|f| {
+                (
+                    f.id.as_str(),
+                    f.name.as_str(),
+                    f.interface.as_str(),
+                    f.wording().0,
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("b", "Client b", "wg1", "Disconnected"),
+                ("c", "Client c", "tun0", "Interface missing"),
+            ]
+        );
+    }
+
+    #[test]
+    fn home_ignores_vpn_readings_that_do_not_show_a_lost_interface() {
+        for health in [
+            "bound_connected",
+            "bound_firewalled",
+            "unbound",
+            "unknown",
+            "",
+        ] {
+            // With an unknown state the header reddens on this field alone.
+            let vpn = json!({"health": health, "configured_interface": "wg0",
+                "connection_status": "disconnected"});
+            assert_eq!(vpn_faults(&[client("a", vpn)], false), [], "{health}");
+        }
+        assert_eq!(vpn_faults(&[client("a", Value::Null)], false), []);
+        assert_eq!(
+            vpn_faults(&[json!({"instance_id": "a", "reachable": true})], false),
+            []
+        );
+        assert_eq!(vpn_faults(&[], true), []);
+    }
+
+    #[test]
+    fn an_old_vpn_reading_is_not_presented_as_current() {
+        for health in ["bound_disconnected", "interface_missing"] {
+            let current = client(
+                "a",
+                json!({"health": health, "configured_interface": "wg0"}),
+            );
+            let mut offline = current.clone();
+            offline["reachable"] = json!(false);
+            let mut behind = current.clone();
+            behind["freshness"]["state"] = json!("stale");
+            assert!(!vpn_faults(std::slice::from_ref(&current), false)[0].stale);
+            for (inst, poll_failed) in [(offline, false), (behind, false), (current, true)] {
+                let fault = &vpn_faults(&[inst], poll_failed)[0];
+                assert!(fault.wording().0.to_lowercase().contains("last seen"));
+            }
+        }
     }
 
     #[test]

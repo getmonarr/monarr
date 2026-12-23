@@ -87,7 +87,8 @@ runWithBrowserSession(async ({ page, base, errors }) => {
     total: rows().length, active: 2, download_rate_bps: 1350000, upload_rate_bps: 0,
   }));
   await mock('qbit/fleet/ip-audit', () => ({ distinct_ips: [], max_allowed: 3 }));
-  await mock('qbit/instances', () => ({ instances: [{ instance_id: 'demo', reachable: true }] }));
+  let clients = [{ instance_id: 'demo', reachable: true }];
+  await mock('qbit/instances', () => ({ instances: clients }));
   await mock('transfers/routing', () => ({
     default_backend: 'qbittorrent', registered_backends: ['qbittorrent'],
     clients: [{ backend: 'qbittorrent', reachable: true }],
@@ -142,6 +143,41 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   assert.ok(await opener.evaluate(el => el === document.activeElement));
   assert.deepEqual(errors, []);
   console.log('PASS cold Home tracker inspection, private lock and focus restoration after refresh');
+
+  // Home reuses the header's client snapshots. Only a lost interface belongs
+  // there, ahead of the transfers it may have stopped.
+  const demo = clients;
+  const client = (id, health, configured_interface) => ({
+    instance_id: id, display_name: 'Client ' + id, reachable: true, freshness: { state: 'fresh' },
+    vpn: { health, configured_interface, connection_status: 'disconnected', warnings: [] },
+  });
+  const showClients = async list => {
+    clients = list;
+    const read = page.waitForResponse(base + '/api/v1/qbit/instances');
+    stream.send(JSON.stringify({ type: 'client_health_changed', instance_id: 'demo', state: 'fresh' }));
+    await (await read).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  };
+  await showClients(['bound_connected', 'bound_firewalled', 'unbound', 'unknown']
+    .map((health, i) => client(String(i), health, 'wg' + i)));
+  assert.equal(await alert.count(), 1);
+  await showClients([client('a', 'bound_connected', 'wg0'), client('b', 'bound_disconnected', 'wg1'),
+    client('c', 'interface_missing', 'tun0')]);
+  await alert.nth(2).filter({ hasText: 'Glass Harbor' }).waitFor();
+  for (const [i, name, state, face] of [[0, 'Client b', 'Disconnected', 'wg1'],
+    [1, 'Client c', 'Interface missing', 'tun0']]) {
+    for (const hasText of [name, state, face]) await alert.nth(i).filter({ hasText }).waitFor();
+    assert.equal(await alert.nth(i).getByRole('button').count(), 1);
+  }
+  const checkVpn = alert.getByRole('button', { name: 'Check VPN for Client c' });
+  assert.ok((await checkVpn.boundingBox()).height >= 44);
+  await checkVpn.click();
+  const consoleDialog = page.getByRole('dialog', { name: 'qBittorrent console' });
+  await consoleDialog.getByText('tun0', { exact: true }).first().waitFor();
+  await consoleDialog.getByText('This snapshot cannot verify routing or a VPN kill switch.').waitFor();
+  assert.deepEqual(errors, []);
+  clients = demo;
+  console.log('PASS lost VPN interfaces lead Home and open the matching client');
 
   // Posters are a choice. Home asks for them only once the user turns them on.
   const poster = '/api/v1/artwork/glass?exp=9999999999&sig=example';

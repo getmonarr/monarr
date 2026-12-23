@@ -205,6 +205,14 @@ pub fn overview_view() -> AnyView {
         );
     }));
 
+    // The header's own snapshots. Redraw the list only when a fault changes,
+    // not each time the header polls.
+    let vpn_faults = Memo::new(move |_| {
+        let poll_failed = app.qbit_fleet_error.with(Option::is_some);
+        app.qbit_instances
+            .with(|list| attention::vpn_faults(list, poll_failed))
+    });
+
     let banners = dyn_v(move || {
         let st = app.status.get();
         let read_only = (!st.is_null() && super::settings_setup::runtime_locked(&st))
@@ -277,7 +285,12 @@ pub fn overview_view() -> AnyView {
             ));
         }
         let setup = list;
-        let mut list = Vec::new();
+        let mut list: Vec<AnyView> = vpn_faults.with(|faults| {
+            faults
+                .iter()
+                .map(|fault| attention::vpn_card(app, fault))
+                .collect()
+        });
         if read_only {
             list.push(el(
                 "banner warn",
