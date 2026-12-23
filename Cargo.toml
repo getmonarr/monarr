@@ -109,7 +109,7 @@ encoding_rs = "0.8"
 rusqlite = { version = "0.32", features = ["bundled", "chrono", "serde_json", "backup"] }
 rustix = { version = "1", features = ["fs"] }
 reflink-copy = "0.1"
-walkdir = "2"
+walkdir = "3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 zopfli = "0.8.4"
