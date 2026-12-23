@@ -988,15 +988,17 @@ async fn bind_catalog_owner(queue: &Queue, instance: &str, hash: &str) -> String
     use monarr_core::{CatalogItem, MediaKind, TransferBinding, TransferBindingState};
     let now = Utc::now();
     let item_id = format!("series-{hash}");
+    // Every owner is a different series. Sharing a title or folder would make
+    // them duplicate listings, which hold new work for each other.
     let item = CatalogItem {
         id: item_id.clone(),
         kind: MediaKind::Tv,
-        title: "Night Ferry".into(),
+        title: format!("Night Ferry {hash}"),
         year: None,
         external_id: None,
         monitored: true,
         quality_profile: "default".into(),
-        root_path: queue._dir.path().join("tv"),
+        root_path: queue._dir.path().join("tv").join(hash),
         status: "wanted".into(),
         metadata_json: json!({}),
         created_at: now,

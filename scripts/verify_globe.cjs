@@ -730,16 +730,13 @@ async function verifyGlobeSetup(page, fixture) {
   await open();
   assert.deepEqual(await fields(), city);
 
+  // The first click explains the lookup. Only a second one within 4s sends it.
   const useWan = async accept => {
-    const [dialog] = await Promise.all([
-      page.waitForEvent('dialog').then(async d => {
-        if (accept) await d.accept(); else await d.dismiss();
-        return d;
-      }),
-      page.locator('#globe-reset-wan-btn').click(),
-    ]);
-    assert.equal(dialog.type(), 'confirm');
-    assert.match(dialog.message(), /public IP/i);
+    const button = page.locator('#globe-reset-wan-btn');
+    await button.click();
+    await page.locator('#globe-home-feedback').filter({ hasText: /sees server IP.*again/i }).waitFor();
+    if (accept) await button.click();
+    else await page.waitForTimeout(4200);
   };
   stage = 'wan_cancel';
   await useWan(false);

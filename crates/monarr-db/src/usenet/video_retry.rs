@@ -952,8 +952,12 @@ mod tests {
             NodeStatus::Missing,
         ))
         .await?;
-        db.upsert_catalog_item(&tv_item("show-unmon", false))
-            .await?;
+        // A different series. Sharing a title or folder would make it a
+        // duplicate listing, which holds new work for both.
+        let mut unmonitored = tv_item("show-unmon", false);
+        unmonitored.title = "Other Fixture Show".into();
+        unmonitored.root_path = PathBuf::from("/tv/other");
+        db.upsert_catalog_item(&unmonitored).await?;
         db.upsert_catalog_node(&episode_node(
             "ep-show-unmon",
             "show-unmon",
