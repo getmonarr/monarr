@@ -1689,6 +1689,7 @@ impl MonarrRuntime {
             module_change: tokio::sync::Mutex::new(()),
             config_patch_lock: tokio::sync::Mutex::new(()),
             artwork_enrichment_cache,
+            poster_sheet_build: tokio::sync::Mutex::new(()),
             globe_inputs_cache,
             #[cfg(feature = "media-subtitles")]
             wanted_subtitles_cache,

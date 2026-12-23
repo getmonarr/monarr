@@ -27,7 +27,7 @@ const ON_DEMAND_ASSETS = [
   '/assets/world-borders.bin',
   '/assets/world-fiber.bin',
 ];
-const PRIMARY_NAV_GLOBE_SELECTOR = 'aside[aria-label="Primary Navigation"] nav';
+const PRIMARY_NAV_GLOBE_SELECTOR = 'nav.top-nav[aria-label="Workspaces"]';
 const ACTIVITY_SUBNAV_SELECTOR = '.subnav-tabs';
 
 function classifyPath(pathname) {

@@ -113,9 +113,21 @@ async fn detach(State(s): State<ClientState>, body: String) -> &'static str {
     "Ok."
 }
 
+/// Linux gives a deleted file's inode to the next new file. The standalone files
+/// stand for older imports, so create them before a test deletes anything.
+fn reserve_standalone(base: &Path) -> Result<()> {
+    let dir = base.join("reserved");
+    fs::create_dir(&dir)?;
+    for name in ["old.mkv", "new.mkv", "prior.mkv"] {
+        fs::write(dir.join(name), b"reserved")?;
+    }
+    Ok(())
+}
+
 async fn exercise(scenario: Scenario) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let base = tmp.path().canonicalize()?;
+    reserve_standalone(&base)?;
     let db = Database::open_in_memory()?;
     let old = if let Scenario::Storage(source, ..) = scenario {
         publish_quality(&db, &base, "old", source, false).await?
@@ -834,6 +846,7 @@ async fn standalone(
     .await?;
     for (id, quality) in [("old", original_px), ("new", policy.target_resolution.px())] {
         let path = root.join(format!("{id}.mkv"));
+        fs::rename(base.join(format!("reserved/{id}.mkv")), &path)?;
         fs::write(
             &path,
             if manual && original_px == policy.target_resolution.px() {
@@ -958,6 +971,7 @@ async fn standalone(
     // Exercise the independent cleanup-only path with real files. A legacy
     // standalone file needs positive publication evidence for both revisions.
     let path = root.join("prior.mkv");
+    fs::rename(base.join("reserved/prior.mkv"), &path)?;
     fs::write(&path, b"prior")?;
     let id = StorageEngine::inspect_file(&path)?;
     let prior = monarr_db::MediaFileEntry {

@@ -162,6 +162,8 @@ pub(super) fn admin_functions<'a>(bytes: &[u8], symbols: &'a str) -> Result<Vec<
                     module,
                     Some(
                         "ops"
+                            | "library"
+                            | "schedule"
                             | "livetv"
                             | "settings_profiles"
                             | "settings_indexers"

@@ -845,6 +845,10 @@ impl MonarrRuntime {
                 obj.insert("count".to_string(), Value::from(new_len));
             }
         }
+        // The dates matter more than the pictures.
+        if let Err(e) = self.add_calendar_posters(&mut cal).await {
+            tracing::warn!(error = %e, "calendar entries are missing their posters");
+        }
 
         Ok(cal)
     }
@@ -1265,6 +1269,21 @@ impl MonarrRuntime {
                 "invalid or expired artwork signature".into(),
             ));
         }
+        if let Some(version) = item_id.strip_prefix(super::poster_sheet::SHEET_ID) {
+            return self.cp_poster_sheet(version).await;
+        }
+        self.cp_artwork_bytes(item_id, kind, season, source).await
+    }
+
+    /// The caller has already checked access to the item.
+    #[cfg(feature = "media-library")]
+    pub(super) async fn cp_artwork_bytes(
+        &self,
+        item_id: &str,
+        kind: &str,
+        season: i32,
+        source: Option<&str>,
+    ) -> Result<(Vec<u8>, String)> {
         let artwork_mode = self
             .config
             .read()

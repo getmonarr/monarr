@@ -5,7 +5,7 @@ use crate::state::{AppState, Route, SettingsTab};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-pub(crate) const SETTINGS_SECTIONS: [(SettingsTab, &str); 7] = [
+const SETTINGS_SECTIONS: [(SettingsTab, &str); 7] = [
     (SettingsTab::Indexers, "Indexers"),
     (SettingsTab::Profiles, "Media preferences"),
     (SettingsTab::Vault, "Secrets Vault"),
@@ -23,23 +23,23 @@ pub fn settings_view(tab: Signal<SettingsTab>) -> AnyView {
         vec![
             super::ops::manage_nav(app),
             sk::el(
-                "settings-switch",
-                vec![
-                    sk::label_for("settings-section", "Settings".into()),
-                    sk::select_ex(
-                        "settings-section",
-                        "settings-switcher",
-                        "Settings section",
-                        Box::new(move || Route::Settings(tab.get()).to_path()),
-                        Box::new(move |path| app.navigate(Route::from_location(&path, ""))),
-                        Box::new(|| {
-                            SETTINGS_SECTIONS
-                                .into_iter()
-                                .map(|(t, label)| (Route::Settings(t).to_path(), label.to_string()))
-                                .collect()
-                        }),
-                    ),
-                ],
+                "subnav-bar sections",
+                vec![sk::el_role(
+                    "subnav-tabs",
+                    "group",
+                    "Settings sections".into(),
+                    false,
+                    SETTINGS_SECTIONS
+                        .into_iter()
+                        .map(|(section, label)| {
+                            sk::subnav_tab(
+                                Box::new(move || tab.get() == section),
+                                label,
+                                Box::new(move || app.navigate(Route::Settings(section))),
+                            )
+                        })
+                        .collect(),
+                )],
             ),
             sk::dyn_v(move || match tab.get() {
                 SettingsTab::Indexers => crate::views::settings_indexers::indexers_workspace(),

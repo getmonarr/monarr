@@ -4,7 +4,6 @@ use crate::state::RequestsTab;
 use std::sync::Arc;
 
 const STORAGE_KEY: &str = "monarr_home_widgets";
-const POSTERS_KEY: &str = "monarr_home_posters";
 
 fn read_layout() -> Layout {
     get_stored(STORAGE_KEY)
@@ -69,7 +68,6 @@ pub(crate) fn pin_action(app: AppState) -> AnyView {
 #[derive(Clone, Copy)]
 pub(super) struct Dashboard {
     saved: RwSignal<Layout>,
-    posters: RwSignal<bool>,
     editing: RwSignal<bool>,
 }
 
@@ -77,14 +75,8 @@ impl Dashboard {
     pub(super) fn new() -> Self {
         Self {
             saved: RwSignal::new(read_layout()),
-            posters: sig_bool(get_stored(POSTERS_KEY).as_deref() == Some("true")),
             editing: sig_bool(false),
         }
-    }
-
-    /// Off unless the user chose it: Home then lists transfers in words only.
-    pub(super) fn posters(self) -> bool {
-        self.posters.get()
     }
 
     pub(super) fn customize(self) -> AnyView {
@@ -104,16 +96,12 @@ impl Dashboard {
 
     fn editor_content(self, app: AppState) -> AnyView {
         let draft = RwSignal::new(self.saved.get_untracked());
-        let posters = sig_bool(self.posters.get_untracked());
         let dragging = RwSignal::new(None::<Widget>);
         let target = RwSignal::new(None::<Widget>);
         let close = move || self.editing.set(false);
         let save = move || {
             let layout = draft.get_untracked();
             if save_layout(app, &layout) {
-                let on = posters.get_untracked();
-                set_stored(POSTERS_KEY, if on { "true" } else { "false" }, true);
-                self.posters.set(on);
                 self.saved.set(layout);
                 close();
             }
@@ -124,14 +112,13 @@ impl Dashboard {
             vec![
                 btn("btn sm ghost", "Reset layout", move || {
                     draft.set(Layout::default());
-                    posters.set(false);
                 }),
                 btn("btn sm", "Cancel", close),
                 btn("btn sm primary", "Save layout", save),
             ],
         );
         let previews = widget_list(
-            draft,
+            move || draft.with(Layout::widgets),
             Arc::new(move |w| preview(w, draft, dragging, target)),
         );
         let available = dyn_v(move || {
@@ -158,10 +145,13 @@ impl Dashboard {
                 {head}
                 <div class="home-grid">{previews}</div>
                 {available}
-                {checkbox_row("check-row", "Show faults and arriving titles as posters", posters)}
             </section>
         }
         .into_any()
+    }
+
+    pub(super) fn shows(self, widget: Widget) -> bool {
+        self.saved.with(|layout| layout.contains(widget))
     }
 
     pub(super) fn grid(
@@ -170,7 +160,7 @@ impl Dashboard {
     ) -> AnyView {
         let layout = self.saved;
         let widgets = widget_list(
-            layout,
+            move || layout.with(Layout::tiles),
             Arc::new(move |w| {
                 view! {
                     <div class="home-widget" data-widget=w.id()
@@ -184,10 +174,6 @@ impl Dashboard {
         view! {
             <div class="home-grid home-widgets">
                 {widgets}
-                <div class="home-empty card">
-                    <span>"No widgets to show right now."</span>
-                    {btn("btn sm", "Choose widgets", move || self.editing.set(true))}
-                </div>
             </div>
         }
         .into_any()
@@ -198,11 +184,11 @@ impl Dashboard {
 // such as calendar navigation, searches and paused event feeds.
 #[inline(never)]
 fn widget_list(
-    layout: RwSignal<Layout>,
+    widgets: impl Fn() -> Vec<Widget> + Send + Sync + 'static,
     render: Arc<dyn Fn(Widget) -> AnyView + Send + Sync>,
 ) -> AnyView {
     view! {
-        <For each=move || layout.with(Layout::widgets) key=|w| *w children=move |w| render(w) />
+        <For each=widgets key=|w| *w children=move |w| render(w) />
     }
     .into_any()
 }
@@ -218,6 +204,7 @@ fn preview(
         Widget::Resume => "When there’s something to resume",
         Widget::Transfers => "When a download client is active",
         Widget::Playing => "When Plex is active",
+        Widget::Calendar => "Beside what needs you",
         _ => "",
     };
     let width = move || draft.with(|layout| layout.width(widget));
@@ -235,13 +222,14 @@ fn preview(
             </button>
         }
     };
+    let tile = widget != Widget::Calendar;
     let clear_drag = move || {
         dragging.set(None);
         target.set(None);
     };
     view! {
         <div class="home-preview" class:drop-target=move || target.get() == Some(widget)
-            data-width=width draggable="true"
+            data-width=width draggable=tile.to_string()
             on:dragstart=move |ev: web_sys::DragEvent| {
                 dragging.set(Some(widget));
                 if let Some(data) = ev.data_transfer() {
@@ -267,14 +255,14 @@ fn preview(
                 <span class="field-hint">{hint}</span>
             </div>
             <div class="flex g-4">
-                <select aria-label=format!("{label} width") prop:value=width
+                {tile.then(|| view! { <select aria-label=format!("{label} width") prop:value=width
                     on:change=move |ev| draft.update(|l| l.resize(widget, &event_target_value(&ev)))>
                     <option value="third">"Third"</option>
                     <option value="half">"Half"</option>
                     <option value="full">"Full"</option>
                 </select>
                 {arrow(-1, IconKind::ChevronLeft, "earlier")}
-                {arrow(1, IconKind::ChevronRight, "later")}
+                {arrow(1, IconKind::ChevronRight, "later")} })}
                 <button type="button" class="btn sm ghost icon-btn" aria-label=format!("Unpin {label}")
                     title="Unpin from Home" on:click=move |_| draft.update(|l| l.unpin(widget))>
                     {icon(IconKind::Close, 16)}

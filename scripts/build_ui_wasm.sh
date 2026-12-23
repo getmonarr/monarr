@@ -124,6 +124,7 @@ echo "==> Concatenating & minifying CSS token stylesheets"
     "$UI_CRATE/styles/09-overview-ops.css" \
     "$UI_CRATE/styles/10-library-requests.css" \
     "$UI_CRATE/styles/11-pipeline.css" \
+    "$UI_CRATE/styles/12-sheet.css" \
     "$DIST_DIR/monarr_ui.css"
 )
 
@@ -225,7 +226,7 @@ cat > "$DIST_DIR/index.html" << 'EOF'
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta name="theme-color" content="#0f141e" />
+  <meta name="theme-color" content="#0c0c0c" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>Monarr — Media &amp; Acquisition Control Plane</title>

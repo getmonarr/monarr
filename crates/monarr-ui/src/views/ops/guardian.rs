@@ -129,7 +129,7 @@ pub fn guardian_workspace() -> AnyView {
     })
 }
 
-fn complete_audit(audit: &Value) -> bool {
+pub(super) fn complete_audit(audit: &Value) -> bool {
     !s_field(audit, &["generated_at"]).is_empty()
         && audit.get("hydration_degraded").and_then(Value::as_bool) == Some(false)
         && audit
@@ -141,7 +141,7 @@ fn complete_audit(audit: &Value) -> bool {
 }
 
 fn active_guardian(app: AppState) -> AnyView {
-    let sub = d::sig_str("audit"); // audit | rules | orphans | btn
+    let sub = d::sig_str("rules"); // rules | audit | orphans | btn
     let audit = d::sig_null();
     let history = d::sig_vals();
     let rules_val = d::sig_null();
@@ -363,27 +363,9 @@ fn active_guardian(app: AppState) -> AnyView {
             .unwrap_or(0);
 
         let btns: Vec<AnyView> = [
-            (
-                "audit",
-                "Transfer audit",
-                eligible_cnt,
-                if eligible_cnt > 0 {
-                    "badge warn mono"
-                } else {
-                    "badge mono"
-                },
-            ),
             ("rules", "Seeding rules", rules_cnt, "badge mono"),
-            (
-                "orphans",
-                "Orphans & recycle bin",
-                orphan_cnt,
-                if orphan_cnt > 0 {
-                    "badge warn mono"
-                } else {
-                    "badge mono"
-                },
-            ),
+            ("audit", "Transfer audit", eligible_cnt, "badge mono"),
+            ("orphans", "Orphans & recycle bin", orphan_cnt, "badge mono"),
             (
                 "btn",
                 "BTN account",
@@ -441,7 +423,13 @@ fn active_guardian(app: AppState) -> AnyView {
     );
 
     let body = d::dyn_v_boxed(Box::new(move || match sub.get().as_str() {
-        "rules" => rules_tab(app, rules_val),
+        "rules" => d::el(
+            "stack",
+            vec![
+                super::rule::chart(app, rules_val, audit),
+                rules_tab(app, rules_val),
+            ],
+        ),
         "orphans" => orphans_tab(
             app,
             audit,
@@ -1489,13 +1477,10 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
             d::el(
                 "",
                 vec![
-                    d::div_t(
-                        "card-title",
-                        "Guardian Tracker Share Limits & Rules".to_string(),
-                    ),
+                    d::div_t("card-title", "All rules".to_string()),
                     d::div_t(
                         "card-sub",
-                        "Enforces private tracker HnR windows, bonus-point permaseed locks, and cleanup thresholds"
+                        "How long each tracker's transfers stay, and when cleanup may remove them"
                             .to_string(),
                     ),
                 ],

@@ -175,6 +175,8 @@ async function installReaderRoutesAndCookies(context, page, base, cookieName, co
       return route.fulfill({
         status: 200,
         contentType: hit.contentType,
+        // The parts loaded later are refused without the tag they expect.
+        headers: { ETag: hit.etag },
         body: hit.body,
       });
     }
@@ -328,6 +330,8 @@ async function runReaderVerification() {
 
     setStage('open_library');
     await page.goto(`${base}/library/all`);
+    // Reading straight from the shelf needs the cards that carry buttons.
+    await page.getByRole('button', { name: 'Details', exact: true }).click();
     const comicCard = page.locator('.poster-card', { hasText: comicTitle });
     await comicCard.waitFor({ state: 'visible' });
     const comicReadBtn = comicCard.locator('button[data-read]', { hasText: 'Read' });

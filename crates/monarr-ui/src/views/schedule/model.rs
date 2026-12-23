@@ -1,4 +1,5 @@
 use crate::api::{b_field, i_field, item_poster_url, s_field, schedule_date_str, strip_html_noise};
+use crate::components::media_kind::valid_imdb_id;
 use crate::json_lite::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -714,15 +715,6 @@ impl CalendarEvent {
             }
         }
         links
-    }
-}
-
-pub fn valid_imdb_id(raw: &str) -> Option<String> {
-    let t = raw.trim();
-    if t.len() >= 4 && t.starts_with("tt") && t[2..].bytes().all(|b| b.is_ascii_digit()) {
-        Some(t.to_string())
-    } else {
-        None
     }
 }
 

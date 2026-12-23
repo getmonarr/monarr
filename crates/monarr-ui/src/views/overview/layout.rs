@@ -37,7 +37,7 @@ impl Widget {
             Library => "Library",
             Transfers => "Active transfers",
             Playing => "Now playing",
-            Calendar => "Calendar",
+            Calendar => "This week",
             Find => "Find & Add",
             Services => "Service status",
             Events => "Live events",
@@ -46,7 +46,7 @@ impl Widget {
 
     fn default_width(self) -> &'static str {
         match self {
-            Library | Transfers | Playing => "third",
+            Library | Transfers => "third",
             Services | Find => "half",
             _ => "full",
         }
@@ -59,7 +59,7 @@ pub(super) struct Layout(Vec<(Widget, &'static str)>);
 impl Default for Layout {
     fn default() -> Self {
         Self(
-            [Resume, Library, Transfers, Playing, Calendar]
+            [Calendar, Resume, Playing]
                 .map(|w| (w, w.default_width()))
                 .to_vec(),
         )
@@ -101,6 +101,13 @@ impl Layout {
         self.0.iter().map(|(w, _)| *w).collect()
     }
 
+    /// The week has a fixed place beside what needs you. The rest are tiles.
+    pub(super) fn tiles(&self) -> Vec<Widget> {
+        let mut tiles = self.widgets();
+        tiles.retain(|w| *w != Calendar);
+        tiles
+    }
+
     pub(super) fn contains(&self, widget: Widget) -> bool {
         self.0.iter().any(|(w, _)| *w == widget)
     }
@@ -114,7 +121,11 @@ impl Layout {
 
     pub(super) fn pin(&mut self, widget: Widget) {
         if !self.contains(widget) {
-            self.0.push((widget, widget.default_width()));
+            let tile = (widget, widget.default_width());
+            match widget {
+                Calendar => self.0.insert(0, tile),
+                _ => self.0.push(tile),
+            }
         }
     }
 
@@ -134,11 +145,15 @@ impl Layout {
     }
 
     pub(super) fn neighbor(&self, widget: Widget, delta: isize) -> Option<Widget> {
-        let i = self.0.iter().position(|(w, _)| *w == widget)?;
-        self.0.get(i.checked_add_signed(delta)?).map(|(w, _)| *w)
+        let tiles = self.tiles();
+        let i = tiles.iter().position(|w| *w == widget)?;
+        tiles.get(i.checked_add_signed(delta)?).copied()
     }
 
     pub(super) fn move_to(&mut self, widget: Widget, target: Widget) {
+        if widget == Calendar || target == Calendar {
+            return;
+        }
         let index = |widget| self.0.iter().position(|(w, _)| *w == widget);
         if let (Some(from), Some(to)) = (index(widget), index(target)) {
             let tile = self.0.remove(from);
@@ -153,7 +168,8 @@ mod tests {
 
     #[test]
     fn pinned_widgets_keep_order_and_width_across_visits() {
-        let mut layout = Layout::default();
+        let mut layout =
+            Layout::decode("resume/full,library/third,transfers/third,playing/third,calendar/full");
         layout.unpin(Playing);
         layout.pin(Events);
         layout.pin(Events);
@@ -161,11 +177,13 @@ mod tests {
         layout.move_to(Events, Resume);
         assert_eq!(layout.neighbor(Events, -1), None);
         assert_eq!(layout.neighbor(Events, 1), Some(Resume));
-        layout.move_to(Resume, Calendar);
-        assert_eq!(
-            layout.widgets(),
-            [Events, Library, Transfers, Calendar, Resume]
-        );
+        layout.move_to(Resume, Transfers);
+        assert_eq!(layout.tiles(), [Events, Library, Transfers, Resume]);
+        // The week keeps its place and is not a stop for the others.
+        assert_eq!(layout.widgets()[0], Calendar);
+        layout.move_to(Events, Calendar);
+        assert_eq!(layout.neighbor(Calendar, 1), None);
+        assert_eq!(layout.neighbor(Events, -1), None);
         assert_eq!(layout.neighbor(Resume, 1), None);
         assert_eq!(layout.width(Events), "half");
         assert_eq!(Layout::decode(&layout.encode()), layout);

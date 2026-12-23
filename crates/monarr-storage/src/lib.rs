@@ -1,4 +1,5 @@
 pub mod artwork;
+pub mod poster_sheet;
 mod publication;
 mod superseded;
 

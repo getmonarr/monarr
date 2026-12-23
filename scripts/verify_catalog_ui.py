@@ -44,6 +44,8 @@ def parse_args(argv):
                       help="Run delayed responses, competing writes and compact layout checks.")
     mode.add_argument("--activity", action="store_true",
                       help="Check transfer queue interactions and removal previews with mocked clients.")
+    mode.add_argument("--screens", action="store_true",
+                      help="Check the Library wall, the seeding rule and the Calendar with mocked data.")
     args = parser.parse_args(argv)
     if not args.self_test and not args.binary:
         parser.error("--binary is required unless --self-test is specified")
@@ -151,7 +153,7 @@ def build_node_env(
 ):
     src = os.environ if source_env is None else source_env
     node_env = dict(base_env)
-    for key in ("NODE_PATH", "CHROME_BIN"):
+    for key in ("NODE_PATH", "CHROME_BIN", "PLAYWRIGHT_BROWSERS_PATH", "MONARR_TEST_BROWSER"):
         if key in src:
             node_env[key] = src[key]
     node_env["MONARR_TEST_URL"] = base_url
@@ -167,9 +169,11 @@ def build_node_env(
     return node_env
 
 
-def run_catalog_ui_fixture(binary, assets_dir=None, *, race=None, activity=False):
+def run_catalog_ui_fixture(binary, assets_dir=None, *, race=None, screen=None):
     script = "verify_catalog_races.cjs" if race else "verify_catalog_ui.cjs"
-    helper = Path(__file__).resolve().with_name("verify_activity_ui.cjs" if activity else script)
+    if screen:
+        script = f"verify_{screen}_ui.cjs"
+    helper = Path(__file__).resolve().with_name(script)
     if not helper.is_file():
         raise RuntimeError(f"missing {helper.name} helper")
     node_bin = shutil.which("node")
@@ -335,7 +339,8 @@ def main(argv=None):
         for race in ("manual", "search"):
             run_catalog_ui_fixture(binary, assets_dir=assets_dir, race=race)
     else:
-        run_catalog_ui_fixture(binary, assets_dir=assets_dir, activity=args.activity)
+        screen = "activity" if args.activity else "screens" if args.screens else None
+        run_catalog_ui_fixture(binary, assets_dir=assets_dir, screen=screen)
     return 0
 
 

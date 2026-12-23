@@ -1,5 +1,6 @@
 // Offline loopback browser verification for native catalog direct entry and detail drawer.
 // Env: MONARR_TEST_URL=http://127.0.0.1:<port> MONARR_TEST_TOKEN=<token> CHROME_BIN=/path/to/chromium
+// Set MONARR_TEST_BROWSER=webkit to run in Safari's engine, with PLAYWRIGHT_BROWSERS_PATH for its folder.
 // Optional env: MONARR_TEST_ASSETS=/path/to/dir (with monarr_ui.js and monarr_ui_bg.wasm)
 // Optional env: MONARR_UI_TV_PILOT=1 (run TV interactive-search & grab pilot instead of music)
 // Stdin fallback (when env vars omitted): { "base": "http://127.0.0.1:<port>", "token": "<token>" }
@@ -9,6 +10,7 @@ const { chromium, webkit } = require('playwright-core');
 const { readFileSync, statSync } = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 
 const RUN_TIMEOUT_MS = 60000;
 const MANUAL_TAB_RE = /^(Manual Native Item|Add manually)$/;
@@ -107,7 +109,20 @@ const HEADLESS_CHROME_ARGS = [
   '--no-first-run',
   '--mute-audio',
 ];
+// All of one build or none of it: the parts loaded later must match the first.
 const OVERRIDE_ASSET_FILES = {
+  '/assets/monarr-admin.wasm': {
+    file: 'monarr_admin.wasm',
+    contentType: 'application/wasm',
+  },
+  '/assets/monarr-boot.js': {
+    file: 'monarr_boot.js',
+    contentType: 'application/javascript; charset=utf-8',
+  },
+  '/assets/monarr-ui.css': {
+    file: 'monarr_ui.css',
+    contentType: 'text/css; charset=utf-8',
+  },
   '/assets/monarr-ui.js': {
     file: 'monarr_ui.js',
     contentType: 'application/javascript; charset=utf-8',
@@ -144,14 +159,12 @@ function loadOverrideAssets(dirRaw) {
   for (const [routePath, spec] of Object.entries(OVERRIDE_ASSET_FILES)) {
     const fullPath = path.join(dir, spec.file);
     assert.ok(statSync(fullPath).isFile(), `missing override asset: ${spec.file}`);
+    const body = readFileSync(fullPath);
     loaded[routePath] = {
       contentType: spec.contentType,
-      body: readFileSync(fullPath),
+      body,
+      etag: `"${createHash('sha256').update(body).digest('hex').slice(0, 16)}"`,
     };
-  }
-  const css = path.join(dir, 'monarr_ui.css');
-  if (statSync(css, {throwIfNoEntry:false})?.isFile()) {
-    loaded['/assets/monarr-ui.css'] = {contentType:'text/css', body:readFileSync(css)};
   }
   return loaded;
 }
@@ -171,7 +184,7 @@ function readConfigFromEnvOrStdin(options = {}) {
   assert.equal(typeof rawToken, 'string', 'MONARR_TEST_TOKEN required');
   const token = rawToken.trim();
   assert.ok(token.length > 0, 'MONARR_TEST_TOKEN required');
-  const browserKind = options.browser === 'webkit' ? 'webkit' : 'chromium';
+  const browserKind = (options.browser || process.env.MONARR_TEST_BROWSER) === 'webkit' ? 'webkit' : 'chromium';
   if (browserKind === 'chromium') {
     assert.ok(process.env.CHROME_BIN, 'CHROME_BIN required');
   }
@@ -492,6 +505,7 @@ async function installRoutesAndAuth(page, base, token, assets, errors, debugStat
       return route.fulfill({
         status: 200,
         contentType: hit.contentType,
+        headers: { ETag: hit.etag },
         body: hit.body,
       });
     }
@@ -547,6 +561,9 @@ function runSelfTest() {
   assert.throws(() => parseLoopbackBase('http://user:pass@127.0.0.1:8080'));
   assert.equal(loadOverrideAssets(''), null);
   assert.deepEqual(Object.keys(OVERRIDE_ASSET_FILES).sort(), [
+    '/assets/monarr-admin.wasm',
+    '/assets/monarr-boot.js',
+    '/assets/monarr-ui.css',
     '/assets/monarr-ui.js',
     '/assets/monarr-ui.wasm',
   ]);
@@ -936,6 +953,10 @@ async function runWithBrowserSession(runner, options = {}) {
     page = await context.newPage();
     page.setDefaultTimeout(10000);
     page.on('pageerror', err => errors.push(`pageerror:${err && err.name ? err.name : 'Error'}`));
+    // A blocked style throws nothing. The page is only drawn wrong.
+    page.on('console', msg => {
+      if (msg.type() === 'error' && msg.text().includes('Content Security Policy')) errors.push('content_policy');
+    });
 
     setStage('install_isolation');
     await installRoutesAndAuth(page, base, token, assets, errors, debugState);
@@ -1077,7 +1098,7 @@ async function runVerification() {
     setStage('verify_reload');
     await page.reload();
     await findAddBtn.waitFor({ state: 'visible' });
-    await page.locator('.poster-card', { hasText: artistTitle }).click();
+    await page.locator('.title-frame', { hasText: artistTitle }).click();
     await drawer.waitFor({ state: 'visible' });
     await drawer.getByRole('heading', { name: artistTitle }).waitFor({ state: 'visible' });
     await drawer.locator('.item-entry[role="listitem"]', { hasText: editionTitle }).waitFor({ state: 'visible' });
@@ -1116,27 +1137,53 @@ async function runVerification() {
         await page.locator('.poster-card', { hasText: title }).getByRole('checkbox').click();
       }
       const select = page.getByRole('button', { name: 'Delete Selected' });
-      const confirm = page.getByRole('button', { name: 'Delete Permanently' });
+      const dialog = page.getByRole('dialog', { name: 'Remove from library' });
+      const again = dialog.getByRole('button', { name: 'Check again' });
+      const ack = dialog.getByRole('checkbox', { name: /files will stay on disk/ });
+      const confirm = dialog.locator('.remove-submit');
       const apply = base + '/api/v1/library/bulk-delete';
       const preview = apply + '/preview';
+      const load = async button => {
+        const [response] = await Promise.all([page.waitForResponse(preview), button.click()]);
+        return response.json();
+      };
+      // Without a complete review there is nothing to acknowledge or submit.
+      const blocked = async message => {
+        await dialog.getByRole('alert').filter({ hasText: message }).waitFor();
+        assert.equal(await dialog.getByRole('checkbox').count(), 0);
+        assert.equal(await dialog.getByRole('radio').count(), 0);
+        assert.ok(await confirm.isDisabled());
+      };
+      const unverified = 'Removal is unavailable until the checks pass.';
       setStage('bulk_incomplete');
-      // No acknowledgement may override missing evidence.
       await page.route(preview, route => route.fulfill({ json: {} }), { times: 1 });
-      await select.click();
-      await page.getByText('Preview incomplete. Removal disabled.').waitFor();
-      await page.getByText('Confirm permanent removal from Monarr library').click();
-      assert.ok(await confirm.isDisabled());
-      await page.locator('.confirm-layer').getByRole('button', { name: 'Cancel' }).click();
+      await load(select);
+      await blocked(unverified);
+      const complete = await load(again);
+      await ack.waitFor();
+      await dialog.getByRole('button', { name: 'Cancel' }).click();
+      await dialog.waitFor({ state: 'hidden' });
+      // The review must list every selected title: neither one short, nor
+      // the right number with one title repeated in place of another.
+      const [firstItem] = complete.items;
+      for (const items of [[firstItem], [firstItem, firstItem]]) {
+        await page.route(preview, route => route.fulfill({
+          json: { ...complete, items },
+        }), { times: 1 });
+        assert.equal((await load(items.length === 1 ? select : again)).items.length, items.length);
+        await blocked(unverified);
+      }
 
       for (const partial of [true, false]) {
         setStage(partial ? 'bulk_partial' : 'bulk_apply');
-        const [response] = await Promise.all([page.waitForResponse(preview), select.click()]);
-        const review = await response.json();
+        const review = await load(again);
         assert.equal(review.items.length, 2);
         assert.equal(review.disposition, 'known_safe');
-        await page.getByText('Safety: Verified Safe', { exact: true }).waitFor();
+        await ack.waitFor();
+        assert.ok(await dialog.getByRole('radio', { name: 'Keep files' }).isChecked());
+        assert.equal(await ack.isChecked(), false);
         assert.ok(await confirm.isDisabled());
-        await page.getByText('Confirm permanent removal from Monarr library').click();
+        await ack.check();
         if (partial) {
           await page.route(apply, route => route.fulfill({
             json: { requested: 2, failed_count: 1, deleted_count: 1 },
@@ -1147,17 +1194,22 @@ async function runVerification() {
         assert.equal(submitted.review_digest, review.review_digest);
         assert.deepEqual(submitted.ids, review.items.map(item => item.catalog_item_id));
         assert.equal(submitted.delete_files, false);
+        assert.equal(submitted.add_import_exclusion, false);
+        const removed = page.getByText('Removed from library. Files kept.', { exact: true });
         if (partial) {
-          const warning = page.getByText('Removal incomplete. Review the library.');
-          await warning.waitFor();
-          assert.equal(await page.getByText('Deleted from library', { exact: true }).count(), 0);
-          await warning.waitFor({ state: 'hidden' });
+          // The old review is spent. Trying again needs a new one.
+          await blocked('Removed 1 of 2.');
+          assert.equal(await removed.count(), 0);
         } else {
           assert.equal((await result.json()).deleted_count, 2);
-          await page.getByText('Deleted from library', { exact: true }).waitFor();
+          await removed.waitFor();
+          await dialog.waitFor({ state: 'hidden' });
+          for (const title of [artistTitle, other]) {
+            await page.locator('.poster-card,.title-frame', { hasText: title }).waitFor({ state: 'detached' });
+          }
         }
       }
-      console.log('PASS catalog_bulk_delete incomplete_preview partial_report reviewed_apply');
+      console.log('PASS catalog_bulk_delete incomplete_review missing_title repeated_title partial_report reviewed_apply');
     }
 
     assert.deepEqual(errors, []);

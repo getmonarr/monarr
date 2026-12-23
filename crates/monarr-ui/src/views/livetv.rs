@@ -27,7 +27,9 @@ mod lt {
         dom::section("card", kids)
     }
 
-    pub fn div_ds(cls: &'static str, style: String, kids: Vec<AnyView>) -> AnyView {
+    /// Height, left and width. The page's security policy blocks a `style`
+    /// attribute, so each is set on its own.
+    fn place(style: &str) -> [Option<String>; 3] {
         let mut h = None::<String>;
         let mut l = None::<String>;
         let mut w = None::<String>;
@@ -42,6 +44,11 @@ mod lt {
                 }
             }
         }
+        [h, l, w]
+    }
+
+    pub fn div_ds(cls: &'static str, style: String, kids: Vec<AnyView>) -> AnyView {
+        let [h, l, w] = place(&style);
         view! { <div class=cls style:height=h style:left=l style:width=w>{kids}</div> }.into_any()
     }
 
@@ -95,8 +102,10 @@ mod lt {
         kids: Vec<AnyView>,
     ) -> AnyView {
         let ti = (!title.is_empty()).then_some(title);
+        let [_, l, w] = place(&style);
         view! {
-            <button class=cls type="button" style=style title=ti on:click=move |_| on_click()>
+            <button class=cls type="button" style:left=l style:width=w title=ti
+                on:click=move |_| on_click()>
                 {kids}
             </button>
         }

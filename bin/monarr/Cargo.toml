@@ -114,6 +114,7 @@ base64.workspace = true
 clap.workspace = true
 chrono.workspace = true
 flate2.workspace = true
+futures.workspace = true
 hex.workspace = true
 monarr-core.workspace = true
 monarr-db.workspace = true

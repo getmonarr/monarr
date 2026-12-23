@@ -154,7 +154,7 @@ self.addEventListener('fetch', (event) => {
 "#;
 
 pub(crate) async fn manifest_webmanifest() -> Response {
-    const MANIFEST_JSON: &str = r##"{"name":"Monarr","short_name":"Monarr","start_url":"/requests","scope":"/requests","display":"standalone","theme_color":"#0f141e","background_color":"#0f141e","icons":[{"src":"/requests/icon-192.png","sizes":"192x192","type":"image/png"},{"src":"/requests/icon-512.png","sizes":"512x512","type":"image/png"},{"src":"/favicon.ico","sizes":"any","type":"image/svg+xml"}]}"##;
+    const MANIFEST_JSON: &str = r##"{"name":"Monarr","short_name":"Monarr","start_url":"/requests","scope":"/requests","display":"standalone","theme_color":"#0c0c0c","background_color":"#0c0c0c","icons":[{"src":"/requests/icon-192.png","sizes":"192x192","type":"image/png"},{"src":"/requests/icon-512.png","sizes":"512x512","type":"image/png"},{"src":"/favicon.ico","sizes":"any","type":"image/svg+xml"}]}"##;
     (
         StatusCode::OK,
         [
@@ -170,7 +170,7 @@ pub(crate) async fn manifest_webmanifest() -> Response {
 }
 
 pub(crate) async fn requests_manifest_webmanifest() -> Response {
-    const REQUESTS_MANIFEST_JSON: &str = r##"{"id":"/requests","name":"Monarr Requests","short_name":"Requests","start_url":"/requests","scope":"/requests","display":"standalone","theme_color":"#0f141e","background_color":"#0f141e","icons":[{"src":"/requests/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any maskable"},{"src":"/requests/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any maskable"},{"src":"/requests/apple-touch-icon.png","sizes":"180x180","type":"image/png"}]}"##;
+    const REQUESTS_MANIFEST_JSON: &str = r##"{"id":"/requests","name":"Monarr Requests","short_name":"Requests","start_url":"/requests","scope":"/requests","display":"standalone","theme_color":"#0c0c0c","background_color":"#0c0c0c","icons":[{"src":"/requests/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any maskable"},{"src":"/requests/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any maskable"},{"src":"/requests/apple-touch-icon.png","sizes":"180x180","type":"image/png"}]}"##;
     (
         StatusCode::OK,
         [

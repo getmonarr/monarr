@@ -23,6 +23,7 @@ wasm-bindgen-futures = "0.4"
 [dependencies.web-sys]
 version = "0.3"
 features = [
+  "AddEventListenerOptions",
   "Blob",
   "BlobPropertyBag",
   "BroadcastChannel",
@@ -30,6 +31,7 @@ features = [
   "CloseEvent",
   "CssStyleDeclaration",
   "DataTransfer",
+  "DomRect",
   "Document",
   "DragEvent",
   "Element",
@@ -50,6 +52,7 @@ features = [
   "KeyboardEvent",
   "Location",
   "MessageEvent",
+  "MediaQueryList",
   "Navigator",
   "Node",
   "ReferrerPolicy",
