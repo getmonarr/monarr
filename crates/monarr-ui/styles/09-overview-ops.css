@@ -658,25 +658,6 @@
 .torn > .gone { clip-path:polygon(0 0,76% 0,100% 16%,100% 100%,0 100%); }
 .torn::before { inset:-4px -4px auto auto; width:24%; aspect-ratio:1; border:solid var(--wrong-cut); border-width:3px 3px 0 0; }
 :root[data-incognito="true"] .frame img { visibility:hidden; }
-/* Fault cards share a row, so three posters need less height than three lists. */
-.overview-alerts:has(.pictured) { display:flex; flex-wrap:wrap; }
-.overview-alerts:has(.pictured) > * { flex:1 1 100%; }
-.overview-alerts > .transfer-alert.pictured { flex:1 1 20rem; width:auto; grid-template-columns:auto minmax(0,1fr); gap:.7rem 1.1rem; --alert-ink:var(--wrong-ink); }
-.pictured > .frame { grid-row:1/3; width:5rem; }
-.pictured > .transfer-reason { align-self:end; }
-.pictured > .transfer-actions { grid-column:2; align-self:start; }
-.pictured .transfer-status { display:block; }
-.pictured .transfer-state::after { content:none; }
-.arriving { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; }
-.arriving .btn { margin-inline-start:auto; }
-.arrivals { display:grid; grid-template-columns:repeat(auto-fill,minmax(5.5rem,1fr)); gap:14px 12px; max-width:38rem; }
-.arrival { display:grid; align-content:start; gap:2px; min-width:0; padding:0; border:0; background:none; color:var(--ink-1); text-align:start; overflow-wrap:anywhere; cursor:pointer; }
-.arrival > .frame { margin-bottom:6px; transition:opacity .44s; }
-.arrival > strong { font-size:var(--text-sm); font-weight:600; line-height:1.3; }
-.arrival > .field-hint { font-size:var(--text-xs); font-variant-numeric:tabular-nums; }
-.arrival:hover > strong { color:var(--accent-fg); }
-/* A fault keeps full strength. Healthy downloads step back until it is fixed. */
-.overview-attention:has(.transfer-alert) ~ .arriving .frame { opacity:.35; }
 .resume-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr)); gap:12px; }
 .resume-title {
   display:flex; gap:14px; align-items:center; min-width:0; text-align:left;

@@ -702,8 +702,8 @@ pub struct AppState {
     pub density: RwSignal<String>,
     pub ui_scale: RwSignal<String>,
     pub incognito: RwSignal<bool>,
-    pub rail_collapsed: RwSignal<bool>,
-    pub mobile_rail_open: RwSignal<bool>,
+    /// The rest of the workspaces, on phones.
+    pub more_open: RwSignal<bool>,
     pub ws_state: RwSignal<WsConnState>,
     pub ws_last_live_ms: RwSignal<Option<f64>>,
     pub status: RwSignal<Value>,
@@ -793,8 +793,7 @@ impl AppState {
             density: RwSignal::new(density),
             ui_scale: RwSignal::new(ui_scale),
             incognito: RwSignal::new(incognito),
-            rail_collapsed: RwSignal::new(false),
-            mobile_rail_open: RwSignal::new(false),
+            more_open: RwSignal::new(false),
             ws_state: RwSignal::new(WsConnState::Stopped),
             ws_last_live_ms: RwSignal::new(None),
             status: RwSignal::new(Value::Null),
@@ -855,7 +854,7 @@ impl AppState {
     pub fn navigate(&self, target: Route) {
         let cur = self.route.get_untracked();
         if cur == target {
-            self.mobile_rail_open.set(false);
+            self.more_open.set(false);
             self.modules_popover_open.set(false);
             self.speed_popover_open.set(false);
             self.display_popover_open.set(false);
@@ -869,7 +868,7 @@ impl AppState {
             let _ = hist.push_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&path));
         }
         self.route.set(target);
-        self.mobile_rail_open.set(false);
+        self.more_open.set(false);
         self.modules_popover_open.set(false);
         self.speed_popover_open.set(false);
         self.display_popover_open.set(false);

@@ -984,6 +984,10 @@ impl ControlPlane for MonarrRuntime {
         self.cp_transfer_titles(hashes).await
     }
 
+    async fn transfer_library(&self) -> Result<monarr_kernel::control::TransferLibrary> {
+        self.cp_transfer_library().await
+    }
+
     #[cfg(all(feature = "bt-external", feature = "media-library"))]
     async fn annotate_transfer_rows(&self, rows: &mut [TransferInfo]) {
         checked::annotate_rows(self, rows).await;

@@ -1,0 +1,195 @@
+//! The seven workspaces, the tab bar phones get instead, and the one place
+//! that says something needs you.
+use super::services::Reports;
+use super::*;
+use crate::views::overview::{open_workspace, vpn_fault_count};
+
+fn workspaces() -> [(Route, IconKind, &'static str); 7] {
+    [
+        (Route::Overview, IconKind::Overview, "Home"),
+        (
+            Route::Requests(RequestsTab::Discover),
+            IconKind::Search,
+            "Discover",
+        ),
+        (
+            Route::Library(LibraryTab::All),
+            IconKind::Library,
+            "Library",
+        ),
+        (
+            Route::Library(LibraryTab::Schedule),
+            IconKind::Schedule,
+            "Calendar",
+        ),
+        (
+            Route::Pipeline(PipelineTab::Transfers),
+            IconKind::Pipeline,
+            "Activity",
+        ),
+        (Route::Globe, IconKind::Globe, "Swarm Globe"),
+        (
+            Route::Settings(SettingsTab::Setup),
+            IconKind::Settings,
+            "Manage",
+        ),
+    ]
+}
+
+/// Phones keep these in reach. The rest sit behind More.
+const TABS: [&str; 4] = ["Home", "Library", "Calendar", "Activity"];
+
+#[inline(never)]
+fn link(
+    app: AppState,
+    class: &'static str,
+    (target, kind, label): (Route, IconKind, &'static str),
+) -> AnyView {
+    let group = target.clone();
+    let active = Memo::new(move |_| route_matches_group(&app.route.get(), &group));
+    view! {
+        <a class=class href=target.to_path()
+            aria-current=move || active.get().then_some("page")
+            on:click=move |ev| {
+                if ev.button() == 0 && !ev.meta_key() && !ev.ctrl_key() && !ev.shift_key() && !ev.alt_key() {
+                    ev.prevent_default();
+                    app.navigate(target.clone());
+                }
+            }
+        >
+            {(class != "nav-link").then(|| dom::icon(kind, 22))}
+            <span>{label}</span>
+        </a>
+    }
+    .into_any()
+}
+
+pub(super) fn primary(app: AppState) -> AnyView {
+    let links = workspaces()
+        .into_iter()
+        .map(|w| link(app, "nav-link", w))
+        .collect::<Vec<_>>();
+    view! { <nav class="top-nav" aria-label="Workspaces">{links}</nav> }.into_any()
+}
+
+pub(super) fn tab_bar(app: AppState) -> AnyView {
+    let links = workspaces()
+        .into_iter()
+        .filter(|w| TABS.contains(&w.2))
+        .map(|w| link(app, "tab-link", w))
+        .collect::<Vec<_>>();
+    view! {
+        <nav class="tab-bar" aria-label="Main tabs">
+            {links}
+            <button type="button" class="tab-link" aria-haspopup="dialog"
+                aria-expanded=move || app.more_open.get().to_string()
+                on:click=move |_| app.more_open.update(|open| *open = !*open)>
+                {dom::icon(IconKind::Menu, 22)}
+                <span>"More"</span>
+            </button>
+        </nav>
+        {dom::show_if(
+            move || app.more_open.get(),
+            move || {
+                let links = workspaces()
+                    .into_iter()
+                    .filter(|w| !TABS.contains(&w.2))
+                    .map(|w| link(app, "more-link", w))
+                    .collect();
+                popover_shell(app.more_open, "popover-card more-sheet", "More", links)
+            },
+        )}
+    }
+    .into_any()
+}
+
+/// What the transfer clients last reported. Home, the header and the count of
+/// things that need you all read this one answer.
+#[derive(Clone, Copy)]
+pub(crate) struct Queue {
+    /// `Null` before the first answer. `false` when it could not be read.
+    pub report: RwSignal<Value>,
+    pub checked: RwSignal<String>,
+    pub needs: Memo<usize>,
+    again: RwSignal<()>,
+}
+
+impl Queue {
+    pub(crate) fn provide(app: AppState) {
+        let report = RwSignal::new(Value::Null);
+        let reports = expect_context::<RwSignal<Reports>>();
+        let needs = Memo::new(move |_| {
+            let blocked = report.with(|r| i_field(r, &["blocked"])).max(0) as usize;
+            let modules = usize::from(app.module_counts().2 > 0);
+            let indexers = usize::from(reports.get().indexers.is_some_and(|i| i.issues > 0));
+            blocked + modules + indexers + vpn_fault_count(app)
+        });
+        let queue = Self {
+            report,
+            checked: RwSignal::new(String::new()),
+            needs,
+            again: RwSignal::new(()),
+        };
+        provide_context(queue);
+        let read = RwSignal::new(0u64);
+        Effect::new(move |_| {
+            let _ = app.refresh_tick.get();
+            queue.again.track();
+            let epoch = read.get_untracked().wrapping_add(1);
+            read.set(epoch);
+            if !app.module_active("bt-external") && !app.module_active("usenet") {
+                report.set(Value::Null);
+                queue.checked.set(String::new());
+                return;
+            }
+            crate::api::spawn_req_res(
+                "GET",
+                "/api/v1/transfers?summary=true&attention=true&frames=true".into(),
+                None,
+                Box::new(move |result| {
+                    if read.try_get_untracked() != Some(epoch) {
+                        return;
+                    }
+                    let answer = result.ok().filter(|v| v.get("total").is_some());
+                    if let Some(v) = &answer {
+                        let rate = |key| v.get(key).and_then(Value::as_u64).unwrap_or_default();
+                        let _ = app.dl_rate_bps.try_set(rate("download_rate_bps"));
+                        let _ = app.ul_rate_bps.try_set(rate("upload_rate_bps"));
+                        let now = js_sys::Date::new_0();
+                        let time = format!("{:02}:{:02}", now.get_hours(), now.get_minutes());
+                        let _ = queue.checked.try_set(time);
+                    }
+                    let _ = report.try_set(answer.unwrap_or(Value::Bool(false)));
+                }),
+            );
+        });
+    }
+
+    /// Ask the clients again, for example after a peer request.
+    pub(crate) fn refresh(self) {
+        self.again.set(());
+    }
+}
+
+/// Home says this in words, so the button only shows elsewhere.
+pub(super) fn needs_you(app: AppState) -> AnyView {
+    let queue = expect_context::<Queue>();
+    let shown = Memo::new(move |_| match app.route.get() {
+        Route::Overview => 0,
+        _ => queue.needs.get(),
+    });
+    dom::dyn_v(move || match shown.get() {
+        0 => dom::empty(),
+        n => {
+            let verb = if n == 1 { "needs" } else { "need" };
+            view! {
+                <button type="button" class="needs-you" title="See what needs you"
+                    aria-label=format!("{n} {verb} you")
+                    on:click=move |_| open_workspace(app, Route::Overview)>
+                    {n} <span class="needs-word">{format!(" {verb} you")}</span>
+                </button>
+            }
+            .into_any()
+        }
+    })
+}

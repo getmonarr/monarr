@@ -38,65 +38,12 @@
 }
 
 @media (max-width: 900px) {
-  .rail-settings {
-    display: none;
-  }
-  .settings-switch {
-    display: flex;
-  }
-  .settings-switcher {
-    font-size: max(16px, var(--text-base));
-  }
-  .app-shell,
-  .app-shell.rail-collapsed {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: var(--topbar-h) minmax(0, 1fr);
-  }
-  .app-rail {
-    position: fixed;
-    left: 0;
-    top: 0;
-    bottom: 0;
-    width: 260px;
-    z-index: calc(var(--z-drawer) + 2);
-    visibility: hidden;
-    transform: translateX(-100%);
-    transition: transform 0.2s ease, visibility 0.2s;
-    box-shadow: var(--shadow-lg);
-  }
-  .app-rail.open {
-    visibility: visible;
-    transform: translateX(0);
-  }
-  .rail-backdrop.open {
-    display: block;
-    position: fixed;
-    inset: 0;
-    z-index: calc(var(--z-drawer) + 1);
-    background: var(--bg-backdrop);
-  }
-  .app-topbar {
-    grid-column: 1;
-  }
-  .app-main {
-    grid-column: 1;
-  }
   .mobile-only,
   .btn.mobile-only {
     display: inline-flex;
   }
   .desktop-only {
     display: none !important;
-  }
-  .cmd-trigger {
-    width: 44px;
-    min-width: 44px;
-    padding: 0;
-    justify-content: center;
-    flex-shrink: 0;
-  }
-  .cmd-trigger-text, .cmd-trigger kbd {
-    display: none;
   }
   .epg-axis, .epg-row {
     grid-template-columns: 124px minmax(0, 1fr);
@@ -410,10 +357,6 @@
 }
 
 @media (max-width: 900px), (pointer: coarse) {
-  .brand-btn,
-  .rail-item,
-  .rail-settings-link,
-  .rail-collapse-btn,
   .btn,
   .btn.sm,
   .btn.xs,
@@ -457,8 +400,6 @@
   .epg-track {
     height: 50px;
   }
-  .brand-btn,
-  .rail-collapse-btn,
   .bucket-del-btn,
   .check-row,
   .subnav-tab,
@@ -609,23 +550,6 @@
   .cal-legend-bar {
     gap: 6px 10px;
     padding: 6px 10px;
-  }
-  .app-topbar {
-    padding: 0 8px;
-    gap: 6px;
-  }
-  .topbar-left {
-    gap: 4px;
-  }
-  .topbar-right {
-    gap: 4px;
-  }
-  .topbar-title {
-    font-size: 13.5px;
-  }
-  .topbar-right .btn.sm {
-    padding: 0 7px;
-    font-size: 11.5px;
   }
   .req-detail-hero {
     flex-wrap: wrap;

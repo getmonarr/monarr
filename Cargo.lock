@@ -1498,6 +1498,7 @@ dependencies = [
  "chrono",
  "clap",
  "flate2",
+ "futures",
  "hex",
  "mimalloc",
  "monarr-archive",
@@ -2052,6 +2053,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "hex",
+ "image",
  "monarr-core",
  "monarr-db",
  "percent-encoding",

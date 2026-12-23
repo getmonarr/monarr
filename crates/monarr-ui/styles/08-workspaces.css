@@ -6,9 +6,6 @@
   --text-base: .9375rem;
   --text-md: 1rem;
 }
-:root:not([data-theme="light"]) {
-  --ink-3: oklch(.72 .016 250);
-}
 :root:not([data-density="compact"]) {
   --pad-page: clamp(16px, 2.3vw, 36px);
   --gap-section: 22px;
@@ -135,17 +132,10 @@
 }
 .quality-preview { min-height: 100%; }
 @media(max-width: 700px) {
-  .display-label { display: none; }
-  .topbar-right .btn.sm, .topbar-right > button.btn.sm, .app-topbar .topbar-left .btn.sm, .app-topbar .cmd-trigger, .app-topbar .topbar-left .cmd-trigger { min-width: 44px; min-height: 44px; }
-  .topbar-title-group {position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden;}
   .subnav-bar { padding-inline: 10px; }
 }
 
 /* Keep task names readable in either density and at system text zoom. */
-.rail-item { text-decoration:none; gap:.8rem; min-height:44px; }
-.rail-item[aria-current="page"] { font-weight:650; box-shadow:inset 3px 0 var(--accent); }
-.rail-scroll .rail-group { gap:5px; }
-.rail-scroll .rail-group-label { padding-block:8px; }
 .discovery-workspace { gap:var(--gap-section); }
 .discovery-add { display:flex; flex-direction:row; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:14px; }
 .discovery-add > div { flex:1 1 22rem; }
@@ -162,7 +152,7 @@
 @media (max-width:900px), (pointer:coarse) {
   .app-shell { --workspace-target:44px; }
   :root[data-density="compact"] .subnav-tab { min-height:44px; }
-  .app-shell :is(.rail-item,.subnav-tab,.find-media-search .btn,.removal-files summary,.check-row,.modal-foot .btn,.discovery-add .btn,.profile-kind .seg-btn,.globe-search-item) { min-height:44px; }
+  .app-shell :is(.subnav-tab,.find-media-search .btn,.removal-files summary,.check-row,.modal-foot .btn,.discovery-add .btn,.profile-kind .seg-btn,.globe-search-item) { min-height:44px; }
   .app-shell .profile-kind .seg-btn { min-width:44px; }
   .find-media-search input { font-size:max(16px,var(--text-base)); min-height:44px; }
 }

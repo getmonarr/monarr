@@ -37,6 +37,11 @@ runWithBrowserSession(async ({ page, base, errors }) => {
     category: 'cross-seed', tags: ['Cross-Seed', 'keep', 'archive', '✓ Monarr Verified'], is_private: true,
     total_bytes: 966000000, uploaded_bytes: 530000000, ratio: 0.55, seeding_time_secs: 32100000,
   });
+  // Refresh sits with the other controls, behind one button.
+  const refresh = async () => {
+    await page.getByRole('button', { name: /^Controls/ }).click();
+    await page.getByTitle('Refresh current view', { exact: true }).click();
+  };
   const batch = base + '/api/v1/transfers/batch';
   // Use a local event stream. Never issue a real ticket or contact a client.
   const socket = base.replace(/^http:/, 'ws:') + '/ws/events?ticket=fixture';
@@ -110,9 +115,26 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   const stalled = { ...rows()[1], name: 'Glass.Harbor.S01.720p.WEB', is_private: true,
     client_state: 'stalledDL', download_rate_bps: 0, num_seeds: 0, num_leechs: 0 };
   const stalledPath = 'transfers/' + stalled.info_hash;
-  await mock('transfers?summary=true&attention=true', () => ({
+  const report1 = 'transfers?summary=true&attention=true&frames=true';
+  await mock(report1, () => ({
     total: 3, active: 1, blocked: 1, download_rate_bps: 900000, upload_rate_bps: 0,
     attention: [{ ...stalled, state: 'Stalled' }],
+  }));
+  const poster = '/api/v1/artwork/glass?exp=9999999999&sig=example';
+  await page.route(base + poster, route => route.fulfill({
+    contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2 3"/>',
+  }));
+  // One title with a poster, one transfer without, in the order they arrived.
+  await mock('transfers/wall', () => ({
+    titles: [{ id: 'glass', title: 'Glass Harbor', kind: 'tv', poster_url: poster }],
+    sheet: null,
+    transfers: [
+      { info_hash: 'c'.repeat(40), name: 'Winter.Crossing.720p.WEB', state: 'seeding', total_bytes: 966000000, added_at: 100 },
+      { info_hash: stalled.info_hash, title: 0, part: 'Season 1', state: 'downloading', stalled: true, progress: 0.62,
+        total_bytes: 2e9, added_at: 300 },
+      { info_hash: 'a'.repeat(40), title: 0, part: 'Season 2', state: 'downloading', progress: 0.12, eta_secs: 120,
+        total_bytes: 2e9, added_at: 200 },
+    ],
   }));
   await mock(stalledPath, () => ({ info: stalled, peers: [], trackers: [
     { url: 'https://tracker.example/announce', status: 'working', num_peers: 1, num_seeds: 1, num_leeches: -1 },
@@ -179,42 +201,66 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   clients = demo;
   console.log('PASS lost VPN interfaces lead Home and open the matching client');
 
-  // Posters are a choice. Home asks for them only once the user turns them on.
-  const poster = '/api/v1/artwork/glass?exp=9999999999&sig=example';
-  await page.route(base + poster, route => route.fulfill({
-    contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2 3"/>',
-  }));
+  // Home shows what is wrong and what is coming as posters, in words as well.
   const framed = { title: 'Glass Harbor', part: 'Season 1', poster_url: poster, progress: 0.62 };
-  await mock('transfers?summary=true&attention=true&frames=true', () => ({
+  await mock(report1, () => ({
     total: 3, active: 1, blocked: 1, download_rate_bps: 900000, upload_rate_bps: 0, arriving_total: 1,
     attention: [{ ...stalled, ...framed, state: 'Stalled' }],
     arriving: [{ ...rows()[0], ...framed, title: 'Night Ferry', part: null, eta_secs: 120 }],
   }));
   await page.goto(base + '/overview');
-  await alert.filter({ hasText: 'Glass Harbor S01 · 720p' }).waitFor();
-  assert.equal(await page.locator('.frame').count(), 0);
-  const posters = page.getByRole('checkbox', { name: 'Show faults and arriving titles as posters' });
-  const setPosters = async on => {
-    await page.getByRole('button', { name: 'Customize Home' }).click();
-    assert.equal(await posters.isChecked(), !on);
-    await posters.setChecked(on);
-    await page.getByRole('button', { name: 'Save layout' }).click();
-  };
-  await setPosters(true);
+  await page.getByRole('heading', { name: 'One thing needs you. Next ready: Night Ferry in 2m.' }).waitFor();
   await alert.filter({ hasText: 'Glass Harbor Season 1' }).filter({ hasText: 'Stalled at 62%' }).waitFor();
   await alert.getByRole('button', { name: 'View trackers' }).waitFor();
   const arrival = page.getByRole('button', { name: /^Night Ferry 62%\s2m\sleft$/ });
-  await arrival.click();
-  await report.waitFor();
-  await page.keyboard.press('Escape');
-  await report.waitFor({ state: 'detached' });
-  assert.ok(await arrival.evaluate(el => el === document.activeElement));
+  const opensAndReturns = async button => {
+    await button.click();
+    await report.waitFor();
+    await page.keyboard.press('Escape');
+    await report.waitFor({ state: 'detached' });
+    assert.ok(await button.evaluate(el => el === document.activeElement));
+  };
+  await opensAndReturns(arrival);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-  await setPosters(false);
-  await alert.filter({ hasText: 'Glass Harbor S01 · 720p' }).waitFor();
-  assert.equal(await page.locator('.frame').count(), 0);
   assert.deepEqual(errors, []);
-  console.log('PASS Home posters stay off until chosen and keep the same actions');
+  console.log('PASS Home headline, faulty and arriving posters keep their actions');
+
+  // Every transfer is one frame, newest first, and says its state in words.
+  const wall = page.getByRole('group', { name: 'Every transfer, newest first' });
+  const frames = wall.locator('.shot');
+  await frames.nth(2).waitFor();
+  assert.deepEqual(await frames.evaluateAll(all => all.map(el => el.getAttribute('aria-label'))), [
+    'Glass Harbor Season 1. Stopped at 62%', 'Glass Harbor Season 2. 12% here, 2m left', 'Winter Crossing · 720p. Here',
+  ]);
+  assert.equal(await wall.locator('.shot[tabindex="0"]').count(), 1);
+  await frames.first().focus();
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowRight');
+  assert.ok(await frames.nth(2).evaluate(el => el === document.activeElement && el.tabIndex === 0));
+  assert.equal(await wall.locator('.shot[tabindex="0"]').count(), 1);
+  await page.keyboard.press('Home');
+  await opensAndReturns(frames.first());
+  console.log('PASS wall of every transfer, one Tab stop, arrow keys and focus restoration');
+
+  // A phone keeps four places in reach and the rest one tap away.
+  const tabs = page.getByRole('navigation', { name: 'Main tabs' });
+  assert.deepEqual(await tabs.locator('a,button').allInnerTexts(), ['Home', 'Library', 'Calendar', 'Activity', 'More']);
+  assert.ok(await tabs.locator('a,button').evaluateAll(all => all.every(el => {
+    const box = el.getBoundingClientRect();
+    return box.height >= 44 && box.width >= 44 && box.bottom <= innerHeight;
+  })));
+  await tabs.getByRole('button', { name: 'More' }).click();
+  const more = page.getByRole('dialog', { name: 'More' });
+  assert.deepEqual(await more.getByRole('link').allInnerTexts(), ['Discover', 'Swarm Globe', 'Manage']);
+  await page.keyboard.press('Escape');
+  await more.waitFor({ state: 'detached' });
+  await tabs.getByRole('link', { name: 'Library' }).click();
+  await page.waitForURL(base + '/library**');
+  // Away from Home, the header carries the count back to it.
+  await page.getByRole('button', { name: '1 needs you' }).click();
+  await page.waitForURL(base + '/overview');
+  assert.deepEqual(errors, []);
+  console.log('PASS phone tabs, More sheet and the way back to what needs you');
 
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(base + '/pipeline/transfers');
@@ -370,7 +416,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await mock('transfers', () => ({
     transfers: [...rows().slice(0, 2), { ...completed, monarr_verified: true }],
   }));
-  await page.getByTitle('Refresh current view', { exact: true }).click();
+  await refresh();
   await idleName.getByText('Verified', { exact: true }).waitFor();
   const fleetRefresh = page.waitForResponse(res => res.url() === base + '/api/v1/qbit/instances');
   stream.send(JSON.stringify({ type: 'client_health_changed', instance_id: 'demo', state: 'fresh' }));
@@ -386,7 +432,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
     const held = new Promise(resolve => { hold = resolve; });
     await page.route(base + '/api/v1/transfers/badges?scope=owned', route =>
       route.request().method() === 'GET' ? hold(route) : route.fallback(), { times: 1 });
-    await page.getByTitle('Refresh current view', { exact: true }).click();
+    await refresh();
     try { await idleName.getByText('Verifying', { exact: true }).waitFor({ timeout: 4000 }); } catch (e) { console.error('DEBUG_IDLE_HTML:', await idleName.innerHTML()); throw e; }
     assert.equal(await idleName.locator('.monarr-verified').count(), 0);
     return held;

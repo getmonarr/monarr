@@ -446,7 +446,7 @@ fn attention_row(t: &TransferInfo, stalled: bool) -> Value {
     row
 }
 
-const MAX_ARRIVING: usize = 6;
+const MAX_ARRIVING: usize = 12;
 
 /// qBittorrent reports 100 days when it cannot estimate a finish.
 fn finish_estimate(t: &TransferInfo) -> Option<i64> {
@@ -518,6 +518,91 @@ async fn add_frames(st: &WebAppState, summary: &mut Value, mut arriving: Vec<&Tr
     summary["arriving"] = json!(coming);
     summary["arriving_total"] = json!(total);
     crate::handlers_media::sanitize_unsigned_artwork_urls(summary);
+}
+
+/// One transfer on the wall. Values a page can assume are left out.
+#[derive(Serialize)]
+struct WallRow<'a> {
+    info_hash: &'a str,
+    /// Position in `titles`. Without one, `name` says what this is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    part: Option<String>,
+    state: &'static str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stalled: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    missing_files: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    importing: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    progress: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    eta_secs: Option<i64>,
+    total_bytes: u64,
+    added_at: i64,
+    seed_time_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tracker: Option<&'a str>,
+}
+
+/// Everything the wall of transfers draws, in one small answer.
+pub(crate) async fn api_transfers_wall(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let list = match cache.get_transfers(&st).await {
+        Ok(v) => v,
+        Err(e) => return monarr_err_response(&e),
+    };
+    // Names and pictures are extra. Without them the transfers still show.
+    let library = st.control.transfer_library().await.unwrap_or_default();
+    let client_is = |t: &TransferInfo, state: &str| {
+        t.client_state
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(state))
+    };
+    let rows: Vec<WallRow<'_>> = list
+        .iter()
+        .map(|t| {
+            let title = library
+                .links
+                .get(&t.info_hash.trim().to_ascii_lowercase())
+                .copied();
+            WallRow {
+                info_hash: &t.info_hash,
+                title,
+                name: title.is_none().then_some(t.name.as_str()),
+                part: title.and_then(|_| release_part(&t.name)),
+                state: transfer_state_str(t.state),
+                stalled: client_is(t, "stalledDL"),
+                missing_files: client_is(t, "missingFiles"),
+                importing: t.monarr_import_pending,
+                progress: (t.progress < 1.0).then_some(t.progress),
+                eta_secs: (t.progress < 1.0).then(|| finish_estimate(t)).flatten(),
+                total_bytes: t.total_bytes,
+                added_at: t.added_at.timestamp(),
+                seed_time_secs: t.seed_time_secs,
+                tracker: t.tracker_domain.as_deref(),
+            }
+        })
+        .collect();
+    let mut library_part = json!({
+        "titles": library.titles,
+        "sheet": library.sheet_url.map(|url| json!({
+            "url": url, "columns": library.sheet_columns,
+        })),
+    });
+    crate::handlers_media::sanitize_unsigned_artwork_urls(&mut library_part);
+    library_part["transfers"] = json!(rows);
+    Json(library_part).into_response()
 }
 
 pub(crate) async fn api_transfers_list(

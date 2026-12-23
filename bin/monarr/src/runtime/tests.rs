@@ -1331,6 +1331,43 @@ async fn transfer_titles_name_only_one_clear_visible_title_with_the_library_post
     assert_eq!(titles[&hash('b')], json!({ "title": "Title bare" }));
     // Two titles, a restricted title and an unknown transfer all stay unnamed.
     assert_eq!(titles.len(), 2);
+
+    // The wall names the same transfers. It never lists a restricted title, or one
+    // whose only transfer could belong to something else.
+    let wall = rt.transfer_library().await.unwrap();
+    let names: Vec<_> = wall.titles.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(names, ["Title bare", "Title movie"]);
+    let posters: Vec<_> = wall.titles.iter().map(|t| t.poster_url.is_some()).collect();
+    assert_eq!(posters, [false, true]);
+    assert_eq!(wall.links.len(), 2);
+    assert_eq!(wall.links[&hash('a')], 1);
+    assert_eq!(wall.links[&hash('b')], 0);
+
+    // The poster cannot be fetched here, so the picture is drawn with a gap and
+    // tried again later. A changed address or an old picture is refused.
+    let url = url::Url::parse("http://monarr.test")
+        .unwrap()
+        .join(&wall.sheet_url.unwrap())
+        .unwrap();
+    let id = url.path_segments().unwrap().next_back().unwrap();
+    let id = percent_encoding_decode(id);
+    let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+    let exp = query["exp"].parse().unwrap();
+    let sheet = |id: String, sig: String| {
+        let rt = &rt;
+        async move { rt.artwork_signed(&id, "poster", -1, None, exp, &sig).await }
+    };
+    let (bytes, kind) = sheet(id.clone(), query["sig"].clone()).await.unwrap();
+    assert_eq!(kind, "image/jpeg");
+    assert!(bytes.starts_with(&[0xff, 0xd8, 0xff]));
+    assert!(sheet(id, "0".repeat(64)).await.is_err());
+    let old = rt.artwork_store.sign_url_with_exp("poster-sheet-old", exp);
+    let sig = old.rsplit("sig=").next().unwrap().to_string();
+    assert!(sheet("poster-sheet-old".into(), sig).await.is_err());
+}
+
+fn percent_encoding_decode(raw: &str) -> String {
+    raw.replace("%2D", "-")
 }
 
 fn assert_no_unsigned_artwork_urls(val: &Value) {

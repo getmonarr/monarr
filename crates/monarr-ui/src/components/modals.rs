@@ -1444,7 +1444,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                     .count();
                 let item_sv = StoredValue::new(item.clone());
                 let source_art = StoredValue::new((poster.clone(), fanart));
-                let (_, media_type) = crate::views::library::kind_badge_spec(&item);
+                let (_, media_type) = crate::components::media_kind::kind_badge_spec(&item);
                 let year_label = if year > 0 {
                     format!("{media_type} · {year}")
                 } else {
@@ -1988,7 +1988,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                                         k::span("mono", fmt_bytes(f.size_bytes)),
                                         k::span("mono", links),
                                         k::div("stack g-4", safety_kids),
-                                        crate::views::library::play_button(app, rf),
+                                        crate::components::media_kind::play_button(app, rf),
                                     ]
                                 })
                                 .collect();
@@ -3148,7 +3148,7 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
 }
 
 fn youtube_default(item: &Value) -> bool {
-    crate::views::library::item_is_youtube(item)
+    crate::components::media_kind::item_is_youtube(item)
         || matches!(s_field(item, &["kind"]), "channel_feed" | "channel-feed")
 }
 

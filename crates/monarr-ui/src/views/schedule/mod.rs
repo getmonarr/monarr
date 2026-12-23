@@ -1,8 +1,8 @@
 pub mod kit;
 pub mod model;
-mod overview;
 mod views;
-pub use overview::overview_calendar;
+mod week;
+pub use week::week_shelf;
 
 use self::model::{
     build_ics_feed, current_local_hm, filter_events_with_premiere, local_today, month_grid_days,
@@ -199,7 +199,7 @@ fn any_global_overlay_open(app: AppState, radar_drawer_open: RwSignal<bool>) -> 
         || app.qbit_cats_open.get_untracked()
         || app.help_ctx.get_untracked().is_some()
         || app.pr_merge_target.get_untracked().is_some()
-        || app.mobile_rail_open.get_untracked()
+        || app.more_open.get_untracked()
         || radar_drawer_open.get_untracked()
 }
 

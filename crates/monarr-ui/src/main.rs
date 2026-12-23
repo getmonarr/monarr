@@ -300,7 +300,7 @@ fn App() -> impl IntoView {
         if matches!(
             r,
             Route::Pipeline(_)
-                | Route::Library(LibraryTab::Storage)
+                | Route::Library(_)
                 | Route::Ops(_)
                 | Route::Settings(_)
                 | Route::Requests(RequestsTab::Users)
@@ -377,6 +377,7 @@ fn App() -> impl IntoView {
                 );
             }
             shell::services::provide(app);
+            shell::nav::Queue::provide(app);
             shell::admin_shell(components::dom::dyn_v(route_body))
         }}
     }

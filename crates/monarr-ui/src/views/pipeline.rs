@@ -39,6 +39,7 @@ use metrics::{TransferRow, Verification};
 mod crossseed;
 pub(crate) mod inspection;
 mod usenet_retry;
+pub(crate) mod wall;
 
 // The JSON route allows 12 MiB including base64 expansion and metadata.
 const MAX_TORRENT_FILE_BYTES: usize = 9 * 1024 * 1024 - 64 * 1024;
@@ -5412,12 +5413,12 @@ fn is_youtube_wanted(v: &Value) -> bool {
     if kind.eq_ignore_ascii_case("channel_feed") || kind.eq_ignore_ascii_case("youtube") {
         return true;
     }
-    if crate::views::library::youtube_network(s_field(v, &["network"])) {
+    if crate::components::media_kind::youtube_network(s_field(v, &["network"])) {
         return true;
     }
     if let Some(meta) = v.get("metadata_json") {
         if b_field(meta, &["is_youtube"])
-            || crate::views::library::youtube_network(s_field(meta, &["network"]))
+            || crate::components::media_kind::youtube_network(s_field(meta, &["network"]))
         {
             return true;
         }

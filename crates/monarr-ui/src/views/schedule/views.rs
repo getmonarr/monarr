@@ -360,7 +360,7 @@ fn render_event_actions(
                 &ev.kind,
                 node_id.is_some() && (ev.episode.is_some() || ev.episode_code.is_some()),
             );
-            let prefer_youtube = crate::views::library::youtube_network(&ev.network);
+            let prefer_youtube = crate::components::media_kind::youtube_network(&ev.network);
             actions.push(sk::btn_boxed(
                 "btn xs primary",
                 "Search".to_string(),
