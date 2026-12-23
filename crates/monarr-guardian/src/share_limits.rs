@@ -896,6 +896,8 @@ fn classify_transfer_with_links(
             shared_hardlinks,
             missing_files,
             recommended_action: recommended_action.to_string(),
+            disk_bytes: None,
+            only_here_bytes: None,
         },
         effective_delete_policy: resolved.delete_policy,
         matched_rule: matched_rule.clone(),

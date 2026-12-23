@@ -10,8 +10,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- **New look for every main screen:** Posters now show the state of things. Full colour is here, grey is on its way and orange needs you. Home, Activity, Library, Calendar, Discover and Seeding protection each open with one sentence that sums them up. Activity can be arranged by stage, by the space removing a transfer would free, or as the full list. The Library has a distance slider, from every title at once to large posters. Its earlier cards are under Details. Seeding rules are set by moving a line across a chart of what each rule holds, and a rule that protects less asks for confirmation.
 - **Extracted `monarr-bt` into standalone repository (`getmonarr/monarr-bt`):** Removed embedded `monarr-bt`, `monarr-qbit-compat`, `monarr-capmail`, `bt-native`/`bt-public-bench` features, and native-BT UI/MCP surfaces from `monarr` while keeping `monarr-metainfo`, `monarr-maker`, historical SQLite migration `0028`, and graceful config/DB deserialization compatibility for legacy `native_bt` entries.
 - **Deep qBittorrent 4.x & 5.x fleet integration:** Upgraded `monarr-clients`, `bin/monarr`, `monarr-web`, `monarr-mcp`, and `monarr-ui` with a single-source-of-truth `sync/maindata` + `sync/torrentPeers` incremental `rid` engine, automatic 4.x/5.x WebAPI capability negotiation (`stop`/`start` vs `pause`/`resume`), multi-instance fleet control, native batch `h1|h2` mutations, categories/tags/pieces/rename/queue/webseeds/logs, VPN kill-switch monitoring, strict safe-allowlist preferences control, `RemotePathMapping` hardlink/`EXDEV` verification, and unified `SafeHardlink` unshared-file cleanup.
+
+### Fixed
+
+- **Live TV guide:** Programmes stand at their time. The page's security policy blocked their position.
+- **Missing posters:** Transfers that Monarr did not start itself now show the poster of the one library title their release name fits. Calendar entries show their title's poster.
+- **Orphan count in the seeding report:** Files inside a pack that is still seeding are no longer counted as orphans when the client lists only the pack's folder. Moving orphans to the recycle bin was not affected.
 
 ### Added
 

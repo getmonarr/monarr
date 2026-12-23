@@ -346,6 +346,30 @@ impl ControlPlane for TestControl {
             })
             .collect())
     }
+    async fn transfer_library(&self) -> Result<monarr_kernel::control::TransferLibrary> {
+        let titles: Vec<_> = self
+            .library
+            .read()
+            .await
+            .iter()
+            .map(|item| monarr_kernel::control::TransferTitle {
+                id: item.id.clone(),
+                title: item.title.clone(),
+                kind: item.kind.as_str().into(),
+                poster_url: None,
+            })
+            .collect();
+        Ok(monarr_kernel::control::TransferLibrary {
+            links: titles
+                .iter()
+                .enumerate()
+                .map(|(n, t)| (t.id.clone(), n))
+                .collect(),
+            titles,
+            sheet_url: Some("/api/v1/artwork/poster-sheet-1?exp=9&sig=x".into()),
+            sheet_columns: 1,
+        })
+    }
     async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
         if self.cfg.read().await.general.lock_runtime_mutations {
             return Err(MonarrError::Policy("runtime mutations locked".into()));
@@ -2154,6 +2178,12 @@ async fn home_frames_add_titles_progress_and_the_soonest_arrivals() {
         (Some(900), 0.3),
         (Some(1200), 0.3),
         (Some(1500), 0.3),
+        (Some(2000), 0.3),
+        (Some(2001), 0.3),
+        (Some(2002), 0.3),
+        (Some(2003), 0.3),
+        (Some(2004), 0.3),
+        (Some(2005), 0.3),
     ] {
         let hash = format!("eta-{}", eta.unwrap_or_default());
         let mut t = make_transfer(&hash, "Some.Release", None, &[], "downloading", None);
@@ -2198,11 +2228,17 @@ async fn home_frames_add_titles_progress_and_the_soonest_arrivals() {
             "eta-900",
             "eta-1200",
             "eta-1500",
+            "eta-2000",
+            "eta-2001",
+            "eta-2002",
+            "eta-2003",
+            "eta-2004",
+            "eta-2005",
             "eta-8640000"
         ]
         .map(Some)
     );
-    assert_eq!(body["arriving_total"], 7);
+    assert_eq!(body["arriving_total"], 13);
     assert_eq!(
         arriving[0],
         json!({
@@ -2211,7 +2247,81 @@ async fn home_frames_add_titles_progress_and_the_soonest_arrivals() {
         }),
         "an unsigned picture link must not leave the server"
     );
-    assert_eq!(arriving[5]["eta_secs"], Value::Null);
+    assert_eq!(arriving[11]["eta_secs"], Value::Null);
+}
+
+#[tokio::test]
+async fn wall_lists_every_transfer_once_with_its_title_state_and_place() {
+    let tc = TestControl::with_cfg(MonarrConfig::default());
+    *tc.library.write().await = vec![make_catalog_item(
+        "aa",
+        "tv",
+        "Glass Harbor",
+        2024,
+        None,
+        "/tv",
+    )];
+    let mut coming = make_transfer(
+        "AA",
+        "Glass.Harbor.S01E04.WEB",
+        None,
+        &[],
+        "downloading",
+        None,
+    );
+    (coming.progress, coming.eta_secs) = (0.25, Some(90));
+    let mut lost = make_transfer("bb", "Some.Release", None, &[], "error", Some("t.example"));
+    lost.client_state = Some("missingFiles".into());
+    let mut stuck = make_transfer("cc", "Other.Release", None, &[], "downloading", None);
+    (stuck.progress, stuck.eta_secs) = (0.0, Some(8_640_000));
+    stuck.client_state = Some("stalledDL".into());
+    *tc.transfers.write().await = vec![coming, lost, stuck];
+    let control: Arc<dyn ControlPlane> = Arc::new(tc);
+    let router = |cfg: WebConfig| {
+        build_router(
+            WebAppState {
+                cfg,
+                control: Arc::clone(&control),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        )
+    };
+    let get = || {
+        Request::builder()
+            .uri("/api/v1/transfers/wall")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = router(WebConfig::default()).oneshot(get()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["titles"][0]["title"], "Glass Harbor");
+    assert_eq!(body["sheet"]["columns"], 1);
+    let rows = body["transfers"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    // The hash's case differs between the client and the library link.
+    assert_eq!(rows[0]["title"], 0);
+    assert_eq!(rows[0]["part"], "S01E04");
+    assert_eq!(rows[0]["progress"], 0.25);
+    assert_eq!(rows[0]["eta_secs"], 90);
+    assert!(rows[0].get("name").is_none());
+    assert_eq!(rows[1]["name"], "Some.Release");
+    assert_eq!(rows[1]["state"], "error");
+    assert_eq!(rows[1]["missing_files"], true);
+    assert_eq!(rows[2]["stalled"], true);
+    assert!(rows[2].get("eta_secs").is_none());
+
+    let locked = WebConfig {
+        auth_token: Some(SecretString::new("secret-token")),
+        ..WebConfig::default()
+    };
+    let refused = router(locked).oneshot(get()).await.unwrap();
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -12373,8 +12483,8 @@ async fn pwa_manifest_serves_without_auth_with_security_headers_and_html_link() 
         assert_eq!(manifest["start_url"], "/requests");
         assert_eq!(manifest["scope"], "/requests");
         assert_eq!(manifest["display"], "standalone");
-        assert_eq!(manifest["theme_color"], "#0f141e");
-        assert_eq!(manifest["background_color"], "#0f141e");
+        assert_eq!(manifest["theme_color"], "#0c0c0c");
+        assert_eq!(manifest["background_color"], "#0c0c0c");
         let icons = manifest["icons"].as_array().expect("manifest icons array");
         assert_eq!(icons.len(), 3);
         assert_eq!(icons[0]["src"], "/requests/icon-192.png");

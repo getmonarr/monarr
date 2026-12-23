@@ -124,7 +124,7 @@ use crate::handlers_transfers::{
     api_transfer_limits_set, api_transfer_location, api_transfer_migrate, api_transfer_routing_get,
     api_transfer_routing_set, api_transfer_staging_receipt_restore,
     api_transfer_staging_receipts_list, api_transfer_trackers, api_transfer_tune,
-    api_transfers_list,
+    api_transfers_list, api_transfers_wall,
 };
 use crate::mcp_http::{api_events_recent, api_mcp_audit_list, mcp_http_handler};
 use crate::middleware::{
@@ -385,6 +385,7 @@ fn build_router_with_telemetry_live_config_and_livetv(
         )
         .route("/api/v1/transfers", get(api_transfers_list))
         .route("/api/v1/transfers/badges", get(api_transfer_badges))
+        .route("/api/v1/transfers/wall", get(api_transfers_wall))
         .route(
             "/api/v1/transfers",
             post(api_transfer_add).layer(axum::extract::DefaultBodyLimit::max(12 * 1024 * 1024)),

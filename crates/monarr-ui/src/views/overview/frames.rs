@@ -3,7 +3,7 @@
 use super::*;
 use crate::views::pipeline::inspection::{valid_hash, Inspector};
 
-/// How much of a transfer is here. The server sends it once Home asks for posters.
+/// How much of a transfer is here.
 fn percent(row: &Value) -> Option<i64> {
     let progress = row.get("progress")?.as_f64()?;
     // An unfinished download must not read as complete.
@@ -11,7 +11,7 @@ fn percent(row: &Value) -> Option<i64> {
 }
 
 /// The library's name for a transfer, or a readable release name without one.
-fn title(row: &Value) -> String {
+pub(super) fn title(row: &Value) -> String {
     let title = s_field(row, &["title"]);
     if title.is_empty() {
         return transfer_title(s_field(row, &["name"]));
@@ -25,7 +25,11 @@ fn title(row: &Value) -> String {
 /// The caption beside each poster says the same thing, so the picture itself
 /// stays out of the accessibility tree.
 #[inline(never)]
-fn poster(cls: &'static str, url: String, percent: Box<dyn Fn() -> i64 + Send + Sync>) -> AnyView {
+pub(crate) fn poster(
+    cls: &'static str,
+    url: String,
+    percent: Box<dyn Fn() -> i64 + Send + Sync>,
+) -> AnyView {
     let layer = |cls| {
         let picture = if url.is_empty() {
             empty()
@@ -78,17 +82,8 @@ pub(super) fn fault(row: &Value) -> Option<Fault> {
     })
 }
 
-pub(super) fn arriving(
-    app: AppState,
-    dashboard: widgets::Dashboard,
-    queue: RwSignal<Value>,
-) -> AnyView {
-    let rows = Memo::new(move |_| {
-        if !dashboard.posters() {
-            return Vec::new();
-        }
-        queue.with(|v| arr_field(v, &["arriving"]).to_vec())
-    });
+pub(super) fn arriving(app: AppState, queue: RwSignal<Value>) -> AnyView {
+    let rows = Memo::new(move |_| queue.with(|v| arr_field(v, &["arriving"]).to_vec()));
     let total = Memo::new(move |_| queue.with(|v| i_field(v, &["arriving_total"])));
     let inspector = expect_context::<Inspector>();
     show_if(
@@ -118,10 +113,7 @@ pub(super) fn arriving(
             el(
                 "arriving",
                 vec![
-                    el(
-                        "flex wrap alert-heading",
-                        vec![h3_t("card-title", "Arriving".into()), more],
-                    ),
+                    el("sheet-head", vec![h3_t("", "Arriving".into()), more]),
                     el("arrivals", vec![posters.into_any()]),
                 ],
             )

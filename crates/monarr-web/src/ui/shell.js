@@ -32,7 +32,7 @@ window.MonarrGlobe = globeLoader;
 const focusable = root => [...root.querySelectorAll('a[href],button,input,select,textarea,summary,[tabindex]')]
   .filter(el => el.tabIndex >= 0 && !el.disabled && !el.closest('[inert]') && el.getClientRects().length && getComputedStyle(el).visibility === 'visible');
 const openers = new WeakMap();
-let layer, selected, trigger, route = location.pathname, headingId = 0;
+let layer, selected, trigger, openTab, route = location.pathname, headingId = 0;
 // During a burst the page scrolls inside a shorter viewport. Carry over the
 // current scroll offset in both directions, including any scrolling during it.
 let newestNotice;
@@ -66,7 +66,7 @@ function syncFocus() {
   route = location.pathname;
   const last = selector => [...D.querySelectorAll(selector)].at(-1);
   const next = last('.confirm-layer > [aria-modal]') || last('.backdrop > [aria-modal]')
-    || Q('.app-rail.open') || last('.drawer-backdrop > [aria-modal]') || Q('.popover-card')
+    || last('.drawer-backdrop > [aria-modal]') || Q('.popover-card')
     || Q('.status-toggle[aria-expanded=true] + .topbar-tools');
   if (next !== layer) {
     let previous = openers.get(layer);
@@ -103,6 +103,13 @@ function syncFocus() {
       heading.focus();
     }
   }
+  // On a phone the tabs scroll sideways. Bring the open one into view.
+  const tab = [...D.querySelectorAll('.subnav-tab.active')].at(-1);
+  if (tab && tab !== openTab) {
+    const tabs = tab.parentElement;
+    tabs.scrollLeft = tab.offsetLeft - (tabs.clientWidth - tab.offsetWidth) / 2;
+  }
+  openTab = tab;
   const row = layer?.querySelector('.cmd-item.selected');
   if (row && selected !== row) row.scrollIntoView({block:'nearest'});
   selected = row;
@@ -152,7 +159,7 @@ D.addEventListener('keydown', e => {
     if (e.repeat) return;
     // Respect each backdrop's own cancel handler, including busy guards.
     if (layer.matches('.topbar-tools')) closeStatus();
-    else if (layer.matches('.popover-card,.app-rail')) layer.previousElementSibling.click();
+    else if (layer.matches('.popover-card')) layer.previousElementSibling.click();
     else layer.parentElement.click();
     return;
   }
@@ -204,7 +211,7 @@ addEventListener('storage', e => {
         if (wall) resize.observe(wall);
       }
       rows = rail ? [...wall.querySelectorAll('[data-title-initial]')].map(el => ({
-        row:el.closest('.poster-card,tr'), initial:el.dataset.titleInitial
+        row:el.closest('.poster-card,.title-frame,tr'), initial:el.dataset.titleInitial
       })).filter(r => r.row) : [];
     }
     if (!rail || !rows.length || !wall.isConnected) return;
@@ -251,7 +258,7 @@ addEventListener('storage', e => {
     if (!button) return;
     const initial = button.dataset.jump;
     requestAnimationFrame(() => {
-      const target = initial ? Q('.library-catalog [data-title-initial="'+initial+'"]')?.closest('.poster-card,tr') : Q('.library-catalog');
+      const target = initial ? Q('.library-catalog [data-title-initial="'+initial+'"]')?.closest('.poster-card,.title-frame,tr') : Q('.library-catalog');
       const bar = Q('.library-catalog .alpha-rail');
       if (!target) return;
       const offset = initial && bar && getComputedStyle(bar).flexDirection === 'row' ? bar.offsetHeight + 8 : 0;

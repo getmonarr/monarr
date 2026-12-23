@@ -747,10 +747,16 @@ fn discover_workspace(app: AppState, st: ReqState, sug: suggestions::Suggestions
     let mut heading_items = vec![d::el(
         "",
         vec![
-            d::h2_cls("workspace-title", vec![d::text("Find a title")]),
+            d::h2_cls(
+                "workspace-title headline",
+                vec![
+                    d::text("Find something new."),
+                    d::span_t("quiet", " Ask for it here.".into()),
+                ],
+            ),
             d::p_t(
                 "workspace-description",
-                "Request a movie or series here. Open a title to choose seasons or 4K.".into(),
+                "Open a title to read about it, or to choose seasons or 4K.".into(),
             ),
         ],
     )];
@@ -1076,11 +1082,7 @@ fn discover_card(app: AppState, st: ReqState, mut it: Value, source: &'static st
             let text = state.unwrap_or(idle);
             let incog = app.incognito.get();
             d::btn_aria(
-                if state.is_some() {
-                    "btn poster-request"
-                } else {
-                    "btn primary poster-request"
-                },
+                "btn poster-request",
                 text.into(),
                 if incog {
                     text.to_string()

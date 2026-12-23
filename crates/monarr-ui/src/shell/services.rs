@@ -152,8 +152,7 @@ pub(super) fn button(app: AppState) -> AnyView {
                     <span aria-hidden="true" class="service-label">{label}</span>
                 }
             }}
-            <span aria-hidden="true">"▾"</span>
-        </button>
+                    </button>
     }.into_any()
 }
 

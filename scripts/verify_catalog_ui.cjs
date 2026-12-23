@@ -9,6 +9,7 @@ const { chromium, webkit } = require('playwright-core');
 const { readFileSync, statSync } = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 
 const RUN_TIMEOUT_MS = 60000;
 const MANUAL_TAB_RE = /^(Manual Native Item|Add manually)$/;
@@ -107,7 +108,20 @@ const HEADLESS_CHROME_ARGS = [
   '--no-first-run',
   '--mute-audio',
 ];
+// All of one build or none of it: the parts loaded later must match the first.
 const OVERRIDE_ASSET_FILES = {
+  '/assets/monarr-admin.wasm': {
+    file: 'monarr_admin.wasm',
+    contentType: 'application/wasm',
+  },
+  '/assets/monarr-boot.js': {
+    file: 'monarr_boot.js',
+    contentType: 'application/javascript; charset=utf-8',
+  },
+  '/assets/monarr-ui.css': {
+    file: 'monarr_ui.css',
+    contentType: 'text/css; charset=utf-8',
+  },
   '/assets/monarr-ui.js': {
     file: 'monarr_ui.js',
     contentType: 'application/javascript; charset=utf-8',
@@ -144,14 +158,12 @@ function loadOverrideAssets(dirRaw) {
   for (const [routePath, spec] of Object.entries(OVERRIDE_ASSET_FILES)) {
     const fullPath = path.join(dir, spec.file);
     assert.ok(statSync(fullPath).isFile(), `missing override asset: ${spec.file}`);
+    const body = readFileSync(fullPath);
     loaded[routePath] = {
       contentType: spec.contentType,
-      body: readFileSync(fullPath),
+      body,
+      etag: `"${createHash('sha256').update(body).digest('hex').slice(0, 16)}"`,
     };
-  }
-  const css = path.join(dir, 'monarr_ui.css');
-  if (statSync(css, {throwIfNoEntry:false})?.isFile()) {
-    loaded['/assets/monarr-ui.css'] = {contentType:'text/css', body:readFileSync(css)};
   }
   return loaded;
 }
@@ -492,6 +504,7 @@ async function installRoutesAndAuth(page, base, token, assets, errors, debugStat
       return route.fulfill({
         status: 200,
         contentType: hit.contentType,
+        headers: { ETag: hit.etag },
         body: hit.body,
       });
     }
@@ -547,6 +560,9 @@ function runSelfTest() {
   assert.throws(() => parseLoopbackBase('http://user:pass@127.0.0.1:8080'));
   assert.equal(loadOverrideAssets(''), null);
   assert.deepEqual(Object.keys(OVERRIDE_ASSET_FILES).sort(), [
+    '/assets/monarr-admin.wasm',
+    '/assets/monarr-boot.js',
+    '/assets/monarr-ui.css',
     '/assets/monarr-ui.js',
     '/assets/monarr-ui.wasm',
   ]);
@@ -936,6 +952,10 @@ async function runWithBrowserSession(runner, options = {}) {
     page = await context.newPage();
     page.setDefaultTimeout(10000);
     page.on('pageerror', err => errors.push(`pageerror:${err && err.name ? err.name : 'Error'}`));
+    // A blocked style throws nothing. The page is only drawn wrong.
+    page.on('console', msg => {
+      if (msg.type() === 'error' && msg.text().includes('Content Security Policy')) errors.push('content_policy');
+    });
 
     setStage('install_isolation');
     await installRoutesAndAuth(page, base, token, assets, errors, debugState);
@@ -1077,7 +1097,7 @@ async function runVerification() {
     setStage('verify_reload');
     await page.reload();
     await findAddBtn.waitFor({ state: 'visible' });
-    await page.locator('.poster-card', { hasText: artistTitle }).click();
+    await page.locator('.title-frame', { hasText: artistTitle }).click();
     await drawer.waitFor({ state: 'visible' });
     await drawer.getByRole('heading', { name: artistTitle }).waitFor({ state: 'visible' });
     await drawer.locator('.item-entry[role="listitem"]', { hasText: editionTitle }).waitFor({ state: 'visible' });
@@ -1184,7 +1204,7 @@ async function runVerification() {
           await removed.waitFor();
           await dialog.waitFor({ state: 'hidden' });
           for (const title of [artistTitle, other]) {
-            await page.locator('.poster-card', { hasText: title }).waitFor({ state: 'detached' });
+            await page.locator('.poster-card,.title-frame', { hasText: title }).waitFor({ state: 'detached' });
           }
         }
       }

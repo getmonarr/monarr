@@ -1524,6 +1524,12 @@ pub struct GuardianAuditEntry {
     #[serde(default)]
     pub missing_files: usize,
     pub recommended_action: String,
+    /// Size of its files as found on disk. Absent when not all could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_bytes: Option<u64>,
+    /// The part of `disk_bytes` that no other file name and no other transfer holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_here_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

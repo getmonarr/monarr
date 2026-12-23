@@ -132,6 +132,8 @@ mod library_storage;
 #[cfg(feature = "media-music")]
 mod lidarr;
 #[cfg(feature = "bt-external")]
+mod poster_sheet;
+mod release_names;
 mod retained;
 mod shutdown;
 mod subtitle_checks;
@@ -626,6 +628,9 @@ pub struct MonarrRuntime {
     // Serialize config patches so self.config.write() is never held across async SQLite I/O.
     pub(crate) config_patch_lock: tokio::sync::Mutex<()>,
     artwork_enrichment_cache: Arc<ArtworkEnrichmentCache>,
+    /// Only one poster sheet is drawn at a time.
+    #[allow(dead_code)]
+    poster_sheet_build: tokio::sync::Mutex<()>,
     globe_inputs_cache: Arc<GlobeInputsCache>,
     #[cfg(feature = "media-subtitles")]
     wanted_subtitles_cache: Arc<WantedSubtitlesCache>,

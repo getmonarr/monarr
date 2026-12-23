@@ -1,3 +1,4 @@
+pub(crate) mod nav;
 pub(crate) mod services;
 
 use crate::api::{
@@ -14,7 +15,6 @@ use crate::state::{
     incognito_title, parse_module_status, AppState, FetchSeq, HelpContext, LibraryTab, PipelineTab,
     RequestsTab, Route, SettingsTab, WsConnState,
 };
-use crate::views::settings::SETTINGS_SECTIONS;
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -506,79 +506,6 @@ fn rate_spans(app: AppState) -> Vec<AnyView> {
             Box::new(move || crate::api::fmt_pre("↑ ", &fmt_speed(app.ul_rate_bps.get()))),
         ),
     ]
-}
-
-#[inline(never)]
-fn rail_nav_btn(app: AppState, target: Route, ico: IconKind, label: &'static str) -> AnyView {
-    let group = target.clone();
-    let active = Memo::new(move |_| route_matches_group(&app.route.get(), &group));
-    let path = target.to_path();
-    view! {
-        <a class="rail-item" class:active=move || active.get()
-            href=path
-            aria-current=move || active.get().then_some("page")
-            aria-label=label
-            title=move || app.rail_collapsed.get().then_some(label)
-            on:click=move |ev| {
-                if ev.button() == 0 && !ev.meta_key() && !ev.ctrl_key() && !ev.shift_key() && !ev.alt_key() {
-                    ev.prevent_default();
-                    app.navigate(target.clone());
-                }
-            }
-        >
-            <span class="rail-item-main">
-                {dom::icon(ico, 18)}
-                <span class="rail-label">{label}</span>
-            </span>
-        </a>
-    }
-    .into_any()
-}
-
-#[inline(never)]
-fn settings_rail(app: AppState) -> AnyView {
-    let links = SETTINGS_SECTIONS
-        .into_iter()
-        .map(|(tab, label)| {
-            view! {
-                <a
-                    class="rail-settings-link"
-                    href=Route::Settings(tab).to_path()
-                    aria-current=move || (app.route.get() == Route::Settings(tab)).then_some("page")
-                    on:click=move |ev| {
-                        if ev.button() == 0 && !ev.meta_key() && !ev.ctrl_key()
-                            && !ev.shift_key() && !ev.alt_key()
-                        {
-                            ev.prevent_default();
-                            app.navigate(Route::Settings(tab));
-                        }
-                    }
-                >{label}</a>
-            }
-            .into_any()
-        })
-        .collect();
-    dom::el_role(
-        "rail-settings",
-        "group",
-        "Settings sections".into(),
-        false,
-        links,
-    )
-}
-
-#[inline(never)]
-fn rail_group(
-    app: AppState,
-    label: &'static str,
-    items: Vec<(Route, IconKind, &'static str)>,
-) -> AnyView {
-    let mut kids = Vec::with_capacity(items.len() + 1);
-    kids.push(dom::div_t("rail-group-label", label.to_string()));
-    for (route, ico, lbl) in items {
-        kids.push(rail_nav_btn(app, route, ico, lbl));
-    }
-    dom::el("rail-group", kids)
 }
 
 #[inline(never)]
@@ -1396,6 +1323,37 @@ fn portal_bottom_btn(
     .into_any()
 }
 
+/// Whether live updates arrive, with the way to end this session.
+#[inline(never)]
+fn connection(app: AppState) -> AnyView {
+    let can_lock = move || {
+        app.auth
+            .get()
+            .can_lock_session(crate::api::get_token().is_some())
+    };
+    let lock_label = move || {
+        if can_lock() {
+            "Lock session"
+        } else {
+            "Lock session unavailable in LAN-bypass or open-auth mode"
+        }
+    };
+    view! {
+        <div class="ws-status" role="status" aria-label=move || app.ws_state.get().label()>
+            <span class=move || app.ws_state.get().dot_class() aria-hidden="true"></span>
+            <span class="f-1">{move || app.ws_state.get().label()}</span>
+            {move || (!app.ws_state.get().is_live()).then(|| {
+                dom::btn("btn xs", "Reconnect", move || reconnect_events_ws(app))
+            })}
+            <button class="btn xs ghost" type="button" disabled=move || !can_lock()
+                aria-label=lock_label title=lock_label on:click=move |_| lock_or_logout(app)>
+                {dom::icon(IconKind::Lock, 14)}
+            </button>
+        </div>
+    }
+    .into_any()
+}
+
 #[inline(never)]
 pub fn admin_shell(children: AnyView) -> AnyView {
     let app = expect_context::<AppState>();
@@ -1458,147 +1416,48 @@ pub fn admin_shell(children: AnyView) -> AnyView {
     });
 
     view! {
-        <div class=move || {
-            let mut cls = "app-shell".to_string();
-            if app.rail_collapsed.get() {
-                cls.push_str(" rail-collapsed");
-            }
-            cls
-        }>
-            <div
-                class=move || if app.mobile_rail_open.get() { "rail-backdrop open" } else { "rail-backdrop" }
-                on:click=move |_| app.mobile_rail_open.set(false)
-            ></div>
-
-            <aside id="navigation-rail" class=move || if app.mobile_rail_open.get() { "app-rail open" } else { "app-rail" } aria-label="Primary Navigation">
-                <div class="rail-brand">
-                    <button class="brand-btn" type="button" on:click=move |_| app.navigate(Route::Overview)>
-                        <span class="brand-badge">
-                            {dom::icon(IconKind::Brand, 18)}
-                        </span>
-                        <span class="brand-meta">
-                            <span class="brand-title">"MONARR"</span>
-                            <span class="brand-sub trunc">"Media server"</span>
-                        </span>
-                    </button>
-                    <button
-                        class="rail-collapse-btn desktop-only"
-                        type="button"
-                        aria-label="Toggle sidebar width"
-                        aria-expanded=move || (!app.rail_collapsed.get()).to_string()
-                        on:click=move |_| app.rail_collapsed.update(|v| *v = !*v)
-                    >
-                        {move || if app.rail_collapsed.get() {
-                            dom::icon(IconKind::ChevronRight, 15)
-                        } else {
-                            dom::icon(IconKind::ChevronLeft, 15)
-                        }}
-                    </button>
-                </div>
-
-                <nav class="rail-scroll" aria-label="Workspaces">
-                    {rail_group(
-                        app,
-                        "Workspaces",
-                        vec![
-                            (Route::Overview, IconKind::Overview, "Home"),
-                            (Route::Requests(RequestsTab::Discover), IconKind::Search, "Discover"),
-                            (Route::Library(LibraryTab::All), IconKind::Library, "Library"),
-                            (Route::Library(LibraryTab::Schedule), IconKind::Schedule, "Calendar"),
-                            (Route::Pipeline(PipelineTab::Transfers), IconKind::Pipeline, "Activity"),
-                            (Route::Globe, IconKind::Globe, "Swarm Globe"),
-                            (Route::Settings(SettingsTab::Setup), IconKind::Settings, "Manage"),
-                        ],
-                    )}
-                    {dom::show_if(
-                        move || matches!(app.route.get(), Route::Settings(_)),
-                        move || settings_rail(app),
-                    )}
-                </nav>
-
-                <div class="rail-footer">
-                    <div class="ws-status" role="status" aria-label=move || app.ws_state.get().label() title=move || app.ws_state.get().label()>
-                        <div class="flex mw-0 g-4 ai-c">
-                            <span class=move || app.ws_state.get().dot_class() aria-hidden="true"></span>
-                            <span aria-hidden="true">{move || dom::icon(app.ws_state.get().icon_kind(), 12)}</span>
-                            <span class="rail-footer-text trunc">{move || app.ws_state.get().label()}</span>
-                        </div>
-                        <div class="flex g-2 shrink-0">
-                            {move || {
-                                (!app.ws_state.get().is_live()).then(|| {
-                                    dom::btn_aria_boxed(
-                                        "btn xs ghost rail-footer-text",
-                                        "Reconnect".to_string(),
-                                        String::new(),
-                                        "Reconnect live stream".to_string(),
-                                        false,
-                                        Box::new(move || reconnect_events_ws(app)),
-                                    )
-                                })
-                            }}
-                            <button
-                                class="btn xs ghost rail-footer-text"
-                                type="button"
-                                disabled=move || !app.auth.get().can_lock_session(crate::api::get_token().is_some())
-                                aria-label=move || {
-                                    if app.auth.get().can_lock_session(crate::api::get_token().is_some()) {
-                                        "Lock session"
-                                    } else {
-                                        "Lock session unavailable in LAN-bypass or open-auth mode"
-                                    }
-                                }
-                                title=move || {
-                                    if app.auth.get().can_lock_session(crate::api::get_token().is_some()) {
-                                        "Lock session"
-                                    } else {
-                                        "Session lock is unavailable in LAN-bypass or open-auth mode"
-                                    }
-                                }
-                                on:click=move |_| lock_or_logout(app)
-                            >
-                                {dom::icon(IconKind::Lock, 13)}
-                            </button>
-                        </div>
-                    </div>
-                </div>
-            </aside>
-
+        <div class="app-shell">
             <header class="app-topbar">
-                <div class="topbar-left">
-                    <button
-                        class="btn sm ghost mobile-only"
-                        type="button"
-                        aria-label="Open navigation menu"
-                        aria-expanded=move || app.mobile_rail_open.get().to_string()
-                        aria-controls="navigation-rail"
-                        on:click=move |_| app.mobile_rail_open.update(|v| *v = !*v)
-                    >
-                        {dom::icon(IconKind::Menu, 18)}
-                    </button>
-                    <div class="topbar-title-group">
-                        <h1 class="topbar-title">{move || app.route.get().title()}</h1>
-                    </div>
+                <a class="brand" href="/overview" aria-label="Monarr home"
+                    on:click=move |ev| {
+                        if ev.button() == 0 && !ev.meta_key() && !ev.ctrl_key() && !ev.shift_key() && !ev.alt_key() {
+                            ev.prevent_default();
+                            app.navigate(Route::Overview);
+                        }
+                    }>
+                    {dom::icon(IconKind::Brand, 26)}
+                    <span>"Monarr"</span>
+                </a>
+                <h1 class="topbar-title sr-only">{move || app.route.get().title()}</h1>
+                {nav::primary(app)}
+                <div class="topbar-right">
+                    {nav::needs_you(app)}
                     <button
                         class="cmd-trigger"
                         type="button"
                         aria-label="Search or jump to…"
                         on:click=move |_| app.cmd_open.set(true)
-                        title="Command Palette (⌘K)"
+                        title="Find anything (⌘K)"
                     >
-                        <span class="flex">
-                            {dom::icon(IconKind::Search, 14)}
-                            <span class="cmd-trigger-text">"Search or jump to…"</span>
-                        </span>
+                        {dom::icon(IconKind::Search, 18)}
+                        <span class="tool-word">"Find"</span>
                         <kbd>"⌘K"</kbd>
                     </button>
-                </div>
-
-                <div class="topbar-right">
-                    <button class="btn sm ghost status-toggle" type="button" aria-expanded="false" aria-controls="runtime-tools"
-                        title="Transfer controls">
-                        {dom::icon(IconKind::Pipeline, 16)}
-                        <span class="sr-only">"Transfer controls"</span>
-                        <span class="transfer-toggle-label" aria-hidden="true">"Transfer controls ▾"</span>
+                    <button
+                        class="privacy-pill"
+                        type="button"
+                        aria-label="Private"
+                        aria-pressed=move || app.incognito.get().to_string()
+                        title="Blur titles, trackers, file paths and addresses for screenshots. Rest the pointer on one to see it. Shift+I."
+                        on:click=move |_| app.toggle_incognito()
+                    >
+                        {move || dom::icon(if app.incognito.get() { IconKind::EyeOff } else { IconKind::Eye }, 18)}
+                        <span class="tool-word">"Private"</span>
+                    </button>
+                    <button class="status-toggle" type="button" aria-expanded="false" aria-controls="runtime-tools"
+                        aria-label="Controls" title="Speeds, services, display and help">
+                        {dom::icon(IconKind::Sliders, 18)}
+                        <span class="tool-word" aria-hidden="true">"Controls"</span>
                         <span class="transfer-notice">
                             {dom::icon(IconKind::Warn, 14)}
                             <span class="sr-only">" · Needs attention"</span>
@@ -1624,7 +1483,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                             })}
                             {app.module_active("bt-external").then(|| view! {
                                 <button
-                                    class="live-rate-pill desktop-only"
+                                    class="live-rate-pill"
                                     type="button"
                                     aria-expanded=move || app.speed_popover_open.get().to_string()
                                     title=speed_title
@@ -1674,7 +1533,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                                         crate::api::sbuf!(ips.len(), "/", max_ip, " IPs · Stale")
                                     };
                                     return dom::btn_kids(
-                                        "qbit-fleet-btn desktop-only",
+                                        "qbit-fleet-btn",
                                         crate::api::fmt_pre(
                                             "3-IP fleet audit failed (click to retry): ",
                                             &err,
@@ -1719,7 +1578,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                                     )
                                 };
                                 dom::btn_kids(
-                                    "qbit-fleet-btn desktop-only",
+                                    "qbit-fleet-btn",
                                     tip,
                                     "3-IP Fleet Egress Audit".to_string(),
                                     Box::new(move || {
@@ -1744,7 +1603,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                                         "qBit Stale".to_string()
                                     };
                                     return dom::btn_kids(
-                                        "qbit-fleet-btn desktop-only",
+                                        "qbit-fleet-btn",
                                         crate::api::fmt_pre(
                                             "qBit fleet poll failed (click to retry): ",
                                             &err,
@@ -1757,7 +1616,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                                 qbit_topbar_summary(&insts)
                                     .map(|(tone, icon, lbl, tip)| {
                                         dom::btn_kids(
-                                            "qbit-fleet-btn desktop-only",
+                                            "qbit-fleet-btn",
                                             incognito_title(app, &tip),
                                             "Open qBittorrent Fleet, VPN & Preferences".to_string(),
                                             Box::new(move || {
@@ -1771,26 +1630,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                             }))}
                         }
                     }}
-                    </div>
                     {services::button(app)}
-                    {dom::show_if(
-                        move || app.incognito.get(),
-                        move || {
-                            view! {
-                                <button
-                                    class="btn sm warning privacy-pill"
-                                    type="button"
-                                    aria-pressed="true"
-                                    title="Privacy Mask ON — media titles, trackers, file paths & peer IPs are blurred for screenshots (hover 0.2s to peek). Click or press Shift+I to disable."
-                                    on:click=move |_| app.toggle_incognito()
-                                >
-                                    {dom::icon(IconKind::EyeOff, 14)}
-                                    <span>"Privacy ON"</span>
-                                </button>
-                            }
-                            .into_any()
-                        },
-                    )}
                     <button
                         class="btn sm ghost"
                         type="button"
@@ -1803,10 +1643,10 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                         }
                     >
                         {dom::icon(IconKind::Sliders, 14)}
-                        <span class="display-label">"Display ▾"</span>
+                        <span>"Display"</span>
                     </button>
                     <button
-                        class="btn sm ghost desktop-only"
+                        class="btn sm ghost"
                         type="button"
                         title="Help & AI Assistant — diagnose warnings, inspect logs, or propose fixes"
                         aria-label="Help"
@@ -1829,8 +1669,10 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                         on:click=move |_| app.trigger_refresh()
                     >
                         {dom::icon(IconKind::Refresh, 14)}
-                        <span class="desktop-only">"Refresh"</span>
+                        <span>"Refresh"</span>
                     </button>
+                    {connection(app)}
+                    </div>
                 </div>
             </header>
 
@@ -1870,6 +1712,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                 {tv_nag_banner()}
                 {children}
             </main>
+            {nav::tab_bar(app)}
 
             {cmd_palette()}
             {global_modals()}

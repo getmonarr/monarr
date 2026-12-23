@@ -1261,16 +1261,6 @@ body:has(#app.notice-space) { overflow:hidden; }
   pointer-events: none;
   scrollbar-gutter: stable;
 }
-@media (min-width: 901px) {
-  #app:has(.app-shell) .toast-stack {
-    left: var(--rail-w);
-    right: 0;
-    width: auto;
-  }
-  #app:has(.app-shell.rail-collapsed) .toast-stack {
-    left: var(--rail-collapsed-w);
-  }
-}
 #app .toast {
   flex: none;
   width: min(100%, 680px);
@@ -1283,10 +1273,9 @@ body:has(#app.notice-space) { overflow:hidden; }
 }
 .toast > .flex { min-width: 0; }
 .toast .btn { flex: none; align-self: center; }
-#app .app-rail, #app .app-shell, #app .portal-shell { min-height: calc(100dvh - var(--notice-space)); }
-#app .app-rail { height: calc(100dvh - var(--notice-space)); }
+#app .app-shell, #app .portal-shell { min-height: calc(100dvh - var(--notice-space)); }
 #app .page-wrap.full-bleed { height: calc(100dvh - var(--topbar-h) - var(--notice-space)); }
-#app :is(.backdrop,.drawer-backdrop,.portal-bottom-nav,.rail-backdrop.open) { bottom: var(--notice-space); }
+#app :is(.backdrop,.drawer-backdrop,.portal-bottom-nav,.tab-bar) { bottom: var(--notice-space); }
 #app .backdrop > .modal-card { max-height: min(90dvh, 100%); }
 #app .popover-card { max-height: min(75dvh, calc(100dvh - var(--notice-space) - var(--topbar-h) - 12px)); }
 .modules-popover { overscroll-behavior:contain; }
