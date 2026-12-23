@@ -19,7 +19,7 @@ flate2.workspace = true
 lzma-rs = "=0.3.0"
 lzma-rust2 = { version = "=0.16.5", default-features = false, features = ["std"] }
 md-5 = "0.11"
-mibz2 = { version = "=0.5.29", default-features = false }
+mibz2 = { version = "=0.5.33", default-features = false }
 rar-reader = "=0.1.0"
 rayon = "1"
 ring.workspace = true
