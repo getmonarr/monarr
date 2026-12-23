@@ -1,0 +1,409 @@
+//! The whole library as posters, from any distance. Color shows how much of a
+//! title is here, so gaps stand out without a badge on every card.
+use super::*;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+const STORAGE: &str = "monarr_library_distance";
+/// Tiles on the shared sheet are this wide. Closer than this needs real posters.
+const TILE: f64 = 64.0;
+const NEAREST: f64 = 260.0;
+const USUAL: f64 = 124.0;
+
+/// What of a title is here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Here {
+    All,
+    /// Percent of the released episodes or files.
+    Part(i64),
+    Nothing,
+}
+
+pub(super) fn here(item: &Value) -> Here {
+    let percent = item_completion_pct(item);
+    let status = s_field(item, &["status"]);
+    if percent >= 100.0 || (percent <= 0.0 && status == "available") {
+        Here::All
+    } else if percent > 0.0 {
+        // Something is here, and something is not.
+        Here::Part((percent as i64).clamp(1, 99))
+    } else if matches!(status, "partial" | "partially_available") {
+        Here::Part(50)
+    } else {
+        Here::Nothing
+    }
+}
+
+/// In words, with episode counts when they are known.
+pub(super) fn words(item: &Value) -> String {
+    let meta = &item["metadata_json"];
+    let episodes = i_field(meta, &["episode_count"]);
+    let files = meta.get("episode_file_count").and_then(Value::as_i64);
+    match here(item) {
+        Here::All => "All here".into(),
+        Here::Part(percent) => match files {
+            Some(files) if episodes > 0 => format!("{files} of {episodes} episodes"),
+            _ if s_field(item, &["status"]).starts_with("partial")
+                && item_completion_pct(item) <= 0.0 =>
+            {
+                "Part of it is here".into()
+            }
+            _ => format!("{percent}% here"),
+        },
+        Here::Nothing => match s_field(item, &["status"]) {
+            "downloading" => "On its way",
+            "tba" | "upcoming" | "in_cinemas" | "announced" => "Not released yet",
+            _ if !b_field(item, &["monitored"]) => "Not here, not looking",
+            "wanted" | "missing" => "Looking for it",
+            _ => "Not here yet",
+        }
+        .into(),
+    }
+}
+
+pub(super) fn matches(item: &Value, filter: &str) -> bool {
+    match filter {
+        "all_here" => here(item) == Here::All,
+        "filling" => matches!(here(item), Here::Part(_)),
+        "nothing" => here(item) == Here::Nothing,
+        _ => true,
+    }
+}
+
+/// The sentence at the top, from every title in this part of the library.
+pub(super) fn summary<'a>(items: impl Iterator<Item = &'a Value>) -> String {
+    let (mut all, mut part, mut none) = (0u64, 0u64, 0u64);
+    for item in items {
+        match here(item) {
+            Here::All => all += 1,
+            Here::Part(_) => part += 1,
+            Here::Nothing => none += 1,
+        }
+    }
+    let count = crate::views::overview::count;
+    if part == 0 && none == 0 {
+        return "All of it is here.".into();
+    }
+    let mut parts = vec![format!("{} complete", count(all))];
+    if part > 0 {
+        parts.push(format!("{} filling in", count(part)));
+    }
+    if none > 0 {
+        parts.push(format!("{} not here", count(none)));
+    }
+    format!("{}.", parts.join(", "))
+}
+
+/// The sheet of small posters, where each title sits on it, and which titles
+/// have a transfer that stopped.
+#[derive(Default, PartialEq)]
+struct Art {
+    sheet: Option<(String, usize)>,
+    place: HashMap<String, usize>,
+    /// True when files are missing, false when the transfer stopped.
+    wrong: HashMap<String, bool>,
+}
+
+impl Art {
+    fn parse(v: &Value, origin: &str) -> Self {
+        let ids: Vec<&str> = arr_field(v, &["titles"])
+            .iter()
+            .map(|t| s_field(t, &["id"]))
+            .collect();
+        let sheet = v.get("sheet").and_then(|s| {
+            let url = s_field(s, &["url"]);
+            let columns = s.get("columns")?.as_u64()? as usize;
+            (!url.is_empty() && columns > 0).then(|| (format!("{origin}{url}"), columns))
+        });
+        let mut wrong = HashMap::new();
+        for row in arr_field(v, &["transfers"]) {
+            let missing = b_field(row, &["missing_files"]);
+            if !missing && !b_field(row, &["stalled"]) && s_field(row, &["state"]) != "error" {
+                continue;
+            }
+            let id = row
+                .get("title")
+                .and_then(Value::as_u64)
+                .and_then(|n| ids.get(n as usize));
+            if let Some(id) = id {
+                *wrong.entry((*id).to_string()).or_default() |= missing;
+            }
+        }
+        Self {
+            sheet,
+            place: ids
+                .iter()
+                .enumerate()
+                .map(|(at, id)| ((*id).to_string(), at))
+                .collect(),
+            wrong,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Frames {
+    app: AppState,
+    distance: RwSignal<f64>,
+    art: RwSignal<Arc<Art>>,
+}
+
+fn nearest_allowed() -> (f64, f64) {
+    let touch = crate::api::window()
+        .match_media("(pointer: coarse)")
+        .ok()
+        .flatten()
+        .is_some_and(|m| m.matches());
+    // A finger needs a frame it can hit.
+    (if touch { 48.0 } else { 30.0 }, NEAREST)
+}
+
+impl Frames {
+    pub(super) fn new(app: AppState) -> Self {
+        let (far, near) = nearest_allowed();
+        let distance = crate::api::get_stored(STORAGE)
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(USUAL)
+            .clamp(far, near);
+        let frames = Self {
+            app,
+            distance: RwSignal::new(distance),
+            art: RwSignal::new(Arc::default()),
+        };
+        Effect::new(move |_| {
+            let _ = app.refresh_tick.get();
+            crate::api::spawn_req_res(
+                "GET",
+                "/api/v1/transfers/wall".into(),
+                None,
+                Box::new(move |res| {
+                    // The library is complete without this. Keep what is shown.
+                    let Ok(v) = res else { return };
+                    let origin = crate::api::window().location().origin().unwrap_or_default();
+                    let next = Art::parse(&v, &origin);
+                    if frames.art.try_with_untracked(|now| **now != next) == Some(true) {
+                        frames.art.set(Arc::new(next));
+                    }
+                }),
+            );
+        });
+        frames
+    }
+
+    /// Slide away to see everything, slide closer to read each poster.
+    pub(super) fn slider(self) -> AnyView {
+        let (far, near) = nearest_allowed();
+        // Even steps to the eye are even ratios, not even pixels.
+        let to_step = move |w: f64| ((w / far).ln() / (near / far).ln() * 100.0).round();
+        let to_width = move |step: f64| far * (near / far).powf(step / 100.0);
+        view! {
+            <label class="distance">
+                <span>"Distance"</span>
+                <input type="range" min="0" max="100" step="1"
+                    aria-label="Distance, from the whole library to a few posters close up"
+                    prop:value=move || to_step(self.distance.get()).to_string()
+                    on:input=move |ev| {
+                        if let Ok(step) = event_target_value(&ev).parse::<f64>() {
+                            let width = to_width(step.clamp(0.0, 100.0));
+                            self.distance.set(width);
+                            crate::api::set_stored(STORAGE, &format!("{width:.1}"), true);
+                        }
+                    } />
+            </label>
+        }
+        .into_any()
+    }
+
+    pub(super) fn grid(self, list: Vec<Value>) -> AnyView {
+        let near = Memo::new(move |_| self.distance.get() > TILE);
+        let sheet = move || self.art.with(|a| a.sheet.clone());
+        let frames = list
+            .into_iter()
+            .map(|item| self.frame(&item, near))
+            .collect::<Vec<_>>();
+        view! {
+            <div class="title-wall" class:near=move || near.get()
+                style:--far=move || format!("{:.1}px", self.distance.get())
+                style:--sheet=move || sheet().map(|(url, _)| format!("url(\"{url}\")"))
+                style:--columns=move || sheet().map(|(_, n)| n.to_string())>
+                {frames}
+            </div>
+        }
+        .into_any()
+    }
+
+    fn frame(self, item: &Value, near: Memo<bool>) -> AnyView {
+        let id = s_field(item, &["id"]).to_string();
+        let title = s_field(item, &["title"]).to_string();
+        let year = i_field(item, &["year"]);
+        let url = item_poster_url(item);
+        let state = here(item);
+        let said = words(item);
+        let initial = catalog_initial(&title).to_string();
+        let key = id.clone();
+        let wrong = Memo::new(move |_| self.art.with(|a| a.wrong.get(&key).copied()));
+        let key = id.clone();
+        let place = Memo::new(move |_| {
+            self.art.with(|a| {
+                let (_, columns) = a.sheet.as_ref()?;
+                let at = *a.place.get(&key)?;
+                Some((at % columns, at / columns))
+            })
+        });
+        let percent = match state {
+            Here::All => 100,
+            Here::Part(percent) => percent,
+            Here::Nothing => 0,
+        };
+        let class = move || match (wrong.get(), state) {
+            (Some(true), _) => "frame torn",
+            (Some(false), _) => "frame snapped",
+            (None, Here::All) => "frame whole",
+            (None, Here::Nothing) => "frame absent",
+            (None, Here::Part(_)) => "frame",
+        };
+        let has_poster = !url.is_empty();
+        let layer = move |class: &'static str| {
+            let url = url.clone();
+            let picture = d_picture(near, place, url);
+            view! { <span class=class>{picture}</span> }.into_any()
+        };
+        // A whole or absent title needs one picture, not two.
+        let layers = match state {
+            Here::All => vec![layer("gone"), layer("here")],
+            Here::Nothing => vec![layer("gone")],
+            Here::Part(_) => vec![layer("gone"), layer("here")],
+        };
+        let caption = move || match wrong.get() {
+            Some(true) => "Files are missing".to_string(),
+            Some(false) => "A transfer stopped".to_string(),
+            None => said.clone(),
+        };
+        let by_year = if year > 0 {
+            format!("{year} · ")
+        } else {
+            String::new()
+        };
+        let app = self.app;
+        view! {
+            <button type="button" class="title-frame" data-title-initial=initial
+                on:click=move |_| app.detail_target.set(Some(DetailTarget {
+                    item_id: id.clone(),
+                    initial_tab: "overview".to_string(),
+                }))>
+                <span class=class class:bare=!has_poster aria-hidden="true"
+                    style:--p=format!("{percent}%")
+                    style:--column=move || place.get().map(|p| p.0.to_string())
+                    style:--row=move || place.get().map(|p| p.1.to_string())>
+                    {layers}
+                </span>
+                <span class="title-caption">
+                    <strong class="sensitive-text">{title}</strong>
+                    <span class:wrong-text=move || wrong.get().is_some()>
+                        {by_year}{caption}
+                    </span>
+                </span>
+            </button>
+        }
+        .into_any()
+    }
+}
+
+/// The real poster close up, and its tile from the sheet further away.
+#[inline(never)]
+fn d_picture(near: Memo<bool>, place: Memo<Option<(usize, usize)>>, url: String) -> AnyView {
+    dyn_v(move || {
+        if !near.get() && place.get().is_some() {
+            return view! { <i class="tile"></i> }.into_any();
+        }
+        if url.is_empty() {
+            return empty();
+        }
+        let failed = sig_bool(false);
+        view! {
+            <img src=url.clone() alt="" loading="lazy" decoding="async" hidden=move || failed.get()
+                on:error=move |_| failed.set(true) />
+        }
+        .into_any()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn show(files: i64, episodes: i64, status: &str) -> Value {
+        json!({ "kind": "tv", "title": "Glass Harbor", "status": status, "monitored": true,
+            "metadata_json": { "episode_file_count": files, "episode_count": episodes } })
+    }
+
+    #[test]
+    fn a_frame_says_how_much_is_here_in_words() {
+        let cases = [
+            (show(10, 10, "available"), Here::All, "All here"),
+            (show(8, 10, "partial"), Here::Part(80), "8 of 10 episodes"),
+            // Nearly there must not look finished, and barely begun not empty.
+            (
+                show(999, 1000, "available"),
+                Here::Part(99),
+                "999 of 1000 episodes",
+            ),
+            (
+                show(1, 1000, "partial"),
+                Here::Part(1),
+                "1 of 1000 episodes",
+            ),
+            (show(0, 10, "wanted"), Here::Nothing, "Looking for it"),
+        ];
+        for (item, state, said) in cases {
+            assert_eq!((here(&item), words(&item).as_str()), (state, said));
+        }
+        let film = |status: &str, monitored: bool| json!({ "kind": "movie", "title": "Night Ferry", "status": status, "monitored": monitored });
+        assert_eq!(here(&film("available", true)), Here::All);
+        assert_eq!(words(&film("in_cinemas", true)), "Not released yet");
+        assert_eq!(words(&film("unmonitored", false)), "Not here, not looking");
+        assert_eq!(words(&film("partial", true)), "Part of it is here");
+        assert_eq!(words(&film("downloading", true)), "On its way");
+    }
+
+    #[test]
+    fn the_summary_counts_every_title_once() {
+        let items = [
+            show(10, 10, "available"),
+            show(8, 10, "partial"),
+            show(0, 10, "wanted"),
+        ];
+        assert_eq!(
+            summary(items.iter()),
+            "1 complete, 1 filling in, 1 not here."
+        );
+        assert_eq!(summary(items[..1].iter()), "All of it is here.");
+        let kept = |filter| items.iter().filter(|i| matches(i, filter)).count();
+        assert_eq!(
+            ["", "all_here", "filling", "nothing"].map(kept),
+            [3, 1, 1, 1]
+        );
+    }
+
+    #[test]
+    fn stopped_transfers_mark_their_title_and_missing_files_win() {
+        let art = Art::parse(
+            &json!({
+                "titles": [{ "id": "a" }, { "id": "b" }],
+                "sheet": { "url": "/sheet.jpg", "columns": 40 },
+                "transfers": [
+                    { "title": 0, "state": "downloading", "stalled": true },
+                    { "title": 0, "state": "error", "missing_files": true },
+                    { "title": 1, "state": "seeding" },
+                    { "name": "Loose.Release", "state": "error" },
+                ],
+            }),
+            "http://x",
+        );
+        assert_eq!(art.sheet, Some(("http://x/sheet.jpg".into(), 40)));
+        assert_eq!(art.place["b"], 1);
+        assert_eq!(art.wrong, HashMap::from([("a".to_string(), true)]));
+        assert!(Art::parse(&json!({}), "").sheet.is_none());
+    }
+}

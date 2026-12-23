@@ -12483,8 +12483,8 @@ async fn pwa_manifest_serves_without_auth_with_security_headers_and_html_link() 
         assert_eq!(manifest["start_url"], "/requests");
         assert_eq!(manifest["scope"], "/requests");
         assert_eq!(manifest["display"], "standalone");
-        assert_eq!(manifest["theme_color"], "#0f141e");
-        assert_eq!(manifest["background_color"], "#0f141e");
+        assert_eq!(manifest["theme_color"], "#0c0c0c");
+        assert_eq!(manifest["background_color"], "#0c0c0c");
         let icons = manifest["icons"].as_array().expect("manifest icons array");
         assert_eq!(icons.len(), 3);
         assert_eq!(icons[0]["src"], "/requests/icon-192.png");

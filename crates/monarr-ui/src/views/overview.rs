@@ -1,5 +1,6 @@
 mod attention;
 mod frames;
+pub(crate) use frames::poster;
 mod headline;
 mod layout;
 mod widgets;

@@ -211,7 +211,7 @@ addEventListener('storage', e => {
         if (wall) resize.observe(wall);
       }
       rows = rail ? [...wall.querySelectorAll('[data-title-initial]')].map(el => ({
-        row:el.closest('.poster-card,tr'), initial:el.dataset.titleInitial
+        row:el.closest('.poster-card,.title-frame,tr'), initial:el.dataset.titleInitial
       })).filter(r => r.row) : [];
     }
     if (!rail || !rows.length || !wall.isConnected) return;
@@ -258,7 +258,7 @@ addEventListener('storage', e => {
     if (!button) return;
     const initial = button.dataset.jump;
     requestAnimationFrame(() => {
-      const target = initial ? Q('.library-catalog [data-title-initial="'+initial+'"]')?.closest('.poster-card,tr') : Q('.library-catalog');
+      const target = initial ? Q('.library-catalog [data-title-initial="'+initial+'"]')?.closest('.poster-card,.title-frame,tr') : Q('.library-catalog');
       const bar = Q('.library-catalog .alpha-rail');
       if (!target) return;
       const offset = initial && bar && getComputedStyle(bar).flexDirection === 'row' ? bar.offsetHeight + 8 : 0;

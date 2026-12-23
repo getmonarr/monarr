@@ -82,10 +82,6 @@ fn h3_el(cls: &'static str, text: String) -> AnyView {
     dom::h3_t(cls, text)
 }
 
-fn img_el(cls: &'static str, src: String, alt: String) -> AnyView {
-    dom::img(cls, src, alt, false)
-}
-
 fn div_role(cls: &'static str, role: &'static str, kids: Vec<AnyView>) -> AnyView {
     dom::el_role(cls, role, String::new(), false, kids)
 }
@@ -1501,8 +1497,14 @@ fn detail_drawer(app: AppState) -> AnyView {
                         ],
                     ),
                 ];
+                let mut filled = i64::from(item.is_null() || !raw_files.is_empty()) * 100;
                 if !item.is_null() {
                     let (label, progress) = title_availability(&data, &nodes, raw_files.len());
+                    if let Some((have, total)) = progress {
+                        // Nearly there must not look finished.
+                        filled = (i64::from(have >= total) * 100)
+                            .max((have as i64 * 100 / (total as i64).max(1)).min(99));
+                    }
                     let mut summary = vec![dom::strong_t(label)];
                     if let Some((have, total)) = progress {
                         // The adjacent text is the accessible equivalent of the bar.
@@ -1522,7 +1524,15 @@ fn detail_drawer(app: AppState) -> AnyView {
                         if poster.is_empty() {
                             sk::empty()
                         } else {
-                            img_el("item-thumb sensitive-text", poster, String::new())
+                            crate::views::overview::poster(
+                                if filled == 100 {
+                                    "frame whole item-thumb"
+                                } else {
+                                    "frame item-thumb"
+                                },
+                                poster,
+                                Box::new(move || filled),
+                            )
                         },
                         dom::el("item-identity", identity),
                         dom::btn_kids(

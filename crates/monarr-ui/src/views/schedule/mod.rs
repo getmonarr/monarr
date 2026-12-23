@@ -316,6 +316,33 @@ fn render_legend_groups(
     el("cal-legend-groups", vec![lib_legend, disc_legend])
 }
 
+/// What this stretch of the calendar holds, in one sentence.
+fn tally<'a>(
+    events: impl Iterator<Item = &'a CalendarEvent>,
+    today: CalDate,
+    loaded: bool,
+) -> String {
+    let (mut here, mut late, mut due) = (0u64, 0u64, 0u64);
+    for ev in events {
+        match ev.status {
+            _ if ev.has_file => here += 1,
+            EventStatus::Missing => late += 1,
+            _ if ev.date.is_some_and(|d| d < today) => late += 1,
+            _ => due += 1,
+        }
+    }
+    let parts: Vec<String> = [(due, "to come"), (here, "here"), (late, "out but not here")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{} {what}", crate::views::overview::count(n)))
+        .collect();
+    if parts.is_empty() {
+        // An empty month and one that has not arrived yet look the same.
+        return if loaded { " Nothing due." } else { "" }.into();
+    }
+    format!(" {}.", parts.join(", "))
+}
+
 pub fn schedule_view() -> AnyView {
     let app = expect_context::<AppState>();
     let initial_today = local_today();
@@ -675,10 +702,28 @@ pub fn schedule_view() -> AnyView {
     });
 
     let period_title = move || period().title();
+    let summary = Memo::new(move |_| {
+        let (start, end) = period().dates();
+        let month = (view_mode.get() == "month").then(|| anchor.get().month);
+        let loaded = fetch_state.with(|s| matches!(s, FetchState::Loaded { .. }));
+        filtered_events.with(|list| {
+            let shown = list.iter().filter(|e| {
+                e.date.is_some_and(|d| match month {
+                    Some(month) => d.month == month,
+                    None => d >= start && d <= end,
+                })
+            });
+            tally(shown, local_today(), loaded)
+        })
+    });
 
     let toolbar = view! {
         <header class="cal-toolbar" aria-label="Calendar controls">
             <div class="row">
+                <h2 class="workspace-title headline">
+                    {period_title}"."
+                    <span class="quiet">{move || summary.get()}</span>
+                </h2>
                 <div class="cal-nav-group">
                     <button
                         type="button"
@@ -715,38 +760,19 @@ pub fn schedule_view() -> AnyView {
                     >
                         "›"
                     </button>
-                    <h2 class="cal-period-title">{period_title}</h2>
-                    <button
-                        type="button"
-                        class=move || {
-                            if week_start.get() == WeekStart::Monday {
-                                "cal-weekstart-toggle active"
-                            } else {
-                                "cal-weekstart-toggle"
-                            }
-                        }
-                        aria-label="Toggle week start day"
-                        title="Toggle week start day (Sun / Mon)"
-                        on:click=move |_| {
-                            let next = week_start.get_untracked().toggle();
-                            week_start.set(next);
-                            set_stored("monarr_cal_week_start", next.as_str(), true);
-                        }
-                    >
-                        {move || if week_start.get() == WeekStart::Monday { "Week: Mon" } else { "Week: Sun" }}
-                    </button>
                     {move || match fetch_state.get() {
                         FetchState::Loading => view! {
                             <span class="cal-fetch-pill loading" role="status">"Loading..."</span>
                         }.into_any(),
-                        FetchState::Loaded { synced_hm } => view! {
-                            <span class="cal-fetch-pill">{crate::api::fmt_pre("Synced ", &(synced_hm))}</span>
-                        }.into_any(),
+                        FetchState::Loaded { .. } => empty(),
                         FetchState::Error(_) => view! {
                             <span class="cal-fetch-pill error">"Sync error"</span>
                         }.into_any(),
                     }}
                 </div>
+            </div>
+
+            <div class="cal-views">
                 {segmented_cb(
                     vec![
                         ("month", "Month"),
@@ -757,8 +783,6 @@ pub fn schedule_view() -> AnyView {
                     view_mode,
                     switch_mode,
                 )}
-            </div>
-
             <button type="button" class="btn sm" hidden=move || !matches!(view_mode.get().as_str(),"month"|"week") aria-expanded=move || day_panel.get().to_string() on:click=move |_| day_panel.update(|v| *v = !*v)>
                 {move || if day_panel.get() {"Hide day agenda"} else {"Show day agenda"}}
             </button>
@@ -853,7 +877,25 @@ pub fn schedule_view() -> AnyView {
                 </div>
             </div>
 
-            </details>
+                    <button
+                        type="button"
+                        class=move || {
+                            if week_start.get() == WeekStart::Monday {
+                                "cal-weekstart-toggle active"
+                            } else {
+                                "cal-weekstart-toggle"
+                            }
+                        }
+                        aria-label="Toggle week start day"
+                        title="Toggle week start day (Sun / Mon)"
+                        on:click=move |_| {
+                            let next = week_start.get_untracked().toggle();
+                            week_start.set(next);
+                            set_stored("monarr_cal_week_start", next.as_str(), true);
+                        }
+                    >
+                        {move || if week_start.get() == WeekStart::Monday { "Week: Mon" } else { "Week: Sun" }}
+                    </button>
             <div class="cal-legend-bar" aria-label="Color Key and release status legend">
                 <div class="cal-legend-head">
                     <button
@@ -894,6 +936,8 @@ pub fn schedule_view() -> AnyView {
                         empty()
                     }
                 }}
+            </div>
+            </details>
             </div>
         </header>
     };
@@ -1084,4 +1128,40 @@ pub fn schedule_view() -> AnyView {
         </div>
     }
     .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_calendar_sums_itself_up_in_a_sentence() {
+        let today = CalDate::new(2026, 12, 23).unwrap();
+        let event = |date: &str, here: bool| {
+            parse_calendar_event(
+                &json!({ "title": "Night Ferry", "kind": "movie", "date": date, "has_file": here,
+                    "monitored": true, "in_library": true }),
+                today,
+                false,
+            )
+        };
+        let events = [
+            event("2026-12-01", true),
+            event("2026-12-02", false),
+            event("2026-12-30", false),
+            // Out already, though nobody asked for it.
+            parse_calendar_event(
+                &json!({ "title": "Tide Pools", "kind": "movie", "date": "2026-12-03",
+                    "has_file": false, "monitored": false, "in_library": true }),
+                today,
+                false,
+            ),
+        ];
+        assert_eq!(
+            tally(events.iter(), today, true),
+            " 1 to come, 1 here, 2 out but not here."
+        );
+        assert_eq!(tally(events[..0].iter(), today, true), " Nothing due.");
+        assert_eq!(tally(events[..0].iter(), today, false), "");
+    }
 }

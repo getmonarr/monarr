@@ -282,7 +282,7 @@ async function search(session) {
   console.log('PASS LB05 duplicate name rejected and corrected name saved');
   await button(dialog,'Close').click();
   await page.reload();
-  await page.locator('.poster-title').filter({hasText:'Add Race 1'}).first().waitFor();
+  await page.locator('.title-frame').filter({hasText:'Add Race 1'}).first().waitFor();
   await shot(page,'catalog-reloaded');
 }
 

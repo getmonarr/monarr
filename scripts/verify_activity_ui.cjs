@@ -1,27 +1,9 @@
 // python3 scripts/verify_catalog_ui.py --activity --binary /path/to/monarr [--assets /path/to/dist]
 'use strict';
 const assert = require('node:assert/strict');
-const { createHash } = require('node:crypto');
-const { readFileSync } = require('node:fs');
-const path = require('node:path');
 const { runWithBrowserSession } = require('./verify_catalog_ui.cjs');
 
 runWithBrowserSession(async ({ page, base, errors }) => {
-  // A cold Pipeline link also needs the matching split module and its loader.
-  const assets = process.env.MONARR_TEST_ASSETS;
-  if (assets) {
-    await page.route(base + '/assets/monarr-ui.css*', route => route.fulfill({
-      path: path.join(assets, 'monarr_ui.css'), contentType: 'text/css',
-    }));
-    const body = readFileSync(path.join(assets, 'monarr_admin.wasm'));
-    const version = createHash('sha256').update(body).digest('hex').slice(0, 16);
-    await page.route(base + '/assets/monarr-admin.wasm*', route => route.fulfill({
-      body, contentType: 'application/wasm', headers: { ETag: '"' + version + '"' },
-    }));
-    await page.route(base + '/assets/monarr-boot.js*', route => route.fulfill({
-      path: path.join(assets, 'monarr_boot.js'), contentType: 'application/javascript',
-    }));
-  }
   const rates = [900000, 450000];
   const jobTag = 'monarr-06c6a970-f7bf-42c4-843e-5b7589197fa0';
   const rows = () => ['Night Ferry', 'Glass Harbor'].map((name, i) => ({
@@ -61,7 +43,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
       const body = request.postDataJSON();
       const policy = body.action?.delete_policy;
       if (body.dry_run === true && body.action?.action === 'remove' &&
-          body.hashes?.length === 1 && body.hashes[0] === rows()[0].info_hash &&
+          body.hashes?.length === 1 && [rows()[0].info_hash, 'c'.repeat(40)].includes(body.hashes[0]) &&
           ['torrent_only', 'safe_hardlink'].includes(policy)) {
         if (policy === 'safe_hardlink' && delayDelete) {
           delayDelete = false;
@@ -98,7 +80,8 @@ runWithBrowserSession(async ({ page, base, errors }) => {
     default_backend: 'qbittorrent', registered_backends: ['qbittorrent'],
     clients: [{ backend: 'qbittorrent', reachable: true }],
   }));
-  await mock('guardian/audit', () => ({ entries: [] }));
+  let audit = { entries: [] };
+  await mock('guardian/audit', () => audit);
 
   // The inspector must load its deferred code even when Activity has never
   // been visited. A working tracker can report peers with no live connection.
@@ -265,7 +248,79 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   console.log('PASS phone tabs, More sheet and the way back to what needs you');
 
   await page.setViewportSize({ width: 1280, height: 800 });
+  // Activity opens on what is arriving and what is seeding, not on a table.
+  const finding = {
+    info_hash: 'c'.repeat(40), name: 'Winter Crossing', classification: 'eligible_for_prune',
+    recommended_action: 'review', shared_hardlinks: 0, missing_files: 0,
+    disk_bytes: 966000000, only_here_bytes: 966000000,
+  };
+  const found = change => ({ entries: [{ ...finding, ...change }], hydration_degraded: false });
+  audit = found({});
   await page.goto(base + '/pipeline/transfers');
+  const views = page.getByRole('group', { name: 'Arrange transfers' });
+  const arriving = page.getByRole('region', { name: 'Arriving' });
+  await arriving.getByRole('button', { name: /Glass Harbor Season 2/ }).waitFor();
+  assert.equal(await arriving.getByRole('button').count(), 2);
+  const seeding = page.getByRole('group', { name: 'Seeding, newest first' });
+  await seeding.getByRole('button', { name: /^Winter Crossing/ }).waitFor();
+  assert.equal(await seeding.getByRole('button').count(), 1);
+  assert.equal(await views.getByRole('button', { name: 'By stage' }).getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.getByRole('region', { name: 'Transfer queue' }).isVisible(), false);
+  console.log('PASS Activity by stage');
+
+  // Choosing by space previews first. Nothing is removed from here.
+  await views.getByRole('button', { name: 'By space' }).click();
+  await page.getByRole('heading', { name: /^1 transfer would free 921(\.\d+)? MiB\./ }).waitFor();
+  const frees = page.getByRole('region', { name: 'Gives space back' });
+  const loose = frees.getByRole('button', { name: /^Winter Crossing/ });
+  await loose.focus();
+  await page.keyboard.press('Enter');
+  assert.equal(await loose.getAttribute('aria-pressed'), 'true');
+  const tray = page.getByRole('region', { name: 'Chosen transfers' });
+  await tray.getByText(/^1 chosen, 921(\.\d+)? MiB/).waitFor();
+  await tray.getByRole('button', { name: 'See what removing does' }).click();
+  const preview = page.locator('.confirm-layer');
+  await preview.getByRole('checkbox').waitFor();
+  assert.ok(await preview.getByRole('button', { name: /^Remove and / }).isDisabled());
+  await preview.getByRole('button', { name: 'Cancel' }).click();
+  await tray.getByRole('button', { name: 'Choose none' }).click();
+  await tray.waitFor({ state: 'detached' });
+  assert.equal(await loose.getAttribute('aria-pressed'), 'false');
+  // An incomplete audit proves nothing, so it must not offer free space.
+  audit = { ...audit, hydration_degraded: true };
+  await refresh();
+  await page.getByText('Some files could not be checked, so nothing is offered as free space.').waitFor();
+  await frees.waitFor({ state: 'hidden' });
+  audit = found({});
+  await refresh();
+  // A choice ends when what removing it does has changed.
+  await loose.click();
+  await tray.getByText(/^1 chosen/).waitFor();
+  audit = found({ classification: 'protected_tag' });
+  await refresh();
+  await tray.getByText('One is no longer chosen, because what removing it does has changed.').waitFor();
+  assert.equal(await tray.getByRole('button', { name: 'See what removing does' }).count(), 0);
+  // What a rule keeps is never offered, only explained.
+  const kept = page.getByRole('region', { name: 'Kept by a rule' });
+  await kept.waitFor();
+  await frees.waitFor({ state: 'hidden' });
+  assert.equal(await kept.getByRole('button', { name: /^Choose/ }).count(), 0);
+  await page.getByRole('heading', { name: /^Nothing is free to go\./ }).waitFor();
+  // Without a measurement there is no answer, whatever the link count says.
+  audit = found({ disk_bytes: undefined, only_here_bytes: undefined });
+  await refresh();
+  await page.getByRole('region', { name: 'Not checked' }).waitFor();
+  await kept.waitFor({ state: 'hidden' });
+  audit = found({ only_here_bytes: 0 });
+  await refresh();
+  await page.getByRole('region', { name: 'Frees little or nothing' }).waitFor();
+  await tray.getByRole('button', { name: 'Choose none' }).click();
+  assert.deepEqual(errors, []);
+  console.log('PASS Activity by space, choosing by keyboard and a preview before removal');
+
+  // The list is one choice away and stays chosen.
+  await views.getByRole('button', { name: 'As a list' }).click();
+  await page.reload();
   const queue = page.getByRole('region', { name: 'Transfer queue' });
   const first = queue.locator('tr.clickable').first();
   await first.filter({ hasText: 'Night Ferry' }).waitFor();

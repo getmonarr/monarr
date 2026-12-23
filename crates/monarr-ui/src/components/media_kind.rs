@@ -73,17 +73,17 @@ pub(crate) fn canonical_item_kind(it: &Value) -> String {
 
 pub(crate) fn kind_badge_spec(it: &Value) -> (&'static str, &'static str) {
     match canonical_item_kind(it).as_str() {
-        "youtube" => ("badge danger", "YouTube"),
-        "podcast" => ("badge violet", "Podcast"),
-        "tv" => ("badge info", "TV"),
-        "movie" => ("badge ok", "Movie"),
-        "channel_feed" => ("badge accent", "Feed"),
-        "music" => ("badge accent", "Music"),
-        "book" => ("badge warn", "Book"),
-        "audiobook" => ("badge violet", "Audiobook"),
-        "comic" => ("badge info", "Comic"),
-        "manga" => ("badge danger", "Manga"),
-        "live_channel" => ("badge accent", "Live TV"),
+        "youtube" => ("badge", "YouTube"),
+        "podcast" => ("badge", "Podcast"),
+        "tv" => ("badge", "TV"),
+        "movie" => ("badge", "Movie"),
+        "channel_feed" => ("badge", "Feed"),
+        "music" => ("badge", "Music"),
+        "book" => ("badge", "Book"),
+        "audiobook" => ("badge", "Audiobook"),
+        "comic" => ("badge", "Comic"),
+        "manga" => ("badge", "Manga"),
+        "live_channel" => ("badge", "Live TV"),
         "subtitle" => ("badge", "Subtitle"),
         _ => ("badge", "Media"),
     }

@@ -25,7 +25,11 @@ pub(super) fn title(row: &Value) -> String {
 /// The caption beside each poster says the same thing, so the picture itself
 /// stays out of the accessibility tree.
 #[inline(never)]
-fn poster(cls: &'static str, url: String, percent: Box<dyn Fn() -> i64 + Send + Sync>) -> AnyView {
+pub(crate) fn poster(
+    cls: &'static str,
+    url: String,
+    percent: Box<dyn Fn() -> i64 + Send + Sync>,
+) -> AnyView {
     let layer = |cls| {
         let picture = if url.is_empty() {
             empty()

@@ -37,7 +37,7 @@ pub(crate) struct Frame {
 }
 
 impl Frame {
-    fn state(&self) -> String {
+    pub(super) fn state(&self) -> String {
         match self.stage {
             Stage::Wrong if self.missing => "Files are missing".into(),
             Stage::Wrong if self.percent < 100 => format!("Stopped at {}%", self.percent),
@@ -54,7 +54,7 @@ impl Frame {
         }
     }
 
-    fn title(&self) -> String {
+    pub(super) fn title(&self) -> String {
         match self.part.as_str() {
             "" => self.name.clone(),
             part => format!("{} {part}", self.name),
@@ -85,7 +85,7 @@ impl Frame {
 pub(crate) struct Wall {
     pub frames: Vec<Frame>,
     /// Address of the sheet of small posters and how many sit side by side.
-    sheet: Option<(String, usize)>,
+    pub sheet: Option<(String, usize)>,
 }
 
 fn stage(row: &Value, unfinished: bool) -> Stage {
@@ -157,14 +157,8 @@ impl Wall {
     }
 }
 
-/// Frames that belong together, under one heading.
-pub(crate) struct Group {
-    pub title: String,
-    pub note: String,
-    pub wrong: bool,
-    /// Position in `Wall::frames`, and which size it is drawn at.
-    pub frames: Vec<(usize, u8)>,
-}
+/// A position in `Wall::frames` and the size it is drawn at.
+pub(crate) type Place = (usize, u8);
 
 pub(crate) type Report = RwSignal<Option<Result<Arc<Wall>, ()>>>;
 
@@ -187,8 +181,11 @@ pub(crate) fn report(app: AppState) -> Report {
             None,
             Box::new(move |result| {
                 let _ = busy.try_set_value(false);
-                let _ = last.try_set_value(js_sys::Date::now());
                 let wall = result.ok().as_ref().and_then(Wall::parse);
+                // Ask again at the next check after a failure.
+                if wall.is_some() {
+                    let _ = last.try_set_value(js_sys::Date::now());
+                }
                 // Keep what is on screen when one check fails.
                 if wall.is_some() || report.try_get_untracked().flatten().is_none() {
                     let _ = report.try_set(Some(wall.map(Arc::new).ok_or(())));
@@ -206,7 +203,7 @@ const GAPS: [f64; 5] = [12.0, 8.0, 6.0, 4.0, 3.0];
 /// Room for the last gap on each line, so a full line ends at the page edge.
 const OVERHANG: f64 = GAPS[0];
 
-fn per_row(size: usize, width: f64) -> usize {
+pub(super) fn per_row(size: usize, width: f64) -> usize {
     (((width + GAPS[size]) / (WIDTHS[size] + GAPS[size])).round() as usize).max(1)
 }
 
@@ -217,7 +214,7 @@ fn flush(size: usize, width: f64) -> f64 {
 }
 
 /// The newest are the largest. Fill whole rows so no line mixes two sizes.
-fn receding(count: usize, width: f64, rows: &[usize]) -> Vec<u8> {
+pub(super) fn receding(count: usize, width: f64, rows: &[usize]) -> Vec<u8> {
     let mut sizes = Vec::with_capacity(count);
     for (size, rows) in rows.iter().enumerate() {
         let room = per_row(size, width).saturating_mul(*rows);
@@ -272,10 +269,10 @@ impl Board {
         })
     }
 
-    /// Draw the groups in order. A frame keeps its element between drawings, so
+    /// Draw these frames in order. A frame keeps its element between drawings, so
     /// focus survives and the frame can move to its new place.
-    pub(crate) fn draw(self, wall: &Wall, groups: &[Group]) {
-        let Some(root) = self.root.get_untracked() else {
+    pub(crate) fn draw(self, wall: &Wall, places: &[Place]) {
+        let Some(root) = self.root.try_get_untracked().flatten() else {
             return;
         };
         let Some(doc) = crate::api::window().document() else {
@@ -304,39 +301,31 @@ impl Board {
                 .iter()
                 .filter_map(|(hash, el)| Some((hash.clone(), visible(el, bottom)?)))
                 .collect();
-            let mut keep = Nodes::with_capacity(wall.frames.len());
-            while let Some(head) = root.query_selector(".wall-head").ok().flatten() {
-                head.remove();
-            }
-            for group in groups {
-                if !group.title.is_empty() {
-                    if let Ok(head) = doc.create_element("h3") {
-                        head.set_class_name(if group.wrong {
-                            "wall-head wrong"
-                        } else {
-                            "wall-head"
-                        });
-                        head.set_text_content(Some(&group.title));
-                        if let Ok(note) = doc.create_element("span") {
-                            note.set_text_content(Some(&group.note));
-                            let _ = head.append_child(&note);
-                        }
-                        let _ = root.append_child(&head);
-                    }
-                }
-                for &(at, size) in &group.frames {
-                    let frame = &wall.frames[at];
-                    let node = nodes
-                        .remove(&frame.hash)
-                        .or_else(|| doc.create_element("button").ok().and_then(html));
-                    let Some(node) = node else { continue };
-                    paint(&node, frame, size, wall);
-                    let _ = root.append_child(&node);
-                    keep.insert(frame.hash.clone(), node);
-                }
+            let mut keep = Nodes::with_capacity(places.len());
+            let mut order = Vec::with_capacity(places.len());
+            for &(at, size) in places {
+                let Some(frame) = wall.frames.get(at) else {
+                    continue;
+                };
+                let node = nodes
+                    .remove(&frame.hash)
+                    .or_else(|| doc.create_element("button").ok().and_then(html));
+                let Some(node) = node else { continue };
+                paint(&node, frame, size, wall);
+                order.push(node.clone());
+                keep.insert(frame.hash.clone(), node);
             }
             for gone in nodes.values() {
                 Element::remove(gone);
+            }
+            // Most drawings change little. Move only what is out of place.
+            let mut next = root.first_child();
+            for node in &order {
+                if next.as_ref().is_some_and(|at| at.is_same_node(Some(node))) {
+                    next = node.next_sibling();
+                } else {
+                    let _ = root.insert_before(node, next.as_ref());
+                }
             }
             *nodes = keep;
             slide(nodes, &before, bottom);
@@ -354,6 +343,34 @@ impl Board {
                 }
             }
         }
+    }
+
+    /// Say which frames are chosen. Each becomes a toggle button.
+    pub(crate) fn press(self, chosen: &BTreeSet<String>) {
+        let _ = self.nodes.try_with_value(|nodes| {
+            for (hash, el) in nodes {
+                let on = if chosen.contains(hash) {
+                    "true"
+                } else {
+                    "false"
+                };
+                if el.get_attribute("aria-pressed").as_deref() != Some(on) {
+                    let _ = el.set_attribute("aria-pressed", on);
+                }
+            }
+        });
+    }
+
+    /// Full colour for the frames in use now. The rest step back.
+    pub(crate) fn light(self, lit: &BTreeSet<String>) {
+        let _ = self.nodes.try_with_value(|nodes| {
+            for (hash, el) in nodes {
+                let _ = el
+                    .class_list()
+                    // Dimming only means something next to frames that are lit.
+                    .toggle_with_force("idle", !lit.is_empty() && !lit.contains(hash));
+            }
+        });
     }
 
     fn frame_at(target: Option<web_sys::EventTarget>) -> Option<HtmlElement> {
@@ -448,9 +465,13 @@ impl Board {
     }
 
     /// The frame under the pointer or focus, large enough to recognise.
-    pub(crate) fn loupe(self, report: Report) -> AnyView {
+    pub(crate) fn loupe(
+        self,
+        report: Report,
+        extra: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> AnyView {
         d::dyn_v(move || {
-            let Some((hash, x, y)) = self.hover.get() else {
+            let Some((hash, x, y)) = self.hover.try_get().flatten() else {
                 return d::empty();
             };
             let Some(Ok(wall)) = report.get_untracked() else {
@@ -473,6 +494,9 @@ impl Board {
             ];
             if !frame.tracker.is_empty() {
                 lines.push(d::span_t("sensitive-text", frame.tracker.clone()));
+            }
+            if let Some(line) = extra(&frame.hash) {
+                lines.push(d::span_t("", line));
             }
             let picture = frame.poster.clone().map(|url| {
                 view! { <img src=url alt="" class="loupe-poster" /> }
@@ -499,7 +523,12 @@ fn paint(node: &HtmlElement, frame: &Frame, size: u8, wall: &Wall) {
     } else {
         " bare"
     };
-    let class = format!("shot s{size}{}{picture}", frame.class());
+    let idle = if node.class_list().contains("idle") {
+        " idle"
+    } else {
+        ""
+    };
+    let class = format!("shot s{size}{}{picture}{idle}", frame.class());
     if node.class_name() != class {
         node.set_class_name(&class);
     }
@@ -621,16 +650,8 @@ pub(crate) fn home_wall(app: AppState) -> AnyView {
         };
         let sizes = receding(wall.frames.len(), board.width(), rows);
         shown.set(sizes.len());
-        let frames = sizes.into_iter().enumerate().collect();
-        board.draw(
-            &wall,
-            &[Group {
-                title: String::new(),
-                note: String::new(),
-                wrong: false,
-                frames,
-            }],
-        );
+        let places: Vec<Place> = sizes.into_iter().enumerate().collect();
+        board.draw(&wall, &places);
     });
     let summary = move || match report.get() {
         None => "Loading…".to_string(),
@@ -658,7 +679,7 @@ pub(crate) fn home_wall(app: AppState) -> AnyView {
                 })}
             </div>
             {board.view("Every transfer, newest first", move || queue.needs.get() > 0, opener(app, inspector))}
-            {board.loupe(report)}
+            {board.loupe(report, |_| None)}
         </section>
     }
     .into_any()

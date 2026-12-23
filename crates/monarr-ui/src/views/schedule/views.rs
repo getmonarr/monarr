@@ -255,6 +255,34 @@ fn pill_tooltip(ev: &CalendarEvent) -> String {
     parts.join(" — ")
 }
 
+/// The poster in color when it is here, faded when it is still to come.
+fn still(ev: &CalendarEvent) -> AnyView {
+    let class = if ev.has_file { "still" } else { "still ghost" };
+    let picture = ev.poster_url.clone().map(|url| {
+        let failed = RwSignal::new(false);
+        view! {
+            <img src=url alt="" loading="lazy" decoding="async" hidden=move || failed.get()
+                on:error=move |_| failed.set(true) />
+        }
+    });
+    view! { <span class=class aria-hidden="true">{picture}</span> }.into_any()
+}
+
+/// Which part and when, or why it is not here although it is out.
+fn release_line(ev: &CalendarEvent) -> String {
+    let when = match ev.status {
+        EventStatus::Missing => Some("not here yet"),
+        _ => ev.local_hm.as_deref().or(ev.milestone_label.as_deref()),
+    };
+    match (ev.episode_code.as_deref(), when) {
+        (Some(code), Some(when)) => format!("{code}, {when}"),
+        (Some(code), None) => code.into(),
+        (None, Some("not here yet")) => "Not here yet".into(),
+        (None, Some(when)) => when.into(),
+        (None, None) => String::new(),
+    }
+}
+
 fn group_by_date(
     events: &[CalendarEvent],
 ) -> (BTreeMap<CalDate, Vec<CalendarEvent>>, Vec<CalendarEvent>) {
@@ -547,21 +575,21 @@ pub fn render_month_grid(
             .take(max_pills)
             .map(|ev| {
                 let pill_cls = ev.status.pill_class().to_string();
-                let sym = ev.status.symbol().to_string();
                 let tip = pill_tooltip(ev);
-                let code_view = match &ev.episode_code {
-                    Some(code) => span_t("cal-pill-code mono", code.clone()),
-                    None => empty(),
-                };
                 sv::div_dyn_safe_title(
                     app,
                     pill_cls,
                     tip,
                     vec![
-                        sv::span_dyn("cal-pill-sym".to_string(), true, sym),
-                        code_view,
-                        span_t("cal-pill-title sensitive-text", ev.display_title.clone()),
-                        render_premiere_tag(ev.premiere_tag),
+                        still(ev),
+                        sk::span_kids(
+                            "cal-pill-text",
+                            vec![
+                                span_t("cal-pill-title sensitive-text", ev.display_title.clone()),
+                                span_t("cal-pill-code", release_line(ev)),
+                                render_premiere_tag(ev.premiere_tag),
+                            ],
+                        ),
                     ],
                 )
             })
