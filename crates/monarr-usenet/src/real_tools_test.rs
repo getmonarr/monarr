@@ -1495,7 +1495,7 @@ async fn native_par2_insufficient_recovery_persists_queue_error() {
             ref reason,
             ..
         } if info_hash == &job.info_hash
-            && reason == "Usenet download failed. Inspect the queue before retrying"
+            && reason == "Usenet PAR2 repair exhausted available recovery blocks"
     ));
     assert!(events.try_recv().is_err());
 
@@ -1648,7 +1648,7 @@ async fn native_par2_insufficient_recovery_persists_queue_error() {
             ref reason,
             ..
         } if info_hash == &job2.info_hash
-            && reason == "Usenet download failed. Inspect the queue before retrying"
+            && reason == "Usenet PAR2 repair exhausted available recovery blocks"
     ));
     assert!(events2.try_recv().is_err());
     assert_eq!(calls2.load(Ordering::SeqCst), expected_calls2);
