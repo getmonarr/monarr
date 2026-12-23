@@ -229,8 +229,10 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   const wall = page.getByRole('group', { name: 'Every transfer, newest first' });
   const frames = wall.locator('.shot');
   await frames.nth(2).waitFor();
-  assert.deepEqual(await frames.evaluateAll(all => all.map(el => el.getAttribute('aria-label'))), [
-    'Glass Harbor Season 1. Stopped at 62%', 'Glass Harbor Season 2. 12% here, 2m left', 'Winter Crossing · 720p. Here',
+  assert.deepEqual(await frames.evaluateAll(all => all.map(el => el.getAttribute('aria-label')
+    .replace(/\. [\d.]+ [MG]iB$/, ', with its size'))), [
+    'Glass Harbor Season 1. Stopped at 62%, with its size', 'Glass Harbor Season 2. 12% here, 2m left, with its size',
+    'Winter Crossing · 720p. Here, with its size',
   ]);
   assert.equal(await wall.locator('.shot[tabindex="0"]').count(), 1);
   await frames.first().focus();
