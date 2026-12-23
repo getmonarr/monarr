@@ -3935,7 +3935,9 @@ async fn manual_torrent_admission_pins_options_and_never_replays_a_lost_reply() 
     Ok(())
 }
 
-#[cfg(feature = "bt-external")]
+/// Removal needs a live count of at least five other seeders from every tracker.
+/// Mock clients that stand for a healthy seed must report one.
+#[cfg(any(feature = "bt-external", feature = "guardian"))]
 async fn healthy_seed_detail(
     backend: &dyn TransferBackend,
     hash: &str,

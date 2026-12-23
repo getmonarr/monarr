@@ -236,7 +236,20 @@ pub(super) async fn race_contending_observations_and_late_removal(
             );
             let audit = guardian.audit_fresh().await?;
             assert_eq!(audit.total_transfers, 3);
-            assert_eq!(audit.protected_hnr_count, 1);
+            // Guardian only accepts seeder counts from qBittorrent, so both finished
+            // Transmission copies stay protected along with the paused sibling.
+            assert_eq!(audit.protected_hnr_count, 3);
+            assert_eq!(audit.eligible_prune_count, 0);
+            let copies: Vec<_> = audit
+                .entries
+                .iter()
+                .filter(|e| e.info_hash == pack_hash)
+                .map(|e| (e.reason.as_str(), e.recommended_action.as_str()))
+                .collect();
+            assert_eq!(
+                copies,
+                [("Tracker confirmation unavailable", "keep_seeding"); 2]
+            );
             let prune = guardian.prune(Some(true), None).await?;
             assert!(prune.dry_run);
             let proposed_prunes: Vec<String> = prune

@@ -2970,6 +2970,10 @@ mod tests {
                 .cloned())
         }
 
+        async fn inspect_transfer(&self, hash: &str) -> Result<monarr_core::TransferDetailView> {
+            healthy_seed(self, hash).await
+        }
+
         async fn add_transfer(&self, _req: AddTransferRequest) -> Result<TransferInfo> {
             Err(MonarrError::Internal("unused in mock".into()))
         }
@@ -3198,6 +3202,7 @@ mod tests {
             .map(|i| {
                 let mut t = sample_transfer(100, 2.0, None);
                 t.id = format!("hash{i}");
+                t.instance_id = "mock".into();
                 t.info_hash = format!("hash{i}");
                 t.name = format!("Movie.{i}");
                 t

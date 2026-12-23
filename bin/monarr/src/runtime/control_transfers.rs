@@ -6179,6 +6179,29 @@ mod tests {
                     .find(|t| t.info_hash.eq_ignore_ascii_case(info_hash))
                     .cloned())
             }
+            async fn inspect_transfer(
+                &self,
+                hash: &str,
+            ) -> Result<monarr_core::TransferDetailView> {
+                // Removal needs a live count of at least five other seeders.
+                let mut info = self
+                    .get_transfer(hash)
+                    .await?
+                    .ok_or_else(|| MonarrError::NotFound("mock transfer missing".into()))?;
+                info.instance_id = self.instance_id().to_owned();
+                let host = info.tracker_domain.as_deref().unwrap_or("tracker.example");
+                let tracker = monarr_core::TransferTrackerInfo {
+                    url: format!("https://{host}/announce"),
+                    status: "working".into(),
+                    num_seeds: Some(6),
+                    ..Default::default()
+                };
+                Ok(monarr_core::TransferDetailView {
+                    info,
+                    trackers: vec![tracker],
+                    ..Default::default()
+                })
+            }
             async fn add_transfer(&self, _req: AddTransferRequest) -> Result<TransferInfo> {
                 unreachable!()
             }

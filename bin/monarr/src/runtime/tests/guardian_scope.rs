@@ -1,4 +1,4 @@
-use super::{test_monarr_config, TempDirGuard};
+use super::{healthy_seed_detail, test_monarr_config, TempDirGuard};
 use crate::runtime::*;
 use async_trait::async_trait;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -53,6 +53,10 @@ impl TransferBackend for MockGuardianBackend {
             .cloned())
     }
 
+    async fn inspect_transfer(&self, hash: &str) -> Result<monarr_core::TransferDetailView> {
+        healthy_seed_detail(self, hash).await
+    }
+
     async fn add_transfer(&self, _req: AddTransferRequest) -> Result<TransferInfo> {
         Err(MonarrError::Internal("unused in mock".into()))
     }
@@ -95,6 +99,7 @@ fn make_transfer(
         info_hash: hash.to_string(),
         name: name.to_string(),
         backend: TransferBackendKind::Qbittorrent,
+        instance_id: "mock-qbit".into(),
         state: TransferState::Seeding,
         is_private: true,
         tracker_domain: Some("passthepopcorn.me".into()),
