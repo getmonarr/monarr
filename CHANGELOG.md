@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **VPN state in the qBittorrent console:** The heading said "Connected" whenever Monarr could reach qBittorrent, even with its VPN down. It now gives the VPN's state first and the client's separately.
 - **Safari:** Closing a window returns you to the button that opened it, and right-clicking a transfer column heading keeps the column chooser open, as in other browsers.
 - **Live TV guide:** Programmes stand at their time. The page's security policy blocked their position.
 - **Missing posters:** Transfers that Monarr did not start itself now show the poster of the one library title their release name fits. Calendar entries show their title's poster.
