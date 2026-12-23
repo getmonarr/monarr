@@ -62,7 +62,12 @@ jobs:
   workspace-tests:
     name: Workspace & Tooling Tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 50
+    env:
+      # The largest test crates need about 7 and 4.5 GB each to compile. Four at once
+      # with debug info passed the runner's 16 GB, and it was shut down mid-build.
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
