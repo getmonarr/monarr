@@ -153,7 +153,7 @@ def build_node_env(
 ):
     src = os.environ if source_env is None else source_env
     node_env = dict(base_env)
-    for key in ("NODE_PATH", "CHROME_BIN"):
+    for key in ("NODE_PATH", "CHROME_BIN", "PLAYWRIGHT_BROWSERS_PATH", "MONARR_TEST_BROWSER"):
         if key in src:
             node_env[key] = src[key]
     node_env["MONARR_TEST_URL"] = base_url

@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **Safari:** Closing a window returns you to the button that opened it, and right-clicking a transfer column heading keeps the column chooser open, as in other browsers.
 - **Live TV guide:** Programmes stand at their time. The page's security policy blocked their position.
 - **Missing posters:** Transfers that Monarr did not start itself now show the poster of the one library title their release name fits. Calendar entries show their title's poster.
 - **Orphan count in the seeding report:** Files inside a pack that is still seeding are no longer counted as orphans when the client lists only the pack's folder. Moving orphans to the recycle bin was not affected.
