@@ -574,7 +574,7 @@ fn plot(
         .into_iter()
         .filter(|(hours, _)| *hours < scale.most * 0.95)
         .map(|(hours, name)| {
-            view! { <span style=format!("--x:{:.4}", scale.at(hours))>{name}</span> }
+            view! { <span style:--x=format!("{:.4}", scale.at(hours))>{name}</span> }
         })
         .collect::<Vec<_>>()
     };
@@ -595,18 +595,13 @@ fn plot(
             .iter()
             .map(|(column, up, at)| {
                 let dot = &shelf.dots[*at];
-                let mut style = format!("--c:{column};--n:{up}");
                 let place = places.get(&dot.hash);
-                if let Some(place) = place {
-                    style.push_str(&format!(
-                        ";--column:{};--row:{}",
-                        place % across,
-                        place / across
-                    ));
-                }
                 let (bare, had) = (place.is_none(), dot.ratio);
                 view! {
-                    <i style=style class:bare=bare
+                    <i style:--c=column.to_string() style:--n=up.to_string()
+                        style:--column=place.map(|at| (at % across).to_string())
+                        style:--row=place.map(|at| (at / across).to_string())
+                        class:bare=bare
                         class:paid=move || { let r = ratio.get(); r > 0.0 && had >= r }></i>
                 }
             })

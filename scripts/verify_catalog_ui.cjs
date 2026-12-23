@@ -952,6 +952,10 @@ async function runWithBrowserSession(runner, options = {}) {
     page = await context.newPage();
     page.setDefaultTimeout(10000);
     page.on('pageerror', err => errors.push(`pageerror:${err && err.name ? err.name : 'Error'}`));
+    // A blocked style throws nothing. The page is only drawn wrong.
+    page.on('console', msg => {
+      if (msg.type() === 'error' && msg.text().includes('Content Security Policy')) errors.push('content_policy');
+    });
 
     setStage('install_isolation');
     await installRoutesAndAuth(page, base, token, assets, errors, debugState);

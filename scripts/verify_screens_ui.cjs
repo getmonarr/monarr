@@ -147,6 +147,13 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await chart.getByRole('button', { name: 'Put it back' }).click();
   assert.equal(await hours.inputValue(), '72');
   assert.deepEqual(saved, []);
+  const across = selector => chart.locator(selector).evaluateAll(all =>
+    all.map(el => Math.round(el.getBoundingClientRect().left)));
+  const posters = await across('.rule-dots i');
+  assert.equal(posters.length, entries.length);
+  assert.equal(new Set(posters).size, 4, 'posters stand where their time puts them: ' + posters);
+  const names = await across('.rule-ticks span');
+  assert.ok(names.length > 1 && names.every((x, n) => !n || x > names[n - 1]), 'time labels in order: ' + names);
   console.log('PASS seeding rule preview by keyboard, with nothing saved');
 
   // Asking for more is saved at once. Asking for less has to be confirmed.
