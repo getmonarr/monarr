@@ -1116,27 +1116,53 @@ async function runVerification() {
         await page.locator('.poster-card', { hasText: title }).getByRole('checkbox').click();
       }
       const select = page.getByRole('button', { name: 'Delete Selected' });
-      const confirm = page.getByRole('button', { name: 'Delete Permanently' });
+      const dialog = page.getByRole('dialog', { name: 'Remove from library' });
+      const again = dialog.getByRole('button', { name: 'Check again' });
+      const ack = dialog.getByRole('checkbox', { name: /files will stay on disk/ });
+      const confirm = dialog.locator('.remove-submit');
       const apply = base + '/api/v1/library/bulk-delete';
       const preview = apply + '/preview';
+      const load = async button => {
+        const [response] = await Promise.all([page.waitForResponse(preview), button.click()]);
+        return response.json();
+      };
+      // Without a complete review there is nothing to acknowledge or submit.
+      const blocked = async message => {
+        await dialog.getByRole('alert').filter({ hasText: message }).waitFor();
+        assert.equal(await dialog.getByRole('checkbox').count(), 0);
+        assert.equal(await dialog.getByRole('radio').count(), 0);
+        assert.ok(await confirm.isDisabled());
+      };
+      const unverified = 'Removal is unavailable until the checks pass.';
       setStage('bulk_incomplete');
-      // No acknowledgement may override missing evidence.
       await page.route(preview, route => route.fulfill({ json: {} }), { times: 1 });
-      await select.click();
-      await page.getByText('Preview incomplete. Removal disabled.').waitFor();
-      await page.getByText('Confirm permanent removal from Monarr library').click();
-      assert.ok(await confirm.isDisabled());
-      await page.locator('.confirm-layer').getByRole('button', { name: 'Cancel' }).click();
+      await load(select);
+      await blocked(unverified);
+      const complete = await load(again);
+      await ack.waitFor();
+      await dialog.getByRole('button', { name: 'Cancel' }).click();
+      await dialog.waitFor({ state: 'hidden' });
+      // The review must list every selected title: neither one short, nor
+      // the right number with one title repeated in place of another.
+      const [firstItem] = complete.items;
+      for (const items of [[firstItem], [firstItem, firstItem]]) {
+        await page.route(preview, route => route.fulfill({
+          json: { ...complete, items },
+        }), { times: 1 });
+        assert.equal((await load(items.length === 1 ? select : again)).items.length, items.length);
+        await blocked(unverified);
+      }
 
       for (const partial of [true, false]) {
         setStage(partial ? 'bulk_partial' : 'bulk_apply');
-        const [response] = await Promise.all([page.waitForResponse(preview), select.click()]);
-        const review = await response.json();
+        const review = await load(again);
         assert.equal(review.items.length, 2);
         assert.equal(review.disposition, 'known_safe');
-        await page.getByText('Safety: Verified Safe', { exact: true }).waitFor();
+        await ack.waitFor();
+        assert.ok(await dialog.getByRole('radio', { name: 'Keep files' }).isChecked());
+        assert.equal(await ack.isChecked(), false);
         assert.ok(await confirm.isDisabled());
-        await page.getByText('Confirm permanent removal from Monarr library').click();
+        await ack.check();
         if (partial) {
           await page.route(apply, route => route.fulfill({
             json: { requested: 2, failed_count: 1, deleted_count: 1 },
@@ -1147,17 +1173,22 @@ async function runVerification() {
         assert.equal(submitted.review_digest, review.review_digest);
         assert.deepEqual(submitted.ids, review.items.map(item => item.catalog_item_id));
         assert.equal(submitted.delete_files, false);
+        assert.equal(submitted.add_import_exclusion, false);
+        const removed = page.getByText('Removed from library. Files kept.', { exact: true });
         if (partial) {
-          const warning = page.getByText('Removal incomplete. Review the library.');
-          await warning.waitFor();
-          assert.equal(await page.getByText('Deleted from library', { exact: true }).count(), 0);
-          await warning.waitFor({ state: 'hidden' });
+          // The old review is spent. Trying again needs a new one.
+          await blocked('Removed 1 of 2.');
+          assert.equal(await removed.count(), 0);
         } else {
           assert.equal((await result.json()).deleted_count, 2);
-          await page.getByText('Deleted from library', { exact: true }).waitFor();
+          await removed.waitFor();
+          await dialog.waitFor({ state: 'hidden' });
+          for (const title of [artistTitle, other]) {
+            await page.locator('.poster-card', { hasText: title }).waitFor({ state: 'detached' });
+          }
         }
       }
-      console.log('PASS catalog_bulk_delete incomplete_preview partial_report reviewed_apply');
+      console.log('PASS catalog_bulk_delete incomplete_review missing_title repeated_title partial_report reviewed_apply');
     }
 
     assert.deepEqual(errors, []);
