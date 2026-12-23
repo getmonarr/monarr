@@ -3455,12 +3455,14 @@ mod tests {
     #[tokio::test]
     async fn native_burst_probe_timeout_does_not_latch_false() {
         let base = tempdir().unwrap();
-        let marker = base.path().join("probe_once");
+        let hang = base.path().join("probe_hangs");
+        std::fs::write(&hang, b"").unwrap();
         let bin = base.path().join("mock-ffmpeg.sh");
+        // The test, not the script, decides which probe hangs. A script that
+        // recorded its own first run could be killed before it got that far.
         let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = \"-nostdin\" ] && [ \"$2\" = \"-readrate_initial_burst\" ]; then\n  if [ ! -f \"{}\" ]; then\n    : > \"{}\"\n    sleep 2\n  fi\n  exit 0\nfi\nexec sleep 30\n",
-            marker.display(),
-            marker.display()
+            "#!/bin/sh\nif [ \"$1\" = \"--warm\" ]; then exit 0; fi\nif [ \"$1\" = \"-nostdin\" ] && [ \"$2\" = \"-readrate_initial_burst\" ] && [ ! -f \"{}\" ]; then exit 0; fi\nexec sleep 30\n",
+            hang.display()
         );
         std::fs::write(&bin, script).unwrap();
         #[cfg(unix)]
@@ -3470,6 +3472,14 @@ mod tests {
             perms.set_mode(0o755);
             std::fs::set_permissions(&bin, perms).unwrap();
         }
+        // macOS can take over a second to start a new script for the first time,
+        // which is longer than the probe allows. Spend that delay here.
+        assert!(Command::new(&bin)
+            .arg("--warm")
+            .status()
+            .await
+            .unwrap()
+            .success());
         let in_file = base.path().join("src.mkv");
         std::fs::write(&in_file, b"abc").unwrap();
 
@@ -3489,6 +3499,7 @@ mod tests {
         assert!(mgr.inner.native_burst.get().is_none());
 
         // Second launch completes the probe cleanly -> latches true!
+        std::fs::remove_file(&hang).unwrap();
         let fd2 = std::fs::File::open(&in_file).unwrap();
         mgr.start_or_reuse_verified_for_user("bob", "mf-p2", "rev2", fd2, |_| {
             vec!["-re".into(), "out.m3u8".into()]
