@@ -1428,9 +1428,9 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "mibz2"
-version = "0.5.29"
+version = "0.5.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24e39827399c9377a8debd67684dd35f087726883cddf1240d7dd328906b1349"
+checksum = "450c5b74b87b6cd61da7b4b671f1da7b3eabe2a533a30aff8b546c073951c8c1"
 
 [[package]]
 name = "mimalloc"
