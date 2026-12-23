@@ -109,7 +109,7 @@ encoding_rs = "0.8"
 rusqlite = { version = "0.32", features = ["bundled", "chrono", "serde_json", "backup"] }
 rustix = { version = "1", features = ["fs"] }
 reflink-copy = "0.1"
-walkdir = "2"
+walkdir = "3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 zopfli = "0.8.4"
@@ -126,7 +126,7 @@ blake3 = { version = "1", default-features = false, features = ["std"] }
 sha1 = "0.10"
 sha2 = "0.11"
 hex = "0.4"
-base64 = "0.22"
+base64 = "0.23"
 rand = "0.10"
 uuid = { version = ">=1.16, <1.19", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
