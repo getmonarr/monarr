@@ -128,6 +128,7 @@ impl CatalogQuality {
                 self.sort,
                 &[
                     ("", "Title A–Z"),
+                    ("added", "Newest first"),
                     ("resolution", "Highest resolution"),
                     ("duplicate_count", "Most duplicates"),
                     ("potential_bytes", "Largest matched originals"),
@@ -182,6 +183,13 @@ pub(super) fn rank(item: &Value, sort: &str) -> i64 {
             })
             .max()
             .unwrap_or(0),
+        // The digits of a timestamp sort like the time itself.
+        "added" => s_field(item, &["created_at"])
+            .bytes()
+            .filter(u8::is_ascii_digit)
+            .take(14)
+            .fold(0i64, |n, c| n * 10 + i64::from(c - b'0'))
+            .saturating_neg(),
         metric => i_field(q, &[metric]).saturating_neg(),
     }
 }
@@ -197,7 +205,7 @@ pub(super) fn badges(item: &Value) -> AnyView {
         }
         px @ ("720p" | "1080p") => ("badge info", px),
         "2160p" => ("badge violet", "2160p"),
-        "mixed" => ("badge warn", "Mixed"),
+        "mixed" => ("badge", "Mixed"),
         "unknown" | "" => ("badge", "Unknown"),
         other => ("badge", other),
     };
@@ -220,7 +228,7 @@ pub(super) fn badges(item: &Value) -> AnyView {
         } else {
             format!("Duplicates · {copies} files")
         };
-        labels.push(span_t("badge warn", label));
+        labels.push(span_t("badge", label));
     }
     let potential = i_field(q, &["potential_bytes"]);
     if potential > 0 {
@@ -263,5 +271,10 @@ mod tests {
         let hd = json!({"video_quality": {"resolution": "720p", "duplicate_count": 2}});
         assert!(rank(&mixed, "resolution") < rank(&hd, "resolution"));
         assert!(rank(&hd, "duplicate_count") < rank(&mixed, "duplicate_count"));
+        let at = |time: &str| json!({ "created_at": time });
+        assert!(
+            rank(&at("2026-12-05T11:19:23.767Z"), "added")
+                < rank(&at("2026-09-30T23:59:59Z"), "added")
+        );
     }
 }

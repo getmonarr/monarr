@@ -82,10 +82,6 @@ fn h3_el(cls: &'static str, text: String) -> AnyView {
     dom::h3_t(cls, text)
 }
 
-fn img_el(cls: &'static str, src: String, alt: String) -> AnyView {
-    dom::img(cls, src, alt, false)
-}
-
 fn div_role(cls: &'static str, role: &'static str, kids: Vec<AnyView>) -> AnyView {
     dom::el_role(cls, role, String::new(), false, kids)
 }
@@ -1444,7 +1440,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                     .count();
                 let item_sv = StoredValue::new(item.clone());
                 let source_art = StoredValue::new((poster.clone(), fanart));
-                let (_, media_type) = crate::views::library::kind_badge_spec(&item);
+                let (_, media_type) = crate::components::media_kind::kind_badge_spec(&item);
                 let year_label = if year > 0 {
                     format!("{media_type} · {year}")
                 } else {
@@ -1501,8 +1497,14 @@ fn detail_drawer(app: AppState) -> AnyView {
                         ],
                     ),
                 ];
+                let mut filled = i64::from(item.is_null() || !raw_files.is_empty()) * 100;
                 if !item.is_null() {
                     let (label, progress) = title_availability(&data, &nodes, raw_files.len());
+                    if let Some((have, total)) = progress {
+                        // Nearly there must not look finished.
+                        filled = (i64::from(have >= total) * 100)
+                            .max((have as i64 * 100 / (total as i64).max(1)).min(99));
+                    }
                     let mut summary = vec![dom::strong_t(label)];
                     if let Some((have, total)) = progress {
                         // The adjacent text is the accessible equivalent of the bar.
@@ -1522,7 +1524,15 @@ fn detail_drawer(app: AppState) -> AnyView {
                         if poster.is_empty() {
                             sk::empty()
                         } else {
-                            img_el("item-thumb sensitive-text", poster, String::new())
+                            crate::views::overview::poster(
+                                if filled == 100 {
+                                    "frame whole item-thumb"
+                                } else {
+                                    "frame item-thumb"
+                                },
+                                poster,
+                                Box::new(move || filled),
+                            )
                         },
                         dom::el("item-identity", identity),
                         dom::btn_kids(
@@ -1988,7 +1998,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                                         k::span("mono", fmt_bytes(f.size_bytes)),
                                         k::span("mono", links),
                                         k::div("stack g-4", safety_kids),
-                                        crate::views::library::play_button(app, rf),
+                                        crate::components::media_kind::play_button(app, rf),
                                     ]
                                 })
                                 .collect();
@@ -3148,7 +3158,7 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String, series: bool) -> 
 }
 
 fn youtube_default(item: &Value) -> bool {
-    crate::views::library::item_is_youtube(item)
+    crate::components::media_kind::item_is_youtube(item)
         || matches!(s_field(item, &["kind"]), "channel_feed" | "channel-feed")
 }
 

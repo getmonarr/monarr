@@ -1,6 +1,6 @@
 use super::*;
 use crate::api::strip_html_noise;
-use crate::views::schedule::model::valid_imdb_id;
+use crate::components::media_kind::valid_imdb_id;
 
 fn synopsis(item: &Value) -> String {
     for source in [&item["metadata_json"], item] {

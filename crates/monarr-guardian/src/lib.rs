@@ -7,6 +7,7 @@ mod pack_custody;
 mod removal_custody;
 pub mod seeding;
 pub mod share_limits;
+mod space;
 pub mod store;
 pub mod tagging;
 mod withdrawal;
@@ -68,6 +69,9 @@ pub struct GuardianAuditReport {
     pub auto_prune_enabled: bool,
     #[serde(default)]
     pub hydration_degraded: bool,
+    /// Off means no tracker rule holds a transfer back, whatever it says.
+    #[serde(default)]
+    pub hnr_enforced: bool,
     pub total_transfers: usize,
     pub entries: Vec<GuardianAuditEntry>,
     pub orphan_files: Vec<PathBuf>,
@@ -1250,14 +1254,25 @@ impl GuardianEngine {
             } else {
                 Vec::new()
             };
+            // Only the report shows this. Pruning has its own, stricter proof.
+            let spaces = if include_orphans && !hydration_degraded {
+                space::measure(&transfers)
+            } else {
+                vec![None; transfers.len()]
+            };
             let (entries, decisions): (Vec<_>, Vec<_>) = transfers
                 .into_iter()
-                .filter(|t| !restricted_hashes.contains(&t.info_hash.trim().to_ascii_lowercase()))
-                .map(|t| {
+                .zip(spaces)
+                .filter(|(t, _)| {
+                    !restricted_hashes.contains(&t.info_hash.trim().to_ascii_lowercase())
+                })
+                .map(|(t, space)| {
                     let fs_key = unregistered_first_seen_key(&t.instance_id, &t.info_hash);
                     let fs_ts = first_seen_map.get(&fs_key).copied();
-                    let classified =
+                    let mut classified =
                         share_limits::classify_transfer_with_rules(&t, &cfg, &rules, fs_ts, now);
+                    classified.entry.disk_bytes = space.map(|s| s.on_disk);
+                    classified.entry.only_here_bytes = space.map(|s| s.only_here);
                     (classified.entry, (t, classified.effective_delete_policy))
                 })
                 .unzip();
@@ -1390,6 +1405,7 @@ impl GuardianEngine {
             dry_run_default: self.config().dry_run || self.config().general_cleanup_locked(),
             auto_prune_enabled: self.config().effective_auto_prune(),
             hydration_degraded,
+            hnr_enforced: self.config().enforce_hnr,
             total_transfers,
             entries,
             orphan_files,
@@ -1455,7 +1471,9 @@ impl GuardianEngine {
                     continue;
                 }
                 let p = entry.path().to_path_buf();
-                if active_paths.contains(&p) {
+                // A pack is often listed as its folder alone. What lies inside
+                // one that is still seeding is in use, not left behind.
+                if p.ancestors().any(|at| active_paths.contains(at)) {
                     continue;
                 }
                 if let Ok(id) = StorageEngine::inspect_file(&p) {
@@ -3192,6 +3210,67 @@ mod tests {
         active_paths.insert(active_file);
         let orphans = g.scan_orphans(&active_paths);
         assert_eq!(orphans, vec![orphan_in_root]);
+    }
+
+    #[test]
+    fn files_inside_a_seeding_pack_are_not_orphans() {
+        let root = tempdir().unwrap();
+        let pack = root.path().join("Pack.S01");
+        std::fs::create_dir_all(pack.join("Subs")).unwrap();
+        std::fs::write(pack.join("e01.mkv"), b"one").unwrap();
+        std::fs::write(pack.join("Subs/e01.srt"), b"two").unwrap();
+        // Its name starts the same, but it is another folder.
+        let other = root.path().join("Pack.S01.old");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("e01.mkv"), b"three").unwrap();
+        let g = GuardianEngine::new(
+            GuardianConfig::default(),
+            vec![root.path().to_path_buf()],
+            Database::open_in_memory().unwrap(),
+            TransferRouter::new(ExternalClientsConfig::default()),
+            EventBus::default(),
+        );
+        assert_eq!(
+            g.scan_orphans(&HashSet::from([pack])),
+            vec![other.join("e01.mkv")]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_audit_measures_what_each_transfer_holds() {
+        let root = tempdir().unwrap();
+        let pack = root.path().join("Pack");
+        std::fs::create_dir(&pack).unwrap();
+        std::fs::write(pack.join("a.mkv"), vec![0; 9000]).unwrap();
+        std::fs::write(pack.join("b.mkv"), vec![0; 1000]).unwrap();
+        std::fs::hard_link(pack.join("a.mkv"), root.path().join("library.mkv")).unwrap();
+        let mut t = sample_transfer(100, 2.0, None);
+        t.instance_id = "mock".into();
+        t.total_bytes = 10_000;
+        t.files = vec![monarr_core::TransferFile {
+            path: pack,
+            size_bytes: 10_000,
+            ..Default::default()
+        }];
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router
+            .register_backend(Arc::new(MockBackend { transfers: vec![t] }))
+            .await;
+        let g = GuardianEngine::new(
+            GuardianConfig::default(),
+            vec![root.path().to_path_buf()],
+            Database::open_in_memory().unwrap(),
+            router,
+            EventBus::default(),
+        );
+        let report = g.audit().await.unwrap();
+        assert_eq!(report.hnr_enforced, g.config().enforce_hnr);
+        let entry = &report.entries[0];
+        assert_eq!(entry.disk_bytes, Some(10_000));
+        assert_eq!(entry.only_here_bytes, Some(1_000));
+        // Pruning asks for none of this and must not pay for it.
+        let quick = g.run_audit_fresh_locked(false).await.unwrap();
+        assert_eq!(quick.entries[0].disk_bytes, None);
     }
 
     #[tokio::test]

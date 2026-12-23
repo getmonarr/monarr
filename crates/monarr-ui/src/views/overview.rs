@@ -1,5 +1,7 @@
 mod attention;
 mod frames;
+pub(crate) use frames::poster;
+mod headline;
 mod layout;
 mod widgets;
 
@@ -42,7 +44,7 @@ pub(crate) fn transfer_title(name: &str) -> String {
 }
 
 /// Deep links should open the selected tool, even after a long Overview agenda.
-pub(super) fn open_workspace(app: AppState, target: Route) {
+pub(crate) fn open_workspace(app: AppState, target: Route) {
     let win = crate::api::window();
     if let Some(root) = win.document().and_then(|doc| doc.get_element_by_id("app")) {
         root.set_scroll_top(0);
@@ -51,7 +53,7 @@ pub(super) fn open_workspace(app: AppState, target: Route) {
     app.navigate(target);
 }
 
-fn count(n: u64) -> String {
+pub(crate) fn count(n: u64) -> String {
     let mut value = n.to_string();
     let mut i = value.len();
     while i > 3 {
@@ -59,6 +61,12 @@ fn count(n: u64) -> String {
         value.insert(i, ',');
     }
     value
+}
+
+/// Lost VPN interfaces, from the header's own client snapshots.
+pub(crate) fn vpn_fault_count(app: AppState) -> usize {
+    app.qbit_instances
+        .with(|list| attention::vpn_faults(list, false).len())
 }
 
 fn summary_item(
@@ -122,15 +130,25 @@ pub fn overview_view() -> AnyView {
     let inc_seq = RwSignal::new(0u64);
     let dismissing = RwSignal::new(std::collections::BTreeSet::<String>::new());
     let dashboard = widgets::Dashboard::new();
-    let transfers = RwSignal::new(None::<Result<(u64, u64), ()>>);
+    let admin = expect_context::<crate::AdminViews>();
+    let queue = expect_context::<crate::shell::nav::Queue>();
+    let attention = queue.report;
+    let transfers = Memo::new(move |_| {
+        attention.with(|v| match v {
+            Value::Null => None,
+            v => Some(
+                v.get("total")
+                    .and_then(Value::as_u64)
+                    .zip(v.get("active").and_then(Value::as_u64))
+                    .ok_or(()),
+            ),
+        })
+    });
     let reports = expect_context::<RwSignal<Reports>>();
     let readiness = sig_null();
-    let attention = sig_null();
     let peer_requests = super::pipeline::inspection::PeerRequests::new(app, Some(readiness));
     let inspector = super::pipeline::inspection::Inspector::new(peer_requests);
     provide_context(inspector);
-    let queue_read = RwSignal::new(0u64);
-    let queue_time = sig_str("");
 
     effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
@@ -164,45 +182,15 @@ pub fn overview_view() -> AnyView {
     }));
 
     effect(Box::new(move || {
-        let _tick = app.refresh_tick.get();
         peer_requests.refresh.track();
-        queue_read.update(|n| *n = n.wrapping_add(1));
-        let epoch = queue_read.get_untracked();
-        if !app.module_active("bt-external") && !app.module_active("usenet") {
-            attention.set(Value::Null);
-            queue_time.set(String::new());
-            transfers.set(None);
-            return;
-        }
-        let path = if dashboard.posters() {
-            "/api/v1/transfers?summary=true&attention=true&frames=true"
-        } else {
-            "/api/v1/transfers?summary=true&attention=true"
-        };
-        load(
-            path,
-            Box::new(move |res| {
-                if queue_read.try_get_untracked() != Some(epoch) {
-                    return;
-                }
-                let counts = res.as_ref().and_then(|v| {
-                    let total = v.get("total")?.as_u64()?;
-                    let active = v.get("active")?.as_u64()?;
-                    let dl = v.get("download_rate_bps")?.as_u64()?;
-                    let ul = v.get("upload_rate_bps")?.as_u64()?;
-                    let _ = app.dl_rate_bps.try_set(dl);
-                    let _ = app.ul_rate_bps.try_set(ul);
-                    peer_requests.reconcile(arr_field(v, &["attention"]));
-                    Some((total, active))
-                });
-                if counts.is_some() {
-                    let now = js_sys::Date::new_0();
-                    queue_time.set(format!("{:02}:{:02}", now.get_hours(), now.get_minutes()));
-                }
-                attention.set(res.unwrap_or(Value::Bool(false)));
-                let _ = transfers.try_set(Some(counts.ok_or(())));
-            }),
-        );
+        queue.refresh();
+    }));
+    effect(Box::new(move || {
+        attention.with(|v| {
+            if v.get("total").is_some() {
+                peer_requests.reconcile(arr_field(v, &["attention"]));
+            }
+        });
     }));
 
     // The header's own snapshots. Redraw the list only when a fault changes,
@@ -378,9 +366,9 @@ pub fn overview_view() -> AnyView {
                 ],
             ));
         }
-        let queue = attention.get();
-        if queue.as_bool() == Some(false) {
-            let time = queue_time.get();
+        let report = attention.get();
+        if report.as_bool() == Some(false) {
+            let time = queue.checked.get();
             list.push(el(
                 "banner warn",
                 vec![
@@ -396,15 +384,13 @@ pub fn overview_view() -> AnyView {
                 ],
             ));
         }
-        let rows = arr_field(&queue, &["attention"]);
+        let rows = arr_field(&report, &["attention"]);
         let can_request = peer_requests.writable.get();
-        let posters = dashboard.posters();
         for row in rows {
-            let poster = posters.then(|| frames::fault(row)).flatten();
             list.push(attention::card(
                 app,
                 row,
-                poster,
+                frames::fault(row),
                 can_request,
                 peer_requests,
             ));
@@ -430,13 +416,18 @@ pub fn overview_view() -> AnyView {
         if list.is_empty() && matches!(current, None | Some(Ok(_))) {
             return empty();
         }
-        let mut heading = vec![h3_t("card-title", "Needs attention".into())];
+        let name = if queue.needs.get() > 0 {
+            "Needs you"
+        } else {
+            "Worth a look"
+        };
+        let mut heading = vec![h3_t("", name.into())];
         if !rows.is_empty() {
             heading.push(span_t(
                 "field-hint",
-                format!("Transfers checked {}", queue_time.get()),
+                format!("Checked at {}", queue.checked.get()),
             ));
-            let blocked = i_field(&queue, &["blocked"]);
+            let blocked = i_field(&report, &["blocked"]);
             if blocked > rows.len() as i64 {
                 heading.push(btn_aria(
                     "btn sm",
@@ -448,7 +439,7 @@ pub fn overview_view() -> AnyView {
                 ));
             }
         }
-        list.insert(0, el("flex wrap alert-heading", heading));
+        list.insert(0, el("sheet-head", heading));
         el("overview-alerts", list)
     });
 
@@ -589,14 +580,11 @@ pub fn overview_view() -> AnyView {
             el(
                 "workspace-heading",
                 vec![
-                    h2_cls("workspace-title", vec![text("Media overview")]),
+                    headline::view(app, queue),
                     el(
                         "flex wrap",
                         vec![
                             dashboard.customize(),
-                            btn_icon("btn ghost", IconKind::Schedule, 16, "Calendar", move || {
-                                open_workspace(app, Route::Library(LibraryTab::Schedule))
-                            }),
                             btn_icon(
                                 "btn home-find",
                                 IconKind::Search,
@@ -608,8 +596,23 @@ pub fn overview_view() -> AnyView {
                     ),
                 ],
             ),
-            el("overview-attention", vec![banners, incident_rows]),
-            frames::arriving(app, dashboard, attention),
+            el(
+                "home-now",
+                vec![
+                    el("overview-attention", vec![banners, incident_rows]),
+                    frames::arriving(app, attention),
+                    show_if(
+                        move || dashboard.shows(Widget::Calendar),
+                        move || {
+                            dyn_v(move || {
+                                admin
+                                    .pending()
+                                    .unwrap_or_else(|| super::schedule::week_shelf(app))
+                            })
+                        },
+                    ),
+                ],
+            ),
             inspector.on_home(app),
             dashboard.editor(app),
             dashboard.grid(move |widget| match widget {
@@ -650,7 +653,8 @@ pub fn overview_view() -> AnyView {
                     )
                 }),
                 Widget::Playing => now_playing(app),
-                Widget::Calendar => super::schedule::overview_calendar(app),
+                // Shown beside what needs you, not as a tile.
+                Widget::Calendar => empty(),
                 Widget::Find => find_and_add(app),
                 Widget::Services => el(
                     "card",
@@ -661,6 +665,16 @@ pub fn overview_view() -> AnyView {
                 ),
                 Widget::Events => event_viewer(app),
             }),
+            show_if(
+                move || app.module_active("bt-external") || app.module_active("usenet"),
+                move || {
+                    dyn_v(move || {
+                        admin
+                            .pending()
+                            .unwrap_or_else(|| super::pipeline::wall::home_wall(app))
+                    })
+                },
+            ),
             el(
                 "overview-tools",
                 vec![disclosure(

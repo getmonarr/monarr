@@ -73,6 +73,27 @@ pub enum IncidentCommand {
 
 /// Decoupled control-plane interface consumed by `monarr-web` and `monarr-mcp`
 /// and implemented by `bin/monarr` according to compiled Cargo features + runtime toggles.
+/// A library title that at least one transfer was grabbed for.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct TransferTitle {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    /// With a poster, the title also has its own position in the picture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poster_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TransferLibrary {
+    pub titles: Vec<TransferTitle>,
+    /// Transfer hash to its position in `titles`.
+    pub links: std::collections::HashMap<String, usize>,
+    /// Signed address of the picture. Titles sit left to right, then down.
+    pub sheet_url: Option<String>,
+    pub sheet_columns: usize,
+}
+
 #[async_trait]
 pub trait ControlPlane: Send + Sync {
     async fn status_json(&self) -> Result<Value>;
@@ -219,6 +240,11 @@ pub trait ControlPlane: Send + Sync {
         &self,
         _hashes: &[String],
     ) -> Result<std::collections::HashMap<String, Value>> {
+        Ok(Default::default())
+    }
+    /// Every library title with a transfer, the transfer hashes that name exactly
+    /// one of them, and the picture that holds their small posters.
+    async fn transfer_library(&self) -> Result<TransferLibrary> {
         Ok(Default::default())
     }
     async fn add_transfer(&self, _req: AddTransferRequest) -> Result<TransferInfo> {
