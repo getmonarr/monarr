@@ -117,6 +117,12 @@ function syncFocus() {
 function closeStatus() {
   Q('.status-toggle[aria-expanded=true]')?.setAttribute('aria-expanded', 'false');
 }
+// Safari does not focus a button or link that is clicked. Every window goes back
+// to the focused control when it closes, so give the clicked one focus first.
+D.addEventListener('click', e => {
+  const control = e.detail && e.target.closest?.('button,a[href],summary');
+  if (control && !control.contains(D.activeElement)) control.focus({preventScroll:true, focusVisible:false});
+}, true);
 D.addEventListener('click', e => {
   // A click on artwork or a row need not move browser focus.
   trigger = e.target.closest('button,a[href],[tabindex="0"]')

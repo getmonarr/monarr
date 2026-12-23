@@ -24,6 +24,23 @@ pub(super) fn sync_scroll_cue(table: &web_sys::Element) {
     set_flag("data-x-left", can_left);
 }
 
+/// Safari closes a popover on the release of the press that opened it, so a
+/// right-click opens the column chooser once the mouse button is up.
+fn open_after_release(button: web_sys::HtmlElement, held: bool) {
+    if !held {
+        button.click();
+        return;
+    }
+    let open = Closure::once_into_js(move || button.click());
+    let once = web_sys::AddEventListenerOptions::new();
+    once.set_once(true);
+    let _ = crate::api::window().add_event_listener_with_callback_and_add_event_listener_options(
+        "mouseup",
+        open.unchecked_ref(),
+        &once,
+    );
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Queue {
     pub(super) app: AppState,
@@ -456,7 +473,7 @@ impl Queue {
                             if let Some(button) = crate::api::document().get_element_by_id("queue-columns-toggle")
                                 .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) {
                                 ev.prevent_default();
-                                button.click();
+                                open_after_release(button, ev.buttons() != 0);
                             }
                         }
                     }><tr><th class="pipeline-pick-row">{self.select_all()}</th>{headers}</tr></thead>

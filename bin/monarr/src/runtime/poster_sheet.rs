@@ -146,6 +146,7 @@ impl MonarrRuntime {
 
     /// Give a calendar entry without a picture the poster of its title. One that
     /// already names a picture keeps it.
+    #[cfg(feature = "media-library")]
     pub(super) async fn add_calendar_posters(&self, calendar: &mut Value) -> Result<()> {
         let bare = |entry: &Value| {
             let named = entry.get("poster_url").and_then(Value::as_str);

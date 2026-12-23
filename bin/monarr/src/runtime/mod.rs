@@ -133,7 +133,9 @@ mod library_storage;
 mod lidarr;
 #[cfg(feature = "bt-external")]
 mod poster_sheet;
+#[cfg(feature = "bt-external")]
 mod release_names;
+#[cfg(feature = "bt-external")]
 mod retained;
 mod shutdown;
 mod subtitle_checks;
