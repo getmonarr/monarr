@@ -40,7 +40,7 @@ pub(super) fn target_hash(record: &MediaRequestRecord) -> Result<String> {
         &record.approved_by,
     ))
     .map_err(|e| MonarrError::Internal(e.to_string()))?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
+    Ok(hex::encode(Sha256::digest(bytes)))
 }
 
 fn account_revision(conn: &Connection, id: &str, moderator: bool) -> Result<Option<DateTime<Utc>>> {

@@ -164,7 +164,7 @@ fn build_byte_mode_codewords(bytes: &[u8], target_codewords: usize) -> Vec<u8> {
     let target_bits = target_codewords * 8;
     let terminator = (target_bits.saturating_sub(bits.len())).min(4);
     push_bits(&mut bits, 0, terminator);
-    while bits.len() % 8 != 0 {
+    while !bits.len().is_multiple_of(8) {
         bits.push(false);
     }
 
@@ -302,15 +302,11 @@ fn build_function_grid(spec: &VersionSpec) -> (Vec<Vec<bool>>, Vec<Vec<bool>>) {
     modules[4 * spec.version + 9][8] = true;
     is_fn[4 * spec.version + 9][8] = true;
 
-    // Reserve format information cells
-    for i in 0..=8 {
-        if i != 6 {
-            is_fn[8][i] = true;
-            is_fn[i][8] = true;
-        }
-    }
-    for i in (n - 8)..n {
-        is_fn[8][i] = true;
+    // Reserve format information cells. The timing patterns already hold index 6.
+    is_fn[8][..=8].fill(true);
+    is_fn[8][(n - 8)..].fill(true);
+    for row in &mut is_fn[..=8] {
+        row[8] = true;
     }
     for row in &mut is_fn[(n - 7)..n] {
         row[8] = true;
@@ -369,14 +365,14 @@ fn place_data_bits(grid: &mut [Vec<bool>], is_fn: &[Vec<bool>], codewords: &[u8]
                 };
                 bit_idx += 1;
                 let invert = match mask_id {
-                    0 => (y + x) % 2 == 0,
+                    0 => (y + x).is_multiple_of(2),
                     1 => y % 2 == 0,
-                    2 => x % 3 == 0,
-                    3 => (y + x) % 3 == 0,
-                    4 => ((y / 2) + (x / 3)) % 2 == 0,
+                    2 => x.is_multiple_of(3),
+                    3 => (y + x).is_multiple_of(3),
+                    4 => ((y / 2) + (x / 3)).is_multiple_of(2),
                     5 => ((y * x) % 2) + ((y * x) % 3) == 0,
-                    6 => (((y * x) % 2) + ((y * x) % 3)) % 2 == 0,
-                    7 => (((y + x) % 2) + ((y * x) % 3)) % 2 == 0,
+                    6 => (((y * x) % 2) + ((y * x) % 3)).is_multiple_of(2),
+                    7 => (((y + x) % 2) + ((y * x) % 3)).is_multiple_of(2),
                     _ => false,
                 };
                 grid[y][x] = raw_bit ^ invert;

@@ -2610,7 +2610,7 @@ mod feeds_postprocess_tests {
             created_at: now,
             updated_at: now,
         };
-        db.register_discovered_media(&[item.clone()], vec![])
+        db.register_discovered_media(std::slice::from_ref(&item), vec![])
             .await
             .expect("seed catalog item");
 
@@ -2799,7 +2799,7 @@ mod feeds_postprocess_tests {
             created_at: now,
             updated_at: now,
         };
-        db.register_discovered_media(&[item.clone()], vec![])
+        db.register_discovered_media(std::slice::from_ref(&item), vec![])
             .await
             .expect("seed catalog item");
 

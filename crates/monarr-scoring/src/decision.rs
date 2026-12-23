@@ -437,7 +437,7 @@ impl DecisionEvaluationInput<'_> {
             )),
         }
         .expect("typed scoring rules have JSON representations");
-        format!("{:x}", Sha256::digest(bytes))
+        hex::encode(Sha256::digest(bytes))
     }
 }
 

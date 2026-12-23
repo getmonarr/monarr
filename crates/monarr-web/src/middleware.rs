@@ -982,7 +982,7 @@ pub(crate) async fn validate_torznab_api_key(
             .is_some_and(matches);
         let include_link_key = query_apikey.is_some_and(matches);
         return (header_valid || include_link_key).then(|| TorznabGateVerified {
-            principal: Some(format!("{:x}", Sha256::digest(expected.as_bytes()))),
+            principal: Some(hex::encode(Sha256::digest(expected.as_bytes()))),
             include_link_key,
         });
     }

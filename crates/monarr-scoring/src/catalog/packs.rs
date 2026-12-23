@@ -183,7 +183,7 @@ fn compute_pack_target_revision(
         target_identities,
     );
     let bytes = serde_json::to_vec(&payload).expect("catalog pack identity is JSON-serializable");
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 fn re_release_year() -> &'static Regex {

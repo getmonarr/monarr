@@ -467,7 +467,7 @@ fn verify_source_extension(source: &Path, container: ContainerKind) -> io::Resul
 }
 
 fn verify_decoded_bytes(probe: &ParsedProbe, decoded_bytes: u64) -> io::Result<u64> {
-    if decoded_bytes == 0 || decoded_bytes % 2 != 0 {
+    if decoded_bytes == 0 || !decoded_bytes.is_multiple_of(2) {
         return Err(invalid_data("decoded audio stream is empty or misaligned"));
     }
     let decoded_duration_sec = (decoded_bytes as f64) / (DECODE_BYTES_PER_SEC as f64);

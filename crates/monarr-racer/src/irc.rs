@@ -1145,6 +1145,8 @@ async fn connect_and_run_irc(
         }
         let roots =
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        // Workspace pins ring to avoid aws-lc-rs C/assembly toolchain in static musl builds.
+        #[allow(deprecated)]
         let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))

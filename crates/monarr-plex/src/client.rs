@@ -1436,9 +1436,7 @@ impl PlexClient {
             let mut desired: Vec<String> = Vec::new();
             for raw in labels {
                 let trimmed = raw.trim();
-                if !trimmed.is_empty()
-                    && !desired.iter().any(|d| d.eq_ignore_ascii_case(trimmed))
-                {
+                if !trimmed.is_empty() && !desired.iter().any(|d| d.eq_ignore_ascii_case(trimmed)) {
                     desired.push(trimmed.to_string());
                 }
             }
@@ -3043,7 +3041,9 @@ mod tests {
         assert_eq!(*labels_store.lock().unwrap(), vec!["NewTag".to_string()]);
         let queries = captured_label_queries.lock().unwrap().clone();
         assert!(
-            queries.iter().any(|q| q.contains("label[0].tag.tag=NewTag")),
+            queries
+                .iter()
+                .any(|q| q.contains("label[0].tag.tag=NewTag")),
             "queries were: {queries:?}"
         );
         assert!(

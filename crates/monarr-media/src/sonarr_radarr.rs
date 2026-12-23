@@ -2530,7 +2530,7 @@ impl MediaManager {
         .map_err(|e| MonarrError::Internal(format!("preview_rename inspect task failed: {e}")))?;
 
         let mut previews: Vec<Value> = Vec::new();
-        for (f, nlink_res) in files.into_iter().zip(nlinks.into_iter()) {
+        for (f, nlink_res) in files.into_iter().zip(nlinks) {
             let mut hnr_locked = false;
             if let Some(ref h) = f.source_info_hash {
                 let norm = h.to_ascii_lowercase();
@@ -4833,7 +4833,7 @@ mod tests {
         mgr.sync_sonarr_series_deep(
             &HashMap::new(),
             &[json!({ "id": 1, "tvdbId": 371980, "seasons": [] })],
-            &[tv_item.clone()],
+            std::slice::from_ref(&tv_item),
             &episodes_by_series,
             &episode_files_by_series,
         )
@@ -4995,7 +4995,7 @@ mod tests {
                 "tags": [10],
                 "seasons": [{ "seasonNumber": 1, "monitored": true }]
             })],
-            &[tv_item.clone()],
+            std::slice::from_ref(&tv_item),
             &episodes_by_series,
             &episode_files_by_series,
         )
@@ -5036,7 +5036,7 @@ mod tests {
                 "imdbId": "tt1160419",
                 "tags": [20]
             })],
-            &[mv_item.clone()],
+            std::slice::from_ref(&mv_item),
             &[json!({
                 "tmdbId": 726871,
                 "title": "Dune Collection",

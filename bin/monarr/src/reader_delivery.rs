@@ -816,7 +816,12 @@ mod tests {
             original_file_path: None,
             updated_at: now,
         };
-        assert!(validate_edition_association("ed-1", &[ed_node.clone()], Some(&details)).is_ok());
+        assert!(validate_edition_association(
+            "ed-1",
+            std::slice::from_ref(&ed_node),
+            Some(&details)
+        )
+        .is_ok());
         assert!(validate_edition_association("ed-1", &[ed_node], None).is_err());
         Ok(())
     }

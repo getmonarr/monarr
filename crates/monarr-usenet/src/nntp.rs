@@ -166,6 +166,8 @@ fn shared_tls_config() -> std::result::Result<Arc<rustls::ClientConfig>, NntpErr
     let res = TLS_CONFIG.get_or_init(|| {
         let roots =
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        // Workspace pins ring to avoid aws-lc-rs C/assembly toolchain in static musl builds.
+        #[allow(deprecated)]
         let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))

@@ -346,7 +346,7 @@ impl ControlPlane for ParityMockControl {
         if query_params.contains_key("walkId") {
             use sha2::{Digest, Sha256};
             assert_eq!(query_params["walkId"], "pair-1");
-            let expected = format!("{:x}", Sha256::digest(b"rotated"));
+            let expected = hex::encode(Sha256::digest(b"rotated"));
             assert_eq!(principal, Some(expected.as_str()));
             assert_eq!(
                 query_params.contains_key("apikey"),
@@ -2363,6 +2363,21 @@ async fn parity_05_06_07_08_09_12_routes_and_crossseed_webhook_secret() {
     ] {
         let (st_code, _) = send(&app, m, u, Some("adm-tok"), None, b).await;
         assert!(st_code.is_success(), "{m} {u} returned {st_code}");
+    }
+}
+
+#[tokio::test]
+async fn passwords_stored_by_argon2_0_5_still_verify() {
+    let stored = "$argon2id$v=19$m=19456,t=2,p=1$bW9uYXJyLXRlc3Qtc2FsdA$M2j7Cx8B0qldBch3N0mE93yxbrbinuMgGiZPdi7kuN4";
+    let hasher = Argon2idPasswordHasher::new();
+    for (password, matches) in [
+        ("CorrectHorseBatteryStaple!", true),
+        ("wrong-password", false),
+    ] {
+        assert_eq!(
+            hasher.verify_password(password, stored).await.unwrap(),
+            matches
+        );
     }
 }
 

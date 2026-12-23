@@ -6,7 +6,7 @@ use crate::{
     parse_optional_json_body, EffectiveWebConfig, WebAppState, WebReadCache,
     INTERNAL_LAN_BYPASS_HEADER, LAN_BYPASS_NONCE,
 };
-use argon2::password_hash::{PasswordHash, PasswordHasher as _, PasswordVerifier as _, SaltString};
+use argon2::password_hash::{phc::PasswordHash, PasswordHasher as _, PasswordVerifier as _};
 use argon2::{Algorithm, Argon2, Params, Version};
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Extension, Path as AxumPath, Query, State};
@@ -393,13 +393,11 @@ impl Argon2idPasswordHasher {
         let pw = password.to_string();
         tokio::task::spawn_blocking(move || {
             let salt_bytes = *uuid::Uuid::new_v4().as_bytes();
-            let salt = SaltString::encode_b64(&salt_bytes)
-                .map_err(|e| MonarrError::Internal(format!("argon2 salt encode: {e}")))?;
             let params = Params::new(19_456, 2, 1, None)
                 .map_err(|e| MonarrError::Internal(format!("argon2 params: {e}")))?;
             let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
             argon2
-                .hash_password(pw.as_bytes(), &salt)
+                .hash_password_with_salt(pw.as_bytes(), &salt_bytes)
                 .map(|h| h.to_string())
                 .map_err(|e| MonarrError::Internal(format!("argon2 hash: {e}")))
         })

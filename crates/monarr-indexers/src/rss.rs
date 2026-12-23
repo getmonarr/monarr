@@ -485,7 +485,7 @@ fn normalize_isbn(raw: &str) -> Option<String> {
                 (10 - i as u32) * d
             })
             .sum();
-        if sum % 11 != 0 {
+        if !sum.is_multiple_of(11) {
             return None;
         }
         return Some(clean);
@@ -506,7 +506,7 @@ fn normalize_isbn(raw: &str) -> Option<String> {
                 }
             })
             .sum();
-        if sum % 10 != 0 {
+        if !sum.is_multiple_of(10) {
             return None;
         }
         return Some(clean);
@@ -1262,7 +1262,7 @@ pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([

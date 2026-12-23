@@ -5,7 +5,7 @@ use crate::merkle::{
 use monarr_core::{MonarrError, Result, TransferContentLayout};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest as Sha1Digest, Sha1};
-use sha2::Sha256;
+use sha2::{Digest as Sha2Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
@@ -376,7 +376,9 @@ impl TorrentMetainfo {
             ));
         }
         let info_hash_v2: Option<[u8; 32]> = if has_v2 {
-            Some(Sha256::digest(raw_info).into())
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&<Sha256 as Sha2Digest>::digest(raw_info));
+            Some(out)
         } else {
             None
         };
@@ -425,7 +427,7 @@ impl TorrentMetainfo {
                 )));
             }
             pieces_v1.reserve_exact(count);
-            for chunk in raw_pieces.chunks_exact(20) {
+            for chunk in raw_pieces.as_chunks::<20>().0 {
                 let mut h = [0u8; 20];
                 h.copy_from_slice(chunk);
                 pieces_v1.push(h);
@@ -678,7 +680,7 @@ impl TorrentMetainfo {
                     )));
                 }
                 let mut hashes = Vec::with_capacity(layer_count);
-                for chunk in raw_layer.chunks_exact(32) {
+                for chunk in raw_layer.as_chunks::<32>().0 {
                     let mut h = [0u8; 32];
                     h.copy_from_slice(chunk);
                     hashes.push(h);

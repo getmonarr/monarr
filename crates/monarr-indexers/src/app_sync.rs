@@ -175,19 +175,14 @@ pub struct ProwlarrTagResource {
     pub label: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ProwlarrSyncLevel {
     Disabled,
     AddOnly,
     AddRemove,
+    #[default]
     FullSync,
-}
-
-impl Default for ProwlarrSyncLevel {
-    fn default() -> Self {
-        Self::FullSync
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

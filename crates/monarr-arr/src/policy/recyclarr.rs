@@ -2662,7 +2662,7 @@ struct PinnedConfigSnapshot {
 
 fn sha256_json<T: Serialize>(value: &T) -> Result<String> {
     let encoded = serde_json::to_vec(value).map_err(|e| MonarrError::Internal(e.to_string()))?;
-    Ok(format!("{:x}", Sha256::digest(&encoded)))
+    Ok(hex::encode(Sha256::digest(&encoded)))
 }
 
 fn validate_review_expectation_format(expected: &PolicyReviewExpectation) -> Result<()> {

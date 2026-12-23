@@ -1940,10 +1940,8 @@ fn apply_progress_line(progress: &mut DecodeProgress, line: &[u8]) -> Result<()>
                     progress.out_time_secs = Some(secs);
                 }
             }
-            "progress" => {
-                if val == "end" {
-                    progress.ended = true;
-                }
+            "progress" if val == "end" => {
+                progress.ended = true;
             }
             _ => {}
         }
@@ -4353,7 +4351,7 @@ mod audit_regression_tests {
             source_info_hash: None,
             imported_at: Utc::now(),
         };
-        db.register_verified_media(&[item.clone()], vec![file.clone()])
+        db.register_verified_media(std::slice::from_ref(&item), vec![file.clone()])
             .await
             .unwrap();
 
@@ -4521,7 +4519,7 @@ mod audit_regression_tests {
             source_info_hash: None,
             imported_at: Utc::now(),
         };
-        db.register_verified_media(&[item.clone()], vec![file.clone()])
+        db.register_verified_media(std::slice::from_ref(&item), vec![file.clone()])
             .await
             .unwrap();
 
@@ -4870,7 +4868,7 @@ esac
             source_info_hash: None,
             imported_at: Utc::now(),
         };
-        db.register_verified_media(&[item.clone()], vec![file.clone()])
+        db.register_verified_media(std::slice::from_ref(&item), vec![file.clone()])
             .await
             .unwrap();
 

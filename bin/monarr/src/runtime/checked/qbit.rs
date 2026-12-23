@@ -352,13 +352,13 @@ pub(super) async fn annotate_batch(
     let inputs = rt.db.transfer_badge_inputs(&keys).await?;
     let owners = inputs
         .values()
-        .filter_map(|(_, binding, _)| {
+        .filter(|(_, binding, _)| {
             matches!(
                 binding.state,
                 TransferBindingState::Imported | TransferBindingState::Seeding
             )
-            .then(|| binding.catalog_item_id.clone())
         })
+        .map(|(_, binding, _)| binding.catalog_item_id.clone())
         .collect::<HashSet<_>>();
     let media = rt
         .db

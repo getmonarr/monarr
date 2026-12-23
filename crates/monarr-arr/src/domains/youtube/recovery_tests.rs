@@ -104,7 +104,9 @@ async fn youtube_recovery_wanted_resumes_pending_publication_without_redownload_
     let original_file_id = {
         let db = Database::open(&db_path).unwrap();
         db.upsert_catalog_item(&item).await.unwrap();
-        db.upsert_catalog_nodes_batch(&[ep1.clone()]).await.unwrap();
+        db.upsert_catalog_nodes_batch(std::slice::from_ref(&ep1))
+            .await
+            .unwrap();
 
         let pub_handle = publication::reserve_publication(
             &db,

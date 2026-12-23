@@ -9,7 +9,7 @@ pub use monarr_metainfo::metainfo::TorrentVersion;
 use monarr_metainfo::metainfo::{
     rewrite_torrent_preserving_raw_info, TorrentMetainfo, MAX_PIECE_LENGTH, MIN_PIECE_LENGTH,
 };
-use rand::Rng;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
@@ -371,7 +371,7 @@ pub fn build_torrent(opts: &MakeTorrentOptions) -> Result<BuiltTorrent> {
     let entropy_val = if let Some(v) = opts.entropy {
         Some(v)
     } else if opts.randomize_entropy {
-        Some(rand::thread_rng().gen_range(1_000_000_i64..=i64::MAX / 2))
+        Some(rand::rng().random_range(1_000_000_i64..=i64::MAX / 2))
     } else {
         None
     };
@@ -933,7 +933,7 @@ pub fn build_torrent_v2(opts: &MakeTorrentV2Options) -> Result<BuiltTorrent> {
     let entropy_val = if let Some(v) = opts.base.entropy {
         Some(v)
     } else if opts.base.randomize_entropy {
-        Some(rand::thread_rng().gen_range(1_000_000_i64..=i64::MAX / 2))
+        Some(rand::rng().random_range(1_000_000_i64..=i64::MAX / 2))
     } else {
         None
     };
@@ -2141,7 +2141,7 @@ mod tests {
             .metainfo
             .files
             .iter()
-            .find(|f| f.relative_path == PathBuf::from("02_short.bin"))
+            .find(|f| f.relative_path == std::path::Path::new("02_short.bin"))
             .unwrap();
         let expected_short_root = compute_single_piece_file_merkle_root(&[0x2Bu8; 5_000]);
         assert_eq!(short_entry.pieces_root, Some(expected_short_root));
@@ -2155,7 +2155,7 @@ mod tests {
             .metainfo
             .files
             .iter()
-            .find(|f| f.relative_path == PathBuf::from("01_episode.mkv"))
+            .find(|f| f.relative_path == std::path::Path::new("01_episode.mkv"))
             .unwrap();
         let ep_p0 = compute_piece_merkle_root(&[0x1Au8; 16_384], 16_384);
         let ep_p1 = compute_piece_merkle_root(&[0x1Au8; 16_384], 16_384);
@@ -2346,7 +2346,7 @@ mod tests {
                 msg.push(0);
             }
             msg.extend_from_slice(&bit_len.to_be_bytes());
-            for block in msg.chunks_exact(64) {
+            for block in msg.as_chunks::<64>().0 {
                 let mut w = [0u32; 64];
                 for i in 0..16 {
                     w[i] = u32::from_be_bytes(block[4 * i..4 * i + 4].try_into().unwrap());
@@ -2414,7 +2414,7 @@ mod tests {
                 }
                 while hashes.len() > 1 {
                     let mut next = Vec::with_capacity(hashes.len() / 2);
-                    for pair in hashes.chunks_exact(2) {
+                    for pair in hashes.as_chunks::<2>().0 {
                         next.push(sha256_pair(pair[0], pair[1]));
                     }
                     hashes = next;
@@ -2430,7 +2430,7 @@ mod tests {
                 }
                 while blocks.len() > 1 {
                     let mut next = Vec::with_capacity(blocks.len() / 2);
-                    for pair in blocks.chunks_exact(2) {
+                    for pair in blocks.as_chunks::<2>().0 {
                         next.push(sha256_pair(pair[0], pair[1]));
                     }
                     blocks = next;
@@ -2456,7 +2456,7 @@ mod tests {
             }
             while tree_leaves.len() > 1 {
                 let mut next = Vec::with_capacity(tree_leaves.len() / 2);
-                for pair in tree_leaves.chunks_exact(2) {
+                for pair in tree_leaves.as_chunks::<2>().0 {
                     next.push(sha256_pair(pair[0], pair[1]));
                 }
                 tree_leaves = next;
@@ -2625,7 +2625,7 @@ mod tests {
             assert!(info.dict_get("name.utf-8").is_none());
             let (v2_ok, v2_total) = edited
                 .metainfo
-                .verify_v2_merkle_against_paths(&[src.clone()])
+                .verify_v2_merkle_against_paths(std::slice::from_ref(&src))
                 .unwrap();
             assert_eq!((v2_ok, v2_total), (3, 3));
         }

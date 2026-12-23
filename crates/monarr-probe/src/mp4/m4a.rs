@@ -31,7 +31,7 @@ pub(crate) fn audio_metadata(
         let start = pos + prefix as u64;
         let length = size - prefix as u64;
         match &name {
-            b"ftyp" if pos == 0 && (8..=256).contains(&length) && length % 4 == 0 => {}
+            b"ftyp" if pos == 0 && (8..=256).contains(&length) && length.is_multiple_of(4) => {}
             b"free" | b"skip" => {}
             b"moov" if movie.is_none() && size <= MAX_MOOV => {
                 let mut buffer = vec![0; length as usize];
@@ -177,7 +177,11 @@ impl<'a> SampleSizes<'a> {
             let size = match bits {
                 4 => {
                     let pair = *data.get(i / 2)?;
-                    u32::from(if i % 2 == 0 { pair >> 4 } else { pair & 15 })
+                    u32::from(if i.is_multiple_of(2) {
+                        pair >> 4
+                    } else {
+                        pair & 15
+                    })
                 }
                 8 => u32::from(*data.get(i)?),
                 16 => u32::from(u16::from_be_bytes(
@@ -206,7 +210,9 @@ fn chunks(table: &[Atom<'_>], media: &[Range<u64>]) -> Option<u32> {
     let mut offsets = entries(offsets, width)?.chunks_exact(width);
     let limit = offsets.len() + 1;
     let mut runs = entries(single(table, b"stsc")?, 12)?
-        .chunks_exact(12)
+        .as_chunks::<12>()
+        .0
+        .iter()
         .peekable();
     let mut consumed = 0u32;
     let mut extents = media.iter();
@@ -215,7 +221,7 @@ fn chunks(table: &[Atom<'_>], media: &[Range<u64>]) -> Option<u32> {
     let mut first = 1;
     while let Some(run) = runs.next() {
         let end = match runs.peek() {
-            Some(next) => u32_at(next, 0)? as usize,
+            Some(next) => u32_at(*next, 0)? as usize,
             None => limit,
         };
         let count = u32_at(run, 4)?;

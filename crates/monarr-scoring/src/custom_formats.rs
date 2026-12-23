@@ -269,14 +269,15 @@ fn compile_ci_regex_checked(pat: &str) -> Result<CiRegex, String> {
                 .backtrack_limit(MAX_FANCY_REGEX_BACKTRACK_LIMIT)
                 .delegate_size_limit(MAX_REGEX_COMPILED_SIZE_BYTES)
                 .build()
-                .or_else(|_| {
+                .ok()
+                .or_else(|| {
                     fancy_regex::RegexBuilder::new(pat)
                         .backtrack_limit(MAX_FANCY_REGEX_BACKTRACK_LIMIT)
                         .delegate_size_limit(MAX_REGEX_COMPILED_SIZE_BYTES)
                         .build()
+                        .ok()
                 })
                 .map(|r| CiRegex::Fancy(std::sync::Arc::new(r)))
-                .ok()
         });
     if let Ok(mut guard) = REGEX_CACHE.lock() {
         guard.insert(pat.to_string(), compiled.clone());
@@ -648,10 +649,8 @@ fn validate_specification(spec: &CustomFormatSpecification) -> Result<(), String
                 ));
             }
         }
-        CustomFormatSpecKind::Year { min, max } => {
-            if min > max {
-                return Err(format!("year specification min ({min}) > max ({max})"));
-            }
+        CustomFormatSpecKind::Year { min, max } if min > max => {
+            return Err(format!("year specification min ({min}) > max ({max})"));
         }
         _ => {}
     }

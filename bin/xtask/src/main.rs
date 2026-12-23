@@ -78,8 +78,16 @@ enum Task {
 fn digest(path: &Path) -> Result<String> {
     ensure!(path.metadata()?.is_file(), "expected a regular file");
     let mut hash = Sha256::new();
-    io::copy(&mut File::open(path)?, &mut hash)?;
-    Ok(format!("{:x}", hash.finalize()))
+    let mut reader = File::open(path)?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = io::Read::read(&mut reader, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(hex::encode(hash.finalize()))
 }
 
 // Compare every produced field, requiring the same number and order of streams.
@@ -151,7 +159,7 @@ async fn measure(path: &Path, reference: &Path, runs: u8) -> Result<Value> {
             &mut fields,
             &mut mismatches,
         );
-        let projection = format!("{:x}", Sha256::digest(serde_json::to_vec(&native)?));
+        let projection = hex::encode(Sha256::digest(serde_json::to_vec(&native)?));
         result = json!({"fixture_sha256":hash,"projection_sha256":projection,"coverage":coverage,
             "fields":fields,"mismatches":mismatches});
         if let Some(last) = previous.replace(result.clone()) {

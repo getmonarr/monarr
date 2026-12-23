@@ -9,7 +9,7 @@ struct Pose {
 }
 
 fn wrap(lon: f64) -> f64 {
-    (lon + 180.).rem_euclid(360.) - 180.
+    super::geo::cycle(lon + 180., 360.) - 180.
 }
 
 struct Flight {

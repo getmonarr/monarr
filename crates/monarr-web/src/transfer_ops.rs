@@ -1272,10 +1272,8 @@ pub(crate) fn strip_qbit_sensitive_fields(value: &mut Value) {
                     walk(item);
                 }
             }
-            Value::String(s) => {
-                if s.contains("qbt_") {
-                    *s = scrub_qbit_api_key_tokens(s);
-                }
+            Value::String(s) if s.contains("qbt_") => {
+                *s = scrub_qbit_api_key_tokens(s);
             }
             _ => {}
         }

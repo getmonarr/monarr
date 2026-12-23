@@ -1958,11 +1958,6 @@ async fn spawn_mock_worker_socket(
 #[ignore = "requires local par2, MONARR_TEST_WORKER_BIN, and platform process isolation"]
 async fn par2_operational_faults_hold_without_exhaustion_or_replacement() -> Result<()> {
     let worker_bin = require_native_par2_tools();
-    assert!(
-        cfg!(unix),
-        "worker_dir operational fault harness requires Unix"
-    );
-
     enum FaultCase {
         NntpAuth481,
         NntpAuth502,

@@ -93,7 +93,7 @@ pub async fn collect_with_now(
     let mut entries: Vec<_> = new_series.series.into_values().collect();
     // Order ascending so persisted cursor (`last_id`) cleanly advances across cycles and resumes
     // fairly after errors/quota deferral without starving lower IDs.
-    entries.sort_by(|a, b| a.id.cmp(&b.id));
+    entries.sort_by_key(|a| a.id);
     if let Some(cursor_id) = saved_cursor {
         if let Some(pos) = entries.iter().position(|e| e.id >= cursor_id) {
             entries.rotate_left(pos);

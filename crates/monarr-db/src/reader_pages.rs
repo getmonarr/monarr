@@ -46,7 +46,7 @@ fn decode_lowercase_sha256(hex: &str) -> Result<[u8; 32]> {
         ));
     }
     let mut out = [0u8; 32];
-    for (i, chunk) in bytes.chunks_exact(2).enumerate() {
+    for (i, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
         let hi = decode_lower_nibble(chunk[0])?;
         let lo = decode_lower_nibble(chunk[1])?;
         out[i] = (hi << 4) | lo;

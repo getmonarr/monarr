@@ -554,9 +554,13 @@ mod tests {
         let stage_dir = root.0.join("staged-readarr");
         let (item, node) = sample_item_and_node(&stage_dir);
 
-        stage_catalog_to_dir(&[item.clone()], &[node.clone()], &stage_dir)
-            .await
-            .expect("fresh stage directory should succeed");
+        stage_catalog_to_dir(
+            std::slice::from_ref(&item),
+            std::slice::from_ref(&node),
+            &stage_dir,
+        )
+        .await
+        .expect("fresh stage directory should succeed");
 
         let db_path = stage_dir.join(STAGED_DB_FILE);
         assert!(db_path.is_file());

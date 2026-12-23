@@ -123,7 +123,7 @@ fn ts_sync_locks_onto_0x47_stride_and_extracts_pat_pmt() {
     for c in &chunks {
         assert_eq!(c.len() % TS_PACKET_SIZE, 0);
         assert_eq!(c[0], TS_SYNC_BYTE);
-        for pkt in c.chunks_exact(TS_PACKET_SIZE) {
+        for pkt in c.as_chunks::<TS_PACKET_SIZE>().0 {
             assert_eq!(pkt[0], TS_SYNC_BYTE);
         }
     }
@@ -510,7 +510,7 @@ async fn proxy_fanout_semaphore_slow_client_eviction_and_stall_failover() {
         {
             assert_eq!(chunk.len() % TS_PACKET_SIZE, 0);
             assert_eq!(chunk[0], TS_SYNC_BYTE);
-            for pkt in chunk.chunks_exact(TS_PACKET_SIZE) {
+            for pkt in chunk.as_chunks::<TS_PACKET_SIZE>().0 {
                 let pid = (((pkt[1] & 0x1F) as u16) << 8) | (pkt[2] as u16);
                 if pid == 0x0100 {
                     if pkt[4] == 0x11 {
@@ -3375,7 +3375,7 @@ async fn real_ffmpeg_dvr_capture_remux_and_recovery() {
         "{}",
         String::from_utf8_lossy(&ts.stderr)
     );
-    assert!(ts.stdout.len() > TS_PACKET_SIZE && ts.stdout.len() % TS_PACKET_SIZE == 0);
+    assert!(ts.stdout.len() > TS_PACKET_SIZE && ts.stdout.len().is_multiple_of(TS_PACKET_SIZE));
     dvr_capture_and_recovery(Some(ts.stdout)).await;
 }
 

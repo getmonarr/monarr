@@ -3905,7 +3905,15 @@ async fn blocking_storage<T: Send + 'static>(
 fn sha256_file(path: &Path) -> Result<Vec<u8>> {
     let mut f = std::fs::File::open(path).map_err(|e| MonarrError::Storage(e.to_string()))?;
     let mut hasher = Sha256::new();
-    std::io::copy(&mut f, &mut hasher).map_err(|e| MonarrError::Storage(e.to_string()))?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut f, &mut buf)
+            .map_err(|e| MonarrError::Storage(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
     Ok(hasher.finalize().to_vec())
 }
 
@@ -6499,7 +6507,9 @@ mod tests {
             actual.len() - 44
         );
         assert!(actual[44..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .any(|c| i16::from_le_bytes([c[0], c[1]]) != 0));
 
         if let Ok(out) = std::process::Command::new("ffprobe")

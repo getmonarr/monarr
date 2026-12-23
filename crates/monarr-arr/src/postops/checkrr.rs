@@ -2150,10 +2150,8 @@ fn parse_ffmpeg_progress_text(text: &str) -> FfmpegDecodeProgress {
                         progress.out_time_secs = Some(secs);
                     }
                 }
-                "progress" => {
-                    if val == "end" {
-                        progress.ended = true;
-                    }
+                "progress" if val == "end" => {
+                    progress.ended = true;
                 }
                 _ => {}
             }

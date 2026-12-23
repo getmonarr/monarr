@@ -1078,7 +1078,7 @@ mod tests {
         announce: Option<&str>,
     ) -> (String, Vec<u8>) {
         use monarr_metainfo::bencode::BencodeValue;
-        use sha1::Sha1;
+        use sha1::{Digest as _, Sha1};
         use std::collections::BTreeMap;
 
         let piece_hash = Sha1::digest(payload).to_vec();
@@ -1142,7 +1142,7 @@ mod tests {
 
     fn build_hybrid_torrent(name: &str, payload: &[u8]) -> (String, String, Vec<u8>) {
         use monarr_metainfo::bencode::BencodeValue;
-        use sha1::Sha1;
+        use sha1::{Digest as _, Sha1};
         use std::collections::BTreeMap;
 
         let piece_hash = Sha1::digest(payload).to_vec();
@@ -1917,7 +1917,7 @@ mod tests {
         tiers: &[&[&str]],
     ) -> (String, Vec<u8>) {
         use monarr_metainfo::bencode::BencodeValue;
-        use sha1::Sha1;
+        use sha1::{Digest as _, Sha1};
         use std::collections::BTreeMap;
 
         const PIECE_LEN: usize = 16_384;

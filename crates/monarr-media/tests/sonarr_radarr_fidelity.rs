@@ -3219,7 +3219,8 @@ async fn same_quality_format_upgrade_reopens_without_counting_base_rank() {
         let db = Database::open(&db_path).unwrap();
         let events = EventBus::default();
         let indexers =
-            IndexerHub::from_configs(&[idx_cfg.clone()], db.clone(), events.clone()).unwrap();
+            IndexerHub::from_configs(std::slice::from_ref(&idx_cfg), db.clone(), events.clone())
+                .unwrap();
         let mgr = MediaManager::new(
             MediaConfig {
                 tv_root: tv_root.clone(),

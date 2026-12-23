@@ -164,6 +164,8 @@ mod tests {
         let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
         let leaf = identity(&key, 1);
         let reissued = identity(&key, 2);
+        // Workspace pins ring to avoid aws-lc-rs C/assembly toolchain in static musl builds.
+        #[allow(deprecated)]
         let server = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))

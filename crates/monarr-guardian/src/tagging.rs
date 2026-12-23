@@ -614,7 +614,7 @@ impl TransferAutomation {
                 .await
                 .is_ok()
                 {
-                    for (i, item) in indices.into_iter().zip(subset.into_iter()) {
+                    for (i, item) in indices.into_iter().zip(subset) {
                         transfers[i] = item;
                     }
                 }

@@ -25,13 +25,10 @@ pub fn next_policy_review_id() -> String {
         let now_ns = Utc::now().timestamp_nanos_opt().unwrap_or_default();
         let pid = std::process::id();
         let ptr = &REVIEW_SEQ as *const AtomicU64 as usize;
-        format!("{:x}", Sha256::digest(format!("{now_ns}:{pid}:{ptr}")))
+        hex::encode(Sha256::digest(format!("{now_ns}:{pid}:{ptr}")))
     });
     let seq = REVIEW_SEQ.fetch_add(1, Ordering::SeqCst);
-    format!(
-        "{:x}",
-        Sha256::digest(format!("{}:{seq}", REVIEW_SEED.as_str()))
-    )
+    hex::encode(Sha256::digest(format!("{}:{seq}", REVIEW_SEED.as_str())))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -95,7 +92,7 @@ impl CanonicalPolicySnapshot {
             &self.score_set,
         ))
         .map_err(db_error)?;
-        self.content_digest = format!("{:x}", Sha256::digest(canonical_bytes));
+        self.content_digest = hex::encode(Sha256::digest(canonical_bytes));
         let preview_bytes = serde_json::to_vec(&(
             "local-preview-v1",
             &self.source_key,
@@ -103,7 +100,7 @@ impl CanonicalPolicySnapshot {
             &self.content_digest,
         ))
         .map_err(db_error)?;
-        self.local_preview_revision = format!("{:x}", Sha256::digest(preview_bytes));
+        self.local_preview_revision = hex::encode(Sha256::digest(preview_bytes));
         Ok(())
     }
 }
@@ -132,7 +129,10 @@ fn store(conn: &Connection, key: &str, value: &str) -> Result<()> {
 fn config_hash(row: &PolicySyncConfigRow) -> Result<String> {
     let mut canonical = serde_json::to_value(row).map_err(db_error)?;
     canonical.as_object_mut().unwrap().remove("updated_at");
-    Ok(format!(r#""{:x}""#, Sha256::digest(canonical.to_string())))
+    Ok(format!(
+        r#""{}""#,
+        hex::encode(Sha256::digest(canonical.to_string()))
+    ))
 }
 
 /// Preserve explicit edits made outside the importer. A preview never seeds
@@ -343,7 +343,7 @@ pub(super) fn snapshot(conn: &Connection, kind: MediaKind) -> Result<String> {
             h.update(enc);
         }
     }
-    Ok(format!(r#""{:x}""#, h.finalize()))
+    Ok(format!(r#""{}""#, hex::encode(h.finalize())))
 }
 
 pub fn policy_revision_for_kind_conn(
@@ -860,7 +860,7 @@ pub async fn rollback_policy_revision(
 fn profile_hash(conn: &Connection, id: &str) -> Result<Option<String>> {
     conn.query_row("SELECT json_array(profile_json,managed_by,kind,name,score_set,trash_id) FROM quality_profiles WHERE id=?1",
         [id],|r| r.get::<_,String>(0)).optional().map_err(db_error)
-        .map(|row| row.map(|v| format!(r#""{:x}""#,Sha256::digest(v))))
+        .map(|row| row.map(|v| format!(r#""{}""#, hex::encode(Sha256::digest(v)))))
 }
 
 #[derive(Debug, Clone)]
@@ -1089,14 +1089,14 @@ mod tests {
 
         // Identical import in preview adopts nothing yet; live import adopts cfg_a cleanly.
         let identical_preview =
-            import_policy_configs_conn(&mut conn, &[cfg_a.clone()], true).unwrap();
+            import_policy_configs_conn(&mut conn, std::slice::from_ref(&cfg_a), true).unwrap();
         assert!(identical_preview.is_empty());
         assert!(load(&conn, "policy.yaml.v1.recyclarr:movie:a")
             .unwrap()
             .is_none());
 
         let identical_live =
-            import_policy_configs_conn(&mut conn, &[cfg_a.clone()], false).unwrap();
+            import_policy_configs_conn(&mut conn, std::slice::from_ref(&cfg_a), false).unwrap();
         assert!(identical_live.is_empty());
         assert!(load(&conn, "policy.yaml.v1.recyclarr:movie:a")
             .unwrap()

@@ -207,7 +207,7 @@ fn fingerprint(record: &Value) -> Result<String> {
         encoded
     }
     ensure!(record.is_object(), "invalid capability");
-    Ok(format!("{:x}", Sha256::digest(encode(record))))
+    Ok(hex::encode(Sha256::digest(encode(record))))
 }
 
 #[derive(Default)]
@@ -436,7 +436,7 @@ impl Inventory {
                 test_functions(&syn::parse_file(&src)?.items, &mut names);
                 files.insert(
                     source.to_owned(),
-                    (names, format!("{:x}", Sha256::digest(src.as_bytes()))),
+                    (names, hex::encode(Sha256::digest(src.as_bytes()))),
                 );
             }
             let (names, hash) = &files[source];
@@ -667,7 +667,15 @@ fn candidate(root: &Path) -> Result<Value> {
         hash.update(name.as_bytes());
         hash.update([0]);
         let mut contents = Sha256::new();
-        std::io::copy(&mut fs::File::open(path)?, &mut contents)?;
+        let mut reader = fs::File::open(path)?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = std::io::Read::read(&mut reader, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            contents.update(&buf[..n]);
+        }
         hash.update(contents.finalize());
     }
     let manifest_data =
@@ -702,7 +710,7 @@ fn candidate(root: &Path) -> Result<Value> {
     args.extend(manifest);
     Ok(json!({"base":run("git",&["rev-parse","HEAD"])?.trim(),
         "dirty":!run("git",&args)?.is_empty(),"rustc":run("rustc",&["-vV"])?.lines().collect::<Vec<_>>(),
-        "source_sha256":format!("{:x}",hash.finalize()),"lock_sha256":digest(&root.join("Cargo.lock"))?,
+        "source_sha256":hex::encode(hash.finalize()),"lock_sha256":digest(&root.join("Cargo.lock"))?,
         "declared_features":closures}))
 }
 

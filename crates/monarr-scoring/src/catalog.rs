@@ -297,7 +297,7 @@ fn compute_target_revision(
         ancestor_identities,
     );
     let bytes = serde_json::to_vec(&payload).expect("catalog target identity is JSON-serializable");
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 fn meta_str<'a>(
@@ -2034,7 +2034,7 @@ mod tests {
         );
         let ok_book = assess(
             &book,
-            &[book_ed.clone()],
+            std::slice::from_ref(&book_ed),
             &["ed-1".to_string()],
             "Brandon.Sanderson.-.The.Way.of.Kings.EPUB-GRP",
         )
@@ -2117,7 +2117,7 @@ mod tests {
         );
         let missing_book_ed = assess(
             &book,
-            &[deluxe_ed.clone()],
+            std::slice::from_ref(&deluxe_ed),
             &["ed-deluxe".to_string()],
             "Brandon.Sanderson.-.The.Way.of.Kings.EPUB-GRP",
         )
@@ -2158,7 +2158,7 @@ mod tests {
         );
         let ok_comic = assess(
             &comic,
-            &[issue_1.clone()],
+            std::slice::from_ref(&issue_1),
             &["iss-1".to_string()],
             "Saga.001.2012.Digital.CBZ-EMPIRE",
         )
@@ -2275,10 +2275,10 @@ mod tests {
         );
 
         // Empty coverage rejected
-        assert!(assess(&item, &[ed.clone()], &[], "Dune.EPUB").is_err());
+        assert!(assess(&item, std::slice::from_ref(&ed), &[], "Dune.EPUB").is_err());
         assert!(assess(
             &item,
-            &[ed.clone()],
+            std::slice::from_ref(&ed),
             &["ed-1".to_string(), "ed-2".to_string()],
             "Dune.EPUB"
         )
@@ -2331,7 +2331,7 @@ mod tests {
 
         let ok_m4b_aac = assess(
             &ab_m4b,
-            &[ab_ed.clone()],
+            std::slice::from_ref(&ab_ed),
             &ids,
             "Golden Hour Daybreak AAC M4B",
         )
@@ -2342,7 +2342,7 @@ mod tests {
 
         let ok_default = assess(
             &ab_default,
-            &[ab_ed.clone()],
+            std::slice::from_ref(&ab_ed),
             &ids,
             "Golden Hour Daybreak AAC M4B",
         )
@@ -2354,7 +2354,7 @@ mod tests {
         // Incompatible MP3-only audiobook profile still rejects M4B+AAC.
         let wrong_prof = assess(
             &ab_mp3,
-            &[ab_ed.clone()],
+            std::slice::from_ref(&ab_ed),
             &ids,
             "Golden Hour Daybreak AAC M4B",
         )
@@ -2370,7 +2370,7 @@ mod tests {
             "Golden Hour Daybreak M4B M4A",
             "Golden Hour Daybreak M4B EPUB",
         ] {
-            let rejected = assess(&ab_m4b, &[ab_ed.clone()], &ids, title).unwrap();
+            let rejected = assess(&ab_m4b, std::slice::from_ref(&ab_ed), &ids, title).unwrap();
             assert!(!rejected.format_allowed, "expected rejection for '{title}'");
         }
 

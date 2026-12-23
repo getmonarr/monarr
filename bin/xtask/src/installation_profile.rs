@@ -1216,7 +1216,7 @@ pub fn check_manifest(manifest: &Value, inventory: &Value) -> Result<Value> {
                 hasher.update(hash.as_bytes());
                 hasher.update(b"\n");
             }
-            let computed = format!("{:x}", hasher.finalize());
+            let computed = hex::encode(hasher.finalize());
             ui_bundle_mismatch = computed.as_str() != ui_bundle_sha256;
         }
     }
@@ -1608,7 +1608,7 @@ mod tests {
         let asset_z = "2".repeat(64);
         let mut hasher = Sha256::new();
         hasher.update(format!("a.wasm:{asset_a}\nz.js:{asset_z}\n").as_bytes());
-        let bundle_sha = format!("{:x}", hasher.finalize());
+        let bundle_sha = hex::encode(hasher.finalize());
         json!({
             "schema": "monarr.installation.v1",
             "redacted": true,
@@ -1864,7 +1864,7 @@ mod tests {
         let asset_z = "2".repeat(64);
         let mut hasher = Sha256::new();
         hasher.update(format!("a.wasm:{asset_a}\nz.js:{asset_z}\n").as_bytes());
-        let expected_bundle = format!("{:x}", hasher.finalize());
+        let expected_bundle = hex::encode(hasher.finalize());
 
         let mut consistent = sample_manifest();
         consistent["ui"]["assets"] = json!({

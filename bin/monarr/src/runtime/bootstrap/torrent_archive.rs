@@ -938,7 +938,7 @@ mod tests {
             &src,
             Some(&scratch),
             &[src.clone(), scratch.clone()],
-            &[media.clone()],
+            std::slice::from_ref(&media),
             &staging,
             &usenet_cfg,
         )
@@ -949,7 +949,7 @@ mod tests {
             &src_child,
             Some(&scratch),
             &[src.clone(), scratch.clone()],
-            &[media.clone()],
+            std::slice::from_ref(&media),
             &staging,
             &usenet_cfg,
         )
@@ -959,8 +959,8 @@ mod tests {
         assert!(resolve_and_validate_roots(
             &src,
             Some(&scratch),
-            &[scratch.clone()],
-            &[media.clone()],
+            std::slice::from_ref(&scratch),
+            std::slice::from_ref(&media),
             &staging,
             &usenet_cfg,
         )
@@ -971,7 +971,7 @@ mod tests {
             &src,
             Some(&scratch),
             &[root.join("other")],
-            &[media.clone()],
+            std::slice::from_ref(&media),
             &staging,
             &usenet_cfg,
         )
@@ -982,7 +982,7 @@ mod tests {
             &src,
             Some(&scratch),
             &[src.clone(), scratch.clone()],
-            &[scratch.clone()],
+            std::slice::from_ref(&scratch),
             &staging,
             &usenet_cfg,
         )
@@ -1039,7 +1039,7 @@ mod tests {
             &media,
             Some(&scratch),
             &[media.clone(), scratch.clone()],
-            &[media.clone()],
+            std::slice::from_ref(&media),
             &staging,
             &usenet_cfg,
         )
@@ -1050,7 +1050,7 @@ mod tests {
             &staging,
             Some(&scratch),
             &[staging.clone(), scratch.clone()],
-            &[media.clone()],
+            std::slice::from_ref(&media),
             &staging,
             &usenet_cfg,
         )
@@ -1061,7 +1061,7 @@ mod tests {
             &worker,
             Some(&scratch),
             &[worker.clone(), scratch.clone()],
-            &[media.clone()],
+            std::slice::from_ref(&media),
             &staging,
             &usenet_cfg,
         )
@@ -1072,7 +1072,7 @@ mod tests {
             &usenet_dl,
             Some(&scratch),
             &[usenet_dl.clone(), scratch.clone()],
-            &[media.clone()],
+            std::slice::from_ref(&media),
             &staging,
             &usenet_cfg,
         )
@@ -1083,7 +1083,7 @@ mod tests {
             &nested_in_scratch,
             Some(&scratch),
             &[nested_in_scratch.clone(), scratch.clone()],
-            &[media.clone()],
+            std::slice::from_ref(&media),
             &staging,
             &usenet_cfg,
         )

@@ -346,9 +346,12 @@ fn resolve_catalog_coverage_target_node_ids_rejects_unmonitored_parent_and_empty
     );
     let mon_track = make_node("track-2", &item.id, None, CatalogNodeKind::Track, true, 2);
 
-    assert!(
-        resolve_catalog_coverage_target_node_ids(&item, &[mon_track.clone()], Some("")).is_err()
-    );
+    assert!(resolve_catalog_coverage_target_node_ids(
+        &item,
+        std::slice::from_ref(&mon_track),
+        Some("")
+    )
+    .is_err());
     assert!(resolve_catalog_coverage_target_node_ids(&item, &[], None).is_err());
     assert!(resolve_catalog_coverage_target_node_ids(
         &item,

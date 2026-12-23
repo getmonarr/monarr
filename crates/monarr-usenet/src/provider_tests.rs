@@ -1099,6 +1099,8 @@ fn loopback_tls(leaf: TlsLeaf) -> (tokio_rustls::TlsAcceptor, tokio_rustls::TlsC
         b"\x03\x41\0",
         key.sign(&tbs).as_ref(),
     ]));
+    // Workspace pins ring to avoid aws-lc-rs C/assembly toolchain in static musl builds.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let server = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
@@ -1623,6 +1625,8 @@ mod tls_chain_fixture {
             _ => vec![leaf_cert, inter_cert],
         };
 
+        // Workspace pins ring to avoid aws-lc-rs C/assembly toolchain in static musl builds.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let server_cfg = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()

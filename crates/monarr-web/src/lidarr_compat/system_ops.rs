@@ -2203,7 +2203,7 @@ pub(super) async fn log_files_list(State(st): State<WebAppState>, uri: OriginalU
             entries.push((mtime, name));
         }
     }
-    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     let out: Vec<Value> = entries
         .into_iter()
         .enumerate()

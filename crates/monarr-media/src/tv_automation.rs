@@ -1639,7 +1639,7 @@ impl MediaManager {
             item,
             &nodes,
             None,
-            &[synthetic.clone()],
+            std::slice::from_ref(&synthetic),
             &profile,
             &custom_formats,
             &delay_profile,
@@ -2711,7 +2711,7 @@ impl MediaManager {
         let mut seen_seasons: HashSet<i32> = HashSet::new();
 
         for ((s_num, e_num, ep, ep_type, tvmaze_ep_id), resolved) in
-            normalized.into_iter().zip(resolutions.into_iter())
+            normalized.into_iter().zip(resolutions)
         {
             // Provider orders can disagree for the same season. Apply this only
             // after batch validation so a conflicting provider ID still fails.
@@ -3192,7 +3192,7 @@ impl MediaManager {
         type TvdbJwtCache = Mutex<HashMap<(String, String), (String, DateTime<Utc>)>>;
         static TVDB_JWT_CACHE: OnceLock<TvdbJwtCache> = OnceLock::new();
         let login_url = "https://api4.thetvdb.com/v4/login";
-        let key_hash = format!("{:x}", Sha256::digest(api_key.as_bytes()));
+        let key_hash = hex::encode(Sha256::digest(api_key.as_bytes()));
         let cache_key = (key_hash, login_url.to_string());
         let cache = TVDB_JWT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         if !force_refresh {
@@ -5708,7 +5708,7 @@ impl MediaManager {
             &item,
             &nodes,
             None,
-            &[cand.clone()],
+            std::slice::from_ref(&cand),
             &profile,
             &custom_formats,
             &delay_profile,
@@ -7276,7 +7276,7 @@ pub struct BulkCatalogDeletePreview {
 fn catalog_review_digest(value: &impl Serialize) -> Result<String> {
     use sha2::{Digest, Sha256};
     let bytes = serde_json::to_vec(value).map_err(|e| MonarrError::Internal(e.to_string()))?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
+    Ok(hex::encode(Sha256::digest(bytes)))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -10416,7 +10416,7 @@ impl MediaManager {
         let mut sidecar_paths = BTreeMap::new();
         let mut identities = Vec::new();
 
-        for (mf, inspection) in files.into_iter().zip(inspections.into_iter()) {
+        for (mf, inspection) in files.into_iter().zip(inspections) {
             total_bytes = total_bytes.saturating_add(mf.size_bytes);
             let hnr_locked = guard.hnr_locked(&mf);
             match inspection {
@@ -10644,7 +10644,7 @@ impl MediaManager {
         let mut deleted_file_paths = Vec::new();
 
         if opts.delete_files && !files.is_empty() {
-            for (mf, nlink) in files.iter().zip(nlinks.into_iter()) {
+            for (mf, nlink) in files.iter().zip(nlinks) {
                 let verdict = guard.verdict(mf, nlink);
                 if !verdict.safe_to_delete_file {
                     files_skipped_protected += 1;

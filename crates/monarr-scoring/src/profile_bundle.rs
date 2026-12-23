@@ -18,10 +18,9 @@ pub struct BundleProfile {
 }
 
 fn digest(value: &impl Serialize) -> Result<String> {
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(value).map_err(db_error)?)
-    ))
+    Ok(hex::encode(Sha256::digest(
+        serde_json::to_vec(value).map_err(db_error)?,
+    )))
 }
 
 fn resolve(

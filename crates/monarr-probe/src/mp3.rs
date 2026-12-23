@@ -31,7 +31,7 @@ fn text(frame: &[u8], version: u8) -> Option<String> {
                 (2, bytes) if version == 4 => (false, bytes),
                 _ => return None,
             };
-            let words = data.chunks_exact(2).map(|pair| {
+            let words = data.as_chunks::<2>().0.iter().map(|pair| {
                 let b = [pair[0], pair[1]];
                 if little {
                     u16::from_le_bytes(b)

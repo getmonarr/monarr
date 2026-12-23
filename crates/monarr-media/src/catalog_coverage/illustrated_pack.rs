@@ -50,7 +50,7 @@ async fn bounded_file_sha256(path: &Path, expected_len: u64) -> Result<String> {
         ));
     }
 
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -836,7 +836,7 @@ mod tests {
 
     fn sha256_hex(data: &[u8]) -> String {
         use sha2::Digest;
-        format!("{:x}", sha2::Sha256::digest(data))
+        hex::encode(sha2::Sha256::digest(data))
     }
 
     fn make_test_mgr(db: &Database) -> Result<MediaManager> {

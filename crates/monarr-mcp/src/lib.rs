@@ -4,7 +4,6 @@ use monarr_core::config::McpConfig;
 use monarr_core::{Module, ModuleId, MonarrError, Result};
 use monarr_db::Database;
 use monarr_kernel::{ControlPlane, McpHttpBridge};
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -225,7 +224,7 @@ fn map_monarr_err_to_jsonrpc(e: MonarrError) -> (i64, String, Option<Value>) {
 impl McpServer {
     fn new_session_principal() -> String {
         let mut bytes = [0u8; 8];
-        rand::thread_rng().fill_bytes(&mut bytes);
+        rand::fill(&mut bytes);
         format!("mcp:{:016x}", u64::from_le_bytes(bytes))
     }
 
@@ -1184,7 +1183,7 @@ impl McpServer {
         }
 
         let mut raw = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut raw);
+        rand::fill(&mut raw);
         let token = hex::encode(raw);
         guard.insert(
             token.clone(),
@@ -5966,7 +5965,7 @@ mod tests {
         impl TempTestDir {
             fn new() -> Self {
                 let mut r = [0u8; 8];
-                rand::thread_rng().fill_bytes(&mut r);
+                rand::fill(&mut r);
                 let dir = std::env::temp_dir().join(format!(
                     "monarr_mcp_policy_test_{}_{}",
                     std::process::id(),
@@ -6883,7 +6882,7 @@ mod tests {
         impl TempTestDir {
             fn new() -> Self {
                 let mut r = [0u8; 8];
-                rand::thread_rng().fill_bytes(&mut r);
+                rand::fill(&mut r);
                 let dir = std::env::temp_dir().join(format!(
                     "monarr_mcp_policy_sec_{}_{}",
                     std::process::id(),
@@ -9293,7 +9292,7 @@ mod tests {
         impl TempRoot {
             fn new() -> Self {
                 let mut r = [0u8; 8];
-                rand::thread_rng().fill_bytes(&mut r);
+                rand::fill(&mut r);
                 let dir = std::env::temp_dir().join(format!(
                     "monarr_mcp_p004_{}_{}",
                     std::process::id(),

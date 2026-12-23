@@ -133,6 +133,21 @@ fn camera_uses_shortest_flight_and_settles_after_drag() {
 }
 
 #[test]
+fn cycle_matches_the_standard_remainder() {
+    use super::geo::cycle;
+    for lon in -1440..=1440 {
+        // Quarter degrees reach every wrap boundary exactly.
+        let lon = f64::from(lon) / 4. + 180.;
+        assert_eq!(cycle(lon, 360.), lon.rem_euclid(360.), "{lon}");
+    }
+    for ms in [-86_400_001.0, -1.0, 0.0, 1.7e12, 1_797_970_843_123.0] {
+        near(cycle(ms / 1000., 86_400.), (ms / 1000.).rem_euclid(86_400.));
+        let days = ms / 86_400_000.;
+        near(cycle(days, 365.2422), days.rem_euclid(365.2422));
+    }
+}
+
+#[test]
 fn geo_tables_math_and_satellites_match_globe_contracts() {
     use super::geo::{
         arc_height, equal_earth, geo_tables, is_starlink_network, log_score,

@@ -896,7 +896,8 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
-        db.upsert_catalog_nodes_batch(&[ep1.clone()]).await?;
+        db.upsert_catalog_nodes_batch(std::slice::from_ref(&ep1))
+            .await?;
 
         let binding = TransferBinding {
             id: "hostile-archive-job".into(),

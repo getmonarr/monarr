@@ -275,7 +275,18 @@ struct Receipt {
 fn digest(mut file: &File, size: u64) -> Result<Vec<u8>> {
     file.rewind()?;
     let mut hash = Sha256::new();
-    if std::io::copy(&mut file.take(size.saturating_add(1)), &mut hash)? != size {
+    let mut reader = file.take(size.saturating_add(1));
+    let mut copied = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        copied = copied.saturating_add(n as u64);
+    }
+    if copied != size {
         return Err(held());
     }
     Ok(hash.finalize().to_vec())

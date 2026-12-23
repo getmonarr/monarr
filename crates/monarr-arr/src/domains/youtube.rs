@@ -45,7 +45,6 @@ use monarr_kernel::{
     MemoryPressureLevel, MemoryPressureMonitor, SharedAdmissionController,
 };
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-use rand::RngCore;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -7662,7 +7661,7 @@ async fn probe_one_binary(bin: &str, flag: &str) -> BinaryStatus {
 
 fn random_b64url(len: usize) -> String {
     let mut buf = vec![0u8; len];
-    rand::thread_rng().fill_bytes(&mut buf);
+    rand::fill(&mut buf);
     URL_SAFE_NO_PAD.encode(buf)
 }
 
@@ -17156,7 +17155,9 @@ echo 'MONARR_META|{"title":"Missing Sub","id":"vidMissSub1","duration":60.0}'
             created_at: now,
             updated_at: now,
         };
-        db.upsert_catalog_nodes_batch(&[ep1.clone()]).await.unwrap();
+        db.upsert_catalog_nodes_batch(std::slice::from_ref(&ep1))
+            .await
+            .unwrap();
 
         let mut spec = presets::ResolvedDownloadSpec::resolve(&cfg, &[], None);
         spec.write_sidecar_subtitles = true;
@@ -17264,7 +17265,9 @@ echo 'MONARR_META|{"title":"Missing Sub","id":"vidMissSub1","duration":60.0}'
             created_at: now,
             updated_at: now,
         };
-        db.upsert_catalog_nodes_batch(&[ep1.clone()]).await.unwrap();
+        db.upsert_catalog_nodes_batch(std::slice::from_ref(&ep1))
+            .await
+            .unwrap();
 
         let season_dir = show_root.join("Season 01");
         std::fs::create_dir_all(&season_dir).unwrap();
@@ -17437,7 +17440,9 @@ echo 'MONARR_META|{"title":"Foreign Video","id":"vidForCh001","duration":60.0,"u
             created_at: now,
             updated_at: now,
         };
-        db.upsert_catalog_nodes_batch(&[ep1.clone()]).await.unwrap();
+        db.upsert_catalog_nodes_batch(std::slice::from_ref(&ep1))
+            .await
+            .unwrap();
 
         let mut spec = presets::ResolvedDownloadSpec::resolve(&cfg, &[], None);
         spec.write_sidecar_subtitles = true;
@@ -17538,7 +17543,9 @@ echo 'MONARR_META|{"title":"Foreign Video","id":"vidForCh001","duration":60.0,"u
             created_at: now,
             updated_at: now,
         };
-        db.upsert_catalog_nodes_batch(&[ep1.clone()]).await.unwrap();
+        db.upsert_catalog_nodes_batch(std::slice::from_ref(&ep1))
+            .await
+            .unwrap();
 
         let mut spec = presets::ResolvedDownloadSpec::resolve(&cfg, &[], None);
         spec.write_sidecar_subtitles = false;
@@ -17614,7 +17621,9 @@ echo 'MONARR_META|{"title":"Foreign Video","id":"vidForCh001","duration":60.0,"u
             created_at: now,
             updated_at: now,
         };
-        db.upsert_catalog_nodes_batch(&[ep2.clone()]).await.unwrap();
+        db.upsert_catalog_nodes_batch(std::slice::from_ref(&ep2))
+            .await
+            .unwrap();
         let out2 = engine
             .finalize_wanted_download_with_spec(
                 item,
@@ -17685,7 +17694,9 @@ echo 'MONARR_META|{"title":"Foreign Video","id":"vidForCh001","duration":60.0,"u
             created_at: now,
             updated_at: now,
         };
-        db.upsert_catalog_nodes_batch(&[ep1.clone()]).await.unwrap();
+        db.upsert_catalog_nodes_batch(std::slice::from_ref(&ep1))
+            .await
+            .unwrap();
 
         let mut spec = presets::ResolvedDownloadSpec::resolve(&cfg, &[], None);
         spec.write_sidecar_subtitles = true;
@@ -17877,7 +17888,9 @@ echo 'MONARR_META|{"title":"Foreign Video","id":"vidForCh001","duration":60.0,"u
             created_at: now,
             updated_at: now,
         };
-        db.upsert_catalog_nodes_batch(&[ep1.clone()]).await.unwrap();
+        db.upsert_catalog_nodes_batch(std::slice::from_ref(&ep1))
+            .await
+            .unwrap();
 
         let mut spec = presets::ResolvedDownloadSpec::resolve(&cfg, &[], None);
         spec.write_sidecar_subtitles = false;

@@ -1,4 +1,4 @@
-use argon2::password_hash::{PasswordHash, PasswordHasher as _, PasswordVerifier as _, SaltString};
+use argon2::password_hash::{phc::PasswordHash, PasswordHasher as _, PasswordVerifier as _};
 use argon2::{Algorithm, Argon2, Params, Version};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -7,7 +7,7 @@ use monarr_db::rusqlite::{params, OptionalExtension, TransactionBehavior};
 use monarr_db::Database;
 use monarr_kernel::admission::{AdmissionKind, OperationLease, OperationResources};
 use monarr_kernel::{SharedAdmissionController, MIB};
-use rand::Rng;
+use rand::RngExt;
 use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -369,13 +369,11 @@ impl PasswordHasher for Argon2idPasswordHasher {
             let mut salt_bytes = [0u8; SALT_LEN];
             rng.fill(&mut salt_bytes)
                 .map_err(|_| MonarrError::Internal("CSPRNG failure generating salt".into()))?;
-            let salt = SaltString::encode_b64(&salt_bytes)
-                .map_err(|e| MonarrError::Internal(format!("argon2 salt encode: {e}")))?;
             let params = Params::new(mem_kib, iterations, parallelism, None)
                 .map_err(|e| MonarrError::Internal(format!("argon2 params: {e}")))?;
             let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
             argon2
-                .hash_password(&pw, &salt)
+                .hash_password_with_salt(&pw, &salt_bytes)
                 .map(|h| h.to_string())
                 .map_err(|e| MonarrError::Internal(format!("argon2 hash: {e}")))
         })
@@ -2499,9 +2497,9 @@ fn generate_session_token(rng: &SystemRandom) -> Result<SecretString> {
 
 fn generate_invite_code() -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     (0..8)
-        .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
+        .map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char)
         .collect()
 }
 
@@ -2772,6 +2770,21 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn passwords_stored_by_argon2_0_5_still_verify() {
+        let stored = "$argon2id$v=19$m=19456,t=2,p=1$bW9uYXJyLXRlc3Qtc2FsdA$M2j7Cx8B0qldBch3N0mE93yxbrbinuMgGiZPdi7kuN4";
+        let hasher = Argon2idPasswordHasher::default();
+        for (password, matches) in [
+            ("CorrectHorseBatteryStaple!", true),
+            ("wrong-password", false),
+        ] {
+            assert_eq!(
+                hasher.verify_password(password, stored).await.unwrap(),
+                matches
+            );
+        }
+    }
 
     #[tokio::test]
     async fn argon2id_hasher_hashes_and_verifies_argon2id_and_legacy_pbkdf2() {

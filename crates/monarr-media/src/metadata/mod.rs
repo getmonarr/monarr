@@ -26,7 +26,7 @@ use tmdb::{ArtworkCandidateInfo, MetadataLookupCandidate, TmdbClient};
 // paths into the image URL. The resolver only considers discovered sidecars.
 fn sidecar_selector(path: &str) -> String {
     use sha2::{Digest, Sha256};
-    format!("sidecar-{:x}", Sha256::digest(path.as_bytes()))
+    format!("sidecar-{}", hex::encode(Sha256::digest(path.as_bytes())))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -4606,7 +4606,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            item_media_dirs(&flat_movie, &files, &[movies_root.clone()]).is_empty(),
+            item_media_dirs(&flat_movie, &files, std::slice::from_ref(&movies_root)).is_empty(),
             "flat movie in shared root must not expose shared root or parent/grandparent"
         );
         let pin_err = mgr

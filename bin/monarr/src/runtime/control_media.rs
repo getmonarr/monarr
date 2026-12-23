@@ -1988,7 +1988,7 @@ impl MonarrRuntime {
             }
             all_errors.extend(report.diagnostics);
         }
-        all_candidates.sort_by(|a, b| b.breakdown.score_pct.cmp(&a.breakdown.score_pct));
+        all_candidates.sort_by_key(|a| std::cmp::Reverse(a.breakdown.score_pct));
         Ok(json!({
             "item_id": item.id,
             "media_file_id": mf.id,

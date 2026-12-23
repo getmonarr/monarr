@@ -3646,8 +3646,8 @@ mod tests {
             MediaKind::Music,
             &profile,
             &target,
-            &[flac_file.clone()],
-            &[flac_detail.clone()],
+            std::slice::from_ref(&flac_file),
+            std::slice::from_ref(&flac_detail),
             "mp3",
             0,
         );
@@ -3665,8 +3665,8 @@ mod tests {
             MediaKind::Music,
             &profile,
             &target,
-            &[mp3_file.clone()],
-            &[mp3_detail.clone()],
+            std::slice::from_ref(&mp3_file),
+            std::slice::from_ref(&mp3_detail),
             "flac",
             0,
         )
@@ -3760,8 +3760,8 @@ mod tests {
             MediaKind::Music,
             &profile,
             &target,
-            &[mp3_sentinel_file.clone()],
-            &[mp3_sentinel_detail.clone()],
+            std::slice::from_ref(&mp3_sentinel_file),
+            std::slice::from_ref(&mp3_sentinel_detail),
             "flac",
             0,
         )
@@ -3929,8 +3929,8 @@ mod tests {
             MediaKind::Music,
             &profile,
             &multi_disc_target,
-            &[flac_d1.clone()],
-            &[flac_detail_d1.clone()],
+            std::slice::from_ref(&flac_d1),
+            std::slice::from_ref(&flac_detail_d1),
             "flac",
             150,
         )

@@ -753,16 +753,22 @@ mod unit_tests {
             extra: Default::default(),
         };
 
-        let (gate, _decision, eval) =
-            evaluate_replay(&db, &item, &[ev_node.clone()], &[ev_node.id.clone()], &cand).await?;
+        let (gate, _decision, eval) = evaluate_replay(
+            &db,
+            &item,
+            std::slice::from_ref(&ev_node),
+            std::slice::from_ref(&ev_node.id),
+            &cand,
+        )
+        .await?;
 
         let mut bad_eval = eval.clone();
         bad_eval.policy_revision = Some("stale-rev".into());
         assert!(mgr
             .prepare_sports_replay_grab(
                 &item,
-                &[ev_node.clone()],
-                &[ev_node.id.clone()],
+                std::slice::from_ref(&ev_node),
+                std::slice::from_ref(&ev_node.id),
                 &cand,
                 &bad_eval,
             )
@@ -770,7 +776,13 @@ mod unit_tests {
             .is_err());
 
         let prepared = mgr
-            .prepare_sports_replay_grab(&item, &[ev_node.clone()], &[ev_node.id], &cand, &eval)
+            .prepare_sports_replay_grab(
+                &item,
+                std::slice::from_ref(&ev_node),
+                std::slice::from_ref(&ev_node.id),
+                &cand,
+                &eval,
+            )
             .await?;
         assert_eq!(prepared, gate);
         Ok(())

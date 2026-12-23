@@ -103,6 +103,8 @@ async fn via_proxy(
         }
         roots
     };
+    // Workspace pins ring to avoid aws-lc-rs C/assembly toolchain in static musl builds.
+    #[allow(deprecated)]
     let tls = Arc::new(
         rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),

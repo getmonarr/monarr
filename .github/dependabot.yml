@@ -12,6 +12,10 @@ updates:
         update-types:
           - "minor"
           - "patch"
+    ignore:
+      # uuid >= 1.19 requires rustc >= 1.89 (workspace MSRV is 1.88).
+      - dependency-name: "uuid"
+        versions: [">= 1.19"]
 
   - package-ecosystem: "cargo"
     directory: "/crates/monarr-ui"

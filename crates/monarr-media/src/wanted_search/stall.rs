@@ -95,7 +95,7 @@ fn fetch_key(source: &TransferBinding, c: &ReleaseCandidate) -> String {
     } else {
         h.update(c.id.as_bytes());
     }
-    format!("cleanuperr.fetch.v1.{:x}", h.finalize())
+    format!("cleanuperr.fetch.v1.{}", hex::encode(h.finalize()))
 }
 
 pub(super) async fn btn_snatched(

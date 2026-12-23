@@ -4511,11 +4511,7 @@ impl IndexerHub {
         } else {
             total_errors as f64 / total_queries as f64
         };
-        let avg_response_ms = if latency_count == 0 {
-            0
-        } else {
-            (latency_sum / latency_count) as u32
-        };
+        let avg_response_ms = latency_sum.checked_div(latency_count).unwrap_or(0) as u32;
 
         telemetry::TelemetrySummary {
             total_indexers,
@@ -5303,7 +5299,7 @@ impl IndexerClient for PolicyUnavailableProvider {
 }
 
 fn category_matches(a: u32, b: u32) -> bool {
-    a == b || ((a % 1000 == 0 || b % 1000 == 0) && a / 1000 == b / 1000)
+    a == b || ((a.is_multiple_of(1000) || b.is_multiple_of(1000)) && a / 1000 == b / 1000)
 }
 
 fn routed_query(
@@ -7268,7 +7264,8 @@ mod tests {
             seed_time_mins: Some(60),
             ..Default::default()
         };
-        let hub = IndexerHub::from_configs(&[cfg.clone()], db.clone(), events.clone()).unwrap();
+        let hub = IndexerHub::from_configs(std::slice::from_ref(&cfg), db.clone(), events.clone())
+            .unwrap();
         hub.set_torznab_proxy_enabled(true);
         let svc = hub.torznab_service();
 

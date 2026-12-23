@@ -8880,6 +8880,19 @@ mod tests {
         .await
         .unwrap();
 
+        // The same folder and title are not proof. Files stay with their
+        // current owner until a provider ID confirms it is the same series.
+        assert_eq!(mgr.consolidate_tv_series().await.unwrap(), 0);
+        let unmoved = db.get_media_file(&old_file.id).await.unwrap().unwrap();
+        assert_eq!(unmoved.catalog_item_id, old_file.catalog_item_id);
+        let mut found = db
+            .get_catalog_item(&old_file.catalog_item_id)
+            .await
+            .unwrap()
+            .unwrap();
+        found.external_id = Some("tvdb:371980".into());
+        db.upsert_catalog_item(&found).await.unwrap();
+
         let report = mgr
             .discover_and_catalog(DiscoverLibraryRequest::default())
             .await
@@ -11596,7 +11609,7 @@ mod tests {
                 &epub_src,
                 "Dune.EPUB-GRP",
                 None,
-                &[edition.id.clone()],
+                std::slice::from_ref(&edition.id),
             )
             .await
             .unwrap_err();
@@ -15637,9 +15650,9 @@ mod tests {
                 msg.push(0);
             }
             msg.extend_from_slice(&bit_len.to_be_bytes());
-            for chunk in msg.chunks_exact(64) {
+            for chunk in msg.as_chunks::<64>().0 {
                 let mut w = [0u32; 64];
-                for (i, word) in chunk.chunks_exact(4).enumerate() {
+                for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
                     w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
                 }
                 for i in 16..64 {

@@ -531,7 +531,7 @@ fn validate_isbn13(raw: &str) -> Option<String> {
             }
         })
         .sum();
-    if checksum % 10 == 0 {
+    if checksum.is_multiple_of(10) {
         Some(cleaned)
     } else {
         None

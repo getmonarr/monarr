@@ -4316,7 +4316,7 @@ mod tests {
             PathBuf::from("/home/adult/adult/movies"),
         ] {
             let err = storage
-                .scan_roots(&[blocked_under_home.clone()], false)
+                .scan_roots(std::slice::from_ref(&blocked_under_home), false)
                 .await
                 .unwrap_err();
             assert!(
@@ -5302,8 +5302,8 @@ mod tests {
             &good_dst,
             CrossSeedLinkType::HardlinkStrict,
             ImportRootPolicy {
-                allowed_source_roots: &[src_root.clone()],
-                allowed_dest_roots: &[dst_root.clone()],
+                allowed_source_roots: std::slice::from_ref(&src_root),
+                allowed_dest_roots: std::slice::from_ref(&dst_root),
                 sync_parent_dir: false,
             },
         )
@@ -5314,8 +5314,8 @@ mod tests {
             &sym_dir.join("nested/escape.mkv"),
             CrossSeedLinkType::HardlinkStrict,
             ImportRootPolicy {
-                allowed_source_roots: &[src_root.clone()],
-                allowed_dest_roots: &[dst_root.clone()],
+                allowed_source_roots: std::slice::from_ref(&src_root),
+                allowed_dest_roots: std::slice::from_ref(&dst_root),
                 sync_parent_dir: false,
             },
         )
@@ -5325,8 +5325,8 @@ mod tests {
             &outside.join("escape.mkv"),
             CrossSeedLinkType::HardlinkStrict,
             ImportRootPolicy {
-                allowed_source_roots: &[src_root.clone()],
-                allowed_dest_roots: &[dst_root.clone()],
+                allowed_source_roots: std::slice::from_ref(&src_root),
+                allowed_dest_roots: std::slice::from_ref(&dst_root),
                 sync_parent_dir: false,
             },
         )

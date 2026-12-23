@@ -111,18 +111,17 @@ impl Default for BoundedDedupSet {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum CrossSeedSearchMode {
+    #[default]
     AllDue,
-    Transfer { info_hash: String },
-    DataDir { path: PathBuf },
-}
-
-impl Default for CrossSeedSearchMode {
-    fn default() -> Self {
-        Self::AllDue
-    }
+    Transfer {
+        info_hash: String,
+    },
+    DataDir {
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

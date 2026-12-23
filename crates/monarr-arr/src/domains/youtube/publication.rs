@@ -604,9 +604,18 @@ fn sha256_regular_file(path: &Path) -> Result<String> {
         }
     }
     let mut hasher = Sha256::new();
-    let bytes = std::io::copy(&mut file, &mut hasher).map_err(|e| {
-        MonarrError::Storage(format!("failed hashing publication file ({})", e.kind()))
-    })?;
+    let mut bytes = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf).map_err(|e| {
+            MonarrError::Storage(format!("failed hashing publication file ({})", e.kind()))
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        bytes += n as u64;
+    }
     if bytes != meta.len() {
         return Err(MonarrError::Storage(
             "Publication file changed during hashing.".into(),

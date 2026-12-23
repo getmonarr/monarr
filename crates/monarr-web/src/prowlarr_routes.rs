@@ -1971,10 +1971,10 @@ fn parse_prowlarr_indexer_input(
                     }
                 }
                 "password" | "passkey" | "cookie" | "apiuser" | "api_user" | "username"
-                | "rsskey" | "rss_key" => {
-                    if val.as_str().is_some_and(|s| !is_masked_secret(s)) {
-                        return Err(format!("unsupported credential field '{fname}'"));
-                    }
+                | "rsskey" | "rss_key"
+                    if val.as_str().is_some_and(|s| !is_masked_secret(s)) =>
+                {
+                    return Err(format!("unsupported credential field '{fname}'"));
                 }
                 _ => {}
             }
@@ -2553,7 +2553,7 @@ fn prowlarr_principal(
         .into_iter()
         .flatten()
         .find(|s| SecretString::new(s.trim()) == *key)
-        .map(|_| format!("{:x}", Sha256::digest(key.expose_secret().as_bytes())))
+        .map(|_| hex::encode(Sha256::digest(key.expose_secret().as_bytes())))
 }
 
 async fn prowlarr_search(

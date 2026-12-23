@@ -1756,7 +1756,7 @@ async fn cold_concurrent_inventory_reads_coalesce_single_login_without_mutation_
 async fn qbit_handoff_contract_holds_unsafe_inputs_and_unwritable_target() {
     use monarr_core::{TransferBackendKind, TransferMigrationRequest};
     use monarr_metainfo::bencode::BencodeValue;
-    use sha1::Sha1;
+    use sha1::{Digest as _, Sha1};
     use std::collections::BTreeMap;
 
     let tmp = tempdir().unwrap();

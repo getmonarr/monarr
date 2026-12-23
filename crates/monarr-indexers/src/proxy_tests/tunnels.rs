@@ -63,6 +63,8 @@ fn loopback_tls(
         b"\x03\x41\0",
         key.sign(&tbs).as_ref(),
     ]));
+    // Workspace pins ring to avoid aws-lc-rs C/assembly toolchain in static musl builds.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let server = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()

@@ -957,8 +957,7 @@ pub fn parse_mcp_tool_response(raw: &str) -> Result<Value> {
         trimmed
             .lines()
             .filter_map(|line| line.strip_prefix("data:").map(str::trim))
-            .filter(|data| !data.is_empty() && data.starts_with('{'))
-            .next_back()
+            .rfind(|data| !data.is_empty() && data.starts_with('{'))
             .ok_or_else(|| MonarrError::Parse("unexpected MuddleMail MCP response format".into()))?
             .to_string()
     };
@@ -1347,6 +1346,8 @@ fn tls_connector(pin: Option<&CertificateDer<'static>>) -> Result<TlsConnector> 
     } else {
         rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
     };
+    // Workspace pins ring to avoid aws-lc-rs C/assembly toolchain in static musl builds.
+    #[allow(deprecated)]
     let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

@@ -1546,13 +1546,22 @@ mod tests {
 
         qp.format_scores.insert("Season Pack".into(), 5000);
         qp.cutoff_format_score = 5000;
-        assert_eq!(qp.effective_disk_cutoff_format_score(&[sp.clone()]), 0);
+        assert_eq!(
+            qp.effective_disk_cutoff_format_score(std::slice::from_ref(&sp)),
+            0
+        );
 
         qp.cutoff_format_score = 6700;
-        assert_eq!(qp.effective_disk_cutoff_format_score(&[sp.clone()]), 1700);
+        assert_eq!(
+            qp.effective_disk_cutoff_format_score(std::slice::from_ref(&sp)),
+            1700
+        );
 
         qp.cutoff_format_score = 1700;
-        assert_eq!(qp.effective_disk_cutoff_format_score(&[sp.clone()]), 1700);
+        assert_eq!(
+            qp.effective_disk_cutoff_format_score(std::slice::from_ref(&sp)),
+            1700
+        );
 
         qp.format_scores.insert("Season Pack".into(), -10_000);
         qp.cutoff_format_score = 1700;

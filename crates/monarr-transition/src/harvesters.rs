@@ -2370,17 +2370,13 @@ fn harvest_qbittorrent(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
                                 }
                             }
                         }
-                        "WebUI\\Username" => {
-                            if !val.is_empty() {
-                                app.username = Some(val.to_string());
-                            }
+                        "WebUI\\Username" if !val.is_empty() => {
+                            app.username = Some(val.to_string());
                         }
-                        "Downloads\\SavePath" | "Session\\DefaultSavePath" => {
-                            if !val.is_empty() {
-                                let pb = PathBuf::from(val);
-                                if !app.download_dirs.contains(&pb) {
-                                    app.download_dirs.push(pb);
-                                }
+                        "Downloads\\SavePath" | "Session\\DefaultSavePath" if !val.is_empty() => {
+                            let pb = PathBuf::from(val);
+                            if !app.download_dirs.contains(&pb) {
+                                app.download_dirs.push(pb);
                             }
                         }
                         _ => {}

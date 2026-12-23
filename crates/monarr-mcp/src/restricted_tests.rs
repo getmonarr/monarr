@@ -737,9 +737,8 @@ async fn restricted_catalog_privilege_downgrade_disabled_access_and_resources() 
     struct TempDirGuard(PathBuf);
     impl TempDirGuard {
         fn new(label: &str) -> Self {
-            use rand::RngCore;
             let mut r = [0u8; 8];
-            rand::thread_rng().fill_bytes(&mut r);
+            rand::fill(&mut r);
             let dir = std::env::temp_dir().join(format!(
                 "monarr_restricted_{label}_{}_{}",
                 std::process::id(),

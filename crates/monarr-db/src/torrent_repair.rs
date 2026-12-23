@@ -758,7 +758,10 @@ mod tests {
         let job = plan.id.unwrap();
         drop(db);
         let db = Database::open(&path)?;
-        assert_eq!(db.due_torrent_repairs(false, true).await?, [job.clone()]);
+        assert_eq!(
+            db.due_torrent_repairs(false, true).await?,
+            std::slice::from_ref(&job)
+        );
         let old = db.claim_torrent_repair(&job).await?.unwrap();
         assert!(db.claim_torrent_repair(&job).await?.is_none());
         db.with_conn(|c| {

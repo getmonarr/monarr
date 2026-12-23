@@ -1161,7 +1161,7 @@ impl GuardianEngine {
                         .tracker_status_cache
                         .write()
                         .unwrap_or_else(|e| e.into_inner());
-                    for (idx, hydrated) in to_hydrate_indices.into_iter().zip(subset.into_iter()) {
+                    for (idx, hydrated) in to_hydrate_indices.into_iter().zip(subset) {
                         let key = hydrated.info_hash.trim().to_ascii_lowercase();
                         cache.insert(key, (hydrated.tracker_status.clone(), now));
                         transfers[idx] = hydrated;

@@ -5639,10 +5639,8 @@ pub(super) fn scrub_mcp_qbit_secrets(value: &mut Value) {
                     walk(item);
                 }
             }
-            Value::String(s) => {
-                if s.contains("qbt_") {
-                    *s = scrub_mcp_qbit_api_key_tokens(s);
-                }
+            Value::String(s) if s.contains("qbt_") => {
+                *s = scrub_mcp_qbit_api_key_tokens(s);
             }
             _ => {}
         }
