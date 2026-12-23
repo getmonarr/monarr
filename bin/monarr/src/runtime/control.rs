@@ -984,6 +984,7 @@ impl ControlPlane for MonarrRuntime {
         self.cp_transfer_titles(hashes).await
     }
 
+    #[cfg(feature = "bt-external")]
     async fn transfer_library(&self) -> Result<monarr_kernel::control::TransferLibrary> {
         self.cp_transfer_library().await
     }
