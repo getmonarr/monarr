@@ -168,6 +168,77 @@ async fn seed_catalog_row(
 }
 
 #[tokio::test]
+async fn the_wall_recognizes_unlinked_transfers_by_name_but_never_a_hidden_one() {
+    let tmp = TempDirGuard::new("monarr-named-transfers");
+    let mut cfg = MonarrConfig::default();
+    cfg.general.data_dir = tmp.0.clone();
+    cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
+    for module in [
+        ModuleId::BtExternal,
+        ModuleId::MediaTv,
+        ModuleId::MediaMovies,
+    ] {
+        cfg.modules.set_enabled(module, true);
+    }
+    let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
+    seed_catalog_row(&rt.db, "adult-1", "adult", "Hidden Harbor", &tmp.0).await;
+    seed_catalog_row(&rt.db, "movie-1", "movie", "Glass Harbor", &tmp.0).await;
+    seed_catalog_row(&rt.db, "tv-1", "tv", "Night Ferry", &tmp.0).await;
+    let hash = |c: &str| c.repeat(40);
+    let now = chrono::Utc::now();
+    rt.db
+        .upsert_transfer_binding(&monarr_core::TransferBinding {
+            id: "tb-adult-1".to_string(),
+            info_hash: hash("a"),
+            catalog_item_id: "adult-1".to_string(),
+            node_ids: Vec::new(),
+            indexer_id: None,
+            release_title: "Hidden.Harbor.2025".to_string(),
+            grab_score: None,
+            grab_cf_score: 0,
+            grab_explanation: json!({}),
+            state: monarr_core::TransferBindingState::Imported,
+            hnr_protected: true,
+            blocklisted: false,
+            blocklist_reason: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("seed restricted transfer binding");
+    let unused = || Arc::new(AtomicUsize::new(0));
+    rt.transfers
+        .register_backend(Arc::new(MockRestrictedTransferBackend {
+            transfers: vec![
+                // Its name fits a visible film, yet it belongs to a hidden title.
+                make_transfer_info(&hash("a"), "Glass.Harbor.2025.1080p.WEB-DL-GRP"),
+                make_transfer_info(&hash("b"), "Hidden.Harbor.2025.1080p.WEB-DL-GRP"),
+                make_transfer_info(&hash("c"), "Glass.Harbor.2025.720p.BluRay-GRP"),
+                make_transfer_info(&hash("d"), "Night.Ferry.S01E02.720p.WEB-GRP"),
+                make_transfer_info(&hash("e"), "Something.Else.2025.720p.WEB-GRP"),
+            ],
+            get_calls: unused(),
+            inspect_calls: unused(),
+            mutate_calls: unused(),
+        }))
+        .await;
+
+    let wall = rt.transfer_library().await.unwrap();
+    let named: std::collections::BTreeMap<_, _> = wall
+        .links
+        .iter()
+        .map(|(hash, at)| (&hash[..1], wall.titles[*at].title.as_str()))
+        .collect();
+    assert_eq!(
+        named,
+        [("c", "Glass Harbor"), ("d", "Night Ferry")].into(),
+        "neither a hidden title nor its transfer may show"
+    );
+    assert_eq!(wall.titles.len(), 2);
+}
+
+#[tokio::test]
 async fn inspect_and_list_transfers_hide_restricted_bindings_indistinguishable_from_absent() {
     let tmp = TempDirGuard::new("monarr-restricted-transfers");
     let mut cfg = MonarrConfig::default();

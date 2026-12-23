@@ -27,6 +27,7 @@ impl MonarrRuntime {
                 })
                 .or_insert(Some(binding.catalog_item_id));
         }
+        self.name_strangers(&mut owners).await?;
         let mut ids: Vec<String> = owners.values().flatten().cloned().collect();
         ids.sort_unstable();
         ids.dedup();
@@ -35,7 +36,60 @@ impl MonarrRuntime {
         items.retain(|item| self.gate_media_kind(Some(item.kind)).is_ok());
         items.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         items.truncate(monarr_storage::poster_sheet::MAX_TILES);
+        let titles = self.titled(items).await?;
+        let places: HashMap<&str, usize> = titles
+            .iter()
+            .enumerate()
+            .map(|(place, t)| (t.title.id.as_str(), place))
+            .collect();
+        let links = owners
+            .into_iter()
+            .filter_map(|(hash, id)| Some((hash, *places.get(id?.as_str())?)))
+            .collect();
+        Ok((titles, links))
+    }
 
+    /// Most seeds may come from another program or an earlier library. Those
+    /// Monarr never linked are recognized by their release name.
+    async fn name_strangers(&self, owners: &mut HashMap<String, Option<String>>) -> Result<()> {
+        // This list already leaves out the transfers of restricted titles.
+        let mut strangers = self.list_transfers().await.unwrap_or_default();
+        strangers.retain(|t| !owners.contains_key(&t.info_hash.trim().to_ascii_lowercase()));
+        if strangers.is_empty() {
+            return Ok(());
+        }
+        let mut names = super::release_names::Names::default();
+        for kind in [MediaKind::Tv, MediaKind::Movie] {
+            if self.gate_media_kind(Some(kind)).is_err() {
+                continue;
+            }
+            for item in self.db.list_catalog_items(Some(kind)).await? {
+                names.add(
+                    item.id,
+                    item.kind,
+                    item.title,
+                    item.year,
+                    &item.metadata_json,
+                );
+            }
+        }
+        let found = tokio::task::spawn_blocking(move || {
+            strangers
+                .into_iter()
+                .filter_map(|t| {
+                    let id = names.find(&t.name)?.to_string();
+                    Some((t.info_hash.trim().to_ascii_lowercase(), Some(id)))
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("release names: {e}")))?;
+        owners.extend(found);
+        Ok(())
+    }
+
+    /// Each title with the poster the library shows for it, in the same order.
+    async fn titled(&self, items: Vec<monarr_core::CatalogItem>) -> Result<Vec<SheetTitle>> {
         let plex_mode = if self.registry.is_enabled_sync(ModuleId::Plex) {
             let plex = self.config.read().await.effective_plex_config();
             plex.artwork_mode.to_ascii_lowercase()
@@ -61,11 +115,9 @@ impl MonarrRuntime {
             }
         }
 
-        let mut places = HashMap::with_capacity(items.len());
-        let titles = items
+        Ok(items
             .into_iter()
-            .enumerate()
-            .map(|(place, item)| {
+            .map(|item| {
                 let row = rows.get(&item.id);
                 let thumb = plex.get(&item.id);
                 let slot = (item.id.as_str(), "poster", "poster_url");
@@ -79,7 +131,6 @@ impl MonarrRuntime {
                     let native = item.metadata_json.get("poster_url");
                     json!([source, picked, thumb, native]).to_string()
                 });
-                places.insert(item.id.clone(), place);
                 SheetTitle {
                     title: TransferTitle {
                         kind: item.kind.as_str().to_string(),
@@ -90,12 +141,45 @@ impl MonarrRuntime {
                     poster_key,
                 }
             })
+            .collect())
+    }
+
+    /// Give a calendar entry without a picture the poster of its title. One that
+    /// already names a picture keeps it.
+    pub(super) async fn add_calendar_posters(&self, calendar: &mut Value) -> Result<()> {
+        let bare = |entry: &Value| {
+            let named = entry.get("poster_url").and_then(Value::as_str);
+            named.is_none_or(|url| url.trim().is_empty())
+        };
+        let Some(entries) = calendar.get_mut("items").and_then(Value::as_array_mut) else {
+            return Ok(());
+        };
+        let mut ids: Vec<String> = entries
+            .iter()
+            .filter(|entry| bare(entry))
+            .filter_map(|entry| Some(entry.get("catalog_item_id")?.as_str()?.to_string()))
             .collect();
-        let links = owners
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        // This lookup never returns a restricted title.
+        let items = self.db.get_catalog_items_by_ids(&ids).await?;
+        let posters: HashMap<String, String> = self
+            .titled(items)
+            .await?
             .into_iter()
-            .filter_map(|(hash, id)| Some((hash, *places.get(&id?)?)))
+            .filter_map(|t| Some((t.title.id, t.title.poster_url?)))
             .collect();
-        Ok((titles, links))
+        for entry in entries.iter_mut().filter(|entry| bare(entry)) {
+            let id = entry.get("catalog_item_id").and_then(Value::as_str);
+            let Some(poster) = id.and_then(|id| posters.get(id)) else {
+                continue;
+            };
+            entry["poster_url"] = json!(poster);
+        }
+        Ok(())
     }
 
     pub(super) async fn cp_transfer_library(&self) -> Result<TransferLibrary> {

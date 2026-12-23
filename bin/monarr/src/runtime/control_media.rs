@@ -845,6 +845,10 @@ impl MonarrRuntime {
                 obj.insert("count".to_string(), Value::from(new_len));
             }
         }
+        // The dates matter more than the pictures.
+        if let Err(e) = self.add_calendar_posters(&mut cal).await {
+            tracing::warn!(error = %e, "calendar entries are missing their posters");
+        }
 
         Ok(cal)
     }

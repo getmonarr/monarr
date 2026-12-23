@@ -1343,6 +1343,37 @@ async fn transfer_titles_name_only_one_clear_visible_title_with_the_library_post
     assert_eq!(wall.links[&hash('a')], 1);
     assert_eq!(wall.links[&hash('b')], 0);
 
+    // The calendar shows the same poster, unless the entry brought its own.
+    let (bare, movie) = (&wall.titles[0], &wall.titles[1]);
+    let hidden = rt.db.list_all_transfer_bindings().await.unwrap();
+    let mut calendar = json!({ "count": 9, "items": [
+        { "catalog_item_id": movie.id }, { "catalog_item_id": movie.id, "poster_url": " " },
+        { "catalog_item_id": movie.id, "poster_url": "https://pictures.test/own.jpg" },
+        { "catalog_item_id": bare.id }, { "title": "Not in the library" },
+    ]});
+    let own: Vec<_> = hidden
+        .iter()
+        .map(|b| b.catalog_item_id.as_str())
+        .filter(|id| *id != movie.id && *id != bare.id)
+        .collect();
+    assert!(!own.is_empty(), "a restricted title is linked too");
+    for id in &own {
+        let entry = json!({ "catalog_item_id": id });
+        calendar["items"].as_array_mut().unwrap().push(entry);
+    }
+    rt.add_calendar_posters(&mut calendar).await.unwrap();
+    let shown: Vec<_> = calendar["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["poster_url"].as_str())
+        .collect();
+    assert_eq!(shown[0], movie.poster_url.as_deref());
+    assert_eq!(shown[1], movie.poster_url.as_deref());
+    assert_eq!(shown[2], Some("https://pictures.test/own.jpg"));
+    assert!(shown[3..].iter().all(Option::is_none));
+    assert_eq!(calendar["count"], 9);
+
     // The poster cannot be fetched here, so the picture is drawn with a gap and
     // tried again later. A changed address or an old picture is refused.
     let url = url::Url::parse("http://monarr.test")
