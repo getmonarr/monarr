@@ -1646,7 +1646,7 @@ async function runTvPilot() {
     setStage('verify_reload');
     await page.reload();
     await findAddBtn.waitFor({ state: 'visible' });
-    await page.locator('.poster-card', { hasText: targetTitle }).click();
+    await page.locator('.title-frame', { hasText: targetTitle }).click();
     await drawer.waitFor({ state: 'visible' });
     await drawer.getByRole('heading', { name: targetTitle }).waitFor({ state: 'visible' });
     if (!movieMode) {

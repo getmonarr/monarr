@@ -4260,7 +4260,7 @@ impl MonarrRuntime {
 
     /// Choose one title's signed picture, its source and whether it is pinned.
     /// The library and Home both use this, so they always show the same one.
-    fn artwork_slot(
+    pub(super) fn artwork_slot(
         &self,
         metadata: &Value,
         (cid, kind, meta_key): (&str, &str, &str),

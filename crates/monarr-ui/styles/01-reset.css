@@ -50,7 +50,7 @@ a:hover {
   box-shadow: none;
 }
 
-:is([aria-modal], .app-rail, .popover-card, .topbar-tools)[tabindex="-1"]:is(:focus, :focus-visible) {
+:is([aria-modal], .popover-card, .topbar-tools)[tabindex="-1"]:is(:focus, :focus-visible) {
   outline: none;
   box-shadow: var(--shadow-lg);
 }

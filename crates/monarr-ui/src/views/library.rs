@@ -4,6 +4,7 @@ use crate::api::{
     s_field, spawn_req_cb, url_encode, window,
 };
 use crate::components::dom::*;
+use crate::components::media_kind::*;
 use crate::components::verification;
 use crate::json_lite::{json, Value};
 use crate::state::{
@@ -18,8 +19,10 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 
 mod duplicates;
+mod frames;
 mod quality;
 
+const VIEW_STORAGE: &str = "monarr_library_view";
 const MAX_UPLOAD_BYTES: f64 = 2.0 * 1024.0 * 1024.0;
 
 fn read_text_file_bounded(
@@ -177,71 +180,6 @@ fn subnav_tab_btn(
     .into_any()
 }
 
-fn path_has_yt(p: &str) -> bool {
-    p.contains("/youtube/")
-        || p.contains("\\youtube\\")
-        || p.split(['/', '\\'])
-            .any(|seg| seg.eq_ignore_ascii_case("youtube") || seg.eq_ignore_ascii_case("yt"))
-}
-
-fn item_is_podcast(it: &Value) -> bool {
-    let k = s_field(it, &["kind", "media_kind"]);
-    let ft = it
-        .get("metadata_json")
-        .and_then(|m| m.get("feed_type"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    k.eq_ignore_ascii_case("podcast") || ft.eq_ignore_ascii_case("podcast")
-}
-
-pub(crate) fn youtube_network(name: &str) -> bool {
-    let name = name.trim();
-    name.eq_ignore_ascii_case("youtube") || name.eq_ignore_ascii_case("youtube premium")
-}
-
-pub(crate) fn item_is_youtube(it: &Value) -> bool {
-    let k = s_field(it, &["kind", "media_kind"]);
-    let meta = it.get("metadata_json");
-    let explicit = k.eq_ignore_ascii_case("youtube")
-        || b_field(it, &["is_youtube"])
-        || meta.is_some_and(|m| b_field(m, &["is_youtube"]))
-        || youtube_network(s_field(it, &["network"]))
-        || meta.is_some_and(|m| youtube_network(s_field(m, &["network"])))
-        || path_has_yt(s_field(it, &["root_path"]))
-        || meta.is_some_and(|m| path_has_yt(s_field(m, &["root_folder_path"])));
-    explicit || (k.eq_ignore_ascii_case("channel_feed") && !item_is_podcast(it))
-}
-
-fn canonical_media_kind(raw: &str) -> String {
-    let k = raw.trim().to_ascii_lowercase();
-    match k.as_str() {
-        "tv" | "series" | "show" | "shows" => "tv".to_string(),
-        "movie" | "movies" | "film" | "films" => "movie".to_string(),
-        "music" | "album" | "artist" | "audio" => "music".to_string(),
-        "book" | "books" | "ebook" | "ebooks" => "book".to_string(),
-        "audiobook" | "audiobooks" => "audiobook".to_string(),
-        "comic" | "comics" => "comic".to_string(),
-        "manga" => "manga".to_string(),
-        "subtitle" | "subtitles" | "sub" => "subtitle".to_string(),
-        "channel_feed" | "channel-feed" | "feed" | "feeds" => "channel_feed".to_string(),
-        "live_channel" | "live-channel" | "live_tv" | "live-tv" | "iptv" => {
-            "live_channel".to_string()
-        }
-        "adult" | "xxx" => "adult".to_string(),
-        _ => k,
-    }
-}
-
-fn canonical_item_kind(it: &Value) -> String {
-    if item_is_youtube(it) {
-        return "youtube".to_string();
-    }
-    if item_is_podcast(it) {
-        return "podcast".to_string();
-    }
-    canonical_media_kind(s_field(it, &["kind", "media_kind"]))
-}
-
 fn filter_kind_label(kind: &str) -> String {
     match kind {
         "all" => "All".to_string(),
@@ -322,24 +260,6 @@ fn item_matches_kind_filter(it: &Value, tab_kind: &str, kind_filter: &str) -> bo
         return canonical_item_kind(it) == kind_filter;
     }
     true
-}
-
-pub(crate) fn kind_badge_spec(it: &Value) -> (&'static str, &'static str) {
-    match canonical_item_kind(it).as_str() {
-        "youtube" => ("badge danger", "YouTube"),
-        "podcast" => ("badge violet", "Podcast"),
-        "tv" => ("badge info", "TV"),
-        "movie" => ("badge ok", "Movie"),
-        "channel_feed" => ("badge accent", "Feed"),
-        "music" => ("badge accent", "Music"),
-        "book" => ("badge warn", "Book"),
-        "audiobook" => ("badge violet", "Audiobook"),
-        "comic" => ("badge info", "Comic"),
-        "manga" => ("badge danger", "Manga"),
-        "live_channel" => ("badge accent", "Live TV"),
-        "subtitle" => ("badge", "Subtitle"),
-        _ => ("badge", "Media"),
-    }
 }
 
 fn bucket_dot_cls(color: &str) -> &'static str {
@@ -607,43 +527,6 @@ fn rss_downloaded_episodes<'a>(items: &'a [Value], feed_id: &str) -> Vec<&'a Val
         .collect()
 }
 
-fn item_play_action(media_server_active: bool, item: &Value) -> Option<&'static str> {
-    let file = s_field(item, &["media_file_id"]);
-    if !media_server_active
-        || (file.is_empty()
-            && !matches!(
-                s_field(item, &["status"]),
-                "available" | "partial" | "partially_available"
-            ))
-    {
-        return None;
-    }
-    if matches!(canonical_item_kind(item).as_str(), "comic" | "manga") {
-        Some("read")
-    } else {
-        Some("play")
-    }
-}
-
-pub(crate) fn play_button(app: AppState, item: &Value) -> AnyView {
-    let Some(action) = item_play_action(app.module_active("media-server"), item) else {
-        return empty();
-    };
-    let id = s_field(item, &["id", "video_id"]).to_owned();
-    let file = s_field(item, &["media_file_id"]).to_owned();
-    if action == "read" {
-        view! {
-            <button type="button" class="btn xs primary" data-read=id data-file=file>"Read"</button>
-        }
-        .into_any()
-    } else {
-        view! {
-            <button type="button" class="btn xs primary" data-play=id data-file=file>"Play"</button>
-        }
-        .into_any()
-    }
-}
-
 fn catalog_initial(title: &str) -> char {
     match title
         .trim_start()
@@ -891,9 +774,17 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
     let mon_filter = sig_str("all");
     let kind_filter = sig_str("all");
     let quality = quality::CatalogQuality::new();
-    let view_mode = sig_str("posters");
+    let sheet = frames::Frames::new(app);
+    let progress = sig_str("");
+    let view_mode = sig_str(
+        &crate::api::get_stored(VIEW_STORAGE)
+            .filter(|v| matches!(v.as_str(), "posters" | "table"))
+            .unwrap_or_else(|| "wall".into()),
+    );
     let active_letter = sig_str("");
     let mass_edit = sig_bool(false);
+    // Phones show the posters first. Wider screens have room for both.
+    let filters_open = sig_bool(false);
     let review = duplicates::Review::new(app, mass_edit);
     provide_context(review);
     let batch_busy = sig_bool(false);
@@ -975,6 +866,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
             || mon_filter.get() != "all"
             || kind_filter.get() != "all"
             || quality.active()
+            || !progress.get().is_empty()
             || !app.active_bucket.get().is_empty()
             || !active_letter.get().is_empty()
     };
@@ -984,6 +876,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         mon_filter.set("all".into());
         kind_filter.set("all".into());
         quality.clear();
+        progress.set(String::new());
         app.active_bucket.set(String::new());
         active_letter.set(String::new());
     };
@@ -996,6 +889,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         let bf = app.active_bucket.get();
         let resolution = quality.resolution.get();
         let copies = quality.copies.get();
+        let here = progress.get();
         let summaries = quality.summaries.read();
         let let_f = if letter_filter {
             active_letter.get()
@@ -1012,7 +906,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     if !item_matches_kind_filter(it, kind, &kf) {
                         return false;
                     }
-                    if !tag_index.matches(it, &tag) {
+                    if !tag_index.matches(it, &tag) || !frames::matches(it, &here) {
                         return false;
                     }
                     if !q.is_empty() && !title.to_ascii_lowercase().contains(&q) {
@@ -1183,27 +1077,35 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
     let heading = el(
         "workspace-heading",
         vec![
-            el(
-                "",
-                vec![
-                    h2_cls("workspace-title", vec![text(title)]),
-                    dyn_v(move || {
-                        if loading.get()
-                            || !error.get().is_empty()
-                            || disabled() && total.get() == 0
-                        {
-                            return empty();
-                        }
-                        let count = total.get();
-                        p_t(
-                            "workspace-description",
-                            crate::api::fmt_suf(
-                                &count,
-                                if count == 1 { " title" } else { " titles" },
-                            ),
+            h2_cls(
+                "workspace-title headline",
+                vec![dyn_v(move || {
+                    let count = total.get();
+                    if loading.get() || !error.get().is_empty() || count == 0 {
+                        return text(title);
+                    }
+                    let noun = match (kind, count) {
+                        ("tv", _) => "series",
+                        ("movie", 1) => "movie",
+                        ("movie", _) => "movies",
+                        (_, 1) => "title",
+                        _ => "titles",
+                    };
+                    let rest = items.with(|list| {
+                        frames::summary(
+                            list.iter()
+                                .filter(|it| item_matches_kind_filter(it, kind, "all")),
                         )
-                    }),
-                ],
+                    });
+                    vec![
+                        text_s(format!(
+                            "{} {noun}.",
+                            crate::views::overview::count(count as u64)
+                        )),
+                        span_t("quiet", format!(" {rest}")),
+                    ]
+                    .into_any()
+                })],
             ),
             show_if(move || total.get() != 0 && !disabled(), actions),
         ],
@@ -1257,6 +1159,12 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                 search,
                 None,
             ),
+            view! {
+                <button type="button" class="btn phone-filters"
+                    aria-expanded=move || filters_open.get().to_string()
+                    on:click=move |_| filters_open.update(|open| *open = !*open)>"Filters"</button>
+            }
+            .into_any(),
             select_static(
                 "",
                 "Monitoring",
@@ -1265,6 +1173,17 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     ("all", "All monitoring"),
                     ("monitored", "Monitored"),
                     ("unmonitored", "Unmonitored"),
+                ],
+            ),
+            select_static(
+                "",
+                "How much is here",
+                progress,
+                &[
+                    ("", "Here or not"),
+                    ("all_here", "All here"),
+                    ("filling", "Filling in"),
+                    ("nothing", "Not here"),
                 ],
             ),
             select_ex(
@@ -1297,7 +1216,24 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
             ),
             show_if(
                 move || !mass_edit.get(),
-                move || segmented(vec![("posters", "Posters"), ("table", "Table")], view_mode),
+                move || {
+                    segmented_cb(
+                        vec![
+                            ("wall", "Posters"),
+                            ("posters", "Details"),
+                            ("table", "Table"),
+                        ],
+                        view_mode,
+                        move |view| {
+                            crate::api::set_stored(VIEW_STORAGE, view, true);
+                            view_mode.set(view.to_string());
+                        },
+                    )
+                },
+            ),
+            show_if(
+                move || !mass_edit.get() && view_mode.with(|v| v == "wall"),
+                move || sheet.slider(),
             ),
             btn_dyn(
                 move || {
@@ -1319,9 +1255,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                 move || {
                     batch_message.set(String::new());
                     mass_edit.update(|m| *m = !*m);
-                    if mass_edit.get_untracked() {
-                        view_mode.set("posters".into());
-                    } else {
+                    if !mass_edit.get_untracked() {
                         selected.set(BTreeSet::new());
                     }
                 },
@@ -1484,7 +1418,8 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                 .iter()
                 .map(|it| catalog_initial(s_field(it, &["title"])))
                 .collect::<BTreeSet<_>>();
-            let main_view = if view_mode.get() == "table" {
+            // Choosing several titles needs cards with checkboxes.
+            let main_view = if !mass_edit.get() && view_mode.get() == "table" {
                 let rows: Vec<AnyView> = list
                     .into_iter()
                     .map(|it| {
@@ -1567,6 +1502,8 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     ],
                     rows,
                 )
+            } else if !mass_edit.get() && view_mode.with(|v| v == "wall") {
+                sheet.grid(list)
             } else {
                 let show_kb = kind == "all";
                 let cards: Vec<AnyView> = list
@@ -1676,7 +1613,16 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
     });
     page_kids.push(main_section);
 
-    el("page-wrap library-catalog", page_kids)
+    el_cls_dyn(
+        move || {
+            if filters_open.get() {
+                "page-wrap library-catalog"
+            } else {
+                "page-wrap library-catalog tidy"
+            }
+        },
+        page_kids,
+    )
 }
 
 struct OAuthPopupHandles {
@@ -5012,7 +4958,7 @@ overlays:
 mod tests {
     use super::{
         canonical_item_kind, canonical_media_kind, downloaded_media_file_id, filter_kind_label,
-        item_matches_kind_filter, item_play_action, kind_badge_spec, resolve_available_kinds,
+        item_matches_kind_filter, kind_badge_spec, resolve_available_kinds,
         rss_downloaded_episodes,
     };
     use crate::json_lite::json;
@@ -5124,11 +5070,11 @@ mod tests {
         let comic = json!({ "kind": "comics" });
         let manga = json!({ "kind": "manga" });
 
-        assert_eq!(kind_badge_spec(&music), ("badge accent", "Music"));
-        assert_eq!(kind_badge_spec(&book), ("badge warn", "Book"));
-        assert_eq!(kind_badge_spec(&audiobook), ("badge violet", "Audiobook"));
-        assert_eq!(kind_badge_spec(&comic), ("badge info", "Comic"));
-        assert_eq!(kind_badge_spec(&manga), ("badge danger", "Manga"));
+        assert_eq!(kind_badge_spec(&music), ("badge", "Music"));
+        assert_eq!(kind_badge_spec(&book), ("badge", "Book"));
+        assert_eq!(kind_badge_spec(&audiobook), ("badge", "Audiobook"));
+        assert_eq!(kind_badge_spec(&comic), ("badge", "Comic"));
+        assert_eq!(kind_badge_spec(&manga), ("badge", "Manga"));
 
         assert_eq!(canonical_item_kind(&audiobook), "audiobook");
         assert!(item_matches_kind_filter(&book, "all", "book"));
@@ -5219,20 +5165,5 @@ mod tests {
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].get("id").and_then(|v| v.as_str()), Some("ep-1"));
         assert!(rss_downloaded_episodes(&items, "").is_empty());
-    }
-
-    #[test]
-    fn play_button_uses_read_for_comics_and_manga_when_media_server_active() {
-        let comic = json!({ "id": "c-1", "kind": "comics", "status": "available" });
-        let manga = json!({ "id": "m-1", "kind": "manga", "media_file_id": "mf-9" });
-        let movie = json!({ "id": "v-1", "kind": "movie", "status": "available" });
-        let unavailable_comic = json!({ "id": "c-2", "kind": "comic", "status": "missing" });
-
-        assert_eq!(item_play_action(true, &comic), Some("read"));
-        assert_eq!(item_play_action(true, &manga), Some("read"));
-        assert_eq!(item_play_action(true, &movie), Some("play"));
-        assert_eq!(item_play_action(true, &unavailable_comic), None);
-        assert_eq!(item_play_action(false, &comic), None);
-        assert_eq!(item_play_action(false, &manga), None);
     }
 }
