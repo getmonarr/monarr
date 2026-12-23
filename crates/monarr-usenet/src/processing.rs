@@ -691,10 +691,8 @@ async fn recovery_sets(
                     }
                     let mut ids = vec![0u8; n * 16];
                     f.read_exact(&mut ids).await?;
-                    let protected: BTreeSet<[u8; 16]> = ids
-                        .chunks_exact(16)
-                        .map(|id| id.try_into().unwrap())
-                        .collect();
+                    let protected: BTreeSet<[u8; 16]> =
+                        ids.as_chunks::<16>().0.iter().copied().collect();
                     if protected.len() != n {
                         return Err(policy("duplicate PAR2 protected file"));
                     }

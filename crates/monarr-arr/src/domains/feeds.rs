@@ -6499,7 +6499,9 @@ mod tests {
             actual.len() - 44
         );
         assert!(actual[44..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .any(|c| i16::from_le_bytes([c[0], c[1]]) != 0));
 
         if let Ok(out) = std::process::Command::new("ffprobe")

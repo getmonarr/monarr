@@ -1605,7 +1605,7 @@ impl MediaManager {
             item,
             &nodes,
             None,
-            &[synthetic.clone()],
+            std::slice::from_ref(&synthetic),
             &profile,
             &custom_formats,
             &delay_profile,
@@ -2614,7 +2614,7 @@ impl MediaManager {
         let mut seen_seasons: HashSet<i32> = HashSet::new();
 
         for ((s_num, e_num, ep, ep_type, tvmaze_ep_id), resolved) in
-            normalized.into_iter().zip(resolutions.into_iter())
+            normalized.into_iter().zip(resolutions)
         {
             // Provider orders can disagree for the same season. Apply this only
             // after batch validation so a conflicting provider ID still fails.
@@ -5572,7 +5572,7 @@ impl MediaManager {
             &item,
             &nodes,
             None,
-            &[cand.clone()],
+            std::slice::from_ref(&cand),
             &profile,
             &custom_formats,
             &delay_profile,
@@ -10273,7 +10273,7 @@ impl MediaManager {
         let mut sidecar_paths = BTreeMap::new();
         let mut identities = Vec::new();
 
-        for (mf, inspection) in files.into_iter().zip(inspections.into_iter()) {
+        for (mf, inspection) in files.into_iter().zip(inspections) {
             total_bytes = total_bytes.saturating_add(mf.size_bytes);
             let hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
                 bindings
@@ -10508,7 +10508,7 @@ impl MediaManager {
         let mut deleted_file_paths = Vec::new();
 
         if opts.delete_files && !files.is_empty() {
-            for (mf, nlink) in files.iter().zip(nlinks.into_iter()) {
+            for (mf, nlink) in files.iter().zip(nlinks) {
                 let hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
                     bindings
                         .iter()

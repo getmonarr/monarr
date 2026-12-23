@@ -19,11 +19,12 @@ fn parse(data: &[u8], pin: &str) -> Option<Inventory> {
         .iter()
         .map(|v| format!("{v:02x}"))
         .collect::<String>();
-    if pin != actual || data.is_empty() || data.len() % WIDTH != 0 {
+    let (rows, rest) = data.as_chunks::<WIDTH>();
+    if pin != actual || rows.is_empty() || !rest.is_empty() {
         return None;
     }
     let mut index = HashMap::new();
-    for row in data.chunks_exact(WIDTH) {
+    for row in rows {
         let key = row[..32].try_into().ok()?;
         let c = i64::from_be_bytes(row[32..40].try_into().ok()?);
         let m = i64::from_be_bytes(row[40..48].try_into().ok()?);

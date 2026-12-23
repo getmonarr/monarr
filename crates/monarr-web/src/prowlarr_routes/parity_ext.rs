@@ -1857,7 +1857,7 @@ async fn list_confined_log_files(st: &WebAppState, update_only: bool) -> Respons
         })
         .await
         .unwrap_or_default();
-    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     let prefix = if update_only {
         "/prowlarr/api/v1/log/file/update"
     } else {

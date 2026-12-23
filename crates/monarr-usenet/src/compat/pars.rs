@@ -99,10 +99,10 @@ pub(super) fn select(
                 has_index = true;
                 continue;
             }
-            Some(Kind::Volume) if extra_only => {
-                if smallest.is_none_or(|(bytes, _)| state.expected_size < bytes) {
-                    smallest = Some((state.expected_size, id));
-                }
+            Some(Kind::Volume)
+                if extra_only && smallest.is_none_or(|(bytes, _)| state.expected_size < bytes) =>
+            {
+                smallest = Some((state.expected_size, id));
             }
             _ => {}
         }

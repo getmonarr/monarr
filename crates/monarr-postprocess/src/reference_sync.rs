@@ -15,7 +15,7 @@ type Interval = Range<i64>;
 // Merge simultaneous dialogue so overlap never counts a millisecond twice.
 fn activity(times: &[Timestamp]) -> Result<Vec<Interval>> {
     let mut intervals: Vec<Interval> = Vec::new();
-    for pair in times.chunks_exact(2) {
+    for pair in times.as_chunks::<2>().0 {
         if let Some(last) = intervals.last_mut().filter(|v| pair[0].ms <= v.end) {
             last.end = last.end.max(pair[1].ms);
         } else {

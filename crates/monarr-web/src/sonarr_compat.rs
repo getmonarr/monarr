@@ -7803,7 +7803,7 @@ async fn log_files_list(
         })
         .await
         .unwrap_or_default();
-    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     let out: Vec<Value> = entries
         .into_iter()
         .enumerate()
@@ -10837,7 +10837,7 @@ async fn log_update_files_list(
         })
         .await
         .unwrap_or_default();
-    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     let out: Vec<Value> = entries
         .into_iter()
         .enumerate()

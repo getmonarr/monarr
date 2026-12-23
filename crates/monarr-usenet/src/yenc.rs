@@ -223,10 +223,7 @@ fn parse_ybegin(line: &[u8]) -> Result<YBeginHeader> {
     let mut part = None;
     let mut total = None;
 
-    for token in before_name
-        .split_ascii_whitespace()
-        .chain(trailing_tokens.into_iter())
-    {
+    for token in before_name.split_ascii_whitespace().chain(trailing_tokens) {
         let Some((k, v)) = token.split_once('=') else {
             continue;
         };

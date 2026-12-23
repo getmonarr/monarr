@@ -2162,7 +2162,7 @@ impl MediaManager {
         let policy = RadarrDomain::movie_decision_policy(&meta);
         let decisions = crate::sonarr_radarr::evaluate_movie_candidates_band_aware(
             &item,
-            &[cand.clone()],
+            std::slice::from_ref(&cand),
             &files,
             &file_details,
             &profile,
@@ -6988,7 +6988,7 @@ impl MediaManager {
 
         let decisions = crate::sonarr_radarr::evaluate_movie_candidates_band_aware(
             &item,
-            &[cand.clone()],
+            std::slice::from_ref(&cand),
             &files,
             &file_details,
             &profile,

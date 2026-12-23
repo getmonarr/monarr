@@ -916,7 +916,7 @@ impl MonarrRuntime {
                         }
                         if history_enabled {
                             ticks = ticks.wrapping_add(1);
-                            if ticks % 60 == 0 {
+                            if ticks.is_multiple_of(60) {
                                 if let Err(e) = g_tel_db.prune_older_than(retain_days as i64).await
                                 {
                                     warn!(error = %e, "telemetry_db globe hourly prune failed");

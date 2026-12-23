@@ -52,7 +52,7 @@ impl Drop for SourceSecretPayload {
         if let Some(s) = &mut self.password {
             s.zeroize();
         }
-        for (_, v) in self.headers.iter_mut() {
+        for v in self.headers.values_mut() {
             v.zeroize();
         }
     }

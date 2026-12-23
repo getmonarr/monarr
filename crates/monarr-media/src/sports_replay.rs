@@ -886,9 +886,15 @@ mod tests {
         );
 
         assert_eq!(
-            replay_gate(&db, &item, &[ep.clone()], &[], "Show.S01E01.1080p")
-                .await
-                .unwrap(),
+            replay_gate(
+                &db,
+                &item,
+                std::slice::from_ref(&ep),
+                &[],
+                "Show.S01E01.1080p"
+            )
+            .await
+            .unwrap(),
             None
         );
         assert_eq!(
@@ -1019,7 +1025,7 @@ mod tests {
         assert!(replay_gate(
             &db,
             &item,
-            &[ev_node.clone()],
+            std::slice::from_ref(&ev_node),
             &["node-2".to_string()],
             valid_title,
         )
@@ -1088,9 +1094,15 @@ mod tests {
 
         for title in rejected_titles {
             assert!(
-                replay_gate(&db, &item, &[node.clone()], &["node-3".to_string()], title)
-                    .await
-                    .is_err(),
+                replay_gate(
+                    &db,
+                    &item,
+                    std::slice::from_ref(&node),
+                    &["node-3".to_string()],
+                    title
+                )
+                .await
+                .is_err(),
                 "expected rejection for '{title}'"
             );
         }
@@ -1260,9 +1272,14 @@ mod tests {
         );
 
         assert_eq!(
-            replay_target(&db, &item, &[ep.clone()], &["ep-dh".to_string()])
-                .await
-                .unwrap(),
+            replay_target(
+                &db,
+                &item,
+                std::slice::from_ref(&ep),
+                &["ep-dh".to_string()]
+            )
+            .await
+            .unwrap(),
             None
         );
         assert!(replay_target(
@@ -1306,7 +1323,7 @@ mod tests {
         assert!(replay_gate(
             &db,
             &item,
-            &[node1.clone()],
+            std::slice::from_ref(&node1),
             &["node-dh-1".to_string()],
             "Premier.League.2026.05.01.City.vs.United.Game.1.Full.Event.1080p",
         )
@@ -1357,7 +1374,7 @@ mod tests {
         let (gate1, dec1, _) = evaluate_replay(
             &db,
             &item,
-            &[node.clone()],
+            std::slice::from_ref(&node),
             &["node-sched".to_string()],
             &cand_may1,
         )
@@ -1379,7 +1396,7 @@ mod tests {
         assert!(evaluate_replay(
             &db,
             &item,
-            &[node.clone()],
+            std::slice::from_ref(&node),
             &["node-sched".to_string()],
             &cand_may1,
         )
@@ -1433,7 +1450,7 @@ mod tests {
         assert!(evaluate_replay(
             &db,
             &item,
-            &[node.clone()],
+            std::slice::from_ref(&node),
             &["node-w".to_string()],
             &wrong_title
         )
@@ -1448,7 +1465,7 @@ mod tests {
         assert!(evaluate_replay(
             &db,
             &item,
-            &[node.clone()],
+            std::slice::from_ref(&node),
             &["node-w".to_string()],
             &highlight
         )
@@ -1463,7 +1480,7 @@ mod tests {
         assert!(evaluate_replay(
             &db,
             &item,
-            &[node.clone()],
+            std::slice::from_ref(&node),
             &["node-w".to_string()],
             &usenet
         )
@@ -1528,7 +1545,7 @@ mod tests {
         let (_, rej_dec, rej_exp) = evaluate_replay(
             &db,
             &uhd_item,
-            &[node.clone()],
+            std::slice::from_ref(&node),
             &["node-rep".to_string()],
             &low_q,
         )
@@ -1631,7 +1648,7 @@ mod tests {
         let (_, dec1, exp1) = evaluate_replay(
             &db,
             &item,
-            &[node.clone()],
+            std::slice::from_ref(&node),
             &["node-pol".to_string()],
             &cand,
         )
@@ -1647,7 +1664,7 @@ mod tests {
         let (_, dec_url, _) = evaluate_replay(
             &db,
             &item,
-            &[node.clone()],
+            std::slice::from_ref(&node),
             &["node-pol".to_string()],
             &cand_diff_url,
         )
@@ -1732,7 +1749,7 @@ mod tests {
         let (_, dup_dec, dup_exp) = evaluate_replay(
             &db,
             &item,
-            &[node.clone()],
+            std::slice::from_ref(&node),
             &["node-dup".to_string()],
             &cand,
         )

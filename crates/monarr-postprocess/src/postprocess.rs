@@ -98,10 +98,10 @@ fn sha256_hex(data: &[u8]) -> String {
         padded.push(0);
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (slot, block) in w[..16].iter_mut().zip(chunk.chunks_exact(4)) {
-            *slot = u32::from_be_bytes([block[0], block[1], block[2], block[3]]);
+        for (slot, block) in w[..16].iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*block);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -2605,11 +2605,11 @@ fn decode_base64_standard(raw: &str) -> Result<Vec<u8>> {
         }
     };
     let bytes = clean.as_bytes();
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return Err(MonarrError::Parse("invalid base64 length".into()));
     }
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         let a = val_of(chunk[0]).ok_or_else(|| MonarrError::Parse("invalid base64 byte".into()))?;
         let b = val_of(chunk[1]).ok_or_else(|| MonarrError::Parse("invalid base64 byte".into()))?;
         let c = if chunk[2] == b'=' {

@@ -184,7 +184,7 @@ fn parse(
         return None;
     }
     let mut previous = None;
-    for point in seek_table.unwrap_or_default().chunks_exact(18) {
+    for point in seek_table.unwrap_or_default().as_chunks::<18>().0 {
         let sample = u64::from_be_bytes(point[..8].try_into().ok()?);
         if sample != u64::MAX {
             let offset = u64::from_be_bytes(point[8..16].try_into().ok()?);

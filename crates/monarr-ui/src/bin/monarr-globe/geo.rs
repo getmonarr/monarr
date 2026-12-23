@@ -327,8 +327,14 @@ fn norm(v: [f64; 3]) -> [f64; 3] {
     }
 }
 
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub(super) fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// `rem_euclid` for a positive period, using a native rounding instruction.
+/// The standard library's remainder adds over 1 KB to the compressed globe.
+pub(super) fn cycle(value: f64, period: f64) -> f64 {
+    value - period * (value / period).floor()
 }
 
 fn unit_to_lat_lon(u: [f64; 3]) -> (f64, f64) {
@@ -385,7 +391,7 @@ pub fn geo_step(
 pub fn equal_earth(lat_deg: f64, lon_deg: f64) -> Vec<f64> {
     let p = Point {
         lat: lat_deg.clamp(-90.0, 90.0),
-        lon: ((lon_deg + 180.0).rem_euclid(360.0)) - 180.0,
+        lon: cycle(lon_deg + 180.0, 360.0) - 180.0,
     };
     let mut packed = Vec::with_capacity(4);
     p.pack(&mut packed);
@@ -394,14 +400,14 @@ pub fn equal_earth(lat_deg: f64, lon_deg: f64) -> Vec<f64> {
 
 pub fn subsolar_dir(epoch_ms: f64) -> Vec<f64> {
     let ms = if epoch_ms.is_finite() { epoch_ms } else { 0.0 };
-    let sec_of_day = (ms / 1000.0).rem_euclid(86_400.0);
-    let doy = (ms / 86_400_000.0).rem_euclid(365.2422);
+    let sec_of_day = cycle(ms / 1000.0, 86_400.0);
+    let doy = cycle(ms / 86_400_000.0, 365.2422);
     let decl = -23.44 * (((360.0 / 365.2422) * (doy + 10.0)).to_radians()).cos();
     let utc_hrs = sec_of_day / 3600.0;
     let sub_lon = (12.0 - utc_hrs) * 15.0;
     Point {
         lat: decl,
-        lon: ((sub_lon + 180.0).rem_euclid(360.0)) - 180.0,
+        lon: cycle(sub_lon + 180.0, 360.0) - 180.0,
     }
     .unit()
     .to_vec()

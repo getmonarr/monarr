@@ -1490,15 +1490,15 @@ pub fn compute_opensubtitles_moviehash(path: &Path) -> Result<(String, u64)> {
     let mut buf = [0u8; MOVIEHASH_CHUNK_BYTES];
 
     file.read_exact(&mut buf)?;
-    for chunk in buf.chunks_exact(8) {
-        let word = u64::from_le_bytes(chunk.try_into().unwrap_or([0; 8]));
+    for chunk in buf.as_chunks::<8>().0 {
+        let word = u64::from_le_bytes(*chunk);
         hash = hash.wrapping_add(word);
     }
 
     file.seek(SeekFrom::End(-(MOVIEHASH_CHUNK_BYTES as i64)))?;
     file.read_exact(&mut buf)?;
-    for chunk in buf.chunks_exact(8) {
-        let word = u64::from_le_bytes(chunk.try_into().unwrap_or([0; 8]));
+    for chunk in buf.as_chunks::<8>().0 {
+        let word = u64::from_le_bytes(*chunk);
         hash = hash.wrapping_add(word);
     }
 

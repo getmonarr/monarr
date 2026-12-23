@@ -115,7 +115,7 @@ impl Par2Description {
             &header[..8] == b"PAR2\0PKT"
                 && &header[48..] == b"PAR 2.0\0FileDesc"
                 && body.len() <= 56 + 256
-                && body.len() % 4 == 0
+                && body.len().is_multiple_of(4)
                 && u64::from_le_bytes(header[8..16].try_into()?) == 64 + body.len() as u64,
             "invalid PAR2 descriptor packet"
         );
@@ -269,7 +269,7 @@ impl Index {
 
     fn main_packet(&mut self, id: Id, body: &[u8]) -> Result<()> {
         ensure!(
-            body.len() >= 12 && (body.len() - 12) % 16 == 0 && md5(body) == id,
+            body.len() >= 12 && (body.len() - 12).is_multiple_of(16) && md5(body) == id,
             "invalid PAR2 Main packet"
         );
         let slice = u64::from_le_bytes(body[..8].try_into()?);
@@ -283,9 +283,11 @@ impl Index {
             "invalid PAR2 file count"
         );
         let order = body[12..]
-            .chunks_exact(16)
+            .as_chunks::<16>()
+            .0
+            .iter()
             .take(count)
-            .map(|id| id.try_into().unwrap())
+            .copied()
             .collect::<Vec<Id>>();
         ensure!(
             self.order.is_empty() || (self.order == order && self.slice == slice as usize),
@@ -317,12 +319,14 @@ impl Index {
 
     fn checksums(&mut self, body: &[u8]) -> Result<()> {
         ensure!(
-            body.len() >= 16 && (body.len() - 16) % 20 == 0,
+            body.len() >= 16 && (body.len() - 16).is_multiple_of(20),
             "invalid PAR2 slice checksums"
         );
         let id: Id = body[..16].try_into()?;
         let checks: Vec<_> = body[16..]
-            .chunks_exact(20)
+            .as_chunks::<20>()
+            .0
+            .iter()
             .map(|part| SliceChecksum {
                 md5: part[..16].try_into().unwrap(),
                 crc32: u32::from_le_bytes(part[16..].try_into().unwrap()),

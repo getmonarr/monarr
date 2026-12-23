@@ -1106,13 +1106,12 @@ impl MediaManager {
                     }
                 }
                 #[cfg(feature = "movies")]
-                MediaKind::Movie => {
+                MediaKind::Movie
                     if (!admitted_for_nodes.is_empty() || unchanged > 0)
-                        && db_item.status != "available"
-                    {
-                        self.reconcile_status_updates(&db_item.id, &[], Some("available"), now)
-                            .await?;
-                    }
+                        && db_item.status != "available" =>
+                {
+                    self.reconcile_status_updates(&db_item.id, &[], Some("available"), now)
+                        .await?;
                 }
                 _ => {}
             }

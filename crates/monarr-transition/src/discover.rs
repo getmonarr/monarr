@@ -615,10 +615,7 @@ async fn docker_unix_get_json(sock_path: &Path, path: &str) -> Result<Value> {
 #[cfg(unix)]
 fn decode_http_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    loop {
-        let Some(crlf) = data.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(crlf) = data.windows(2).position(|w| w == b"\r\n") {
         let size_line = std::str::from_utf8(&data[..crlf])
             .map_err(|_| MonarrError::Parse("invalid chunked encoding header".into()))?;
         let hex_len = size_line.split(';').next().unwrap_or("").trim();

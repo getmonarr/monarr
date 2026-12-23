@@ -4545,7 +4545,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            item_media_dirs(&flat_movie, &files, &[movies_root.clone()]).is_empty(),
+            item_media_dirs(&flat_movie, &files, std::slice::from_ref(&movies_root)).is_empty(),
             "flat movie in shared root must not expose shared root or parent/grandparent"
         );
         let pin_err = mgr

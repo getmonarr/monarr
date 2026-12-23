@@ -865,7 +865,7 @@ pub fn spawn_burnin_telemetry_heartbeat(
                         .await
                         .unwrap_or((0, 0, 0, false, 0));
 
-                    if tick_count == 1 || tick_count % 5 == 0 {
+                    if tick_count == 1 || tick_count.is_multiple_of(5) {
                         info!(
                             uptime_secs,
                             rss_mib = (rss_bytes as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0,

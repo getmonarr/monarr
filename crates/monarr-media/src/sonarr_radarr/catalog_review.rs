@@ -950,7 +950,7 @@ mod tests {
         let sep_rep = mgr
             .interactive_search_catalog_coverage_with_intent(
                 music_item.clone(),
-                &[node.clone()],
+                std::slice::from_ref(&node),
                 InteractiveSearchRequest {
                     node_id: Some("trk-1".into()),
                     user_invoked: Some(false),

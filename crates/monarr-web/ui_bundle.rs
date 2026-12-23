@@ -242,18 +242,14 @@ pub fn ensure_on_demand_modules_lazy(boot_js: &str) -> Result<(), String> {
                             }
                             h_brace += 1;
                         }
-                        JsTok::Punct(b'}', pos) => {
-                            if h_brace > 0 {
-                                h_brace -= 1;
-                                if h_brace == 0 {
-                                    if h + 1 < end_tok
-                                        && matches!(toks[h + 1], JsTok::Punct(b'(', _))
-                                    {
-                                        has_iife = true;
-                                    } else if let Some(open_pos) = body_open {
-                                        if candidate_span.is_none() {
-                                            candidate_span = Some((open_pos, pos));
-                                        }
+                        JsTok::Punct(b'}', pos) if h_brace > 0 => {
+                            h_brace -= 1;
+                            if h_brace == 0 {
+                                if h + 1 < end_tok && matches!(toks[h + 1], JsTok::Punct(b'(', _)) {
+                                    has_iife = true;
+                                } else if let Some(open_pos) = body_open {
+                                    if candidate_span.is_none() {
+                                        candidate_span = Some((open_pos, pos));
                                     }
                                 }
                             }

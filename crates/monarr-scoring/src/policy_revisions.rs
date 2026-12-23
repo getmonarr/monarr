@@ -1089,14 +1089,14 @@ mod tests {
 
         // Identical import in preview adopts nothing yet; live import adopts cfg_a cleanly.
         let identical_preview =
-            import_policy_configs_conn(&mut conn, &[cfg_a.clone()], true).unwrap();
+            import_policy_configs_conn(&mut conn, std::slice::from_ref(&cfg_a), true).unwrap();
         assert!(identical_preview.is_empty());
         assert!(load(&conn, "policy.yaml.v1.recyclarr:movie:a")
             .unwrap()
             .is_none());
 
         let identical_live =
-            import_policy_configs_conn(&mut conn, &[cfg_a.clone()], false).unwrap();
+            import_policy_configs_conn(&mut conn, std::slice::from_ref(&cfg_a), false).unwrap();
         assert!(identical_live.is_empty());
         assert!(load(&conn, "policy.yaml.v1.recyclarr:movie:a")
             .unwrap()

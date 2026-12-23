@@ -273,10 +273,7 @@ impl TsPrebuffer {
     }
 
     pub fn fill_pct(&self) -> u8 {
-        if self.max_chunks == 0 {
-            0
-        } else {
-            ((self.chunks.len().saturating_mul(100)) / self.max_chunks).min(100) as u8
-        }
+        let percent = self.chunks.len().saturating_mul(100);
+        percent.checked_div(self.max_chunks).unwrap_or(0).min(100) as u8
     }
 }

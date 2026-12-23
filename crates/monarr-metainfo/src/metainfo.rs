@@ -425,7 +425,7 @@ impl TorrentMetainfo {
                 )));
             }
             pieces_v1.reserve_exact(count);
-            for chunk in raw_pieces.chunks_exact(20) {
+            for chunk in raw_pieces.as_chunks::<20>().0 {
                 let mut h = [0u8; 20];
                 h.copy_from_slice(chunk);
                 pieces_v1.push(h);
@@ -678,7 +678,7 @@ impl TorrentMetainfo {
                     )));
                 }
                 let mut hashes = Vec::with_capacity(layer_count);
-                for chunk in raw_layer.chunks_exact(32) {
+                for chunk in raw_layer.as_chunks::<32>().0 {
                     let mut h = [0u8; 32];
                     h.copy_from_slice(chunk);
                     hashes.push(h);

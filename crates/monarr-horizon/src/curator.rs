@@ -1019,7 +1019,7 @@ pub async fn apply_decision_to_db(
                 .as_ref()
                 .ok_or_else(|| MonarrError::Parse("chosen_observation_id required".into()))?;
             let obs_list = db
-                .horizon_get_observations_by_ids(&[obs_id.clone()])
+                .horizon_get_observations_by_ids(std::slice::from_ref(obs_id))
                 .await?;
             let obs = obs_list.into_iter().next().ok_or_else(|| {
                 MonarrError::NotFound(format!("observation '{obs_id}' not found"))

@@ -698,21 +698,21 @@ mod tests {
 
         let cfg = MediaConfig::default();
         let (delay_hot, in_hot, active) =
-            next_adaptive_rss_delay(&db, &[item.clone()], &cfg, now).await;
+            next_adaptive_rss_delay(&db, std::slice::from_ref(&item), &cfg, now).await;
         assert!(in_hot);
         assert_eq!(delay_hot, Duration::from_secs(cfg.rss_hot_interval_secs));
         assert_eq!(active, vec!["Abbott Elementary".to_string()]);
 
         let quiet_time = Utc.with_ymd_and_hms(2026, 12, 3, 10, 0, 0).unwrap();
         let (delay_quiet, in_quiet, _) =
-            next_adaptive_rss_delay(&db, &[item.clone()], &cfg, quiet_time).await;
+            next_adaptive_rss_delay(&db, std::slice::from_ref(&item), &cfg, quiet_time).await;
         assert!(!in_quiet);
         assert_eq!(
             delay_quiet,
             Duration::from_secs(cfg.rss_quiet_interval_secs)
         );
 
-        let summary = summarize_release_metrics(&db, &[item.clone()])
+        let summary = summarize_release_metrics(&db, std::slice::from_ref(&item))
             .await
             .unwrap();
         assert_eq!(summary["total_observations"], 1);
@@ -1139,7 +1139,7 @@ mod tests {
         let rows = db.list_release_timing_metrics(50).await.unwrap();
         assert_eq!(rows.len(), 2);
 
-        let summary = summarize_release_metrics(&db, &[item.clone()])
+        let summary = summarize_release_metrics(&db, std::slice::from_ref(&item))
             .await
             .unwrap();
         assert_eq!(summary["total_observations"], 1);

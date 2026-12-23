@@ -1689,10 +1689,10 @@ fn test_md5(input: &[u8]) -> [u8; 16] {
     msg.extend_from_slice(&bit_len.to_le_bytes());
 
     let mut h = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
-        for (slot, word) in m.iter_mut().zip(chunk.chunks_exact(4)) {
-            *slot = u32::from_le_bytes(word.try_into().unwrap());
+        for (slot, word) in m.iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *slot = u32::from_le_bytes(*word);
         }
         let [mut a, mut b, mut c, mut d] = h;
         for i in 0..64 {
@@ -1715,7 +1715,7 @@ fn test_md5(input: &[u8]) -> [u8; 16] {
         h[3] = h[3].wrapping_add(d);
     }
     let mut out = [0u8; 16];
-    for (slot, word) in out.chunks_exact_mut(4).zip(h) {
+    for (slot, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
         slot.copy_from_slice(&word.to_le_bytes());
     }
     out
@@ -1727,7 +1727,7 @@ fn build_par2_set(
     slice_size: usize,
     include_recovery: bool,
 ) -> Vec<(String, Vec<u8>)> {
-    assert!(slice_size >= 4 && slice_size % 4 == 0);
+    assert!(slice_size >= 4 && slice_size.is_multiple_of(4));
     assert!(!files.is_empty());
 
     let mut xor_row = vec![0u8; slice_size];
@@ -1768,7 +1768,7 @@ fn build_par2_set(
     let set_id = test_md5(&main);
 
     let packet = |kind: &[u8; 16], mut body: Vec<u8>| {
-        while body.len() % 4 != 0 {
+        while !body.len().is_multiple_of(4) {
             body.push(0);
         }
         let mut signed = set_id.to_vec();

@@ -25,8 +25,16 @@ fn timeline(srt: &str) -> Result<Vec<Timestamp>> {
     // Prefix scoring counts each frame once. Overlapping cues, too few
     // pauses and very short intervals produce unreliable energy matches.
     if times.len() < 10
-        || times.chunks_exact(2).any(|cue| cue[1].ms - cue[0].ms < 200)
-        || times[1..].chunks_exact(2).any(|gap| gap[1].ms < gap[0].ms)
+        || times
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|cue| cue[1].ms - cue[0].ms < 200)
+        || times[1..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|gap| gap[1].ms < gap[0].ms)
         || pauses(&times) < 4
     {
         return Err(MonarrError::Parse(
@@ -38,7 +46,9 @@ fn timeline(srt: &str) -> Result<Vec<Timestamp>> {
 
 fn pauses(times: &[Timestamp]) -> usize {
     times[1..]
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .filter(|gap| gap[1].ms - gap[0].ms >= 300)
         .count()
 }
@@ -62,7 +72,9 @@ async fn frame_energies(input: impl AsyncRead + Unpin, max_frames: usize) -> Res
         filled += n;
         if filled == buf.len() {
             let energy: u64 = buf
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|b| {
                     let sample = i64::from(i16::from_le_bytes([b[0], b[1]]));
                     (sample * sample) as u64
@@ -157,7 +169,9 @@ fn active_prefix(energies: &[u32]) -> Result<Vec<u32>> {
 fn frames(times: &[Timestamp], fit: Fit) -> Vec<(i64, i64)> {
     let frame = |ms| (fit.apply(ms) + FRAME_MS / 2) / FRAME_MS;
     times
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|cue| (frame(cue[0].ms), frame(cue[1].ms)))
         .collect()
 }
@@ -184,7 +198,12 @@ async fn estimate(times: &[Timestamp], energies: &[u32], max_offset_ms: i64) -> 
     let last = times[times.len() - 1].ms;
     let groups = pauses(times) + 1;
     let limit = max_offset_ms.clamp(0, SEARCH_MS) / FRAME_MS;
-    let starts: Vec<_> = times.chunks_exact(2).map(|cue| cue[0].ms).collect();
+    let starts: Vec<_> = times
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|cue| cue[0].ms)
+        .collect();
     // Recover transitions from silence without retaining the PCM or doing
     // a second decode. Excessive fragmentation rules out onset matching.
     let observed: Vec<_> = active

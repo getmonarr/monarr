@@ -29,9 +29,9 @@ fn sha256_hex(data: &[u8]) -> String {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
         }
         for i in 16..64 {
@@ -1072,13 +1072,31 @@ async fn comic_issue_and_special_edition_upgrade_preserves_seed_bytes_and_siblin
     )?;
 
     let res_1 = mgr
-        .import_catalog_occurrences(&item.id, &seed_1, "cbz-v1", None, &[issue_1.id.clone()])
+        .import_catalog_occurrences(
+            &item.id,
+            &seed_1,
+            "cbz-v1",
+            None,
+            std::slice::from_ref(&issue_1.id),
+        )
         .await?;
     let res_1a = mgr
-        .import_catalog_occurrences(&item.id, &seed_1a, "cbz-v1", None, &[issue_1a.id.clone()])
+        .import_catalog_occurrences(
+            &item.id,
+            &seed_1a,
+            "cbz-v1",
+            None,
+            std::slice::from_ref(&issue_1a.id),
+        )
         .await?;
     let res_ann = mgr
-        .import_catalog_occurrences(&item.id, &seed_ann, "cbz-v1", None, &[annual_1.id.clone()])
+        .import_catalog_occurrences(
+            &item.id,
+            &seed_ann,
+            "cbz-v1",
+            None,
+            std::slice::from_ref(&annual_1.id),
+        )
         .await?;
     assert_ne!(res_1.dest_path, res_1a.dest_path);
     assert_ne!(res_1.dest_path, res_ann.dest_path);
@@ -1105,7 +1123,7 @@ async fn comic_issue_and_special_edition_upgrade_preserves_seed_bytes_and_siblin
             &upgrade_ann,
             "cbz-v2",
             None,
-            &[annual_1.id.clone()],
+            std::slice::from_ref(&annual_1.id),
         )
         .await?;
 

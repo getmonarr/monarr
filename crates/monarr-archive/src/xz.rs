@@ -177,7 +177,7 @@ pub(super) fn reader(
     bytes: u64,
     limit: u64,
 ) -> Result<impl Read + '_> {
-    ensure!(bytes >= 32 && bytes % 4 == 0, "invalid XZ size");
+    ensure!(bytes >= 32 && bytes.is_multiple_of(4), "invalid XZ size");
     let base = file.stream_position()?;
     let mut header = [0; 12];
     file.read_exact(&mut header)?;

@@ -1,4 +1,4 @@
-use super::{Point, Reader, MAX_BYTES};
+use super::{geo::dot, Point, Reader, MAX_BYTES};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, BinaryHeap};
 #[cfg(target_arch = "wasm32")]
@@ -344,7 +344,9 @@ impl FiberRoute {
         let mut push = |unit: [f64; 3]| {
             let p = unit.map(|v| v * 1.0045);
             if let Some(last) = self.xyz.rchunks_exact(3).next() {
-                let d = (p[0] - last[0]).hypot(p[1] - last[1]).hypot(p[2] - last[2]);
+                // `hypot` guards against overflow, which a unit globe cannot reach.
+                let step = [p[0] - last[0], p[1] - last[1], p[2] - last[2]];
+                let d = dot(step, step).sqrt();
                 if d < 1e-5 {
                     return Some(());
                 }

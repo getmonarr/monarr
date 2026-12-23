@@ -2737,7 +2737,7 @@ mod tests {
                 "https://cdn.invalid/ep1.mp3",
                 &rss_file,
                 &rss_event,
-                &[bad_job.clone()],
+                std::slice::from_ref(&bad_job),
                 None,
             )
             .await

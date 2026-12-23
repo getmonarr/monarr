@@ -39,7 +39,7 @@ impl Drop for EpgSecretPayload {
         if let Some(s) = &mut self.file_path {
             s.zeroize();
         }
-        for (_, v) in self.headers.iter_mut() {
+        for v in self.headers.values_mut() {
             v.zeroize();
         }
     }

@@ -1169,7 +1169,7 @@ async fn w09_double_reopen_recovery_and_w02_w06_contract_reconciliation() {
 
     {
         let db1 = Database::open(&db_path).unwrap();
-        db1.register_verified_media(&[item.clone()], vec![file.clone()])
+        db1.register_verified_media(std::slice::from_ref(&item), vec![file.clone()])
             .await
             .unwrap();
         // Bind active W06 HnR-protected transfer.
@@ -1681,7 +1681,7 @@ async fn p09d_reverse_refuses_changed_destination_stale_owner_and_unsafe_revert_
         let item = sample_item("mv-w14-cow", "W14 CoW", cow_dir.clone());
         let file = make_p09d_entry("mf-w14-cow", &item.id, &source);
         let db = Database::open(&db_path).unwrap();
-        db.register_verified_media(&[item.clone()], vec![file.clone()])
+        db.register_verified_media(std::slice::from_ref(&item), vec![file.clone()])
             .await
             .unwrap();
         let orig_sha = Database::capture_media_revision(&file)
@@ -1774,7 +1774,7 @@ async fn p09d_reverse_refuses_changed_destination_stale_owner_and_unsafe_revert_
         let c_pub_id: String;
         {
             let c_db = Database::open(&clean_db_path).unwrap();
-            c_db.register_verified_media(&[c_item.clone()], vec![c_file.clone()])
+            c_db.register_verified_media(std::slice::from_ref(&c_item), vec![c_file.clone()])
                 .await
                 .unwrap();
             let mut c_job = cow_job.clone();
@@ -1861,7 +1861,7 @@ async fn p09d_reverse_refuses_changed_destination_stale_owner_and_unsafe_revert_
         let item = sample_item("mv-w14-hostile", "W14 Hostile", hostile_dir.clone());
         let file = make_p09d_entry("mf-w14-hostile", &item.id, &source);
         let db = Database::open(&hostile_dir.join("hostile.db")).unwrap();
-        db.register_verified_media(&[item.clone()], vec![file.clone()])
+        db.register_verified_media(std::slice::from_ref(&item), vec![file.clone()])
             .await
             .unwrap();
         let now = Utc::now();
@@ -1913,7 +1913,7 @@ async fn p09d_reverse_refuses_changed_destination_stale_owner_and_unsafe_revert_
         let item = sample_item("mv-w14-own", "W14 Ownership", own_dir.clone());
         let file = make_p09d_entry("mf-w14-own", &item.id, &source);
         let db = Database::open(&own_dir.join("ownership.db")).unwrap();
-        db.register_verified_media(&[item.clone()], vec![file.clone()])
+        db.register_verified_media(std::slice::from_ref(&item), vec![file.clone()])
             .await
             .unwrap();
         let now = Utc::now();

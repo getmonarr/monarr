@@ -957,8 +957,7 @@ pub fn parse_mcp_tool_response(raw: &str) -> Result<Value> {
         trimmed
             .lines()
             .filter_map(|line| line.strip_prefix("data:").map(str::trim))
-            .filter(|data| !data.is_empty() && data.starts_with('{'))
-            .next_back()
+            .rfind(|data| !data.is_empty() && data.starts_with('{'))
             .ok_or_else(|| MonarrError::Parse("unexpected MuddleMail MCP response format".into()))?
             .to_string()
     };

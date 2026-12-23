@@ -392,12 +392,12 @@ impl Database {
 
                 let mut top_sources: Vec<GlobeCityRank> =
                     flows.iter().filter(|f| f.bytes_in > 0).cloned().collect();
-                top_sources.sort_by(|a, b| b.bytes_in.cmp(&a.bytes_in));
+                top_sources.sort_by_key(|city| std::cmp::Reverse(city.bytes_in));
                 top_sources.truncate(10);
 
                 let mut top_destinations: Vec<GlobeCityRank> =
                     flows.iter().filter(|f| f.bytes_out > 0).cloned().collect();
-                top_destinations.sort_by(|a, b| b.bytes_out.cmp(&a.bytes_out));
+                top_destinations.sort_by_key(|city| std::cmp::Reverse(city.bytes_out));
                 top_destinations.truncate(10);
 
                 Ok(GlobeCumulativeResponse {

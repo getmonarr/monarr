@@ -92,6 +92,27 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Rust 1.99 symbols add crate hashes and generic arguments, and bracket the
+/// type of a method. Reduce them to the plain path that older compilers print.
+/// Trait methods have no such path, as older compilers name them by the trait.
+fn view_path(symbol: &str) -> Option<String> {
+    let mut path = String::with_capacity(symbol.len());
+    let (mut depth, mut last) = (0usize, ' ');
+    for c in symbol.strip_prefix('<').unwrap_or(symbol).chars() {
+        match c {
+            '[' | '<' => depth += 1,
+            // The arrow of a function type does not close an argument list.
+            '>' if last == '-' => {}
+            ']' | '>' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => path.push(c),
+            _ => {}
+        }
+        last = c;
+    }
+    let view = path.strip_prefix("monarr_ui::views::")?;
+    (!view.contains(" as ")).then(|| view.to_owned())
+}
+
 /// LTO can give a shared callback (e.g. a signal getter in My Requests)
 /// the name of an identical admin closure. Splitting those leaves null table
 /// entries on cold links. Only defer substantial view bodies. Use the final
@@ -127,10 +148,11 @@ pub(super) fn admin_functions<'a>(bytes: &[u8], symbols: &'a str) -> Result<Vec<
                 if size < 512 {
                     continue;
                 }
-                let Some(view) = name.strip_prefix("monarr_ui::views::") else {
+                let Some(view) = view_path(name) else {
                     continue;
                 };
-                let is_closure = name.contains("::{{closure}}");
+                // Matches both `{{closure}}` and `{closure#0}`.
+                let is_closure = view.contains("::{closure") || view.contains("::{{closure");
                 let mut parts = view.split("::");
                 let module = parts.next();
                 let item = parts.next();
@@ -691,6 +713,90 @@ mod tests {
 
     fn fixture(owner: &str, name: &str) -> Vec<u8> {
         fixture_with_sections(&[(owner, name, 0)], &[])
+    }
+
+    /// A module whose function bodies have the given sizes.
+    fn fixture_with_bodies(sizes: &[usize]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        push_u32(sizes.len(), &mut payload).unwrap();
+        for &size in sizes {
+            push_u32(size, &mut payload).unwrap();
+            payload.resize(payload.len() + size, 0);
+        }
+        let mut section = vec![10];
+        push_u32(payload.len(), &mut section).unwrap();
+        section.extend_from_slice(&payload);
+        fixture_with_sections(&[(GLUE, NAME, 0)], &section)
+    }
+
+    #[test]
+    fn both_compiler_symbol_formats_defer_the_same_views() {
+        // Rust 1.88 symbol, Rust 1.99 symbol, whether to defer it.
+        let views = [
+            (
+                "monarr_ui::views::settings::settings_view::{{closure}}::h54a00af5b28f6719",
+                "monarr_ui[e6d8fffdbb741fa2]::views::settings::settings_view::{closure#0}",
+                true,
+            ),
+            (
+                "monarr_ui::views::settings_setup::setup_workspace::{{closure}}::{{closure}}",
+                "monarr_ui[e6d8]::views::settings_setup::setup_workspace::{closure#4}::{closure#0}",
+                true,
+            ),
+            // Methods, including those of a generic type.
+            (
+                "monarr_ui::views::pipeline::grid::Queue::row",
+                "<monarr_ui[e6d8]::views::pipeline::grid::Queue>::row",
+                true,
+            ),
+            (
+                "monarr_ui::views::ops::plex::Table<T>::draw",
+                "<monarr_ui[e6d8]::views::ops::plex::Table<[u8; 4]>>::draw::<fn() -> bool>",
+                true,
+            ),
+            (
+                "monarr_ui::views::pipeline::inspection::Inspector::open",
+                "<monarr_ui[e6d8]::views::pipeline::inspection::Inspector>::open",
+                false,
+            ),
+            (
+                "monarr_ui::views::pipeline::activity_nav",
+                "monarr_ui[e6d8]::views::pipeline::activity_nav",
+                false,
+            ),
+            // A helper stays put when only its argument is a closure.
+            (
+                "monarr_ui::views::qbit_drawers::shared",
+                "monarr_ui[e6d8]::views::qbit_drawers::shared::<fn() -> u8, \
+                 monarr_ui[e6d8]::views::ops::tab::{closure#1}>",
+                false,
+            ),
+            (
+                "core::ops::function::FnOnce::call_once{{vtable.shim}}",
+                "<monarr_ui[e6d8]::views::ops::plex::tab::{closure#0} as \
+                 core[37ee]::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}",
+                false,
+            ),
+            (
+                "monarr_ui::views::overview::overview_view::{{closure}}",
+                "monarr_ui[e6d8]::views::overview::overview_view::{closure#2}",
+                false,
+            ),
+        ];
+        // The import takes the first index. The last body is too small to defer.
+        let small = views.len();
+        let mut sizes = vec![512; small];
+        sizes.push(511);
+        let module = fixture_with_bodies(&sizes);
+        for old in [true, false] {
+            let symbol = |i: usize| if old { views[i].0 } else { views[i].1 };
+            let mut map = format!("0:{NAME}\n{}:{}\n", small + 1, symbol(0));
+            for i in 0..small {
+                map += &format!("{}:{}\n", i + 1, symbol(i));
+            }
+            let expected: Vec<_> = (0..small).filter(|&i| views[i].2).map(symbol).collect();
+            assert_eq!(admin_functions(&module, &map).unwrap(), expected);
+        }
     }
 
     #[test]

@@ -745,7 +745,7 @@ async fn recovery_renewal_keeps_a_committed_import_reply_queued_on_the_same_tick
     assert_eq!(imported.len(), 1);
     assert!(!db.renew_transfer_work(&lease).await?);
     let id = imported[0].media_file_id.clone();
-    assert_eq!(db.due_import_effects().await?, [id.clone()]);
+    assert_eq!(db.due_import_effects().await?, std::slice::from_ref(&id));
     assert!(db.load_import_event(&id).await?.is_some());
     // A genuinely unfinished observer must stop on the same lost lease.
     assert!(
@@ -965,7 +965,7 @@ async fn foreign_import_claim_holds_both_completion_events_until_release_after_r
     let slots = db.list_transfer_file_bindings_by_hash(HASH).await?;
     assert_eq!(slots.len(), 1);
     assert_eq!(slots[0].media_file_id.as_ref(), Some(id));
-    assert_eq!(db.due_import_effects().await?, [id.clone()]);
+    assert_eq!(db.due_import_effects().await?, std::slice::from_ref(id));
     assert!(db.load_import_event(id).await?.is_some());
     assert_eq!(
         db.list_grab_history_for_item(&item.id).await?[0].id,
