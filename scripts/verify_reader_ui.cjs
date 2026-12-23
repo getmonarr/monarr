@@ -175,6 +175,8 @@ async function installReaderRoutesAndCookies(context, page, base, cookieName, co
       return route.fulfill({
         status: 200,
         contentType: hit.contentType,
+        // The parts loaded later are refused without the tag they expect.
+        headers: { ETag: hit.etag },
         body: hit.body,
       });
     }
