@@ -1,5 +1,6 @@
 // Offline loopback browser verification for native catalog direct entry and detail drawer.
 // Env: MONARR_TEST_URL=http://127.0.0.1:<port> MONARR_TEST_TOKEN=<token> CHROME_BIN=/path/to/chromium
+// Set MONARR_TEST_BROWSER=webkit to run in Safari's engine, with PLAYWRIGHT_BROWSERS_PATH for its folder.
 // Optional env: MONARR_TEST_ASSETS=/path/to/dir (with monarr_ui.js and monarr_ui_bg.wasm)
 // Optional env: MONARR_UI_TV_PILOT=1 (run TV interactive-search & grab pilot instead of music)
 // Stdin fallback (when env vars omitted): { "base": "http://127.0.0.1:<port>", "token": "<token>" }
@@ -183,7 +184,7 @@ function readConfigFromEnvOrStdin(options = {}) {
   assert.equal(typeof rawToken, 'string', 'MONARR_TEST_TOKEN required');
   const token = rawToken.trim();
   assert.ok(token.length > 0, 'MONARR_TEST_TOKEN required');
-  const browserKind = options.browser === 'webkit' ? 'webkit' : 'chromium';
+  const browserKind = (options.browser || process.env.MONARR_TEST_BROWSER) === 'webkit' ? 'webkit' : 'chromium';
   if (browserKind === 'chromium') {
     assert.ok(process.env.CHROME_BIN, 'CHROME_BIN required');
   }
