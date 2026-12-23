@@ -40,7 +40,7 @@ import xml.sax.saxutils
 import zipfile
 from http.cookies import SimpleCookie
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -783,6 +783,13 @@ def assert_exact_keys(obj: Any, expected_keys: set[str], stage: str) -> None:
         )
 
 
+class Viewer(NamedTuple):
+    """Somebody who signed in to read."""
+
+    user_id: str
+    session: str
+
+
 def media_request(
     port: int,
     method: str,
@@ -790,16 +797,19 @@ def media_request(
     *,
     stage: str,
     leak_checks: list[str],
+    session: str | None = None,
     auth_token: str | None = None,
-    viewer_id: str | None = None,
+    claimed_user: str | None = None,
     payload: dict[str, Any] | None = None,
     expected: tuple[int, ...] = (200,),
 ) -> tuple[int, bytes, dict[str, str]]:
     headers: dict[str, str] = {}
+    if session is not None:
+        headers["Cookie"] = f"monarr_session={session}"
     if auth_token is not None:
         headers["Authorization"] = f"Bearer {auth_token}"
-    if viewer_id is not None:
-        headers["X-Monarr-User"] = viewer_id
+    if claimed_user is not None:
+        headers["X-Monarr-User"] = claimed_user
     body: bytes | None = None
     if payload is not None:
         headers["Content-Type"] = "application/json"
@@ -821,8 +831,7 @@ def media_json(
     *,
     stage: str,
     leak_checks: list[str],
-    auth_token: str,
-    viewer_id: str,
+    session: str,
     payload: dict[str, Any] | None = None,
     expected: tuple[int, ...] = (200,),
 ) -> dict[str, Any]:
@@ -832,8 +841,7 @@ def media_json(
         path,
         stage=stage,
         leak_checks=leak_checks,
-        auth_token=auth_token,
-        viewer_id=viewer_id,
+        session=session,
         payload=payload,
         expected=expected,
     )
@@ -867,11 +875,10 @@ def load_cbz_expected_pages(
 
 def verify_native_manifest_and_pages(
     port: int,
-    auth_token: str,
     leak_checks: list[str],
     occ: dict[str, Any],
     *,
-    viewer_id: str,
+    session: str,
     expected_progress: dict[str, Any] | None,
     stage: str,
 ) -> None:
@@ -885,8 +892,7 @@ def verify_native_manifest_and_pages(
         f"/media/reader/items/{media_file_id}/manifest",
         stage=f"{stage}:manifest",
         leak_checks=leak_checks,
-        auth_token=auth_token,
-        viewer_id=viewer_id,
+        session=session,
         expected=(200,),
     )
     assert_exact_keys(
@@ -941,8 +947,7 @@ def verify_native_manifest_and_pages(
             f"/media/reader/items/{media_file_id}/pages/{idx}?revision={revision}",
             stage=f"{stage}:page:{idx}",
             leak_checks=leak_checks,
-            auth_token=auth_token,
-            viewer_id=viewer_id,
+            session=session,
             expected=(200,),
         )
         cache_control = headers.get("cache-control", "").lower()
@@ -970,6 +975,7 @@ def verify_native_manifest_and_pages(
 def verify_native_pages_negative_controls(
     port: int,
     auth_token: str,
+    viewers: dict[str, Viewer],
     leak_checks: list[str],
     comic_occ: dict[str, Any],
     book_occ: dict[str, Any],
@@ -981,10 +987,14 @@ def verify_native_pages_negative_controls(
     book_rev = str(book_occ["src_sha"])
     bad_token = secrets.token_hex(32)
 
-    for auth_label, tok, viewer, expected_codes in (
-        ("missing-auth", None, "viewer-a", (401,)),
-        ("bad-token", bad_token, "viewer-a", (401,)),
-        ("missing-viewer", auth_token, None, (401, 403)),
+    # The sign-in says who is reading. A request that names somebody else is refused.
+    someone_else = viewers["viewer-b"].user_id
+    for auth_label, who, expected_codes in (
+        ("missing-auth", {"claimed_user": someone_else}, (401,)),
+        ("bad-token", {"auth_token": bad_token, "claimed_user": someone_else}, (401,)),
+        ("bad-session", {"session": bad_token}, (401,)),
+        ("session-as-other", {"session": viewers["viewer-a"].session, "claimed_user": someone_else}, (403,)),
+        ("admin-token-as-other", {"auth_token": auth_token, "claimed_user": someone_else}, (403,)),
     ):
         media_request(
             port,
@@ -992,8 +1002,7 @@ def verify_native_pages_negative_controls(
             f"/media/reader/items/{comic_id}/manifest",
             stage=f"neg-auth:{auth_label}:manifest",
             leak_checks=leak_checks,
-            auth_token=tok,
-            viewer_id=viewer,
+            **who,
             expected=expected_codes,
         )
         media_request(
@@ -1002,8 +1011,7 @@ def verify_native_pages_negative_controls(
             f"/media/reader/items/{comic_id}/pages/1?revision={comic_rev}",
             stage=f"neg-auth:{auth_label}:page",
             leak_checks=leak_checks,
-            auth_token=tok,
-            viewer_id=viewer,
+            **who,
             expected=expected_codes,
         )
         media_request(
@@ -1012,8 +1020,7 @@ def verify_native_pages_negative_controls(
             f"/media/reader/items/{comic_id}/progress",
             stage=f"neg-auth:{auth_label}:progress",
             leak_checks=leak_checks,
-            auth_token=tok,
-            viewer_id=viewer,
+            **who,
             payload={"revision": comic_rev, "page_index": 1},
             expected=expected_codes,
         )
@@ -1025,8 +1032,7 @@ def verify_native_pages_negative_controls(
             f"/media/reader/items/{comic_id}/pages/{bad_page}?revision={comic_rev}",
             stage=f"neg-bad-page:get:{bad_page}",
             leak_checks=leak_checks,
-            auth_token=auth_token,
-            viewer_id="viewer-a",
+            session=viewers["viewer-a"].session,
             expected=(404,),
         )
         media_request(
@@ -1035,8 +1041,7 @@ def verify_native_pages_negative_controls(
             f"/media/reader/items/{comic_id}/progress",
             stage=f"neg-bad-page:post:{bad_page}",
             leak_checks=leak_checks,
-            auth_token=auth_token,
-            viewer_id="viewer-a",
+            session=viewers["viewer-a"].session,
             payload={"revision": comic_rev, "page_index": bad_page},
             expected=(400,),
         )
@@ -1047,8 +1052,7 @@ def verify_native_pages_negative_controls(
         f"/media/reader/items/{comic_id}/pages/1?revision={stale_rev}",
         stage="neg-stale-revision:page",
         leak_checks=leak_checks,
-        auth_token=auth_token,
-        viewer_id="viewer-a",
+        session=viewers["viewer-a"].session,
         expected=(409,),
     )
     media_request(
@@ -1057,8 +1061,7 @@ def verify_native_pages_negative_controls(
         f"/media/reader/items/{comic_id}/progress",
         stage="neg-stale-revision:progress",
         leak_checks=leak_checks,
-        auth_token=auth_token,
-        viewer_id="viewer-a",
+        session=viewers["viewer-a"].session,
         payload={"revision": stale_rev, "page_index": 1},
         expected=(409,),
     )
@@ -1068,8 +1071,7 @@ def verify_native_pages_negative_controls(
         f"/media/reader/items/{comic_id}/progress",
         stage="neg-unknown-field:progress",
         leak_checks=leak_checks,
-        auth_token=auth_token,
-        viewer_id="viewer-a",
+        session=viewers["viewer-a"].session,
         payload={"revision": comic_rev, "page_index": 1, "unexpected": True},
         expected=(400,),
     )
@@ -1084,8 +1086,7 @@ def verify_native_pages_negative_controls(
             f"/media/reader/items/{target_id}/manifest",
             stage=f"neg-{non_cbz_label}:manifest",
             leak_checks=leak_checks,
-            auth_token=auth_token,
-            viewer_id="viewer-a",
+            session=viewers["viewer-a"].session,
             expected=(404,),
         )
         media_request(
@@ -1094,8 +1095,7 @@ def verify_native_pages_negative_controls(
             f"/media/reader/items/{target_id}/pages/1?revision={target_rev}",
             stage=f"neg-{non_cbz_label}:page",
             leak_checks=leak_checks,
-            auth_token=auth_token,
-            viewer_id="viewer-a",
+            session=viewers["viewer-a"].session,
             expected=(404,),
         )
         media_request(
@@ -1104,16 +1104,25 @@ def verify_native_pages_negative_controls(
             f"/media/reader/items/{target_id}/progress",
             stage=f"neg-{non_cbz_label}:progress",
             leak_checks=leak_checks,
-            auth_token=auth_token,
-            viewer_id="viewer-a",
+            session=viewers["viewer-a"].session,
             payload={"revision": target_rev, "page_index": 1},
             expected=(404,),
         )
 
+    # None of the refused requests may have saved a place for the person they named.
+    verify_native_manifest_and_pages(
+        port,
+        leak_checks,
+        comic_occ,
+        session=viewers["viewer-b"].session,
+        expected_progress=None,
+        stage="neg-nothing-saved:comic:viewer-b",
+    )
+
 
 def verify_native_pages_progress_and_isolation(
     port: int,
-    auth_token: str,
+    viewers: dict[str, Viewer],
     leak_checks: list[str],
     comic_occ: dict[str, Any],
     manga_en_occ: dict[str, Any],
@@ -1130,8 +1139,7 @@ def verify_native_pages_progress_and_isolation(
         f"/media/reader/items/{comic_id}/progress",
         stage="progress-save:comic:viewer-a",
         leak_checks=leak_checks,
-        auth_token=auth_token,
-        viewer_id="viewer-a",
+        session=viewers["viewer-a"].session,
         payload={"revision": comic_rev, "page_index": 2},
         expected=(200,),
     )
@@ -1145,8 +1153,7 @@ def verify_native_pages_progress_and_isolation(
         f"/media/reader/items/{comic_id}/progress",
         stage="progress-save:comic:viewer-b",
         leak_checks=leak_checks,
-        auth_token=auth_token,
-        viewer_id="viewer-b",
+        session=viewers["viewer-b"].session,
         payload={"revision": comic_rev, "page_index": 1},
         expected=(200,),
     )
@@ -1160,8 +1167,7 @@ def verify_native_pages_progress_and_isolation(
         f"/media/reader/items/{manga_en_id}/progress",
         stage="progress-save:manga-en:viewer-a",
         leak_checks=leak_checks,
-        auth_token=auth_token,
-        viewer_id="viewer-a",
+        session=viewers["viewer-a"].session,
         payload={"revision": manga_en_rev, "page_index": 3},
         expected=(200,),
     )
@@ -1169,7 +1175,7 @@ def verify_native_pages_progress_and_isolation(
     if p_manga_en_a != {"page_index": 3, "completed": True}:
         raise AssertionError(f"progress-save:manga-en:viewer-a unexpected payload: {p_manga_en_a!r}")
 
-    for occ, viewer_id, exp_prog, label in (
+    for occ, viewer, exp_prog, label in (
         (comic_occ, "viewer-a", {"page_index": 2, "completed": False}, "isolation:comic:viewer-a"),
         (comic_occ, "viewer-b", {"page_index": 1, "completed": False}, "isolation:comic:viewer-b"),
         (manga_en_occ, "viewer-a", {"page_index": 3, "completed": True}, "isolation:manga-en:viewer-a"),
@@ -1177,10 +1183,9 @@ def verify_native_pages_progress_and_isolation(
     ):
         verify_native_manifest_and_pages(
             port,
-            auth_token,
             leak_checks,
             occ,
-            viewer_id=viewer_id,
+            session=viewers[viewer].session,
             expected_progress=exp_prog,
             stage=label,
         )
@@ -1196,7 +1201,7 @@ def verify_native_pages_tamper_and_disabled_module(
     cwd_dir: Path,
     active_children: list[Any],
     proc: Any,
-    auth_token: str,
+    viewers: dict[str, Viewer],
     leak_checks: list[str],
     comic_occ: dict[str, Any],
     manga_en_occ: dict[str, Any],
@@ -1218,18 +1223,16 @@ def verify_native_pages_tamper_and_disabled_module(
             f"/media/reader/items/{comic_id}/{suffix}",
             stage=f"tamper:{method}:{suffix.split('?', 1)[0]}",
             leak_checks=leak_checks,
-            auth_token=auth_token,
-            viewer_id="viewer-a",
+            session=viewers["viewer-a"].session,
             payload=payload,
             expected=(404,),
         )
 
     verify_native_manifest_and_pages(
         port,
-        auth_token,
         leak_checks,
         manga_en_occ,
-        viewer_id="viewer-a",
+        session=viewers["viewer-a"].session,
         expected_progress={"page_index": 3, "completed": True},
         stage="tamper-untouched-manga-en",
     )
@@ -1255,8 +1258,7 @@ def verify_native_pages_tamper_and_disabled_module(
             f"/media/reader/items/{manga_en_id}/{suffix}",
             stage=f"disabled-illustrated:{method}:{suffix.split('?', 1)[0]}",
             leak_checks=leak_checks,
-            auth_token=auth_token,
-            viewer_id="viewer-a",
+            session=viewers["viewer-a"].session,
             payload=payload,
             expected=(404,),
         )
@@ -1344,13 +1346,13 @@ def build_reader_node_env(
     return node_env
 
 
-def create_synthetic_admin_session(
+def create_synthetic_admin(
     port: int,
     auth_token: str,
     leak_checks: list[str],
     *,
     raw_http_fn: Any = None,
-) -> str:
+) -> Viewer:
     http_fn = vab.raw_http if raw_http_fn is None else raw_http_fn
     username = f"reader_ui_admin_{secrets.token_hex(4)}"
     password = secrets.token_hex(16)
@@ -1400,7 +1402,7 @@ def create_synthetic_admin_session(
         raise AssertionError("POST /api/v1/auth/login missing monarr_session Set-Cookie")
     session_cookie = morsel.value
     leak_checks.append(session_cookie)
-    return session_cookie
+    return Viewer(user_id=str(created["id"]), session=session_cookie)
 
 
 def verify_reader_browser_ui(
@@ -1419,7 +1421,7 @@ def verify_reader_browser_ui(
     if not node_bin:
         raise RuntimeError("node executable is required on PATH")
 
-    session_cookie = create_synthetic_admin_session(port, auth_token, leak_checks)
+    session_cookie = create_synthetic_admin(port, auth_token, leak_checks).session
     base_url = f"http://{vab.HOST}:{port}"
     stdin_payload = json.dumps(
         {
@@ -1946,6 +1948,11 @@ def run_verification(
         book_occ = next(s["occurrences"][0] for s in specs if s["label"] == "book-epub")
         comic_occ = next(s["occurrences"][0] for s in specs if s["label"] == "comic-cbz")
         if native_pages:
+            viewers = {
+                name: create_synthetic_admin(port, auth_token, leak_checks)
+                for name in ("viewer-a", "viewer-b")
+            }
+            assert viewers["viewer-a"].user_id != viewers["viewer-b"].user_id
             for occ, stage in (
                 (comic_occ, "initial:comic"),
                 (manga_en_occ, "initial:manga-en"),
@@ -1953,18 +1960,17 @@ def run_verification(
             ):
                 verify_native_manifest_and_pages(
                     port,
-                    auth_token,
                     leak_checks,
                     occ,
-                    viewer_id="viewer-a",
+                    session=viewers["viewer-a"].session,
                     expected_progress=None,
                     stage=stage,
                 )
             verify_native_pages_negative_controls(
-                port, auth_token, leak_checks, comic_occ, book_occ
+                port, auth_token, viewers, leak_checks, comic_occ, book_occ
             )
             verify_native_pages_progress_and_isolation(
-                port, auth_token, leak_checks, comic_occ, manga_en_occ, manga_fr_occ
+                port, viewers, leak_checks, comic_occ, manga_en_occ, manga_fr_occ
             )
             if browser:
                 verify_reader_browser_ui(
@@ -1975,7 +1981,7 @@ def run_verification(
                     cwd_dir,
                     assets_dir=assets_dir,
                 )
-                for occ, viewer_id, exp_prog, stage in (
+                for occ, viewer, exp_prog, stage in (
                     (comic_occ, "viewer-a", {"page_index": 2, "completed": False}, "post-browser-isolation:comic:viewer-a"),
                     (comic_occ, "viewer-b", {"page_index": 1, "completed": False}, "post-browser-isolation:comic:viewer-b"),
                     (manga_en_occ, "viewer-a", {"page_index": 3, "completed": True}, "post-browser-isolation:manga-en:viewer-a"),
@@ -1983,10 +1989,9 @@ def run_verification(
                 ):
                     verify_native_manifest_and_pages(
                         port,
-                        auth_token,
                         leak_checks,
                         occ,
-                        viewer_id=viewer_id,
+                        session=viewers[viewer].session,
                         expected_progress=exp_prog,
                         stage=stage,
                     )
@@ -2160,7 +2165,7 @@ def run_verification(
                 )
 
         if native_pages:
-            for occ, viewer_id, exp_prog, stage in (
+            for occ, viewer, exp_prog, stage in (
                 (comic_occ, "viewer-a", {"page_index": 2, "completed": False}, "post-restart:comic:viewer-a"),
                 (comic_occ, "viewer-b", {"page_index": 1, "completed": False}, "post-restart:comic:viewer-b"),
                 (manga_en_occ, "viewer-a", {"page_index": 3, "completed": True}, "post-restart:manga-en:viewer-a"),
@@ -2168,10 +2173,9 @@ def run_verification(
             ):
                 verify_native_manifest_and_pages(
                     port,
-                    auth_token,
                     leak_checks,
                     occ,
-                    viewer_id=viewer_id,
+                    session=viewers[viewer].session,
                     expected_progress=exp_prog,
                     stage=stage,
                 )
@@ -2184,7 +2188,7 @@ def run_verification(
                 cwd_dir=cwd_dir,
                 active_children=active_children,
                 proc=proc,
-                auth_token=auth_token,
+                viewers=viewers,
                 leak_checks=leak_checks,
                 comic_occ=comic_occ,
                 manga_en_occ=manga_en_occ,
@@ -2342,13 +2346,13 @@ def run_self_tests() -> None:
                 )
             raise AssertionError(f"unexpected path: {path}")
 
-        sess = create_synthetic_admin_session(
+        viewer = create_synthetic_admin(
             18080,
             "ephemeral-token",
             leak_checks,
             raw_http_fn=mock_auth_http,
         )
-        assert sess == "sess-cookie-xyz"
+        assert viewer == Viewer(user_id="admin-uid-1", session="sess-cookie-xyz")
         assert "sess-cookie-xyz" in leak_checks
 
     assert extract_safe_reader_phase("FAIL verify_reader_ui phase=comic_next_page2 err=Error\n") == "comic_next_page2"
