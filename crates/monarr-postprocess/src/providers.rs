@@ -2586,7 +2586,12 @@ pub fn extract_subtitle_payload(
             let entry = archive.by_index(idx).map_err(|e| {
                 ProviderError::InvalidPayload(format!("corrupt zip entry #{idx}: {e}"))
             })?;
-            let name = entry.name().to_string();
+            // Subtitle sites pack names in odd encodings. Such a name is only used
+            // for matching, so read what it can instead of refusing the archive.
+            let name = entry.name().map_or_else(
+                |_| String::from_utf8_lossy(entry.name_raw()).into_owned(),
+                |name| name.into_owned(),
+            );
             if !is_safe_zip_entry_name(&name) {
                 return Err(ProviderError::InvalidPayload(format!(
                     "unsafe zip entry path rejected (Zip-Slip guard): '{name}'"
@@ -4958,6 +4963,42 @@ mod tests {
             .find(|r| r.candidate.provider_sub_id == "4")
             .unwrap();
         assert!(disq.breakdown.disqualified_reason.is_some());
+    }
+
+    #[test]
+    fn zip_extractor_reads_a_pack_with_a_badly_encoded_name() {
+        let mut buf = Cursor::new(Vec::new());
+        let mut zw = zip::ZipWriter::new(&mut buf);
+        for (name, text) in [
+            ("L\u{e9}eme.S01E01.srt", "One"),
+            ("\u{e9}/../../Show.S01E02.srt", "Two"),
+        ] {
+            zw.start_file(name, SimpleFileOptions::default()).unwrap();
+            zw.write_all(format!("1\n00:00:01,000 --> 00:00:02,000\n{text}\n").as_bytes())
+                .unwrap();
+        }
+        zw.finish().unwrap();
+        // Still marked as UTF-8, but no longer valid.
+        let mut raw = buf.into_inner();
+        for i in 0..raw.len() - 1 {
+            if raw[i..i + 2] == [0xc3, 0xa9] {
+                raw[i..i + 2].copy_from_slice(&[0xff, 0xfe]);
+            }
+        }
+        // The unsafe path is still refused when its name is badly encoded.
+        let refused = extract_subtitle_payload(&raw, Some("en"), Some(1), Some(1));
+        assert!(
+            matches!(refused, Err(ProviderError::InvalidPayload(why)) if why.contains("unsafe"))
+        );
+
+        let mut safe = raw;
+        for i in 0..safe.len() - 2 {
+            if &safe[i..i + 3] == b"../" {
+                safe[i..i + 3].copy_from_slice(b"ab/");
+            }
+        }
+        let (text, _, _) = extract_subtitle_payload(&safe, Some("en"), Some(1), Some(1)).unwrap();
+        assert!(text.contains("One"));
     }
 
     #[test]
