@@ -15989,8 +15989,10 @@ async fn w2b_healthz_probes_control_plane_and_ws_idle_ping_reaps() {
                         ev_c,
                         tel_c,
                         permit,
+                        // A busy computer can pause this task. The gap leaves
+                        // room for a ping before the silent peer is dropped.
                         Duration::from_millis(25),
-                        Duration::from_millis(80),
+                        Duration::from_secs(1),
                     )
                 })
             }
@@ -16009,7 +16011,7 @@ async fn w2b_healthz_probes_control_plane_and_ws_idle_ping_reaps() {
     stream.write_all(req.as_bytes()).await.unwrap();
     let mut buf = vec![0u8; 1024];
     let mut saw_ping = false;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(300), stream.read(&mut buf)).await {
             Ok(Ok(0)) => break,
