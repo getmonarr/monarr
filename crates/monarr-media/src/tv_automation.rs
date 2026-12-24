@@ -136,14 +136,7 @@ impl QueueSelection {
     }
 }
 
-pub(crate) fn deterministic_compat_id(raw: &str, offset: u64) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in raw.as_bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    (hash % 1_000_000_000).saturating_add(offset).max(1)
-}
+pub(crate) use monarr_core::deterministic_compat_id;
 
 pub fn sonarr_compat_series_id(item: &CatalogItem) -> u64 {
     if let Some(id) = item
@@ -188,17 +181,6 @@ pub fn sonarr_compat_episode_file_id(file: &MediaFileEntry) -> u64 {
         }
     }
     deterministic_compat_id(&file.id, 100_000_000)
-}
-
-pub fn sonarr_compat_quality_profile_id(row_id: &str, fallback_idx: usize) -> u64 {
-    if let Some(rest) = row_id.strip_prefix("sonarr:") {
-        if let Ok(parsed) = rest.parse::<u64>() {
-            if parsed > 0 {
-                return parsed;
-            }
-        }
-    }
-    100 + fallback_idx as u64
 }
 
 pub(crate) fn title_slug(title: &str) -> String {
@@ -2335,52 +2317,36 @@ impl MediaManager {
                 .await;
         }
         {
-            let mut updated = self
+            let fill =
+                |obj: &mut serde_json::Map<String, Value>, key: &str, value: Option<&str>| {
+                    let empty = obj
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty());
+                    match value.filter(|_| empty) {
+                        Some(value) => {
+                            obj.insert(key.to_string(), json!(value));
+                            true
+                        }
+                        None => false,
+                    }
+                };
+            let _ = self
                 .db
-                .get_catalog_item(&item.id)
-                .await?
-                .unwrap_or_else(|| item.clone());
-            let mut changed = false;
-            if let Some(obj) = updated.metadata_json.as_object_mut() {
-                if !obj.contains_key("tvmaze_id") {
-                    obj.insert("tvmaze_id".to_string(), json!(maze_id));
-                    changed = true;
-                }
-                if let Some(ref poster_url) = resolved_poster_url {
-                    if obj
-                        .get("poster_url")
-                        .and_then(Value::as_str)
-                        .is_none_or(|s| s.trim().is_empty())
-                    {
-                        obj.insert("poster_url".to_string(), json!(poster_url));
-                        changed = true;
+                .edit_catalog_metadata(&item.id, move |item| {
+                    let Some(obj) = item.metadata_json.as_object_mut() else {
+                        return false;
+                    };
+                    let mut changed = !obj.contains_key("tvmaze_id");
+                    if changed {
+                        obj.insert("tvmaze_id".to_string(), json!(maze_id));
                     }
-                }
-                if let Some(ref ov) = resolved_overview {
-                    if obj
-                        .get("overview")
-                        .and_then(Value::as_str)
-                        .is_none_or(|s| s.trim().is_empty())
-                    {
-                        obj.insert("overview".to_string(), json!(ov));
-                        changed = true;
-                    }
-                }
-                if let Some(ref net) = resolved_network {
-                    if obj
-                        .get("network")
-                        .and_then(Value::as_str)
-                        .is_none_or(|s| s.trim().is_empty())
-                    {
-                        obj.insert("network".to_string(), json!(net));
-                        changed = true;
-                    }
-                }
-            }
-            if changed {
-                updated.updated_at = Utc::now();
-                let _ = self.db.upsert_catalog_item(&updated).await;
-            }
+                    changed |= fill(obj, "poster_url", resolved_poster_url.as_deref());
+                    changed |= fill(obj, "overview", resolved_overview.as_deref());
+                    changed |= fill(obj, "network", resolved_network.as_deref());
+                    changed
+                })
+                .await;
         }
         let _ = self
             .db
@@ -2779,6 +2745,11 @@ impl MediaManager {
                         .and_then(|d| d.and_hms_opt(0, 0, 0))
                         .map(|dt| DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc))
                 });
+            // The timestamp loses the local date that daily releases are named after.
+            let air_date = ep
+                .get("airdate")
+                .and_then(Value::as_str)
+                .filter(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok());
             let runtime = ep.get("runtime").and_then(Value::as_u64).unwrap_or(0);
             let overview = ep
                 .get("summary")
@@ -2815,6 +2786,12 @@ impl MediaManager {
                 }
                 if !existing.domain_meta.is_object() {
                     existing.domain_meta = json!({});
+                }
+                if air_dt.is_some()
+                    && existing.domain_meta.get("air_date").and_then(Value::as_str) != air_date
+                {
+                    existing.domain_meta["air_date"] = json!(air_date);
+                    changed = true;
                 }
                 if let Some(ov) = overview {
                     if existing
@@ -2918,6 +2895,7 @@ impl MediaManager {
                     },
                     cutoff_met: false,
                     domain_meta: json!({
+                        "air_date": air_date,
                         "overview": overview,
                         "runtime": runtime,
                         "special_type": ep_type,
@@ -2940,24 +2918,34 @@ impl MediaManager {
 
     #[cfg(feature = "tv")]
     async fn stamp_tv_metadata_refreshed(&self, item: &CatalogItem) {
-        if let Ok(Some(mut current)) = self.db.get_catalog_item(&item.id).await {
-            let now = Utc::now();
-            if let Ok(nodes) = self.db.list_catalog_nodes(&item.id).await {
-                if !nodes.is_empty() {
-                    current.status =
-                        SonarrDomain::compute_tv_item_status(&nodes, current.monitored, now)
-                            .to_string();
+        let now = Utc::now();
+        let stamped = self
+            .db
+            .edit_catalog_metadata(&item.id, move |item| {
+                if !item.metadata_json.is_object() {
+                    item.metadata_json = json!({});
                 }
+                if let Some(obj) = item.metadata_json.as_object_mut() {
+                    obj.remove("episode_tvdb_conflict_at");
+                    obj.insert("metadata_refreshed_at".to_string(), json!(now.to_rfc3339()));
+                }
+                true
+            })
+            .await;
+        let Ok((current, _)) = stamped else { return };
+        match self.db.list_catalog_nodes(&item.id).await {
+            Ok(nodes) if !nodes.is_empty() => {
+                let status = SonarrDomain::compute_tv_item_status(&nodes, current.monitored, now)
+                    .to_string();
+                let id = item.id.clone();
+                let _ = self
+                    .db
+                    .with_conn(move |conn| {
+                        Database::set_catalog_item_status_conn(conn, &id, &status, now)
+                    })
+                    .await;
             }
-            if !current.metadata_json.is_object() {
-                current.metadata_json = json!({});
-            }
-            if let Some(obj) = current.metadata_json.as_object_mut() {
-                obj.remove("episode_tvdb_conflict_at");
-                obj.insert("metadata_refreshed_at".to_string(), json!(now.to_rfc3339()));
-            }
-            current.updated_at = now;
-            let _ = self.db.upsert_catalog_item(&current).await;
+            _ => {}
         }
     }
 
@@ -3297,10 +3285,7 @@ impl MediaManager {
         let trimmed = term.trim();
         let existing_items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
         let profiles = self.db.list_quality_profiles(Some(MediaKind::Tv)).await?;
-        let default_qp_id = profiles
-            .first()
-            .map(|p| sonarr_compat_quality_profile_id(&p.id, 0))
-            .unwrap_or(1);
+        let default_qp_id = profiles.first().map_or(1, |p| p.compat_id);
 
         let shows: Vec<Value> = if let Some(tvdb_str) = trimmed.strip_prefix("tvdb:") {
             let val = tvdb_str.trim();
@@ -3527,15 +3512,9 @@ impl MediaManager {
 
         let qp_id = profiles
             .iter()
-            .enumerate()
-            .find(|(_, p)| p.name.eq_ignore_ascii_case(&item.quality_profile))
-            .map(|(idx, p)| sonarr_compat_quality_profile_id(&p.id, idx))
-            .unwrap_or_else(|| {
-                profiles
-                    .first()
-                    .map(|p| sonarr_compat_quality_profile_id(&p.id, 0))
-                    .unwrap_or(1)
-            });
+            .find(|p| p.name.eq_ignore_ascii_case(&item.quality_profile))
+            .or_else(|| profiles.first())
+            .map_or(1, |p| p.compat_id);
 
         let root_folder_path = item
             .metadata_json
@@ -3862,9 +3841,8 @@ impl MediaManager {
             .and_then(|pid| {
                 profiles
                     .iter()
-                    .enumerate()
-                    .find(|(idx, p)| sonarr_compat_quality_profile_id(&p.id, *idx) == pid)
-                    .map(|(_, p)| p.name.clone())
+                    .find(|p| p.compat_id == pid)
+                    .map(|p| p.name.clone())
             })
             .unwrap_or_else(|| {
                 profiles
@@ -4034,17 +4012,14 @@ impl MediaManager {
     #[cfg(feature = "tv")]
     pub async fn sonarr_compat_series_update(&self, id: u64, body: Value) -> Result<Value> {
         let mut item = self.resolve_sonarr_series_item(id).await?;
+        let previous_profile = item.quality_profile.clone();
         let profiles = self.db.list_quality_profiles(Some(MediaKind::Tv)).await?;
 
         if let Some(mon) = body.get("monitored").and_then(Value::as_bool) {
             item.monitored = mon;
         }
         if let Some(pid) = body.get("qualityProfileId").and_then(Value::as_u64) {
-            if let Some((_, row)) = profiles
-                .iter()
-                .enumerate()
-                .find(|(idx, p)| sonarr_compat_quality_profile_id(&p.id, *idx) == pid)
-            {
+            if let Some(row) = profiles.iter().find(|p| p.compat_id == pid) {
                 item.quality_profile = row.name.clone();
             }
         }
@@ -4124,6 +4099,9 @@ impl MediaManager {
 
         item.updated_at = Utc::now();
         self.db.upsert_catalog_item(&item).await?;
+        if item.quality_profile != previous_profile {
+            monarr_scoring::refresh_tv_series_cutoffs(&self.db, &item.id).await?;
+        }
 
         if let Some(tags_arr) = body.get("tags").and_then(Value::as_array) {
             let all_tags = self.db.list_tags().await.unwrap_or_default();
@@ -4147,15 +4125,31 @@ impl MediaManager {
 
         if let Some(seasons) = body.get("seasons").and_then(Value::as_array) {
             let mut nodes = self.db.list_catalog_nodes(&item.id).await?;
+            // Clients send back the whole series they read. Only a season that differs from
+            // what that read reports is an edit. The rest must not reset its episodes.
+            let stored: HashMap<i32, bool> =
+                Self::compute_aggregates_from_nodes(&nodes, Utc::now())
+                    .into_iter()
+                    .map(|s| (s.season_number, s.season_monitored))
+                    .collect();
             let mut season_mon_map = HashMap::new();
             for s in seasons {
                 if let (Some(sn), Some(mon)) = (
                     s.get("seasonNumber").and_then(Value::as_i64),
                     s.get("monitored").and_then(Value::as_bool),
                 ) {
-                    season_mon_map.insert(sn as i32, mon);
+                    if stored
+                        .get(&(sn as i32))
+                        .is_some_and(|&current| current != mon)
+                    {
+                        season_mon_map.insert(sn as i32, mon);
+                    }
                 }
             }
+            nodes.retain(|n| {
+                n.index_number
+                    .is_some_and(|sn| season_mon_map.contains_key(&sn))
+            });
             for n in &mut nodes {
                 if let Some(&mon) = n.index_number.and_then(|sn| season_mon_map.get(&sn)) {
                     n.monitored = mon;
@@ -6092,7 +6086,9 @@ impl MediaManager {
                 "seasonNumber": r.season.unwrap_or(0),
                 "episodeNumber": r.episode.unwrap_or(0),
                 "title": r.title,
-                "airDate": r.air_or_release_at.map(|d| d.format("%Y-%m-%d").to_string()),
+                "airDate": r.air_date.or_else(|| {
+                    r.air_or_release_at.map(|d| d.format("%Y-%m-%d").to_string())
+                }),
                 "airDateUtc": r.air_or_release_at.map(|d| d.to_rfc3339()),
                 "hasFile": r.has_file,
                 "monitored": r.monitored,
@@ -6506,9 +6502,7 @@ fn resolve_matching_episode_dto<'a>(
             season_number: n.index_number.unwrap_or(0),
             episode_number: n.secondary_index.unwrap_or(0),
             title: &n.title,
-            air_date: n
-                .air_or_release_at
-                .map(|d| d.format("%Y-%m-%d").to_string()),
+            air_date: SonarrDomain::episode_air_date(n).map(|d| d.to_string()),
             air_date_utc: n.air_or_release_at.map(|d| d.to_rfc3339()),
             overview: n.domain_meta.get("overview").and_then(Value::as_str),
             has_file: n.status == NodeStatus::Available || mf_row.is_some(),
@@ -11421,6 +11415,7 @@ impl MediaManager {
             )));
         }
 
+        let previous_profile = item.quality_profile.clone();
         if let Some(mon) = patch.monitored {
             item.monitored = mon;
         }
@@ -11497,6 +11492,9 @@ impl MediaManager {
 
         item.updated_at = Utc::now();
         self.db.upsert_catalog_item(&item).await?;
+        if item.quality_profile != previous_profile {
+            monarr_scoring::refresh_tv_series_cutoffs(&self.db, &item.id).await?;
+        }
         if let Some(ref tags) = patch.tags {
             self.db.set_item_tags(&item.id, tags).await?;
         }
@@ -14089,6 +14087,7 @@ mod tests {
         profile.min_upgrade_format_score = 25;
         profile.format_scores.insert("ATVP".into(), 75);
         db.upsert_quality_profile(&monarr_db::QualityProfileRow {
+            compat_id: 0,
             id: profile.id.clone(),
             name: profile.name.clone(),
             kind: MediaKind::Tv,
@@ -17516,6 +17515,335 @@ mod tests {
         (db, mgr)
     }
 
+    /// One aired season-one series. Every listed episode is monitored and wanted.
+    async fn seed_series(
+        db: &Database,
+        root: &Path,
+        profile: &str,
+        episodes: &[(i32, i32)],
+    ) -> Result<CatalogItem> {
+        let now = Utc::now();
+        let item = CatalogItem {
+            id: "sonarr:7001".into(),
+            kind: MediaKind::Tv,
+            title: "Night Ferry".into(),
+            year: Some(2024),
+            external_id: Some("tvdb:7001".into()),
+            monitored: true,
+            quality_profile: profile.into(),
+            root_path: root.join("Night Ferry"),
+            status: "wanted".into(),
+            metadata_json: json!({"sonarr_id": 7001, "tvdb_id": 7001}),
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_catalog_item(&item).await?;
+        let node = |season: i32, episode: Option<i32>| CatalogNode {
+            id: match episode {
+                Some(e) => format!("{}:s{season:02}e{e:02}", item.id),
+                None => format!("{}:s{season:02}", item.id),
+            },
+            catalog_item_id: item.id.clone(),
+            parent_node_id: episode.map(|_| format!("{}:s{season:02}", item.id)),
+            node_kind: if episode.is_some() {
+                CatalogNodeKind::Episode
+            } else {
+                CatalogNodeKind::Season
+            },
+            index_number: Some(season),
+            secondary_index: episode,
+            title: format!("Crossing {}", episode.unwrap_or(0)),
+            monitored: true,
+            air_or_release_at: Some(now - Duration::days(5)),
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        let seasons: std::collections::BTreeSet<i32> = episodes.iter().map(|(s, _)| *s).collect();
+        let mut nodes: Vec<CatalogNode> = seasons.into_iter().map(|s| node(s, None)).collect();
+        nodes.extend(episodes.iter().map(|&(s, e)| node(s, Some(e))));
+        db.upsert_catalog_nodes_batch(&nodes).await?;
+        Ok(item)
+    }
+
+    async fn episode_node(db: &Database, suffix: &str) -> Result<CatalogNode> {
+        Ok(db
+            .list_catalog_nodes("sonarr:7001")
+            .await?
+            .into_iter()
+            .find(|n| n.id == format!("sonarr:7001:{suffix}"))
+            .expect("episode node"))
+    }
+
+    async fn run_sql(db: &Database, sql: &'static str) -> Result<()> {
+        db.with_conn(move |c| {
+            c.execute_batch(sql)
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn series_put_applies_only_seasons_that_changed() -> Result<()> {
+        let dir = tempdir()?;
+        let (db, mgr) = build_test_tv_manager(dir.path().to_owned());
+        let item = seed_series(&db, dir.path(), "Default", &[(1, 1), (1, 2), (2, 1)]).await?;
+        let mut skipped = episode_node(&db, "s01e02").await?;
+        skipped.monitored = false;
+        skipped.status = NodeStatus::Unmonitored;
+        db.upsert_catalog_node(&skipped).await?;
+
+        // An *arr client reads the series, turns season two off and sends all of it back.
+        let id = mgr.sonarr_series_id_for(&item).await;
+        mgr.sonarr_compat_series_update(
+            id,
+            json!({"seasons": [
+                {"seasonNumber": 1, "monitored": true},
+                {"seasonNumber": 2, "monitored": false},
+            ]}),
+        )
+        .await?;
+        assert!(episode_node(&db, "s01e01").await?.monitored);
+        let kept = episode_node(&db, "s01e02").await?;
+        assert_eq!(
+            (kept.monitored, kept.status),
+            (false, NodeStatus::Unmonitored)
+        );
+        for changed in ["s02", "s02e01"] {
+            assert!(!episode_node(&db, changed).await?.monitored, "{changed}");
+        }
+
+        // Turning the whole season off and on again is still an edit of its episodes.
+        for monitored in [false, true] {
+            mgr.sonarr_compat_series_update(
+                id,
+                json!({"seasons": [{"seasonNumber": 1, "monitored": monitored}]}),
+            )
+            .await?;
+            assert_eq!(episode_node(&db, "s01e02").await?.monitored, monitored);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn profile_changes_judge_stored_episodes_again() -> Result<()> {
+        use monarr_scoring::trash_sync::{save_editor_quality_profile, CanonicalQualityProfileRow};
+        let dir = tempdir()?;
+        let (db, mgr) = build_test_tv_manager(dir.path().join("tv"));
+        let row = |id: &str, cutoff: ArrQuality| {
+            let mut profile = ArrQualityProfile::preset("hd-bluray-web", MediaKind::Tv);
+            profile.id = id.into();
+            profile.name = id.into();
+            profile.cutoff_id = cutoff.sonarr_id();
+            CanonicalQualityProfileRow {
+                id: id.into(),
+                name: id.into(),
+                kind: MediaKind::Tv,
+                source_app: None,
+                profile,
+                trash_id: None,
+                score_set: None,
+                managed_by: "user".into(),
+                updated_at: Utc::now(),
+            }
+        };
+        for (id, cutoff) in [
+            ("low", ArrQuality::Webdl720p),
+            ("high", ArrQuality::Bluray1080p),
+        ] {
+            save_editor_quality_profile(&db, row(id, cutoff), true).await?;
+        }
+        let item = seed_series(&db, &dir.path().join("tv"), "low", &[(1, 1), (1, 2)]).await?;
+        let source = dir.path().join("Night.Ferry.S01E01.720p.WEB-DL-GRP.mkv");
+        std::fs::write(&source, b"episode one")?;
+        mgr.import_file_for_item(
+            &item.id,
+            &source,
+            "Night.Ferry.S01E01.720p.WEB-DL-GRP",
+            None,
+        )
+        .await?;
+        assert!(episode_node(&db, "s01e01").await?.cutoff_met);
+
+        for (profile, met) in [("high", false), ("low", true)] {
+            let patch = TvSeriesEditPatch {
+                quality_profile: Some(profile.into()),
+                ..Default::default()
+            };
+            mgr.update_tv_series(&item.id, patch).await?;
+            let node = episode_node(&db, "s01e01").await?;
+            assert_eq!(node.cutoff_met, met);
+            let list = mgr.sonarr_compat_wanted_paged(true, 1, 10).await?;
+            let records = list["records"].as_array().unwrap();
+            assert_eq!(records.len(), usize::from(!met));
+            // Rows stored before the local date was kept fall back to the UTC one.
+            for record in records {
+                let utc = node.air_or_release_at.unwrap().date_naive();
+                assert_eq!(record["airDate"], utc.to_string());
+            }
+        }
+        for (cutoff, met) in [
+            (ArrQuality::Bluray1080p, false),
+            (ArrQuality::Webdl720p, true),
+        ] {
+            save_editor_quality_profile(&db, row("low", cutoff), false).await?;
+            assert_eq!(episode_node(&db, "s01e01").await?.cutoff_met, met);
+        }
+        // Another profile's edit does not concern this series, and a missing episode has
+        // no quality to judge.
+        save_editor_quality_profile(&db, row("high", ArrQuality::Webdl1080p), false).await?;
+        assert!(episode_node(&db, "s01e01").await?.cutoff_met);
+        assert!(!episode_node(&db, "s01e02").await?.cutoff_met);
+
+        run_sql(&db, "UPDATE media_file_details SET quality_json = '{}'").await?;
+        save_editor_quality_profile(&db, row("low", ArrQuality::Bluray1080p), false).await?;
+        assert!(
+            episode_node(&db, "s01e01").await?.cutoff_met,
+            "an unreadable quality is no evidence"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn import_keeps_edits_made_while_the_file_was_copied() -> Result<()> {
+        let dir = tempdir()?;
+        let (db, mgr) = build_test_tv_manager(dir.path().join("tv"));
+        let item = seed_series(
+            &db,
+            &dir.path().join("tv"),
+            "hd-bluray-web",
+            &[(1, 1), (1, 2)],
+        )
+        .await?;
+        // The details row is written after the import read the series and before it
+        // finishes, so this trigger stands in for a user acting during the copy.
+        run_sql(
+            &db,
+            "CREATE TRIGGER user_edit AFTER INSERT ON media_file_details BEGIN
+                 UPDATE catalog_items SET monitored = 0, quality_profile = 'uhd-remux',
+                     metadata_json = json_set(metadata_json, '$.note', 'mine')
+                 WHERE id = 'sonarr:7001';
+                 UPDATE catalog_nodes SET monitored = 0
+                 WHERE id IN ('sonarr:7001:s01e01', 'sonarr:7001:s01e02');
+             END;",
+        )
+        .await?;
+        let source = dir.path().join("Night.Ferry.S01E01.1080p.BluRay-GRP.mkv");
+        std::fs::write(&source, b"episode one")?;
+        mgr.import_file_for_item(
+            &item.id,
+            &source,
+            "Night.Ferry.S01E01.1080p.BluRay-GRP",
+            None,
+        )
+        .await?;
+
+        let stored = db.get_catalog_item(&item.id).await?.unwrap();
+        assert!(!stored.monitored);
+        assert_eq!(stored.quality_profile, "uhd-remux");
+        assert_eq!(stored.metadata_json["note"], "mine");
+        let imported = episode_node(&db, "s01e01").await?;
+        assert_eq!(imported.status, NodeStatus::Available);
+        assert!(!imported.monitored);
+        assert!(
+            !imported.cutoff_met,
+            "judged by the profile chosen meanwhile"
+        );
+        assert!(!episode_node(&db, "s01e02").await?.monitored);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upgrade_hides_the_old_copy_unless_its_rules_changed_meanwhile() -> Result<()> {
+        for (edit, active) in [
+            (
+                "metadata_json = json_set(metadata_json, '$.overview', 'new')",
+                1,
+            ),
+            (
+                "metadata_json = json_set(metadata_json, '$.keep_original', json('true'))",
+                2,
+            ),
+            ("quality_profile = 'uhd-remux'", 2),
+        ] {
+            let dir = tempdir()?;
+            let (db, mgr) = build_test_tv_manager(dir.path().join("tv"));
+            let item = seed_series(&db, &dir.path().join("tv"), "hd-bluray-web", &[(1, 1)]).await?;
+            for (step, name) in [
+                "Night.Ferry.S01E01.720p.WEB-DL-GRP",
+                "Night.Ferry.S01E01.1080p.BluRay-GRP",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if step == 1 {
+                    let sql = format!(
+                        "CREATE TRIGGER meanwhile AFTER INSERT ON media_file_details BEGIN
+                             UPDATE catalog_items SET {edit} WHERE id = 'sonarr:7001';
+                         END;"
+                    );
+                    db.with_conn(move |c| {
+                        c.execute_batch(&sql)
+                            .map_err(|e| MonarrError::Database(e.to_string()))
+                    })
+                    .await?;
+                }
+                let source = dir.path().join(format!("{name}.mkv"));
+                std::fs::write(&source, name)?;
+                mgr.import_file_for_item(&item.id, &source, name, None)
+                    .await?;
+            }
+            assert_eq!(
+                db.list_media_files(Some(item.id.clone())).await?.len(),
+                active,
+                "{edit}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tvmaze_sync_keeps_the_local_air_date() -> Result<()> {
+        let dir = tempdir()?;
+        let (db, mgr) = build_test_tv_manager(dir.path().to_owned());
+        // s01e01 was stored before the local date was kept.
+        let item = seed_series(&db, dir.path(), "Default", &[(1, 1)]).await?;
+        let episodes = [1, 2].map(|number| {
+            json!({
+                "id": 9100 + number, "season": 1, "number": number, "type": "regular",
+                "name": format!("Crossing {number}"), "runtime": 60,
+                "airdate": "2025-03-13", "airstamp": "2025-03-14T03:00:00+00:00",
+            })
+        });
+        mgr.sync_tv_episodes_from_tvmaze_array(&item, &episodes)
+            .await?;
+        for suffix in ["s01e01", "s01e02"] {
+            let node = episode_node(&db, suffix).await?;
+            assert_eq!(node.domain_meta["air_date"], "2025-03-13", "{suffix}");
+            assert_eq!(
+                node.air_or_release_at,
+                Some("2025-03-14T03:00:00Z".parse().unwrap())
+            );
+        }
+        assert_eq!(
+            mgr.sync_tv_episodes_from_tvmaze_array(&item, &episodes)
+                .await?,
+            0,
+            "a repeated sync changes nothing"
+        );
+
+        let wanted = mgr.sonarr_compat_wanted_paged(false, 1, 10).await?;
+        let records = wanted["records"].as_array().unwrap();
+        assert_eq!(records.len(), 2);
+        for record in records {
+            assert_eq!(record["airDate"], "2025-03-13");
+            assert_eq!(record["airDateUtc"], "2025-03-14T03:00:00+00:00");
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn library_bulk_edits_check_selection_and_preserve_concurrent_tags() -> Result<()> {
         let dir = tempdir()?;
@@ -20570,6 +20898,7 @@ mod tests {
         profile.min_upgrade_format_score = 50;
         profile.format_scores.insert("ATVP".into(), 100);
         db.upsert_quality_profile(&monarr_db::QualityProfileRow {
+            compat_id: 0,
             id: profile.id.clone(),
             name: profile.name.clone(),
             kind: MediaKind::Tv,
@@ -23019,6 +23348,7 @@ mod tests {
         profile.format_scores.insert("Season Pack".into(), 5000);
         profile.format_scores.insert("WEB Tier 01".into(), 1700);
         db.upsert_quality_profile(&monarr_db::QualityProfileRow {
+            compat_id: 0,
             id: profile.id.clone(),
             name: profile.name.clone(),
             kind: MediaKind::Tv,

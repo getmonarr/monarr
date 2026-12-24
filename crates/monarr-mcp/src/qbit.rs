@@ -18,6 +18,37 @@ pub(super) fn has_add_options(args: &Value) -> bool {
         .any(|&k| args.get(k).is_some())
 }
 
+/// A whole-number limit of at least `min`. A wrong type is an error, because skipping it would
+/// leave out a limit the caller asked for.
+pub(super) fn int_limit(args: &Value, key: &str, min: i64) -> Result<Option<i64>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_i64()
+            .filter(|n| *n >= min)
+            .map(Some)
+            .ok_or_else(|| {
+                MonarrError::Parse(format!("'{key}' must be a whole number of at least {min}"))
+            }),
+    }
+}
+
+/// A share ratio, or -1 for no limit, or -2 for the client's own setting.
+pub(super) fn ratio_limit(args: &Value) -> Result<Option<f64>> {
+    match args.get("ratio_limit") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_f64()
+            .filter(|r| r.is_finite() && (*r >= 0.0 || *r == -1.0 || *r == -2.0))
+            .map(Some)
+            .ok_or_else(|| {
+                MonarrError::Parse(
+                    "'ratio_limit' must be a finite number of at least 0, or -1 for no limit, or -2 for the client default".into(),
+                )
+            }),
+    }
+}
+
 pub(super) fn add_options(args: &Value) -> Result<monarr_core::QbitAddOptions> {
     let text = |key| -> Result<String> {
         let value = req_str(args, key)?;
@@ -164,6 +195,30 @@ fn current_field<'a>(prefs: &'a Value, key: &str) -> &'a Value {
 }
 
 impl McpServer {
+    /// Refuse category share limits on a qBittorrent that is too old for them. The client
+    /// would save the category without them and still report success.
+    pub(super) async fn require_category_share_limits(&self, id: Option<&str>) -> Result<()> {
+        let list = self.control.qbit_instances_list().await?;
+        let mut instances = list["instances"].as_array().into_iter().flatten();
+        // Without an ID the first instance is used, as in the category call itself.
+        let instance = match id {
+            Some(id) => instances.find(|i| {
+                i["instance_id"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(id))
+            }),
+            None => instances.next(),
+        };
+        match instance.and_then(|i| i.get("capabilities")) {
+            Some(caps) if caps["supports_category_share_limits"] != true => {
+                Err(MonarrError::Policy(
+                    "this qBittorrent instance does not support category share limits, or its version is not known yet; WebAPI 2.16.2 or newer is needed".into(),
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(super) async fn qbit_preferences_get(&self, args: Value) -> Result<Value> {
         check_fields(&args, &["instance_id", "include_schema"])?;
         let id = req_str(&args, "instance_id")?;

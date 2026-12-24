@@ -2,8 +2,9 @@ use super::super::recyclarr::PolicySyncEngine;
 use super::*;
 use monarr_core::EventBus;
 use monarr_scoring::{
-    list_canonical_quality_profiles, upsert_canonical_custom_format,
-    upsert_canonical_quality_profile, CanonicalCustomFormatRow, CustomFormat,
+    list_canonical_quality_profiles, resolve_quality_profile_identifier,
+    upsert_canonical_custom_format, upsert_canonical_quality_profile, CanonicalCustomFormatRow,
+    CustomFormat,
 };
 use serde_json::json;
 
@@ -281,10 +282,16 @@ async fn configarr_policy_refuses_alias_disclosure_score_overflow_and_implicit_r
     service.import_policy_profiles(zulu, false).await?;
     item.quality_profile = "100".into();
     db.upsert_catalog_item(&item).await?;
-    let shifted = service.import_policy_profiles(input.clone(), true).await?;
-    assert_eq!(shifted["would_reassign_profile"], true);
-    input["plan_id"] = shifted["plan_id"].clone();
-    assert!(service.import_policy_profiles(input, false).await.is_err());
+    // The show names its profile by number. A profile that sorts first must not take that number.
+    let preview = service.import_policy_profiles(input.clone(), true).await?;
+    assert_eq!(preview["would_reassign_profile"], false);
+    input["plan_id"] = preview["plan_id"].clone();
+    assert_eq!(
+        service.import_policy_profiles(input, false).await?["applied"],
+        1
+    );
+    let bound = resolve_quality_profile_identifier(&db, MediaKind::Tv, "100").await?;
+    assert_eq!(bound.unwrap().name, "Zulu");
     Ok(())
 }
 

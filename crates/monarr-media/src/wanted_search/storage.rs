@@ -372,7 +372,7 @@ impl MediaManager {
         if (!canary.is_empty() && !canary.contains(&item.id))
             || cfg.download_category.trim().is_empty()
             || !matches!(
-                self.import_mode,
+                self.import_mode(),
                 monarr_core::ImportMode::Hardlink | monarr_core::ImportMode::HardlinkOrCopy
             )
         {

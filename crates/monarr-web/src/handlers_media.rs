@@ -1035,26 +1035,28 @@ pub(crate) async fn api_scoring_explain(
         })
         .collect();
 
+    let tag_domain = if kind == MediaKind::Movie {
+        crate::arr_compat::ArrCompatDomain::Radarr
+    } else {
+        crate::arr_compat::ArrCompatDomain::Sonarr
+    };
+    let tag_labels = crate::arr_compat::tag_labels_by_id(&st, tag_domain)
+        .await
+        .unwrap_or_default();
     let release_profiles: Vec<monarr_scoring::ReleaseProfile> = rps_res
         .ok()
         .and_then(|v| v.as_array().cloned())
         .unwrap_or_default()
-        .into_iter()
-        .filter_map(|row| {
-            let inner = row.get("profile_json").cloned().unwrap_or(row);
-            serde_json::from_value(inner).ok()
-        })
+        .iter()
+        .filter_map(|row| crate::arr_compat::release_profile_from_row(row, kind, &tag_labels).ok())
         .collect();
 
     let delay_profiles: Vec<monarr_scoring::DelayProfile> = dps_res
         .ok()
         .and_then(|v| v.as_array().cloned())
         .unwrap_or_default()
-        .into_iter()
-        .filter_map(|row| {
-            let inner = row.get("profile_json").cloned().unwrap_or(row);
-            serde_json::from_value(inner).ok()
-        })
+        .iter()
+        .filter_map(|row| crate::arr_compat::delay_profile_from_row(row, kind, &tag_labels).ok())
         .collect();
     let explain_tags: Vec<String> = p
         .tags
@@ -2925,7 +2927,7 @@ pub(crate) async fn api_requests_list(
     }
     match st.control.list_requests().await {
         Ok(mut v) => {
-            auth::redact_requests_feed_for_principal(&mut v, principal.as_ref());
+            auth::scope_requests_feed_for_principal(&st, &mut v, principal.as_ref()).await;
             Json(v).into_response()
         }
         Err(e) => monarr_err_response(&e),

@@ -1229,57 +1229,7 @@ impl MonarrRuntime {
 
     #[cfg(feature = "racer")]
     pub(super) async fn cp_upsert_racer_filter(&self, body: Value) -> Result<Value> {
-        self.gate(ModuleId::Racer)?;
-        self.ensure_mutations_allowed("upsert_racer_filter").await?;
-        let name = body
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| MonarrError::Parse("missing racer filter 'name'".into()))?
-            .to_string();
-        let filter_cfg: monarr_core::config::RacerFilterConfig =
-            serde_json::from_value(body.get("filter").cloned().unwrap_or_else(|| body.clone()))
-                .map_err(|e| MonarrError::Parse(format!("invalid racer filter config: {e}")))?;
-        let id = body
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let priority = body
-            .get("priority")
-            .and_then(Value::as_i64)
-            .and_then(|n| i32::try_from(n).ok())
-            .unwrap_or(0);
-        let row = monarr_db::RacerFilterRow {
-            id,
-            name: name.clone(),
-            enabled: filter_cfg.enabled,
-            priority,
-            filter_json: serde_json::to_value(&filter_cfg)
-                .map_err(|e| MonarrError::Internal(e.to_string()))?,
-            updated_at: chrono::Utc::now(),
-        };
-        self.db.upsert_racer_filter(&row).await?;
-        let all_rows = self.db.list_racer_filters().await?;
-        let active: Vec<monarr_core::config::RacerFilterConfig> = all_rows
-            .iter()
-            .filter_map(|r| {
-                serde_json::from_value::<monarr_core::config::RacerFilterConfig>(
-                    r.filter_json.clone(),
-                )
-                .ok()
-                .map(|mut fc| {
-                    fc.name = r.name.clone();
-                    fc.enabled = r.enabled;
-                    fc
-                })
-            })
-            .collect();
-        self.racer.set_filters(active);
-        serde_json::to_value(row).map_err(|e| MonarrError::Internal(e.to_string()))
+        self.cp_racer_upsert_filter(body).await
     }
 
     #[cfg(feature = "media-feeds")]
@@ -1645,39 +1595,19 @@ impl MonarrRuntime {
     pub(super) async fn cp_racer_upsert_filter(&self, req: Value) -> Result<Value> {
         self.gate(ModuleId::Racer)?;
         self.ensure_mutations_allowed("racer_upsert_filter").await?;
-        let mut fc: monarr_racer::AutobrrFilterConfig =
-            serde_json::from_value(req.get("filter").cloned().unwrap_or_else(|| req.clone()))
-                .map_err(|e| MonarrError::Parse(format!("invalid autobrr filter config: {e}")))?;
-        if let Some(name) = req
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            fc.name = name.to_string();
+        let mut fc = monarr_racer::AutobrrFilterConfig::from_request(&req)?;
+        let id = fc
+            .id
+            .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
+            .clone();
+        // One filter too many would make the whole list fail to load.
+        let stored = self.racer_store.list_filters().await?;
+        if stored.iter().filter(|f| f.id != id).count() >= monarr_racer::MAX_COMPILED_FILTERS {
+            return Err(MonarrError::Policy(format!(
+                "racer filter limit reached ({})",
+                monarr_racer::MAX_COMPILED_FILTERS
+            )));
         }
-        if fc.name.trim().is_empty() {
-            return Err(MonarrError::Parse("missing racer filter 'name'".into()));
-        }
-        if let Some(enabled) = req.get("enabled").and_then(Value::as_bool) {
-            fc.enabled = enabled;
-        }
-        if let Some(prio) = req
-            .get("priority")
-            .and_then(Value::as_i64)
-            .and_then(|n| i32::try_from(n).ok())
-        {
-            fc.priority = prio;
-        }
-        monarr_racer::compile_filters(&[fc.clone()])?;
-        let id = req
-            .get("id")
-            .and_then(Value::as_str)
-            .or(fc.id.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let row = monarr_db::RacerFilterRow {
             id,
             name: fc.name.clone(),

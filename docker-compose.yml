@@ -15,10 +15,13 @@ services:
     cap_drop:
       - ALL
     # Minimal caps required for entrypoint volume ownership fixups and gosu privilege drop to PUID:PGID.
+    # KILL lets root tini forward SIGTERM to Monarr after it drops to PUID; without it `docker stop`
+    # ends in SIGKILL and the shutdown path (WAL truncation) never runs.
     cap_add:
       - CHOWN
       - DAC_OVERRIDE
       - FOWNER
+      - KILL
       - SETGID
       - SETUID
     security_opt:

@@ -67,6 +67,34 @@ fn stage(row: &TransferRow) -> Stage {
     }
 }
 
+/// Complete and healthy, so it belongs under Seeding.
+fn finished(row: &TransferRow) -> bool {
+    matches!(stage(row), Stage::Here | Stage::Importing)
+}
+
+/// How many finished transfers upload, wait for a peer, or are paused.
+fn seeding_line(all: usize, up: usize, paused: usize) -> String {
+    let ready = all.saturating_sub(up + paused);
+    let count = |n: usize| wall::thousands(n as u64);
+    let mut line = match (up, ready) {
+        (0, _) => format!("{} ready for anyone who asks.", count(ready)),
+        (_, 0) => format!("{} uploading now.", count(up)),
+        (_, 1) => format!(
+            "{} uploading now. The other 1 is ready for anyone who asks.",
+            count(up)
+        ),
+        _ => format!(
+            "{} uploading now. The other {} are ready for anyone who asks.",
+            count(up),
+            count(ready)
+        ),
+    };
+    if paused > 0 {
+        line.push_str(&format!(" {} paused.", count(paused)));
+    }
+    line
+}
+
 /// A row that is not simply here, with what the wall knows about its title.
 fn live(row: &TransferRow, wall: Option<&Wall>) -> Option<Frame> {
     let stage = stage(row);
@@ -89,7 +117,7 @@ fn live(row: &TransferRow, wall: Option<&Wall>) -> Option<Frame> {
             100
         },
         eta: if stage == Stage::Coming {
-            row.eta_secs
+            row.eta().unwrap_or(0)
         } else {
             0
         },
@@ -423,11 +451,11 @@ impl Boards {
     }
 
     pub(super) fn view(self, freed: RwSignal<Option<Sums>>) -> AnyView {
-        let report = wall::report(self.app);
         let present = Memo::new(move |_| {
             self.rows
                 .with(|rows| rows.iter().map(|r| r.hash.clone()).collect::<BTreeSet<_>>())
         });
+        let report = wall::report(self.app, move || present.track());
         d::dyn_v(move || {
             if self.arrange.with(|view| view == SPACE) {
                 self.by_space(report, present, freed)
@@ -466,7 +494,7 @@ impl Boards {
         let light = move || {
             let now = self.rows.try_with_untracked(|rows| {
                 rows.iter()
-                    .filter(|r| r.ul > 0)
+                    .filter(|r| r.ul > 0 && finished(r))
                     .map(|r| r.hash.clone())
                     .collect::<BTreeSet<_>>()
             });
@@ -503,6 +531,18 @@ impl Boards {
         let settled = Memo::new(move |_| {
             moving.with(|m| m.iter().map(|f| f.hash.clone()).collect::<BTreeSet<_>>())
         });
+        // Finished transfers, and how many of them are paused.
+        let done = Memo::new(move |_| {
+            self.rows.with(|rows| {
+                let mut counts = (0usize, 0usize);
+                for row in rows.iter().filter(|r| finished(r)) {
+                    counts.0 += 1;
+                    let bucket = transfer_bucket(&row.state, &row.client_state);
+                    counts.1 += usize::from(bucket == TransferBucket::Paused);
+                }
+                counts
+            })
+        });
         Effect::new(move |_| {
             again.track();
             present.track();
@@ -525,17 +565,8 @@ impl Boards {
             None => "Loading…".to_string(),
             Some(Err(())) => "The list of transfers could not be read.".into(),
             Some(Ok(_)) => {
-                let n = present
-                    .with(BTreeSet::len)
-                    .saturating_sub(settled.with(BTreeSet::len));
-                match lit.with(BTreeSet::len) {
-                    0 => format!("{} ready for anyone who asks.", wall::thousands(n as u64)),
-                    up => format!(
-                        "{} uploading now. The other {} are ready for anyone who asks.",
-                        wall::thousands(up as u64),
-                        wall::thousands(n.saturating_sub(up) as u64)
-                    ),
-                }
+                let (all, paused) = done.get();
+                seeding_line(all, lit.with(BTreeSet::len), paused)
             }
         };
         let rate = move |hash: &str| {
@@ -1079,7 +1110,7 @@ fn arrival_line(rows: &[TransferRow]) -> String {
     let coming: Vec<i64> = rows
         .iter()
         .filter(|r| stage(r) == Stage::Coming)
-        .map(|r| r.eta_secs)
+        .map(|r| r.eta().unwrap_or(0))
         .collect();
     let last = coming.iter().copied().max().unwrap_or_default();
     match coming.len() {
@@ -1138,6 +1169,25 @@ mod tests {
             arrival_line(&[coming(60), coming(0)]),
             "2 transfers on the way."
         );
+        // qBittorrent sends this for a transfer that will never finish.
+        assert_eq!(
+            arrival_line(&[coming(60), coming(8_640_000)]),
+            "2 transfers on the way."
+        );
+    }
+
+    #[test]
+    fn the_seeding_line_counts_each_finished_transfer_once() {
+        assert_eq!(seeding_line(5, 0, 0), "5 ready for anyone who asks.");
+        assert_eq!(
+            seeding_line(5, 2, 0),
+            "2 uploading now. The other 3 are ready for anyone who asks."
+        );
+        assert_eq!(
+            seeding_line(5, 2, 2),
+            "2 uploading now. The other 1 is ready for anyone who asks. 2 paused."
+        );
+        assert_eq!(seeding_line(2, 2, 0), "2 uploading now.");
     }
 
     fn entry(class: &str, on_disk: u64, only_here: u64) -> Value {

@@ -1213,7 +1213,10 @@ impl QbittorrentBackend {
                     }
                 }
 
-                updated_transfers.push(Self::to_transfer_info(entry_snapshot, &instance_id));
+                updated_transfers.push(Self::to_transfer_info(
+                    self.with_known_privacy(entry_snapshot),
+                    &instance_id,
+                ));
             }
 
             if was_full_update && was_initialized {
@@ -1422,7 +1425,10 @@ impl QbittorrentBackend {
         let instance_id = self.instance_id();
         let mut out = Vec::with_capacity(st.torrents.len());
         for q in st.torrents.values() {
-            out.push(Self::to_transfer_info(q.clone(), instance_id));
+            out.push(Self::to_transfer_info(
+                self.with_known_privacy(q.clone()),
+                instance_id,
+            ));
         }
         out.sort_by(|a, b| a.info_hash.cmp(&b.info_hash));
         Some(out)

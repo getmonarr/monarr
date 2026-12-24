@@ -14,9 +14,11 @@ pub mod qbit;
 pub mod queue_control;
 pub mod reader_proof;
 pub mod secret;
+pub mod time;
 pub mod traits;
 pub mod types;
 pub mod vault;
+pub mod xml;
 
 pub use arr::*;
 pub use config::{
@@ -67,6 +69,7 @@ pub use secret::{
     redact_audit_detail, redact_embedded_urls, redact_json_secrets, redact_text_secrets,
     redact_url_secrets, SecretString,
 };
+pub use time::{utc_days_ago, utc_days_from, utc_secs_ago, utc_secs_from};
 pub use traits::{
     ArrCatalogDomain, ByteVerificationAdmission, ByteVerifyPermit, IndexerClient,
     LifecycleCoordinator, Module, PolicySyncProvider, PostImportProcessor, ResolvedDownloadSpec,
@@ -77,6 +80,7 @@ pub use vault::{
     lookup_known_secret, mask_secret_hint, validate_secret_key, KnownSecretSpec,
     SecretCatalogEntry, SecretVault, KNOWN_SECRETS,
 };
+pub use xml::{escape_xml, strip_invalid_xml_chars};
 pub use zeroize::Zeroizing;
 
 /// Normalize an arbitrary incident identifier fragment into a stable lowercase hyphenated slug
@@ -102,4 +106,14 @@ pub fn normalize_incident_slug(raw: &str) -> String {
     } else {
         trimmed
     }
+}
+
+/// A stable number for clients that only know numeric ids.
+pub fn deterministic_compat_id(raw: &str, offset: u64) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in raw.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    (hash % 1_000_000_000).saturating_add(offset).max(1)
 }

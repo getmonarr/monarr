@@ -828,32 +828,49 @@ fn table_columns(conn: &Connection, table: &str) -> BTreeSet<String> {
     cols
 }
 
-fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
-    let mut reader = quick_xml::Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-    let mut buf = Vec::new();
-    let mut inside = false;
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(quick_xml::events::Event::Start(e)) if e.name().as_ref() == tag.as_bytes() => {
-                inside = true;
-            }
-            Ok(quick_xml::events::Event::Text(t)) if inside => {
-                let s = t
-                    .decode()
-                    .map(|v| v.trim().to_string())
-                    .unwrap_or_else(|_| String::from_utf8_lossy(t.as_ref()).trim().to_string());
-                return if s.is_empty() { None } else { Some(s) };
-            }
-            Ok(quick_xml::events::Event::End(e)) if e.name().as_ref() == tag.as_bytes() => {
-                inside = false;
-            }
-            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-        buf.clear();
+/// The text an event adds to its element. The parser reports every entity by itself.
+pub(crate) fn xml_text(event: &quick_xml::events::Event<'_>) -> Option<String> {
+    use quick_xml::events::Event;
+    match event {
+        Event::Text(t) => t.decode().ok().map(|s| s.into_owned()),
+        Event::GeneralRef(r) => match r.resolve_char_ref() {
+            Ok(Some(c)) => Some(c.to_string()),
+            _ => quick_xml::escape::resolve_xml_entity(&r.decode().ok()?).map(str::to_string),
+        },
+        _ => None,
     }
-    None
+}
+
+pub(crate) fn xml_attr(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
+    attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned())
+}
+
+/// The trimmed text of the first `tag` that has any.
+pub(crate) fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut text = None;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) if e.name().as_ref() == tag.as_bytes() => {
+                text = Some(String::new());
+            }
+            Ok(Event::End(e)) if e.name().as_ref() == tag.as_bytes() => {
+                let found = text.take().unwrap_or_default();
+                if !found.trim().is_empty() {
+                    return Some(found.trim().to_string());
+                }
+            }
+            Ok(Event::Eof) | Err(_) => return None,
+            Ok(event) => {
+                if let Some(text) = &mut text {
+                    text.push_str(&xml_text(&event).unwrap_or_default());
+                }
+            }
+        }
+    }
 }
 
 // ---- 1. Servarr Harvester (Sonarr/Radarr/Prowlarr/Lidarr/Readarr/Chaptarr/Whisparr) ----
@@ -2538,6 +2555,14 @@ fn push_usenet_provider_password(
     Some(slot)
 }
 
+/// SABnzbd quotes empty values and those with characters such as `#`.
+fn unquote_ini(value: &str) -> &str {
+    ["\"\"\"", "'''", "\"", "'"]
+        .into_iter()
+        .find_map(|q| value.strip_prefix(q)?.strip_suffix(q))
+        .unwrap_or(value)
+}
+
 fn harvest_sabnzbd(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
     let Some(dir) = app.config_dir.clone() else {
         return;
@@ -2662,7 +2687,7 @@ fn harvest_sabnzbd(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
             continue;
         };
         let key = k.trim().to_ascii_lowercase();
-        let val = v.trim();
+        let val = unquote_ini(v.trim());
         if section == "misc" {
             match key.as_str() {
                 "port" => {
@@ -2891,7 +2916,7 @@ fn harvest_plex(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
             {
                 for attr in e.attributes().flatten() {
                     let k = String::from_utf8_lossy(attr.key.as_ref()).to_string();
-                    let v = String::from_utf8_lossy(&attr.value).to_string();
+                    let v = xml_attr(&attr);
                     match k.as_str() {
                         "PlexOnlineToken" if !v.trim().is_empty() => {
                             let plex_slot = if app.id == "plex" {
@@ -4215,6 +4240,30 @@ mod tests {
             notes: Vec::new(),
             metadata: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn sabnzbd_values_lose_only_their_quotes() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("sabnzbd.ini"),
+            "[servers]\n\
+             [[open]]\nhost = news.open.example\nusername = \"\"\npassword = \"\"\n\
+             [[paid]]\nhost = news.paid.example\nusername = me\npassword = \"p#1, 'x'\"\n",
+        )
+        .unwrap();
+        let dir = Some(tmp.path().to_path_buf());
+        let mut apps = vec![make_test_app("sabnzbd", UpstreamAppKind::Sabnzbd, dir)];
+        let out = harvest_all_apps(&mut apps);
+        let [open, paid] = out.ecosystem.usenet_servers.as_slice() else {
+            panic!("{:?}", out.ecosystem.usenet_servers);
+        };
+        assert_eq!((&open.username, &open.password_slot), (&None, &None));
+        assert_eq!(paid.username.as_deref(), Some("me"));
+        let [password] = out.secrets.as_slice() else {
+            panic!("one password expected");
+        };
+        assert_eq!(password.value.expose_secret(), "p#1, 'x'");
     }
 
     #[test]

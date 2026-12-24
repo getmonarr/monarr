@@ -112,9 +112,6 @@ media_roots = ["./monarr-data/media"]
 staging_dir = "./monarr-data/staging"
 # hardlink | hardlink_or_copy | copy | move
 import_mode = "hardlink_or_copy"
-# safe_hardlink | torrent_only | force_delete
-delete_policy = "safe_hardlink"
-preserve_hardlinks_default = true
 
 [clients]
 # qbittorrent | transmission | usenet
@@ -318,8 +315,6 @@ enabled_on_announce = false
 allow_partial_match = true
 verify_pieces_before_inject = true
 inject_paused = false
-# Note: cross-crate enforcement of skip_hash_check_on_verified is tracked in monarr-crossseed.
-skip_hash_check_on_verified = false
 link_dir = "./monarr-data/cross-seeds"
 category = "cross-seed"
 max_size_diff_bytes = 5242880
@@ -338,9 +333,9 @@ default_min_ratio = 1.0
 default_delete_policy = "safe_hardlink"
 prune_unregistered = true
 # Grace period after added_at before unregistered tracker status is eligible for prune.
-unregistered_grace_secs = 300
+unregistered_grace_secs = 3600
 # Tags whose torrents are protected from pruning.
-protected_tags = ["cross-seed", "keep"]
+protected_tags = ["cross-seed", "cross-seed-partial", "keep"]
 # Hydrate per-torrent file lists and tracker statuses from external clients during audit.
 exhaustive_client_audit = false
 # Retention window for persisted guardian_audit_log rows.

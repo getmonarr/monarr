@@ -189,7 +189,9 @@ pub struct CardigannCaps {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CardigannCategoryMapping {
+    #[serde(deserialize_with = "de_string_lenient")]
     pub id: String,
+    #[serde(deserialize_with = "de_string_lenient")]
     pub cat: String,
     #[serde(default)]
     pub desc: Option<String>,
@@ -240,8 +242,9 @@ pub struct CardigannSearch {
     #[serde(default)]
     pub keywordsfilters: Vec<CardigannFilter>,
     pub rows: CardigannRows,
-    #[serde(default)]
-    pub fields: BTreeMap<String, CardigannField>,
+    /// In file order: a field can use `.Result` of the ones above it.
+    #[serde(default, with = "ordered_map")]
+    pub fields: Vec<(String, CardigannField)>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -251,7 +254,7 @@ pub struct CardigannSearchPath {
     pub method: Option<String>,
     #[serde(default, deserialize_with = "de_string_map_lenient")]
     pub inputs: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_strings_lenient")]
     pub categories: Vec<String>,
     #[serde(default)]
     pub response: Option<CardigannResponseType>,
@@ -307,16 +310,21 @@ pub struct CardigannFieldSpec {
     pub selector: Option<String>,
     #[serde(default)]
     pub attribute: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_lenient")]
     pub text: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_lenient")]
     pub default: Option<String>,
     #[serde(default)]
     pub optional: Option<bool>,
     #[serde(default)]
     pub remove: Option<String>,
-    #[serde(default)]
-    pub case: BTreeMap<String, String>,
+    /// In file order: the first match wins.
+    #[serde(
+        default,
+        serialize_with = "ordered_map::serialize",
+        deserialize_with = "de_cases"
+    )]
+    pub case: Vec<(String, String)>,
     #[serde(default)]
     pub filters: Vec<CardigannFilter>,
 }
@@ -333,6 +341,76 @@ pub struct CardigannFilter {
 pub enum CardigannFilterArgs {
     Many(Vec<Value>),
     Single(Value),
+}
+
+/// A YAML mapping whose order matters.
+mod ordered_map {
+    use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+    use serde::{Serialize, Serializer};
+    use std::marker::PhantomData;
+
+    pub fn serialize<S: Serializer, T: Serialize>(
+        entries: &[(String, T)],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(entries.iter().map(|(k, v)| (k, v)))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<(String, T)>, D::Error> {
+        struct Entries<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Entries<T> {
+            type Value = Vec<(String, T)>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a mapping")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    out.push(entry);
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_map(Entries(PhantomData))
+    }
+}
+
+// Definitions write numbers and booleans without quotes where text is meant (`id: 1`, `"*": 0`).
+
+fn de_string_lenient<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(|v| value_to_string(&v))
+}
+
+fn de_opt_string_lenient<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    Ok(raw.as_ref().map(value_to_string))
+}
+
+fn de_strings_lenient<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Vec::<Value>::deserialize(deserializer)?;
+    Ok(raw.iter().map(value_to_string).collect())
+}
+
+fn de_cases<'de, D>(deserializer: D) -> std::result::Result<Vec<(String, String)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Vec<(String, Value)> = ordered_map::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .map(|(k, v)| (k, value_to_string(&v)))
+        .collect())
 }
 
 fn de_string_map_lenient<'de, D>(
@@ -1188,6 +1266,7 @@ pub fn apply_filters(input: &str, filters: &[CardigannFilter], ctx: &TemplateCon
     val
 }
 
+/// Tracker pages count in steps of 1024 even when they print `GB`, as Prowlarr assumes too.
 pub fn parse_human_size(raw: &str) -> Option<u64> {
     let cleaned = raw.trim().replace(',', "");
     if cleaned.is_empty() {
@@ -1211,14 +1290,10 @@ pub fn parse_human_size(raw: &str) -> Option<u64> {
     let unit = cleaned[num_end..].trim().to_ascii_lowercase();
     let mult: f64 = match unit.as_str() {
         "" | "b" | "bytes" => 1.0,
-        "kb" => 1000.0,
-        "kib" | "k" => 1024.0,
-        "mb" => 1000.0 * 1000.0,
-        "mib" | "m" => 1024.0 * 1024.0,
-        "gb" => 1000.0 * 1000.0 * 1000.0,
-        "gib" | "g" => 1024.0 * 1024.0 * 1024.0,
-        "tb" => 1000.0 * 1000.0 * 1000.0 * 1000.0,
-        "tib" | "t" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "kb" | "kib" | "k" => 1024.0,
+        "mb" | "mib" | "m" => 1024.0 * 1024.0,
+        "gb" | "gib" | "g" => 1024.0 * 1024.0 * 1024.0,
+        "tb" | "tib" | "t" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
         _ => return None,
     };
     Some((num * mult).max(0.0) as u64)
@@ -1270,28 +1345,36 @@ pub fn parse_cardigann_date(raw: &str, custom_fmt: Option<&str>) -> Option<DateT
     if low == "just now" || low == "now" {
         return Some(Utc::now());
     }
-    if let Some(num) = low
-        .split_whitespace()
-        .next()
-        .and_then(|s| s.parse::<i64>().ok())
-    {
-        if low.contains("sec") {
-            return Some(Utc::now() - ChronoDuration::seconds(num));
+    parse_age(&low).and_then(|age| Utc::now().checked_sub_signed(age))
+}
+
+/// An age such as `3 days ago` or `5 hours, 3 mins`.
+fn parse_age(text: &str) -> Option<ChronoDuration> {
+    let mut words = text
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|w| !w.is_empty());
+    let mut secs = None;
+    while let Some(num) = words.next().and_then(|w| w.parse::<f64>().ok()) {
+        let unit = words.next()?;
+        let unit_secs = [
+            ("sec", 1.0),
+            ("min", 60.0),
+            ("hour", 3_600.0),
+            ("hr", 3_600.0),
+            ("day", 86_400.0),
+            ("week", 604_800.0),
+            ("month", 2_592_000.0),
+            ("year", 31_536_000.0),
+        ]
+        .into_iter()
+        .find_map(|(name, secs)| unit.starts_with(name).then_some(secs))?;
+        if num < 0.0 {
+            return None;
         }
-        if low.contains("min") {
-            return Some(Utc::now() - ChronoDuration::minutes(num));
-        }
-        if low.contains("hour") || low.contains("hr") {
-            return Some(Utc::now() - ChronoDuration::hours(num));
-        }
-        if low.contains("day") {
-            return Some(Utc::now() - ChronoDuration::days(num));
-        }
-        if low.contains("week") {
-            return Some(Utc::now() - ChronoDuration::weeks(num));
-        }
+        secs = Some(secs.unwrap_or(0.0) + num * unit_secs);
     }
-    None
+    // The numbers are remote page text: an absurd age is no date, never a panic.
+    ChronoDuration::try_seconds(secs? as i64)
 }
 
 // ---- Lightweight Pure-Rust HTML DOM & CSS Selector Engine ----
@@ -1341,7 +1424,7 @@ impl HtmlNode {
     fn collect_text(&self, buf: &mut String) {
         let mut stack = vec![self];
         while let Some(node) = stack.pop() {
-            if !node.text.is_empty() {
+            if !node.text.trim().is_empty() {
                 if !buf.is_empty() && !buf.ends_with(' ') {
                     buf.push(' ');
                 }
@@ -1354,14 +1437,43 @@ impl HtmlNode {
     }
 }
 
+/// Decode numeric entities and the common named ones, each once. Others stay as they are.
 fn decode_html_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ")
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let decoded = rest.find(';').filter(|end| *end <= 10).and_then(|end| {
+            let ch = match &rest[1..end] {
+                "amp" => '&',
+                "lt" => '<',
+                "gt" => '>',
+                "quot" => '"',
+                "apos" => '\'',
+                "nbsp" => ' ',
+                "ndash" => '\u{2013}',
+                "mdash" => '\u{2014}',
+                name => {
+                    let code = name.strip_prefix('#')?;
+                    let code = match code.strip_prefix(['x', 'X']) {
+                        Some(hex) => u32::from_str_radix(hex, 16),
+                        None => code.parse(),
+                    };
+                    match char::from_u32(code.ok()?)? {
+                        '\u{a0}' => ' ',
+                        c => c,
+                    }
+                }
+            };
+            Some((ch, end + 1))
+        });
+        let (ch, len) = decoded.unwrap_or(('&', 1));
+        out.push(ch);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn is_void_html_tag(tag: &str) -> bool {
@@ -1440,6 +1552,44 @@ fn parse_html_attrs(raw: &str) -> (BTreeMap<String, String>, bool) {
     (attrs, self_closing)
 }
 
+/// Where a tag ends. A `>` inside a quoted attribute, such as a tooltip with markup, does not end it.
+fn html_tag_end(tag: &str) -> Option<usize> {
+    let mut quote = None;
+    let mut last = ' ';
+    for (i, c) in tag.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => continue,
+            None if c == '>' => return Some(i),
+            None if last == '=' && matches!(c, '"' | '\'') => quote = Some(c),
+            None => {}
+        }
+        if !c.is_whitespace() {
+            last = c;
+        }
+    }
+    // A quote that never closes.
+    tag.find('>')
+}
+
+/// What follows the end tag of a script or style element. A `<` inside one starts no tag.
+fn after_raw_text<'a>(rest: &'a str, tag: &str) -> &'a str {
+    let mut from = 0;
+    while let Some(at) = rest[from..].find("</") {
+        let name = from + at + 2;
+        if rest
+            .get(name..name + tag.len())
+            .is_some_and(|n| n.eq_ignore_ascii_case(tag))
+        {
+            return rest[name..]
+                .find('>')
+                .map_or("", |gt| &rest[name + gt + 1..]);
+        }
+        from = name;
+    }
+    ""
+}
+
 fn parse_html_tree_checked(html: &str, indexer_id: &str) -> Result<HtmlNode> {
     let mut stack = vec![HtmlNode {
         tag: "root".to_string(),
@@ -1476,7 +1626,7 @@ fn parse_html_tree_checked(html: &str, indexer_id: &str) -> Result<HtmlNode> {
             }
             break;
         }
-        let Some(gt) = rest.find('>') else {
+        let Some(gt) = html_tag_end(rest) else {
             break;
         };
         let tag_inner = &rest[..gt];
@@ -1523,7 +1673,11 @@ fn parse_html_tree_checked(html: &str, indexer_id: &str) -> Result<HtmlNode> {
                 children: Vec::new(),
             };
             node_count += 1;
-            if self_closing || is_void_html_tag(&tag) {
+            let raw_text = matches!(tag.as_str(), "script" | "style");
+            if raw_text && !self_closing {
+                rest = after_raw_text(rest, &tag);
+            }
+            if self_closing || raw_text || is_void_html_tag(&tag) {
                 if let Some(parent) = stack.last_mut() {
                     parent.children.push(node);
                 }
@@ -2013,12 +2167,19 @@ fn extract_html_field(row: &HtmlNode, spec: &CardigannFieldSpec, ctx: &TemplateC
         raw
     };
     let filtered = apply_filters(&resolved, &spec.filters, ctx);
-    if !spec.case.is_empty() {
-        if let Some(mapped) = spec.case.get(&filtered).or_else(|| spec.case.get("*")) {
-            return render_template(mapped, ctx);
-        }
+    // In a page the cases are selectors, such as `img[alt="Freeleech"]`. A plain value works too.
+    let mapped = spec.case.iter().find(|(key, _)| {
+        key == "*"
+            || *key == filtered
+            || target.is_some_and(|node| {
+                matches!(parse_selector_chain(key).as_slice(), [(_, own)] if matches_simple(node, own, 0, 1))
+                    || !select_nodes(node, key).is_empty()
+            })
+    });
+    match mapped {
+        Some((_, value)) => render_template(value, ctx),
+        None => filtered,
     }
-    filtered
 }
 
 // ---- JSONPath Extractor ----
@@ -2089,12 +2250,14 @@ fn extract_json_field(row: &Value, spec: &CardigannFieldSpec, ctx: &TemplateCont
         raw
     };
     let filtered = apply_filters(&resolved, &spec.filters, ctx);
-    if !spec.case.is_empty() {
-        if let Some(mapped) = spec.case.get(&filtered).or_else(|| spec.case.get("*")) {
-            return render_template(mapped, ctx);
-        }
+    let mapped = spec
+        .case
+        .iter()
+        .find(|(key, _)| key == "*" || *key == filtered);
+    match mapped {
+        Some((_, value)) => render_template(value, ctx),
+        None => filtered,
     }
-    filtered
 }
 
 // ---- XML Row Extractor ----
@@ -2139,7 +2302,7 @@ fn parse_xml_nodes_checked(xml: &str, indexer_id: &str) -> Result<Vec<HtmlNode>>
                 let mut attrs = BTreeMap::new();
                 for attr in e.attributes().flatten() {
                     let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
-                    let v = String::from_utf8_lossy(attr.value.as_ref()).to_string();
+                    let v = crate::rss::attr_value(&attr);
                     attrs.insert(k, v);
                 }
                 node_count += 1;
@@ -2165,7 +2328,7 @@ fn parse_xml_nodes_checked(xml: &str, indexer_id: &str) -> Result<Vec<HtmlNode>>
                 let mut attrs = BTreeMap::new();
                 for attr in e.attributes().flatten() {
                     let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
-                    let v = String::from_utf8_lossy(attr.value.as_ref()).to_string();
+                    let v = crate::rss::attr_value(&attr);
                     attrs.insert(k, v);
                 }
                 node_count += 1;
@@ -2179,19 +2342,21 @@ fn parse_xml_nodes_checked(xml: &str, indexer_id: &str) -> Result<Vec<HtmlNode>>
                 }
             }
             Ok(XmlEvent::Text(ref e)) => {
-                let txt = String::from_utf8_lossy(e.as_ref()).to_string();
-                if !txt.trim().is_empty() {
-                    if let Some(top) = stack.last_mut() {
-                        top.text.push_str(txt.trim());
-                    }
+                if let Some(top) = stack.last_mut() {
+                    top.text.push_str(&String::from_utf8_lossy(e.as_ref()));
+                }
+            }
+            // Reading the text of the node decodes it.
+            Ok(XmlEvent::GeneralRef(ref e)) => {
+                if let Some(top) = stack.last_mut() {
+                    top.text.push('&');
+                    top.text.push_str(&String::from_utf8_lossy(e.as_ref()));
+                    top.text.push(';');
                 }
             }
             Ok(XmlEvent::CData(ref e)) => {
-                let txt = String::from_utf8_lossy(e.as_ref()).to_string();
-                if !txt.trim().is_empty() {
-                    if let Some(top) = stack.last_mut() {
-                        top.text.push_str(txt.trim());
-                    }
+                if let Some(top) = stack.last_mut() {
+                    top.text.push_str(&String::from_utf8_lossy(e.as_ref()));
                 }
             }
             Ok(XmlEvent::End(_)) => {
@@ -2375,12 +2540,12 @@ fn build_candidate_from_fields(
         .get("size")
         .and_then(|s| parse_human_size(s))
         .unwrap_or(0);
-    let seeders = fields
-        .get("seeders")
-        .and_then(|s| s.trim().parse::<u32>().ok());
-    let leechers = fields
-        .get("leechers")
-        .and_then(|s| s.trim().parse::<u32>().ok());
+    let count = |name: &str| {
+        let digits = fields.get(name)?.trim().replace(',', "");
+        digits.parse::<u32>().ok()
+    };
+    let seeders = count("seeders");
+    let leechers = count("leechers");
     let dl_factor = fields
         .get("downloadvolumefactor")
         .and_then(|s| s.trim().parse::<f64>().ok())
@@ -3019,6 +3184,136 @@ mod tests {
         Router,
     };
     use tokio::net::TcpListener;
+
+    #[test]
+    fn relative_dates_from_remote_pages_never_panic() {
+        let date = parse_cardigann_date("3 days ago", None).unwrap();
+        assert_eq!((Utc::now() - date).num_days(), 3);
+        for raw in [
+            "99999999 days ago",
+            "9223372036854775807 seconds ago",
+            "9223372036854775807 weeks ago",
+        ] {
+            assert_eq!(parse_cardigann_date(raw, None), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn ages_add_up_and_know_months_and_years() {
+        for (raw, minutes) in [
+            ("5 hours, 3 mins ago", 303),
+            ("1.5 hours", 90),
+            ("2 months ago", 60 * 1440),
+            ("1 year 1 day", 366 * 1440),
+        ] {
+            let date = parse_cardigann_date(raw, None).expect(raw);
+            assert_eq!((Utc::now() - date).num_minutes(), minutes, "{raw}");
+        }
+        for raw in ["12 Dec", "-3 days", "3", "soon"] {
+            assert_eq!(parse_cardigann_date(raw, None), None, "{raw}");
+        }
+    }
+
+    /// Written the way published definitions are: plain numbers, fields that build on the ones
+    /// above them, and cases that are selectors.
+    const PUBLISHED_STYLE: &str = r#"
+id: published
+name: Published
+links:
+  - https://tracker.example/
+caps:
+  categorymappings:
+    - { id: 1, cat: Movies/HD }
+search:
+  paths:
+    - path: browse.php
+      categories: [1]
+  rows:
+    selector: tr.row
+  fields:
+    title_short:
+      selector: a.title
+    title_full:
+      optional: true
+      selector: a.title
+      attribute: title
+    title:
+      text: "{{ if .Result.title_full }}{{ .Result.title_full }}{{ else }}{{ .Result.title_short }}{{ end }}"
+    category:
+      text: 1
+    download:
+      selector: a.dl
+      attribute: href
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeds
+    downloadvolumefactor:
+      case:
+        'img[alt="Free"]': 0
+        "*": 1
+"#;
+
+    fn run(yaml: &str, format: CardigannResponseFormat, body: &str) -> Vec<ReleaseCandidate> {
+        let def = parse_cardigann_yaml(yaml).unwrap();
+        let ctx = TemplateContext::default();
+        let base = "https://tracker.example";
+        execute_cardigann_response(&def, "t", "T", base, format, body, &ctx)
+            .unwrap()
+            .candidates
+    }
+
+    #[test]
+    fn published_definitions_read_real_tracker_pages() {
+        let page = r#"<html><head><script>if (a<b) { document.write("<tr class='row'>"); }</script></head>
+<table>
+<tr class="row"><td><img alt="Free">
+  <a class="title" title="Grey&#039;s Anatomy S01E01 &amp;amp; More"
+     onmouseover="return tip('<img src=&quot;x.jpg&quot;>')" href="/t/1">Grey&#039;s Ana...</a></td>
+  <td><a onclick='go(">")' class="dl" href="/dl/1?a=1&amp;b=2">DL</a></td>
+  <td class="size">1.5 GB</td><td class="seeds">1,234</td></tr>
+<tr class="row"><td><a class="title" href="/t/2">Don&#x27;t &#8211; Look</a></td>
+  <td><a class="dl" href="/dl/2">DL</a></td>
+  <td class="size">700 MB</td><td class="seeds">3</td></tr>
+</table></html>"#;
+        let found = run(PUBLISHED_STYLE, CardigannResponseFormat::Html, page);
+        let [first, second] = found.as_slice() else {
+            panic!("{found:?}");
+        };
+        assert_eq!(first.title, "Grey's Anatomy S01E01 &amp; More");
+        assert_eq!(first.download_url, "https://tracker.example/dl/1?a=1&b=2");
+        assert_eq!(first.size_bytes, 3 << 29);
+        assert_eq!(first.seeders, Some(1234));
+        assert_eq!(first.categories, [2040]);
+        assert!(first.is_freeleech);
+        assert_eq!(second.title, "Don't \u{2013} Look");
+        assert!(!second.is_freeleech);
+    }
+
+    #[test]
+    fn xml_rows_keep_ampersands_in_titles_and_links() {
+        let yaml = r#"
+id: xml
+name: XML
+search:
+  rows:
+    selector: item
+  fields:
+    title: title
+    download:
+      selector: enclosure
+      attribute: url
+"#;
+        let feed = r#"<?xml version="1.0"?><rss><channel><item>
+<title>Law &amp; Order S01E01</title>
+<enclosure url="https://tracker.example/dl?id=1&amp;key=2"/></item></channel></rss>"#;
+        let found = run(yaml, CardigannResponseFormat::Xml, feed);
+        assert_eq!(found[0].title, "Law & Order S01E01");
+        assert_eq!(
+            found[0].download_url,
+            "https://tracker.example/dl?id=1&key=2"
+        );
+    }
 
     #[test]
     fn rejects_oversized_deep_or_btn_cardigann_yaml() {

@@ -5210,8 +5210,13 @@ fn render_release_editor_modal(ctx: ProfilesCtx) -> AnyView {
                 "flex wrap",
                 vec![
                     sk::btn("btn", "Cancel", move || f.open.set(false)),
-                    sk::btn("btn primary", "Save Release Profile", move || {
-                        match f.build_payload() {
+                    sk::btn_busy_dis(
+                        "btn primary",
+                        "Save Release Profile",
+                        "Saving...",
+                        Box::new(move || ctx.modal_saving.get()),
+                        Box::new(move || ctx.modal_saving.get()),
+                        Box::new(move || match f.build_payload() {
                             Ok((id, body)) => save_by_id(
                                 ctx,
                                 f.open,
@@ -5221,8 +5226,8 @@ fn render_release_editor_modal(ctx: ProfilesCtx) -> AnyView {
                                 "Release profile saved",
                             ),
                             Err(msg) => ctx.app.toast("warn", msg),
-                        }
-                    }),
+                        }),
+                    ),
                 ],
             ))
         },
@@ -5305,8 +5310,13 @@ fn render_delay_editor_modal(ctx: ProfilesCtx) -> AnyView {
                 "flex wrap",
                 vec![
                     sk::btn("btn", "Cancel", move || f.open.set(false)),
-                    sk::btn("btn primary", "Save Delay Profile", move || {
-                        match f.build_payload() {
+                    sk::btn_busy_dis(
+                        "btn primary",
+                        "Save Delay Profile",
+                        "Saving...",
+                        Box::new(move || ctx.modal_saving.get()),
+                        Box::new(move || ctx.modal_saving.get()),
+                        Box::new(move || match f.build_payload() {
                             Ok((id, body)) => save_by_id(
                                 ctx,
                                 f.open,
@@ -5316,8 +5326,8 @@ fn render_delay_editor_modal(ctx: ProfilesCtx) -> AnyView {
                                 "Delay profile saved",
                             ),
                             Err(msg) => ctx.app.toast("warn", msg),
-                        }
-                    }),
+                        }),
+                    ),
                 ],
             ))
         },
@@ -5675,7 +5685,11 @@ fn render_naming_tab(ctx: ProfilesCtx) -> AnyView {
                                                     let _ = ctx.modal_saving.try_set(false);
                                                     match res {
                                                         Ok(v) => {
-                                                            nf.apply_value(&v, &k);
+                                                            if ctx.kind.try_get_untracked().as_ref()
+                                                                == Some(&k)
+                                                            {
+                                                                nf.apply_value(&v, &k);
+                                                            }
                                                             ctx.app.toast(
                                                                 "ok",
                                                                 "Raw naming JSON saved",
@@ -6078,20 +6092,27 @@ fn render_import_list_editor_modal(ctx: ProfilesCtx) -> AnyView {
                 "flex wrap",
                 vec![
                     sk::btn("btn", "Cancel", move || f.open.set(false)),
-                    sk::btn("btn primary", "Save Import List", move || {
-                        let existing_id = f.id.get_untracked().trim().to_string();
-                        match f.to_payload() {
-                            Ok(body) => save_by_id(
-                                ctx,
-                                f.open,
-                                "/api/v1/import-lists",
-                                &existing_id,
-                                body,
-                                "Import list saved",
-                            ),
-                            Err(msg) => ctx.app.toast("warn", msg),
-                        }
-                    }),
+                    sk::btn_busy_dis(
+                        "btn primary",
+                        "Save Import List",
+                        "Saving...",
+                        Box::new(move || ctx.modal_saving.get()),
+                        Box::new(move || ctx.modal_saving.get()),
+                        Box::new(move || {
+                            let existing_id = f.id.get_untracked().trim().to_string();
+                            match f.to_payload() {
+                                Ok(body) => save_by_id(
+                                    ctx,
+                                    f.open,
+                                    "/api/v1/import-lists",
+                                    &existing_id,
+                                    body,
+                                    "Import list saved",
+                                ),
+                                Err(msg) => ctx.app.toast("warn", msg),
+                            }
+                        }),
+                    ),
                 ],
             ))
         },

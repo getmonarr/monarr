@@ -1128,7 +1128,9 @@ fn validate_opml_xml_safety(xml: &str) -> std::result::Result<(), Response> {
                     continue;
                 }
             }
-            cursor = idx + 1;
+            // An unquoted value may start with a multi-byte character, so resume at it rather
+            // than one byte into it.
+            cursor = idx;
         }
     }
     Ok(())
@@ -8641,6 +8643,17 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::FORBIDDEN);
         assert!(!err_body.to_string().contains("secret-rss"));
+
+        // An unquoted non-ASCII attribute value must not abort the server.
+        let (st, _, _) = send_req(
+            &app,
+            "POST",
+            "/api/v1/feeds/rss/opml",
+            auth,
+            Some(json!({ "xml": "<opml><outline xmlUrl=\u{e9}/><outline xmlUrl=\"http://127.0.0.1/x\"/></opml>" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
 
         // 5. YouTube presets & Kometa rules reject path traversal and restricted media kinds.
         let (st, _, _) = send_req(

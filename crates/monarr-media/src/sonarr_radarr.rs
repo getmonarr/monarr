@@ -26,8 +26,9 @@ use monarr_db::rusqlite::params;
 #[cfg(feature = "movies")]
 use monarr_db::WantedCutoffMovieRow;
 use monarr_db::{
-    BlocklistEntryRow, CustomFormatRow, DelayProfileRow, ImportExclusionRow, MediaFileDetailsRow,
-    MediaFileEntry, MovieCollectionRow, QualityDefinitionRow, QualityProfileRow, ReleaseProfileRow,
+    BlocklistEntryRow, CustomFormatRow, Database, DelayProfileRow, ImportExclusionRow,
+    MediaFileDetailsRow, MediaFileEntry, MovieCollectionRow, QualityDefinitionRow,
+    QualityProfileRow, ReleaseProfileRow,
 };
 #[cfg(feature = "tv")]
 use monarr_scoring::{
@@ -735,22 +736,16 @@ impl MediaManager {
 
     pub async fn load_delay_profiles_for(&self, kind: MediaKind) -> Vec<DelayProfile> {
         self.db
-            .list_delay_profiles(Some(kind))
+            .with_conn(move |conn| monarr_scoring::load_delay_profiles_conn(conn, kind, false))
             .await
             .unwrap_or_default()
-            .into_iter()
-            .filter_map(|row| serde_json::from_value::<DelayProfile>(row.profile_json).ok())
-            .collect()
     }
 
     pub async fn load_release_profiles_for(&self, kind: MediaKind) -> Vec<ReleaseProfile> {
         self.db
-            .list_release_profiles(Some(kind))
+            .with_conn(move |conn| monarr_scoring::load_release_profiles_conn(conn, kind, false))
             .await
             .unwrap_or_default()
-            .into_iter()
-            .filter_map(|row| serde_json::from_value::<ReleaseProfile>(row.profile_json).ok())
-            .collect()
     }
 
     pub async fn load_sonarr_naming(&self) -> SonarrNamingConfig {
@@ -1755,14 +1750,15 @@ impl MediaManager {
                     .await?;
                 profiles
                     .iter()
-                    .enumerate()
-                    .find(|(idx, p)| {
-                        crate::domain_automation::compat_quality_profile_id(&p.id, "radarr:", *idx)
-                            == target_pid
-                            || p.id == target_pid.to_string()
-                            || p.profile_json.get("id").and_then(Value::as_u64) == Some(target_pid)
+                    .find(|p| p.compat_id == target_pid)
+                    .or_else(|| {
+                        profiles.iter().find(|p| {
+                            p.id == target_pid.to_string()
+                                || p.profile_json.get("id").and_then(Value::as_u64)
+                                    == Some(target_pid)
+                        })
                     })
-                    .map(|(_, p)| p.name.clone())
+                    .map(|p| p.name.clone())
                     .ok_or_else(|| {
                         MonarrError::NotFound(format!("movie quality profile {qp_id} not found"))
                     })?
@@ -2936,6 +2932,7 @@ impl MediaManager {
                             .ok()
                         })
                         .map(|qp| QualityProfileRow {
+                            compat_id: 0,
                             id: qp.id.clone(),
                             name: qp.name.clone(),
                             kind,
@@ -3345,6 +3342,7 @@ impl MediaManager {
                         .map(|d| d.with_timezone(&Utc));
                     let ep_meta = json!({
                         "sonarr_episode_id": ep.get("id").and_then(Value::as_u64),
+                        "air_date": ep.get("airDate").and_then(Value::as_str),
                         "tvdb_id": ep.get("tvdbId").and_then(Value::as_u64),
                         "absolute_episode_number": ep.get("absoluteEpisodeNumber").and_then(Value::as_i64),
                         "scene_season_number": ep.get("sceneSeasonNumber").and_then(Value::as_i64),
@@ -3867,7 +3865,7 @@ impl MediaManager {
         }
         let item_id = item.id.clone();
         let profile = item.quality_profile.clone();
-        let metadata = item.metadata_json.to_string();
+        let metadata = item.metadata_json.clone();
         let kind = item.kind.as_str();
         self.db
             .with_conn(move |conn| {
@@ -3879,16 +3877,13 @@ impl MediaManager {
                        SELECT 1 FROM media_files f
                        JOIN media_file_details d ON d.media_file_id = f.id
                        JOIN catalog_items c ON c.id = f.catalog_item_id
-                       WHERE c.id = ?1 AND c.quality_profile = ?2 AND c.metadata_json = ?3
-                       AND f.id = ?4 AND f.superseded = 0 AND f.path = ?5
-                       AND f.dev = ?6 AND f.ino = ?7 AND f.size_bytes = ?8
-                       AND d.node_ids_json = ?9 AND d.quality_json = ?10 AND d.edition IS ?11
-                       AND d.languages_json = ?12 AND d.updated_at = ?13
-                       AND f.score = ?14 AND d.custom_formats_json = ?15 AND c.kind = ?16)",
+                       WHERE c.id = ?1 AND f.id = ?2 AND f.superseded = 0 AND f.path = ?3
+                       AND f.dev = ?4 AND f.ino = ?5 AND f.size_bytes = ?6
+                       AND d.node_ids_json = ?7 AND d.quality_json = ?8 AND d.edition IS ?9
+                       AND d.languages_json = ?10 AND d.updated_at = ?11
+                       AND f.score = ?12 AND d.custom_formats_json = ?13 AND c.kind = ?14)",
                         params![
                             item_id,
-                            profile,
-                            metadata,
                             f.id,
                             f.path.to_string_lossy(),
                             f.dev as i64,
@@ -3909,6 +3904,21 @@ impl MediaManager {
                     return Err(MonarrError::Policy(
                         "import mapping changed during upgrade".into(),
                     ));
+                }
+                // The copy can take minutes. A metadata refresh meanwhile is harmless, but
+                // a new profile or keep rule leaves both copies in place.
+                let (stored_profile, stored_meta) = tx
+                    .query_row(
+                        "SELECT quality_profile, metadata_json FROM catalog_items WHERE id = ?1",
+                        params![item_id],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    )
+                    .map_err(db_error)?;
+                let stored_meta: Value = serde_json::from_str(&stored_meta)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                if stored_profile != profile || replacement_rules(&stored_meta) != replacement_rules(&metadata)
+                {
+                    return Ok(false);
                 }
                 let mut changed = false;
                 for old in confirmed {
@@ -3999,7 +4009,7 @@ impl MediaManager {
         let _ = (is_tv, is_movie);
 
         #[cfg_attr(not(feature = "tv"), allow(unused_variables))]
-        let mut nodes = self.db.list_catalog_nodes(item_id).await?;
+        let nodes = self.db.list_catalog_nodes(item_id).await?;
         let profile = self
             .resolve_arr_quality_profile(item.kind, &item.quality_profile)
             .await;
@@ -4216,27 +4226,50 @@ impl MediaManager {
         self.db.upsert_media_file_details(&details).await?;
 
         // Update linked episode nodes status + accurate quality cutoff_met, then recompute TV item status!
+        // The snapshots above can be minutes old, so write only the columns an import owns.
         let now = Utc::now();
         if !resolved_nodes.is_empty() {
             let cutoff_met = !UpgradableSpecification::quality_cutoff_not_met(&profile, &qm, None);
-            for n in &mut nodes {
-                if resolved_nodes.contains(&n.id) {
-                    n.status = NodeStatus::Available;
-                    n.cutoff_met = cutoff_met;
-                    n.updated_at = now;
-                    self.db.upsert_catalog_node(n).await?;
-                }
-            }
+            let owner = item.id.clone();
+            let ids = json!(resolved_nodes).to_string();
+            self.db
+                .with_conn(move |conn| {
+                    conn.execute(
+                        "UPDATE catalog_nodes
+                         SET status = 'available', cutoff_met = ?3, updated_at = ?4
+                         WHERE catalog_item_id = ?1 AND id IN (SELECT value FROM json_each(?2))
+                           AND NOT EXISTS (SELECT 1 FROM catalog_items
+                                           WHERE id = ?1 AND monarr_restricted_kind(kind))",
+                        params![owner, ids, cutoff_met, now.to_rfc3339()],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+                })
+                .await?;
         }
         #[cfg(feature = "tv")]
         if item.kind == MediaKind::Tv {
-            item.status = if nodes.is_empty() {
-                "available".to_string()
+            let current = self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
+                MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
+            })?;
+            if current.quality_profile != item.quality_profile {
+                // The verdict above came from the profile the import started with.
+                monarr_scoring::refresh_tv_series_cutoffs(&self.db, item_id).await?;
+            }
+            item.monitored = current.monitored;
+            let nodes = self.db.list_catalog_nodes(item_id).await?;
+            let status = if nodes.is_empty() {
+                "available"
             } else {
-                SonarrDomain::compute_tv_item_status(&nodes, item.monitored, now).to_string()
+                SonarrDomain::compute_tv_item_status(&nodes, item.monitored, now)
             };
+            item.status = status.to_string();
             item.updated_at = now;
-            self.db.upsert_catalog_item(&item).await?;
+            let owner = item.id.clone();
+            self.db
+                .with_conn(move |conn| {
+                    Database::set_catalog_item_status_conn(conn, &owner, status, now)
+                })
+                .await?;
             let release_group = details.release_group.clone();
             let is_upgrade = self
                 .supersede_covered_files(&item, details, covered, &profile)
@@ -4310,8 +4343,8 @@ pub(crate) fn plan_sonarr_import_path_with_mediainfo(
         .unwrap_or_else(|| format!("Episode {}", episode_numbers.first().copied().unwrap_or(1)));
     let air_date = target_episodes
         .first()
-        .and_then(|n| n.air_or_release_at)
-        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .and_then(SonarrDomain::episode_air_date)
+        .map(|date| date.to_string())
         .or(parsed.air_date.clone());
 
     let base_root = item
@@ -4387,6 +4420,17 @@ fn is_subtitle_sidecar_ext_for_path(path: &Path) -> bool {
                 "srt" | "ass" | "ssa" | "vtt" | "sub" | "idx" | "sup" | "smi"
             )
         })
+}
+
+/// The item settings that decide whether an import may hide an older copy.
+fn replacement_rules(metadata: &Value) -> [Option<&Value>; 4] {
+    [
+        "keep_original",
+        "keep_existing",
+        "keep_versions",
+        "allow_dual_version",
+    ]
+    .map(|key| metadata.get(key))
 }
 
 fn has_pending_sidecars(video_path: &Path) -> bool {
@@ -4971,6 +5015,8 @@ mod tests {
                 "seasonNumber": 1,
                 "episodeNumber": 1,
                 "title": "Kassa",
+                "airDate": "2022-09-20",
+                "airDateUtc": "2022-09-21T01:00:00Z",
                 "monitored": true,
                 "hasFile": true,
                 "episodeFileId": 301
@@ -5009,6 +5055,7 @@ mod tests {
             .find(|n| n.id == "sonarr:500:s01e01")
             .unwrap();
         assert_eq!(ep_node.status, NodeStatus::Available);
+        assert_eq!(ep_node.domain_meta["air_date"], "2022-09-20");
         assert_eq!(db.list_item_tags(&tv_item.id).await.unwrap(), vec!["hdr"]);
         let tv_details = db
             .list_media_file_details_for_item(&tv_item.id)

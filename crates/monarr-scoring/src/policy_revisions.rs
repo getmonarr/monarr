@@ -1266,7 +1266,9 @@ mod tests {
         );
         let profiles = query_quality_profiles_conn(&conn, Some(MediaKind::Movie)).unwrap();
         let retained =
-            resolve_profile_in_slice(&profiles, MediaKind::Movie, "policy:movie:hd").unwrap();
+            resolve_profile_in_slice(&conn, &profiles, MediaKind::Movie, "policy:movie:hd")
+                .unwrap()
+                .unwrap();
         assert_eq!(
             retained.profile.format_scores.get("trash:movie:cf-1"),
             Some(&900)

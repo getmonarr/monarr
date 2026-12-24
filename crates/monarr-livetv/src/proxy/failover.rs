@@ -134,9 +134,14 @@ impl FailoverTracker {
         }) {
             return Some(found);
         }
-        // Second pass: allow cooled-down streams if ignore_cooldown is false and nothing else is eligible
+        // Second pass: allow streams in cooldown, and stale ones when every enabled stream is stale.
+        let only_stale = !candidates
+            .iter()
+            .any(|c| c.binding.enabled && !c.stream.stale);
         candidates.iter().find(|c| {
-            c.binding.enabled && !c.stream.stale && !self.tried_streams.contains(&c.stream.id)
+            c.binding.enabled
+                && (only_stale || !c.stream.stale)
+                && !self.tried_streams.contains(&c.stream.id)
         })
     }
 

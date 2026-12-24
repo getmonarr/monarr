@@ -804,7 +804,10 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
                 })
                 .max_by_key(|rp| rp.air_date_grace_period_hours)
             {
-                let release_pub = Utc::now() - Duration::minutes(input.age_minutes as i64);
+                let release_pub = monarr_core::utc_secs_ago(
+                    Utc::now(),
+                    (input.age_minutes as u64).saturating_mul(60),
+                );
                 for air in episode_air_dates {
                     match air {
                         None => rejections.push(DownloadRejection::permanent(

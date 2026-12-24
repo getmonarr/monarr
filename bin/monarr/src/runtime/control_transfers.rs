@@ -1074,6 +1074,26 @@ impl MonarrRuntime {
                 "conflicting torrent route or unsupported client options".into(),
             ));
         }
+        // Only qBittorrent takes limits with an add. -2 and a zero speed keep the client's own
+        // setting. -1 is a real request: it overrides a limit set in the client.
+        let limited = req.ratio_limit.is_some_and(|ratio| ratio != -2.0)
+            || [
+                req.seeding_time_limit_mins,
+                req.inactive_seeding_time_limit_mins,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|mins| mins != -2)
+            || [req.dl_limit_bps, req.up_limit_bps]
+                .into_iter()
+                .flatten()
+                .any(|bps| bps > 0);
+        if limited && owner.kind() != TransferBackendKind::Qbittorrent {
+            return Err(MonarrError::Policy(format!(
+                "'{}' cannot set ratio, seeding time or speed limits when adding a torrent; add it without limits or choose a qBittorrent instance",
+                owner.instance_id()
+            )));
+        }
         // Dashboard lookups may serve stale rows. Check the intended owner
         // directly before dispatch, including for magnets with extra options.
         if owner
@@ -1450,6 +1470,10 @@ impl MonarrRuntime {
                     "qBittorrent instance '{}' is configured read_only; edit_transfer_trackers refused",
                     qb.instance_id()
                 )));
+            }
+            if let Some(new_url) = replace_new {
+                qb.check_tracker_replacement(info_hash, orig, new_url)
+                    .await?;
             }
             if !add.is_empty() || !remove.is_empty() {
                 owner.edit_trackers(info_hash, &add, &remove, None).await?;
@@ -5855,6 +5879,140 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn manual_add_refuses_limits_the_selected_client_cannot_set() {
+        struct Client {
+            kind: TransferBackendKind,
+            name: &'static str,
+            added: tokio::sync::Mutex<Vec<AddTransferRequest>>,
+        }
+        #[async_trait]
+        impl monarr_core::TransferBackend for Client {
+            fn kind(&self) -> TransferBackendKind {
+                self.kind
+            }
+            fn name(&self) -> &str {
+                self.name
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(Vec::new())
+            }
+            async fn get_transfer(&self, _info_hash: &str) -> Result<Option<TransferInfo>> {
+                Ok(None)
+            }
+            async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
+                let hash = TransferRouter::extract_info_hash_from_request(&req).unwrap();
+                let info = TransferInfo {
+                    id: hash.clone(),
+                    info_hash: hash,
+                    backend: self.kind,
+                    instance_id: self.name.into(),
+                    tags: req.tags.clone(),
+                    ..Default::default()
+                };
+                self.added.lock().await.push(req);
+                Ok(info)
+            }
+            async fn control_transfer(
+                &self,
+                _info_hash: &str,
+                _action: TransferAction,
+                _delete_policy: DeletePolicy,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let client = |kind, name| {
+            Arc::new(Client {
+                kind,
+                name,
+                added: Default::default(),
+            })
+        };
+
+        let tmp = TempDirGuard::new("monarr-add-limits");
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = tmp.0.clone();
+        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        cfg.modules.bt_external = true;
+        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
+        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
+        let transmission = client(TransferBackendKind::Transmission, "tr");
+        let qbit = client(TransferBackendKind::Qbittorrent, "qb");
+        rt.transfers.register_backend(transmission.clone()).await;
+        rt.transfers.register_backend(qbit.clone()).await;
+
+        let request = |instance: &str, digit: &str| AddTransferRequest {
+            instance_id: Some(instance.into()),
+            ..AddTransferRequest::from_source(monarr_core::TransferSource::Magnet(format!(
+                "magnet:?xt=urn:btih:{}",
+                digit.repeat(40)
+            )))
+        };
+        let set_limits: [fn(&mut AddTransferRequest); 6] = [
+            |r| r.ratio_limit = Some(1.5),
+            |r| r.ratio_limit = Some(-1.0),
+            |r| r.seeding_time_limit_mins = Some(60),
+            |r| r.inactive_seeding_time_limit_mins = Some(0),
+            |r| r.dl_limit_bps = Some(1),
+            |r| r.up_limit_bps = Some(1),
+        ];
+        for set_limit in set_limits {
+            let mut req = request("tr", "a");
+            set_limit(&mut req);
+            let err = rt
+                .add_manual_torrent(req, Default::default())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, MonarrError::Policy(msg) if msg.contains("cannot set ratio")),
+                "{err:?}"
+            );
+        }
+        assert!(transmission.added.lock().await.is_empty());
+        assert!(rt
+            .db
+            .torrent_attempts_for_hash(&"a".repeat(40))
+            .await
+            .unwrap()
+            .is_empty());
+
+        // The same torrent still goes in without limits, or with values that keep the defaults.
+        rt.add_manual_torrent(request("tr", "a"), Default::default())
+            .await
+            .expect("add without limits");
+        let mut defaults = request("tr", "b");
+        defaults.ratio_limit = Some(-2.0);
+        defaults.seeding_time_limit_mins = Some(-2);
+        defaults.inactive_seeding_time_limit_mins = Some(-2);
+        defaults.dl_limit_bps = Some(0);
+        defaults.up_limit_bps = Some(0);
+        rt.add_manual_torrent(defaults, Default::default())
+            .await
+            .expect("add with client defaults");
+        assert_eq!(transmission.added.lock().await.len(), 2);
+
+        let mut limited = request("qb", "c");
+        for set_limit in set_limits {
+            set_limit(&mut limited);
+        }
+        rt.add_manual_torrent(limited, Default::default())
+            .await
+            .expect("qBittorrent takes limits");
+        let added = qbit.added.lock().await;
+        assert_eq!(added[0].ratio_limit, Some(-1.0));
+        assert_eq!(added[0].seeding_time_limit_mins, Some(60));
+        assert_eq!(added[0].inactive_seeding_time_limit_mins, Some(0));
+        assert_eq!(added[0].dl_limit_bps, Some(1));
+        assert_eq!(added[0].up_limit_bps, Some(1));
+        drop(added);
+
+        rt.shutdown(std::time::Duration::from_secs(2)).await;
     }
 
     #[tokio::test]

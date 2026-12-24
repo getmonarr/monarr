@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -265,7 +265,8 @@ enum OwnedEffectClaim {
 /// persistent `notification_deliveries` retry/audit log, and 10 provider dispatchers.
 #[derive(Clone)]
 pub struct NotificationsEngine {
-    cfg: NotificationsModuleConfig,
+    /// Shared by every clone. Take one `cfg()` snapshot per operation.
+    cfg: Arc<StdRwLock<Arc<NotificationsModuleConfig>>>,
     db: Database,
     events: EventBus,
     vault: SecretVault,
@@ -282,7 +283,7 @@ impl NotificationsEngine {
     pub fn new(cfg: NotificationsModuleConfig, db: Database, events: EventBus) -> Self {
         let (queue_tx, queue_rx) = mpsc::channel(OUTBOUND_QUEUE_CAP);
         Self {
-            cfg,
+            cfg: Arc::new(StdRwLock::new(Arc::new(cfg))),
             db,
             events,
             vault: SecretVault::ephemeral(),
@@ -309,6 +310,15 @@ impl NotificationsEngine {
     pub fn with_retry_base_delay(mut self, delay: Duration) -> Self {
         self.retry_base_delay = delay;
         self
+    }
+
+    /// Apply a live `[arr.notifications]` change to later deliveries.
+    pub fn update_config(&self, cfg: NotificationsModuleConfig) {
+        *self.cfg.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(cfg);
+    }
+
+    fn cfg(&self) -> Arc<NotificationsModuleConfig> {
+        Arc::clone(&self.cfg.read().unwrap_or_else(|e| e.into_inner()))
     }
 
     pub fn stats(&self) -> DispatcherStats {
@@ -350,7 +360,7 @@ impl NotificationsEngine {
         message: &str,
         dry_run: Option<bool>,
     ) -> Result<Option<NotificationPayload>> {
-        let effective_dry = dry_run.unwrap_or(self.cfg.dry_run);
+        let effective_dry = dry_run.unwrap_or_else(|| self.cfg().dry_run);
         let now = Utc::now();
         let dedup_key = format!("{channel}:{event_kind}:{title}");
         if effective_dry && self.is_deduped(&dedup_key, now) {
@@ -359,7 +369,6 @@ impl NotificationsEngine {
         }
 
         let mut notif = OutboundNotification::simple(event_kind, title, message);
-        notif.dedup_key = Some(dedup_key);
         if !channel.trim().is_empty() && !channel.eq_ignore_ascii_case("default") {
             notif.channel_ids = Some(vec![channel.to_string()]);
         }
@@ -454,7 +463,7 @@ impl NotificationsEngine {
         notif: OutboundNotification,
         dry_run: Option<bool>,
     ) -> Result<Vec<NotificationDeliveryRecord>> {
-        let effective_dry = dry_run.unwrap_or(self.cfg.dry_run);
+        let effective_dry = dry_run.unwrap_or_else(|| self.cfg().dry_run);
         let now = Utc::now();
         let dedup_key = notif
             .dedup_key
@@ -507,7 +516,8 @@ impl NotificationsEngine {
         let config_key = format!("notif.{id}.config");
 
         let raw_target = input.target.trim().to_string();
-        let raw_target_is_redacted = raw_target.contains("[REDACTED]");
+        // URL query values and path segments are masked as plain `REDACTED`, without brackets.
+        let raw_target_is_redacted = raw_target.contains("REDACTED");
         let mut stored_target = redact_notif_target(&kind, &raw_target);
         let mut sealed_secret = None;
         let mut sealed_target = None;
@@ -977,7 +987,7 @@ impl NotificationsEngine {
             payload_override: None,
             source_event: None,
         };
-        let dry_run = self.cfg.dry_run;
+        let dry_run = self.cfg().dry_run;
         self.deliver_one_channel(&resolved, &notif, dry_run, None)
             .await
     }
@@ -1024,7 +1034,7 @@ impl NotificationsEngine {
 
     pub async fn prune_deliveries(&self, keep_max: usize) -> Result<usize> {
         let keep = i64::try_from(keep_max.max(1)).unwrap_or(500);
-        let window = self.cfg.dedup_window_secs as f64;
+        let window = self.cfg().dedup_window_secs as f64;
         self.db
             .with_conn(move |conn| {
                 let n = conn
@@ -1038,7 +1048,7 @@ impl NotificationsEngine {
     // ---- Internal Delivery Pipeline ----
 
     fn is_deduped(&self, key: &str, now: DateTime<Utc>) -> bool {
-        let window = self.cfg.dedup_window_secs;
+        let window = self.cfg().dedup_window_secs;
         if window == 0 {
             return false;
         }
@@ -1078,7 +1088,8 @@ impl NotificationsEngine {
         }
 
         // Also include static config channels (`monarr.toml`) if not shadowed by a DB channel name.
-        for cfg_ch in &self.cfg.channels {
+        let cfg = self.cfg();
+        for cfg_ch in &cfg.channels {
             if !cfg_ch.enabled {
                 continue;
             }
@@ -1107,7 +1118,7 @@ impl NotificationsEngine {
                 secret: cfg_ch.webhook_secret.clone(),
                 config_json: json!({}),
                 rate_limit_rpm: 30,
-                allow_local: cfg_ch.allow_local || self.cfg.allow_private_targets,
+                allow_local: cfg_ch.allow_local || cfg.allow_private_targets,
                 from_db: false,
             });
         }
@@ -1174,7 +1185,7 @@ impl NotificationsEngine {
             }
         }
         // Fail-closed: DB channel config_json.allow_local may never override server policy.
-        let allow_local = self.cfg.allow_private_targets;
+        let allow_local = self.cfg().allow_private_targets;
         ResolvedChannel {
             id: ch.id.clone(),
             name: ch.name.clone(),
@@ -1303,7 +1314,9 @@ impl NotificationsEngine {
         // Delivery history need not contain a source URL or a local mount path.
         notif.message = "Media file available".into();
         notif.dedup_key = Some(format!("import:{id}"));
-        let (channels, routes, policy_digest) = self.resolve_routes_and_policy(&notif).await?;
+        let dry_run = self.cfg().dry_run;
+        let (channels, routes, policy_digest) =
+            self.resolve_routes_and_policy(&notif, dry_run).await?;
         if !self
             .db
             .register_import_recipients(id, policy_digest, &routes)
@@ -1331,7 +1344,7 @@ impl NotificationsEngine {
                 .deliver_one_channel(
                     ch,
                     &notif,
-                    self.cfg.dry_run,
+                    dry_run,
                     Some(DurableEffectClaim::Import(id, route)),
                 )
                 .await?;
@@ -1345,9 +1358,9 @@ impl NotificationsEngine {
                 .await?;
             return Ok(());
         }
-        if self.cfg.dry_run {
+        if dry_run {
             if self.db.finish_import_effect(id, "preview", None).await? {
-                self.publish_dispatched_deliveries(deliveries);
+                self.publish_dispatched_deliveries(deliveries, dry_run);
             }
             return Ok(());
         }
@@ -1379,13 +1392,14 @@ impl NotificationsEngine {
                 to_publish.push(delivery);
             }
         }
-        self.publish_dispatched_deliveries(to_publish);
+        self.publish_dispatched_deliveries(to_publish, dry_run);
         Ok(())
     }
 
     async fn resolve_routes_and_policy(
         &self,
         notif: &OutboundNotification,
+        dry_run: bool,
     ) -> Result<(Vec<ResolvedChannel>, Vec<String>, [u8; 32])> {
         let mut channels = self.resolve_matching_channels(notif).await?;
         let mut routes = Vec::with_capacity(channels.len());
@@ -1403,7 +1417,7 @@ impl NotificationsEngine {
         let mut sorted = routes.clone();
         sorted.sort_unstable();
         let mut hash = Sha256::new();
-        hash.update([u8::from(self.cfg.dry_run)]);
+        hash.update([u8::from(dry_run)]);
         for route in sorted {
             hash.update(route.as_bytes());
         }
@@ -1414,6 +1428,7 @@ impl NotificationsEngine {
     fn classify_durable_deliveries(
         &self,
         deliveries: &[NotificationDeliveryRecord],
+        dry_run: bool,
     ) -> Option<(&'static str, Option<&'static str>)> {
         if deliveries
             .iter()
@@ -1423,7 +1438,7 @@ impl NotificationsEngine {
         }
         let res = if deliveries.is_empty() {
             ("suppressed", Some("no_matching_channel"))
-        } else if self.cfg.dry_run {
+        } else if dry_run {
             ("preview", None)
         } else if deliveries.iter().any(|r| r.status != "sent") {
             ("held", Some("check_delivery_history"))
@@ -1433,13 +1448,17 @@ impl NotificationsEngine {
         Some(res)
     }
 
-    fn publish_dispatched_deliveries(&self, deliveries: Vec<NotificationDeliveryRecord>) {
+    fn publish_dispatched_deliveries(
+        &self,
+        deliveries: Vec<NotificationDeliveryRecord>,
+        dry_run: bool,
+    ) {
         for delivery in deliveries {
-            if self.cfg.dry_run || delivery.status == "sent" {
+            if dry_run || delivery.status == "sent" {
                 self.events.publish(MonarrEvent::NotificationDispatched {
                     channel: delivery.channel_name,
                     event_kind: delivery.event_kind,
-                    dry_run: self.cfg.dry_run,
+                    dry_run,
                     at: Utc::now(),
                 });
             }
@@ -1493,7 +1512,7 @@ impl NotificationsEngine {
                 .await;
         }
 
-        let max_attempts = u32::from(self.cfg.max_retries.max(1));
+        let max_attempts = u32::from(self.cfg().max_retries.max(1));
         // Hash the effective destination and rendered notification, never
         // store endpoint secrets in the delivery key. A separate UUID makes
         // each intentionally repeated delivery unique after the dedup window.
@@ -1519,7 +1538,7 @@ impl NotificationsEngine {
         let claim_id = format!("{scope}-{}", Uuid::new_v4());
         let mut delivery = self
             .record_delivery(
-                Some((&scope, &claim_id)),
+                Some((&scope, &claim_id, notif.dedup_key.is_some())),
                 effect_claim,
                 db_channel_id,
                 &ch.name,
@@ -1713,7 +1732,7 @@ impl NotificationsEngine {
             }
         };
 
-        let timeout_secs = self.cfg.request_timeout_secs.clamp(2, 60);
+        let timeout_secs = self.cfg().request_timeout_secs.clamp(2, 60);
         let policy = if ch.allow_local {
             IpScopePolicy::AllowPrivateButBlockMetadata
         } else {
@@ -1824,7 +1843,8 @@ impl NotificationsEngine {
     #[allow(clippy::too_many_arguments)]
     async fn record_delivery(
         &self,
-        claim: Option<(&str, &str)>,
+        // Scope, row ID, and whether the caller named the event with a dedup key.
+        claim: Option<(&str, &str, bool)>,
         effect_claim: Option<DurableEffectClaim<'_>>,
         channel_id: Option<&str>,
         channel_name: &str,
@@ -1842,7 +1862,7 @@ impl NotificationsEngine {
     ) -> Result<NotificationDeliveryRecord> {
         let rec = NotificationDeliveryRecord {
             id: claim
-                .map(|(_, id)| id.to_owned())
+                .map(|(_, id, _)| id.to_owned())
                 .unwrap_or_else(|| Uuid::new_v4().to_string()),
             channel_id: channel_id.map(ToOwned::to_owned),
             channel_name: channel_name.to_string(),
@@ -1858,7 +1878,7 @@ impl NotificationsEngine {
             created_at,
             delivered_at,
         };
-        let scope = claim.map(|(scope, _)| format!("{scope}-*"));
+        let scope = claim.map(|(scope, _, keyed)| (format!("{scope}-*"), keyed));
         let effect_claim = effect_claim.map(|c| match c {
             DurableEffectClaim::Import(id, channel) => {
                 OwnedEffectClaim::Import(id.to_owned(), channel.to_owned())
@@ -1867,7 +1887,7 @@ impl NotificationsEngine {
                 OwnedEffectClaim::Availability(id.to_owned(), channel.to_owned())
             }
         });
-        let window = self.cfg.dedup_window_secs;
+        let window = self.cfg().dedup_window_secs;
         self.db
             .with_conn(move |conn| {
                 let tx = conn
@@ -1937,11 +1957,19 @@ impl NotificationsEngine {
                         params![effect_id, channel, rec.id],
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                } else if let Some(scope) = scope {
+                } else if let Some((scope, keyed)) = scope {
+                    // A dedup key names one event, so an unconfirmed delivery of it is never
+                    // repeated. Without a key the same text can be a new event, and only the
+                    // latest delivery inside the window suppresses it.
+                    let order = if keyed {
+                        "(status='sent') ASC, created_at DESC"
+                    } else {
+                        "COALESCE(delivered_at, created_at) DESC"
+                    };
                     let sql = format!(
                         "{DELIVERY_SELECT_SQL} WHERE id GLOB ?1
                         AND status IN ('uncertain','retrying','sent')
-                        ORDER BY (status='sent') ASC, created_at DESC LIMIT 1"
+                        ORDER BY {order} LIMIT 1"
                     );
                     let previous = tx
                         .query_row(&sql, [scope], map_delivery_row)
@@ -1952,7 +1980,7 @@ impl NotificationsEngine {
                             - previous.delivered_at.unwrap_or(previous.created_at))
                         .num_seconds()
                         .max(0) as u64;
-                        if previous.status != "sent" || elapsed < window {
+                        if (keyed && previous.status != "sent") || elapsed < window {
                             return Ok(previous);
                         }
                     }
@@ -2959,12 +2987,19 @@ fn canonical_event_aliases(raw: &str) -> &'static str {
         "requestapproved" | "request_approved" => "request_approved",
         "requestavailable" | "request_available" => "request_available",
         "requestdeclined" | "request_declined" => "request_declined",
-        "fileimported" | "file_imported" | "media_imported" => "file_imported",
-        "mediaupgraded" | "media_upgraded" => "media_upgraded",
+        // The short names are what the Sonarr and Radarr endpoints used to store.
+        "mediagrabbed" | "media_grabbed" | "grab" | "ongrab" | "release_grabbed" => "media_grabbed",
+        "fileimported" | "file_imported" | "media_imported" | "import" | "imported"
+        | "download" | "ondownload" => "file_imported",
+        "mediaupgraded" | "media_upgraded" | "upgrade" | "onupgrade" => "media_upgraded",
+        "mediadeleted" | "media_deleted" | "delete" | "moviedelete" | "onmoviedelete" => {
+            "media_deleted"
+        }
         "transferfailed" | "transfer_failed" => "transfer_failed",
         "issuereported" | "issue_reported" => "issue_reported",
         "issueresolved" | "issue_resolved" => "issue_resolved",
-        "healthwarning" | "health_warning" | "indexer_health" => "health_warning",
+        "healthwarning" | "health_warning" | "indexer_health" | "health" | "onhealthissue"
+        | "health_issue" => "health_warning",
         _ => "",
     }
 }
@@ -3050,9 +3085,10 @@ impl LifecycleCoordinator for NotificationsEngine {
     async fn evaluate_dry_run(&self) -> Result<Value> {
         let db_channels = self.list_db_channels().await?;
         let deliveries = self.list_deliveries(None, 25).await.unwrap_or_default();
+        let cfg = self.cfg();
         Ok(json!({
-            "dry_run": self.cfg.dry_run,
-            "configured_channels": self.cfg.channels.len() + db_channels.len(),
+            "dry_run": cfg.dry_run,
+            "configured_channels": cfg.channels.len() + db_channels.len(),
             "recent_deliveries": deliveries.len(),
             "stats": self.stats(),
         }))
@@ -4144,6 +4180,94 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn unconfirmed_delivery_without_a_dedup_key_suppresses_only_inside_the_window() {
+        let (addr, received, _) = spawn_mock_receiver().await;
+        let db = Database::open_in_memory().unwrap();
+        let engine = NotificationsEngine::new(
+            NotificationsModuleConfig {
+                dry_run: false,
+                dedup_window_secs: 60,
+                channels: vec![NotificationChannelConfig {
+                    name: "hook".into(),
+                    kind: "webhook".into(),
+                    target: format!("http://{addr}/lost-import"),
+                    webhook_secret: None,
+                    enabled: true,
+                    allow_local: true,
+                }],
+                ..Default::default()
+            },
+            db.clone(),
+            EventBus::default(),
+        );
+        let age = |seconds: i64| {
+            let then = (Utc::now() - chrono::Duration::seconds(seconds)).to_rfc3339();
+            db.with_conn(move |conn| {
+                conn.execute("UPDATE notification_deliveries SET created_at=?1", [then])
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+        };
+        let plain = OutboundNotification::simple("health", "Disk almost full", "92% used");
+        let mut keyed = plain.clone();
+        keyed.dedup_key = Some("event-1".into());
+
+        for (note, repeats_after_window) in [(plain, true), (keyed, false)] {
+            received.lock().await.clear();
+            let first = engine
+                .dispatch_structured(note.clone(), None)
+                .await
+                .unwrap();
+            assert_eq!(first[0].status, "uncertain");
+            let inside = engine
+                .dispatch_structured(note.clone(), None)
+                .await
+                .unwrap();
+            assert_eq!(inside[0].id, first[0].id);
+            assert_eq!(received.lock().await.len(), 1);
+
+            age(120).await.unwrap();
+            let after = engine.dispatch_structured(note, None).await.unwrap();
+            assert_eq!(after[0].id != first[0].id, repeats_after_window);
+            assert_eq!(
+                received.lock().await.len(),
+                1 + usize::from(repeats_after_window)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn live_config_update_reaches_every_engine_clone() {
+        let (addr, received, _) = spawn_mock_receiver().await;
+        let engine = NotificationsEngine::new(
+            NotificationsModuleConfig {
+                dry_run: true,
+                ..Default::default()
+            },
+            Database::open_in_memory().unwrap(),
+            EventBus::default(),
+        );
+        let worker = engine.clone();
+        engine.update_config(NotificationsModuleConfig {
+            dry_run: false,
+            channels: vec![NotificationChannelConfig {
+                name: "hook".into(),
+                kind: "webhook".into(),
+                target: format!("http://{addr}/hook"),
+                webhook_secret: None,
+                enabled: true,
+                allow_local: true,
+            }],
+            ..Default::default()
+        });
+        let sent = worker
+            .dispatch_structured(OutboundNotification::simple("health", "a", "b"), None)
+            .await
+            .unwrap();
+        assert_eq!(sent[0].status, "sent");
+        assert_eq!(received.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
     async fn webhook_dispatch_delivers_signed_generic_discord_and_pushover_and_blocks_ssrf() {
         let (addr, captured, _) = spawn_mock_receiver().await;
         let secret = "super-hmac-secret";
@@ -4726,6 +4850,62 @@ pub(crate) mod tests {
         assert_eq!(res.delivered, Some(false));
         assert_eq!(hits.load(Ordering::SeqCst), 0);
         srv.abort();
+    }
+
+    #[test]
+    fn stored_sonarr_radarr_event_names_match_engine_events() {
+        for (stored, event) in [
+            ("grab", "media_grabbed"),
+            ("import", "file_imported"),
+            ("download", "file_imported"),
+            ("upgrade", "media_upgraded"),
+            ("health", "health_warning"),
+            ("delete", "media_deleted"),
+            ("movieDelete", "media_deleted"),
+        ] {
+            let list = [stored.to_string()];
+            assert!(event_matches_list(&list, event), "{stored} -> {event}");
+            assert!(!event_matches_list(&list, "transfer_failed"), "{stored}");
+        }
+    }
+
+    #[tokio::test]
+    async fn redacted_target_keeps_the_sealed_url() {
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::ephemeral();
+        let engine = NotificationsEngine::new(
+            NotificationsModuleConfig::default(),
+            db.clone(),
+            EventBus::default(),
+        )
+        .with_vault(vault.clone());
+        let input = |name: &str, target: &str| UpsertNotificationChannelInput {
+            id: Some("ch-1".to_string()),
+            name: name.to_string(),
+            kind: "webhook".to_string(),
+            target: target.to_string(),
+            enabled: true,
+            events: Vec::new(),
+            secret: None,
+            config_json: json!({}),
+            rate_limit_rpm: 30,
+            min_severity: NotificationSeverity::Info,
+            include_tags: Vec::new(),
+        };
+        let url = "https://hooks.example.test/notify?token=s3cret-token-value";
+        let saved = engine.upsert_db_channel(input("a", url)).await.unwrap();
+        assert!(!saved.target.contains("s3cret"), "{}", saved.target);
+        assert!(!saved.target.contains("[REDACTED]"), "{}", saved.target);
+
+        let renamed = engine
+            .upsert_db_channel(input("b", &saved.target))
+            .await
+            .unwrap();
+        assert_eq!((renamed.name, renamed.target), ("b".into(), saved.target));
+        let key = "notif.ch-1.target";
+        let blob = db.get_vault_secret_blob(key).await.unwrap().unwrap();
+        let sealed = vault.open(key, &blob.ciphertext, &blob.nonce).unwrap();
+        assert_eq!(sealed.expose_secret(), url);
     }
 
     #[tokio::test]

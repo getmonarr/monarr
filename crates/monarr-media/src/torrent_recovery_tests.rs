@@ -1394,7 +1394,7 @@ async fn sweep_wins_receipted_import_and_rejects_stale_authority_before_event_re
     // blocking on the sweep's in-process lock.
     let competing = MediaManager::new(
         manager.cfg.read().unwrap().clone(),
-        manager.import_mode,
+        manager.import_mode(),
         manager.db.clone(),
         manager.storage.clone(),
         manager.indexers.clone(),

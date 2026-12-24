@@ -37,6 +37,8 @@ fn advertised_qbit_patch_accepts_every_safe_key_together() {
 struct Backend {
     speed: AtomicUsize,
     writes: AtomicUsize,
+    category_limits: std::sync::atomic::AtomicBool,
+    added: std::sync::Mutex<Vec<monarr_core::AddTransferRequest>>,
 }
 
 #[async_trait]
@@ -63,6 +65,29 @@ impl ControlPlane for Backend {
             state: ModuleState::Running,
             last_error: None,
         }]
+    }
+    async fn add_transfer(
+        &self,
+        req: monarr_core::AddTransferRequest,
+    ) -> Result<monarr_core::TransferInfo> {
+        self.added.lock().unwrap().push(req);
+        Ok(monarr_core::TransferInfo::default())
+    }
+    async fn qbit_instances_list(&self) -> Result<Value> {
+        let supported = self.category_limits.load(SeqCst);
+        Ok(json!({"instances":[
+            {"instance_id":"other","capabilities":{"supports_category_share_limits":!supported}},
+            {"instance_id":"TestBox","capabilities":{"supports_category_share_limits":supported}},
+        ]}))
+    }
+    async fn bt_upsert_category_with_options(
+        &self,
+        _: Option<&str>,
+        _: &str,
+        opts: monarr_core::QbitCategoryOptions,
+    ) -> Result<Value> {
+        self.writes.fetch_add(1, SeqCst);
+        Ok(json!({"options":opts}))
     }
     async fn add_transfer_with_options(
         &self,
@@ -334,4 +359,60 @@ async fn qbit_add_options_require_exact_confirmed_torrent_and_permission() {
     call(&m, ADD, args.clone(), None, false).await;
     call(&m, ADD, args, None, true).await;
     assert_eq!(ctrl.writes.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn transfer_add_passes_on_the_limits_it_advertises() {
+    const ADD: &str = "monarr_transfer_add";
+    let ctrl = Arc::new(Backend::default());
+    let m = McpServer::new(ctrl.clone());
+    let args = json!({
+        "magnet":"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        "ratio_limit":1.5, "seeding_time_limit_mins":60, "inactive_seeding_time_limit_mins":-1,
+        "download_limit_bps":1000, "upload_limit_bps":2000
+    });
+    call(&m, ADD, args, None, false).await;
+    {
+        let added = ctrl.added.lock().unwrap();
+        assert_eq!(added[0].ratio_limit, Some(1.5));
+        assert_eq!(added[0].seeding_time_limit_mins, Some(60));
+        assert_eq!(added[0].inactive_seeding_time_limit_mins, Some(-1));
+        assert_eq!(added[0].dl_limit_bps, Some(1000));
+        assert_eq!(added[0].up_limit_bps, Some(2000));
+    }
+    for bad in [
+        json!({"magnet":"test","ratio_limit":"1.5"}),
+        json!({"magnet":"test","ratio_limit":-0.5}),
+        json!({"magnet":"test","seeding_time_limit_mins":1.5}),
+        json!({"magnet":"test","inactive_seeding_time_limit_mins":-3}),
+        json!({"magnet":"test","download_limit_bps":-1}),
+        json!({"nzb_base64":"YWJj","upload_limit_bps":1}),
+    ] {
+        call(&m, ADD, bad, None, true).await;
+    }
+    assert_eq!(ctrl.added.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn category_upsert_refuses_limits_that_would_not_be_applied() {
+    const CATEGORIES: &str = "monarr_qbit_categories";
+    let ctrl = Arc::new(Backend::default());
+    let m = McpServer::new(ctrl.clone());
+    let limits =
+        json!({"action":"upsert","name":"tv","ratio_limit":2,"seeding_time_limit_mins":60});
+    let refused = call(&m, CATEGORIES, limits.clone(), None, true).await;
+    assert_eq!(refused["code"], "POLICY_BLOCKED");
+    ctrl.category_limits.store(true, SeqCst);
+    for bad in [
+        json!({"action":"upsert","name":"tv","download_limit_bps":1000}),
+        json!({"action":"upsert","name":"tv","upload_limit_bps":1000}),
+        json!({"action":"upsert","name":"tv","ratio_limit":"2"}),
+        json!({"action":"upsert","name":"tv","seeding_time_limit":"60"}),
+    ] {
+        call(&m, CATEGORIES, bad, None, true).await;
+    }
+    assert_eq!(ctrl.writes.load(SeqCst), 0);
+    let saved = call(&m, CATEGORIES, limits, None, false).await;
+    assert_eq!(saved["options"]["ratio_limit"], 2.0);
+    assert_eq!(saved["options"]["seeding_time_limit"], 60);
 }

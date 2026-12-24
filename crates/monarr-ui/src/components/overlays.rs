@@ -1,4 +1,4 @@
-use crate::api::{arr_field, b_field, s_field, spawn_req_res, url_encode};
+use crate::api::{arr_field, b_field, i_field, s_field, spawn_req_res, url_encode};
 use crate::components::dom::{self, IconKind};
 use crate::json_lite::Value;
 use crate::state::{AppState, FetchSeq};
@@ -119,8 +119,67 @@ fn requires_digest_receipt(endpoint: &str) -> bool {
     )
 }
 
+/// Why the first chosen item was held back, and how many more were. The server
+/// writes `item: reason`, and also lists every transfer nobody chose.
+fn held_reason(payload: &Value, reply: &Value) -> Option<(String, usize)> {
+    let chosen = arr_field(payload, &["info_hashes"]);
+    let mut held = arr_field(reply, &["skipped"]).iter().filter_map(|row| {
+        let (item, why) = row.as_str()?.split_once(": ")?;
+        let ours = |h: &Value| h.as_str().is_some_and(|h| h.eq_ignore_ascii_case(item));
+        (chosen.is_empty() || chosen.iter().any(ours)).then_some(why)
+    });
+    Some((held.next()?.to_string(), held.count()))
+}
+
+/// The toast after a live run. These endpoints answer 200 even when some or all
+/// of the items were held back, so the counts decide what it says.
+fn run_result(
+    endpoint: &str,
+    payload: &Value,
+    reply: &Value,
+    all_done: String,
+) -> (&'static str, String) {
+    let len = |v: &Value, key: &str| arr_field(v, &[key]).len();
+    let num = |key: &str| i_field(reply, &[key]).max(0) as usize;
+    let (done, asked, verb) = match endpoint {
+        "/api/v1/guardian/prune" => (len(reply, "pruned"), len(payload, "info_hashes"), "removed"),
+        "/api/v1/guardian/orphans/stage" => (len(reply, "staged"), len(payload, "ids"), "moved"),
+        "/api/v1/retention/queue/execute" => (num("pruned"), num("evaluated"), "removed"),
+        "/api/v1/hygiene/execute" => (
+            num("removed_count") + num("quarantined_count"),
+            num("flagged"),
+            "removed or quarantined",
+        ),
+        "/api/v1/transcode/execute" => (usize::from(b_field(reply, &["executed"])), 1, "converted"),
+        "/api/v1/secrets/extract-passkey" => {
+            let changed = num("stored_count") + num("updated_count");
+            (changed, changed, "imported")
+        }
+        _ => return ("ok", all_done),
+    };
+    // Current policy can turn a live request into a preview.
+    let preview = b_field(reply, &["dry_run"]);
+    let done = if preview { 0 } else { done };
+    if done > 0 && done >= asked {
+        return ("ok", all_done);
+    }
+    if asked == 0 {
+        return ("warn", "Nothing was ready, so nothing changed.".into());
+    }
+    let mut text = crate::api::sbuf!(done, " of ", asked, " ", verb, ".");
+    if preview {
+        text.push_str(" Current policy only allows a preview.");
+    } else if let Some((why, _)) = held_reason(payload, reply) {
+        text.push_str(&crate::api::fmt_wrap(" Held back: ", &why, "."));
+    } else {
+        text.push_str(&crate::api::fmt_wrap(" ", &(asked - done), " held back."));
+    }
+    ("warn", text)
+}
+
 #[inline(never)]
 fn parse_danger_preview_ex(
+    payload: &Value,
     preview: &Value,
     preview_err: &str,
     loading: bool,
@@ -176,6 +235,12 @@ fn parse_danger_preview_ex(
         "Safety Unknown: missing review/policy receipt"
     } else if !note.is_empty() {
         note
+    } else if let Some((why, more)) = held_reason(payload, preview) {
+        let mut msg = crate::api::fmt_pre("Safety Blocked: ", &why);
+        if more > 0 {
+            msg.push_str(&crate::api::fmt_wrap(" (and ", &more, " more held back)"));
+        }
+        return (blocked, rd, pd, msg);
     } else {
         "Safety Blocked: preview denied apply"
     };
@@ -189,7 +254,14 @@ fn parse_danger_preview(
     loading: bool,
     needs_preview: bool,
 ) -> (bool, String, String, String) {
-    parse_danger_preview_ex(preview, preview_err, loading, needs_preview, true)
+    parse_danger_preview_ex(
+        &Value::Null,
+        preview,
+        preview_err,
+        loading,
+        needs_preview,
+        true,
+    )
 }
 
 #[inline(never)]
@@ -222,6 +294,7 @@ pub fn danger_confirm_modal() -> AnyView {
             if let Some(obj) = dry_payload.as_object_mut() {
                 obj.set_bool("dry_run", true);
             }
+            let payload = req.payload.clone();
             spawn_req_res(
                 static_method(&req.method),
                 req.endpoint.clone(),
@@ -231,8 +304,11 @@ pub fn danger_confirm_modal() -> AnyView {
                         return;
                     }
                     let (blk, rd, pd, note) = match res {
-                        Ok(v) => parse_danger_preview_ex(&v, "", false, true, require_digests),
+                        Ok(v) => {
+                            parse_danger_preview_ex(&payload, &v, "", false, true, require_digests)
+                        }
                         Err(e) => parse_danger_preview_ex(
+                            &payload,
                             &Value::Null,
                             &e.to_string(),
                             false,
@@ -328,7 +404,9 @@ pub fn danger_confirm_modal() -> AnyView {
                                     ),
                                 );
                             } else {
-                                app.toast("ok", req.on_done_msg);
+                                let (tone, text) =
+                                    run_result(&req.endpoint, &req.payload, &v, req.on_done_msg);
+                                app.toast(tone, text);
                             }
                             app.trigger_refresh();
                         }
@@ -611,7 +689,7 @@ pub fn tv_nag_banner() -> AnyView {
 mod danger_preview_tests {
     use super::{
         parse_danger_preview, parse_danger_preview_ex, requires_digest_receipt,
-        requires_scoped_preview,
+        requires_scoped_preview, run_result,
     };
     use crate::json_lite::{json, Value};
 
@@ -628,9 +706,10 @@ mod danger_preview_tests {
         assert!(!requires_scoped_preview("/api/v1/transfers/abc/blocklist"));
 
         let (ht_err, _, _, _) =
-            parse_danger_preview_ex(&Value::Null, "offline", false, true, false);
+            parse_danger_preview_ex(&Value::Null, &Value::Null, "offline", false, true, false);
         assert!(ht_err);
         let (ht_ok, _, _, _) = parse_danger_preview_ex(
+            &Value::Null,
             &json!({ "dry_run": true, "summary": "2 jobs ready" }),
             "",
             false,
@@ -668,5 +747,96 @@ mod danger_preview_tests {
         assert!(!blk_ok);
         assert_eq!(rd, "rev-1234567890");
         assert_eq!(pd, "pol-abcdef1234");
+    }
+
+    #[test]
+    fn a_blocked_preview_says_why_the_chosen_transfer_was_held() {
+        let (blocked, _, _, note) = parse_danger_preview_ex(
+            &json!({ "info_hashes": ["BB", "CC"] }),
+            &json!({
+                "dry_run": true, "safe_to_remove": false, "review_digest": "r", "policy_digest": "p",
+                "skipped": ["aa: not selected for approval", "bb: still seeding", "cc: in use"]
+            }),
+            "",
+            false,
+            true,
+            true,
+        );
+        assert!(blocked);
+        assert_eq!(note, "Safety Blocked: still seeding (and 1 more held back)");
+    }
+
+    #[test]
+    fn a_live_run_only_succeeds_when_nothing_was_held_back() {
+        let run = |endpoint: &str, payload: Value, reply: Value| {
+            run_result(endpoint, &payload, &reply, "Done".into())
+        };
+        let prune = "/api/v1/guardian/prune";
+        let chosen = json!({ "info_hashes": ["aa", "bb"] });
+        // Everything that was not chosen is listed too, and is not a failure.
+        assert_eq!(
+            run(
+                prune,
+                chosen.clone(),
+                json!({ "pruned": ["aa", "bb"], "skipped": ["cc: not selected for approval"] })
+            ),
+            ("ok", "Done".to_string())
+        );
+        assert_eq!(
+            run(
+                prune,
+                chosen.clone(),
+                json!({ "pruned": ["aa"], "skipped": ["bb: error offline"] })
+            ),
+            (
+                "warn",
+                "1 of 2 removed. Held back: error offline.".to_string()
+            )
+        );
+        // A forced preview lists what it would have removed.
+        assert_eq!(
+            run(
+                prune,
+                chosen,
+                json!({ "dry_run": true, "pruned": ["aa", "bb"] })
+            ),
+            (
+                "warn",
+                "0 of 2 removed. Current policy only allows a preview.".to_string()
+            )
+        );
+        let live = json!({ "dry_run": false });
+        assert_eq!(
+            run(
+                "/api/v1/retention/queue/execute",
+                live.clone(),
+                json!({ "evaluated": 3, "pruned": 1, "blocked": 1, "deferred_watched": 1 })
+            ),
+            ("warn", "1 of 3 removed. 2 held back.".to_string())
+        );
+        // A failed removal is flagged but not counted as skipped.
+        assert_eq!(
+            run(
+                "/api/v1/hygiene/execute",
+                live.clone(),
+                json!({ "flagged": 2, "removed_count": 1, "quarantined_count": 0, "skipped_count": 0 })
+            ),
+            (
+                "warn",
+                "1 of 2 removed or quarantined. 1 held back.".to_string()
+            )
+        );
+        assert_eq!(
+            run(
+                "/api/v1/hygiene/execute",
+                live.clone(),
+                json!({ "flagged": 0 })
+            ),
+            ("warn", "Nothing was ready, so nothing changed.".to_string())
+        );
+        assert_eq!(
+            run("/api/v1/config", live, Value::Null),
+            ("ok", "Done".to_string())
+        );
     }
 }

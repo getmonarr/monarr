@@ -233,7 +233,14 @@ impl ControlPlane for ParityMockControl {
     }
 
     async fn list_import_lists(&self, kind: Option<MediaKind>) -> Result<Value> {
-        Ok(json!([{ "id": "1", "name": "Trakt Popular", "kind": kind.map(|k| format!("{k:?}")) }]))
+        Ok(json!([{
+            "id": "1",
+            "name": "Trakt Popular",
+            "kind": kind.map(|k| k.as_str()),
+            "provider": "trakt",
+            "root_path": "/media/tv",
+            "config_json": {},
+        }]))
     }
 
     async fn upsert_import_list(&self, cfg: Value) -> Result<Value> {
@@ -385,8 +392,19 @@ impl ControlPlane for ParityMockControl {
     }
 
     // Wave 04: Recyclarr
+    async fn quality_profiles_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
+        Ok(json!([
+            { "id": "sonarr:1", "name": "HD-1080p", "kind": "tv" },
+            { "id": "sonarr:2", "name": "WEB-2160p", "kind": "tv" }
+        ]))
+    }
+
+    async fn custom_formats_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
+        Ok(json!([{ "id": "monarr:cf:3", "name": "HDR", "specs_json": [] }]))
+    }
+
     async fn delete_quality_profile(&self, id: &str, reassign_to: Option<&str>) -> Result<Value> {
-        if reassign_to.is_none() && id == "1" {
+        if reassign_to.is_none() && matches!(id, "1" | "sonarr:1") {
             return Err(MonarrError::Policy(
                 "conflict: quality profile 1 is in use by 2 library items".into(),
             ));
@@ -2703,7 +2721,12 @@ async fn parity_11_and_cleared_sonarr_radarr_compat_routes() {
         (
             "POST",
             "/sonarr/api/v3/importlist",
-            Some(json!({"name": "Trakt"})),
+            Some(json!({
+                "name": "Trakt",
+                "implementation": "trakt_list",
+                "rootFolderPath": "/media/tv",
+                "fields": [{"name": "listname", "value": "me/best"}],
+            })),
         ),
         (
             "PUT",
@@ -2729,7 +2752,12 @@ async fn parity_11_and_cleared_sonarr_radarr_compat_routes() {
         (
             "POST",
             "/radarr/api/v3/importlist",
-            Some(json!({"name": "IMDb"})),
+            Some(json!({
+                "name": "IMDb",
+                "implementation": "IMDbListImport",
+                "rootFolderPath": "/media/movies",
+                "fields": [{"name": "listId", "value": "ls1"}],
+            })),
         ),
         (
             "PUT",
@@ -3290,6 +3318,10 @@ impl ControlPlane for Fix01MockControl {
         }))
     }
 
+    async fn plex_auth_pin_create(&self) -> Result<Value> {
+        Ok(json!({ "id": 777, "code": "ABCD" }))
+    }
+
     async fn plex_library_enrichment(&self) -> Result<Value> {
         Ok(json!({ "items": [{ "tmdb_id": 157336, "title": "Interstellar" }] }))
     }
@@ -3830,16 +3862,57 @@ async fn fix01_web_api_parity_fixes_verified() {
         .unwrap()
         .contains("monarr_session=tok-invited-1"));
 
-    let pin_resp = app
+    // The PIN id alone, or with a wrong nonce, yields nothing; the client that created the PIN
+    // gets the session from its cookie.
+    let pin_created = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/v1/auth/plex/pin/777")
+                .method("POST")
+                .uri("/api/v1/auth/plex/pin")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
+    assert_eq!(pin_created.status(), StatusCode::OK);
+    let pin_cookie = pin_created.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(pin_cookie.contains("; HttpOnly; SameSite=Lax; "));
+    let pin_body: Value =
+        serde_json::from_slice(&to_bytes(pin_created.into_body(), 65536).await.unwrap()).unwrap();
+    let nonce = pin_body["pin_nonce"].as_str().unwrap().to_string();
+    let cookie_pair = pin_cookie.split(';').next().unwrap().to_string();
+    assert_eq!(cookie_pair, format!("monarr_plex_pin_777={nonce}"));
+
+    let poll_pin = |headers: Vec<(&'static str, String)>| {
+        let app = app.clone();
+        async move {
+            let mut req = Request::builder().uri("/api/v1/auth/plex/pin/777");
+            for (k, v) in headers {
+                req = req.header(k, v);
+            }
+            app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap()
+        }
+    };
+    for headers in [
+        vec![],
+        vec![("cookie", "monarr_plex_pin_777=guess".to_string())],
+        vec![("cookie", format!("monarr_plex_pin_778={nonce}"))],
+        vec![("x-monarr-pin-nonce", "guess".to_string())],
+    ] {
+        let resp = poll_pin(headers).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(!resp.headers().contains_key(header::SET_COOKIE));
+        let body = to_bytes(resp.into_body(), 65536).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        for leaked in ["authenticated", "user", "session_id"] {
+            assert!(body.get(leaked).is_none(), "{body}");
+        }
+    }
+    let pin_resp = poll_pin(vec![("cookie", cookie_pair)]).await;
     assert_eq!(pin_resp.status(), StatusCode::OK);
     assert!(pin_resp
         .headers()
@@ -3848,6 +3921,9 @@ async fn fix01_web_api_parity_fixes_verified() {
         .to_str()
         .unwrap()
         .contains("monarr_session=plex-sess-777"));
+    // One login per PIN.
+    let replay = poll_pin(vec![("x-monarr-pin-nonce", nonce)]).await;
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
 
     let (s, v) = send(
         &app,

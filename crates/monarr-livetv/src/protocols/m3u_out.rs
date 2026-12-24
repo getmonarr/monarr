@@ -18,6 +18,7 @@ use axum::Router;
 use chrono::{TimeZone, Utc};
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use monarr_core::escape_xml;
 use monarr_db::livetv::LiveTvClientTokenRow;
 use serde::Deserialize;
 use std::io::Write;
@@ -760,14 +761,6 @@ pub fn sanitize_m3u_text(s: &str) -> String {
 /// Strip CR/LF/NUL from M3U URL lines so extra playlist lines/directives cannot be injected.
 pub fn sanitize_m3u_url(s: &str) -> String {
     s.replace(['\r', '\n', '\0'], "")
-}
-
-pub fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
 }
 
 #[cfg(test)]

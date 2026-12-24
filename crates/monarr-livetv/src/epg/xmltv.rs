@@ -18,6 +18,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
+use tracing::warn;
 
 /// Hard size cap (`256 MiB`) for temporary downloaded XMLTV payloads.
 pub const MAX_EPG_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
@@ -111,6 +112,18 @@ pub struct XmltvIngestOutcome {
     pub pruned: usize,
 }
 
+/// What one pass over an XMLTV document found.
+#[derive(Debug, Default)]
+struct XmltvParseStats {
+    channels_seen: usize,
+    programmes_seen: usize,
+    /// The closing `</tv>` was read. A document cut off in between ends without a parse error.
+    complete: bool,
+    /// EPG channel IDs with at least one programme whose time could not be read.
+    channels_with_rejects: HashSet<String>,
+    programmes_rejected: usize,
+}
+
 enum EpgBatchMsg {
     Channels(Vec<LiveTvEpgChannelRow>),
     Programmes(Vec<LiveTvEpgProgrammeRow>),
@@ -140,8 +153,11 @@ pub fn deterministic_epg_channel_id(epg_source_id: &str, xmltv_id: &str) -> Stri
 ///
 /// Supports:
 /// - `YYYYMMDDHHMMSS +HHMM` / `YYYYMMDDHHMMSS -HHMM` / `YYYYMMDDHHMMSS+HHMM`
-/// - `YYYYMMDDHHMMSS Z` / `YYYYMMDDHHMMSS UTC`
+/// - `YYYYMMDDHHMMSS +H:MM` and `YYYYMMDDHHMMSS +HH`
+/// - `YYYYMMDDHHMMSS Z` / `YYYYMMDDHHMMSS UTC` and the zone names in [`named_zone_offset_mins`]
 /// - Bare `YYYYMMDDHHMMSS` or `YYYYMMDDHHMM` -> **strictly UTC** (never host local TZ).
+///
+/// Any other zone text returns `None`: a wrong guess would shift every recording by hours.
 pub fn parse_xmltv_timestamp(raw: &str) -> Option<i64> {
     let s = raw.trim();
     if s.len() < 12 {
@@ -156,35 +172,70 @@ pub fn parse_xmltv_timestamp(raw: &str) -> Option<i64> {
         _ => return None,
     };
 
-    let mut ts = Utc.from_utc_datetime(&naive).timestamp();
-    let tz_part = s[digits_end..].trim();
-    if !tz_part.is_empty()
-        && !tz_part.eq_ignore_ascii_case("z")
-        && !tz_part.eq_ignore_ascii_case("utc")
-    {
-        let sign = match tz_part.as_bytes().first().copied() {
-            Some(b'+') => 1i64,
-            Some(b'-') => -1i64,
-            _ => 0i64,
-        };
-        if sign != 0 {
-            let digits: String = tz_part[1..]
-                .chars()
-                .filter(|c| c.is_ascii_digit())
-                .collect();
-            if digits.len() >= 4 {
-                let hours = digits[0..2].parse::<i64>().ok()?;
-                let mins = digits[2..4].parse::<i64>().ok()?;
-                let offset_secs = sign * (hours * 3600 + mins * 60);
-                // Local wall time = UTC + offset => UTC = local - offset.
-                ts = ts.saturating_sub(offset_secs);
-            } else if digits.len() == 2 {
-                let hours = digits[0..2].parse::<i64>().ok()?;
-                ts = ts.saturating_sub(sign * hours * 3600);
-            }
-        }
+    // Local wall time = UTC + offset => UTC = local - offset.
+    let offset_mins = parse_zone_offset_mins(s[digits_end..].trim())?;
+    Some(
+        Utc.from_utc_datetime(&naive)
+            .timestamp()
+            .saturating_sub(offset_mins * 60),
+    )
+}
+
+fn parse_zone_offset_mins(zone: &str) -> Option<i64> {
+    if zone.is_empty() {
+        return Some(0);
     }
-    Some(ts)
+    let sign = match zone.as_bytes()[0] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return named_zone_offset_mins(zone),
+    };
+    let digits = zone[1..].split_whitespace().next()?;
+    let (hours, mins) = match digits.split_once(':') {
+        Some((h, m)) if m.len() == 2 => (h, m),
+        Some(_) => return None,
+        None if digits.len() == 3 || digits.len() == 4 => {
+            digits.split_at_checked(digits.len() - 2)?
+        }
+        None => (digits, "0"),
+    };
+    let is_number = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+    if hours.len() > 2 || !is_number(hours) || !is_number(mins) {
+        return None;
+    }
+    let (hours, mins) = (hours.parse::<i64>().ok()?, mins.parse::<i64>().ok()?);
+    (hours <= 14 && mins < 60).then_some(sign * (hours * 60 + mins))
+}
+
+/// Offsets of the zone abbreviations seen in XMLTV feeds. Names that mean different offsets in
+/// different regions (such as `IST`) are left out on purpose, except the North American ones.
+fn named_zone_offset_mins(name: &str) -> Option<i64> {
+    let mins = match name.to_ascii_uppercase().as_str() {
+        "Z" | "UTC" | "UT" | "GMT" | "WET" => 0,
+        "BST" | "WEST" | "CET" | "MEZ" => 60,
+        "CEST" | "MESZ" | "EET" | "SAST" => 2 * 60,
+        "EEST" | "MSK" => 3 * 60,
+        "AWST" => 8 * 60,
+        "JST" | "KST" => 9 * 60,
+        "ACST" => 9 * 60 + 30,
+        "AEST" => 10 * 60,
+        "ACDT" => 10 * 60 + 30,
+        "AEDT" => 11 * 60,
+        "NZST" => 12 * 60,
+        "NZDT" => 13 * 60,
+        "NST" => -(3 * 60 + 30),
+        "NDT" => -(2 * 60 + 30),
+        "ADT" => -3 * 60,
+        "AST" | "EDT" => -4 * 60,
+        "EST" | "CDT" => -5 * 60,
+        "CST" | "MDT" => -6 * 60,
+        "MST" | "PDT" => -7 * 60,
+        "PST" | "AKDT" => -8 * 60,
+        "AKST" => -9 * 60,
+        "HST" => -10 * 60,
+        _ => return None,
+    };
+    Some(mins)
 }
 
 /// Parse `xmltv_ns` episode numbering (`season.episode.part`, 0-indexed -> 1-indexed)
@@ -412,7 +463,7 @@ pub async fn ingest_xmltv_file(
     let epg_source_id = source.id.clone();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<EpgBatchMsg>(4);
 
-    let parse_handle = tokio::task::spawn_blocking(move || -> Result<(usize, usize)> {
+    let parse_handle = tokio::task::spawn_blocking(move || -> Result<XmltvParseStats> {
         let mut file = File::open(&file_path).map_err(|e| {
             MonarrError::Storage(format!(
                 "failed opening XMLTV file '{}': {e}",
@@ -456,6 +507,7 @@ pub async fn ingest_xmltv_file(
 
     let mut channels_upserted = 0usize;
     let mut programmes_upserted = 0usize;
+    let mut seen_starts: HashMap<String, HashSet<i64>> = HashMap::new();
     while let Some(msg) = rx.recv().await {
         match msg {
             EpgBatchMsg::Channels(batch) => {
@@ -463,24 +515,59 @@ pub async fn ingest_xmltv_file(
             }
             EpgBatchMsg::Programmes(batch) => {
                 programmes_upserted += db.upsert_livetv_epg_programmes_chunked(&batch).await?;
+                for p in batch {
+                    seen_starts
+                        .entry(p.epg_channel_id)
+                        .or_default()
+                        .insert(p.start_utc);
+                }
             }
         }
     }
 
-    let (channels_seen, _) = parse_handle
+    let stats = parse_handle
         .await
         .map_err(|e| MonarrError::Internal(format!("XMLTV blocking parser panicked: {e}")))??;
 
-    let pruned = db.prune_livetv_epg_programmes(past_cutoff).await?;
+    if stats.programmes_rejected > 0 {
+        warn!(
+            epg_source_id = %source.id,
+            rejected = stats.programmes_rejected,
+            channels = stats.channels_with_rejects.len(),
+            "skipped XMLTV programmes with an unreadable time or unknown time zone"
+        );
+    }
+    let mut pruned = db.prune_livetv_epg_programmes(past_cutoff).await?;
+    if stats.complete {
+        seen_starts.retain(|ec_id, _| !stats.channels_with_rejects.contains(ec_id));
+        pruned += delete_unseen_programmes(db, seen_starts, future_cutoff).await?;
+    }
 
     Ok(XmltvIngestOutcome {
         not_modified: false,
         etag: source.etag.clone(),
         last_modified: source.last_modified.clone(),
-        channels_seen: channels_seen.max(channels_upserted),
+        channels_seen: stats.channels_seen.max(channels_upserted),
         programmes_upserted,
         pruned,
     })
+}
+
+/// After a complete ingest, delete the future programmes the guide no longer lists on the
+/// channels it did list. Otherwise a programme that moved stays at its old time as well.
+pub(super) async fn delete_unseen_programmes(
+    db: &Database,
+    seen_starts: HashMap<String, HashSet<i64>>,
+    future_cutoff: i64,
+) -> Result<usize> {
+    let now_utc = Utc::now().timestamp();
+    let mut deleted = 0usize;
+    for (epg_channel_id, starts) in seen_starts {
+        deleted += db
+            .delete_unseen_livetv_epg_programmes(&epg_channel_id, starts, now_utc, future_cutoff)
+            .await?;
+    }
+    Ok(deleted)
 }
 
 fn stream_parse_xmltv<R: BufRead>(
@@ -490,7 +577,7 @@ fn stream_parse_xmltv<R: BufRead>(
     future_cutoff: i64,
     matched_filter: Option<&HashSet<String>>,
     tx: &tokio::sync::mpsc::Sender<EpgBatchMsg>,
-) -> Result<(usize, usize)> {
+) -> Result<XmltvParseStats> {
     let mut xml = XmlReader::from_reader(reader);
     xml.config_mut().trim_text(false);
 
@@ -498,8 +585,7 @@ fn stream_parse_xmltv<R: BufRead>(
     let mut chan_batch: Vec<LiveTvEpgChannelRow> = Vec::with_capacity(EPG_UPSERT_CHUNK_SIZE);
     let mut prog_batch: Vec<LiveTvEpgProgrammeRow> = Vec::with_capacity(EPG_UPSERT_CHUNK_SIZE);
     let mut seen_channel_ids: HashSet<String> = HashSet::new();
-    let mut channels_seen = 0usize;
-    let mut progs_seen = 0usize;
+    let mut stats = XmltvParseStats::default();
 
     // Active element state
     let mut cur_chan_id: Option<String> = None;
@@ -564,20 +650,30 @@ fn stream_parse_xmltv<R: BufRead>(
                                 _ => {}
                             }
                         }
-                        if let (Some(ch_xmltv), Some(start_ts)) = (
-                            chan_s.filter(|s| !s.trim().is_empty()),
-                            start_s.as_deref().and_then(parse_xmltv_timestamp),
-                        ) {
-                            let stop_ts = stop_s
-                                .as_deref()
-                                .and_then(parse_xmltv_timestamp)
-                                .unwrap_or(start_ts + 1800);
-                            let in_window = stop_ts > past_cutoff
-                                && start_ts < future_cutoff
-                                && stop_ts > start_ts;
+                        if let Some(ch_xmltv) = chan_s.filter(|s| !s.trim().is_empty()) {
                             let allowed = matched_filter.is_none_or(|set| {
                                 !set.is_empty() && set.contains(&ch_xmltv.to_ascii_lowercase())
                             });
+                            // A missing stop time gets a default length; an unreadable one does not.
+                            let times = start_s
+                                .as_deref()
+                                .and_then(parse_xmltv_timestamp)
+                                .and_then(|start| match stop_s.as_deref().map(str::trim) {
+                                    None | Some("") => Some((start, start + 1800)),
+                                    Some(stop) => parse_xmltv_timestamp(stop).map(|t| (start, t)),
+                                });
+                            let Some((start_ts, stop_ts)) = times else {
+                                if allowed {
+                                    stats.programmes_rejected += 1;
+                                    stats.channels_with_rejects.insert(
+                                        deterministic_epg_channel_id(epg_source_id, &ch_xmltv),
+                                    );
+                                }
+                                continue;
+                            };
+                            let in_window = stop_ts > past_cutoff
+                                && start_ts < future_cutoff
+                                && stop_ts > start_ts;
                             if in_window && allowed {
                                 let ec_id = deterministic_epg_channel_id(epg_source_id, &ch_xmltv);
                                 // Ensure parent epg_channel exists before inserting programmes (FK safety).
@@ -590,7 +686,7 @@ fn stream_parse_xmltv<R: BufRead>(
                                         normalized_name: normalize_callsign(&ch_xmltv),
                                         icon_url_hint: None,
                                     });
-                                    channels_seen += 1;
+                                    stats.channels_seen += 1;
                                 }
                                 // Flush pending channels before sending any programmes so FKs are always satisfied.
                                 if !chan_batch.is_empty() {
@@ -781,7 +877,7 @@ fn stream_parse_xmltv<R: BufRead>(
                                 normalized_name: norm,
                                 icon_url_hint: icon,
                             });
-                            channels_seen += 1;
+                            stats.channels_seen += 1;
                             if chan_batch.len() >= EPG_UPSERT_CHUNK_SIZE {
                                 let send_ch = std::mem::take(&mut chan_batch);
                                 tx.blocking_send(EpgBatchMsg::Channels(send_ch))
@@ -791,13 +887,15 @@ fn stream_parse_xmltv<R: BufRead>(
                             }
                         }
                     }
+                } else if tag == "tv" {
+                    stats.complete = true;
                 } else if tag == "programme" {
                     if let Some(mut prog) = cur_prog.take() {
                         if prog.title.is_empty() {
                             prog.title = "Untitled Programme".into();
                         }
                         prog_batch.push(prog);
-                        progs_seen += 1;
+                        stats.programmes_seen += 1;
                         if prog_batch.len() >= EPG_UPSERT_CHUNK_SIZE {
                             let send_p = std::mem::take(&mut prog_batch);
                             tx.blocking_send(EpgBatchMsg::Programmes(send_p))
@@ -829,7 +927,7 @@ fn stream_parse_xmltv<R: BufRead>(
         let _ = tx.blocking_send(EpgBatchMsg::Programmes(prog_batch));
     }
 
-    Ok((channels_seen, progs_seen))
+    Ok(stats)
 }
 
 fn push_capped_utf8(dst: &mut String, src: &str, max_bytes: usize) {
@@ -915,7 +1013,7 @@ mod tests {
 </tv>"#;
         let empty_filter = HashSet::new();
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-        let (channels_seen, progs_seen) = stream_parse_xmltv(
+        let stats = stream_parse_xmltv(
             BufReader::new(Cursor::new(xml.as_bytes())),
             "epg-1",
             0,
@@ -933,9 +1031,9 @@ mod tests {
                 EpgBatchMsg::Programmes(v) => prog_count += v.len(),
             }
         }
-        assert_eq!(channels_seen, 2);
+        assert_eq!(stats.channels_seen, 2);
         assert_eq!(ch_count, 2);
-        assert_eq!(progs_seen, 0);
+        assert_eq!(stats.programmes_seen, 0);
         assert_eq!(prog_count, 0);
     }
 

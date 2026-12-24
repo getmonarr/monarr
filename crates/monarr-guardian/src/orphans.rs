@@ -1,3 +1,4 @@
+use crate::share_limits::is_incomplete;
 use crate::store::{GuardianStore, OrphanRecycleRecord, ProtectedInodeContext};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use monarr_clients::TransferRouter;
@@ -313,6 +314,28 @@ pub fn scan_orphans_with_context(
             active_paths.insert(f.path.clone());
         }
     }
+    let mut incomplete_paths = Vec::new();
+    for t in active_transfers.iter().filter(|t| is_incomplete(t)) {
+        if t.progress > 0.0 && !incomplete_data_found(t) {
+            return OrphanScanReport {
+                aborted: true,
+                abort_reason: Some(format!(
+                    "fail-closed: the partial data of incomplete transfer '{}' ({}) was not found",
+                    t.name, t.info_hash
+                )),
+                scanned_roots: download_roots.to_vec(),
+                total_candidates: 0,
+                truncated: false,
+                candidates: Vec::new(),
+                empty_dirs: Vec::new(),
+                generated_at: now,
+            };
+        }
+        incomplete_paths.extend(t.download_path.clone());
+        // Without a folder of its own the content path is the shared save path, where the
+        // file list already says what belongs to the transfer.
+        incomplete_paths.extend(t.content_path.clone().filter(|p| *p != t.save_path));
+    }
     // Defer stat()ing every active transfer file unless at least one unlinked, aged file passes
     // path/context/nlink checks.
     let mut active_inodes: Option<HashSet<(u64, u64)>> = None;
@@ -334,6 +357,7 @@ pub fn scan_orphans_with_context(
     }
 
     let mut skip_prefixes: Vec<PathBuf> = extra_skip_dirs.to_vec();
+    skip_prefixes.append(&mut incomplete_paths);
     if let Some(ref rec) = cfg.orphan_recycle_dir {
         skip_prefixes.push(rec.clone());
     }
@@ -438,6 +462,28 @@ pub fn scan_orphans_with_context(
         empty_dirs,
         generated_at: now,
     }
+}
+
+/// Whether any data of an incomplete transfer is where the client says it is. The client can
+/// keep it in a separate download folder and add its own suffix to the name.
+fn incomplete_data_found(t: &TransferInfo) -> bool {
+    let on_disk = |p: &Path| {
+        ["", ".!qB", ".part"].iter().any(|suffix| {
+            let mut name = p.as_os_str().to_os_string();
+            name.push(suffix);
+            fs::symlink_metadata(PathBuf::from(name)).is_ok()
+        })
+    };
+    t.content_path
+        .as_ref()
+        .is_some_and(|p| *p != t.save_path && on_disk(p))
+        || t.files.iter().any(|f| {
+            on_disk(&f.path)
+                || t.download_path
+                    .as_ref()
+                    .zip(f.path.strip_prefix(&t.save_path).ok())
+                    .is_some_and(|(dir, relative)| on_disk(&dir.join(relative)))
+        })
 }
 
 fn is_dir_truly_empty(dir: &Path) -> bool {
@@ -650,6 +696,17 @@ impl OrphanManager {
         roots
     }
 
+    fn is_under_configured_root(&self, file: &Path) -> bool {
+        file.parent()
+            .and_then(|parent| fs::canonicalize(parent).ok())
+            .is_some_and(|parent| {
+                self.download_roots
+                    .iter()
+                    .filter_map(|root| fs::canonicalize(root).ok())
+                    .any(|root| parent.starts_with(root))
+            })
+    }
+
     async fn translate_transfers_to_local(
         &self,
         transfers: &[TransferInfo],
@@ -662,6 +719,18 @@ impl OrphanManager {
                 .transfers
                 .translate_remote_to_local_for_instance(instance, &t.save_path)
                 .await?;
+            // Only an incomplete transfer still has data at these two.
+            if is_incomplete(t) {
+                for path in [&mut cloned.download_path, &mut cloned.content_path]
+                    .into_iter()
+                    .flatten()
+                {
+                    *path = self
+                        .transfers
+                        .translate_remote_to_local_for_instance(instance, path)
+                        .await?;
+                }
+            }
             for f in &mut cloned.files {
                 f.path = self
                     .transfers
@@ -904,7 +973,7 @@ impl OrphanManager {
             .orphan_recycle_dir
             .clone()
             .unwrap_or_else(|| PathBuf::from("/data/.RecycleBin/.monarr-orphans"));
-        let ttl_days = i64::from(cfg.orphan_recycle_ttl_days.max(1));
+        let ttl_days = u64::from(cfg.orphan_recycle_ttl_days.max(1));
         let cap = cfg.max_orphans_per_pass.max(1);
         let policy_rev = format!(
             "orphan:grace_h={};ttl_d={};cap={};destination={recycle_root:?}",
@@ -951,6 +1020,15 @@ impl OrphanManager {
                     ));
                     continue;
                 };
+                // The scan also reports on folders the client names. Only those the user
+                // configured may lose files.
+                if !self.is_under_configured_root(&rec.original_path) {
+                    skipped.push(format!(
+                        "{}: not under a configured download root",
+                        rec.original_path.display()
+                    ));
+                    continue;
+                }
                 let grace = ChronoDuration::hours(i64::from(cfg.orphan_grace_hours));
                 if grace > ChronoDuration::zero() && (now - rec.first_seen_at) < grace {
                     skipped.push(format!(
@@ -1303,7 +1381,7 @@ impl OrphanManager {
 
             match move_res {
                 Ok(receipt) => {
-                    let purge_after = now + ChronoDuration::days(ttl_days);
+                    let purge_after = monarr_core::utc_days_from(now, ttl_days);
                     self.store
                         .mark_orphan_staged(&rec.id, &dest_path, now, purge_after)
                         .await?;
@@ -1722,6 +1800,142 @@ mod tests {
         );
         assert!(!recent_report.aborted);
         assert_eq!(recent_report.total_candidates, 0);
+    }
+
+    #[test]
+    fn partial_data_in_a_separate_download_folder_is_not_an_orphan() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("downloads");
+        let write = |name: &str| {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"data").unwrap();
+            path
+        };
+        let partial = write("incomplete/Show/e01.mkv");
+        let single = write("elsewhere/film.mkv");
+        let orphan = write("incomplete-old/left.mkv");
+        let cfg = GuardianConfig {
+            orphan_grace_hours: 0,
+            ..Default::default()
+        };
+        let transfer = |file: &str| {
+            let mut t = sample_transfer(
+                vec![TransferFile {
+                    path: root.join("tv").join(file),
+                    size_bytes: 4,
+                    ..Default::default()
+                }],
+                4,
+            );
+            t.save_path = root.join("tv");
+            t.state = TransferState::Paused;
+            t.progress = 0.5;
+            t
+        };
+        let mut show = transfer("Show/e01.mkv");
+        show.download_path = Some(root.join("incomplete"));
+        let mut film = transfer("film.mkv");
+        film.content_path = Some(single.clone());
+        let scan = |transfers: &[TransferInfo]| {
+            scan_orphans_with_context(
+                std::slice::from_ref(&root),
+                transfers,
+                &ProtectedInodeContext::default(),
+                &cfg,
+                &[],
+                true,
+                Utc::now(),
+            )
+        };
+
+        let report = scan(&[show.clone(), film.clone()]);
+        assert!(!report.aborted, "{:?}", report.abort_reason);
+        let found: Vec<_> = report.candidates.iter().map(|c| &c.path).collect();
+        assert_eq!(found, [&orphan]);
+
+        // Partial data the scan cannot find might be any file it would report.
+        fs::remove_file(&partial).unwrap();
+        let report = scan(&[show.clone(), film.clone()]);
+        assert!(report.aborted);
+        assert!(report.abort_reason.unwrap().contains(&show.info_hash));
+        show.progress = 0.0;
+        assert!(!scan(&[show, film]).aborted);
+    }
+
+    #[tokio::test]
+    async fn only_files_under_a_configured_root_are_staged() {
+        use axum::routing::{get, post};
+        let dir = tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let (root, client_root) = (base.join("downloads"), base.join("downloads-client"));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&client_root).unwrap();
+        let (ours, theirs) = (root.join("a.mkv"), client_root.join("b.mkv"));
+        fs::write(&ours, b"ours").unwrap();
+        fs::write(&theirs, b"theirs").unwrap();
+
+        let save_path = client_root.to_string_lossy().into_owned();
+        let app = axum::Router::new()
+            .route("/api/v2/auth/login", post(|| async { "Ok." }))
+            .route("/api/v2/app/version", get(|| async { "v5.2.3" }))
+            .route("/api/v2/app/webapiVersion", get(|| async { "2.11.8" }))
+            .route(
+                "/api/v2/app/defaultSavePath",
+                get(move || async move { save_path }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router
+            .register_qbit_backend(Arc::new(
+                monarr_clients::QbittorrentBackend::new(monarr_core::config::QbittorrentConfig {
+                    id: Some("main".into()),
+                    url,
+                    ..Default::default()
+                })
+                .unwrap(),
+            ))
+            .await;
+        let mgr = OrphanManager::new(
+            GuardianStore::new(Database::open_in_memory().unwrap()),
+            router,
+            vec![root.clone()],
+        );
+        let cfg = GuardianConfig {
+            orphan_grace_hours: 0,
+            orphan_recycle_dir: Some(base.join("recycle")),
+            ..Default::default()
+        };
+        let active = [sample_transfer(
+            vec![TransferFile {
+                path: root.join("seed.mkv"),
+                size_bytes: 1,
+                ..Default::default()
+            }],
+            1,
+        )];
+
+        let report = mgr
+            .stage_orphans_with_transfers_to_recycle(
+                &cfg,
+                &MutationPolicy::default(),
+                &active,
+                true,
+                None,
+                Some(true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.staged, [ours]);
+        assert_eq!(
+            report.skipped,
+            [format!(
+                "{}: not under a configured download root",
+                theirs.display()
+            )]
+        );
     }
 
     #[tokio::test]

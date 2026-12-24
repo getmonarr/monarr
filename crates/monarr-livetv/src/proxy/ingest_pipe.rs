@@ -20,7 +20,7 @@ use monarr_kernel::{
     validate_http_url_with_policy, HttpClientPool, IpScopePolicy, MemoryPressureLevel,
     MemoryPressureMonitor, SharedAdmissionController, DNS_LOOKUP_TIMEOUT, MAX_SSRF_REDIRECT_HOPS,
 };
-use reqwest::{Method, Response};
+use reqwest::{Method, RequestBuilder, Response};
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::collections::HashMap;
@@ -77,7 +77,21 @@ impl Drop for SsrfForwardProxy {
 }
 
 impl SsrfForwardProxy {
-    pub async fn start(http: HttpClientPool, allow_private: bool) -> Result<Self> {
+    #[cfg(test)]
+    async fn start(http: HttpClientPool, allow_private: bool) -> Result<Self> {
+        Self::start_with(http, allow_private, None).await
+    }
+
+    async fn start_for(http: HttpClientPool, upstream: &ResolvedUpstream) -> Result<Self> {
+        let source = ProxySourceHeaders::of(upstream).map(Arc::new);
+        Self::start_with(http, upstream.allow_private, source).await
+    }
+
+    async fn start_with(
+        http: HttpClientPool,
+        allow_private: bool,
+        source: Option<Arc<ProxySourceHeaders>>,
+    ) -> Result<Self> {
         let mut raw_nonce = [0u8; 24];
         let mut mac_key_bytes = [0u8; 32];
         let rng = SystemRandom::new();
@@ -124,12 +138,13 @@ impl SsrfForwardProxy {
                             continue;
                         };
                         let http_c = http.clone();
+                        let source_c = source.clone();
                         let conn_cancel = cancel_loop.child_token();
                         let key_c = Arc::clone(&auth_hmac_key);
                         let tag_c = Arc::clone(&expected_auth_tag);
                         tokio::spawn(async move {
                             let _permit = permit;
-                            let _ = handle_proxy_client(sock, http_c, policy, &key_c, &tag_c, conn_cancel).await;
+                            let _ = handle_proxy_client(sock, http_c, policy, source_c, &key_c, &tag_c, conn_cancel).await;
                         });
                     }
                 }
@@ -165,6 +180,7 @@ async fn handle_proxy_client(
     mut client: TcpStream,
     http: HttpClientPool,
     policy: IpScopePolicy,
+    source: Option<Arc<ProxySourceHeaders>>,
     auth_hmac_key: &hmac::Key,
     expected_auth_tag: &[u8],
     cancel: CancellationToken,
@@ -288,6 +304,7 @@ async fn handle_proxy_client(
     }
 
     let forwarded_headers = req_headers;
+    let source = source.filter(|s| url::Url::parse(target).is_ok_and(|u| u.origin() == s.origin));
     let mut resp = match send_with_ssrf_redirects_with_policy(
         &http,
         req_method.clone(),
@@ -296,7 +313,11 @@ async fn handle_proxy_client(
         true,
         MAX_SSRF_REDIRECT_HOPS,
         move |mut rb, is_same_origin| {
+            let source = source.as_deref().filter(|_| is_same_origin);
             for (k, v) in &forwarded_headers {
+                if source.is_some_and(|s| s.has(k)) {
+                    continue;
+                }
                 if k.eq_ignore_ascii_case("user-agent")
                     || k.eq_ignore_ascii_case("accept")
                     || k.eq_ignore_ascii_case("range")
@@ -307,6 +328,9 @@ async fn handle_proxy_client(
                 {
                     rb = rb.header(k.as_str(), v.as_str());
                 }
+            }
+            for (k, v) in source.iter().flat_map(|s| &s.headers) {
+                rb = rb.header(k.as_str(), v.as_str());
             }
             rb
         },
@@ -458,6 +482,61 @@ fn inject_http_proxy_arg(mut args: Vec<String>, proxy_url: &str) -> Vec<String> 
         args.extend(["-http_proxy".into(), proxy_url.to_string()]);
     }
     args
+}
+
+/// Add the user agent and custom headers of a source to a request for one of its streams. The
+/// headers can hold credentials, so they only go to the origin of the stream URL itself: pass
+/// `same_origin = false` for any other host, including one reached by a redirect.
+pub(crate) fn add_source_headers(
+    mut rb: RequestBuilder,
+    user_agent: Option<&str>,
+    headers: &HashMap<String, String>,
+    same_origin: bool,
+) -> RequestBuilder {
+    let user_agent = user_agent.filter(|s| !s.trim().is_empty());
+    if let Some(ua) = user_agent {
+        rb = rb.header(reqwest::header::USER_AGENT, ua);
+    }
+    if same_origin {
+        for (k, v) in headers {
+            if user_agent.is_none() || !k.eq_ignore_ascii_case("user-agent") {
+                rb = rb.header(k.as_str(), v.as_str());
+            }
+        }
+    }
+    rb
+}
+
+/// Headers the ffmpeg proxy adds to plain HTTP requests for the origin of the stream. ffmpeg does
+/// not get them itself: it would send them to every host in a playlist, and its command line is
+/// visible to other processes. Requests over HTTPS are tunnelled and go without them.
+struct ProxySourceHeaders {
+    origin: url::Origin,
+    headers: HashMap<String, String>,
+}
+
+impl ProxySourceHeaders {
+    fn of(upstream: &ResolvedUpstream) -> Option<Self> {
+        let mut headers = upstream.headers.clone();
+        if upstream.user_agent.is_some() {
+            headers.retain(|k, _| !k.eq_ignore_ascii_case("user-agent"));
+        }
+        (!headers.is_empty()).then_some(())?;
+        let origin = url::Url::parse(upstream.dial_url.as_str()).ok()?.origin();
+        Some(Self { origin, headers })
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.headers.keys().any(|k| k.eq_ignore_ascii_case(name))
+    }
+}
+
+impl Drop for ProxySourceHeaders {
+    fn drop(&mut self) {
+        for v in self.headers.values_mut() {
+            v.zeroize();
+        }
+    }
 }
 
 /// Resolved dial target for an upstream stream (always wrapped in `Zeroizing<String>`).
@@ -703,16 +782,8 @@ async fn open_validated_upstream_response(
             scope_policy(upstream.allow_private),
             true,
             MAX_SSRF_REDIRECT_HOPS,
-            move |mut rb, is_same_origin| {
-                if let Some(ref u) = ua {
-                    rb = rb.header(reqwest::header::USER_AGENT, u.as_str());
-                }
-                if is_same_origin {
-                    for (k, v) in &headers {
-                        rb = rb.header(k.as_str(), v.as_str());
-                    }
-                }
-                rb
+            move |rb, is_same_origin| {
+                add_source_headers(rb, ua.as_deref(), &headers, is_same_origin)
             },
         ),
     );
@@ -861,6 +932,7 @@ where
         upstream.dial_url.as_str(),
         upstream.allow_private,
         upstream.user_agent.as_deref(),
+        &upstream.headers,
         startup_timeout,
         read_timeout,
         cancel.clone(),
@@ -998,7 +1070,7 @@ where
         }
     }
 
-    let _proxy = SsrfForwardProxy::start(http.clone(), upstream.allow_private).await?;
+    let _proxy = SsrfForwardProxy::start_for(http.clone(), upstream).await?;
     let args = inject_http_proxy_arg(
         try_build_live_remux_args(
             upstream.dial_url.as_str(),
@@ -1065,7 +1137,7 @@ where
         }
     }
 
-    let _proxy = SsrfForwardProxy::start(http.clone(), upstream.allow_private).await?;
+    let _proxy = SsrfForwardProxy::start_for(http.clone(), upstream).await?;
     let args = inject_http_proxy_arg(
         try_build_live_transcode_ts_args(
             upstream.dial_url.as_str(),
@@ -1188,7 +1260,7 @@ where
             extra_args,
         )?
     } else {
-        let proxy = SsrfForwardProxy::start(http.clone(), upstream.allow_private).await?;
+        let proxy = SsrfForwardProxy::start_for(http.clone(), upstream).await?;
         let built = inject_http_proxy_arg(
             try_build_live_transcode_hls_args(
                 upstream.dial_url.as_str(),
@@ -1818,5 +1890,111 @@ mod tests {
             .exists(),
             "LiveHlsDir drop must unlink channel HLS directory on stop"
         );
+    }
+
+    type SeenRequests = Arc<std::sync::Mutex<Vec<(String, bool)>>>;
+
+    /// Serves fixed bodies by path (`->URL` redirects there) and records each path with whether
+    /// the request carried the header of the source.
+    async fn spawn_header_recorder(
+        routes: Vec<(&'static str, String)>,
+    ) -> (SocketAddr, SeenRequests) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = SeenRequests::default();
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                let body = routes
+                    .iter()
+                    .find(|(p, _)| *p == path)
+                    .map_or("", |(_, body)| body.as_str());
+                log.lock()
+                    .unwrap()
+                    .push((path, req.contains("x-source-token: s3cret")));
+                let resp = match body.strip_prefix("->") {
+                    Some(url) => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    None => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ),
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (addr, seen)
+    }
+
+    fn seen(log: &SeenRequests) -> Vec<(String, bool)> {
+        std::mem::take(&mut *log.lock().unwrap())
+    }
+
+    #[tokio::test]
+    async fn source_headers_reach_hls_and_ffmpeg_but_never_another_host() {
+        let (other, other_log) = spawn_header_recorder(vec![]).await;
+        let playlist = format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:1,\nown.ts\n#EXTINF:1,\nhttp://{other}/listed.ts\n#EXTINF:1,\nmoved.ts\n#EXT-X-ENDLIST\n"
+        );
+        let (origin, origin_log) = spawn_header_recorder(vec![
+            ("/live.m3u8", playlist),
+            ("/own.ts", "segment".into()),
+            ("/moved.ts", format!("->http://{other}/redirected.ts")),
+        ])
+        .await;
+        let upstream = ResolvedUpstream {
+            dial_url: Zeroizing::new(format!("http://{origin}/live.m3u8")),
+            allow_private: true,
+            user_agent: None,
+            headers: HashMap::from([("X-Source-Token".into(), "s3cret".into())]),
+        };
+        let http = HttpClientPool::new().unwrap();
+        let on = |path: &str| (path.to_string(), true);
+        let off = |path: &str| (path.to_string(), false);
+
+        follow_hls_playlist(
+            &http,
+            upstream.dial_url.as_str(),
+            upstream.allow_private,
+            None,
+            &upstream.headers,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            CancellationToken::new(),
+            |_| true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            seen(&origin_log),
+            [on("/live.m3u8"), on("/own.ts"), on("/moved.ts")]
+        );
+        assert_eq!(seen(&other_log), [off("/listed.ts"), off("/redirected.ts")]);
+
+        // ffmpeg itself knows nothing of the headers; the proxy adds them.
+        let proxy = SsrfForwardProxy::start_for(http, &upstream).await.unwrap();
+        for url in [
+            format!("http://{origin}/own.ts"),
+            format!("http://{origin}/moved.ts"),
+            format!("http://{other}/listed.ts"),
+        ] {
+            let reply = send_raw_via_proxy(
+                proxy.listen_addr(),
+                &format!(
+                    "GET {url} HTTP/1.1\r\nHost: x\r\nProxy-Authorization: {}\r\n\r\n",
+                    proxy.proxy_auth_header()
+                ),
+            )
+            .await;
+            assert!(reply.starts_with("HTTP/1.1 200"), "{url}: {reply}");
+        }
+        assert_eq!(seen(&origin_log), [on("/own.ts"), on("/moved.ts")]);
+        assert_eq!(seen(&other_log), [off("/redirected.ts"), off("/listed.ts")]);
     }
 }

@@ -109,6 +109,14 @@ pub async fn sync_epg_source_with_allowed_roots(
     let _permit = admission.acquire_livetv_epg_import().await?;
     let started = Instant::now();
 
+    // A forced refresh must download the guide even if the server would answer "not modified".
+    let mut source = source.clone();
+    if force {
+        source.etag = None;
+        source.last_modified = None;
+    }
+    let source = &source;
+
     let res = match source.kind.trim().to_ascii_lowercase().as_str() {
         "xmltv_url" => {
             let (url, headers) = resolve_xmltv_url_and_headers(db, vault, source).await?;
@@ -160,10 +168,15 @@ pub async fn sync_epg_source_with_allowed_roots(
             let duration_ms = started.elapsed().as_millis() as u64;
             db.update_livetv_epg_source_sync_status(
                 &source.id,
+                &source.updated_at,
                 outcome.etag,
                 outcome.last_modified,
                 outcome.channels_seen as i64,
-                outcome.programmes_upserted as i64,
+                if outcome.not_modified {
+                    source.last_programme_count
+                } else {
+                    outcome.programmes_upserted as i64
+                },
                 None,
             )
             .await?;
@@ -194,6 +207,7 @@ pub async fn sync_epg_source_with_allowed_roots(
             let _ = db
                 .update_livetv_epg_source_sync_status(
                     &source.id,
+                    &source.updated_at,
                     None,
                     None,
                     source.last_channel_count,

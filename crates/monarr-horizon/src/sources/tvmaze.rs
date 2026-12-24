@@ -88,34 +88,71 @@ pub async fn collect(
     countries: &[String],
     lookahead_days: u16,
 ) -> Result<SourceBatchResult> {
+    collect_days(countries, lookahead_days, |url| async move {
+        let fetched = http.get_text("tvmaze", &url, Some(db), false).await;
+        // After repeated failures the source is paused, so the remaining days would fail too.
+        let paused = http.breaker_for("tvmaze").check_ready().is_err();
+        (fetched, paused)
+    })
+    .await
+}
+
+/// Collect day by day. `fetch` also says whether to stop asking after this answer.
+async fn collect_days<F, Fut>(
+    countries: &[String],
+    lookahead_days: u16,
+    fetch: F,
+) -> Result<SourceBatchResult>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = (Result<FetchOutcome>, bool)>,
+{
     let days = lookahead_days.clamp(1, 30) as i64;
     let today = Utc::now().date_naive();
     let mut sightings = Vec::new();
     let mut any_fetched = false;
+    let mut last_err = None;
 
-    for offset in 0..days {
-        let d = today + Duration::days(offset);
-        let date_str = d.format("%Y-%m-%d").to_string();
-
-        for country in countries {
-            let url = format!("https://api.tvmaze.com/schedule?country={country}&date={date_str}");
-            if let FetchOutcome::Fetched { body, .. } =
-                http.get_text("tvmaze", &url, Some(db), false).await?
-            {
-                any_fetched = true;
-                sightings.extend(parse_tvmaze_schedule(&body, false)?);
+    'days: for offset in 0..days {
+        let date = (today + Duration::days(offset)).format("%Y-%m-%d");
+        let mut pages: Vec<(String, bool)> = countries
+            .iter()
+            .map(|country| {
+                let url = format!("https://api.tvmaze.com/schedule?country={country}&date={date}");
+                (url, false)
+            })
+            .collect();
+        pages.push((
+            format!("https://api.tvmaze.com/schedule/web?date={date}"),
+            true,
+        ));
+        for (url, is_web) in pages {
+            let (fetched, stop) = fetch(url).await;
+            let found = match fetched {
+                Ok(FetchOutcome::Fetched { body, .. }) => parse_tvmaze_schedule(&body, is_web),
+                Ok(FetchOutcome::NotModified) => continue,
+                Err(e) => Err(e),
+            };
+            match found {
+                Ok(found) => {
+                    any_fetched = true;
+                    sightings.extend(found);
+                }
+                // One bad answer does not cost the other days.
+                Err(e) => {
+                    tracing::warn!(source = "tvmaze", %date, error = %e, "schedule fetch failed");
+                    last_err = Some(e);
+                }
             }
-        }
-
-        let web_url = format!("https://api.tvmaze.com/schedule/web?date={date_str}");
-        if let FetchOutcome::Fetched { body, .. } =
-            http.get_text("tvmaze", &web_url, Some(db), false).await?
-        {
-            any_fetched = true;
-            sightings.extend(parse_tvmaze_schedule(&body, true)?);
+            if stop {
+                break 'days;
+            }
         }
     }
 
+    if let (false, Some(err)) = (any_fetched, last_err) {
+        return Err(err);
+    }
     Ok(SourceBatchResult {
         source: "tvmaze".to_string(),
         sightings,
@@ -337,4 +374,43 @@ pub fn parse_tvmaze_schedule(json_str: &str, is_web: bool) -> Result<Vec<RawSigh
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monarr_core::MonarrError;
+    use std::cell::Cell;
+
+    #[tokio::test]
+    async fn one_failed_day_does_not_cost_the_others() {
+        let page = r#"[{"season":1,"number":2,"airdate":"2027-01-02","show":{"name":"Show"}}]"#;
+        // Answers in order; the last flag pauses the source.
+        let run = |answers: &'static [(bool, bool)]| async move {
+            let asked = Cell::new(0);
+            let res = collect_days(&["US".to_string()], 2, |_| {
+                let (ok, stop) = answers[asked.replace(asked.get() + 1)];
+                let answer = if ok {
+                    Ok(FetchOutcome::Fetched {
+                        body: page.to_string(),
+                        etag: None,
+                        last_modified: None,
+                    })
+                } else {
+                    Err(MonarrError::Network("HTTP 503".into()))
+                };
+                std::future::ready((answer, stop))
+            })
+            .await;
+            (res.map(|b| b.sightings.len()), asked.get())
+        };
+        let (found, asked) =
+            run(&[(true, false), (false, false), (true, false), (true, false)]).await;
+        assert_eq!((found.unwrap(), asked), (3, 4));
+        let (found, asked) = run(&[(true, false), (false, true)]).await;
+        assert_eq!((found.unwrap(), asked), (1, 2));
+        let (found, asked) = run(&[(false, true)]).await;
+        assert!(found.is_err());
+        assert_eq!(asked, 1);
+    }
 }

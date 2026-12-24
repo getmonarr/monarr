@@ -234,6 +234,7 @@ async fn exercise_recovery(scenario: Scenario) -> Result<()> {
         profile.min_upgrade_format_score = 2000;
         profile.format_scores.insert("Season Pack".into(), 5000);
         db.upsert_quality_profile(&monarr_db::QualityProfileRow {
+            compat_id: 0,
             id: profile.id.clone(),
             name: profile.name.clone(),
             kind: MediaKind::Tv,

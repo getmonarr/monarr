@@ -123,6 +123,32 @@ fn local_path(backend: &dyn TransferBackend, remote: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Where the client may keep a file now. Until the torrent completes, that can be
+/// its separate download folder, and the file can carry the client's own suffix.
+fn payload_locations(
+    transfer: &ScopedTransfer,
+    file: &monarr_core::TransferFile,
+    path: &Path,
+) -> Vec<PathBuf> {
+    let row = &transfer.info;
+    let mut places = vec![path.to_path_buf()];
+    if row.progress >= 1.0 {
+        return places;
+    }
+    if let (Some(dir), Ok(relative)) = (&row.download_path, file.path.strip_prefix(&row.save_path))
+    {
+        places.extend(local_path(transfer.backend.as_ref(), &dir.join(relative)).ok());
+    }
+    for place in places.clone() {
+        for suffix in [".!qB", ".part"] {
+            let mut name = place.clone().into_os_string();
+            name.push(suffix);
+            places.push(name.into());
+        }
+    }
+    places
+}
+
 /// qBittorrent lists planned file names before creating their directories.
 /// ENOENT is meaningful only *beneath* an accessible, disjoint download
 /// root on the library device. Never follow symlinks, including dangling ones.
@@ -1633,6 +1659,19 @@ impl TransferRouter {
             }
         }
 
+        // Sizes of the files this removal could take. One confirmed absent has no data to lose.
+        let mut removable_sizes = HashSet::new();
+        if check_files {
+            for target in targets.values() {
+                for file in &target.info.files {
+                    let path = local_path(target.backend.as_ref(), &file.path)?;
+                    if !matches!(std::fs::metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        removable_sizes.insert(file.size_bytes);
+                    }
+                }
+            }
+        }
         let mut sibling_paths = HashSet::new();
         let mut sibling_inodes = HashSet::new();
         let mut sibling_observations_by_hash: HashMap<String, Vec<SiblingObservation>> =
@@ -1651,10 +1690,31 @@ impl TransferRouter {
                 });
             for file in &other.info.files {
                 let path = local_path(other.backend.as_ref(), &file.path)?;
-                if let Ok(id) = StorageEngine::inspect_file(&path) {
+                let mut found = false;
+                for place in payload_locations(other, file, &path) {
+                    let Ok(id) = StorageEngine::inspect_file(&place) else {
+                        continue;
+                    };
+                    found = true;
                     if id.ino != 0 {
                         sibling_inodes.insert((id.dev, id.ino));
                     }
+                    sibling_paths.insert(std::fs::canonicalize(&place).unwrap_or(place));
+                }
+                // A bad mapping or lost mount hides a shared file. Without its identity the
+                // removal cannot tell that another torrent still seeds it.
+                if !found
+                    && file.priority != monarr_core::TransferFilePriority::DoNotDownload
+                    && (file.progress > 0.0 || file.verified_bytes > 0)
+                    && removable_sizes.contains(&file.size_bytes)
+                {
+                    return Err(MonarrError::Policy(format!(
+                        "removal held: torrent '{}' ({}) on '{}' may use the same data, but its file '{}' cannot be checked",
+                        other.info.name,
+                        other.info.info_hash,
+                        other.info.instance_id,
+                        path.display()
+                    )));
                 }
                 sibling_paths.insert(std::fs::canonicalize(&path).unwrap_or(path));
             }
@@ -2729,6 +2789,89 @@ mod tests {
             .await
             .is_err());
         assert_eq!(std::fs::read(dest)?, b"keep");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_sibling_of_the_same_size_holds_the_removal() -> Result<()> {
+        let storage = StorageEngine::new(monarr_db::Database::open_in_memory()?);
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let path = root.join("movie.mkv");
+        std::fs::write(&path, b"keep")?;
+        let row = |hash: &str, instance: &str, file: PathBuf, size_bytes| TransferInfo {
+            info_hash: hash.repeat(40),
+            name: format!("{instance}-torrent"),
+            instance_id: instance.into(),
+            state: monarr_core::TransferState::Seeding,
+            progress: 1.,
+            save_path: file.parent().unwrap().into(),
+            files: vec![TransferFile {
+                path: file,
+                size_bytes,
+                progress: 1.,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let target = row("d", "main", path.clone(), 4);
+        let lost = root.join("unmounted/movie.mkv");
+        let preview = |sibling: TransferInfo| {
+            let (storage, target) = (&storage, target.clone());
+            async move {
+                let router = TransferRouter::new(Default::default());
+                for row in [target.clone(), sibling] {
+                    router
+                        .register_backend(Arc::new(RemovalClient {
+                            row,
+                            replaced: AtomicBool::new(false),
+                            seeders: AtomicUsize::new(6),
+                            acknowledged: AtomicBool::new(false),
+                            after_remove: AfterRemove::Absent,
+                            link_on_detach: None,
+                        }))
+                        .await;
+                }
+                router
+                    .remove_transfers_checked(
+                        storage,
+                        Some("main"),
+                        std::slice::from_ref(&target.info_hash),
+                        DeletePolicy::SafeHardlink,
+                        true,
+                        |_| Ok(()),
+                    )
+                    .await
+            }
+        };
+
+        let err = preview(row("e", "other", lost.clone(), 4))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("other-torrent"), "{err}");
+        assert!(err.contains(&lost.display().to_string()), "{err}");
+
+        // A dead torrent that cannot share this data must not block every removal.
+        let mut unwanted = row("e", "other", lost.clone(), 4);
+        unwanted.files[0].priority = monarr_core::TransferFilePriority::DoNotDownload;
+        let mut unstarted = row("e", "other", lost.clone(), 4);
+        unstarted.files[0].progress = 0.;
+        // An unfinished torrent keeps its data in the download folder.
+        let mut partial = row("e", "other", lost, 4);
+        partial.progress = 0.5;
+        partial.files[0].progress = 0.5;
+        partial.download_path = Some(root.join("incomplete"));
+        std::fs::create_dir(root.join("incomplete"))?;
+        std::fs::write(root.join("incomplete/movie.mkv.!qB"), b"part")?;
+        for sibling in [
+            row("e", "other", root.join("unmounted/movie.mkv"), 5),
+            unwanted,
+            unstarted,
+            partial,
+        ] {
+            assert_eq!(preview(sibling).await?.unshared_files_to_delete, 1);
+        }
         Ok(())
     }
 

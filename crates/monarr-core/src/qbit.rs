@@ -617,6 +617,8 @@ pub enum QbitVpnHealth {
     BoundFirewalled,
     BoundDisconnected,
     InterfaceMissing,
+    /// Any interface may be used. This is a valid choice, not a fault: there may be
+    /// no VPN, or one may already cover the whole host or container.
     Unbound,
     #[default]
     Unknown,

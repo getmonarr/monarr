@@ -135,8 +135,13 @@ pub fn parse_pogdesign_next_airing(html: &str, now: DateTime<Utc>) -> Result<Vec
             .and_then(|c| c[1].parse::<i64>().ok())
             .unwrap_or(0);
 
-        let (observed_time_utc, has_exact_time) = if days > 0 || hours > 0 || mins > 0 {
-            let dt = now + Duration::days(days) + Duration::hours(hours) + Duration::minutes(mins);
+        // Page text: a countdown beyond ten years is junk, so use the printed date instead.
+        let countdown_mins = days
+            .saturating_mul(1440)
+            .saturating_add(hours.saturating_mul(60))
+            .saturating_add(mins);
+        let (observed_time_utc, has_exact_time) = if (1..=5_256_000).contains(&countdown_mins) {
+            let dt = now + Duration::minutes(countdown_mins);
             let ts = (dt.timestamp() / 60) * 60;
             (Utc.timestamp_opt(ts, 0).single().unwrap_or(dt), true)
         } else if let Some(nd) = parse_pog_date(&date_raw) {

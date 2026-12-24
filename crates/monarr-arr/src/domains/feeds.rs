@@ -9,7 +9,7 @@ use super::feed_recycle::{
 use crate::domains::youtube::{presets, YouTubeEngine};
 use crate::{sanitize_path_segment, ArrEcosystemRegistry};
 use async_trait::async_trait;
-use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Datelike, Utc};
 use monarr_core::config::FeedsDomainConfig;
 use monarr_core::{
     ArrCatalogDomain, ArrModuleMeta, CatalogItem, CatalogNode, DomainScoreResult, EventBus,
@@ -992,7 +992,7 @@ impl FeedsDomain {
         entries: Vec<ParsedFeedEntry>,
         retention_days: u32,
     ) -> Vec<ParsedFeedEntry> {
-        let cutoff = Utc::now() - ChronoDuration::days(i64::from(retention_days.max(1)));
+        let cutoff = monarr_core::utc_days_ago(Utc::now(), u64::from(retention_days.max(1)));
         entries
             .into_iter()
             .filter(|e| e.published_at.is_none_or(|dt| dt >= cutoff))
@@ -1405,6 +1405,10 @@ impl RssFeedEngine {
         let mut poll_tick = tokio::time::interval(Duration::from_secs(poll_secs));
         let mut queue_tick = tokio::time::interval(Duration::from_secs(30));
         let mut retention_tick = tokio::time::interval(retention_interval);
+        // A long download blocks this loop. Missed ticks must not then run as a burst.
+        for tick in [&mut poll_tick, &mut queue_tick, &mut retention_tick] {
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        }
         poll_tick.tick().await;
         retention_tick.tick().await;
 
@@ -1415,10 +1419,14 @@ impl RssFeedEngine {
                     break;
                 }
                 _ = self.queue_notify.notified() => {
-                    let _ = self.process_queue_batch(8).await;
+                    if let Err(e) = self.process_queue_batch(8).await {
+                        warn!(error = %e, "rss download queue pass failed");
+                    }
                 }
                 _ = queue_tick.tick() => {
-                    let _ = self.process_queue_batch(4).await;
+                    if let Err(e) = self.process_queue_batch(4).await {
+                        warn!(error = %e, "scheduled rss download queue pass failed");
+                    }
                 }
                 _ = poll_tick.tick() => {
                     tokio::select! {
@@ -3782,7 +3790,7 @@ impl RetentionPolicy {
         }
         Some(Self {
             max_keep: feed.max_items_keep,
-            cutoff: (days > 0).then(|| now - ChronoDuration::days(i64::from(days))),
+            cutoff: (days > 0).then(|| monarr_core::utc_days_ago(now, u64::from(days))),
         })
     }
 
@@ -4047,6 +4055,7 @@ mod playback_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Duration as ChronoDuration;
 
     #[tokio::test]
     async fn wake_download_queue_notifies_waiter() {

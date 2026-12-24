@@ -1,10 +1,11 @@
+use crate::proxy::ingest_pipe::add_source_headers;
 use bytes::Bytes;
 use monarr_core::{MonarrError, Result};
 use monarr_kernel::{
     send_with_ssrf_redirects_with_policy, HttpClientPool, IpScopePolicy, MAX_SSRF_REDIRECT_HOPS,
 };
 use reqwest::Method;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -34,13 +35,14 @@ pub struct ParsedMediaPlaylist {
 /// Resolves master playlists (bounded to 4 hops with cycle detection) to the highest-bandwidth
 /// variant, detects encrypted, `.m4s`, `#EXT-X-BYTERANGE`, or demuxed `#EXT-X-MEDIA` playlists
 /// (escalating to `ffmpeg_remux`), resolves relative URLs against post-redirect final URLs, and
-/// streams MPEG-TS segment bytes into `on_bytes`.
+/// streams MPEG-TS segment bytes into `on_bytes`. `headers` only go to the origin of `initial_url`.
 #[allow(clippy::too_many_arguments)]
 pub async fn follow_hls_playlist<F>(
     http: &HttpClientPool,
     initial_url: &str,
     allow_private: bool,
     user_agent: Option<&str>,
+    headers: &HashMap<String, String>,
     startup_timeout: Duration,
     read_timeout: Duration,
     cancel: CancellationToken,
@@ -53,6 +55,7 @@ where
         HlsFollowError::StreamError(MonarrError::Parse(format!("invalid HLS URL: {e}")))
     })?;
 
+    let source_origin = media_url.origin();
     let mut last_emitted_seq: Option<u64> = None;
     let mut initialized = false;
     let mut first_fetch = true;
@@ -72,7 +75,14 @@ where
         };
         let (final_url, playlist_text) = tokio::time::timeout(
             timeout,
-            fetch_text(http, media_url.as_str(), allow_private, user_agent),
+            fetch_text(
+                http,
+                media_url.as_str(),
+                allow_private,
+                user_agent,
+                headers,
+                media_url.origin() == source_origin,
+            ),
         )
         .await
         .map_err(|_| {
@@ -148,6 +158,7 @@ where
             } else {
                 IpScopePolicy::PublicOnly
             };
+            let to_source = Url::parse(&seg_url).is_ok_and(|u| u.origin() == source_origin);
             let mut resp = tokio::time::timeout(
                 read_timeout,
                 send_with_ssrf_redirects_with_policy(
@@ -157,11 +168,8 @@ where
                     policy,
                     true,
                     MAX_SSRF_REDIRECT_HOPS,
-                    |mut rb, _| {
-                        if let Some(ua) = user_agent.filter(|s| !s.trim().is_empty()) {
-                            rb = rb.header(reqwest::header::USER_AGENT, ua);
-                        }
-                        rb
+                    |rb, same_origin| {
+                        add_source_headers(rb, user_agent, headers, to_source && same_origin)
                     },
                 ),
             )
@@ -362,6 +370,8 @@ async fn fetch_text(
     url: &str,
     allow_private: bool,
     user_agent: Option<&str>,
+    headers: &HashMap<String, String>,
+    to_source: bool,
 ) -> Result<(Url, String)> {
     let policy = if allow_private {
         IpScopePolicy::AllowPrivateButBlockMetadata
@@ -375,12 +385,7 @@ async fn fetch_text(
         policy,
         false,
         MAX_SSRF_REDIRECT_HOPS,
-        |mut rb, _| {
-            if let Some(ua) = user_agent.filter(|s| !s.trim().is_empty()) {
-                rb = rb.header(reqwest::header::USER_AGENT, ua);
-            }
-            rb
-        },
+        |rb, same_origin| add_source_headers(rb, user_agent, headers, to_source && same_origin),
     )
     .await?;
 

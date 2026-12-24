@@ -21,7 +21,7 @@ Follow these non-negotiable rules on every session:
 5. **Preserve Private Tracker & Seed Compliance.**
    - **BEP-27**: Never attempt to add public trackers onto `private=1` torrents or weaken tracker privacy settings.
    - **Strict-Whitelist Client Verification**: Keep BTN/PTP routed to verified, staff-whitelisted qBittorrent / Transmission instances; Monarr enforces client version verification fail-closed.
-   - **Hit-and-Run (HnR) Safety**: Always run `monarr_guardian_audit` or `monarr_retention_evaluate` (`dry_run: true`) before removing, migrating, or purging active private seeds. Prefer hardlinks (`[storage].preserve_hardlinks_default = true`) and `safe_hardlink` deletion so media library imports never break active seeding files.
+   - **Hit-and-Run (HnR) Safety**: Always run `monarr_guardian_audit` or `monarr_retention_evaluate` (`dry_run: true`) before removing, migrating, or purging active private seeds. Prefer hardlinks (`[storage].import_mode = "hardlink_or_copy"`) and `safe_hardlink` deletion so media library imports never break active seeding files.
 6. **Respect Local Security Guardrails.**
    Never attempt to bypass `RemotePathMapping` canonical path checks, per-instance `read_only` / `allowed_write_categories`, the qBittorrent safe-preferences allowlist (which hard-blocks `web_ui_*` and `autorun_*`), `Host` header allowlists, or auth rate-limit lockouts.
 

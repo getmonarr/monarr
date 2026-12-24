@@ -2576,6 +2576,8 @@ mod tests {
         reset_error_override: Mutex<Option<MonarrError>>,
         /// Simulated server-scoped linked accounts: `(user_id, provider, server_id, remote_uid, username)`.
         linked_accounts_db: Mutex<Vec<LinkedAccountRow>>,
+        /// Recorded `(user_id, section, is_privileged, actor_is_admin)` settings writes.
+        settings_updates: Mutex<Vec<(String, String, bool, bool)>>,
         /// Simulated Jellyfin credentials table: `(server_id, remote_uid, username, password, auto_create, user_id_opt)`.
         jellyfin_accounts_db: Mutex<Vec<JellyfinAccountRow>>,
     }
@@ -2622,6 +2624,7 @@ mod tests {
                 detached_media_calls: Mutex::new(Vec::new()),
                 reset_error_override: Mutex::new(None),
                 linked_accounts_db: Mutex::new(Vec::new()),
+                settings_updates: Mutex::new(Vec::new()),
                 jellyfin_accounts_db: Mutex::new(Vec::new()),
             }
         }
@@ -3589,9 +3592,25 @@ mod tests {
             &self,
             user_id: &str,
             section: &str,
-            patch: Value,
-            _is_privileged: bool,
+            mut patch: Value,
+            is_privileged: bool,
         ) -> Result<Value> {
+            // Same guards as `cp_seerr_user_settings_update`.
+            let actor_is_admin = patch
+                .as_object_mut()
+                .and_then(|o| o.remove("__actor_is_admin"))
+                == Some(json!(true));
+            if is_privileged && !actor_is_admin && section.starts_with("linked_accounts_") {
+                return Err(MonarrError::Policy(
+                    "forbidden: only the user or an admin may change linked accounts".into(),
+                ));
+            }
+            self.settings_updates.lock().unwrap().push((
+                user_id.to_string(),
+                section.to_string(),
+                is_privileged,
+                actor_is_admin,
+            ));
             match section {
                 "main" => {
                     let mut map = self
@@ -3617,6 +3636,10 @@ mod tests {
                     Ok(json!({ "permissions": v["permissions"] }))
                 }
                 "password" => {
+                    let current = patch.get("currentPassword").and_then(Value::as_str);
+                    if !is_privileged && current != Some("ValidPass123!") {
+                        return Err(MonarrError::Policy("currentPassword is incorrect".into()));
+                    }
                     let pw = patch
                         .get("newPassword")
                         .or_else(|| patch.get("password"))
@@ -8067,7 +8090,7 @@ mod tests {
         );
         let manager_app = direct_seerr_app(
             ctrl.clone(),
-            Some(session_principal("uid-mgr", "mgr", 1 << 6)),
+            Some(session_principal("uid-mgr", "mgr", (1 << 6) | 19)),
         );
 
         // Alice can read & update her own safe settings, password, notifications, quota, requests, watchlist.
@@ -8223,7 +8246,8 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::FORBIDDEN);
 
-        // Account with MANAGE_USERS bit (1<<6) CAN update Bob's permissions and quotas.
+        // Account with MANAGE_USERS bit (1<<6) CAN update Bob's permissions and quotas, as
+        // long as it holds what it hands out (19 = request, 4K request, manage issues).
         let (s, perm_res) = send_seerr_raw(
             &manager_app,
             "POST",
@@ -8234,6 +8258,152 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::OK, "{perm_res}");
         assert_eq!(perm_res["permissions"], json!(19));
+    }
+
+    #[tokio::test]
+    async fn manage_users_holder_cannot_take_over_an_admin_or_grant_unheld_permissions() {
+        let ctrl = Arc::new(SeerrCompatTestControl::new());
+        let user = |id: &str, role: &str, permissions: u64| {
+            json!({
+                "id": id, "username": id, "email": format!("{id}@example.test"),
+                "role": role, "permissions": permissions,
+                "created_at": "2026-12-10T00:00:00Z", "updated_at": "2026-12-10T00:00:00Z"
+            })
+        };
+        *ctrl.users_override.lock().unwrap() = Some(vec![
+            user("uid-boss", "admin", 0x1ff),
+            user("uid-bitadmin", "requester", 1 << 7),
+            user("uid-bob", "requester", 1),
+            user("uid-mgr", "requester", (1 << 6) | 1),
+        ]);
+        let manager = direct_seerr_app(
+            ctrl.clone(),
+            Some(session_principal("uid-mgr", "mgr", (1 << 6) | 1)),
+        );
+        let link = json!({ "authToken": "attacker-plex-token", "serverId": "plex-main" });
+
+        for target in ["uid-boss", "uid-bitadmin"] {
+            for (method, path, body) in [
+                (
+                    "POST",
+                    "settings/main",
+                    json!({ "email": "evil@example.test" }),
+                ),
+                (
+                    "POST",
+                    "settings/password",
+                    json!({ "newPassword": "HijackPass!2026" }),
+                ),
+                ("POST", "settings/permissions", json!({ "permissions": 1 })),
+                (
+                    "POST",
+                    "settings/notifications",
+                    json!({ "emailEnabled": false }),
+                ),
+                ("POST", "settings/linked-accounts/plex", link.clone()),
+                ("DELETE", "settings/linked-accounts/plex", json!({})),
+            ] {
+                let uri = format!("/api/v1/user/{target}/{path}");
+                let (s, b) =
+                    send_seerr_raw(&manager, method, &uri, &[], Some(&body.to_string())).await;
+                assert_eq!(s, StatusCode::FORBIDDEN, "{method} {uri}: {b}");
+            }
+            let uri = format!("/api/v1/user/{target}");
+            let body = json!({ "password": "HijackPass!2026" }).to_string();
+            let (s, _) = send_seerr_raw(&manager, "PUT", &uri, &[], Some(&body)).await;
+            assert_eq!(s, StatusCode::FORBIDDEN);
+            let (s, _) = send_seerr_raw(&manager, "DELETE", &uri, &[], None).await;
+            assert_eq!(s, StatusCode::FORBIDDEN);
+        }
+
+        // A non-admin's login identity is not the manager's to attach either.
+        let (s, _) = send_seerr_raw(
+            &manager,
+            "POST",
+            "/api/v1/user/uid-bob/settings/linked-accounts/plex",
+            &[],
+            Some(&link.to_string()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+
+        // Admin, permissions the manager lacks, and roles that imply them are refused.
+        for (method, path, body) in [
+            (
+                "POST",
+                "/settings/permissions",
+                json!({ "permissions": 128 }),
+            ),
+            (
+                "POST",
+                "/settings/permissions",
+                json!({ "permissions": 33 }),
+            ),
+            ("POST", "/settings/main", json!({ "autoApprove4k": true })),
+            ("PUT", "", json!({ "role": "admin" })),
+            ("PUT", "", json!({ "role": "manager" })),
+            ("PUT", "", json!({ "permissions": 511 })),
+        ] {
+            for target in ["uid-bob", "uid-mgr"] {
+                let uri = format!("/api/v1/user/{target}{path}");
+                let (s, b) =
+                    send_seerr_raw(&manager, method, &uri, &[], Some(&body.to_string())).await;
+                assert_eq!(s, StatusCode::FORBIDDEN, "{method} {uri} {body}: {b}");
+            }
+        }
+        assert!(ctrl.settings_updates.lock().unwrap().is_empty());
+        assert!(ctrl.updated_users.lock().unwrap().is_empty());
+        assert!(ctrl.linked_accounts_db.lock().unwrap().is_empty());
+
+        // Ordinary user management still works, including a reset without Bob's password.
+        for (path, body) in [
+            ("settings/permissions", json!({ "permissions": 65 })),
+            ("settings/main", json!({ "movieQuotaLimit": 4 })),
+            (
+                "settings/password",
+                json!({ "newPassword": "BobResetPass!2026" }),
+            ),
+        ] {
+            let uri = format!("/api/v1/user/uid-bob/{path}");
+            let (s, b) = send_seerr_raw(&manager, "POST", &uri, &[], Some(&body.to_string())).await;
+            assert!(s.is_success(), "{uri}: {s} {b}");
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_session_changes_own_password_only_with_the_current_one() {
+        let ctrl = Arc::new(SeerrCompatTestControl::new());
+        let mut boss = session_principal("uid-alice", "alice", 0x1ff);
+        boss.role = "admin".to_string();
+        boss.is_admin = true;
+        let app = direct_seerr_app(ctrl.clone(), Some(boss));
+        let own = "/api/v1/user/uid-alice/settings/password";
+
+        let body = json!({ "newPassword": "BossNewPass!2026" }).to_string();
+        let (s, _) = send_seerr_raw(&app, "POST", own, &[], Some(&body)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let body = json!({ "password": "BossNewPass!2026" }).to_string();
+        let (s, _) = send_seerr_raw(&app, "PUT", "/api/v1/user/uid-alice", &[], Some(&body)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert!(ctrl.updated_users.lock().unwrap().is_empty());
+
+        let body = json!({
+            "currentPassword": "ValidPass123!",
+            "newPassword": "BossNewPass!2026",
+            "__actor_is_admin": false,
+        })
+        .to_string();
+        let (s, _) = send_seerr_raw(&app, "POST", own, &[], Some(&body)).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        assert_eq!(
+            ctrl.settings_updates.lock().unwrap().as_slice(),
+            &[(
+                "uid-alice".to_string(),
+                "password".to_string(),
+                false,
+                false
+            )]
+        );
     }
 
     #[tokio::test]

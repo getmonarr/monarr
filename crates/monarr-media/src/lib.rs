@@ -278,7 +278,8 @@ pub struct MediaManager {
     cfg: Arc<std::sync::RwLock<MediaConfig>>,
     cfg_watch: Arc<tokio::sync::watch::Sender<u64>>,
     mutation_policy: Arc<std::sync::RwLock<MutationPolicy>>,
-    import_mode: ImportMode,
+    /// `[storage].import_mode`: read once when an import is planned, then carried by its receipt.
+    import_mode: Arc<std::sync::RwLock<ImportMode>>,
     discovery_roots: Vec<PathBuf>,
     /// `[storage].media_roots`: library roots the operator configured outside
     /// `[media]`. They bound compat writes and deletes but are not boot-scanned.
@@ -441,7 +442,7 @@ impl MediaManager {
             cfg: Arc::new(std::sync::RwLock::new(cfg)),
             cfg_watch: Arc::new(cfg_watch),
             mutation_policy: Arc::new(std::sync::RwLock::new(MutationPolicy::default())),
-            import_mode,
+            import_mode: Arc::new(std::sync::RwLock::new(import_mode)),
             discovery_roots,
             storage_media_roots: Arc::new(std::sync::RwLock::new(Vec::new())),
             storage_download_roots: Arc::new(std::sync::RwLock::new(Vec::new())),
@@ -725,6 +726,15 @@ impl MediaManager {
             .unwrap_or_else(|e| e.into_inner()) = policy;
     }
 
+    /// Apply `[storage].import_mode` to imports planned from now on.
+    pub fn set_import_mode(&self, mode: ImportMode) {
+        *self.import_mode.write().unwrap_or_else(|e| e.into_inner()) = mode;
+    }
+
+    pub fn import_mode(&self) -> ImportMode {
+        *self.import_mode.read().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn set_storage_media_roots(&self, roots: Vec<PathBuf>) {
         *self
             .storage_media_roots
@@ -918,19 +928,19 @@ impl MediaManager {
             || !source_path.is_absolute()
             || has_parent_dir_component(source_path)
         {
-            return self.import_mode;
+            return self.import_mode();
         }
         let Some(archive_root) = self
             .media_cfg()
             .torrent_archive_root
             .filter(|p| !p.as_os_str().is_empty())
         else {
-            return self.import_mode;
+            return self.import_mode();
         };
         let download_roots = self.storage_download_roots();
         let Ok(valid_root) = torrent_archive::validate_archive_root(&archive_root, &download_roots)
         else {
-            return self.import_mode;
+            return self.import_mode();
         };
         if ensure_path_within_roots_sync(
             source_path,
@@ -941,7 +951,7 @@ impl MediaManager {
         {
             ImportMode::Copy
         } else {
-            self.import_mode
+            self.import_mode()
         }
     }
 
@@ -6093,24 +6103,36 @@ impl MediaManager {
                         deleted_fs_ids.insert(fs_item.id.clone());
                         continue;
                     }
-                    if merge_fs_into_preferred(&mut non_fs[idx], fs_item) {
-                        updated_preferred.push(non_fs[idx].clone());
-                    }
+                    let mut merged = non_fs[idx].clone();
+                    let mut changed = merge_fs_into_preferred(&mut merged, fs_item);
                     if !dry_run {
-                        self.db
+                        let moved = self
+                            .db
                             .delete_catalog_item_with_replacement(
                                 &fs_item.id,
-                                Some(non_fs[idx].id.clone()),
+                                Some(merged.id.clone()),
                             )
                             .await?;
+                        // Zero means a record could not move yet, so both items stay.
+                        if moved == 0 {
+                            continue;
+                        }
+                        if changed {
+                            let stub = fs_item.clone();
+                            (merged, changed) = self
+                                .db
+                                .edit_catalog_metadata(&merged.id, move |item| {
+                                    merge_fs_into_preferred(item, &stub)
+                                })
+                                .await?;
+                        }
                     }
+                    if changed {
+                        updated_preferred.push(merged.clone());
+                    }
+                    non_fs[idx] = merged;
                     deleted_fs_ids.insert(fs_item.id.clone());
                 }
-            }
-            if !dry_run && !updated_preferred.is_empty() {
-                self.db
-                    .upsert_catalog_items_batch(&updated_preferred)
-                    .await?;
             }
             if !deleted_fs_ids.is_empty() {
                 if dry_run {
@@ -8498,6 +8520,7 @@ mod tests {
         .await
         .unwrap();
         db.upsert_quality_profile(&monarr_db::QualityProfileRow {
+            compat_id: 0,
             id: qp.id.clone(),
             name: qp.name.clone(),
             kind: MediaKind::Movie,
@@ -8816,6 +8839,7 @@ mod tests {
         let now = Utc::now();
         let sev_profile = ArrQualityProfile::preset("hd-1080p", MediaKind::Tv);
         db.upsert_quality_profile(&monarr_db::QualityProfileRow {
+            compat_id: 0,
             id: "hd-1080p".into(),
             name: "HD-1080p".into(),
             kind: MediaKind::Tv,

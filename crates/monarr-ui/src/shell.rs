@@ -1796,7 +1796,14 @@ fn ws_disconnect_banner(app: AppState) -> AnyView {
             "banner warn banner-flush ws-disconnect-banner"
         };
         let role = if is_alert { "alert" } else { "status" };
-        let age = format_staleness_age(last_live, js_sys::Date::now());
+        let age = match last_live {
+            // Nothing redraws this while offline, so say when and not how long ago.
+            Some(at) if matches!(st, WsConnState::Offline) => {
+                let at = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(at));
+                format!("Last live at {:02}:{:02}", at.get_hours(), at.get_minutes())
+            }
+            _ => format_staleness_age(last_live, js_sys::Date::now()),
+        };
         let detail = if is_auth {
             "Live updates paused — sign in again to resume real-time telemetry.".to_string()
         } else {

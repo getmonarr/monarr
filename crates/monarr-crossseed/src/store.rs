@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Utc};
 use monarr_core::{ExternalIdRef, ExternalIdScheme, InodeRecord, MonarrError, Result};
 use monarr_db::rusqlite::{params, params_from_iter, types::Value as SqlValue, OptionalExtension};
 use monarr_db::Database;
@@ -883,7 +883,8 @@ pub async fn record_crossseed_rss_seen_batch(
     retention_days: u32,
 ) -> Result<usize> {
     let batch = rows.to_vec();
-    let cutoff = (Utc::now() - ChronoDuration::days(i64::from(retention_days.max(1)))).to_rfc3339();
+    let cutoff =
+        monarr_core::utc_days_ago(Utc::now(), u64::from(retention_days.max(1))).to_rfc3339();
     db.with_conn(move |conn| {
         let mut written = 0usize;
         for chunk in batch.chunks(100) {

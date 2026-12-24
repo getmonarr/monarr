@@ -1315,6 +1315,7 @@ impl RequestsEngine {
                     params![cid, next_qp, next_rp, meta_s, now_s],
                 )
                 .map_err(db_err)?;
+                monarr_scoring::refresh_tv_series_cutoffs_conn(&tx, &cid)?;
                 tx.commit().map_err(db_err)?;
                 Ok(())
             })

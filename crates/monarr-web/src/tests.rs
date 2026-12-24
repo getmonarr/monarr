@@ -15142,6 +15142,23 @@ async fn w2b_auth_rate_limiter_no_public_reset_safe_eviction_and_plex_pin_guards
         got_429,
         "GET /api/v1/auth/plex/pin/{{id}} must enforce PlexPinPollLimiter after 60 attempts"
     );
+
+    // Walking PIN ids from one address is cut off as well.
+    let walker = SocketAddr::from(([203, 0, 113, 14], 4444));
+    for i in 0..21u64 {
+        let mut req = Request::builder()
+            .uri(format!("/api/v1/auth/plex/pin/{}", 1000 + i))
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(walker));
+        let status = app.clone().oneshot(req).await.unwrap().status();
+        let expected = if i < 20 {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::TOO_MANY_REQUESTS
+        };
+        assert_eq!(status, expected, "distinct PIN id #{i}");
+    }
 }
 
 #[tokio::test]

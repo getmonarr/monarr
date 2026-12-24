@@ -81,8 +81,27 @@ pub async fn music_catalog_snapshot(
     let mut track_resources = Vec::new();
     let mut track_file_resources = Vec::new();
 
+    let profiles = db.list_quality_profiles(Some(MediaKind::Music)).await?;
+    let mut item_tags = db.list_item_tags_by_kind(Some(MediaKind::Music)).await?;
+    let tags = db.list_tags().await?;
+
     for (artist_cid, item) in &scoped_artists {
-        let projected = project_artist_catalog(db, *artist_cid, item).await?;
+        let mut projected = project_artist_catalog(db, *artist_cid, item).await?;
+        let wanted = item.quality_profile.trim();
+        if let Some(profile) = profiles.iter().find(|p| {
+            p.compat_id.to_string() == wanted
+                || p.id == wanted
+                || p.name.eq_ignore_ascii_case(wanted)
+        }) {
+            projected.artist["qualityProfileId"] = json!(profile.compat_id);
+        }
+        let labels = item_tags.remove(&item.id).unwrap_or_default();
+        let numbers: Vec<u64> = tags
+            .iter()
+            .filter(|tag| !tag.id.starts_with("radarr:") && labels.contains(&tag.label))
+            .map(|tag| monarr_db::tag_compat_id(&tag.id, "sonarr:"))
+            .collect();
+        projected.artist["tags"] = json!(numbers);
         artist_resources.push(projected.artist);
         album_resources.extend(projected.albums);
         track_resources.extend(projected.tracks);
@@ -1746,10 +1765,29 @@ mod tests {
             "source_artist_id": 7,
             "monitor_new_items": "new",
         });
+        artist.quality_profile = "Lossless".to_string();
         db.upsert_catalog_item(&artist).await?;
+        for name in ["Any", "Lossless"] {
+            db.upsert_quality_profile(&monarr_db::QualityProfileRow {
+                id: format!("profile-{name}"),
+                name: name.to_string(),
+                kind: MediaKind::Music,
+                source_app: None,
+                profile_json: json!({}),
+                updated_at: Utc::now(),
+                compat_id: 0,
+            })
+            .await?;
+        }
+        db.upsert_tag("sonarr:12", "vinyl").await?;
+        db.set_item_tags("art-v1", &["vinyl".to_string()]).await?;
 
         let snap = music_catalog_snapshot(&db, None).await?;
         let projected = &snap["artists"][0];
+        let profiles = db.list_quality_profiles(Some(MediaKind::Music)).await?;
+        let lossless = profiles.iter().find(|p| p.name == "Lossless").unwrap();
+        assert_eq!(projected["qualityProfileId"], json!(lossless.compat_id));
+        assert_eq!(projected["tags"], json!([12]));
         let safe_title = crate::sanitize_path_segment(&artist.title);
         assert_eq!(safe_title, "Artist_ A_B");
         assert_eq!(

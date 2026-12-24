@@ -376,11 +376,63 @@ impl MonarrRuntime {
         Ok(status)
     }
 
+    /// Give the YouTube and RSS engines, which share one config, the live `[arr.feeds]`.
     #[cfg(feature = "media-feeds")]
     pub(crate) async fn sync_live_feed_roots(&self, cfg: &MonarrConfig) {
+        let mut next = cfg.arr.feeds.clone();
         let mut feeds_cfg = self.youtube.cfg().write().await;
-        feeds_cfg.root_path = cfg.arr.feeds.root_path.clone();
-        feeds_cfg.allowed_output_roots = cfg.arr.feeds.allowed_output_roots.clone();
+        // The engine saves its own OAuth client, which can be newer than this config.
+        next.oauth = feeds_cfg.oauth.clone();
+        *feeds_cfg = next;
+    }
+
+    /// Listen-only is stored beside the racer's filters and that value wins at startup.
+    /// Holding grabs takes effect before the write, allowing them only after it.
+    #[cfg(feature = "racer")]
+    async fn apply_racer_listen_only(&self, listen_only: bool) -> Result<()> {
+        if listen_only {
+            self.racer.set_listen_only(true);
+        }
+        self.racer_store.set_listen_only(listen_only).await?;
+        self.racer.set_listen_only(listen_only);
+        Ok(())
+    }
+
+    /// Remove a mutation lock saved from the web page or API, so the value in monarr.toml
+    /// applies again. Offline only: a running daemon holds the database, and no HTTP or MCP
+    /// route may release the lock. Returns whether a saved lock was removed.
+    pub(crate) async fn release_saved_mutation_lock(db_path: &std::path::Path) -> Result<bool> {
+        if !db_path.is_file() {
+            return Err(MonarrError::NotFound(format!(
+                "no database at {}",
+                db_path.display()
+            )));
+        }
+        let db = Database::open(db_path).map_err(|err| {
+            if err.to_string().contains("locked") {
+                MonarrError::Policy(format!(
+                    "{} is in use; stop the daemon first",
+                    db_path.display()
+                ))
+            } else {
+                err
+            }
+        })?;
+        // SQLite edits the stored text in place, so every other key keeps its exact value.
+        // A saved `false` is not a lock. Any other value holds the lock at startup.
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE kv_settings
+                 SET value_json = json_remove(value_json, '$.general.lock_runtime_mutations'),
+                     updated_at = ?1
+                 WHERE key = 'runtime:config_overlay'
+                   AND json_type(value_json, '$.general.lock_runtime_mutations') <> 'false'",
+                [chrono::Utc::now().to_rfc3339()],
+            )
+            .map(|changed| changed > 0)
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
     }
 
     // Only operator toggles are durable. Transition fencing and rollback use
@@ -669,7 +721,23 @@ impl MonarrRuntime {
                 candidate,
             )
         };
-        let _ = &applied_cfg;
+        // A setting only a restart applies must not look live in the answer.
+        let restart_required = monarr_core::config::config_patch_restart_paths(
+            &patch,
+            &prev_cfg.to_redacted_json()?,
+            &applied_cfg.to_redacted_json()?,
+        );
+        #[cfg(feature = "racer")]
+        let was_listen_only = self.racer.is_listen_only();
+        #[cfg(feature = "racer")]
+        let listen_only = patch
+            .pointer("/racer/listen_only")
+            .map(|_| applied_cfg.racer.listen_only);
+        // Hold grabs before any module starts. Allow them only once every module change worked.
+        #[cfg(feature = "racer")]
+        if listen_only == Some(true) {
+            self.apply_racer_listen_only(true).await?;
+        }
         let media_feeds_toggled = module_toggles
             .iter()
             .any(|(id, _)| *id == ModuleId::MediaFeeds);
@@ -690,6 +758,10 @@ impl MonarrRuntime {
                         *self.live_web_cfg.write().await = prev_cfg.web.clone();
                     }
                     self.apply_engine_configs_for_patch(&prev_cfg, &patch);
+                    #[cfg(feature = "racer")]
+                    if listen_only == Some(true) {
+                        let _ = self.apply_racer_listen_only(was_listen_only).await;
+                    }
                     match prev_overlay {
                         Some(ref ov) => {
                             let _ = self.db.set_kv("runtime:config_overlay", ov).await;
@@ -711,6 +783,10 @@ impl MonarrRuntime {
                 applied.push(id);
             }
             redacted = self.config.read().await.to_redacted_json()?;
+        }
+        #[cfg(feature = "racer")]
+        if listen_only == Some(false) {
+            self.apply_racer_listen_only(false).await?;
         }
         #[cfg(feature = "indexers")]
         {
@@ -803,6 +879,9 @@ impl MonarrRuntime {
         {
             self.wanted_subtitles_cache.invalidate();
         }
+        if !restart_required.is_empty() {
+            redacted["restart_required"] = json!(restart_required);
+        }
         Ok((redacted, deleted_primary_slot))
     }
 
@@ -812,9 +891,27 @@ impl MonarrRuntime {
             self.media.update_media_config(cfg.media.clone());
         }
         #[cfg(feature = "media-library")]
+        if patch.get("storage").is_some() {
+            self.media.set_import_mode(cfg.storage.import_mode);
+        }
+        #[cfg(feature = "media-library")]
         if patch.get("general").is_some() {
             self.media
                 .set_mutation_policy(cfg.general.mutation_policy());
+        }
+        #[cfg(feature = "mediaserver")]
+        {
+            if patch.get("mediaserver").is_some() {
+                self.mediaserver.update_config(cfg.mediaserver.clone());
+            }
+            if patch.get("media").is_some() {
+                self.mediaserver
+                    .update_allowed_media_roots(bootstrap::collect_mediaserver_allowed_roots(cfg));
+            }
+        }
+        #[cfg(feature = "notifications")]
+        if patch.pointer("/arr/notifications").is_some() {
+            self.notifiarr.update_config(cfg.arr.notifications.clone());
         }
         #[cfg(feature = "guardian")]
         {
@@ -872,7 +969,9 @@ impl MonarrRuntime {
             feature = "requests",
             feature = "policy-sync",
             feature = "retention",
-            feature = "media-subtitles"
+            feature = "media-subtitles",
+            feature = "mediaserver",
+            feature = "notifications"
         )))]
         let _ = (cfg, patch);
     }
@@ -5759,6 +5858,252 @@ mod media_feeds_patch_tests {
         assert!(rt.registry.is_enabled_sync(ModuleId::MediaFeeds));
 
         rt.shutdown(std::time::Duration::from_secs(2)).await;
+    }
+}
+
+#[cfg(test)]
+mod config_patch_tests {
+    use super::*;
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&p).expect("create temp dir");
+            Self(p)
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_cfg(tmp: &TempDirGuard) -> MonarrConfig {
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = tmp.0.clone();
+        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
+        cfg.arr.feeds.root_path = tmp.0.join("feeds");
+        cfg
+    }
+
+    async fn stop(rt: Arc<MonarrRuntime>) {
+        rt.shutdown(std::time::Duration::from_secs(5)).await;
+        drop(rt);
+    }
+
+    #[tokio::test]
+    async fn unlock_mutations_removes_only_the_saved_lock() {
+        let tmp = TempDirGuard::new("monarr-unlock-mutations");
+        let cfg = test_cfg(&tmp);
+        let db_path = cfg.resolved_db_path();
+
+        let rt = MonarrRuntime::build(cfg.clone()).await.expect("build");
+        rt.cp_patch_config(json!({"general": {"instance_name": "kept"}}))
+            .await
+            .expect("save an unrelated setting");
+        rt.cp_patch_config(json!({"general": {"lock_runtime_mutations": true}}))
+            .await
+            .expect("save the lock");
+        let refused = rt
+            .cp_patch_config(json!({"general": {"lock_runtime_mutations": false}}))
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, MonarrError::Policy(_)), "{refused:?}");
+        stop(rt).await;
+
+        // The lock outlives a restart although the config file does not set it.
+        let rt = MonarrRuntime::build(cfg.clone()).await.expect("reopen");
+        assert!(rt.config.read().await.general.lock_runtime_mutations);
+        stop(rt).await;
+
+        assert!(MonarrRuntime::release_saved_mutation_lock(&db_path)
+            .await
+            .expect("release the lock"));
+
+        let rt = MonarrRuntime::build(cfg).await.expect("reopen unlocked");
+        {
+            let live = rt.config.read().await;
+            assert!(!live.general.lock_runtime_mutations);
+            assert_eq!(live.general.instance_name, "kept");
+        }
+        rt.cp_patch_config(json!({"general": {"instance_name": "changed"}}))
+            .await
+            .expect("patches work again");
+        stop(rt).await;
+    }
+
+    #[tokio::test]
+    async fn unlock_mutations_without_a_saved_lock_changes_nothing() {
+        let tmp = TempDirGuard::new("monarr-unlock-nothing-saved");
+        let db_path = tmp.0.join("monarr.db");
+        assert!(matches!(
+            MonarrRuntime::release_saved_mutation_lock(&db_path).await,
+            Err(MonarrError::NotFound(_))
+        ));
+        assert!(!db_path.exists(), "a missing database must not be created");
+
+        for overlay in [
+            None,
+            Some(json!({"general": {"instance_name": "kept"}})),
+            Some(json!({"general": {"lock_runtime_mutations": false}})),
+        ] {
+            let db = Database::open(&db_path).expect("open database");
+            if let Some(overlay) = &overlay {
+                db.set_kv("runtime:config_overlay", overlay)
+                    .await
+                    .expect("save overlay");
+            }
+            drop(db);
+
+            assert!(!MonarrRuntime::release_saved_mutation_lock(&db_path)
+                .await
+                .expect("nothing to release"));
+
+            let db = Database::open(&db_path).expect("reopen database");
+            assert_eq!(db.get_kv("runtime:config_overlay").await.unwrap(), overlay);
+        }
+    }
+
+    #[tokio::test]
+    async fn unlock_mutations_refuses_a_database_in_use() {
+        let tmp = TempDirGuard::new("monarr-unlock-in-use");
+        let db_path = tmp.0.join("monarr.db");
+        let overlay = json!({"general": {"lock_runtime_mutations": true}});
+        let db = Database::open(&db_path).expect("open database");
+        db.set_kv("runtime:config_overlay", &overlay)
+            .await
+            .expect("save the lock");
+
+        let err = MonarrRuntime::release_saved_mutation_lock(&db_path)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, MonarrError::Policy(msg) if msg.contains("stop the daemon first")),
+            "{err:?}"
+        );
+        assert_eq!(
+            db.get_kv("runtime:config_overlay").await.unwrap(),
+            Some(overlay)
+        );
+    }
+
+    #[tokio::test]
+    async fn patch_config_names_changed_settings_that_wait_for_a_restart() {
+        let tmp = TempDirGuard::new("monarr-patch-restart-required");
+        let rt = MonarrRuntime::build(test_cfg(&tmp)).await.expect("build");
+        let bind_addr = rt.config.read().await.web.bind_addr.clone();
+
+        let result = rt
+            .cp_patch_config(json!({
+                "general": {"log_level": "debug", "instance_name": "live"},
+                "storage": {"import_mode": "copy", "staging_dir": tmp.0.join("elsewhere")},
+                "web": {"bind_addr": bind_addr}
+            }))
+            .await
+            .expect("patch mixed settings");
+        assert_eq!(
+            result["restart_required"],
+            json!(["general.log_level", "storage.staging_dir"])
+        );
+
+        let result = rt
+            .cp_patch_config(json!({"general": {"instance_name": "still live"}}))
+            .await
+            .expect("patch a live setting");
+        assert!(result.get("restart_required").is_none(), "{result}");
+        stop(rt).await;
+    }
+
+    #[cfg(all(
+        feature = "media-library",
+        feature = "media-feeds",
+        feature = "mediaserver",
+        feature = "notifications",
+        feature = "racer"
+    ))]
+    #[tokio::test]
+    async fn patch_config_reaches_running_engines_and_a_failed_module_change_restores_them() {
+        use monarr_core::ImportMode;
+
+        #[derive(Debug, PartialEq)]
+        struct Live {
+            import_mode: ImportMode,
+            server_name: String,
+            feed_quality: String,
+            notifications_dry_run: bool,
+            listen_only: bool,
+            saved_listen_only: bool,
+        }
+        async fn live(rt: &MonarrRuntime) -> Live {
+            // A different title each time: a repeated dry run is suppressed.
+            let title = uuid::Uuid::new_v4().to_string();
+            Live {
+                import_mode: rt.media.import_mode(),
+                server_name: rt.mediaserver.current_config().server_name,
+                feed_quality: rt.youtube.cfg().read().await.default_quality.clone(),
+                notifications_dry_run: rt
+                    .notifiarr
+                    .dispatch("default", "test", &title, "body", None)
+                    .await
+                    .expect("dispatch")
+                    .expect("not suppressed")
+                    .dry_run,
+                listen_only: rt.racer.is_listen_only(),
+                saved_listen_only: rt
+                    .racer_store
+                    .get_listen_only(true)
+                    .await
+                    .expect("saved listen-only"),
+            }
+        }
+        fn patch(live: &Live) -> Value {
+            json!({
+                "storage": {"import_mode": live.import_mode},
+                "mediaserver": {"server_name": live.server_name},
+                "arr": {
+                    "feeds": {"default_quality": live.feed_quality},
+                    "notifications": {"dry_run": live.notifications_dry_run}
+                },
+                "racer": {"listen_only": live.listen_only}
+            })
+        }
+
+        let tmp = TempDirGuard::new("monarr-patch-live-engines");
+        let rt = MonarrRuntime::build(test_cfg(&tmp)).await.expect("build");
+        let open = Live {
+            import_mode: ImportMode::Copy,
+            server_name: "Open".into(),
+            feed_quality: "480p".into(),
+            notifications_dry_run: false,
+            listen_only: false,
+            saved_listen_only: false,
+        };
+        let held = Live {
+            import_mode: ImportMode::Hardlink,
+            server_name: "Held".into(),
+            feed_quality: "720p".into(),
+            notifications_dry_run: true,
+            listen_only: true,
+            saved_listen_only: true,
+        };
+
+        for (next, other) in [(&open, &held), (&held, &open)] {
+            rt.cp_patch_config(patch(next)).await.expect("live patch");
+            assert_eq!(live(&rt).await, *next);
+
+            // The registry still runs web, so this module change asks to stop it and fails.
+            rt.config.write().await.modules.web = false;
+            let mut failing = patch(other);
+            failing["modules"] = json!({"collections": false});
+            rt.cp_patch_config(failing)
+                .await
+                .expect_err("the module change must fail");
+            assert_eq!(live(&rt).await, *next, "a failed patch must leave no trace");
+            rt.config.write().await.modules.web = true;
+        }
+        stop(rt).await;
     }
 }
 

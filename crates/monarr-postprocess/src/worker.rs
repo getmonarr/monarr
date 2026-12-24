@@ -853,6 +853,7 @@ fn ensure_no_pending_caption_job(
     }
     #[cfg(not(feature = "subtitles"))]
     let _ = (
+        tx,
         dry_run,
         module_id,
         catalog_item_id,
@@ -1779,7 +1780,10 @@ pub async fn prune_old_postprocess_jobs(
     retain_days: i64,
     max_rows: usize,
 ) -> Result<usize> {
-    let cutoff_s = fmt_utc(Utc::now() - ChronoDuration::days(retain_days.max(1)));
+    let cutoff_s = fmt_utc(monarr_core::utc_days_ago(
+        Utc::now(),
+        retain_days.max(1).unsigned_abs(),
+    ));
     let keep = i64::try_from(max_rows.max(50)).unwrap_or(10_000);
 
     db.with_conn(move |conn| {

@@ -497,8 +497,6 @@ pub fn match_torrent_files(
     let mut matched_files = 0usize;
     let mut matched_bytes = 0u64;
     let mut missing_bytes = 0u64;
-    let mut source_hash_opt: Option<String> = None;
-    let mut primary_source_path: Option<PathBuf> = None;
 
     for (idx, mf) in meta.files.iter().enumerate() {
         if mf.is_padding {
@@ -516,12 +514,6 @@ pub fn match_torrent_files(
         if let Some(best) = ranked.first() {
             if let Some(parent) = best.path.parent() {
                 anchor_dirs.insert(parent.to_path_buf());
-            }
-            if source_hash_opt.is_none() {
-                source_hash_opt = best.source_transfer_hash.clone();
-            }
-            if primary_source_path.is_none() || is_media_extension(&best.path) {
-                primary_source_path = Some(best.path.clone());
             }
             matched_paths.push(Some(best.path.clone()));
             matched_files += 1;
@@ -546,6 +538,40 @@ pub fn match_torrent_files(
         return Err("no local files matched candidate torrent".into());
     }
 
+    // A same-size file whose every piece also covers a missing file was never compared with the
+    // torrent. Linked, the client would write the real bytes into the source, so skip it instead.
+    // This settles in one pass: its pieces are already unprovable for the files next to it.
+    if missing_bytes > 0 && !meta.pieces_v1.is_empty() && meta.piece_length > 0 {
+        let provable =
+            crate::injection::expected_min_verified_bytes_for_v1_partial(meta, &matched_paths);
+        let mut unproven = Vec::new();
+        for (idx, mf) in meta.files.iter().enumerate() {
+            if matched_paths[idx].is_some() && mf.length > 0 && provable[idx] == 0 {
+                unproven.push(idx);
+                matched_paths[idx] = None;
+                per_file_ranked[idx].clear();
+                matched_files -= 1;
+                matched_bytes = matched_bytes.saturating_sub(mf.length);
+                missing_bytes = missing_bytes.saturating_add(mf.length);
+            }
+        }
+        if let Some(&idx) = unproven.first() {
+            let name = meta.files[idx].relative_path.display();
+            if matched_bytes == 0 {
+                return Err(format!(
+                    "no matched file can be verified: every piece of '{name}' also covers a missing file"
+                ));
+            }
+            if missing_bytes > cfg.max_size_diff_bytes {
+                return Err(format!(
+                    "'{name}' cannot be verified next to a missing file, which leaves {missing_bytes} missing bytes"
+                ));
+            }
+            skipped_indices.extend(unproven);
+            skipped_indices.sort_unstable();
+        }
+    }
+
     // Build bounded alternate plans when files have multiple same-size candidates,
     // tracking each winning plan's own provenance (source hash + primary source path).
     let primary_records: Vec<Option<&InodeRecord>> = per_file_ranked
@@ -565,6 +591,7 @@ pub fn match_torrent_files(
         }
         (src_hash, prim_path)
     };
+    let (source_hash_opt, primary_source_path) = compute_provenance(&primary_records);
     let mut alternate_plans = Vec::new();
     let mut alternate_provenance = Vec::new();
     for (file_idx, ranked) in per_file_ranked.iter().enumerate() {

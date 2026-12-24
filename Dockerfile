@@ -267,7 +267,7 @@ case "$1" in
   -*)
     IS_MONARR_CMD=1
     ;;
-  serve|mcp|check|status|transfers|guardian-audit|modules|import-arr|migrate-video|make-torrent|edit-torrent|horizon|plex|metadata|bt-route|bt-migrate|qbit|qbit-hook|secrets|cross-seed-btn-hashes|db|transition|feeds|collections|policy|cross-seed|guardian|tv-check|movie-check|external-library|reader-delivery)
+  serve|mcp|check|status|transfers|guardian-audit|modules|import-arr|migrate-video|make-torrent|edit-torrent|horizon|plex|metadata|bt-route|bt-migrate|qbit|qbit-hook|secrets|unlock-mutations|cross-seed-btn-hashes|db|transition|feeds|collections|policy|cross-seed|guardian|tv-check|movie-check|external-library|reader-delivery)
     IS_MONARR_CMD=1
     ;;
 esac

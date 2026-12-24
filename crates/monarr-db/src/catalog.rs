@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 mod episode_preference;
 pub use episode_preference::EpisodePreference;
+mod item_merge;
 mod revision;
 pub(crate) use revision::Recent;
 pub use revision::{InodeWatch, Revision as MediaRevision};
@@ -34,6 +35,8 @@ const IDENTITY_HOLD: i64 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Registration {
+    /// Whole catalog rows from an importer, which owns every column.
+    Catalog,
     Discovery,
     Verified,
 }
@@ -276,6 +279,62 @@ impl Database {
             .await
     }
 
+    /// Merge fetched provider fields into the row as it is now, not as it was before
+    /// the request. Only the year, external ID, metadata and a root the item did not have
+    /// yet are written, so `edit` cannot undo a monitoring, profile, root or status change
+    /// made meanwhile.
+    /// Returns the current item and whether `edit` reported a change.
+    pub async fn edit_catalog_metadata(
+        &self,
+        item_id: &str,
+        edit: impl FnOnce(&mut CatalogItem) -> bool + Send + 'static,
+    ) -> Result<(CatalogItem, bool)> {
+        let id = item_id.to_owned();
+        self.with_conn(move |conn| {
+            let db_err = |e: rusqlite::Error| MonarrError::Database(e.to_string());
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .map_err(db_err)?;
+            let mut item = tx
+                .query_row(
+                    "SELECT id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at
+                     FROM catalog_items WHERE id = ?1 AND NOT monarr_restricted_kind(kind)",
+                    params![id],
+                    map_raw_catalog_item,
+                )
+                .optional()
+                .map_err(db_err)?
+                .map(build_catalog_item)
+                .ok_or_else(|| {
+                    MonarrError::NotFound(format!("catalog item '{id}' not found"))
+                })?;
+            if !edit(&mut item) {
+                return Ok((item, false));
+            }
+            item.updated_at = Utc::now();
+            tx.execute(
+                "UPDATE catalog_items SET year = ?2, external_id = ?3, metadata_json = ?4,
+                        updated_at = ?5,
+                        root_path = CASE WHEN root_path = '' THEN ?6 ELSE root_path END
+                 WHERE id = ?1",
+                params![
+                    id,
+                    item.year.map(i64::from),
+                    item.external_id,
+                    item.metadata_json.to_string(),
+                    item.updated_at.to_rfc3339(),
+                    item.root_path.to_string_lossy(),
+                ],
+            )
+            .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            Ok((item, true))
+        })
+        .await
+    }
+
     /// Atomically insert a catalog item (and optional provider aliases) inside an
     /// `IMMEDIATE` write transaction only if `find_duplicate` returns `None`.
     /// Returns `Ok(None)` when inserted, or `Ok(Some(existing))` on duplicate.
@@ -428,7 +487,8 @@ impl Database {
     }
 
     pub async fn upsert_catalog_items_batch(&self, items: &[CatalogItem]) -> Result<()> {
-        self.register_discovered_media(items, Vec::new()).await
+        self.register_media(items, Vec::new(), Registration::Catalog)
+            .await
     }
 
     /// Exclude these exact paths before computing discovery counts and availability.
@@ -440,6 +500,8 @@ impl Database {
     }
 
     /// A scan may discover new paths. It cannot certify new bytes at an existing path.
+    /// It read any existing item before walking the disk, so it may only refresh that
+    /// row's availability and file counts, never the operator's settings.
     pub async fn register_discovered_media(
         &self,
         items: &[CatalogItem],
@@ -524,7 +586,7 @@ impl Database {
             for item in &batch {
                 // A different owner can claim a path while discovery verifies
                 // the folder. Do not publish a phantom series on stale evidence.
-                if registration==Registration::Discovery && item.kind=="tv"
+                if registration!=Registration::Verified && item.kind=="tv"
                     && item.id.starts_with("fs:tv:") && item.root_path.starts_with('/')
                     && tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM catalog_items WHERE id=?1)
                         AND EXISTS(SELECT 1 FROM media_files WHERE path>=?2||'/' AND path<?2||'0'
@@ -544,6 +606,11 @@ impl Database {
                         // Idempotent replay must also preserve operator edits.
                         continue;
                     }
+                }
+                if registration == Registration::Discovery
+                    && Self::exec_refresh_discovered_item(&tx, item)?
+                {
+                    continue;
                 }
                 Self::exec_upsert_catalog_item(&tx, item)?;
             }
@@ -710,6 +777,83 @@ impl Database {
                     MonarrError::Database(msg)
                 }
             })?;
+        if written != 1 {
+            return Err(MonarrError::Policy("catalog scope unavailable".into()));
+        }
+        Ok(())
+    }
+
+    /// Returns `false` when the item is not cataloged yet.
+    fn exec_refresh_discovered_item(conn: &Connection, item: &PreparedCatalogItem) -> Result<bool> {
+        let db_err = |e: rusqlite::Error| MonarrError::Database(e.to_string());
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT metadata_json FROM catalog_items WHERE id = ?1",
+                params![item.id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let Some(stored) = stored else {
+            return Ok(false);
+        };
+        let mut meta = parse_catalog_metadata(&stored);
+        if let (Some(meta), Some(found)) = (
+            meta.as_object_mut(),
+            parse_catalog_metadata(&item.meta_str).as_object(),
+        ) {
+            for key in ["file_count", "size_bytes"] {
+                if let Some(value) = found.get(key) {
+                    meta.insert(key.to_owned(), value.clone());
+                }
+            }
+            for key in ["source_app", "discovered_root", "feed_type", "is_youtube"] {
+                if let (None, Some(value)) = (meta.get(key), found.get(key)) {
+                    meta.insert(key.to_owned(), value.clone());
+                }
+            }
+        }
+        let written = conn
+            .execute(
+                "UPDATE catalog_items SET
+                   status = CASE WHEN status != 'wanted' OR ?2 != 'available' THEN status
+                       WHEN EXISTS (SELECT 1 FROM media_files h WHERE h.catalog_item_id = ?1
+                                    AND h.superseded NOT IN (0,1))
+                        AND NOT EXISTS (SELECT 1 FROM media_files a WHERE a.catalog_item_id = ?1
+                                        AND a.superseded = 0)
+                       THEN 'missing' ELSE 'available' END,
+                   metadata_json = ?3, updated_at = ?4
+                 WHERE id = ?1 AND NOT monarr_restricted_kind(kind)",
+                params![item.id, item.status, meta.to_string(), item.updated_at],
+            )
+            .map_err(db_err)?;
+        if written != 1 {
+            return Err(MonarrError::Policy("catalog scope unavailable".into()));
+        }
+        Ok(true)
+    }
+
+    /// Record an availability verdict without writing back columns the operator edits.
+    pub fn set_catalog_item_status_conn(
+        conn: &Connection,
+        item_id: &str,
+        status: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let written = conn
+            .execute(
+                "UPDATE catalog_items SET
+                   status = CASE WHEN ?2 = 'available'
+                        AND EXISTS (SELECT 1 FROM media_files h WHERE h.catalog_item_id = ?1
+                                    AND h.superseded NOT IN (0,1))
+                        AND NOT EXISTS (SELECT 1 FROM media_files a WHERE a.catalog_item_id = ?1
+                                        AND a.superseded = 0)
+                       THEN 'missing' ELSE ?2 END,
+                   updated_at = ?3
+                 WHERE id = ?1 AND NOT monarr_restricted_kind(kind)",
+                params![item_id, status, now.to_rfc3339()],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
         if written != 1 {
             return Err(MonarrError::Policy("catalog scope unavailable".into()));
         }
@@ -1087,7 +1231,8 @@ impl Database {
     }
 
     /// When consolidating a discovered item into its authoritative counterpart,
-    /// transfer files first so ON DELETE CASCADE cannot erase playback history.
+    /// transfer its records first so ON DELETE CASCADE cannot erase them. Returns
+    /// zero and keeps both items while a record cannot move safely.
     pub async fn delete_catalog_item_with_replacement(
         &self,
         item_id: &str,
@@ -1117,15 +1262,10 @@ impl Database {
                 return Ok(0);
             }
             if let Some(replacement) = replacement_id {
-                for stmt_sql in [
-                    "UPDATE media_files SET catalog_item_id = ?1 WHERE catalog_item_id = ?2",
-                    "UPDATE watch_events SET catalog_item_id = ?1 WHERE catalog_item_id = ?2",
-                    "UPDATE subtitle_tracks SET catalog_item_id = ?1 WHERE catalog_item_id = ?2",
-                    "UPDATE subtitle_blacklist SET catalog_item_id = ?1 WHERE catalog_item_id = ?2",
-                    "UPDATE postprocess_jobs SET catalog_item_id = ?1 WHERE catalog_item_id = ?2",
-                ] {
-                    tx.execute(stmt_sql, params![replacement, id])
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                if !item_merge::reparent(&tx, &id, &replacement)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?
+                {
+                    return Ok(0);
                 }
             }
             let deleted = tx
@@ -2023,6 +2163,20 @@ impl Database {
         .await
     }
 
+    /// Drop a path's row only while it still records the inode the caller checked.
+    pub async fn remove_inode_if_unchanged(&self, path: &Path, dev: u64, ino: u64) -> Result<()> {
+        let path_str = path.to_string_lossy().to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "DELETE FROM inode_index WHERE path = ?1 AND dev = ?2 AND ino = ?3",
+                params![path_str, dev as i64, ino as i64],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn count_inodes(&self) -> Result<u64> {
         self.with_conn(|conn| {
             let cnt: i64 = conn
@@ -2809,7 +2963,10 @@ impl Database {
                                 n.air_or_release_at, 1 AS has_file, n.monitored,
                                 CASE WHEN json_valid(n.domain_meta_json)
                                           AND json_type(n.domain_meta_json, '$.episode_file_id') = 'text'
-                                     THEN json_extract(n.domain_meta_json, '$.episode_file_id') END
+                                     THEN json_extract(n.domain_meta_json, '$.episode_file_id') END,
+                                CASE WHEN json_valid(n.domain_meta_json)
+                                          AND json_type(n.domain_meta_json, '$.air_date') = 'text'
+                                     THEN json_extract(n.domain_meta_json, '$.air_date') END
                          FROM catalog_nodes n
                          INNER JOIN catalog_items c ON c.id = n.catalog_item_id
                          LEFT JOIN compat_id_map cm
@@ -2831,7 +2988,10 @@ impl Database {
                                 CASE WHEN json_valid(n.domain_meta_json)
                                      THEN CAST(json_extract(n.domain_meta_json, '$.sonarr_episode_id') AS INTEGER) END,
                                 n.index_number, n.secondary_index, n.title,
-                                n.air_or_release_at, 0 AS has_file, n.monitored, NULL AS quality_label
+                                n.air_or_release_at, 0 AS has_file, n.monitored, NULL AS quality_label,
+                                CASE WHEN json_valid(n.domain_meta_json)
+                                          AND json_type(n.domain_meta_json, '$.air_date') = 'text'
+                                     THEN json_extract(n.domain_meta_json, '$.air_date') END
                          FROM catalog_nodes n
                          INNER JOIN catalog_items c ON c.id = n.catalog_item_id
                          LEFT JOIN compat_id_map cm
@@ -2878,6 +3038,7 @@ impl Database {
                         r.get::<_, i64>(8)? != 0,
                         r.get::<_, i64>(9)? != 0,
                         r.get::<_, Option<String>>(10)?,
+                        r.get::<_, Option<String>>(11)?,
                     ))
                 };
                 let rows = if cutoff {
@@ -2909,6 +3070,7 @@ impl Database {
                         episode: r.5.map(|v| v as i32),
                         title: r.6,
                         air_or_release_at: parse_rfc3339_opt_utc(r.7.as_deref()),
+                        air_date: r.11,
                         has_file: r.8,
                         monitored: r.9,
                         current_quality: r.10,
@@ -4068,10 +4230,14 @@ fn build_catalog_item(r: RawCatalogItemTuple) -> CatalogItem {
         quality_profile: r.6,
         root_path: PathBuf::from(r.7),
         status: r.8,
-        metadata_json: serde_json::from_str(&r.9).unwrap_or_else(|_| serde_json::json!({})),
+        metadata_json: parse_catalog_metadata(&r.9),
         created_at: parse_rfc3339_utc(&r.10),
         updated_at: parse_rfc3339_utc(&r.11),
     }
+}
+
+fn parse_catalog_metadata(raw: &str) -> serde_json::Value {
+    serde_json::from_str(raw).unwrap_or_else(|_| serde_json::json!({}))
 }
 
 type RawMediaFileTuple = (

@@ -1059,6 +1059,59 @@ impl ArrQualityProfile {
     }
 }
 
+type JsonMap = serde_json::Map<String, Value>;
+
+/// Reads a field by its Monarr name or its Sonarr/Radarr name. `null` counts as missing.
+fn either<'a>(obj: &'a JsonMap, name: &str, arr_name: &str) -> Option<&'a Value> {
+    obj.get(name)
+        .filter(|v| !v.is_null())
+        .or_else(|| obj.get(arr_name).filter(|v| !v.is_null()))
+}
+
+fn bool_or(obj: &JsonMap, name: &str, arr_name: &str, default: bool) -> Result<bool, String> {
+    either(obj, name, arr_name).map_or(Ok(default), |v| {
+        v.as_bool()
+            .ok_or_else(|| format!("'{arr_name}' must be true or false"))
+    })
+}
+
+fn int_or_zero<T: TryFrom<i64> + Default>(
+    obj: &JsonMap,
+    name: &str,
+    arr_name: &str,
+) -> Result<T, String> {
+    either(obj, name, arr_name).map_or(Ok(T::default()), |v| {
+        v.as_i64()
+            .and_then(|n| T::try_from(n).ok())
+            .ok_or_else(|| format!("'{arr_name}' must be a whole number in range"))
+    })
+}
+
+/// Tag labels from labels or numeric tag ids. An id without a label stays as text: the profile
+/// then matches nothing, where dropping the tag would apply it to every item.
+fn tag_labels(
+    obj: &JsonMap,
+    name: &str,
+    arr_name: &str,
+    labels_by_id: &HashMap<u64, String>,
+) -> Result<Vec<String>, String> {
+    let Some(raw) = either(obj, name, arr_name) else {
+        return Ok(Vec::new());
+    };
+    raw.as_array()
+        .ok_or_else(|| format!("'{arr_name}' must be a list"))?
+        .iter()
+        .map(|tag| match (tag.as_u64(), tag.as_str()) {
+            (Some(id), _) => Ok(labels_by_id
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| id.to_string())),
+            (None, Some(label)) => Ok(label.to_string()),
+            _ => Err(format!("'{arr_name}' must hold tag ids or labels")),
+        })
+        .collect()
+}
+
 /// Delay Profile matching Sonarr v4 / Radarr v5 `DelayProfile.cs`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DelayProfile {
@@ -1173,6 +1226,58 @@ impl DelayProfile {
                 .and_then(Value::as_i64)
                 .unwrap_or(0) as i32,
             tags,
+        })
+    }
+
+    /// Reads a stored or submitted profile with Monarr or Sonarr/Radarr field names. The identity
+    /// and the order come from the row, because that is what a reorder changes.
+    pub fn from_row_json(
+        val: &Value,
+        id: &str,
+        name: &str,
+        kind: MediaKind,
+        order: i32,
+        labels_by_id: &HashMap<u64, String>,
+    ) -> Result<Self, String> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "delay profile must be a JSON object".to_string())?;
+        let preferred_protocol = match either(obj, "preferred_protocol", "preferredProtocol") {
+            None => "torrent".to_string(),
+            Some(v) => v
+                .as_str()
+                .map(|p| p.trim().to_ascii_lowercase())
+                .filter(|p| matches!(p.as_str(), "" | "unknown" | "torrent" | "usenet" | "nzb"))
+                .ok_or_else(|| "'preferredProtocol' must be usenet or torrent".to_string())?,
+        };
+        Ok(Self {
+            id: id.to_string(),
+            name: name.to_string(),
+            kind,
+            enable_usenet: bool_or(obj, "enable_usenet", "enableUsenet", true)?,
+            enable_torrent: bool_or(obj, "enable_torrent", "enableTorrent", true)?,
+            preferred_protocol,
+            usenet_delay_mins: int_or_zero(obj, "usenet_delay_mins", "usenetDelay")?,
+            torrent_delay_mins: int_or_zero(obj, "torrent_delay_mins", "torrentDelay")?,
+            order,
+            bypass_if_highest_quality: bool_or(
+                obj,
+                "bypass_if_highest_quality",
+                "bypassIfHighestQuality",
+                false,
+            )?,
+            bypass_if_above_custom_format_score: bool_or(
+                obj,
+                "bypass_if_above_custom_format_score",
+                "bypassIfAboveCustomFormatScore",
+                false,
+            )?,
+            minimum_custom_format_score: int_or_zero(
+                obj,
+                "minimum_custom_format_score",
+                "minimumCustomFormatScore",
+            )?,
+            tags: tag_labels(obj, "tags", "tags", labels_by_id)?,
         })
     }
 
@@ -1358,6 +1463,75 @@ impl ReleaseProfile {
             indexer_ids,
             tags: resolve_tags("tags"),
             excluded_tags: resolve_tags("excludedTags"),
+        })
+    }
+
+    /// Reads a stored or submitted profile with Monarr or Sonarr/Radarr field names. The identity
+    /// and the enabled flag come from the row.
+    pub fn from_row_json(
+        val: &Value,
+        id: &str,
+        name: &str,
+        kind: MediaKind,
+        enabled: bool,
+        labels_by_id: &HashMap<u64, String>,
+    ) -> Result<Self, String> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "release profile must be a JSON object".to_string())?;
+        let terms = |key: &str| -> Result<Vec<String>, String> {
+            let raw: Vec<&str> = match obj.get(key) {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::String(list)) => list.split([',', '\n']).collect(),
+                Some(Value::Array(list)) => {
+                    list.iter()
+                        .map(Value::as_str)
+                        .collect::<Option<_>>()
+                        .ok_or_else(|| format!("'{key}' must hold text terms"))?
+                }
+                Some(_) => return Err(format!("'{key}' must be a list of terms")),
+            };
+            Ok(raw
+                .into_iter()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect())
+        };
+        let indexer_ids = match either(obj, "indexer_ids", "indexerIds") {
+            Some(ids) => serde_json::from_value(ids.clone())
+                .map_err(|_| "'indexer_ids' must be a list of indexer ids".to_string())?,
+            None => match int_or_zero::<u32>(obj, "indexer_id", "indexerId")? {
+                0 => Vec::new(),
+                n => vec![n.to_string()],
+            },
+        };
+        Ok(Self {
+            id: id.to_string(),
+            name: name.to_string(),
+            kind: MediaKindDefaultWrapper(kind),
+            enabled,
+            required: terms("required")?,
+            ignored: terms("ignored")?,
+            air_date_restriction: bool_or(
+                obj,
+                "air_date_restriction",
+                "airDateRestriction",
+                false,
+            )?,
+            air_date_grace_period_hours: int_or_zero(
+                obj,
+                "air_date_grace_period_hours",
+                "airDateGracePeriod",
+            )?,
+            allow_season_pack_without_all_episodes_aired: bool_or(
+                obj,
+                "allow_season_pack_without_all_episodes_aired",
+                "allowSeasonPackWithoutAllEpisodesAired",
+                false,
+            )?,
+            indexer_ids,
+            tags: tag_labels(obj, "tags", "tags", labels_by_id)?,
+            excluded_tags: tag_labels(obj, "excluded_tags", "excludedTags", labels_by_id)?,
         })
     }
 }

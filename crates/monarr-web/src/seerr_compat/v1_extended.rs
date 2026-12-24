@@ -15,8 +15,8 @@ use super::{
 };
 use crate::auth::{
     build_clear_session_cookie_header, build_session_cookie_header, check_auth_ip_rate_limit,
-    extract_bearer_token, extract_session_cookie, is_request_secure_for_cfg,
-    resolve_request_client_ip, AuthIpLimiter, AuthPrincipal,
+    extract_bearer_token, extract_session_cookie, is_own_account, is_request_secure_for_cfg,
+    resolve_request_client_ip, stamp_actor_is_admin, AuthIpLimiter, AuthPrincipal,
 };
 use crate::{json_err, parse_optional_json_body, EffectiveWebConfig, WebAppState};
 use axum::body::Bytes;
@@ -37,6 +37,10 @@ pub(super) const PERM_MANAGE_REQUESTS_BIT: u64 = 1 << 5;
 pub(super) const PERM_MANAGE_ISSUES_BIT: u64 = 1 << 4;
 const PERM_REQUEST_4K_BIT: u64 = 1 << 1;
 const PERM_ADMIN_BIT: u64 = 1 << 7;
+const PERM_AUTO_APPROVE_BIT: u64 = 1 << 2;
+const PERM_AUTO_APPROVE_4K_BIT: u64 = 1 << 3;
+/// Default grants of the `manager` role (request, 4K, auto-approve, issues, requests, playback).
+const MANAGER_ROLE_BITS: u64 = 0x13f;
 
 pub(super) fn is_safe_session_cookie_token(tok: &str) -> bool {
     !tok.is_empty()
@@ -200,23 +204,163 @@ fn map_policy_error_status(e: &MonarrError) -> Response {
     seerr_err_response(e)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a route does to the user it names. Every user-scoped route has to pick one, so the
+/// admin-target rule in [`resolve_user_scope_actor`] cannot be left out by accident.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UserScope {
+    /// Read the user's data: the user, a MANAGE_USERS holder or a full admin.
+    Read,
+    /// Change the user's data: the user, a full admin, or MANAGE_USERS on a non-admin.
+    Write,
+    /// Like `Write`, but never as self-service: the caller must hold MANAGE_USERS.
+    Manage,
+    /// Attach or detach a login identity: the user or a full admin only.
+    LinkedAccount,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(super) enum UserScopeActor {
-    Privileged,
+    /// Full admin: admin token, admin role or the ADMIN permission bit.
+    Admin,
+    /// MANAGE_USERS holder without full admin rights. `target` is the stored row of the user
+    /// being changed (`Null` for reads).
+    Manager {
+        permissions: u64,
+        target: Value,
+    },
     SelfUser(String),
 }
 
-pub(super) fn resolve_user_scope_actor(
+impl UserScopeActor {
+    pub(super) fn is_privileged(&self) -> bool {
+        !matches!(self, Self::SelfUser(_))
+    }
+
+    /// A MANAGE_USERS holder may hand out only permissions they hold, and never admin.
+    /// Permissions the target already has may be sent back unchanged.
+    pub(super) fn check_grants(&self, body: &Value) -> std::result::Result<(), Response> {
+        let Self::Manager {
+            permissions,
+            target,
+        } = self
+        else {
+            return Ok(());
+        };
+        let mut granted = body.get("permissions").and_then(Value::as_u64).unwrap_or(0);
+        if let Some(role) = body.get("role").and_then(Value::as_str) {
+            match role.trim().to_ascii_lowercase().as_str() {
+                "admin" => granted |= PERM_ADMIN_BIT,
+                "manager" => granted |= MANAGER_ROLE_BITS,
+                _ => {}
+            }
+        }
+        for (camel, snake, bits) in [
+            (
+                "autoApproveMovies",
+                "auto_approve_movies",
+                PERM_AUTO_APPROVE_BIT,
+            ),
+            ("autoApproveTv", "auto_approve_tv", PERM_AUTO_APPROVE_BIT),
+            (
+                "autoApprove4k",
+                "auto_approve_4k",
+                PERM_AUTO_APPROVE_4K_BIT | PERM_REQUEST_4K_BIT,
+            ),
+            ("allow4kRequests", "allow_4k_requests", PERM_REQUEST_4K_BIT),
+        ] {
+            let requested = [camel, snake]
+                .iter()
+                .any(|k| body.get(*k).and_then(Value::as_bool) == Some(true));
+            if requested && target.get(snake).and_then(Value::as_bool) != Some(true) {
+                granted |= bits;
+            }
+        }
+        let held = target
+            .get("permissions")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if granted & !held & (!permissions | PERM_ADMIN_BIT) != 0 {
+            return Err(json_err(
+                StatusCode::FORBIDDEN,
+                "forbidden: cannot grant permissions you do not hold",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn user_row_is_admin(row: &Value) -> bool {
+    row.get("role")
+        .and_then(Value::as_str)
+        .is_some_and(|r| r.trim().eq_ignore_ascii_case("admin"))
+        || row
+            .get("permissions")
+            .and_then(Value::as_u64)
+            .is_some_and(|bits| (bits & PERM_ADMIN_BIT) != 0)
+        || ["is_admin", "isAdmin"]
+            .iter()
+            .any(|k| row.get(*k).and_then(Value::as_bool) == Some(true))
+}
+
+fn require_user_manager(
+    eff_cfg: &WebConfig,
+    principal: Option<&AuthPrincipal>,
+    headers: &HeaderMap,
+) -> std::result::Result<(), Response> {
+    if is_privileged_actor(eff_cfg, principal, headers, PERM_MANAGE_USERS_BIT) {
+        return Ok(());
+    }
+    Err(json_err(
+        StatusCode::FORBIDDEN,
+        "forbidden: MANAGE_USERS or admin permission required",
+    ))
+}
+
+pub(super) async fn resolve_user_scope_actor(
+    st: &WebAppState,
     eff_cfg: &WebConfig,
     principal: Option<&AuthPrincipal>,
     headers: &HeaderMap,
     target_user_id: &str,
-    require_manage_users: bool,
+    scope: UserScope,
 ) -> std::result::Result<UserScopeActor, Response> {
-    if is_privileged_actor(eff_cfg, principal, headers, PERM_MANAGE_USERS_BIT) {
-        return Ok(UserScopeActor::Privileged);
+    if is_privileged_actor(eff_cfg, principal, headers, PERM_ADMIN_BIT) {
+        return Ok(UserScopeActor::Admin);
     }
-    if require_manage_users {
+    // Linking a login identity is taking the account over, so MANAGE_USERS is not enough.
+    if scope != UserScope::LinkedAccount
+        && is_privileged_actor(eff_cfg, principal, headers, PERM_MANAGE_USERS_BIT)
+    {
+        let permissions = principal.map_or(0, principal_permission_bits);
+        if scope == UserScope::Read {
+            return Ok(UserScopeActor::Manager {
+                permissions,
+                target: Value::Null,
+            });
+        }
+        let raw = st
+            .control
+            .seerr_list_users()
+            .await
+            .map_err(|e| seerr_err_response(&e))?;
+        let Some(target) = super::v1_routes::extract_users_vec(raw)
+            .into_iter()
+            .find(|u| u.get("id").and_then(Value::as_str) == Some(target_user_id))
+        else {
+            return Err(json_err(StatusCode::NOT_FOUND, "user not found"));
+        };
+        if user_row_is_admin(&target) {
+            return Err(json_err(
+                StatusCode::FORBIDDEN,
+                "forbidden: only an admin may change an admin account",
+            ));
+        }
+        return Ok(UserScopeActor::Manager {
+            permissions,
+            target,
+        });
+    }
+    if scope == UserScope::Manage {
         return Err(json_err(
             StatusCode::FORBIDDEN,
             "forbidden: MANAGE_USERS or admin permission required",
@@ -252,6 +396,21 @@ pub(super) fn resolve_user_scope_actor(
         ));
     }
     Ok(UserScopeActor::SelfUser(uid.to_string()))
+}
+
+/// The one way this module writes user settings: it tells the control layer whether the caller
+/// is a full admin, which the control layer needs to protect admin accounts itself.
+async fn update_user_settings(
+    st: &WebAppState,
+    actor: &UserScopeActor,
+    target: &str,
+    section: &str,
+    mut body: Value,
+) -> monarr_core::Result<Value> {
+    stamp_actor_is_admin(&mut body, matches!(actor, UserScopeActor::Admin));
+    st.control
+        .seerr_user_settings_update(target, section, body, actor.is_privileged())
+        .await
 }
 
 fn validate_safe_root_folder(raw: &str) -> std::result::Result<String, Response> {
@@ -1090,7 +1249,9 @@ pub(super) async fn seerr_user_settings_main_get(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    if let Err(resp) = resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false) {
+    if let Err(resp) =
+        resolve_user_scope_actor(&st, eff_cfg, principal, &headers, &target, UserScope::Read).await
+    {
         return resp;
     }
     match st.control.seerr_user_settings_get(&target, "main").await {
@@ -1116,7 +1277,16 @@ pub(super) async fn seerr_user_settings_main_post(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let actor = match resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false) {
+    let actor = match resolve_user_scope_actor(
+        &st,
+        eff_cfg,
+        principal,
+        &headers,
+        &target,
+        UserScope::Write,
+    )
+    .await
+    {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -1126,8 +1296,7 @@ pub(super) async fn seerr_user_settings_main_post(
             "request body must be a JSON object",
         );
     };
-    let is_privileged = matches!(actor, UserScopeActor::Privileged);
-    if !is_privileged {
+    if !actor.is_privileged() {
         for &forbidden in FORBIDDEN_SELF_MAIN_SETTINGS_KEYS {
             if obj.contains_key(forbidden) {
                 return json_err(
@@ -1137,11 +1306,10 @@ pub(super) async fn seerr_user_settings_main_post(
             }
         }
     }
-    match st
-        .control
-        .seerr_user_settings_update(&target, "main", body, is_privileged)
-        .await
-    {
+    if let Err(resp) = actor.check_grants(&body) {
+        return resp;
+    }
+    match update_user_settings(&st, &actor, &target, "main", body).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => map_policy_error_status(&e),
     }
@@ -1163,7 +1331,9 @@ pub(super) async fn seerr_user_settings_permissions_get(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    if let Err(resp) = resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false) {
+    if let Err(resp) =
+        resolve_user_scope_actor(&st, eff_cfg, principal, &headers, &target, UserScope::Read).await
+    {
         return resp;
     }
     match st
@@ -1193,20 +1363,29 @@ pub(super) async fn seerr_user_settings_permissions_post(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    if let Err(resp) = resolve_user_scope_actor(eff_cfg, principal, &headers, &target, true) {
-        return resp;
-    }
+    let actor = match resolve_user_scope_actor(
+        &st,
+        eff_cfg,
+        principal,
+        &headers,
+        &target,
+        UserScope::Manage,
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
     if body.get("permissions").and_then(Value::as_u64).is_none() {
         return json_err(
             StatusCode::BAD_REQUEST,
             "numeric 'permissions' bitmask is required",
         );
     }
-    match st
-        .control
-        .seerr_user_settings_update(&target, "permissions", body, true)
-        .await
-    {
+    if let Err(resp) = actor.check_grants(&body) {
+        return resp;
+    }
+    match update_user_settings(&st, &actor, &target, "permissions", body).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => map_policy_error_status(&e),
     }
@@ -1228,7 +1407,9 @@ pub(super) async fn seerr_user_settings_password_get(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    if let Err(resp) = resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false) {
+    if let Err(resp) =
+        resolve_user_scope_actor(&st, eff_cfg, principal, &headers, &target, UserScope::Read).await
+    {
         return resp;
     }
     match st
@@ -1258,7 +1439,16 @@ pub(super) async fn seerr_user_settings_password_post(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let actor = match resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false) {
+    let actor = match resolve_user_scope_actor(
+        &st,
+        eff_cfg,
+        principal,
+        &headers,
+        &target,
+        UserScope::Write,
+    )
+    .await
+    {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -1273,7 +1463,13 @@ pub(super) async fn seerr_user_settings_password_post(
             "newPassword must be 8..=1024 printable characters",
         );
     }
-    let is_privileged = matches!(actor, UserScopeActor::Privileged);
+    // Changing your own password takes the current one, whatever your role is.
+    let actor = if is_own_account(principal, &target) {
+        UserScopeActor::SelfUser(target.clone())
+    } else {
+        actor
+    };
+    let is_privileged = actor.is_privileged();
     if !is_privileged {
         let current_pw = body
             .get("currentPassword")
@@ -1323,11 +1519,7 @@ pub(super) async fn seerr_user_settings_password_post(
             Err(e) => return seerr_err_response(&e),
         }
     }
-    match st
-        .control
-        .seerr_user_settings_update(&target, "password", body, is_privileged)
-        .await
-    {
+    match update_user_settings(&st, &actor, &target, "password", body).await {
         Ok(_) => {
             let mut resp = StatusCode::NO_CONTENT.into_response();
             if !is_privileged {
@@ -1369,7 +1561,9 @@ pub(super) async fn seerr_user_settings_notifications_get(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    if let Err(resp) = resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false) {
+    if let Err(resp) =
+        resolve_user_scope_actor(&st, eff_cfg, principal, &headers, &target, UserScope::Read).await
+    {
         return resp;
     }
     match st
@@ -1399,7 +1593,16 @@ pub(super) async fn seerr_user_settings_notifications_post(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let actor = match resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false) {
+    let actor = match resolve_user_scope_actor(
+        &st,
+        eff_cfg,
+        principal,
+        &headers,
+        &target,
+        UserScope::Write,
+    )
+    .await
+    {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -1417,12 +1620,7 @@ pub(super) async fn seerr_user_settings_notifications_post(
             );
         }
     }
-    let is_privileged = matches!(actor, UserScopeActor::Privileged);
-    match st
-        .control
-        .seerr_user_settings_update(&target, "notifications", body, is_privileged)
-        .await
-    {
+    match update_user_settings(&st, &actor, &target, "notifications", body).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => map_policy_error_status(&e),
     }
@@ -1445,7 +1643,9 @@ pub(super) async fn seerr_user_watchlist(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    if let Err(resp) = resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false) {
+    if let Err(resp) =
+        resolve_user_scope_actor(&st, eff_cfg, principal, &headers, &target, UserScope::Read).await
+    {
         return resp;
     }
     let page = q.page.unwrap_or(1).clamp(1, 50) as usize;
@@ -3452,7 +3652,9 @@ pub(super) async fn seerr_user_watch_data(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    if let Err(resp) = resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false) {
+    if let Err(resp) =
+        resolve_user_scope_actor(&st, eff_cfg, principal, &headers, &target, UserScope::Read).await
+    {
         return resp;
     }
     let history = st
@@ -3841,7 +4043,7 @@ async fn handle_user_external_import(
     if !eff_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if let Err(resp) = resolve_user_scope_actor(eff_cfg, principal, headers, "", true) {
+    if let Err(resp) = require_user_manager(eff_cfg, principal, headers) {
         return resp;
     }
     let payload = match parse_optional_json_body(&body_bytes) {
@@ -3932,7 +4134,16 @@ async fn handle_user_linked_account_post(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let actor = match resolve_user_scope_actor(eff_cfg, principal, headers, &target, false) {
+    let actor = match resolve_user_scope_actor(
+        st,
+        eff_cfg,
+        principal,
+        headers,
+        &target,
+        UserScope::LinkedAccount,
+    )
+    .await
+    {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -3942,12 +4153,7 @@ async fn handle_user_linked_account_post(
             "request body must be a JSON object",
         );
     }
-    let is_priv = matches!(actor, UserScopeActor::Privileged);
-    match st
-        .control
-        .seerr_user_settings_update(&target, section, body, is_priv)
-        .await
-    {
+    match update_user_settings(st, &actor, &target, section, body).await {
         Ok(v) => {
             let mut resp = (StatusCode::OK, Json(v)).into_response();
             resp.headers_mut().insert(
@@ -3978,7 +4184,16 @@ async fn handle_user_linked_account_delete(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let actor = match resolve_user_scope_actor(eff_cfg, principal, headers, &target, false) {
+    let actor = match resolve_user_scope_actor(
+        st,
+        eff_cfg,
+        principal,
+        headers,
+        &target,
+        UserScope::LinkedAccount,
+    )
+    .await
+    {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -4008,12 +4223,7 @@ async fn handle_user_linked_account_delete(
             }
         }
     }
-    let is_priv = matches!(actor, UserScopeActor::Privileged);
-    match st
-        .control
-        .seerr_user_settings_update(&target, section, payload, is_priv)
-        .await
-    {
+    match update_user_settings(st, &actor, &target, section, payload).await {
         Ok(_) => {
             let mut resp = StatusCode::NO_CONTENT.into_response();
             resp.headers_mut().insert(

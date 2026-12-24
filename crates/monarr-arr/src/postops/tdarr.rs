@@ -1949,8 +1949,15 @@ fn apply_progress_line(progress: &mut DecodeProgress, line: &[u8]) -> Result<()>
     Ok(())
 }
 
+/// A full film decodes at little more than playback speed on a small machine.
+/// Running out of time throws away the finished encode, so allow half that speed.
+fn decode_time_limit(duration_secs: Option<f64>) -> Duration {
+    Duration::from_secs_f64((300.0 + 2.0 * duration_secs.unwrap_or(0.0)).min(12.0 * 3600.0))
+}
+
 async fn read_decode_progress(mut stdout: tokio::process::ChildStdout) -> Result<DecodeProgress> {
-    const MAX_PROGRESS_BYTES: u64 = 4 * 1024 * 1024;
+    // FFmpeg reports twice a second for as long as `decode_time_limit` allows.
+    const MAX_PROGRESS_BYTES: u64 = 64 * 1024 * 1024;
     const MAX_LINE_BYTES: usize = 4096;
 
     let mut progress = DecodeProgress::default();
@@ -2022,7 +2029,19 @@ async fn validate_decoded_media_cancellable(
     probe: &MediaProbe,
     cancel: Option<&CancellationToken>,
 ) -> Result<()> {
-    const DECODE_TIMEOUT_SECS: u64 = 300;
+    let expected_duration = probe
+        .format
+        .duration
+        .parse::<f64>()
+        .ok()
+        .filter(|d| d.is_finite() && *d > 0.0);
+    let limit = decode_time_limit(expected_duration);
+    let timed_out = |_| {
+        MonarrError::Storage(format!(
+            "inconclusive: ffmpeg decode validation timed out after {}s",
+            limit.as_secs()
+        ))
+    };
 
     let abs_path = std::path::absolute(path)?;
     let mut cmd = Command::new(ffmpeg_path);
@@ -2060,7 +2079,7 @@ async fn validate_decoded_media_cancellable(
         .take()
         .ok_or_else(|| MonarrError::Storage("missing ffmpeg decode stderr".into()))?;
 
-    let decode_fut = tokio::time::timeout(Duration::from_secs(DECODE_TIMEOUT_SECS), async {
+    let decode_fut = tokio::time::timeout(limit, async {
         let (progress, stderr_bytes) =
             tokio::try_join!(read_decode_progress(stdout), read_bounded_stderr(stderr))?;
         let status = child.wait().await?;
@@ -2073,17 +2092,9 @@ async fn validate_decoded_media_cancellable(
             _ = tok.cancelled() => {
                 return Err(MonarrError::Policy("transcode decode validation cancelled".into()));
             }
-            res = decode_fut => res.map_err(|_| {
-                MonarrError::Storage(format!(
-                    "inconclusive: ffmpeg decode validation timed out after {DECODE_TIMEOUT_SECS}s"
-                ))
-            })??,
+            res = decode_fut => res.map_err(timed_out)??,
         },
-        None => decode_fut.await.map_err(|_| {
-            MonarrError::Storage(format!(
-                "inconclusive: ffmpeg decode validation timed out after {DECODE_TIMEOUT_SECS}s"
-            ))
-        })??,
+        None => decode_fut.await.map_err(timed_out)??,
     };
 
     if !status.success() || !stderr_bytes.is_empty() {
@@ -2102,12 +2113,6 @@ async fn validate_decoded_media_cancellable(
         ));
     }
 
-    let expected_duration = probe
-        .format
-        .duration
-        .parse::<f64>()
-        .ok()
-        .filter(|d| d.is_finite() && *d > 0.0);
     let decoded_duration = progress.out_time_secs.filter(|d| d.is_finite() && *d > 0.0);
     let valid_timeline =
         expected_duration
@@ -2825,7 +2830,8 @@ fn build_recipe_ffmpeg_plan(
                     {
                         let lang = stream_lang(stream);
                         if !keep_audio_languages.is_empty() {
-                            let allowed = lang.as_ref().is_some_and(|l| {
+                            // A track without a language is kept: nobody can tell what it is.
+                            let allowed = lang.as_ref().is_none_or(|l| {
                                 keep_audio_languages
                                     .iter()
                                     .any(|k| normalize_lang_tag(k) == *l)
@@ -2862,7 +2868,7 @@ fn build_recipe_ffmpeg_plan(
                     {
                         let lang = stream_lang(stream);
                         if !keep_subtitle_languages.is_empty() {
-                            let allowed = lang.as_ref().is_some_and(|l| {
+                            let allowed = lang.as_ref().is_none_or(|l| {
                                 keep_subtitle_languages
                                     .iter()
                                     .any(|k| normalize_lang_tag(k) == *l)
@@ -2941,8 +2947,15 @@ fn build_recipe_ffmpeg_plan(
             hw.threads().to_string(),
         ]);
         if matches!(hw, HardwareEncodeDescriptor::Vaapi { .. }) {
-            command_args.push("-vf".to_string());
-            command_args.push("format=nv12,hwupload".to_string());
+            // ffmpeg keeps 10-bit video when p010 is offered. H.264 encoders take 8-bit only.
+            let format = if norm_codec == "h264" {
+                "nv12"
+            } else {
+                "nv12|p010"
+            };
+            // Only the first video stream is encoded. A filter on copied cover art is an error.
+            command_args.push("-filter:v:0".to_string());
+            command_args.push(format!("format={format},hwupload"));
         }
         if let Some(crf_val) = crf {
             let clamped = crf_val.clamp(0, 51);
@@ -3204,6 +3217,9 @@ fn parse_hw_descriptor(inputs: &Value) -> std::result::Result<HardwareEncodeDesc
     }
 }
 
+/// The plugin that cannot be translated, if one can be named, and why.
+type HeldReason = (Option<String>, String);
+
 fn parse_encode_step(
     id: String,
     default_codec: Option<&str>,
@@ -3263,7 +3279,7 @@ fn parse_u64_opt(inputs: &Value, key: &str) -> Option<u64> {
 fn translate_tdarr_plugin(
     idx: usize,
     raw: &Value,
-) -> std::result::Result<Option<ConversionStep>, (Option<String>, String)> {
+) -> std::result::Result<Vec<ConversionStep>, HeldReason> {
     let plugin_name = raw
         .get("pluginName")
         .or_else(|| raw.get("plugin_name"))
@@ -3286,8 +3302,10 @@ fn translate_tdarr_plugin(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| format!("step_{idx}"));
+    // Its `language` lists subtitles. In the audio plugin it lists audio tracks.
+    let cleans_subtitles = plugin_name == "Tdarr_Plugin_MC93_Migz4CleanSubs";
 
-    match plugin_name {
+    let step = match plugin_name {
         "inputFile" | "ffmpegCommandStart" | "ffmpegCommandExecute" => Ok(None),
         "checkVideoCodec" | "filterByCodec" | "Tdarr_Plugin_00td_filter_by_codec" => {
             let codecs = json_string_list(
@@ -3398,6 +3416,15 @@ fn translate_tdarr_plugin(
                 target_container,
             }))
         }
+        "ffmpegCommandRemoveSubtitles"
+            if inputs.get("strip_subtitle_languages").is_none()
+                && inputs.get("removeSubtitleLanguages").is_none() =>
+        {
+            Err((
+                Some(plugin_name.to_string()),
+                format!("Tdarr plugin '{plugin_name}' removes every subtitle, name the languages"),
+            ))
+        }
         "ffmpegCommandRemoveAudio"
         | "ffmpegCommandKeepAudioLanguages"
         | "ffmpegCommandRemoveSubtitles"
@@ -3411,7 +3438,7 @@ fn translate_tdarr_plugin(
                 inputs
                     .get("keep_audio_languages")
                     .or_else(|| inputs.get("audioLanguages"))
-                    .or_else(|| inputs.get("language")),
+                    .or_else(|| inputs.get("language").filter(|_| !cleans_subtitles)),
             ),
             strip_audio_languages: json_string_list(
                 inputs
@@ -3421,7 +3448,8 @@ fn translate_tdarr_plugin(
             keep_subtitle_languages: json_string_list(
                 inputs
                     .get("keep_subtitle_languages")
-                    .or_else(|| inputs.get("subtitleLanguages")),
+                    .or_else(|| inputs.get("subtitleLanguages"))
+                    .or_else(|| inputs.get("language").filter(|_| cleans_subtitles)),
             ),
             strip_subtitle_languages: json_string_list(
                 inputs
@@ -3431,10 +3459,15 @@ fn translate_tdarr_plugin(
             preserve_required_video: true,
             preserve_default_audio: true,
         })),
-        "ffmpegCommandSetVideoEncoder"
-        | "encodeVideo"
-        | "Tdarr_Plugin_MC93_Migz1FFMPEG"
-        | "Tdarr_Plugin_MC93_Migz1FFMPEG_CPU" => parse_encode_step(step_id, None, inputs)
+        "Tdarr_Plugin_MC93_Migz1FFMPEG" | "Tdarr_Plugin_MC93_Migz1FFMPEG_CPU" => {
+            return migz_transcode_checks(&step_id, inputs)
+                .and_then(|mut steps| {
+                    steps.push(parse_encode_step(step_id, None, inputs)?);
+                    Ok(steps)
+                })
+                .map_err(|reason| (Some(plugin_name.to_string()), reason));
+        }
+        "ffmpegCommandSetVideoEncoder" | "encodeVideo" => parse_encode_step(step_id, None, inputs)
             .map(Some)
             .map_err(|reason| (Some(plugin_name.to_string()), reason)),
         "checkFileMedium"
@@ -3449,13 +3482,14 @@ fn translate_tdarr_plugin(
             Some(other.to_string()),
             format!("unsupported Tdarr plugin '{other}'"),
         )),
-    }
+    };
+    step.map(|step| step.into_iter().collect())
 }
 
 fn translate_unmanic_plugin(
     idx: usize,
     raw: &Value,
-) -> std::result::Result<Option<ConversionStep>, (Option<String>, String)> {
+) -> std::result::Result<Option<ConversionStep>, HeldReason> {
     let plugin_id = raw
         .get("plugin_id")
         .or_else(|| raw.get("id"))
@@ -3594,7 +3628,7 @@ fn translate_unmanic_plugin(
 fn translate_fileflows_node(
     idx: usize,
     raw: &Value,
-) -> std::result::Result<Option<ConversionStep>, (Option<String>, String)> {
+) -> std::result::Result<Option<ConversionStep>, HeldReason> {
     let uid = raw
         .get("FlowElementUid")
         .or_else(|| raw.get("uid"))
@@ -3784,107 +3818,198 @@ fn translate_fileflows_node(
     }
 }
 
-fn validate_fileflows_connections(
+/// The steps in the order a flow runs them, each with the exit it is left by. The list order says
+/// nothing in a flow with connections, and one that branches does not fit a recipe.
+fn flow_order(
     preset: &Value,
     items: &[Value],
-) -> std::result::Result<(), (Option<String>, String)> {
-    let Some(connections) = preset
-        .get("Connections")
-        .or_else(|| preset.get("connections"))
-        .and_then(Value::as_array)
-    else {
-        return Ok(());
+) -> std::result::Result<Vec<(usize, u64)>, HeldReason> {
+    let connections = ["Connections", "connections", "flowEdges"]
+        .iter()
+        .find_map(|key| preset.get(*key).and_then(Value::as_array))
+        .filter(|edges| !edges.is_empty());
+    let Some(connections) = connections else {
+        return Ok((0..items.len()).map(|idx| (idx, 1)).collect());
+    };
+    let named = |value: &Value, keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| value.get(*key).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
     };
 
     let mut node_index: HashMap<String, usize> = HashMap::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
-        let id = item
-            .get("Uid")
-            .or_else(|| item.get("id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("fileflows_{idx}"));
+        let id = named(item, &["Uid", "id"]).unwrap_or_else(|| format!("step_{idx}"));
         if node_index.insert(id.clone(), idx).is_some() {
             return Err((
                 Some(id.clone()),
-                format!("duplicate FileFlows node id '{id}' in graph"),
+                format!("duplicate node id '{id}' in the flow"),
             ));
         }
     }
 
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
+    let mut next: Vec<Option<(usize, u64)>> = vec![None; items.len()];
+    let mut incoming = vec![0usize; items.len()];
     for edge in connections {
-        let from = edge
-            .get("InputNode")
-            .or_else(|| edge.get("input_node"))
-            .or_else(|| edge.get("from"))
-            .or_else(|| edge.get("source"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                (
-                    None,
-                    "FileFlows connection missing source node id".to_string(),
-                )
-            })?;
-        let to = edge
-            .get("OutputNode")
-            .or_else(|| edge.get("output_node"))
-            .or_else(|| edge.get("to"))
-            .or_else(|| edge.get("target"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                (
-                    None,
-                    "FileFlows connection missing target node id".to_string(),
-                )
-            })?;
-
-        let &from_idx = node_index.get(from).ok_or_else(|| {
-            (
-                Some(from.to_string()),
-                format!("FileFlows connection references unknown node '{from}'"),
-            )
-        })?;
-        let &to_idx = node_index.get(to).ok_or_else(|| {
-            (
-                Some(to.to_string()),
-                format!("FileFlows connection references unknown node '{to}'"),
-            )
-        })?;
-        if from_idx == to_idx {
+        let end = |keys: &[&str], side: &str| {
+            let id = named(edge, keys)
+                .ok_or_else(|| (None, format!("flow connection missing {side} node id")))?;
+            match node_index.get(&id) {
+                Some(&idx) => Ok((idx, id)),
+                None => {
+                    let reason = format!("flow connection references unknown node '{id}'");
+                    Err((Some(id), reason))
+                }
+            }
+        };
+        let (from, from_id) = end(&["InputNode", "input_node", "from", "source"], "source")?;
+        let (to, _) = end(&["OutputNode", "output_node", "to", "target"], "target")?;
+        // An exit is a number, or a name such as `err1`.
+        let exit = ["Output", "output", "sourceHandle"]
+            .iter()
+            .find_map(|key| edge.get(*key).filter(|v| !v.is_null()))
+            .map_or(Some(1), |v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+            });
+        let Some(exit) = exit else {
             return Err((
-                Some(from.to_string()),
-                format!("FileFlows node graph contains a self-loop on '{from}'"),
+                Some(from_id.clone()),
+                format!("the flow uses an exit of '{from_id}' that cannot be translated"),
+            ));
+        };
+        if next[from].replace((to, exit)).is_some() {
+            return Err((
+                Some(from_id.clone()),
+                format!("the flow branches at '{from_id}', only a single chain can be translated"),
             ));
         }
-        adj[from_idx].push(to_idx);
+        incoming[to] += 1;
     }
 
-    // 0 = unvisited, 1 = visiting, 2 = visited
-    let mut color = vec![0u8; items.len()];
-    fn has_cycle(idx: usize, adj: &[Vec<usize>], color: &mut [u8]) -> bool {
-        color[idx] = 1;
-        for &next in &adj[idx] {
-            if color[next] == 1 || (color[next] == 0 && has_cycle(next, adj, color)) {
-                return true;
+    // With one way out of each node, everything outside a cycle can be taken off from the front.
+    let mut open = incoming.clone();
+    let mut ready: Vec<usize> = (0..items.len()).filter(|&i| open[i] == 0).collect();
+    let starts = ready.clone();
+    let mut done = 0;
+    while let Some(idx) = ready.pop() {
+        done += 1;
+        if let Some((to, _)) = next[idx] {
+            open[to] -= 1;
+            if open[to] == 0 {
+                ready.push(to);
             }
         }
-        color[idx] = 2;
-        false
     }
-    for i in 0..items.len() {
-        if color[i] == 0 && has_cycle(i, &adj, &mut color) {
-            return Err((None, "FileFlows node graph contains a cycle".to_string()));
+    if done < items.len() {
+        return Err((None, "the flow contains a cycle".to_string()));
+    }
+    let [start] = starts[..] else {
+        return Err((
+            None,
+            "the flow has more than one start, only a single chain can be translated".to_string(),
+        ));
+    };
+    let mut order = Vec::with_capacity(items.len());
+    let mut at = Some(start);
+    while let Some(idx) = at {
+        order.push((idx, next[idx].map_or(1, |(_, exit)| exit)));
+        at = next[idx].map(|(to, _)| to);
+    }
+    Ok(order)
+}
+
+/// A check that goes on through its second exit goes on when it does not match.
+fn leave_by_exit(
+    step: Option<ConversionStep>,
+    exit: u64,
+) -> std::result::Result<Option<ConversionStep>, HeldReason> {
+    match step {
+        step if exit == 1 => Ok(step),
+        Some(ConversionStep::FilterCondition { id, condition }) if exit == 2 => {
+            let condition = match condition {
+                ConversionCondition::CodecMatch { codecs, negate } => {
+                    ConversionCondition::CodecMatch {
+                        codecs,
+                        negate: !negate,
+                    }
+                }
+                ConversionCondition::ContainerMatch { containers, negate } => {
+                    ConversionCondition::ContainerMatch {
+                        containers,
+                        negate: !negate,
+                    }
+                }
+                _ => {
+                    let reason = format!("the flow goes on where the check '{id}' fails");
+                    return Err((Some(id), reason));
+                }
+            };
+            Ok(Some(ConversionStep::FilterCondition { id, condition }))
+        }
+        _ => Err((
+            None,
+            format!("the flow leaves a step by exit {exit}, which cannot be translated"),
+        )),
+    }
+}
+
+/// What Migz's transcode plugins do besides encoding.
+fn migz_transcode_checks(
+    step_id: &str,
+    inputs: &Value,
+) -> std::result::Result<Vec<ConversionStep>, String> {
+    // Tdarr stores inputs either typed or as text.
+    let text = |key: &str| match inputs.get(key) {
+        Some(Value::String(s)) => s.trim().to_ascii_lowercase(),
+        Some(Value::Null) | None => String::new(),
+        Some(other) => other.to_string(),
+    };
+    if text("enable_10bit") == "true" {
+        return Err("converting to 10 bit is not supported".to_string());
+    }
+    let mut steps = vec![ConversionStep::FilterCondition {
+        id: format!("{step_id}_codec"),
+        condition: ConversionCondition::CodecMatch {
+            codecs: vec!["hevc".to_string(), "vp9".to_string()],
+            negate: true,
+        },
+    }];
+    match text("bitrate_cutoff").as_str() {
+        "" | "0" => {}
+        kbps => {
+            let kbps: u64 = kbps
+                .parse()
+                .map_err(|_| format!("invalid bitrate_cutoff '{kbps}'"))?;
+            steps.push(ConversionStep::FilterCondition {
+                id: format!("{step_id}_bitrate"),
+                condition: ConversionCondition::BitrateBounds {
+                    min_bps: Some(kbps.saturating_mul(1000)),
+                    max_bps: None,
+                },
+            });
         }
     }
-
-    Ok(())
+    match text("container").as_str() {
+        "original" => {}
+        container => {
+            let wanted = if container.is_empty() {
+                "mkv"
+            } else {
+                container
+            };
+            let target_container = normalize_container_name(wanted)
+                .filter(|c| c == "mkv" || c == "mp4")
+                .ok_or_else(|| format!("unsupported container '{wanted}'"))?;
+            steps.push(ConversionStep::ContainerRemux {
+                id: format!("{step_id}_container"),
+                target_container,
+            });
+        }
+    }
+    Ok(steps)
 }
 
 /// Translate a Tdarr, Unmanic, FileFlows, or native versioned preset into a bounded local
@@ -4085,28 +4210,40 @@ pub fn translate_flow_preset(preset: &Value) -> TranslationOutcome {
         };
     };
 
-    if source_kind == ConversionSourceKind::FileFlows {
-        if let Err((unrecognized_plugin, reason)) = validate_fileflows_connections(preset, items) {
+    let order = match flow_order(preset, items) {
+        Ok(order) => order,
+        Err((unrecognized_plugin, reason)) => {
             return TranslationOutcome::Held {
                 source_kind,
                 unrecognized_plugin,
                 reason,
             };
         }
-    }
+    };
 
     let mut steps = Vec::new();
-    for (idx, item) in items.iter().enumerate() {
+    for (idx, exit) in order {
+        let item = &items[idx];
         let translated = match source_kind {
             ConversionSourceKind::Tdarr | ConversionSourceKind::Local => {
                 translate_tdarr_plugin(idx, item)
             }
-            ConversionSourceKind::Unmanic => translate_unmanic_plugin(idx, item),
-            ConversionSourceKind::FileFlows => translate_fileflows_node(idx, item),
+            ConversionSourceKind::Unmanic => {
+                translate_unmanic_plugin(idx, item).map(|step| step.into_iter().collect())
+            }
+            ConversionSourceKind::FileFlows => {
+                translate_fileflows_node(idx, item).map(|step| step.into_iter().collect())
+            }
         };
+        // Only a step that stands alone can have been left by another exit.
+        let translated = translated.and_then(|mut found: Vec<ConversionStep>| {
+            if exit != 1 && found.len() < 2 {
+                found = leave_by_exit(found.pop(), exit)?.into_iter().collect();
+            }
+            Ok(found)
+        });
         match translated {
-            Ok(Some(step)) => steps.push(step),
-            Ok(None) => {}
+            Ok(found) => steps.extend(found),
             Err((unrecognized_plugin, reason)) => {
                 return TranslationOutcome::Held {
                     source_kind,
@@ -4610,6 +4747,144 @@ esac
     }
 
     #[test]
+    fn cleaning_subtitles_keeps_the_audio_and_tracks_without_a_language() {
+        let stream = |index, kind: &str, language: Option<&str>| DetailedProbeStream {
+            index,
+            codec_type: kind.into(),
+            tags: language
+                .map(|l| ("language".to_string(), l.to_string()))
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let probe = DetailedMediaProbe {
+            streams: vec![
+                stream(0, "video", None),
+                stream(1, "audio", Some("jpn")),
+                stream(2, "audio", None),
+                stream(3, "subtitle", Some("eng")),
+                stream(4, "subtitle", Some("ger")),
+                stream(5, "subtitle", None),
+            ],
+            format: DetailedProbeFormat::default(),
+        };
+        let kept = |plugin: &str| {
+            let preset = json!({ "flowPlugins": [
+                { "pluginName": plugin, "inputsDB": { "language": "eng" } },
+            ]});
+            let outcome = translate_flow_preset(&preset);
+            let plan = build_recipe_ffmpeg_plan(
+                outcome.recipe().unwrap(),
+                &probe,
+                1024,
+                Path::new("/tmp/in.mkv"),
+                Path::new("/tmp/out.mkv"),
+            );
+            match plan.unwrap() {
+                RecipePlanOutcome::Ready(plan) => plan.expected_stream_indices,
+                RecipePlanOutcome::ConditionUnmet { reason, .. } => panic!("{reason}"),
+            }
+        };
+        assert_eq!(kept("Tdarr_Plugin_MC93_Migz4CleanSubs"), [0, 1, 2, 3, 5]);
+        assert_eq!(kept("Tdarr_Plugin_MC93_Migz3CleanAudio"), [0, 2, 3, 4, 5]);
+        let all = json!({ "flowPlugins": [{ "pluginName": "ffmpegCommandRemoveSubtitles" }] });
+        assert!(translate_flow_preset(&all).is_held());
+    }
+
+    #[test]
+    fn a_flow_is_translated_along_its_connections() {
+        let flow = |edges: Value| {
+            translate_flow_preset(&json!({
+                "source": "tdarr",
+                "flowPlugins": [
+                    { "id": "encode", "pluginName": "ffmpegCommandSetVideoEncoder",
+                      "inputsDB": { "codec": "hevc" } },
+                    { "id": "in", "pluginName": "inputFile" },
+                    { "id": "check", "pluginName": "checkVideoCodec",
+                      "inputsDB": { "codec": "hevc" } },
+                ],
+                "flowEdges": edges,
+            }))
+        };
+        let edge = |from: &str, exit: &str, to: &str| json!({ "source": from, "sourceHandle": exit, "target": to });
+
+        let outcome = flow(json!([
+            edge("check", "2", "encode"),
+            edge("in", "1", "check")
+        ]));
+        let steps = &outcome.recipe().unwrap().steps;
+        assert!(matches!(
+            &steps[0],
+            ConversionStep::FilterCondition {
+                condition: ConversionCondition::CodecMatch { negate: true, .. },
+                ..
+            }
+        ));
+        assert!(matches!(steps[1], ConversionStep::EncodeVideo { .. }));
+
+        for edges in [
+            json!([
+                edge("in", "1", "check"),
+                edge("check", "1", "encode"),
+                edge("check", "2", "encode")
+            ]),
+            json!([edge("in", "1", "check")]),
+            json!([edge("in", "1", "check"), edge("check", "err1", "encode")]),
+        ] {
+            assert!(flow(edges.clone()).is_held(), "{edges}");
+        }
+    }
+
+    #[test]
+    fn migz_transcode_keeps_its_own_checks() {
+        let migz = |inputs: Value| {
+            translate_flow_preset(&json!({ "flowPlugins": [
+                { "id": "m", "pluginName": "Tdarr_Plugin_MC93_Migz1FFMPEG_CPU", "inputsDB": inputs },
+            ]}))
+        };
+        let outcome = migz(json!({ "container": "mp4", "bitrate_cutoff": "6000" }));
+        let steps = &outcome.recipe().unwrap().steps;
+        let condition = |c: ConversionCondition, name: &str| ConversionStep::FilterCondition {
+            id: format!("m_{name}"),
+            condition: c,
+        };
+        assert_eq!(
+            steps[0],
+            condition(
+                ConversionCondition::CodecMatch {
+                    codecs: vec!["hevc".into(), "vp9".into()],
+                    negate: true,
+                },
+                "codec",
+            )
+        );
+        assert_eq!(
+            steps[1],
+            condition(
+                ConversionCondition::BitrateBounds {
+                    min_bps: Some(6_000_000),
+                    max_bps: None,
+                },
+                "bitrate",
+            )
+        );
+        assert!(matches!(
+            &steps[2],
+            ConversionStep::ContainerRemux { target_container, .. } if target_container == "mp4"
+        ));
+        assert!(matches!(steps[3], ConversionStep::EncodeVideo { .. }));
+        assert!(migz(json!({ "enable_10bit": true })).is_held());
+    }
+
+    #[test]
+    fn a_long_film_gets_time_to_be_checked() {
+        let secs = |d| decode_time_limit(d).as_secs();
+        assert_eq!((secs(None), secs(Some(60.0))), (300, 420));
+        assert_eq!(secs(Some(3.0 * 3600.0)), 6 * 3600 + 300);
+        assert_eq!(secs(Some(1e12)), 12 * 3600);
+    }
+
+    #[test]
     fn as89_progress_overwrites_out_time() {
         let mut progress = DecodeProgress::default();
         apply_progress_line(&mut progress, b"out_time_us=N/A").unwrap();
@@ -4716,7 +4991,7 @@ esac
             )
         };
 
-        // VAAPI emits -vf format=nv12,hwupload and -qp (never -crf).
+        // VAAPI uploads the encoded stream, in 10-bit too, and emits -qp (never -crf).
         let RecipePlanOutcome::Ready(vaapi_plan) = make_plan(
             HardwareEncodeDescriptor::Vaapi {
                 device: Some("/dev/dri/renderD128".into()),
@@ -4730,7 +5005,7 @@ esac
         assert!(vaapi_plan
             .command_args
             .windows(2)
-            .any(|w| w == ["-vf", "format=nv12,hwupload"]));
+            .any(|w| w == ["-filter:v:0", "format=nv12|p010,hwupload"]));
         assert!(vaapi_plan
             .command_args
             .windows(2)

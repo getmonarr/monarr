@@ -506,6 +506,19 @@ pub(crate) fn contains_delimited_token(haystack: &str, needle: &str) -> bool {
     false
 }
 
+/// Look for a tracker flag in an announce whose release title is already cut out: "FLUX" or
+/// "Free.Guy" is part of a name, not a freeleech flag. URLs can repeat the title as a slug.
+fn has_freeleech_token(announce_without_title: &str, tokens: &[String]) -> bool {
+    static URL_RE: OnceLock<Regex> = OnceLock::new();
+    let url_re = URL_RE.get_or_init(|| Regex::new(r"https?://\S+").unwrap());
+    let low = url_re
+        .replace_all(announce_without_title, " ")
+        .to_ascii_lowercase();
+    tokens
+        .iter()
+        .any(|t| contains_delimited_token(&low, &t.to_ascii_lowercase()))
+}
+
 fn contains_structured_flag(low: &str, token: &str) -> bool {
     let bytes = low.as_bytes();
     let nlen = token.len();
@@ -1339,12 +1352,10 @@ impl MultiLineAssembler {
                     }
                     .to_uri();
                     let is_fl = def.def.safety_profile == TrackerSafetyProfile::BtnStrict
-                        || def.def.freeleech_tokens.iter().any(|t| {
-                            finished
-                                .lines
-                                .iter()
-                                .any(|l| l.to_ascii_lowercase().contains(&t.to_ascii_lowercase()))
-                        });
+                        || has_freeleech_token(
+                            &finished.lines.join(" | ").replacen(&title, " ", 1),
+                            &def.def.freeleech_tokens,
+                        );
                     out.push(ParsedAnnounce {
                         announce: IrcAnnounce {
                             tracker: finished.tracker_label,
@@ -1781,24 +1792,25 @@ pub fn parse_with_compiled_definition(
             .filter(|sz| *sz > 0)
             .unwrap_or_else(|| parse_size_to_bytes(clean));
 
-        let clean_low = clean.to_ascii_lowercase();
+        let mut without_title = clean.to_string();
+        if let Some(m) = caps.name("title") {
+            without_title.replace_range(m.range(), " ");
+        }
         let is_freeleech = pat.freeleech_default
             || caps
                 .name("fl")
                 .is_some_and(|m| !m.as_str().trim().is_empty())
-            || def
-                .def
-                .freeleech_tokens
-                .iter()
-                .any(|tok| clean_low.contains(&tok.to_ascii_lowercase()));
+            || has_freeleech_token(&without_title, &def.def.freeleech_tokens);
         if is_freeleech && meta.freeleech_percent.is_none() {
             meta.freeleech_percent = Some(100);
         }
+        // Scene tags such as INTERNAL are part of the title, so it stays in here.
+        let clean_low = clean.to_ascii_lowercase();
         if def
             .def
             .fasttorrent_tokens
             .iter()
-            .any(|tok| clean_low.contains(&tok.to_ascii_lowercase()))
+            .any(|tok| contains_delimited_token(&clean_low, &tok.to_ascii_lowercase()))
         {
             meta.fasttorrent = true;
         }

@@ -1,6 +1,7 @@
 use crate::definitions::strip_irc_formatting;
+use crate::filters::{compile_filters, AutobrrFilterConfig};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use monarr_core::config::IrcNetworkConfig;
+use monarr_core::config::{IrcNetworkConfig, RacerFilterConfig};
 use monarr_core::vault::mask_secret_hint;
 use monarr_core::{MonarrError, Result, SecretString, SecretVault};
 use monarr_db::rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -8,7 +9,7 @@ use monarr_db::{Database, RacerFilterRow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -715,6 +716,63 @@ impl RacerStore {
             .await
     }
 
+    /// One-time TOML -> DB bootstrap: imports TOML filters only when `racer_filters` is empty.
+    /// The store replaces the TOML list at boot, so without this they would be lost, and an
+    /// empty list matches everything.
+    pub async fn migrate_toml_filters_if_empty(
+        &self,
+        toml_filters: &[RacerFilterConfig],
+    ) -> Result<usize> {
+        if toml_filters.is_empty() {
+            return Ok(0);
+        }
+        let filters: Vec<AutobrrFilterConfig> =
+            toml_filters.iter().map(AutobrrFilterConfig::from).collect();
+        let toml_count = filters.len();
+        self.db
+            .with_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let existing_count: i64 = tx
+                    .query_row("SELECT COUNT(1) FROM racer_filters", [], |row| row.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                if existing_count > 0 {
+                    return Ok(0);
+                }
+                compile_filters(&filters)?;
+                let mut ids = HashSet::new();
+                for mut filter in filters {
+                    // Keep the name as the ID, which rate limits and history already use.
+                    let id = filter
+                        .id
+                        .take()
+                        .filter(|id| !id.trim().is_empty() && ids.insert(id.clone()))
+                        .unwrap_or_else(generate_announce_id);
+                    filter.id = Some(id.clone());
+                    let json = serde_json::to_string(&filter)
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    tx.execute(
+                        "INSERT INTO racer_filters (id, name, enabled, priority, filter_json, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            id,
+                            filter.name,
+                            i64::from(filter.enabled),
+                            i64::from(filter.priority),
+                            json,
+                            Utc::now().to_rfc3339(),
+                        ],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                }
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(toml_count)
+            })
+            .await
+    }
+
     // ---- racer_filters CRUD (delegates to Database + ascending priority helper) ----
 
     pub async fn list_filters(&self) -> Result<Vec<RacerFilterWithActions>> {
@@ -757,8 +815,8 @@ impl RacerStore {
                             name: row.get(1)?,
                             enabled: row.get::<_, i64>(2)? != 0,
                             priority: i32::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
-                            filter_json: serde_json::from_str(&fj_s)
-                                .unwrap_or_else(|_| serde_json::json!({})),
+                            // `{}` would be a filter that matches everything.
+                            filter_json: serde_json::from_str(&fj_s).unwrap_or(Value::String(fj_s)),
                             updated_at: DateTime::parse_from_rfc3339(&u_s)
                                 .map(|d| d.with_timezone(&Utc))
                                 .unwrap_or_else(|_| Utc::now()),

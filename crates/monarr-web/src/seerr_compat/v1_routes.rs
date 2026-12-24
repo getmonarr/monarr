@@ -575,8 +575,15 @@ pub(super) async fn seerr_user_detail(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    if let Err(resp) =
-        super::v1_extended::resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false)
+    if let Err(resp) = super::v1_extended::resolve_user_scope_actor(
+        &st,
+        eff_cfg,
+        principal,
+        &headers,
+        &target,
+        super::v1_extended::UserScope::Read,
+    )
+    .await
     {
         return resp;
     }
@@ -614,9 +621,23 @@ pub(super) async fn seerr_user_update(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    if let Err(resp) =
-        super::v1_extended::resolve_user_scope_actor(eff_cfg, principal, &headers, &target, true)
+    let actor = match super::v1_extended::resolve_user_scope_actor(
+        &st,
+        eff_cfg,
+        principal,
+        &headers,
+        &target,
+        super::v1_extended::UserScope::Manage,
+    )
+    .await
     {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = actor.check_grants(&body) {
+        return resp;
+    }
+    if let Err(resp) = crate::auth::refuse_own_password_without_current(principal, &target, &body) {
         return resp;
     }
     match st.control.seerr_update_user(&target, body).await {
@@ -645,8 +666,15 @@ pub(super) async fn seerr_user_delete(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    if let Err(resp) =
-        super::v1_extended::resolve_user_scope_actor(eff_cfg, principal, &headers, &target, true)
+    if let Err(resp) = super::v1_extended::resolve_user_scope_actor(
+        &st,
+        eff_cfg,
+        principal,
+        &headers,
+        &target,
+        super::v1_extended::UserScope::Manage,
+    )
+    .await
     {
         return resp;
     }
@@ -677,8 +705,15 @@ pub(super) async fn seerr_user_requests(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    if let Err(resp) =
-        super::v1_extended::resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false)
+    if let Err(resp) = super::v1_extended::resolve_user_scope_actor(
+        &st,
+        eff_cfg,
+        principal,
+        &headers,
+        &target,
+        super::v1_extended::UserScope::Read,
+    )
+    .await
     {
         return resp;
     }
@@ -741,8 +776,15 @@ pub(super) async fn seerr_user_quota(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    if let Err(resp) =
-        super::v1_extended::resolve_user_scope_actor(eff_cfg, principal, &headers, &target, false)
+    if let Err(resp) = super::v1_extended::resolve_user_scope_actor(
+        &st,
+        eff_cfg,
+        principal,
+        &headers,
+        &target,
+        super::v1_extended::UserScope::Read,
+    )
+    .await
     {
         return resp;
     }

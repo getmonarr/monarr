@@ -163,7 +163,10 @@ impl Database {
     }
 
     pub async fn prune_globe_hourly(&self, retain_days: u32) -> Result<usize> {
-        let cutoff = bucket_hour_str(Utc::now() - Duration::days(retain_days.max(1) as i64));
+        let cutoff = bucket_hour_str(monarr_core::utc_days_ago(
+            Utc::now(),
+            u64::from(retain_days.max(1)),
+        ));
         self.with_conn(move |conn| {
             let deleted = conn
                 .execute(

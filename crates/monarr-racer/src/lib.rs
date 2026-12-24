@@ -100,6 +100,11 @@ pub struct RacerEngine {
     listen_only: Arc<AtomicBool>,
     filters: Arc<std::sync::RwLock<Vec<RacerFilterConfig>>>,
     compiled_filters: Arc<std::sync::RwLock<Vec<CompiledFilter>>>,
+    /// Why no filter list is usable. While set, nothing matches: an empty list means catalog
+    /// mode, so a list that failed to load must never look empty.
+    filter_error: Arc<std::sync::RwLock<Option<String>>>,
+    /// Set while TOML filters could not be saved, so an empty store is not taken as catalog mode.
+    toml_filters_unsaved: Arc<AtomicBool>,
     actions_by_filter: Arc<std::sync::RwLock<HashMap<String, Vec<RacerActionRow>>>>,
     secret_cache: Arc<AnnounceSecretCache>,
     store: Arc<std::sync::RwLock<Option<Arc<RacerStore>>>>,
@@ -150,13 +155,21 @@ impl RacerEngine {
         let init_filters = cfg.filters.clone();
         let autobrr_filters: Vec<AutobrrFilterConfig> =
             init_filters.iter().map(AutobrrFilterConfig::from).collect();
-        let compiled = compile_filters(&autobrr_filters).unwrap_or_default();
+        let (compiled, filter_error) = match compile_filters(&autobrr_filters) {
+            Ok(compiled) => (compiled, None),
+            Err(e) => {
+                error!(error = %e, "racer filters are unusable; matching nothing");
+                (Vec::new(), Some(e.to_string()))
+            }
+        };
         let listen_only = Arc::new(AtomicBool::new(cfg.listen_only));
         Self {
             cfg,
             listen_only,
             filters: Arc::new(std::sync::RwLock::new(init_filters)),
             compiled_filters: Arc::new(std::sync::RwLock::new(compiled)),
+            filter_error: Arc::new(std::sync::RwLock::new(filter_error)),
+            toml_filters_unsaved: Arc::new(AtomicBool::new(false)),
             actions_by_filter: Arc::new(std::sync::RwLock::new(HashMap::new())),
             secret_cache: Arc::new(AnnounceSecretCache::new()),
             store: Arc::new(std::sync::RwLock::new(None)),
@@ -311,24 +324,41 @@ impl RacerEngine {
     }
 
     pub fn set_filters(&self, filters: Vec<RacerFilterConfig>) {
-        let autobrr: Vec<AutobrrFilterConfig> =
-            filters.iter().map(AutobrrFilterConfig::from).collect();
-        if let Ok(compiled) = compile_filters(&autobrr) {
-            if let Ok(mut guard) = self.compiled_filters.write() {
-                *guard = compiled;
-            }
-        }
-        if let Ok(mut guard) = self.filters.write() {
-            *guard = filters;
-        }
+        // A list that does not compile is reported by `hold_filters`.
+        let _ = self.set_autobrr_filters(filters.iter().map(AutobrrFilterConfig::from).collect());
     }
 
     pub fn set_autobrr_filters(&self, filters: Vec<AutobrrFilterConfig>) -> Result<()> {
-        let compiled = compile_filters(&filters)?;
-        if let Ok(mut guard) = self.compiled_filters.write() {
-            *guard = compiled;
-        }
+        let compiled = compile_filters(&filters).inspect_err(|e| self.hold_filters(e))?;
+        *self
+            .compiled_filters
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = compiled;
+        *self.filters.write().unwrap_or_else(|e| e.into_inner()) = filters
+            .iter()
+            .filter_map(|f| serde_json::from_value(serde_json::to_value(f).ok()?).ok())
+            .collect();
+        *self.filter_error.write().unwrap_or_else(|e| e.into_inner()) = None;
         Ok(())
+    }
+
+    /// Match nothing until a filter list loads again.
+    fn hold_filters(&self, reason: &MonarrError) {
+        error!(error = %reason, "racer filters are unusable; matching nothing");
+        *self.filter_error.write().unwrap_or_else(|e| e.into_inner()) = Some(reason.to_string());
+    }
+
+    /// Keep the engine held while its TOML filters are missing from an otherwise empty store.
+    pub fn hold_unsaved_toml_filters(&self, reason: &MonarrError) {
+        self.toml_filters_unsaved.store(true, Ordering::SeqCst);
+        self.hold_filters(reason);
+    }
+
+    pub fn filter_error(&self) -> Option<String> {
+        self.filter_error
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn set_filter_actions(&self, actions: HashMap<String, Vec<RacerActionRow>>) {
@@ -344,31 +374,56 @@ impl RacerEngine {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| MonarrError::Config("RacerStore not attached".into()))?;
-        let lo = store.get_listen_only(self.cfg.listen_only).await?;
-        self.set_listen_only(lo);
+        let (listen_only, filters, actions) = self
+            .load_from_store(&store)
+            .await
+            .inspect_err(|e| self.hold_filters(e))?;
+        self.set_listen_only(listen_only);
+        self.set_filter_actions(actions);
+        self.set_autobrr_filters(filters)?;
 
+        self.restore_dedup_history().await?;
+        Ok(())
+    }
+
+    #[allow(clippy::type_complexity)]
+    async fn load_from_store(
+        &self,
+        store: &RacerStore,
+    ) -> Result<(
+        bool,
+        Vec<AutobrrFilterConfig>,
+        HashMap<String, Vec<RacerActionRow>>,
+    )> {
+        let listen_only = store.get_listen_only(self.cfg.listen_only).await?;
         let rows = store.list_filters().await?;
-        let mut autobrr = Vec::with_capacity(rows.len());
+        if rows.is_empty() && self.toml_filters_unsaved.load(Ordering::SeqCst) {
+            return Err(MonarrError::Config(
+                "the configured TOML filters could not be imported".into(),
+            ));
+        }
+        let mut filters = Vec::with_capacity(rows.len());
         for row in rows {
+            // An array would deserialize as a filter without any criteria.
+            if !row.filter_json.is_object() {
+                return Err(MonarrError::Parse(format!(
+                    "invalid filter {}: stored settings are not an object",
+                    row.id
+                )));
+            }
             let mut cfg: AutobrrFilterConfig = serde_json::from_value(row.filter_json)
                 .map_err(|e| MonarrError::Parse(format!("invalid filter {}: {e}", row.id)))?;
             cfg.id = Some(row.id);
             cfg.name = row.name;
             cfg.enabled = row.enabled;
             cfg.priority = row.priority;
-            autobrr.push(cfg);
+            filters.push(cfg);
         }
-        self.set_autobrr_filters(autobrr)?;
-
-        let all_actions = store.list_actions(None).await?;
-        let mut grouped: HashMap<String, Vec<RacerActionRow>> = HashMap::new();
-        for act in all_actions {
-            grouped.entry(act.filter_id.clone()).or_default().push(act);
+        let mut actions: HashMap<String, Vec<RacerActionRow>> = HashMap::new();
+        for act in store.list_actions(None).await? {
+            actions.entry(act.filter_id.clone()).or_default().push(act);
         }
-        self.set_filter_actions(grouped);
-
-        self.restore_dedup_history().await?;
-        Ok(())
+        Ok((listen_only, filters, actions))
     }
 
     /// Restore bounded duplicate-detection history from stored accepted matched
@@ -465,6 +520,16 @@ impl RacerEngine {
     }
 
     pub fn test_filters(&self, announce: &IrcAnnounce) -> FilterTestResult {
+        if let Some(reason) = self.filter_error() {
+            return FilterTestResult {
+                matched: None,
+                rejections: vec![FilterRejection {
+                    filter_id: String::new(),
+                    filter_name: "filters".into(),
+                    reason,
+                }],
+            };
+        }
         let guard = self
             .compiled_filters
             .read()
@@ -828,6 +893,7 @@ impl RacerEngine {
             "recent_announces": recent,
             "channel_transcripts": channel_transcripts,
             "filter_count": filter_count,
+            "filter_error": self.filter_error(),
             "definitions_count": shared_definitions().len(),
             "staged_secrets_count": self.secret_cache.len(),
         })
@@ -1140,6 +1206,18 @@ impl RacerEngine {
                 category_override: None,
                 at: Utc::now(),
             });
+            return None;
+        }
+
+        if let Some(reason) = self.filter_error() {
+            self.persist_announce_async(Self::build_announce_row(
+                &announce_id,
+                origin,
+                &announce,
+                None,
+                "rejected",
+                Some(format!("filters failed to load: {reason}")),
+            ));
             return None;
         }
 
@@ -1922,6 +2000,138 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ab.download_url, "irc://animebytes/torrent/778899");
+    }
+
+    #[test]
+    fn a_release_name_is_not_a_freeleech_flag() {
+        let is_freeleech = |preset: &str, line: &str| {
+            let net = IrcNetworkConfig {
+                name: preset.into(),
+                tracker_preset: Some(preset.into()),
+                ..Default::default()
+            };
+            parse_announce_for_network(&net, line).unwrap().is_freeleech
+        };
+        let tl = "New Torrent Announcement: <Movies/HD> Name:'Dune.2021.1080p.WEB-FLUX' uploaded by 'Anon' FLAG- https://www.torrentleech.org/torrent/5123456 - Size: 12.5 GB";
+        assert!(!is_freeleech("torrentleech", &tl.replace("FLAG", "")));
+        assert!(is_freeleech(
+            "torrentleech",
+            &tl.replace("FLAG", "freeleech ")
+        ));
+        assert!(!is_freeleech("red", "TORRENT: Artist - Album [2024] [Album] - FLAC / Lossless / WEB - https://redacted.sh/torrents.php?id=100&torrentid=202020 - 350 MiB"));
+        assert!(!is_freeleech("hdt", "[Movie/Blu-ray] Free.Guy.2021.1080p.BluRay.x264-GRP [14.2 GiB] https://hd-torrents.org/details.php?id=998877"));
+        assert!(!is_freeleech("bhd", "[Movies] - Promo.Night.2021.1080p-GRP - 14.2 GiB - https://beyond-hd.me/torrents/promo-night-2021.998877"));
+    }
+
+    #[test]
+    fn a_filter_list_that_fails_to_load_matches_nothing() {
+        let bad = RacerFilterConfig {
+            title_regex: Some("(".into()),
+            ..serde_json::from_value(serde_json::json!({ "name": "bad" })).unwrap()
+        };
+        let announce = IrcAnnounce {
+            tracker: "hdt".into(),
+            title: "Any.Release.1080p-GRP".into(),
+            download_url: "irc://hdt/torrent/1".into(),
+            size_bytes: 1024,
+            is_freeleech: false,
+            metadata: None,
+        };
+        let engine = RacerEngine::new(
+            RacerConfig {
+                listen_only: false,
+                filters: vec![bad.clone()],
+                ..Default::default()
+            },
+            EventBus::default(),
+        );
+        assert!(engine.process_announce(announce.clone()).is_none());
+        assert!(engine.status_snapshot()["filter_error"].is_string());
+        assert!(!engine.test_filters(&announce).rejections.is_empty());
+
+        // An empty list is still catalog mode, a list of disabled filters is not.
+        engine.set_filters(Vec::new());
+        assert!(engine.filter_error().is_none());
+        assert!(engine.process_announce(announce.clone()).is_some());
+        engine.set_filters(vec![RacerFilterConfig {
+            enabled: false,
+            title_regex: None,
+            ..bad.clone()
+        }]);
+        assert!(engine.process_announce(announce.clone()).is_none());
+
+        engine.set_filters(vec![bad]);
+        assert!(engine.process_announce(announce).is_none());
+    }
+
+    #[tokio::test]
+    async fn stored_filters_are_imported_once_and_fail_closed_when_corrupt() {
+        let db = Database::open_in_memory().unwrap();
+        let store = Arc::new(RacerStore::new(Arc::new(db.clone())));
+        let toml: Vec<RacerFilterConfig> = serde_json::from_value(serde_json::json!([
+            { "name": "wanted", "title_regex": "Wanted" }
+        ]))
+        .unwrap();
+        assert_eq!(store.migrate_toml_filters_if_empty(&toml).await.unwrap(), 1);
+        assert_eq!(store.migrate_toml_filters_if_empty(&toml).await.unwrap(), 0);
+
+        let engine = RacerEngine::new(
+            RacerConfig {
+                listen_only: false,
+                ..Default::default()
+            },
+            EventBus::default(),
+        );
+        engine.attach_store(Arc::clone(&store));
+        engine.reload_from_store().await.unwrap();
+        let announce = |title: &str| IrcAnnounce {
+            tracker: "hdt".into(),
+            title: title.into(),
+            download_url: format!("irc://hdt/torrent/{title}"),
+            size_bytes: 1024,
+            is_freeleech: false,
+            metadata: None,
+        };
+        assert!(engine.process_announce(announce("Other.One-GRP")).is_none());
+        assert!(engine
+            .process_announce(announce("Wanted.One-GRP"))
+            .is_some());
+
+        for corrupt in ["not json", "[]"] {
+            db.with_conn(move |conn| {
+                conn.execute("UPDATE racer_filters SET filter_json = ?1", [corrupt])
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+            assert!(engine.reload_from_store().await.is_err());
+            assert!(engine.filter_error().is_some());
+            assert!(engine
+                .process_announce(announce("Wanted.Two-GRP"))
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn a_filter_request_with_an_unknown_field_is_refused() {
+        let parse = |v| AutobrrFilterConfig::from_request(&v);
+        let ok = parse(serde_json::json!({
+            "id": "f1", "name": "Outer", "enabled": false,
+            "filter": { "name": "Inner", "title_regex": "2160p" }
+        }))
+        .unwrap();
+        assert_eq!((ok.name.as_str(), ok.enabled), ("Outer", false));
+        assert_eq!(ok.title_regex.as_deref(), Some("2160p"));
+
+        for bad in [
+            serde_json::json!({ "name": "typo", "title_regexp": "2160p" }),
+            serde_json::json!({ "name": "typo", "filter": { "title_regexp": "2160p" } }),
+            serde_json::json!({ "name": "regex", "title_regex": "(" }),
+            serde_json::json!({ "name": "shape", "filter": [] }),
+            serde_json::json!({ "title_regex": "2160p" }),
+        ] {
+            assert!(parse(bad.clone()).is_err(), "{bad} must be refused");
+        }
     }
 
     #[test]

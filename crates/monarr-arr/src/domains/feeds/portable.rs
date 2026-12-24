@@ -1,6 +1,6 @@
 use super::{attr_value, FeedsDomain, RssFeedEngine, MAX_OPML_BODY_BYTES, MAX_OPML_OUTLINES};
 use chrono::Utc;
-use monarr_core::{MonarrError, Result};
+use monarr_core::{escape_xml, MonarrError, Result};
 use monarr_db::rusqlite::params;
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader;
@@ -147,21 +147,6 @@ pub(super) fn sanitize_portable_feed_url(raw: &str) -> Option<String> {
     }
 
     Some(parsed.to_string())
-}
-
-pub(super) fn escape_xml_attr(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
-        }
-    }
-    out
 }
 
 fn map_opml_type_to_feed_kind(raw_type: Option<&str>) -> String {
@@ -380,9 +365,9 @@ pub(super) async fn export_opml(engine: &RssFeedEngine) -> Result<Value> {
     );
     for (idx, (url, opml_type)) in portable.iter().enumerate() {
         let label = format!("Feed {}", idx + 1);
-        let esc_type = escape_xml_attr(opml_type);
-        let esc_label = escape_xml_attr(&label);
-        let esc_url = escape_xml_attr(url);
+        let esc_type = escape_xml(opml_type);
+        let esc_label = escape_xml(&label);
+        let esc_url = escape_xml(url);
         xml.push_str(&format!(
             "    <outline type=\"{esc_type}\" text=\"{esc_label}\" title=\"{esc_label}\" xmlUrl=\"{esc_url}\" />\n"
         ));

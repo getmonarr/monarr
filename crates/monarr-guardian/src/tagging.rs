@@ -445,7 +445,7 @@ fn automation_matcher_matches(
     }
     if let Some(ref prefix) = m.path_prefix {
         let pref = prefix.trim();
-        if !pref.is_empty() && !t.save_path.to_string_lossy().starts_with(pref) {
+        if !pref.is_empty() && !t.save_path.starts_with(pref) {
             return false;
         }
     }
@@ -1397,6 +1397,27 @@ mod tests {
             inactive_seeding_time_limit_mins: None,
             client_state: None,
             ..TransferInfo::default()
+        }
+    }
+
+    #[test]
+    fn a_path_prefix_matches_whole_folder_names() {
+        let matcher = crate::store::AutomationMatcher {
+            path_prefix: Some("/data/tv/".into()),
+            ..Default::default()
+        };
+        let mut t = sample_transfer(None, 1, Utc::now());
+        for (path, matches) in [
+            ("/data/tv", true),
+            ("/data/tv/Show", true),
+            ("/data/tv-private", false),
+            ("/data", false),
+        ] {
+            t.save_path = path.into();
+            assert_eq!(
+                automation_matcher_matches(&t, &matcher, Utc::now()),
+                matches
+            );
         }
     }
 

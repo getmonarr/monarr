@@ -676,7 +676,7 @@ impl RequestsEngine {
             };
             Some(QuotaRule {
                 kind: Some(input.kind),
-                since: Utc::now() - ChronoDuration::days(i64::from(days)),
+                since: monarr_core::utc_days_ago(Utc::now(), u64::from(days)),
                 limit: limit as usize,
                 exhausted: Box::new(move |used| {
                     format!("{category} request quota reached ({used}/{limit} in {days} days)")
@@ -957,8 +957,8 @@ impl RequestsEngine {
         let (movie_limit, tv_limit) = self.effective_quota_limits(user);
         let movie_days = user.movie_quota_days.max(1);
         let tv_days = user.tv_quota_days.max(1);
-        let movie_since = Utc::now() - ChronoDuration::days(i64::from(movie_days));
-        let tv_since = Utc::now() - ChronoDuration::days(i64::from(tv_days));
+        let movie_since = monarr_core::utc_days_ago(Utc::now(), u64::from(movie_days));
+        let tv_since = monarr_core::utc_days_ago(Utc::now(), u64::from(tv_days));
 
         let movie_used =
             count_user_requests_for_kind_since(&self.db, &user.id, MediaKind::Movie, movie_since)

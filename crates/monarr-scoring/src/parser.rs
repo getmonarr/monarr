@@ -102,6 +102,23 @@ impl ParsedEpisodeInfo {
             .or_else(|| re_nxnn_multi().find(&self.release_title))?;
         self.release_title.get(token.end()..)
     }
+
+    /// The N in `S01E05.Part.N`. Only the catalog can tell whether this is the
+    /// story title or a fragment of the episode. Lettered halves (`E05a`) have none.
+    pub fn split_part_number(&self) -> Option<u32> {
+        if !self.is_split_episode
+            || self.episode_numbers.len() != 1
+            || re_se_single()
+                .captures(&self.release_title)
+                .is_some_and(|c| c.get(3).is_some())
+        {
+            return None;
+        }
+        re_split_ep_part()
+            .captures(&self.release_title)
+            .and_then(|c| c.get(3))
+            .and_then(|m| m.as_str().parse().ok())
+    }
 }
 
 /// Radarr-faithful parsed movie information mirroring `ParsedMovieInfo`.
@@ -161,10 +178,28 @@ fn re_se_single() -> &'static Regex {
     })
 }
 
+/// `S2 - 05`, `Season 2 - 05`, `2nd Season - 05` and a trailing range such as `S2 - 01-12`. The episode
+/// needs two digits, so `Season 1 - 3` stays a season range, as do tight `S01-03`,
+/// `Seasons 1 - 3` and two-digit `Season 01 - 03`.
+fn re_season_dash_episode() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[\s._\-\[\(])(?:S(\d{1,2})|Season[\s._]*([1-9])|(\d{1,2})(?:st|nd|rd|th)[\s._]+Season)[\s._]+-[\s._]+(\d{2,3})(\.\d)?(?:v\d)?(?:[\s._]*[-~][\s._]*(\d{2,3})(?:v\d)?)?(?:$|[\s._\-\]\)\(\[])").unwrap()
+    })
+}
+
+/// `Season 3 Episode 5`, `S03 Ep 05`. A plural `Episodes 1-10` does not match.
+fn re_season_word_episode() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[\s._\-\[\(])(?:S|Season[\s._-]*)(\d{1,2})[\s._,-]*(?:Episode|Ep|E)[\s._-]*(\d{1,3})(?:-(\d{1,3}))?(?:$|[\s._,\-\]\)\(\[])").unwrap()
+    })
+}
+
 fn re_split_ep_part() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)[\s._-]S(\d{1,2})E(\d{1,3})[\s._-]*(?:Part|Pt)[\s._-]*([1-4])\b").unwrap()
+        Regex::new(r"(?i)(?:^|[\s._\-\[\(])(?:S|Season[\s._-]*)(\d{1,2})[\s._,-]*(?:Episode|Ep|E|-)[\s._-]*(\d{1,3})[\s._-]*(?:Part|Pt)[\s._-]*([1-4])\b").unwrap()
     })
 }
 
@@ -243,7 +278,8 @@ fn re_proper() -> &'static Regex {
 
 fn re_real() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)(?:^|[\s._\-\[\(])real(?:$|[\s._\-\]\)\[])").unwrap())
+    // Case-sensitive like upstream: "Real" is an ordinary title word.
+    RE.get_or_init(|| Regex::new(r"(?:^|[\s._\-\[\(])REAL(?:$|[\s._\-\]\)\[])").unwrap())
 }
 
 fn re_hardcoded_subs() -> &'static Regex {
@@ -392,7 +428,7 @@ pub fn parse_quality(raw_title: &str, is_movie: bool) -> QualityModel {
     };
 
     // Resolution detection (strict token boundaries).
-    let res = if has_any_token(&lower, &["2160p", "4k", "uhd", "3840x2160"]) {
+    let res = if has_any_token(&lower, &["2160p", "3840x2160"]) {
         2160
     } else if has_any_token(&lower, &["1080p", "1080i", "1920x1080", "fhd"]) {
         1080
@@ -402,6 +438,9 @@ pub fn parse_quality(raw_title: &str, is_movie: bool) -> QualityModel {
         576
     } else if has_any_token(&lower, &["480p", "480i", "848x480", "640x480"]) {
         480
+    // "UHD" and "4K" can describe the disc or master, so a pixel count wins.
+    } else if has_any_token(&lower, &["4k", "uhd"]) {
+        2160
     } else {
         0
     };
@@ -424,19 +463,25 @@ pub fn parse_quality(raw_title: &str, is_movie: bool) -> QualityModel {
             "complete bluray",
         ],
     );
+    // Tags that are also ordinary words or initials (IT, iP, PLAY, STAN, CR, SHO) prove
+    // nothing alone. Beside a web token, that token already decides.
     let is_webdl = has_any_token(
         &lower,
         &[
             "web-dl", "webdl", "web.dl", "web", "amzn", "nf", "dsnp", "atvp", "atv", "hmax",
-            "pcok", "pmtp", "stan", "cr", "hulu", "ip", "it", "play", "sho", "stz", "shdr", "dscp",
-            "epix", "skst", "roko", "roku", "tubi", "funi", "hidi", "brav",
+            "pcok", "pmtp", "hulu", "stz", "shdr", "dscp", "epix", "skst", "roko", "roku", "tubi",
+            "funi", "hidi", "brav",
         ],
     ) && !has_any_token(&lower, &["webrip", "web-rip", "web.rip"]);
     let is_webrip = has_any_token(&lower, &["webrip", "web-rip", "web.rip"]);
-    let is_rawhd = has_any_token(&lower, &["rawhd", "raw-hd", "mpeg2", "ts"])
+    let is_hdtv = has_any_token(&lower, &["hdtv", "hd-tv", "ahdtv"]);
+    // The container extension is already gone. In a movie name a bare TS means
+    // telesync unless the title also describes a broadcast.
+    let is_broadcast_ts =
+        has_token_str(&lower, "ts") && (!is_movie || is_hdtv || has_token_str(&lower, "1080i"));
+    let is_rawhd = (is_broadcast_ts || has_any_token(&lower, &["rawhd", "raw-hd", "mpeg2"]))
         && res >= 1080
         && !has_any_token(&lower, &["hdts", "telesync"]);
-    let is_hdtv = has_any_token(&lower, &["hdtv", "hd-tv", "ahdtv"]);
     let is_sdtv = has_any_token(&lower, &["sdtv", "pdtv", "dsr", "tvrip", "dvb", "hdtvrip"]);
     let is_dvdr = has_any_token(&lower, &["dvdr", "dvd-r", "dvd5", "dvd9", "ntsc", "pal"]);
     let is_dvdscr = has_any_token(&lower, &["dvdscr", "dvd-scr", "screener", "scr"]);
@@ -751,6 +796,14 @@ pub fn canonical_title_matches(
     alt_titles.iter().any(|alt| matches_one(alt))
 }
 
+fn push_episode_range(episodes: &mut Vec<i32>, first: i32, last: Option<regex::Match<'_>>) {
+    let last = last
+        .and_then(|m| m.as_str().parse::<i32>().ok())
+        .filter(|&end| end > first && end - first <= 100)
+        .unwrap_or(first);
+    episodes.extend(first..=last);
+}
+
 /// Parse TV release title into full Sonarr `ParsedEpisodeInfo`.
 pub fn parse_episode_title(raw_title: &str) -> ParsedEpisodeInfo {
     let release_group = parse_release_group(raw_title);
@@ -770,7 +823,36 @@ pub fn parse_episode_title(raw_title: &str) -> ParsedEpisodeInfo {
     let mut season_part = 0i32;
     let mut title_cut = raw_title.len();
 
-    if let Some(cap) = re_multi_season().captures(raw_title) {
+    // A name that calls itself a pack keeps the season reading below.
+    let dash_episode = re_season_dash_episode().captures(raw_title).filter(|c| {
+        let rest = c.get(0).map_or("", |m| &raw_title[m.end()..]);
+        !["complete", "pack", "batch", "episodes", "eps"]
+            .iter()
+            .any(|word| has_token(rest, word))
+    });
+
+    if let Some(cap) = dash_episode {
+        if let Some(m) = cap.get(0) {
+            title_cut = title_cut.min(m.start());
+        }
+        if let Some(s) = cap
+            .get(1)
+            .or_else(|| cap.get(2))
+            .or_else(|| cap.get(3))
+            .and_then(|x| x.as_str().parse::<i32>().ok())
+        {
+            season_numbers.push(s);
+        }
+        if let Some(dec) = cap.get(5) {
+            // A recap such as 06.5 is neither episode 6 nor the season.
+            if let Ok(val) = format!("{}{}", &cap[4], dec.as_str()).parse::<f32>() {
+                special_absolute_episode_numbers.push(val);
+            }
+        } else if let Ok(first) = cap[4].parse::<i32>() {
+            push_episode_range(&mut episode_numbers, first, cap.get(6));
+            is_split_episode = re_split_ep_part().is_match(raw_title);
+        }
+    } else if let Some(cap) = re_multi_season().captures(raw_title) {
         if let Some(m) = cap.get(0) {
             title_cut = title_cut.min(m.start());
         }
@@ -852,6 +934,17 @@ pub fn parse_episode_title(raw_title: &str) -> ParsedEpisodeInfo {
             } else {
                 episode_numbers.push(e1);
             }
+        }
+    } else if let Some(cap) = re_season_word_episode().captures(raw_title) {
+        if let Some(m) = cap.get(0) {
+            title_cut = title_cut.min(m.start());
+        }
+        if let Ok(s) = cap[1].parse::<i32>() {
+            season_numbers.push(s);
+        }
+        if let Ok(first) = cap[2].parse::<i32>() {
+            push_episode_range(&mut episode_numbers, first, cap.get(3));
+            is_split_episode = re_split_ep_part().is_match(raw_title);
         }
     } else if let Some(cap) = re_daily_date().captures(raw_title) {
         if let Some(m) = cap.get(0) {
@@ -1119,6 +1212,143 @@ mod tests {
             let parsed = parse_episode_title(title);
             assert_eq!(parsed.episode_numbers, [episode], "{title}");
             assert_eq!(parsed.release_type, ReleaseType::SingleEpisode, "{title}");
+        }
+    }
+
+    #[test]
+    fn season_dash_and_worded_episodes_are_single_episodes() {
+        for (title, season, episode) in [
+            ("[SubsPlease] Show S2 - 05 (1080p) [A1B2C3D4].mkv", 2, 5),
+            ("[Group] Show S2 - 05v2 [1080p]", 2, 5),
+            ("Show S02 - 12 - Story Title.mkv", 2, 12),
+            ("[Group] Show Season 2 - 05 [1080p]", 2, 5),
+            ("[Group] Show 2nd Season - 05 [1080p]", 2, 5),
+            ("[Group] Show 3rd Season - 12v2 (1080p)", 3, 12),
+            ("Show Season 3 Episode 5 1080p WEB-DL", 3, 5),
+            ("Show.S03.Ep.05.1080p.WEB-DL", 3, 5),
+        ] {
+            let parsed = parse_episode_title(title);
+            assert_eq!(parsed.season_numbers, [season], "{title}");
+            assert_eq!(parsed.episode_numbers, [episode], "{title}");
+            assert!(!parsed.full_season, "{title}");
+            assert_eq!(parsed.release_type, ReleaseType::SingleEpisode, "{title}");
+            assert_eq!(parsed.series_title, "Show", "{title}");
+        }
+        let v2 = parse_episode_title("[Group] Show S2 - 05v2 [1080p]");
+        assert_eq!(v2.quality.revision.version, 2);
+
+        let range = parse_episode_title("[Group] Show S2 - 01-12 [1080p]");
+        assert_eq!(range.episode_numbers, (1..=12).collect::<Vec<_>>());
+        assert_eq!(range.release_type, ReleaseType::MultiEpisode);
+
+        let recap = parse_episode_title("[Group] Show S2 - 06.5 [1080p]");
+        assert!(recap.episode_numbers.is_empty() && !recap.full_season);
+        assert!(parse_episode_title("Show Season 3 Episode 5 Part 1 1080p").is_split_episode);
+    }
+
+    #[test]
+    fn season_ranges_and_packs_are_not_read_as_episodes() {
+        for (title, seasons) in [
+            ("Show.S01-S03.1080p.BluRay-GRP", vec![1, 2, 3]),
+            ("Show.S01-03.1080p.BluRay-GRP", vec![1, 2, 3]),
+            ("Show Seasons 1-3 1080p", vec![1, 2, 3]),
+            ("Show Seasons 1 - 10 1080p", (1..=10).collect()),
+            ("Show Season 1-3 1080p", vec![1, 2, 3]),
+            ("Show Season 1 - 3 1080p", vec![1, 2, 3]),
+            ("Show Season 01 - 03 1080p", vec![1, 2, 3]),
+            ("[Group] Show S2 - 01-12 [Batch]", vec![2]),
+            ("Show S01 - 1080p BluRay", vec![1]),
+            ("Show Season 3 Episodes 1-10 1080p", vec![3]),
+        ] {
+            let parsed = parse_episode_title(title);
+            assert_eq!(parsed.season_numbers, seasons, "{title}");
+            assert!(parsed.full_season, "{title}");
+            assert!(parsed.episode_numbers.is_empty(), "{title}");
+        }
+    }
+
+    #[test]
+    fn explicit_pixels_beat_uhd_and_4k_labels() {
+        for (title, quality) in [
+            (
+                "Movie.2019.1080p.UHD.BluRay.x264-GRP",
+                ArrQuality::Bluray1080p,
+            ),
+            (
+                "Movie.2019.4K.Remastered.1080p.BluRay-GRP",
+                ArrQuality::Bluray1080p,
+            ),
+            (
+                "Movie.2019.2160p.UHD.BluRay.x265-GRP",
+                ArrQuality::Bluray2160p,
+            ),
+            ("Movie.2019.UHD.BluRay.x265-GRP", ArrQuality::Bluray2160p),
+            ("Movie.2019.4K.WEB-DL-GRP", ArrQuality::Webdl2160p),
+        ] {
+            assert_eq!(parse_quality(title, true).quality, quality, "{title}");
+        }
+    }
+
+    #[test]
+    fn ordinary_words_are_not_web_service_tags() {
+        for title in [
+            "Show.S01E01.Let.It.Go.1080p.HDTV.x264-GRP",
+            "Show.S01E01.Foul.Play.1080p.HDTV.x264-GRP",
+            "Show.S01E01.Stan.1080p.HDTV.x264-GRP",
+        ] {
+            let parsed = parse_episode_title(title);
+            assert_eq!(parsed.quality.quality, ArrQuality::Hdtv1080p, "{title}");
+        }
+        for title in [
+            "Show.S01E01.1080p.STAN.WEB-DL.H.264-GRP",
+            "Show.S01E01.1080p.CR.WEB.H.264-GRP",
+            "Show.S01E01.1080p.AMZN.H.264-GRP",
+        ] {
+            let parsed = parse_episode_title(title);
+            assert_eq!(parsed.quality.quality, ArrQuality::Webdl1080p, "{title}");
+        }
+    }
+
+    #[test]
+    fn real_revision_is_case_sensitive() {
+        let word = parse_episode_title("Show.S01E01.The.Real.Deal.1080p.WEB-DL-GRP");
+        assert_eq!(word.quality.revision.real, 0);
+        let flag = parse_episode_title("Show.S01E01.REAL.PROPER.1080p.WEB-DL-GRP");
+        assert_eq!(flag.quality.revision.real, 1);
+    }
+
+    #[test]
+    fn bare_ts_is_telesync_for_movies_and_transport_stream_for_broadcasts() {
+        for (title, is_movie, quality) in [
+            ("Movie.2024.1080p.TS.x264-GRP", true, ArrQuality::Telesync),
+            (
+                "Movie.2024.1080p.BluRay.x264-GRP.ts",
+                true,
+                ArrQuality::Bluray1080p,
+            ),
+            (
+                "Movie.2024.1080i.HDTV.MPEG2.TS-GRP",
+                true,
+                ArrQuality::RawHd,
+            ),
+            ("Movie.2024.1080i.TS-GRP", true, ArrQuality::RawHd),
+            ("Show.S01E01.1080p.TS-GRP", false, ArrQuality::RawHd),
+        ] {
+            assert_eq!(parse_quality(title, is_movie).quality, quality, "{title}");
+        }
+    }
+
+    #[test]
+    fn split_part_number_needs_a_numbered_part_after_one_episode() {
+        for (title, split, part) in [
+            ("Show.S01E05.Part.1.1080p.WEB-DL", true, Some(1)),
+            ("Show.S01E05a.1080p.WEB-DL", true, None),
+            ("Show.S01E05.1080p.WEB-DL", false, None),
+            ("Show.S01E05.The.Heist.Part.1.1080p", false, None),
+        ] {
+            let parsed = parse_episode_title(title);
+            assert_eq!(parsed.is_split_episode, split, "{title}");
+            assert_eq!(parsed.split_part_number(), part, "{title}");
         }
     }
 

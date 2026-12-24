@@ -68,6 +68,48 @@ pub struct AutobrrFilterConfig {
     pub external_script: Option<String>,
 }
 
+impl AutobrrFilterConfig {
+    /// Read a filter from an API request: the bare filter, or `{id, name, enabled, priority, filter}`.
+    /// A dropped field would save a filter that matches more than the one sent, so refuse it.
+    pub fn from_request(req: &serde_json::Value) -> Result<Self> {
+        let invalid = |m: String| MonarrError::Parse(format!("invalid racer filter: {m}"));
+        let mut fields = req
+            .as_object()
+            .cloned()
+            .ok_or_else(|| invalid("expected an object".into()))?;
+        match fields.remove("filter") {
+            None => {}
+            Some(serde_json::Value::Object(mut filter)) => {
+                fields.retain(|_, v| !v.is_null());
+                filter.append(&mut fields);
+                fields = filter;
+            }
+            Some(_) => return Err(invalid("'filter' must be an object".into())),
+        }
+        let known = serde_json::to_value(Self::default()).map_err(|e| invalid(e.to_string()))?;
+        let unknown: Vec<&str> = fields
+            .keys()
+            .filter(|k| known.get(k.as_str()).is_none())
+            .map(String::as_str)
+            .collect();
+        if !unknown.is_empty() {
+            return Err(invalid(format!("unknown field(s) {}", unknown.join(", "))));
+        }
+        let mut cfg: Self = serde_json::from_value(serde_json::Value::Object(fields))
+            .map_err(|e| invalid(e.to_string()))?;
+        cfg.name = cfg.name.trim().to_string();
+        if cfg.name.is_empty() {
+            return Err(invalid("missing 'name'".into()));
+        }
+        cfg.id = cfg
+            .id
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
+        CompiledFilter::compile(cfg.clone())?;
+        Ok(cfg)
+    }
+}
+
 impl From<&RacerFilterConfig> for AutobrrFilterConfig {
     fn from(f: &RacerFilterConfig) -> Self {
         Self {

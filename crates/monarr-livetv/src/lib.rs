@@ -11,6 +11,8 @@ pub mod logos;
 pub mod playout;
 pub mod protocols;
 pub mod proxy;
+#[cfg(test)]
+mod source_tests;
 pub mod vod;
 
 use crate::curation::{apply_curation_rules, is_adult_group_name, preview_curation_rules, slugify};
@@ -23,14 +25,14 @@ use crate::ingest::{
 };
 use crate::logos::LogoService;
 use crate::protocols::auth::{generate_client_token, generate_xc_password};
-use crate::protocols::m3u_out::{escape_m3u_attr, escape_xml, sanitize_m3u_text, sanitize_m3u_url};
+use crate::protocols::m3u_out::{escape_m3u_attr, sanitize_m3u_text, sanitize_m3u_url};
 use crate::protocols::ssdp::run_ssdp_responder;
 use crate::proxy::{cleanup_orphan_hls_dirs, StreamHub};
 use async_trait::async_trait;
 use axum::Router;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use monarr_core::{
-    redact_url_secrets, ArrArchetype, ArrModuleMeta, EventBus, LifecycleCoordinator,
+    escape_xml, redact_url_secrets, ArrArchetype, ArrModuleMeta, EventBus, LifecycleCoordinator,
     LiveChannelSpec, LiveTvModuleConfig, MediaKind, Module, ModuleId, MonarrError, Result,
     SecretString, SecretVault, UiSurfaceSpec,
 };
@@ -71,6 +73,7 @@ pub struct LiveTvEngine {
     events: EventBus,
     hub: Arc<StreamHub>,
     dvr_tasks: Arc<dvr::DvrTaskLifecycle>,
+    xc_episodes: Arc<protocols::xtream_server::XcEpisodeIndex>,
     logos: LogoService,
     jellyfin_auth_token: Option<SecretString>,
     movie_root: PathBuf,
@@ -145,6 +148,7 @@ impl LiveTvEngine {
             events,
             hub,
             dvr_tasks,
+            xc_episodes: Arc::default(),
             logos,
             jellyfin_auth_token: None,
             movie_root,
@@ -229,6 +233,10 @@ impl LiveTvEngine {
 
     pub fn hub(&self) -> &Arc<StreamHub> {
         &self.hub
+    }
+
+    pub(crate) fn xc_episodes(&self) -> &protocols::xtream_server::XcEpisodeIndex {
+        &self.xc_episodes
     }
 
     pub(crate) fn dvr_tasks(&self) -> &dvr::DvrTaskLifecycle {
@@ -837,6 +845,12 @@ impl LiveTvEngine {
         };
 
         self.db.upsert_livetv_source(&row).await?;
+        if has_secret_update {
+            // An `xtream_epg` guide is fetched from this source's server with these credentials.
+            self.db
+                .clear_livetv_epg_validators_for_parent(&row.id)
+                .await?;
+        }
         Ok(json!({ "source": row }))
     }
 
@@ -1548,6 +1562,7 @@ impl LiveTvEngine {
         let mut vault_secret_key = existing.as_ref().and_then(|e| e.vault_secret_key.clone());
         let mut url_hint = opt_nonempty_str(req.get("url_hint"))
             .or_else(|| existing.as_ref().and_then(|e| e.url_hint.clone()));
+        let mut location_changed = false;
 
         if kind == "schedules_direct" {
             if let (Some(u), Some(p)) = (
@@ -1590,6 +1605,7 @@ impl LiveTvEngine {
                 .get("headers")
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
             if url_in.is_some() || file_in.is_some() || headers_in.is_some() {
+                location_changed = true;
                 let vk = epg_vault_key(&id);
                 let mut payload: EpgSecretPayload = if vault_secret_key.is_some() {
                     ingest::load_json_vault_secret(&self.db, &self.vault, &vk)
@@ -1621,7 +1637,7 @@ impl LiveTvEngine {
             }
         }
 
-        let row = LiveTvEpgSourceRow {
+        let mut row = LiveTvEpgSourceRow {
             id,
             name,
             kind,
@@ -1691,6 +1707,19 @@ impl LiveTvEngine {
                 .unwrap_or_else(|| now.clone()),
             updated_at: now,
         };
+        // The validators vouch for a guide fetched and filtered with the old settings.
+        if location_changed
+            || existing.as_ref().is_some_and(|e| {
+                e.kind != row.kind
+                    || e.source_id != row.source_id
+                    || e.ingest_matched_only != row.ingest_matched_only
+                    || e.retention_past_hours != row.retention_past_hours
+                    || e.retention_future_hours != row.retention_future_hours
+            })
+        {
+            row.etag = None;
+            row.last_modified = None;
+        }
         self.db.upsert_livetv_epg_source(&row).await?;
         Ok(json!({ "epg_source": row }))
     }
@@ -2667,6 +2696,9 @@ impl Module for LiveTvEngine {
                 }
                 _ = dvr_tick.tick() => {
                     self.run_dvr_tick(&cancel).await;
+                }
+                _ = self.dvr_tasks.capture_ended() => {
+                    self.launch_due_dvr_recordings_with_cancel(&cancel).await;
                 }
                 _ = vod_dl_tick.tick() => {
                     self.run_vod_download_tick(&cancel).await;

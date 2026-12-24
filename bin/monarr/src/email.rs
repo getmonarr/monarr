@@ -14,7 +14,7 @@ use reqwest::Url;
 use rustls::pki_types::{CertificateDer, ServerName};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -644,18 +644,51 @@ pub async fn lookup_irc_bridge_thread(
         .find(|t| t.thread_id.eq_ignore_ascii_case(thread_id)))
 }
 
-pub async fn load_seen_uids(db: &Database) -> Result<Vec<u64>> {
-    let Some(val) = db.get_kv(IRC_BRIDGE_SEEN_UIDS_KV_KEY).await? else {
-        return Ok(Vec::new());
-    };
-    Ok(serde_json::from_value(val).unwrap_or_default())
+/// The messages of one mailbox that are already dealt with. Keep it for the process lifetime:
+/// a relayed message the server could not mark as read must not be relayed again.
+#[derive(Debug, Default)]
+pub struct BridgeInbox {
+    loaded: bool,
+    /// Host, user and UIDVALIDITY. The same UID in another mailbox is another message.
+    mailbox: String,
+    handled: BTreeSet<u64>,
+    /// Failed in an earlier poll. Tried after new messages so they cannot hold up the queue.
+    deferred: BTreeSet<u64>,
 }
 
-pub async fn save_seen_uids(db: &Database, uids: &[u64]) -> Result<()> {
-    let start = uids.len().saturating_sub(500);
-    let val = serde_json::to_value(&uids[start..])
-        .map_err(|e| MonarrError::Parse(format!("failed to serialize seen_uids: {e}")))?;
-    db.set_kv(IRC_BRIDGE_SEEN_UIDS_KV_KEY, &val).await
+impl BridgeInbox {
+    async fn select(&mut self, db: &Database, mailbox: String) -> Result<()> {
+        if !self.loaded {
+            // Older versions stored a plain list without the mailbox.
+            let (saved_mailbox, uids) = match db.get_kv(IRC_BRIDGE_SEEN_UIDS_KV_KEY).await? {
+                Some(mut saved) if saved.is_object() => {
+                    let name = saved["mailbox"].as_str().unwrap_or_default().to_string();
+                    (name, saved["uids"].take())
+                }
+                Some(uids) => (mailbox.clone(), uids),
+                None => (mailbox.clone(), Value::Null),
+            };
+            self.mailbox = saved_mailbox;
+            self.handled = serde_json::from_value(uids).unwrap_or_default();
+            self.loaded = true;
+        }
+        if self.mailbox != mailbox {
+            self.mailbox = mailbox;
+            self.handled.clear();
+            self.deferred.clear();
+        }
+        Ok(())
+    }
+
+    async fn mark_handled(&mut self, db: &Database, uid: u64) {
+        self.handled.insert(uid);
+        self.deferred.remove(&uid);
+        let recent: Vec<u64> = self.handled.iter().rev().take(500).copied().collect();
+        let saved = json!({ "mailbox": self.mailbox, "uids": recent });
+        if let Err(err) = db.set_kv(IRC_BRIDGE_SEEN_UIDS_KV_KEY, &saved).await {
+            tracing::warn!(error = %err, uid, "could not save handled IRC bridge email");
+        }
+    }
 }
 
 fn secret_update(field: &mut Option<SecretString>, val: Option<&Value>) {
@@ -1037,7 +1070,7 @@ async fn call_muddlemail_mcp(
     if !status.is_success() {
         return Err(MonarrError::Network(format!(
             "MuddleMail MCP '{tool_name}' HTTP {status}: {}",
-            &text[..text.len().min(300)]
+            text.chars().take(300).collect::<String>()
         )));
     }
     parse_mcp_tool_response(&text)
@@ -1625,9 +1658,11 @@ async fn smtp_read_reply<R: AsyncRead + Unpin>(
                 "malformed SMTP reply: {clean}"
             )));
         }
-        let code: u16 = clean[..3]
-            .parse()
-            .map_err(|_| MonarrError::Network(format!("invalid SMTP reply code: {clean}")))?;
+        // Server text: byte 3 can fall inside a multi-byte character.
+        let code: u16 = clean
+            .get(..3)
+            .and_then(|code| code.parse().ok())
+            .ok_or_else(|| MonarrError::Network(format!("invalid SMTP reply code: {clean}")))?;
         let more = clean.as_bytes().get(3) == Some(&b'-');
         lines.push(clean);
         if !more {
@@ -2489,9 +2524,29 @@ async fn imap_read_fetch_body<R: AsyncRead + Unpin>(
     }
 }
 
-pub async fn fetch_unseen_imap_messages(
+/// What became of one inbound bridge email.
+#[derive(Debug)]
+pub enum BridgeReply {
+    /// Relayed, or nothing in it to relay.
+    Done,
+    /// Refused for good.
+    Refused(String),
+    /// Not relayed yet. The message stays unread and a later poll tries again.
+    Retry(String),
+}
+
+/// Hand every unread message to `relay` and mark it as read once that is final.
+/// Returns the last error `relay` reported.
+pub async fn relay_unseen_imap_messages<F, Fut>(
     cfg: &IrcEmailBridgeConfig,
-) -> Result<Vec<InboundBridgeEmail>> {
+    db: &Database,
+    inbox: &mut BridgeInbox,
+    relay: F,
+) -> Result<Option<String>>
+where
+    F: FnMut(InboundBridgeEmail) -> Fut,
+    Fut: std::future::Future<Output = BridgeReply>,
+{
     let host = cfg
         .imap_host
         .as_deref()
@@ -2514,17 +2569,66 @@ pub async fn fetch_unseen_imap_messages(
 
     if cfg.imap_tls {
         let tls_stream = connect_tls(host, tcp, pin).await?;
-        fetch_unseen_imap_stream(tls_stream, username, password).await
+        relay_unseen_imap_stream(tls_stream, host, username, password, db, inbox, relay).await
     } else {
-        fetch_unseen_imap_stream(tcp, username, password).await
+        relay_unseen_imap_stream(tcp, host, username, password, db, inbox, relay).await
     }
 }
 
-async fn fetch_unseen_imap_stream<S: AsyncRead + AsyncWrite + Unpin>(
+/// True when the server answered a command with NO or BAD, so the connection is still usable.
+fn imap_command_refused(err: &MonarrError) -> bool {
+    matches!(err, MonarrError::Network(msg) if msg.starts_with("IMAP command '"))
+}
+
+/// The number after `item` in an untagged FETCH line.
+fn imap_fetch_number(line: &str, item: &str) -> Option<u64> {
+    let mut words = line.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')'));
+    words.find(|word| word.eq_ignore_ascii_case(item))?;
+    words.next()?.parse().ok()
+}
+
+async fn imap_mark_seen<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut BufReader<R>,
+    writer: &mut W,
+    tag: &str,
+    uids: &[u64],
+) -> Result<()> {
+    let set = imap_uid_set(uids);
+    write_all_timeout(
+        writer,
+        format!("{tag} UID STORE {set} +FLAGS (\\Seen)\r\n").as_bytes(),
+    )
+    .await?;
+    match imap_wait_tagged(reader, tag).await {
+        Err(err) if imap_command_refused(&err) => {
+            tracing::warn!(error = %err, uids = %set, "could not mark IRC bridge emails as read");
+            Ok(())
+        }
+        other => other.map(|_| ()),
+    }
+}
+
+fn imap_uid_set(uids: &[u64]) -> String {
+    uids.iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+async fn relay_unseen_imap_stream<S, F, Fut>(
     stream: S,
+    host: &str,
     username: &str,
     password: &str,
-) -> Result<Vec<InboundBridgeEmail>> {
+    db: &Database,
+    inbox: &mut BridgeInbox,
+    mut relay: F,
+) -> Result<Option<String>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnMut(InboundBridgeEmail) -> Fut,
+    Fut: std::future::Future<Output = BridgeReply>,
+{
     reject_crlf("IMAP username", username)?;
     reject_crlf("IMAP password", password)?;
     let (rd, mut wr) = tokio::io::split(stream);
@@ -2546,47 +2650,112 @@ async fn fetch_unseen_imap_stream<S: AsyncRead + AsyncWrite + Unpin>(
     imap_wait_tagged(&mut reader, "a1").await?;
 
     write_all_timeout(&mut wr, b"a2 SELECT INBOX\r\n").await?;
-    imap_wait_tagged(&mut reader, "a2").await?;
+    let (_, select_lines) = imap_wait_tagged(&mut reader, "a2").await?;
+    let uid_validity = select_lines
+        .iter()
+        .find_map(|line| {
+            let upper = line.to_ascii_uppercase();
+            let (_, rest) = upper.split_once("[UIDVALIDITY ")?;
+            rest.split(']').next()?.trim().parse::<u64>().ok()
+        })
+        .unwrap_or(0);
+    inbox
+        .select(db, format!("{username}@{host}/{uid_validity}"))
+        .await?;
 
     write_all_timeout(&mut wr, b"a3 UID SEARCH UNSEEN\r\n").await?;
     let (_, search_lines) = imap_wait_tagged(&mut reader, "a3").await?;
-    let mut uids = Vec::new();
-    for line in search_lines {
-        if let Some(rest) = line.strip_prefix("* SEARCH") {
-            for tok in rest.split_whitespace() {
-                if let Ok(uid) = tok.parse::<u64>() {
-                    uids.push(uid);
+    let unseen: BTreeSet<u64> = search_lines
+        .iter()
+        .filter_map(|line| line.strip_prefix("* SEARCH"))
+        .flat_map(str::split_whitespace)
+        .filter_map(|tok| tok.parse().ok())
+        .filter(|uid| *uid != 0)
+        .collect();
+
+    // Handled earlier, but the server did not mark these as read.
+    let unmarked: Vec<u64> = unseen.intersection(&inbox.handled).copied().collect();
+    for chunk in unmarked.chunks(100) {
+        imap_mark_seen(&mut reader, &mut wr, "a4", chunk).await?;
+    }
+
+    let mut uids: Vec<u64> = unseen.difference(&inbox.handled).copied().collect();
+    uids.sort_by_key(|uid| (inbox.deferred.contains(uid), *uid));
+    uids.truncate(10);
+    if uids.is_empty() {
+        let _ = write_all_timeout(&mut wr, b"z9 LOGOUT\r\n").await;
+        return Ok(None);
+    }
+
+    write_all_timeout(
+        &mut wr,
+        format!("a5 UID FETCH {} (RFC822.SIZE)\r\n", imap_uid_set(&uids)).as_bytes(),
+    )
+    .await?;
+    let sizes: HashMap<u64, u64> = match imap_wait_tagged(&mut reader, "a5").await {
+        Ok((_, lines)) => lines
+            .iter()
+            .filter_map(|line| {
+                Some((
+                    imap_fetch_number(line, "UID")?,
+                    imap_fetch_number(line, "RFC822.SIZE")?,
+                ))
+            })
+            .collect(),
+        Err(err) if imap_command_refused(&err) => HashMap::new(),
+        Err(err) => return Err(err),
+    };
+
+    let mut last_error = None;
+    for (idx, uid) in uids.into_iter().enumerate() {
+        let size = sizes.get(&uid).copied().unwrap_or(0);
+        if size > MAX_IMAP_LITERAL_BYTES as u64 {
+            tracing::warn!(uid, size, "skipped oversized IRC bridge email");
+        } else {
+            let ftag = format!("f{idx}");
+            write_all_timeout(
+                &mut wr,
+                format!("{ftag} UID FETCH {uid} (BODY.PEEK[])\r\n").as_bytes(),
+            )
+            .await?;
+            let raw_bytes = match imap_read_fetch_body(&mut reader, &ftag).await {
+                Ok(raw_bytes) => raw_bytes,
+                Err(err) if imap_command_refused(&err) => {
+                    tracing::warn!(error = %err, uid, "could not fetch IRC bridge email");
+                    inbox.deferred.insert(uid);
+                    last_error = Some(err.to_string());
+                    continue;
+                }
+                // The rest of the oversized body is still on the wire, so the connection ends
+                // here. The next poll marks the message as read.
+                Err(err @ MonarrError::Parse(_)) => {
+                    tracing::warn!(error = %err, uid, "skipped oversized IRC bridge email");
+                    inbox.mark_handled(db, uid).await;
+                    return Err(err);
+                }
+                Err(err) => {
+                    inbox.deferred.insert(uid);
+                    return Err(err);
+                }
+            };
+            if !raw_bytes.is_empty() {
+                match relay(parse_raw_bridge_email(uid, &raw_bytes)).await {
+                    BridgeReply::Done => {}
+                    BridgeReply::Refused(err) => last_error = Some(err),
+                    BridgeReply::Retry(err) => {
+                        inbox.deferred.insert(uid);
+                        last_error = Some(err);
+                        continue;
+                    }
                 }
             }
         }
-    }
-    uids.truncate(10);
-
-    let mut out = Vec::with_capacity(uids.len());
-    for (idx, uid) in uids.iter().enumerate() {
-        let ftag = format!("f{idx}");
-        write_all_timeout(
-            &mut wr,
-            format!("{ftag} UID FETCH {uid} (BODY.PEEK[])\r\n").as_bytes(),
-        )
-        .await?;
-        let raw_bytes = imap_read_fetch_body(&mut reader, &ftag).await?;
-
-        let stag = format!("s{idx}");
-        write_all_timeout(
-            &mut wr,
-            format!("{stag} UID STORE {uid} +FLAGS (\\Seen)\r\n").as_bytes(),
-        )
-        .await?;
-        let _ = imap_wait_tagged(&mut reader, &stag).await;
-
-        if !raw_bytes.is_empty() {
-            out.push(parse_raw_bridge_email(*uid, &raw_bytes));
-        }
+        inbox.mark_handled(db, uid).await;
+        imap_mark_seen(&mut reader, &mut wr, &format!("s{idx}"), &[uid]).await?;
     }
 
     let _ = write_all_timeout(&mut wr, b"z9 LOGOUT\r\n").await;
-    Ok(out)
+    Ok(last_error)
 }
 
 fn split_headers_and_body_ordered(raw: &str) -> (Vec<(String, String)>, &str) {
@@ -2788,7 +2957,8 @@ pub fn parse_raw_bridge_email(uid: u64, raw_bytes: &[u8]) -> InboundBridgeEmail 
     let text_body = extract_text_from_mime(&raw, 0);
     InboundBridgeEmail {
         uid,
-        from: first("from"),
+        // The sender decides who may post, so two From headers count as none.
+        from: first("from").filter(|_| headers["from"].len() == 1),
         subject: first("subject").unwrap_or_default(),
         in_reply_to: first("in-reply-to"),
         references: first("references"),
@@ -2858,20 +3028,76 @@ pub fn is_automated_or_bounce_email(msg: &InboundBridgeEmail) -> Option<&'static
     None
 }
 
+/// The address of a `From` header that names exactly one, in lowercase. Display names and
+/// comments are never read as the address. Anything ambiguous is `None`, because the result
+/// decides who may post.
 pub fn extract_bare_email(from_header: &str) -> Option<String> {
-    let is_email_char =
-        |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-' | '@');
-    for tok in from_header
-        .split(|c: char| !is_email_char(c))
-        .filter(|t| !t.is_empty())
-    {
-        if let Some((local, domain)) = tok.split_once('@') {
-            if !local.is_empty() && domain.contains('.') && !domain.ends_with('.') {
-                return Some(tok.to_ascii_lowercase());
+    let mut plain = String::new();
+    let mut bracketed: Option<String> = None;
+    let mut quoted = false;
+    let mut chars = from_header.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' if bracketed.is_none() => {
+                quoted = true;
+                loop {
+                    match chars.next()? {
+                        '\\' => {
+                            chars.next()?;
+                        }
+                        '"' => break,
+                        _ => {}
+                    }
+                }
             }
+            '(' => {
+                let mut depth = 1usize;
+                while depth > 0 {
+                    match chars.next()? {
+                        '\\' => {
+                            chars.next()?;
+                        }
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                plain.push(' ');
+            }
+            '<' if bracketed.is_none() => {
+                let mut addr = String::new();
+                loop {
+                    match chars.next()? {
+                        '>' => break,
+                        c => addr.push(c),
+                    }
+                }
+                bracketed = Some(addr);
+            }
+            '"' | '<' | '>' | ')' | ',' | ';' | ':' | '\\' => return None,
+            c if bracketed.is_some() && !c.is_whitespace() => return None,
+            c => plain.push(c),
         }
     }
-    None
+    let addr = match &bracketed {
+        Some(addr) if !plain.contains('@') => addr.trim(),
+        None if !quoted => plain.trim(),
+        _ => return None,
+    };
+
+    let (local, domain) = addr.split_once('@')?;
+    let is_atom = |part: &str, extra: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+    };
+    let valid = local
+        .split('.')
+        .all(|part| is_atom(part, "!#$%&'*+-/=?^_`{|}~"))
+        && domain.contains('.')
+        && domain.split('.').all(|label| is_atom(label, "-"));
+    valid.then(|| addr.to_ascii_lowercase())
 }
 
 fn strip_rfc5322_comments(input: &str) -> String {
@@ -3314,6 +3540,18 @@ pub fn format_event_notification(ev: &MonarrEvent) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn smtp_reply_with_multibyte_text_is_an_error_not_a_panic() {
+        for (reply, code) in [
+            ("250 ok\r\n", Some(250)),
+            ("25é ok\r\n", None),
+            ("é日\r\n", None),
+        ] {
+            let got = smtp_read_reply(&mut BufReader::new(reply.as_bytes())).await;
+            assert_eq!(got.ok().map(|(code, _)| code), code, "{reply:?}");
+        }
+    }
 
     #[test]
     fn stored_email_config_roundtrip_and_redaction() {
@@ -3780,6 +4018,275 @@ mod tests {
             encode_rfc2047_header_if_needed("Plain ASCII\r\nSubject"),
             "Plain ASCII  Subject"
         );
+    }
+
+    #[test]
+    fn bridge_sender_is_the_only_address_in_the_only_from_header() {
+        for (header, want) in [
+            ("alice@example.com", Some("alice@example.com")),
+            ("  Alice@Example.com (Alice) ", Some("alice@example.com")),
+            (
+                "Alice O'Neil <a.o'neil+irc@mail.example.com>",
+                Some("a.o'neil+irc@mail.example.com"),
+            ),
+            (
+                "=?UTF-8?B?SsO2cmc=?= <joerg@example.com> (home)",
+                Some("joerg@example.com"),
+            ),
+            // The name may quote anything, only the address in brackets counts.
+            (
+                "\"boss@example.com\" <mallory@evil.test>",
+                Some("mallory@evil.test"),
+            ),
+            (
+                "\"a \\\" <boss@example.com>, \" <mallory@evil.test>",
+                Some("mallory@evil.test"),
+            ),
+            (
+                "(boss@example.com (nested)) <mallory@evil.test>",
+                Some("mallory@evil.test"),
+            ),
+            ("boss@example.com <mallory@evil.test>", None),
+            ("boss@example.com, mallory@evil.test", None),
+            ("Boss <boss@example.com>, M <mallory@evil.test>", None),
+            ("<boss@example.com> <mallory@evil.test>", None),
+            ("<boss@example.com> mallory@evil.test", None),
+            ("<boss@example.com> \"mallory\"", None),
+            ("Team: boss@example.com;", None),
+            ("\"boss@example.com\"", None),
+            ("\"boss\"@example.com", None),
+            ("boss@example.com@evil.test", None),
+            ("<@evil.test:boss@example.com>", None),
+            ("boss @example.com", None),
+            ("Boss <boss@example.com", None),
+            ("\"Boss <boss@example.com>", None),
+            ("(Boss <boss@example.com>", None),
+            ("boss@localhost", None),
+            ("boss@example..com", None),
+            ("Alice", None),
+            ("<>", None),
+            ("", None),
+        ] {
+            assert_eq!(extract_bare_email(header).as_deref(), want, "{header:?}");
+        }
+
+        let one = parse_raw_bridge_email(1, b"From: boss@example.com\r\n\r\nhi");
+        assert_eq!(one.from.as_deref(), Some("boss@example.com"));
+        let two = parse_raw_bridge_email(
+            1,
+            b"From: boss@example.com\r\nFrom: mallory@evil.test\r\n\r\nhi",
+        );
+        assert_eq!(two.from, None);
+    }
+
+    /// One mailbox behind a scripted IMAP server.
+    #[derive(Default)]
+    struct FakeInbox {
+        uid_validity: u64,
+        /// UID to (reported size, read).
+        messages: std::collections::BTreeMap<u64, (u64, bool)>,
+        /// Fetching this body answers NO.
+        refuse_body: Option<u64>,
+        /// Fetching this body closes the connection.
+        drop_on_body: Option<u64>,
+        refuse_store: bool,
+    }
+
+    type SharedInbox = Arc<std::sync::Mutex<FakeInbox>>;
+
+    fn fake_inbox(uids: &[u64]) -> SharedInbox {
+        Arc::new(std::sync::Mutex::new(FakeInbox {
+            uid_validity: 7,
+            messages: uids.iter().map(|uid| (*uid, (100, false))).collect(),
+            ..Default::default()
+        }))
+    }
+
+    fn serve_inbox(inbox: SharedInbox) -> tokio::io::DuplexStream {
+        fn reply(inbox: &mut FakeInbox, line: &str) -> Option<String> {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let tag = words[0];
+            let uids = || words[3].split(',').map(|uid| uid.parse::<u64>().unwrap());
+            Some(match words[1..] {
+                ["SELECT", ..] => format!(
+                    "* OK [UIDVALIDITY {}] UIDs valid\r\n{tag} OK done\r\n",
+                    inbox.uid_validity
+                ),
+                ["UID", "SEARCH", ..] => {
+                    let unseen: Vec<String> = inbox
+                        .messages
+                        .iter()
+                        .filter(|(_, (_, seen))| !seen)
+                        .map(|(uid, _)| uid.to_string())
+                        .collect();
+                    format!("* SEARCH {}\r\n{tag} OK done\r\n", unseen.join(" "))
+                }
+                ["UID", "FETCH", _, "(RFC822.SIZE)"] => {
+                    let sizes: String = uids()
+                        .map(|uid| {
+                            let size = inbox.messages[&uid].0;
+                            format!("* 1 FETCH (UID {uid} RFC822.SIZE {size})\r\n")
+                        })
+                        .collect();
+                    format!("{sizes}{tag} OK done\r\n")
+                }
+                ["UID", "FETCH", ..] => {
+                    let uid = uids().next();
+                    if uid == inbox.drop_on_body {
+                        return None;
+                    }
+                    if uid == inbox.refuse_body {
+                        format!("{tag} NO try later\r\n")
+                    } else {
+                        let body = "From: a@example.com\r\n\r\nhi";
+                        let len = body.len();
+                        format!("* 1 FETCH (BODY[] {{{len}}}\r\n{body})\r\n{tag} OK done\r\n")
+                    }
+                }
+                ["UID", "STORE", ..] if inbox.refuse_store => format!("{tag} NO read-only\r\n"),
+                ["UID", "STORE", ..] => {
+                    for uid in uids() {
+                        inbox.messages.get_mut(&uid).unwrap().1 = true;
+                    }
+                    format!("{tag} OK done\r\n")
+                }
+                _ => format!("{tag} OK done\r\n"),
+            })
+        }
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let (rd, mut wr) = tokio::io::split(server);
+            let mut lines = BufReader::new(rd).lines();
+            let _ = wr.write_all(b"* OK ready\r\n").await;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let answer = reply(&mut inbox.lock().unwrap(), &line);
+                let Some(answer) = answer else { break };
+                let _ = wr.write_all(answer.as_bytes()).await;
+            }
+        });
+        client
+    }
+
+    /// One poll. Returns its result and the UIDs handed over, in order.
+    async fn poll_inbox(
+        mail: &SharedInbox,
+        db: &Database,
+        inbox: &mut BridgeInbox,
+        retry: &[u64],
+    ) -> (Result<Option<String>>, Vec<u64>) {
+        let mut offered = Vec::new();
+        let result = relay_unseen_imap_stream(
+            serve_inbox(Arc::clone(mail)),
+            "mail.example.com",
+            "irc",
+            "secret",
+            db,
+            inbox,
+            |msg| {
+                assert!(
+                    !mail.lock().unwrap().messages[&msg.uid].1,
+                    "{} was marked as read before it was relayed",
+                    msg.uid
+                );
+                offered.push(msg.uid);
+                std::future::ready(if retry.contains(&msg.uid) {
+                    BridgeReply::Retry("not connected".into())
+                } else {
+                    BridgeReply::Done
+                })
+            },
+        )
+        .await;
+        (result, offered)
+    }
+
+    fn read_uids(mail: &SharedInbox) -> Vec<u64> {
+        let mail = mail.lock().unwrap();
+        let read = mail.messages.iter().filter(|(_, (_, seen))| *seen);
+        read.map(|(uid, _)| *uid).collect()
+    }
+
+    #[tokio::test]
+    async fn imap_bridge_keeps_unrelayed_mail_unread_and_goes_on_with_the_rest() {
+        let db = Database::open_in_memory().unwrap();
+        let mut inbox = BridgeInbox::default();
+        let mail = fake_inbox(&[1, 2, 3, 4, 5]);
+        {
+            let mut mail = mail.lock().unwrap();
+            mail.refuse_body = Some(2);
+            mail.messages.get_mut(&3).unwrap().0 = MAX_IMAP_LITERAL_BYTES as u64 + 1;
+        }
+
+        let (result, offered) = poll_inbox(&mail, &db, &mut inbox, &[1]).await;
+        assert!(result.unwrap().is_some(), "the failure is reported");
+        assert_eq!(offered, [1, 4, 5]);
+        assert_eq!(
+            read_uids(&mail),
+            [3, 4, 5],
+            "the oversized message is skipped"
+        );
+
+        // A message that kills the connection comes after new mail the next time.
+        {
+            let mut mail = mail.lock().unwrap();
+            mail.refuse_body = None;
+            mail.drop_on_body = Some(6);
+            mail.messages.insert(6, (100, false));
+        }
+        let (result, offered) = poll_inbox(&mail, &db, &mut inbox, &[]).await;
+        assert!(result.is_err());
+        assert!(offered.is_empty());
+        mail.lock().unwrap().messages.insert(7, (100, false));
+        let (result, offered) = poll_inbox(&mail, &db, &mut inbox, &[]).await;
+        assert!(result.is_err());
+        assert_eq!(offered, [7, 1, 2]);
+        assert_eq!(read_uids(&mail), [1, 2, 3, 4, 5, 7]);
+
+        mail.lock().unwrap().drop_on_body = None;
+        let (result, offered) = poll_inbox(&mail, &db, &mut inbox, &[]).await;
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(offered, [6]);
+    }
+
+    #[tokio::test]
+    async fn imap_bridge_never_relays_twice_when_marking_as_read_fails() {
+        let db = Database::open_in_memory().unwrap();
+        let mut inbox = BridgeInbox::default();
+        let mail = fake_inbox(&[1]);
+        mail.lock().unwrap().refuse_store = true;
+
+        assert_eq!(poll_inbox(&mail, &db, &mut inbox, &[]).await.1, [1]);
+        assert!(read_uids(&mail).is_empty());
+        let (result, offered) = poll_inbox(&mail, &db, &mut inbox, &[]).await;
+        result.unwrap();
+        assert!(offered.is_empty(), "same process");
+
+        // After a restart the saved list still holds it, and marking is tried again.
+        mail.lock().unwrap().refuse_store = false;
+        let mut inbox = BridgeInbox::default();
+        assert!(poll_inbox(&mail, &db, &mut inbox, &[]).await.1.is_empty());
+        assert_eq!(read_uids(&mail), [1]);
+
+        // A new UIDVALIDITY means the old UIDs name other messages.
+        *mail.lock().unwrap() = FakeInbox {
+            uid_validity: 8,
+            messages: [(1, (100, false))].into(),
+            ..Default::default()
+        };
+        assert_eq!(poll_inbox(&mail, &db, &mut inbox, &[]).await.1, [1]);
+    }
+
+    #[tokio::test]
+    async fn imap_bridge_still_reads_the_older_saved_uid_list() {
+        let db = Database::open_in_memory().unwrap();
+        db.set_kv(IRC_BRIDGE_SEEN_UIDS_KV_KEY, &json!([1, 2]))
+            .await
+            .unwrap();
+        let mail = fake_inbox(&[1, 2, 3]);
+        let mut inbox = BridgeInbox::default();
+        assert_eq!(poll_inbox(&mail, &db, &mut inbox, &[]).await.1, [3]);
+        assert_eq!(read_uids(&mail), [1, 2, 3]);
     }
 
     #[tokio::test]

@@ -568,6 +568,7 @@ fn contradictory_import(node: &CatalogNode, file_id: &str, day: NaiveDate, raw: 
                     k.as_str(),
                     "sonarr_episode_id"
                         | "tvdb_id"
+                        | "air_date"
                         | "absolute_episode_number"
                         | "scene_season_number"
                         | "scene_episode_number"
@@ -2278,7 +2279,8 @@ mod tests {
         );
         std::fs::rename(&file.path, &path)?;
         file.path = path;
-        n.domain_meta = json!({"episode_file_id":file.id,"sonarr_episode_id":19702});
+        n.domain_meta = json!({"episode_file_id":file.id,"sonarr_episode_id":19702,
+            "air_date":"2020-01-02"});
         let (day, title) = dated_title(&file.path, &item, &SeriesLocations::default()).unwrap();
         assert!(contradictory_import(&n, &file.id, day, &title));
         assert!(!contradictory_import(

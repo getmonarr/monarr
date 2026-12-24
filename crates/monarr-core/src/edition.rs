@@ -93,13 +93,17 @@ pub fn movie_metadata(raw_title: &str) -> (Option<u16>, &str, &str) {
     // Year extraction: skip resolution tokens (`2160p`), prefer rightmost year before codecs.
     let mut year_cut = raw_title.len();
     let mut year: Option<u16> = None;
-    for cap in re_year_token().captures_iter(raw_title) {
-        if let Some(m) = cap.get(1) {
-            if let Ok(y) = m.as_str().parse::<u16>() {
-                year = Some(y);
-                year_cut = m.start();
-            }
+    // Resume at the end of the digits: adjacent years (`2049.2017`) share a separator.
+    let mut at = 0;
+    while let Some(m) = re_year_token()
+        .captures_at(raw_title, at)
+        .and_then(|c| c.get(1))
+    {
+        if let Ok(y) = m.as_str().parse::<u16>() {
+            year = Some(y);
+            year_cut = m.start();
         }
+        at = m.end();
     }
 
     if year.is_some() && year_cut < raw_title.len() {
@@ -137,6 +141,28 @@ mod tests {
             normalize_movie_edition(Some("Collector's Edition")),
             Some("collectors edition".to_string())
         );
+    }
+
+    #[test]
+    fn adjacent_years_use_the_last_one() {
+        for (title, year, prefix) in [
+            (
+                "Blade.Runner.2049.2017.1080p.BluRay",
+                2017,
+                "Blade.Runner.2049.",
+            ),
+            (
+                "Wonder Woman 1984 (2020) 2160p",
+                2020,
+                "Wonder Woman 1984 (",
+            ),
+            ("1917.2019.1080p.BluRay", 2019, "1917."),
+            ("2012.2009.1080p.BluRay", 2009, "2012."),
+            ("Heat.1995.1080p.BluRay", 1995, "Heat."),
+        ] {
+            let (found, before, _) = movie_metadata(title);
+            assert_eq!((found, before), (Some(year), prefix), "{title}");
+        }
     }
 
     #[test]

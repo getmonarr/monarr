@@ -163,6 +163,17 @@ impl Queue {
                 }),
             );
         });
+        // Nothing else asks again while a page stays open.
+        if let Ok(timer) = set_interval_with_handle(
+            move || {
+                if crate::api::document_is_visible() {
+                    queue.refresh();
+                }
+            },
+            std::time::Duration::from_secs(30),
+        ) {
+            on_cleanup(move || timer.clear());
+        }
     }
 
     /// Ask the clients again, for example after a peer request.

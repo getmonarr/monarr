@@ -1002,8 +1002,8 @@ async fn v531_contract_covers_bugfixes_split_auth_and_power_api() {
     // editTracker sends `url` (not `origUrl`) + optional `tier` on >=2.13.0.
     qb.edit_tracker_with_tier(
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "https://old.example/announce",
-        Some("https://new.example/announce"),
+        "https://t1.example/old/announce",
+        Some("https://t1.example/new/announce"),
         Some(2),
     )
     .await
@@ -1204,7 +1204,7 @@ async fn legacy_505_and_467_fallback_and_401_backoff_and_403_add_retry() {
     qb.set_tags_impl(&["h1".into()], &["t1".into()])
         .await
         .unwrap();
-    qb.edit_tracker_with_tier("h1", "https://a/ann", Some("https://b/ann"), None)
+    qb.edit_tracker_with_tier("h1", "https://a/old/ann", Some("https://a/new/ann"), None)
         .await
         .unwrap();
     let mut add =
@@ -1489,7 +1489,7 @@ async fn v540_x_api_key_fallback_and_v514_v524_v467_http_contracts() {
         .await
         .unwrap();
     qb514
-        .edit_tracker_with_tier("h1", "https://a/ann", Some("https://b/ann"), None)
+        .edit_tracker_with_tier("h1", "https://a/old/ann", Some("https://a/new/ann"), None)
         .await
         .unwrap();
     let hydrated_514 = qb514.list_transfers_hydrated(true, true).await.unwrap();
@@ -1530,7 +1530,7 @@ async fn v540_x_api_key_fallback_and_v514_v524_v467_http_contracts() {
         .await
         .unwrap();
     qb524
-        .edit_tracker_with_tier("h1", "https://a/ann", Some("https://b/ann"), None)
+        .edit_tracker_with_tier("h1", "https://a/old/ann", Some("https://a/new/ann"), None)
         .await
         .unwrap();
     let mut add524 =
@@ -2077,4 +2077,265 @@ async fn qbit_handoff_contract_holds_unsafe_inputs_and_unwritable_target() {
 
     h1.abort();
     h2.abort();
+}
+
+/// A qBittorrent whose only torrents are the given `/torrents/info` rows. It records every write
+/// and counts exports. `exports` holds the `.torrent` it returns per hash; others are 404.
+async fn spawn_rows(
+    app_version: &'static str,
+    webapi_version: &'static str,
+    rows: serde_json::Value,
+    exports: HashMap<String, Vec<u8>>,
+) -> (QbittorrentBackend, RecordedForms, Arc<AtomicUsize>) {
+    let writes = RecordedForms::default();
+    let export_calls = Arc::new(AtomicUsize::new(0));
+    let (recorded, exported) = (Arc::clone(&writes), Arc::clone(&export_calls));
+    let app = Router::new()
+        .route(
+            "/api/v2/app/version",
+            get(move || async move { app_version }),
+        )
+        .route(
+            "/api/v2/app/webapiVersion",
+            get(move || async move { webapi_version }),
+        )
+        .route(
+            "/api/v2/torrents/info",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let mut rows = rows.as_array().unwrap().clone();
+                if let Some(want) = q.get("hashes") {
+                    rows.retain(|r| r["hash"] == want.as_str());
+                }
+                async move { json!(rows).to_string() }
+            }),
+        )
+        .route("/api/v2/torrents/properties", get(|| async { "{}" }))
+        .route(
+            "/api/v2/torrents/files",
+            get(|| async {
+                json!([{"index": 0, "name": "a.mkv", "size": 10, "progress": 1.0, "priority": 1}])
+                    .to_string()
+            }),
+        )
+        .route(
+            "/api/v2/torrents/trackers",
+            get(|| async {
+                json!([{"url": "https://t.example/announce", "tier": 0, "status": 2}]).to_string()
+            }),
+        )
+        .route("/api/v2/torrents/webseeds", get(|| async { "[]" }))
+        .route(
+            "/api/v2/torrents/export",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                exported.fetch_add(1, Ordering::SeqCst);
+                let raw = exports.get(&q["hash"]).cloned();
+                async move {
+                    match raw {
+                        Some(raw) => (StatusCode::OK, raw).into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            }),
+        )
+        .fallback(
+            move |uri: axum::http::Uri, method: axum::http::Method, body: String| {
+                if method == axum::http::Method::POST {
+                    let form = url::form_urlencoded::parse(body.as_bytes())
+                        .into_owned()
+                        .collect();
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push((uri.path().to_string(), form));
+                }
+                async move { (StatusCode::OK, "Ok.") }
+            },
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let qb = QbittorrentBackend::new(QbittorrentConfig {
+        url,
+        ..Default::default()
+    })
+    .unwrap();
+    (qb, writes, export_calls)
+}
+
+fn single_file_torrent(private: bool) -> Vec<u8> {
+    let mut raw = b"d8:announce26:https://t.example/announce4:infod6:lengthi10e4:name5:a.mkv12:piece lengthi16384e6:pieces20:01234567890123456789".to_vec();
+    if private {
+        raw.extend_from_slice(b"7:privatei1e");
+    }
+    raw.extend_from_slice(b"ee");
+    raw
+}
+
+#[tokio::test]
+async fn share_limit_edits_never_let_the_client_delete() {
+    let hash = "a".repeat(40);
+    for (app_version, webapi_version) in [("v5.3.1", "2.16.2"), ("v5.0.5", "2.11.2")] {
+        let rows = json!([{
+            "hash": hash, "name": "a.mkv", "state": "stalledUP", "progress": 1.0, "size": 10,
+            "save_path": "/downloads", "private": false,
+            "ratio_limit": 1.0, "seeding_time_limit": 60, "inactive_seeding_time_limit": -1,
+            "share_limit_action": "RemoveWithContent", "share_limits_mode": "Default"
+        }]);
+        let (qb, writes, _) = spawn_rows(app_version, webapi_version, rows, HashMap::new()).await;
+
+        for action in ["Remove", "RemoveWithContent"] {
+            let tuned = qb
+                .tune_transfer(
+                    &hash,
+                    &TransferTuningPatch {
+                        category: Some("tv".into()),
+                        share_limit_action: Some(action.into()),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            assert!(matches!(tuned, Err(MonarrError::Policy(_))), "{tuned:?}");
+            let added = qb
+                .add_transfer(AddTransferRequest {
+                    share_limit_action: Some(action.into()),
+                    ..AddTransferRequest::from_source(TransferSource::Magnet(format!(
+                        "magnet:?xt=urn:btih:{}",
+                        "b".repeat(40)
+                    )))
+                })
+                .await;
+            assert!(matches!(added, Err(MonarrError::Policy(_))), "{added:?}");
+            let category = qb
+                .upsert_category_with_options(
+                    "tv",
+                    &QbitCategoryOptions {
+                        share_limit_action: Some(action.into()),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            assert!(
+                matches!(category, Err(MonarrError::Policy(_))),
+                "{category:?}"
+            );
+        }
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "refused before any write"
+        );
+
+        // Changing only a limit must not repeat the torrent's own destructive action.
+        qb.tune_transfer(
+            &hash,
+            &TransferTuningPatch {
+                ratio_limit: Some(2.0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        qb.batch_control(
+            std::slice::from_ref(&hash),
+            &QbitBatchTransferAction::SetShareLimits {
+                ratio_limit: Some(3.0),
+                seeding_time_limit_mins: None,
+                inactive_seeding_time_limit_mins: None,
+                share_limit_action: None,
+                share_limits_mode: None,
+            },
+        )
+        .await
+        .unwrap();
+        let writes = writes.lock().unwrap();
+        assert_eq!(writes.len(), 2);
+        for (path, form) in writes.iter() {
+            assert_eq!(path, "/api/v2/torrents/setShareLimits");
+            assert_eq!(form["shareLimitAction"], "Stop", "{webapi_version}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_missing_private_flag_is_looked_up_once_and_never_read_as_public() {
+    let [private, public, unknown] = ["a", "b", "c"].map(|c| c.repeat(40));
+    let row = |hash: &str| {
+        json!({
+            "hash": hash, "name": "a.mkv", "state": "stalledUP", "progress": 1.0, "size": 10,
+            "save_path": "/downloads", "tracker": "https://t.example/announce"
+        })
+    };
+    let rows = json!([row(&private), row(&public), row(&unknown)]);
+    let exports = HashMap::from([
+        (private.clone(), single_file_torrent(true)),
+        (public.clone(), single_file_torrent(false)),
+    ]);
+
+    let (qb, _, export_calls) = spawn_rows("v4.6.7", "2.9.3", rows.clone(), exports.clone()).await;
+    for expected_calls in [3, 4] {
+        let listed: HashMap<String, bool> = qb
+            .removal_inventory(true)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.info_hash, t.is_private))
+            .collect();
+        assert!(listed[&private]);
+        assert!(!listed[&public]);
+        assert!(listed[&unknown], "an unresolved torrent counts as private");
+        // Only the torrent that could not be resolved is asked about again.
+        assert_eq!(export_calls.load(Ordering::SeqCst), expected_calls);
+    }
+    assert!(qb.inspect_transfer(&private).await.unwrap().info.is_private);
+    assert!(!qb.inspect_transfer(&public).await.unwrap().info.is_private);
+    assert_eq!(export_calls.load(Ordering::SeqCst), 4);
+
+    // 5.x reports the field itself, so nothing is looked up.
+    let (qb5, _, export_calls) = spawn_rows("v5.1.4", "2.11.4", rows, exports).await;
+    let listed = qb5.removal_inventory(true).await.unwrap();
+    assert!(listed.iter().all(|t| !t.is_private));
+    assert_eq!(export_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_private_torrent_keeps_its_tracker_family() {
+    let hash = "a".repeat(40);
+    let rows = json!([{"hash": hash, "name": "a.mkv", "state": "stalledUP"}]);
+    let old = "https://t.example/old/announce";
+    for private in [true, false] {
+        let exports = HashMap::from([(hash.clone(), single_file_torrent(private))]);
+        let (qb, writes, _) = spawn_rows("v5.3.1", "2.16.2", rows.clone(), exports).await;
+
+        let foreign = "https://other.example/announce";
+        let direct = qb
+            .edit_tracker_with_tier(&hash, old, Some(foreign), None)
+            .await;
+        let combined = qb
+            .edit_trackers(&hash, &[], &[old.into()], Some((old, foreign)))
+            .await;
+        if private {
+            assert!(matches!(direct, Err(MonarrError::Policy(_))), "{direct:?}");
+            assert!(
+                matches!(combined, Err(MonarrError::Policy(_))),
+                "{combined:?}"
+            );
+            assert!(
+                writes.lock().unwrap().is_empty(),
+                "refused before any write"
+            );
+        } else {
+            direct.unwrap();
+            combined.unwrap();
+        }
+
+        writes.lock().unwrap().clear();
+        let rotated = "https://t.example/new/announce";
+        qb.edit_trackers(&hash, &[], &[], Some((old, rotated)))
+            .await
+            .unwrap();
+        let writes = writes.lock().unwrap();
+        assert_eq!(writes[0].0, "/api/v2/torrents/editTracker");
+        assert_eq!(writes[0].1["newUrl"], rotated);
+    }
 }

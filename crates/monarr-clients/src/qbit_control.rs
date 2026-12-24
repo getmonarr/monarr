@@ -634,6 +634,26 @@ fn is_safe_share_limit_action(raw: &str) -> bool {
     is_valid_share_limit_action(raw) && !matches!(raw.trim(), "Remove" | "RemoveWithContent")
 }
 
+/// `Remove` and `RemoveWithContent` make qBittorrent delete on its own, past every Guardian check.
+pub(crate) fn require_safe_share_limit_action(raw: Option<&str>) -> Result<()> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(act) if !is_safe_share_limit_action(act) => Err(MonarrError::Policy(format!(
+            "refusing invalid or destructive share_limit_action '{act}' (Remove/RemoveWithContent are forbidden)"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// The torrent's own action, to repeat when a caller changes only its limits.
+fn existing_share_limit_action(raw: Option<&str>) -> Option<&str> {
+    let act = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(if is_safe_share_limit_action(act) {
+        act
+    } else {
+        "Stop"
+    })
+}
+
 fn validate_no_traversal(raw: &str, label: &str) -> Result<()> {
     if raw.contains('\0') {
         return Err(MonarrError::Policy(format!(
@@ -1127,7 +1147,9 @@ impl QbittorrentBackend {
         info_hash: &str,
     ) -> Result<TransferDetailView> {
         self.ensure_auth().await?;
-        let (raw_info, flags) = self.fetch_torrent_raw(info_hash).await?;
+        let (mut raw_info, flags) = self.fetch_torrent_raw(info_hash).await?;
+        self.resolve_missing_privacy(std::slice::from_mut(&mut raw_info))
+            .await;
         let instance_id = self.instance_id().to_string();
         let mut info = Self::to_transfer_info(raw_info.clone(), &instance_id);
 
@@ -1338,6 +1360,7 @@ impl QbittorrentBackend {
         {
             return Err(monarr_core::movie_owner::denied());
         }
+        require_safe_share_limit_action(patch.share_limit_action.as_deref())?;
         self.ensure_hash_mutation_allowed(info_hash).await?;
         let cfg = self.cfg();
         if cfg.read_only {
@@ -1452,19 +1475,17 @@ impl QbittorrentBackend {
                     )));
                 }
             }
+            let existing_action =
+                existing_share_limit_action(ex.and_then(|f| f.share_limit_action.as_deref()));
             let effective_action = if caps.as_ref().is_some_and(|c| c.requires_share_limit_action) {
                 Some(
                     explicit_action
-                        .or_else(|| {
-                            ex.and_then(|f| f.share_limit_action.as_deref())
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string)
-                        })
+                        .or_else(|| existing_action.map(str::to_string))
                         .unwrap_or_else(|| "Default".to_string()),
                 )
             } else if caps.as_ref().is_none_or(|c| c.supports_share_limit_action) {
                 explicit_action
+                    .or_else(|| existing_action.filter(|a| *a == "Stop").map(str::to_string))
             } else {
                 None
             };
@@ -1549,6 +1570,75 @@ impl QbittorrentBackend {
         }
 
         Ok(())
+    }
+
+    pub(crate) fn remember_privacy(&self, info_hash: &str, is_private: bool) {
+        self.privacy_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(info_hash.to_ascii_lowercase(), is_private);
+    }
+
+    /// Fill in a flag that was already looked up. An unknown flag stays unknown.
+    pub(crate) fn with_known_privacy(&self, mut row: QbitTorrentJson) -> QbitTorrentJson {
+        if row.is_private.is_none() {
+            row.is_private = self
+                .privacy_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&row.hash.to_ascii_lowercase())
+                .copied();
+        }
+        row
+    }
+
+    /// qBittorrent 4.x never reports `private`, and a missing flag is not a public torrent.
+    /// Look it up once per hash, and treat a torrent that cannot be looked up as private.
+    pub(crate) async fn resolve_missing_privacy(&self, rows: &mut [QbitTorrentJson]) {
+        const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+        // A large first inventory must not hang here. The next one continues from the cache.
+        const INVENTORY_BUDGET: Duration = Duration::from_secs(10);
+
+        if rows.iter().all(|r| r.is_private.is_some())
+            || self
+                .ensure_capabilities()
+                .await
+                .is_ok_and(|c| c.supports_private_field)
+        {
+            return;
+        }
+        for row in rows.iter_mut() {
+            *row = self.with_known_privacy(std::mem::take(row));
+        }
+        let unknown: Vec<String> = rows
+            .iter()
+            .filter(|r| r.is_private.is_none())
+            .map(|r| r.hash.clone())
+            .collect();
+        let deadline = Instant::now() + INVENTORY_BUDGET;
+        stream::iter(unknown)
+            .for_each_concurrent(
+                self.cfg().audit_concurrency.clamp(1, 4),
+                |hash| async move {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return;
+                    }
+                    if let Ok(Ok(is_private)) = tokio::time::timeout(
+                        left.min(LOOKUP_TIMEOUT),
+                        self.is_torrent_private_impl(&hash),
+                    )
+                    .await
+                    {
+                        self.remember_privacy(&hash, is_private);
+                    }
+                },
+            )
+            .await;
+        for row in rows.iter_mut() {
+            *row = self.with_known_privacy(std::mem::take(row));
+            row.is_private.get_or_insert(true);
+        }
     }
 
     pub(crate) async fn is_torrent_private_impl(&self, info_hash: &str) -> Result<bool> {
@@ -1687,6 +1777,10 @@ impl QbittorrentBackend {
         replace: Option<(&str, &str)>,
     ) -> Result<()> {
         self.ensure_hash_mutation_allowed(info_hash).await?;
+        if let Some((orig_url, new_url)) = replace {
+            self.check_tracker_replacement(info_hash, orig_url, new_url)
+                .await?;
+        }
         if !add.is_empty() {
             if self.is_torrent_private_impl(info_hash).await? {
                 return Err(MonarrError::Policy(format!(
@@ -1715,6 +1809,25 @@ impl QbittorrentBackend {
         Ok(())
     }
 
+    /// Replacing a tracker with a foreign one is the same leak as adding it.
+    /// A new passkey or host within the tracker's own family stays allowed.
+    pub async fn check_tracker_replacement(
+        &self,
+        info_hash: &str,
+        orig_url: &str,
+        new_url: &str,
+    ) -> Result<()> {
+        let same_family = crate::extract_tracker_host(orig_url)
+            .zip(crate::extract_tracker_host(new_url))
+            .is_some_and(|(orig, new)| crate::tracker_hosts_same_family(&orig, &new));
+        if !same_family && self.is_torrent_private_impl(info_hash).await? {
+            return Err(MonarrError::Policy(format!(
+                "refusing to replace a tracker on private torrent '{info_hash}' with a different tracker (BEP-27 / BTN isolation)"
+            )));
+        }
+        Ok(())
+    }
+
     /// Edit a tracker URL and/or tier on a transfer.
     /// Sends `url` on WebAPI `>= 2.13.0` (`v5.2+`) and `origUrl` on `< 2.13.0` (fixes `400 Bad Request`).
     pub async fn edit_tracker_with_tier(
@@ -1725,6 +1838,10 @@ impl QbittorrentBackend {
         tier: Option<i64>,
     ) -> Result<()> {
         self.ensure_hash_mutation_allowed(info_hash).await?;
+        if let Some(new_url) = new_url {
+            self.check_tracker_replacement(info_hash, orig_url, new_url)
+                .await?;
+        }
         let use_url_param = self
             .ensure_capabilities()
             .await
@@ -2482,6 +2599,7 @@ impl QbittorrentBackend {
                     "invalid category share_limit_action '{trimmed}'"
                 )));
             }
+            require_safe_share_limit_action(Some(trimmed))?;
         }
 
         let mut owned: Vec<(&'static str, String)> = vec![
@@ -2886,13 +3004,7 @@ impl QbittorrentBackend {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                if let Some(act) = action_clean {
-                    if !is_safe_share_limit_action(act) {
-                        return Err(MonarrError::Policy(format!(
-                            "refusing invalid or destructive share_limit_action '{act}' (Remove/RemoveWithContent are forbidden)"
-                        )));
-                    }
-                }
+                require_safe_share_limit_action(action_clean)?;
                 let mode_clean = share_limits_mode
                     .as_deref()
                     .map(str::trim)
@@ -2948,17 +3060,16 @@ impl QbittorrentBackend {
                             ("seedingTimeLimit", seed_s.as_str()),
                             ("inactiveSeedingTimeLimit", inact_s.as_str()),
                         ];
-                        let existing_action = ex
-                            .share_limit_action
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
+                        let existing_action =
+                            existing_share_limit_action(ex.share_limit_action.as_deref());
                         if caps.as_ref().is_some_and(|c| c.requires_share_limit_action) {
                             params.push((
                                 "shareLimitAction",
                                 action_clean.or(existing_action).unwrap_or("Default"),
                             ));
-                        } else if let Some(act) = action_clean {
+                        } else if let Some(act) =
+                            action_clean.or(existing_action.filter(|a| *a == "Stop"))
+                        {
                             if caps.as_ref().is_none_or(|c| c.supports_share_limit_action) {
                                 params.push(("shareLimitAction", act));
                             }
@@ -3224,9 +3335,6 @@ impl QbittorrentBackend {
         let mut warnings = Vec::new();
         let health = if configured_iface.is_empty() || configured_iface.eq_ignore_ascii_case("any")
         {
-            warnings.push(
-                "qBittorrent is not bound to a specific VPN network interface (current_network_interface is unset)".into(),
-            );
             QbitVpnHealth::Unbound
         } else if !ifaces.is_empty() && !iface_present {
             warnings.push(format!(
@@ -3672,7 +3780,9 @@ impl QbittorrentBackend {
                         "Bound VPN interface '{}' is missing on qBittorrent host",
                         v.configured_interface
                     ),
-                    suggested_action: "Restore VPN tunnel or update current_network_interface in qBit Preferences".into(),
+                    suggested_action:
+                        "Restore VPN tunnel or update current_network_interface in qBit Preferences"
+                            .into(),
                 }),
                 QbitVpnHealth::BoundDisconnected => issues.push(QbitDiagnosticIssue {
                     code: "vpn_disconnected".into(),
@@ -3684,15 +3794,11 @@ impl QbittorrentBackend {
                     code: "vpn_firewalled".into(),
                     severity: "warning".into(),
                     summary: "qBittorrent is firewalled (not connectable)".into(),
-                    suggested_action: "Verify listen_port forwarding on VPN provider or router".into(),
+                    suggested_action: "Verify listen_port forwarding on VPN provider or router"
+                        .into(),
                 }),
-                QbitVpnHealth::Unbound => issues.push(QbitDiagnosticIssue {
-                    code: "vpn_unbound".into(),
-                    severity: "info".into(),
-                    summary: "qBittorrent is not bound to a specific network interface".into(),
-                    suggested_action: "Bind current_network_interface to your VPN interface (e.g. wg0/tun0) for kill-switch protection".into(),
-                }),
-                QbitVpnHealth::BoundConnected | QbitVpnHealth::Unknown => {}
+                QbitVpnHealth::Unbound | QbitVpnHealth::BoundConnected | QbitVpnHealth::Unknown => {
+                }
             }
         }
 

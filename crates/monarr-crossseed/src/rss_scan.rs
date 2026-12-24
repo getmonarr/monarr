@@ -614,11 +614,11 @@ async fn resolve_specific_targets(
             let discovered = discover_search_targets(engine, cfg, &cfg.data_dirs).await?;
             let exclude_older_cutoff = cfg
                 .exclude_older_secs
-                .map(|secs| now - ChronoDuration::seconds(secs as i64));
+                .map(|secs| monarr_core::utc_secs_ago(now, secs));
             let recent_search_cutoff = if req.force_ignore_recent {
                 now + ChronoDuration::seconds(60)
             } else {
-                now - ChronoDuration::seconds(cfg.exclude_recent_search_secs as i64)
+                monarr_core::utc_secs_ago(now, cfg.exclude_recent_search_secs)
             };
             let limit = req
                 .limit
@@ -759,7 +759,7 @@ async fn run_batch(
             break;
         }
         if idx > 0 && !req.skip_cadence_sleep {
-            report.waiting_until = Some(Utc::now() + ChronoDuration::seconds(cadence_secs as i64));
+            report.waiting_until = Some(monarr_core::utc_secs_from(Utc::now(), cadence_secs));
             engine.status.write().await.latest_batch = Some(report.clone());
             tokio::select! {
                 _ = cancel.cancelled() => break,

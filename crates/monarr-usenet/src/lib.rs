@@ -3090,16 +3090,9 @@ async fn execute_download_job(
             }
             // A gap is represented by an absent segment and its absent range.
             // Keep fetching independent files, including recovery volumes.
-            Err(MonarrError::NotFound(_))
+            // An article that no provider has intact is a gap as well.
+            Err(MonarrError::NotFound(_) | MonarrError::Parse(_))
                 if inner.cfg.processing.enabled && inner.cfg.verify_par2 =>
-            {
-                continue
-            }
-            Err(MonarrError::Parse(ref e))
-                if inner.cfg.processing.enabled
-                    && inner.cfg.verify_par2
-                    && (e.starts_with("yEnc pcrc32 mismatch")
-                        || e.starts_with("yEnc crc32 mismatch")) =>
             {
                 continue
             }
@@ -6363,5 +6356,61 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_undecodable_article_is_a_gap_only_when_par2_can_repair_it() {
+        let whole = make_yenc_part("clip.bin", 8, 1, 2, 1, b"GOOD");
+        let cut = whole.windows(6).position(|w| w == b"=yend ").unwrap();
+        let articles = HashMap::from([
+            ("cut@test".to_string(), whole[..cut].to_vec()),
+            (
+                "ok@test".to_string(),
+                make_yenc_part("clip.bin", 8, 2, 2, 5, b"DATA"),
+            ),
+        ]);
+        let (port, _calls, _conns, stop) = spawn_mock_nntp_server(articles, None).await;
+        for par2 in [false, true] {
+            let dir = tempdir().unwrap();
+            let mut cfg = UsenetConfig {
+                servers: vec![NntpServerConfig {
+                    name: "local".into(),
+                    host: "127.0.0.1".into(),
+                    port,
+                    use_tls: false,
+                    username: None,
+                    password: None,
+                    connections: 1,
+                    priority: 0,
+                }],
+                download_dir: dir.path().to_path_buf(),
+                verify_par2: par2,
+                ..Default::default()
+            };
+            cfg.processing.enabled = par2;
+            let engine = UsenetEngine::new_with_db(cfg, Database::open_in_memory().unwrap());
+            let nzb = make_nzb("Clip", &[(1, 4, "cut@test"), (2, 4, "ok@test")]);
+            let job = engine
+                .add_transfer(AddTransferRequest::from_source(TransferSource::NzbBytes(
+                    nzb,
+                )))
+                .await
+                .unwrap();
+            let cancel = CancellationToken::new();
+            let worker = tokio::spawn({
+                let (engine, cancel) = (engine.clone(), cancel.clone());
+                async move { engine.run(cancel).await }
+            });
+            let failed = wait_for_state(&engine, &job.id, TransferState::Error).await;
+            let status = failed.tracker_status.unwrap_or_default();
+            // With PAR2 the download goes on and ends at the repair step instead.
+            assert_eq!(status.contains("=yend"), !par2, "{status}");
+            if par2 {
+                assert_eq!(failed.downloaded_bytes, 4);
+            }
+            cancel.cancel();
+            let _ = worker.await;
+        }
+        stop.cancel();
     }
 }

@@ -176,23 +176,16 @@ fn change_method(path: &str, field: &Value) -> &'static str {
         path,
         "mcp.read_only"
             | "mcp.require_explicit_confirm_for_destructive"
+            | "mcp.fence_untrusted_data"
             | "modules.web"
             | "racer.irc_bridge.require_dkim_or_spf_pass"
     ) {
         "enable_only"
     } else if inside(path, "modules") {
         "module_toggle"
-    } else if matches!(
-        path,
-        "general.data_dir"
-            | "general.db_path"
-            | "general.log_level"
-            | "general.log_json"
-            | "web.bind_addr"
-            | "web.enable_ui"
-            | "mcp.enable_stdio"
-    ) || inside(path, "storage")
-    {
+    } else if monarr_core::config::config_key_is_unused(path) {
+        "unused"
+    } else if monarr_core::config::config_key_needs_restart(path) {
         "patch_then_restart"
     } else {
         "patch"
@@ -269,6 +262,10 @@ impl McpServer {
             row["change"] = json!(method);
             if matches!(path.as_str(), "plex.url" | "media.plex_refresh_url") {
                 row["restriction"] = json!("A saved Plex token requires offline credential rebinding before changing this URL.");
+            } else if method == "unused" {
+                row["restriction"] = json!(
+                    "Accepted so older files load. Nothing reads it, so changing it has no effect."
+                );
             }
             row["patch_supported"] = json!(matches!(
                 method,
@@ -294,7 +291,7 @@ impl McpServer {
         Ok(json!({
             "sections":sections,"total":total,"offset":offset,"next_offset":(end<total).then_some(end),
             "mutation_locked":locked,
-            "guidance":"Patch support is subject to current authorization, module availability and runtime policy. Use nested JSON, never dotted patch keys. Arrays replace membership. A persisted value may require a service restart. Required list fields have no default. Keep raw credentials out of MCP.",
+            "guidance":"Patch support is subject to current authorization, module availability and runtime policy. Use nested JSON, never dotted patch keys. Arrays replace membership. A persisted value may require a service restart: change patch_then_restart says so, and a config patch result lists such changes in restart_required. Required list fields have no default. Keep raw credentials out of MCP.",
             "fields":rows
         }))
     }

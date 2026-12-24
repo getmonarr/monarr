@@ -201,6 +201,17 @@ pub fn overview_view() -> AnyView {
             .with(|list| attention::vpn_faults(list, poll_failed))
     });
 
+    // Every check brings new numbers. Only a change in what is listed draws the
+    // list again, so an open release name or a focused button stays put.
+    let listed = Memo::new(move |_| {
+        attention.with(|report| {
+            (
+                report.as_bool() == Some(false),
+                arr_field(report, &["attention"]).to_vec(),
+                i_field(report, &["blocked"]),
+            )
+        })
+    });
     let banners = dyn_v(move || {
         let st = app.status.get();
         let read_only = (!st.is_null() && super::settings_setup::runtime_locked(&st))
@@ -307,7 +318,14 @@ pub fn overview_view() -> AnyView {
             list.push(el(
                 "banner warn",
                 vec![
-                    strong_t(crate::api::fmt_suf(&issues, " modules degraded or failed")),
+                    strong_t(crate::api::fmt_suf(
+                        &issues,
+                        if issues == 1 {
+                            " module degraded or failed"
+                        } else {
+                            " modules degraded or failed"
+                        },
+                    )),
                     btn("btn", "Check modules", move || {
                         app.navigate(Route::Settings(SettingsTab::Setup))
                     }),
@@ -366,9 +384,9 @@ pub fn overview_view() -> AnyView {
                 ],
             ));
         }
-        let report = attention.get();
-        if report.as_bool() == Some(false) {
-            let time = queue.checked.get();
+        let (unread, rows, blocked) = listed.get();
+        if unread {
+            let time = queue.checked.get_untracked();
             list.push(el(
                 "banner warn",
                 vec![
@@ -384,9 +402,8 @@ pub fn overview_view() -> AnyView {
                 ],
             ));
         }
-        let rows = arr_field(&report, &["attention"]);
         let can_request = peer_requests.writable.get();
-        for row in rows {
+        for row in &rows {
             list.push(attention::card(
                 app,
                 row,
@@ -423,11 +440,10 @@ pub fn overview_view() -> AnyView {
         };
         let mut heading = vec![h3_t("", name.into())];
         if !rows.is_empty() {
-            heading.push(span_t(
+            heading.push(span_dyn(
                 "field-hint",
-                format!("Checked at {}", queue.checked.get()),
+                Box::new(move || format!("Checked at {}", queue.checked.get())),
             ));
-            let blocked = i_field(&report, &["blocked"]);
             if blocked > rows.len() as i64 {
                 heading.push(btn_aria(
                     "btn sm",

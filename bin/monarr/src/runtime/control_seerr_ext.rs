@@ -1358,12 +1358,38 @@ impl MonarrRuntime {
         &self,
         user_id: &str,
         section: &str,
-        patch: Value,
+        mut patch: Value,
         is_privileged: bool,
     ) -> Result<Value> {
         self.gate(ModuleId::Requests)?;
         self.ensure_mutations_allowed("seerr_user_settings_update")
             .await?;
+        // The web layer states whether the caller is a full admin. Without that, a caller
+        // acting on someone else is a MANAGE_USERS holder: they may not touch an admin
+        // account, nor attach or detach anyone's login identity.
+        let actor_is_admin = patch
+            .as_object_mut()
+            .and_then(|obj| obj.remove("__actor_is_admin"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if is_privileged && !actor_is_admin && user_id != "__import__" {
+            if section.starts_with("linked_accounts_") {
+                return Err(MonarrError::Policy(
+                    "forbidden: only the user or an admin may change linked accounts".into(),
+                ));
+            }
+            let target_is_admin = self
+                .auth_service
+                .get_user_by_id(user_id)
+                .await?
+                .ok_or_else(|| MonarrError::NotFound(format!("user '{user_id}' not found")))?
+                .is_admin();
+            if target_is_admin {
+                return Err(MonarrError::Policy(
+                    "forbidden: only an admin may change an admin account".into(),
+                ));
+            }
+        }
         let Some(obj) = patch.as_object() else {
             return Err(MonarrError::Parse(
                 "user settings payload must be a JSON object".into(),
@@ -1523,9 +1549,19 @@ impl MonarrRuntime {
                     .or_else(|| obj.get("current_password"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                self.auth_service
-                    .change_user_password(user_id, current_pw, new_pw)
-                    .await?;
+                if is_privileged {
+                    // A reset by an admin or user manager: no current password, and
+                    // `update_user` signs the user out everywhere.
+                    let upd = monarr_arr::ops::seerr::UpdateUserInput {
+                        password: Some(SecretString::new(new_pw.to_string())),
+                        ..Default::default()
+                    };
+                    self.auth_service.update_user(user_id, upd).await?;
+                } else {
+                    self.auth_service
+                        .change_user_password(user_id, current_pw, new_pw)
+                        .await?;
+                }
                 Ok(json!({ "updated": true }))
             }
             "notifications" => {
@@ -3367,6 +3403,81 @@ mod tests {
         cfg.modules.media_tv = true;
         cfg.modules.media_movies = true;
         cfg
+    }
+
+    #[tokio::test]
+    async fn user_manager_cannot_touch_admin_accounts_and_reset_needs_no_current_password() {
+        let tmp = TestTempDir::new("monarr-seerr-user-guard");
+        let rt = MonarrRuntime::build(detach_test_config(&tmp.0))
+            .await
+            .expect("build runtime");
+        let mut ids = Vec::new();
+        for (name, role) in [("guard-boss", "admin"), ("guard-bob", "requester")] {
+            let user = rt
+                .seerr_create_user(json!({
+                    "username": name,
+                    "email": format!("{name}@example.test"),
+                    "password": "OldPass!2026",
+                    "role": role,
+                }))
+                .await
+                .expect("create user");
+            ids.push(user["id"].as_str().unwrap().to_string());
+        }
+        let (boss, bob) = (&ids[0], &ids[1]);
+        let new_pw = json!({ "newPassword": "NewPass!2026" });
+        let refused = |r: Result<Value>| matches!(r, Err(MonarrError::Policy(m)) if m.starts_with("forbidden: only"));
+
+        // A MANAGE_USERS caller (privileged, not stamped as admin) against an admin.
+        for (section, patch) in [
+            ("password", new_pw.clone()),
+            ("main", json!({ "email": "evil@example.test" })),
+            ("linked_accounts_plex_link", json!({ "authToken": "t" })),
+        ] {
+            let r = rt
+                .seerr_user_settings_update(boss, section, patch, true)
+                .await;
+            assert!(refused(r), "{section} on an admin");
+        }
+        // Linking is refused on a non-admin as well.
+        for section in [
+            "linked_accounts_plex_link",
+            "linked_accounts_jellyfin_unlink",
+        ] {
+            let r = rt
+                .seerr_user_settings_update(bob, section, json!({ "authToken": "t" }), true)
+                .await;
+            assert!(refused(r), "{section} on a non-admin");
+        }
+
+        // Self-service still needs the current password.
+        assert!(rt
+            .seerr_user_settings_update(bob, "password", new_pw.clone(), false)
+            .await
+            .is_err());
+
+        // A reset by someone else does not, and it signs the user out.
+        let login = rt
+            .seerr_authenticate_local("guard-bob", "OldPass!2026")
+            .await
+            .expect("old password works");
+        let token = login["token"].as_str().unwrap().to_string();
+        let valid = |v: Result<Value>| v.is_ok_and(|v| v["valid"] == json!(true));
+        assert!(valid(rt.seerr_validate_session(&token).await));
+        rt.seerr_user_settings_update(bob, "password", new_pw.clone(), true)
+            .await
+            .expect("reset without the current password");
+        assert!(!valid(rt.seerr_validate_session(&token).await));
+        rt.seerr_authenticate_local("guard-bob", "NewPass!2026")
+            .await
+            .expect("new password works");
+
+        // A full admin may reset another admin.
+        let mut stamped = new_pw;
+        stamped["__actor_is_admin"] = json!(true);
+        rt.seerr_user_settings_update(boss, "password", stamped, true)
+            .await
+            .expect("admin resets an admin");
     }
 
     #[tokio::test]

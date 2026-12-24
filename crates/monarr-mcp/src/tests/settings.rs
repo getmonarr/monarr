@@ -99,6 +99,20 @@ async fn settings_browse_unset_defaults_nested_lists_and_private_values() {
         rows["mcp.require_explicit_confirm_for_destructive"]["change"],
         "enable_only"
     );
+    assert_eq!(rows["mcp.fence_untrusted_data"]["change"], "enable_only");
+    for (path, change) in [
+        ("storage.import_mode", "patch"),
+        ("storage.staging_dir", "patch_then_restart"),
+        ("arr.live_tv.max_active_channels", "patch_then_restart"),
+        ("arr.live_tv.vod_auto_plex_scan", "patch"),
+        ("arr.notifications.dry_run", "patch"),
+        ("indexers.url", "patch_then_restart"),
+        ("storage.delete_policy", "unused"),
+        ("crossseed.skip_hash_check_on_verified", "unused"),
+    ] {
+        assert_eq!(rows[path]["change"], change, "{path}");
+    }
+    assert_eq!(rows["storage.delete_policy"]["patch_supported"], false);
     assert_eq!(rows["usenet.download_dir"]["patch_supported"], false);
     assert_eq!(
         rows["clients.qbittorrent.read_only"]["patch_supported"],

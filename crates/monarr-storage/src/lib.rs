@@ -2540,6 +2540,29 @@ impl StorageEngine {
         }
     }
 
+    /// Split off index rows whose path is gone or now names another file. Any
+    /// other lstat failure keeps the row, since the link may still exist.
+    async fn split_stale_siblings(
+        target: &Path,
+        rows: Vec<InodeRecord>,
+    ) -> Result<(Vec<InodeRecord>, Vec<InodeRecord>)> {
+        let target = target.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            rows.into_iter().partition(|row| {
+                row.path == target
+                    || match fs::symlink_metadata(&row.path) {
+                        Ok(meta) => {
+                            let live = Self::identity_from_metadata(&meta);
+                            (live.dev, live.ino) == (row.dev, row.ino)
+                        }
+                        Err(e) => e.kind() != ErrorKind::NotFound,
+                    }
+            })
+        })
+        .await
+        .map_err(|e| MonarrError::Storage(format!("indexed link check failed: {e}")))
+    }
+
     async fn delete_with_policy_inner(
         &self,
         save_root: Option<&Path>,
@@ -2615,10 +2638,11 @@ impl StorageEngine {
                 nlink_before: id.nlink,
             }),
             DeletePolicy::SafeHardlink => {
-                let db_siblings = if id.ino != 0 {
-                    self.db.find_inodes_by_dev_ino(id.dev, id.ino).await?
+                let (db_siblings, stale) = if id.ino != 0 {
+                    let rows = self.db.find_inodes_by_dev_ino(id.dev, id.ino).await?;
+                    Self::split_stale_siblings(path, rows).await?
                 } else {
-                    Vec::new()
+                    (Vec::new(), Vec::new())
                 };
                 if id.nlink > 1 || db_siblings.len() > 1 {
                     return Ok(DeleteOutcome {
@@ -2642,7 +2666,17 @@ impl StorageEngine {
                         nlink_before: id.nlink,
                     });
                 }
-                self.unlink_verified(target, path, &id, policy).await
+                let outcome = self.unlink_verified(target, path, &id, policy).await?;
+                // Until the last link is gone these rows still tie the inode to its torrent.
+                if outcome.deleted {
+                    for row in stale {
+                        let _ = self
+                            .db
+                            .remove_inode_if_unchanged(&row.path, row.dev, row.ino)
+                            .await;
+                    }
+                }
+                Ok(outcome)
             }
             DeletePolicy::ForceDelete => {
                 if dry_run {
@@ -3423,6 +3457,74 @@ mod tests {
             .unwrap();
         assert!(final_res.deleted);
         assert!(!lib_file.exists());
+    }
+
+    #[tokio::test]
+    async fn safe_hardlink_ignores_index_rows_whose_link_is_gone() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let dl_dir = dir.path().join("downloads");
+        let library = dir.path().join("media/movie.mkv");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let (gone, reused) = (dl_dir.join("gone.mkv"), dl_dir.join("reused.mkv"));
+        fs::write(&gone, b"video").unwrap();
+        fs::hard_link(&gone, &reused).unwrap();
+        storage
+            .import_file(&gone, &library, ImportMode::Hardlink, Some("abc123".into()))
+            .await
+            .unwrap();
+        storage.scan_root(&dl_dir, false).await.unwrap();
+        assert_eq!(db.count_inodes().await.unwrap(), 3);
+
+        // The client removes one link and replaces the other outside Monarr.
+        fs::remove_file(&gone).unwrap();
+        fs::remove_file(&reused).unwrap();
+        fs::write(&reused, b"another file").unwrap();
+
+        let preview = storage
+            .delete_with_policy(&library, DeletePolicy::SafeHardlink, true)
+            .await
+            .unwrap();
+        assert!(preview.reason.contains("eligible"), "{}", preview.reason);
+        assert_eq!(db.count_inodes().await.unwrap(), 3);
+
+        let done = storage
+            .delete_with_policy(&library, DeletePolicy::SafeHardlink, false)
+            .await
+            .unwrap();
+        assert!(done.deleted, "{}", done.reason);
+        assert!(!library.exists() && reused.exists());
+        assert_eq!(db.count_inodes().await.unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn safe_hardlink_keeps_protection_when_a_link_cannot_be_checked() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let file = dir.path().join("movie.mkv");
+        fs::write(&file, b"video").unwrap();
+        storage.scan_root(dir.path(), false).await.unwrap();
+        let mut row = db
+            .find_inodes_by_dev_ino(
+                file.metadata().unwrap().dev(),
+                file.metadata().unwrap().ino(),
+            )
+            .await
+            .unwrap()
+            .remove(0);
+        // lstat below a regular file fails with ENOTDIR, not NotFound.
+        row.path = file.join("unreadable.mkv");
+        db.upsert_inode(&row).await.unwrap();
+
+        let kept = storage
+            .delete_with_policy(&file, DeletePolicy::SafeHardlink, false)
+            .await
+            .unwrap();
+        assert!(!kept.deleted && file.exists());
+        assert_eq!(db.count_inodes().await.unwrap(), 2);
     }
 
     #[test]

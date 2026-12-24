@@ -1600,6 +1600,9 @@ mod tests;
 mod parity_tests;
 
 #[cfg(test)]
+mod compat_settings_tests;
+
+#[cfg(test)]
 mod read_cache_listener_tests {
     use super::*;
     use chrono::Utc;

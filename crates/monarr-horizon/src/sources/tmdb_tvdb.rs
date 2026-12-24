@@ -9,6 +9,8 @@ const TMDB_API_BASE: &str = "https://api.themoviedb.org/3";
 const TVDB_API_BASE: &str = "https://api4.thetvdb.com/v4";
 const MAX_TVDB_SERIES_PER_RUN: usize = 100;
 const MAX_TVDB_EPISODE_PAGES: u32 = 25;
+/// The last series checked, so that a large library is covered over several runs.
+const TVDB_CURSOR_KV_KEY: &str = "horizon:tvdb_series_cursor";
 
 pub(crate) fn is_tmdb_v4_bearer(api_key: &str) -> bool {
     let secret = api_key.trim();
@@ -373,6 +375,25 @@ pub fn parse_tmdb_movie_detail(
     out
 }
 
+fn item_tvdb_id(item: &monarr_core::CatalogItem) -> Option<u64> {
+    item.metadata_json
+        .get("tvdb_id")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            let id = item.external_id.as_deref()?.strip_prefix("tvdb:")?;
+            id.parse().ok()
+        })
+}
+
+/// The series to check in one run: those after `cursor`, then from the start again.
+fn series_for_run<T>(mut series: Vec<(u64, T)>, cursor: u64) -> Vec<(u64, T)> {
+    series.sort_by_key(|(id, _)| *id);
+    let next = series.partition_point(|(id, _)| *id <= cursor);
+    series.rotate_left(next);
+    series.truncate(MAX_TVDB_SERIES_PER_RUN);
+    series
+}
+
 pub async fn collect_tvdb(
     http: &PoliteHttpClient,
     db: &Database,
@@ -422,29 +443,21 @@ pub(crate) async fn collect_tvdb_with_base(
     let tv_items = db
         .list_catalog_items(Some(monarr_core::MediaKind::Tv))
         .await?;
-    if tv_items.len() > MAX_TVDB_SERIES_PER_RUN {
-        tracing::debug!(
-            total = tv_items.len(),
-            limit = MAX_TVDB_SERIES_PER_RUN,
-            "tvdb collector capped tracked TV series per sync pass"
-        );
-    }
+    let series = tv_items
+        .into_iter()
+        .filter_map(|item| Some((item_tvdb_id(&item)?, item)))
+        .collect();
+    let cursor = db.get_kv(TVDB_CURSOR_KV_KEY).await.ok().flatten();
+    let cursor = cursor.and_then(|v| v.as_u64()).unwrap_or(0);
+    let mut checked = None;
     let today = Utc::now().date_naive();
     let mut sightings = Vec::new();
-    for item in tv_items.into_iter().take(MAX_TVDB_SERIES_PER_RUN) {
-        let tvdb_id = item
-            .metadata_json
-            .get("tvdb_id")
-            .and_then(Value::as_u64)
-            .or_else(|| {
-                item.external_id
-                    .as_deref()
-                    .and_then(|s| s.strip_prefix("tvdb:"))
-                    .and_then(|v| v.parse().ok())
-            });
-        let Some(tvdb_id) = tvdb_id else {
-            continue;
-        };
+    for (tvdb_id, item) in series_for_run(series, cursor) {
+        // Paused after repeated failures: the next run continues here.
+        if http.breaker_for("tvdb").check_ready().is_err() {
+            break;
+        }
+        checked = Some(tvdb_id);
         for page in 0..MAX_TVDB_EPISODE_PAGES {
             let url = format!(
                 "{}/series/{tvdb_id}/episodes/default?page={page}",
@@ -544,10 +557,34 @@ pub(crate) async fn collect_tvdb_with_base(
         }
     }
 
+    if let Some(last) = checked {
+        let _ = db.set_kv(TVDB_CURSOR_KV_KEY, &last.into()).await;
+    }
+
     Ok(SourceBatchResult {
         source: "tvdb".to_string(),
         sightings,
         http_fetched: true,
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_large_library_is_covered_over_several_runs() {
+        let library: Vec<(u64, ())> = (1..=250).rev().map(|id| (id, ())).collect();
+        let mut cursor = 0;
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let run = series_for_run(library.clone(), cursor);
+            assert_eq!(run.len(), MAX_TVDB_SERIES_PER_RUN);
+            seen.extend(run.iter().map(|(id, _)| *id));
+            cursor = *seen.last().unwrap();
+        }
+        assert!(seen.iter().copied().eq((1..=250).chain(1..=50)));
+        assert_eq!(series_for_run(vec![(7, ())], 7), [(7, ())]);
+    }
 }

@@ -260,7 +260,7 @@ impl MediaManager {
                 .as_ref()
                 .is_some_and(|id| id != &live.instance_id)
             || !matches!(
-                self.import_mode,
+                self.import_mode(),
                 ImportMode::Hardlink | ImportMode::HardlinkOrCopy
             )
         {

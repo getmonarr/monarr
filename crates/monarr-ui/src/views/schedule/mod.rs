@@ -12,7 +12,7 @@ use self::model::{
 };
 use self::views::{
     render_agenda_view, render_day_inspector, render_month_grid, render_premieres_view,
-    render_radar_drawer, render_week_board, PremieresFilterOpts,
+    render_radar_drawer, render_week_board, shown_premieres, PremieresFilterOpts,
 };
 use crate::api::{
     api_get, api_post, arr_field, download_text_file, get_stored, set_stored, window,
@@ -663,18 +663,18 @@ pub fn schedule_view() -> AnyView {
         filter_events_with_premiere(&list, kf, sf, pf, &q)
     });
 
+    // Premieres come from their own list, so the headline and the export read it.
+    let premieres_shown = move || {
+        let kf = KindFilter::from_str(&kind_filter.get());
+        let pf = PremiereFilter::from_str(&premiere_filter.get());
+        let q = search.get();
+        premieres.with(|all| shown_premieres(all, kf, pf, &q).concat())
+    };
+
     let export_ics = move || {
         let mode = CalViewMode::from_str(&view_mode.get_untracked());
         let list = if mode == CalViewMode::Premieres {
-            let pg = premieres.get_untracked();
-            let kf = KindFilter::from_str(&kind_filter.get_untracked());
-            let pf = PremiereFilter::from_str(&premiere_filter.get_untracked());
-            let q = search.get_untracked();
-            let mut combined = Vec::new();
-            combined.extend(pg.new_tv);
-            combined.extend(pg.returning_tv);
-            combined.extend(pg.movies);
-            filter_events_with_premiere(&combined, kf, StatusFilter::All, pf, &q)
+            untrack(premieres_shown)
         } else {
             filtered_events.get_untracked()
         };
@@ -706,6 +706,9 @@ pub fn schedule_view() -> AnyView {
         let (start, end) = period().dates();
         let month = (view_mode.get() == "month").then(|| anchor.get().month);
         let loaded = fetch_state.with(|s| matches!(s, FetchState::Loaded { .. }));
+        if view_mode.get() == "premieres" {
+            return tally(premieres_shown().iter(), local_today(), loaded);
+        }
         filtered_events.with(|list| {
             let shown = list.iter().filter(|e| {
                 e.date.is_some_and(|d| match month {

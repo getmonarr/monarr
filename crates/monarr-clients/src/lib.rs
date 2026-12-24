@@ -860,6 +860,9 @@ pub struct QbittorrentBackend {
     caches_cleared_gen: Arc<AtomicU64>,
     file_cache: QbitFileCache,
     library_inventory: qbit_library::Inventory,
+    /// Looked-up `private` flags by hash, for clients that do not report the field.
+    /// Privacy is part of the hash, so an entry never goes stale.
+    privacy_cache: Arc<StdRwLock<HashMap<String, bool>>>,
     version_cache: QbitVersionCache,
     capabilities_cache: QbitCapabilitiesCache,
     vpn_cache: QbitVpnCache,
@@ -1208,6 +1211,7 @@ impl QbittorrentBackend {
             caches_cleared_gen: Arc::new(AtomicU64::new(0)),
             file_cache: Arc::new(RwLock::new(HashMap::new())),
             library_inventory: Default::default(),
+            privacy_cache: Default::default(),
             version_cache: Arc::new(RwLock::new(None)),
             capabilities_cache: Arc::new(RwLock::new(None)),
             vpn_cache: Arc::new(RwLock::new(None)),
@@ -2251,7 +2255,7 @@ impl QbittorrentBackend {
         let instance_id = self.instance_id();
         Ok(rows
             .into_iter()
-            .map(|q| Self::to_transfer_info(q, instance_id))
+            .map(|q| Self::to_transfer_info(self.with_known_privacy(q), instance_id))
             .collect())
     }
 
@@ -2292,11 +2296,14 @@ impl QbittorrentBackend {
             format!("/api/v2/torrents/info?{}", query.join("&"))
         };
         let body = self.get_json_or_text_with_retry(&path).await?;
-        let rows: Vec<QbitTorrentJson> =
+        let mut rows: Vec<QbitTorrentJson> =
             serde_json::from_str(&body).map_err(|e| MonarrError::Transfer {
                 backend: "qbittorrent".into(),
                 message: format!("invalid JSON from {path}: {e}"),
             })?;
+        if require_complete {
+            self.resolve_missing_privacy(&mut rows).await;
+        }
 
         let instance_id = self.instance_id().to_string();
         let mut out = Vec::with_capacity(rows.len());
@@ -2761,6 +2768,8 @@ impl QbittorrentBackend {
                 ))));
             }
         }
+        qbit_control::require_safe_share_limit_action(req.share_limit_action.as_deref())
+            .map_err(Rejected)?;
         self.ensure_auth().await.map_err(Rejected)?;
         let strict_domains_verified: Vec<String>;
         let (expected_hash, name_hint, is_private, tracker_domain, total_size, raw_source) =
@@ -2785,6 +2794,7 @@ impl QbittorrentBackend {
                             .map_err(Rejected)?;
                     }
                     strict_domains_verified = strict_domains;
+                    self.remember_privacy(&meta.info_hash_v1_hex, meta.is_private);
                     (
                         meta.info_hash_v1_hex.clone(),
                         meta.name.clone(),
@@ -4066,7 +4076,8 @@ fn transmission_state(status: i64, error: i64) -> TransferState {
     match status {
         0 => TransferState::Paused,
         1 | 2 => TransferState::Checking,
-        3 | 4 => TransferState::Downloading,
+        3 => TransferState::Queued,
+        4 => TransferState::Downloading,
         5 | 6 => TransferState::Seeding,
         _ => TransferState::Queued,
     }
@@ -12464,11 +12475,14 @@ mod tests {
         assert_eq!(missing.health, QbitVpnHealth::InterfaceMissing);
         assert!(!missing.interface_present);
 
-        // Empty interface reports Unbound.
+        // Empty interface reports Unbound, which is a choice and not a problem.
         *qb.vpn_cache.write().await = None;
         *iface_cfg.lock().unwrap() = (String::new(), "connected".into());
         let unbound = qb.vpn_status().await.unwrap();
         assert_eq!(unbound.health, QbitVpnHealth::Unbound);
+        assert_eq!(unbound.warnings, Vec::<String>::new());
+        let diagnosis = qb.diagnose_instance().await.unwrap();
+        assert!(!diagnosis.issues.iter().any(|i| i.code.starts_with("vpn")));
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
 use crate::GlobeFlowDeltaRow;
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Utc};
 use monarr_core::{MonarrError, Result};
 use rusqlite::{params, Connection};
 use std::path::{Path, PathBuf};
@@ -267,7 +267,7 @@ impl TelemetryDb {
     }
 
     pub async fn prune_older_than(&self, retention_days: i64) -> Result<usize> {
-        let cutoff = Utc::now() - ChronoDuration::days(retention_days.max(1));
+        let cutoff = monarr_core::utc_days_ago(Utc::now(), retention_days.max(1).unsigned_abs());
         let cutoff_iso = cutoff.to_rfc3339();
         let cutoff_hour = cutoff.format("%Y-%m-%dT%H:00:00Z").to_string();
         let cutoff_day = cutoff.format("%Y-%m-%d").to_string();
@@ -623,6 +623,7 @@ fn apply_batch(conn: &mut Connection, ops: &mut Vec<TelemetryWriteOp>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Duration as ChronoDuration;
     use tempfile::tempdir;
 
     #[tokio::test]

@@ -1051,6 +1051,12 @@ pub(crate) fn validate_config_patch_policy(
                 .into(),
         ));
     }
+    if current.mcp.fence_untrusted_data && !candidate.mcp.fence_untrusted_data {
+        return Err(MonarrError::Policy(
+            "cannot weaken mcp.fence_untrusted_data from true to false via runtime config patch; edit monarr.toml directly and restart"
+                .into(),
+        ));
+    }
     Ok(())
 }
 
@@ -2263,6 +2269,24 @@ mod tests {
         let mut after = before.clone();
         after.racer.irc_bridge.poll_interval_secs = 90;
         assert!(validate_config_patch_policy(&before, &after, &json!({})).is_ok());
+    }
+
+    #[test]
+    fn runtime_patch_cannot_turn_mcp_fencing_off() {
+        let mut fenced = MonarrConfig::default();
+        fenced.mcp.fence_untrusted_data = true;
+        let mut open = fenced.clone();
+        let patch = json!({"mcp":{"fence_untrusted_data":false}});
+        open.apply_json_patch(&patch).unwrap();
+        let err = validate_config_patch_policy(&fenced, &open, &patch).unwrap_err();
+        assert!(
+            err.to_string().contains("mcp.fence_untrusted_data"),
+            "{err}"
+        );
+        // Turning it on, or leaving a file-level choice alone, stays allowed.
+        for (before, after) in [(&open, &fenced), (&open, &open), (&fenced, &fenced)] {
+            assert!(validate_config_patch_policy(before, after, &json!({})).is_ok());
+        }
     }
 
     #[test]

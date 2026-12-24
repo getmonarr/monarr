@@ -17,15 +17,8 @@ enum AuthOutcome {
     BadQuery(&'static str),
 }
 
-fn xml_escape(raw: &str) -> String {
-    raw.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
 fn torznab_xml_error(status: StatusCode, code: u16, description: &str) -> Response {
-    let safe = xml_escape(description);
+    let safe = monarr_core::escape_xml(description);
     let body = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<error code=\"{code}\" description=\"{safe}\"/>"
     );
