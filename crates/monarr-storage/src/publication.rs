@@ -305,6 +305,12 @@ impl StorageEngine {
         validated(path, roots, "source")?;
         regular(path)
     }
+
+    /// Checksum of a small catalog companion, such as a subtitle.
+    pub fn catalog_source_sha256(path: &Path, roots: &[PathBuf]) -> Result<String> {
+        validated(path, roots, "source")?;
+        digest(path)
+    }
 }
 
 impl PreparedFile {

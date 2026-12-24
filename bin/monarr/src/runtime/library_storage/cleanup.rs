@@ -46,6 +46,8 @@ struct Row<'a> {
     keep: &'a Video,
     seeds: Vec<SeedStatus>,
     verified: bool,
+    /// The original's own subtitle files, which go with it.
+    subtitles: Vec<std::path::PathBuf>,
     outcome: std::result::Result<(Place, String), String>,
 }
 
@@ -65,6 +67,7 @@ impl Row<'_> {
         row["verified"] = json!(self.verified);
         row["ready"] = json!(self.outcome.is_ok());
         row["reason"] = json!(self.outcome.as_ref().err());
+        row["subtitles"] = json!(self.subtitles);
         row["torrent"] = json!(self.seeds.first().map(|s| s.transfer_id));
         row
     }
@@ -104,6 +107,8 @@ struct Step {
     fingerprint: String,
     #[serde(skip)]
     bytes: u64,
+    #[serde(skip)]
+    subtitles: usize,
 }
 
 /// Standalone files first. Then one torrent at a time, so stopping early
@@ -129,6 +134,7 @@ impl Plan {
                 name: format!("{} {episode}", row.file.title).trim().to_owned(),
                 fingerprint: fingerprint.clone(),
                 bytes: row.file.bytes,
+                subtitles: row.subtitles.len(),
             });
         }
         for steps in groups.values_mut() {
@@ -417,16 +423,21 @@ impl MonarrRuntime {
             .into_iter()
             .map(|(file, keep, verified)| {
                 let seeds = file.seeds(inventory);
+                let mut subtitles = Vec::new();
                 let outcome = if file.kind != MediaKind::Tv {
                     Err("Movies are compared one at a time. Use Review duplicates.".to_owned())
                 } else if !verified {
                     Err(format!("The {}p copy is not verified yet.", target.px()))
                 } else {
                     match checks.next() {
-                        Some(Ok(check)) => match hold {
-                            Some(reason) => Err(reason.to_owned()),
-                            None => place(&seeds, &check),
-                        },
+                        Some(Ok(check)) => {
+                            let outcome = match hold {
+                                Some(reason) => Err(reason.to_owned()),
+                                None => place(&seeds, &check),
+                            };
+                            subtitles = check.subtitles;
+                            outcome
+                        }
                         Some(Err(reason)) => Err(reason.to_owned()),
                         None => Err("This file could not be checked.".to_owned()),
                     }
@@ -436,6 +447,7 @@ impl MonarrRuntime {
                     keep,
                     seeds,
                     verified,
+                    subtitles,
                     outcome,
                 }
             })
@@ -558,6 +570,7 @@ impl MonarrRuntime {
         );
         let summary = json!({"target_resolution":policy.target_resolution,
             "files":plan.steps().count(),"bytes":plan.steps().map(|s| s.bytes).sum::<u64>(),
+            "subtitles":plan.steps().map(|s| s.subtitles).sum::<usize>(),
             "torrents":torrents,"skipped":skipped});
         Ok((plan, summary))
     }

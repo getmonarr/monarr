@@ -30,18 +30,21 @@ Open **Library → Storage & seeding**. The list at the top shows every larger f
 
 1. Search by title, episode or path. Sort by size, title or age. **Can be deleted** shows what is ready now. **Kept for now** shows everything else, with a count for each reason.
 2. Select files, or use **Select all** for everything that matches your search. Nothing starts selected.
-3. Choose **Review deletion**. Monarr checks every file and torrent again and shows the number of files, their size, each torrent that will stop seeding and any files that will be kept.
+3. Choose **Review deletion**. Monarr checks every file and torrent again and shows the number of files, their size, any subtitle files that go with them, each torrent that will stop seeding and any files that will be kept.
 4. Acknowledge the result and choose **Permanently delete**. The server works through the list, so you can leave the page. It pauses while something is playing. **Stop after this file** ends the run between two files.
 
 A file is ready when all of these are true:
 
 * The smaller copy is verified: same episode, matching running time and at least the same audio languages. Monarr does this in the background when automatic replacement is on.
 * The file has no torrent, or exactly one, and that torrent has met its seeding goals with enough other seeders. Protected tags, categories and hit-and-run rules still apply.
-* No subtitle or other companion file depends on it, and nothing else on disk shares its data except that torrent's download.
+* The smaller copy has a subtitle in every language that Monarr saved for the larger file, either as its own file or as a text track inside the video. Forced subtitles and subtitles for the hard of hearing only match their own kind.
+* No other file shares its name, and nothing else on disk shares its data except that torrent's download.
+
+**Subtitles go with their video.** Subtitle files that Monarr saved for the larger file are deleted right after it. The copy you keep and its subtitles are never touched. A companion file that Monarr did not add, such as artwork or your own subtitle, keeps the larger file in place.
 
 **A torrent stops as a whole.** Deleting one episode of a season pack stops the entire pack. The other episodes stay in your library without seeding, and the review lists them. They remain available to delete later.
 
-Before each deletion Monarr reads both files in full and compares them with the recorded checksums, compares their tracks, and confirms that qBittorrent no longer has the torrent. If a check fails, that file is kept and the run continues with the next one. A review expires after 15 minutes, works once, and covers one exact list. If anything changes, you get a new review and nothing is deleted. A restart ends the run. Files that were not reached are listed again.
+Before each deletion Monarr reads both files and the subtitles in full and compares them with the recorded checksums, compares their tracks, and confirms that qBittorrent no longer has the torrent. If a check fails, that file is kept and the run continues with the next one. A review expires after 15 minutes, works once, and covers one exact list. If anything changes, you get a new review and nothing is deleted. A restart ends the run. Files that were not reached are listed again.
 
 ## Why a copy can be protected
 

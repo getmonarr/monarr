@@ -39,6 +39,13 @@ fn files(count: usize) -> String {
     format!("{count} {}", if count == 1 { "file" } else { "files" })
 }
 
+fn subtitles(count: usize) -> String {
+    format!(
+        "{count} subtitle {}",
+        if count == 1 { "file" } else { "files" }
+    )
+}
+
 fn number(row: &Value, key: &str) -> usize {
     row[key].as_u64().unwrap_or_default() as usize
 }
@@ -523,11 +530,15 @@ impl Cleanup {
         let seed = torrents
             .iter()
             .find(|t| row["torrent"].is_number() && t["transfer_id"] == row["torrent"]);
-        let note = match seed {
+        let own = arr_field(row, &["subtitles"]).len();
+        let mut note = match seed {
             _ if !ready => s_field(row, &["reason"]).to_string(),
             Some(seed) => format!("Stops seeding {}", s_field(seed, &["name"])),
             None => "Not in a torrent".into(),
         };
+        if ready && own > 0 {
+            note = format!("{note} · Also deletes {}", subtitles(own));
+        }
         let keep = &row["keep"];
         article(
             "storage-entry",
@@ -731,6 +742,16 @@ impl Cleanup {
                 files(count),
                 size(plan, "bytes")
             )));
+            let own = number(plan, "subtitles");
+            if own > 0 {
+                body.push(p_t(
+                    "field-hint",
+                    format!(
+                        "{} saved for them will be deleted too. Each {px}p copy has subtitles in the same languages.",
+                        subtitles(own)
+                    ),
+                ));
+            }
             body.push(p_t("field-hint", format!("The verified {px}p copies stay. Monarr checks both files again before each deletion and waits while anything is playing. Snapshots may delay the space you regain.")));
         }
         if !torrents.is_empty() {
@@ -762,14 +783,18 @@ impl Cleanup {
                         let id = s_field(r, &["id"]);
                         s.contains(id) && !kept.contains(id)
                     })
-                    .map(|r| div_t("field-hint", s_field(r, &["path"]).to_string()))
+                    .flat_map(|r| {
+                        let own = arr_field(r, &["subtitles"]).iter();
+                        std::iter::once(&r["path"]).chain(own)
+                    })
+                    .map(|path| div_t("field-hint", path.as_str().unwrap_or_default().to_string()))
                     .collect()
             })
         });
         body.push(details_box(
             "cleanup-details sensitive-text",
             "",
-            text_s(format!("Show {}", files(count))),
+            text_s(format!("Show {}", files(count + number(plan, "subtitles")))),
             paths,
         ));
         let ack = if torrents.is_empty() {

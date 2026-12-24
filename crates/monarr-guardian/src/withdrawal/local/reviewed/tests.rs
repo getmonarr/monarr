@@ -197,107 +197,170 @@ impl Library {
     }
 }
 
-#[tokio::test]
-async fn reviewed_pack_stops_once_and_deletes_only_verified_originals() -> Result<()> {
-    let db = Database::open_in_memory()?;
-    let lib = Library::build(&db).await?;
-    let hash = "a".repeat(40);
-    let size = |n| fs::metadata(lib.old(n)).unwrap().len();
-    let client = Client {
-        row: json!({"hash":hash,"name":"Pack","category":"tv","tags":"",
+/// The pack is seeding, and episodes 1, 2 and 4 have a verified copy.
+struct Fixture {
+    db: Database,
+    lib: Library,
+    g: GuardianEngine,
+    policy: StoragePolicy,
+    client: Client,
+    playing: Arc<AtomicBool>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Fixture {
+    async fn new() -> Result<Self> {
+        let db = Database::open_in_memory()?;
+        let lib = Library::build(&db).await?;
+        let hash = "a".repeat(40);
+        let size = |n| fs::metadata(lib.old(n)).unwrap().len();
+        let client = Client {
+            row: json!({"hash":hash,"name":"Pack","category":"tv","tags":"",
             "save_path":lib.base.join("downloads"),"content_path":lib.base.join("downloads/Pack"),
             "progress":1.0,"amount_left":0,"size":30,"total_size":30,"downloaded":30,"uploaded":60,
             "ratio":2.0,"state":"stalledUP","added_on":Utc::now().timestamp()-500000,
             "seeding_time":400000,"private":true,"tracker":"https://tracker.example/announce",
             "has_tracker_error":false}),
-        files: json!((1..=3)
-            .map(
-                |n| json!({"name":format!("Pack/Example.S01E0{n}.1080p.mkv"),"index":n-1,
+            files: json!((1..=3)
+                .map(
+                    |n| json!({"name":format!("Pack/Example.S01E0{n}.1080p.mkv"),"index":n-1,
                 "size":size(n),"progress":1.0,"priority":1})
-            )
-            .collect::<Vec<_>>()),
-        seeders: Arc::new(AtomicUsize::new(3)),
-        present: Arc::new(AtomicBool::new(true)),
-        deletes: Default::default(),
-    };
-    let (seeders, present, deletes) = (
-        client.seeders.clone(),
-        client.present.clone(),
-        client.deletes.clone(),
-    );
-    let (url, server) = client.serve().await?;
-    let router = TransferRouter::new(ExternalClientsConfig::default());
-    router
-        .register_qbit_backend(Arc::new(QbittorrentBackend::new(QbittorrentConfig {
-            id: Some("home".into()),
-            url,
-            ..Default::default()
-        })?))
-        .await;
-    let playing = Arc::new(AtomicBool::new(false));
-    let playback = playing.clone();
-    let g = GuardianEngine::new(
-        GuardianConfig {
-            dry_run: false,
-            auto_replace_unregistered: true,
-            exhaustive_client_audit: true,
-            ..Default::default()
-        },
-        vec![lib.base.join("downloads")],
-        db.clone(),
-        router,
-        EventBus::default(),
-    )
-    .with_scheduled_write_gate(Some(Arc::new(Permit)))
-    .with_playback_hold(Arc::new(move || playback.load(Ordering::SeqCst)))
-    .with_active_reader_check(Arc::new(|_| false));
-    // The settings on the library this was written for. Automation never stops
-    // an active seed with `cleanup_replaced` on.
-    let policy: StoragePolicy = serde_json::from_value(json!({
+                )
+                .collect::<Vec<_>>()),
+            seeders: Arc::new(AtomicUsize::new(3)),
+            present: Arc::new(AtomicBool::new(true)),
+            deletes: Default::default(),
+        };
+        let (url, server) = client.clone().serve().await?;
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router
+            .register_qbit_backend(Arc::new(QbittorrentBackend::new(QbittorrentConfig {
+                id: Some("home".into()),
+                url,
+                ..Default::default()
+            })?))
+            .await;
+        let playing = Arc::new(AtomicBool::new(false));
+        let playback = playing.clone();
+        let g = GuardianEngine::new(
+            GuardianConfig {
+                dry_run: false,
+                auto_replace_unregistered: true,
+                exhaustive_client_audit: true,
+                ..Default::default()
+            },
+            vec![lib.base.join("downloads")],
+            db.clone(),
+            router,
+            EventBus::default(),
+        )
+        .with_scheduled_write_gate(Some(Arc::new(Permit)))
+        .with_playback_hold(Arc::new(move || playback.load(Ordering::SeqCst)))
+        .with_active_reader_check(Arc::new(|_| false));
+        // The settings on the library this was written for. Automation never stops
+        // an active seed with `cleanup_replaced` on.
+        let policy: StoragePolicy = serde_json::from_value(json!({
         "enabled":true,"cleanup_replaced":true,"permanent_delete":true,"rules":[{
             "tracker_domain":"tracker.example","min_seed_hours":72.0,"min_ratio":1.0,"mode":"both"}]}))
     .unwrap();
-    db.set_kv(STORAGE_POLICY_KEY, &json!(policy)).await?;
-    for n in [1, 2, 4] {
-        assert!(
-            g.prefer_episode_replacement(
-                &policy,
-                &format!("ep{n}"),
-                &format!("sonarr:ef:{n}"),
-                &format!("new{n}"),
-                &lib.probe,
-                Arc::new(|| false),
-            )
-            .await?
-        );
-    }
-    db.with_conn(|c| {
+        db.set_kv(STORAGE_POLICY_KEY, &json!(policy)).await?;
+        for n in [1, 2, 4] {
+            assert!(
+                g.prefer_episode_replacement(
+                    &policy,
+                    &format!("ep{n}"),
+                    &format!("sonarr:ef:{n}"),
+                    &format!("new{n}"),
+                    &lib.probe,
+                    Arc::new(|| false),
+                )
+                .await?
+            );
+        }
+        db.with_conn(|c| {
         c.execute_batch("INSERT INTO import_effects(media_file_id,catalog_item_id,kind,revision,imported_at,state)
             SELECT m.id,m.catalog_item_id,'tv',r.sha256,m.imported_at,'done' FROM media_files m
             JOIN media_file_revisions r ON r.media_file_id=m.id WHERE m.id LIKE 'new%'
             ON CONFLICT DO NOTHING;").unwrap();
         Ok(())
     }).await?;
-    let review = |n: u32| {
-        let g = &g;
-        async move {
-            g.reviewed_originals(vec![(format!("sonarr:ef:{n}"), format!("new{n}"))])
-                .await
-                .map(|mut rows| rows.remove(0))
-        }
-    };
-    let delete = |n: u32, review: String| {
-        let (g, policy, probe) = (&g, &policy, &lib.probe);
-        async move {
-            g.delete_reviewed(
-                policy,
+
+        Ok(Self {
+            db,
+            lib,
+            g,
+            policy,
+            client,
+            playing,
+            server,
+        })
+    }
+
+    async fn review(&self, n: u32) -> Result<std::result::Result<ReviewedOriginal, Held>> {
+        self.g
+            .reviewed_originals(vec![(format!("sonarr:ef:{n}"), format!("new{n}"))])
+            .await
+            .map(|mut rows| rows.remove(0))
+    }
+
+    async fn delete(&self, n: u32, review: &str) -> Result<u64> {
+        self.g
+            .delete_reviewed(
+                &self.policy,
                 &format!("sonarr:ef:{n}"),
                 &format!("new{n}"),
-                probe,
-                &review,
+                &self.lib.probe,
+                review,
             )
             .await
-        }
+    }
+
+    /// A subtitle file with its catalog row, as the subtitle worker leaves it.
+    async fn subtitle(&self, id: &str, video: &Path, language: &str, text: &str) -> PathBuf {
+        let path = video.with_extension(format!("{language}.srt"));
+        fs::write(&path, text).unwrap();
+        let sha = StorageEngine::catalog_source_sha256(&path, &[]).unwrap();
+        let (id, name, language) = (
+            id.to_owned(),
+            path.display().to_string(),
+            language.to_owned(),
+        );
+        let size = text.len() as i64;
+        self.db
+            .with_conn(move |c| {
+                c.execute(
+                    "INSERT INTO subtitle_tracks(id,media_file_id,catalog_item_id,path,language,
+                format,provider,size_bytes,sha256,created_at,updated_at)
+                VALUES(?2,?1,'series',?2,?3,'srt','opensubtitles',?4,?5,'1','1')",
+                    params![id, name, language, size, sha],
+                )
+                .unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        path
+    }
+}
+
+#[tokio::test]
+async fn reviewed_pack_stops_once_and_deletes_only_verified_originals() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let Fixture {
+        db,
+        lib,
+        g,
+        policy,
+        client,
+        playing,
+        server,
+    } = &fixture;
+    let (seeders, present, deletes) = (&client.seeders, &client.present, &client.deletes);
+    let hash = "a".repeat(40);
+    let review = |n: u32| fixture.review(n);
+    let delete = |n: u32, review: String| {
+        let fixture = &fixture;
+        async move { fixture.delete(n, &review).await }
     };
     let intact = |n: u32| {
         assert_eq!(
@@ -334,20 +397,20 @@ async fn reviewed_pack_stops_once_and_deletes_only_verified_originals() -> Resul
         )
     });
     // Two others are too few. The floor is five.
-    assert!(!g.release_allowed(&policy, &hash).await);
-    assert!(g.release_reviewed(&policy, &hash, &files).await.is_err());
+    assert!(!g.release_allowed(policy, &hash).await);
+    assert!(g.release_reviewed(policy, &hash, &files).await.is_err());
     seeders.store(7, Ordering::SeqCst);
-    assert!(g.release_allowed(&policy, &hash).await);
+    assert!(g.release_allowed(policy, &hash).await);
     playing.store(true, Ordering::SeqCst);
-    assert!(g.release_reviewed(&policy, &hash, &files).await.is_err());
+    assert!(g.release_reviewed(policy, &hash, &files).await.is_err());
     playing.store(false, Ordering::SeqCst);
     let mut drifted = files.clone();
     drifted[1].2 = one.fingerprint.clone();
-    assert!(g.release_reviewed(&policy, &hash, &drifted).await.is_err());
-    assert!(g.release_reviewed(&policy, &hash, &[]).await.is_err());
+    assert!(g.release_reviewed(policy, &hash, &drifted).await.is_err());
+    assert!(g.release_reviewed(policy, &hash, &[]).await.is_err());
     assert!(deletes.lock().unwrap().is_empty());
 
-    g.release_reviewed(&policy, &hash, &files).await?;
+    g.release_reviewed(policy, &hash, &files).await?;
     let calls = deletes.lock().unwrap().clone();
     assert_eq!(calls.len(), 1);
     assert!(calls[0].contains(&hash) && calls[0].contains("deleteFiles=false"));
@@ -423,5 +486,103 @@ async fn reviewed_pack_stops_once_and_deletes_only_verified_originals() -> Resul
         30
     );
     server.abort();
+    Ok(())
+}
+
+/// Episode 4 has no torrent, so only its subtitles decide.
+#[tokio::test]
+async fn subtitles_go_with_the_original_only_when_the_kept_copy_has_them() -> Result<()> {
+    let f = Fixture::new().await?;
+    f.client.present.store(false, Ordering::SeqCst);
+    let (old, kept) = (f.lib.old(4), f.lib.kept(4));
+    let (id, new) = ("sonarr:ef:4", "new4");
+    let held = |r: std::result::Result<ReviewedOriginal, Held>| r.unwrap_err();
+    let tracks = |raw: Value| {
+        f.db.with_conn(move |c| {
+            c.execute(
+                "UPDATE media_file_details SET mediainfo_json=?1 WHERE media_file_id='new4'",
+                [json!({"probe_source":"ffprobe","subtitle_tracks":raw}).to_string()],
+            )
+            .unwrap();
+            Ok(())
+        })
+    };
+
+    let es = f.subtitle(id, &old, "es", "hola").await;
+    let fr = f.subtitle(id, &old, "fr", "salut").await;
+    assert_eq!(held(f.review(4).await?), subtitles::UNMATCHED);
+    let kept_es = f.subtitle(new, &kept, "es", "hola, otra vez").await;
+    assert_eq!(held(f.review(4).await?), subtitles::UNMATCHED);
+    // A picture track, a partial track and another language are no substitute.
+    for track in [
+        json!({"codec":"hdmv_pgs_subtitle","language":"fre"}),
+        json!({"codec":"subrip","language":"fre","forced":true}),
+        json!({"codec":"subrip","language":"fre","title":"Signs & Songs"}),
+        json!({"codec":"subrip","language":"ger"}),
+        json!({"codec":"subrip"}),
+    ] {
+        tracks(json!([track])).await?;
+        assert_eq!(held(f.review(4).await?), subtitles::UNMATCHED);
+    }
+    tracks(json!([{"codec":"subrip","language":"fre"}])).await?;
+    let first = f.review(4).await?.unwrap();
+    assert_eq!(first.subtitles, [es.clone(), fr.clone()]);
+
+    // A file Monarr did not add, or a second name for one it did.
+    let notes = old.with_extension("nfo");
+    fs::write(&notes, "notes")?;
+    assert_eq!(held(f.review(4).await?), subtitles::FOREIGN);
+    fs::remove_file(&notes)?;
+    let link = f.lib.base.join("downloads/linked.srt");
+    fs::hard_link(&es, &link)?;
+    assert_eq!(held(f.review(4).await?), subtitles::CHANGED);
+    fs::remove_file(&link)?;
+    // The copy's own subtitle has to be there, not only in the catalog.
+    fs::rename(&kept_es, &link)?;
+    assert_eq!(held(f.review(4).await?), subtitles::UNMATCHED);
+    fs::rename(&link, &kept_es)?;
+    assert_eq!(f.review(4).await?.unwrap(), first);
+
+    // Same size and time, different words: only the checksum can tell.
+    let mtime = fs::metadata(&es)?.modified()?;
+    let write = |text: &str| -> Result<()> {
+        fs::write(&es, text)?;
+        fs::File::options()
+            .write(true)
+            .open(&es)?
+            .set_modified(mtime)?;
+        Ok(())
+    };
+    write("HOLA")?;
+    assert_eq!(f.review(4).await?.unwrap(), first);
+    assert!(f.delete(4, &first.fingerprint).await.is_err());
+    write("hola")?;
+    // One more subtitle since the review.
+    let ru = f.subtitle(id, &old, "ru", "privet").await;
+    f.subtitle(new, &kept, "ru", "privet").await;
+    assert!(f.delete(4, &first.fingerprint).await.is_err());
+    assert!([&old, &es, &fr, &ru].iter().all(|p| p.exists()));
+
+    let last = f.review(4).await?.unwrap();
+    assert_eq!(f.delete(4, &last.fingerprint).await?, 10);
+    assert!(![&old, &es, &fr, &ru].iter().any(|p| p.exists()));
+    assert_eq!(fs::read(&kept)?, b"copy 4");
+    assert_eq!(fs::read(&kept_es)?, b"hola, otra vez");
+    let receipt = f.db.get_kv(&format!("{DELETED}{id}")).await?.unwrap();
+    assert_eq!(receipt["subtitles"].as_array().map(Vec::len), Some(3));
+    let rows: [i64; 3] =
+        f.db.with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT (SELECT count(*) FROM subtitle_tracks WHERE media_file_id='sonarr:ef:4'),
+            (SELECT count(*) FROM subtitle_tracks WHERE media_file_id='new4'),
+            (SELECT count(*) FROM subtitle_history WHERE action='deleted')",
+                [],
+                |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]),
+            )
+            .unwrap())
+        })
+        .await?;
+    assert_eq!(rows, [0, 2, 3]);
+    f.server.abort();
     Ok(())
 }
