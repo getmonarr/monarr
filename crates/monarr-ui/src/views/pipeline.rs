@@ -843,6 +843,24 @@ fn fetch_badges(feed: TransferFeed, scope: BadgeScope, force: bool) {
 }
 
 static INSPECT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Replies the newest inspection still waits for.
+static INSPECT_LEFT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The two-second checks wait for the last one. A newer read drops the replies
+/// of an older one, so a slow client would never show anything new.
+fn inspecting() -> bool {
+    INSPECT_LEFT.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+/// Count one reply. False when a newer inspection has replaced this one.
+fn inspect_reply(seq: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let current = INSPECT_SEQ.load(Relaxed) == seq;
+    if current {
+        INSPECT_LEFT.fetch_sub(1, Relaxed);
+    }
+    current
+}
 
 #[inline(never)]
 fn refresh_inspector(
@@ -854,6 +872,7 @@ fn refresh_inspector(
     let my_seq = INSPECT_SEQ
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         .wrapping_add(1);
+    INSPECT_LEFT.store(2, std::sync::atomic::Ordering::Relaxed);
     let enc = url_encode(&hash);
     let h1 = hash.clone();
     spawn_req_res(
@@ -861,7 +880,7 @@ fn refresh_inspector(
         crate::api::fmt_pre("/api/v1/transfers/", &(enc)),
         None,
         Box::new(move |res| {
-            if INSPECT_SEQ.load(std::sync::atomic::Ordering::Relaxed) == my_seq
+            if inspect_reply(my_seq)
                 && inspected_hash.try_get_untracked().flatten().as_deref() == Some(h1.as_str())
             {
                 let value = inspection::checked_transfer(res, &h1, None);
@@ -876,7 +895,7 @@ fn refresh_inspector(
         crate::api::fmt_wrap("/api/v1/transfers/", &(enc), "/diagnose"),
         None,
         Box::new(move |res| {
-            if INSPECT_SEQ.load(std::sync::atomic::Ordering::Relaxed) == my_seq
+            if inspect_reply(my_seq)
                 && inspected_hash.try_get_untracked().flatten().as_deref() == Some(hash.as_str())
             {
                 let value = res.unwrap_or_else(|_| json!({"cause":"unavailable"}));
@@ -971,11 +990,20 @@ fn run_batch_action(
         "/api/v1/transfers/batch".to_string(),
         Some(body),
         Some(batch_busy),
-        ok_label,
+        "Batch action failed",
         Box::new(move |_| {
             app.toast(
                 "ok",
-                crate::api::sbuf!(ok_label, " (", cnt, " transfer(s))"),
+                crate::api::sbuf!(
+                    ok_label,
+                    " (",
+                    cnt,
+                    if cnt == 1 {
+                        " transfer)"
+                    } else {
+                        " transfers)"
+                    }
+                ),
             );
             app.trigger_refresh();
         }),
@@ -2123,8 +2151,6 @@ fn render_add_transfer_modal(
                                                 ("", "Client Default"),
                                                 ("Default", "Default"),
                                                 ("Stop", "Stop / Pause"),
-                                                ("Remove", "Remove Torrent"),
-                                                ("RemoveWithContent", "Remove + Content"),
                                                 ("EnableSuperSeeding", "Enable Super-Seeding"),
                                             ],
                                         ),
@@ -2535,9 +2561,9 @@ fn transfers_workspace(app: AppState) -> AnyView {
             if n.is_multiple_of(30) {
                 load_clients();
             }
-            if let Some(h) = inspected
-                .filter(|_| inspect_data.with_untracked(|v| v.get("inspect_error").is_none()))
-            {
+            if let Some(h) = inspected.filter(|_| {
+                !inspecting() && inspect_data.with_untracked(|v| v.get("inspect_error").is_none())
+            }) {
                 refresh_inspector(h, inspected_hash, inspect_data, inspect_diag);
             }
         });
@@ -3272,7 +3298,9 @@ fn transfers_workspace(app: AppState) -> AnyView {
                                 k::btn_dis(
                                     "btn xs",
                                     "Apply Cat",
-                                    Box::new(move || batch_busy.get()),
+                                    Box::new(move || {
+                                        batch_busy.get() || batch_cat_in.with(String::is_empty)
+                                    }),
                                     "",
                                     Box::new(move || {
                                         let cat = batch_cat_in.get_untracked();

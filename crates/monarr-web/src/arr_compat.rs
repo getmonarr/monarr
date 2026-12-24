@@ -1,6 +1,12 @@
 //! Shared helpers and DB-backed endpoints for Sonarr/Radarr v3 REST shims.
 
+mod settings;
 pub(crate) mod video_history;
+
+pub(crate) use settings::{
+    import_list_fields, import_list_request, import_list_rows, import_list_tags, listed_items,
+    notification_request, set_notification_flags, take_by_compat_id,
+};
 
 use crate::{check_auth, json_err, monarr_err_response, WebAppState, WebReadCache};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -741,17 +747,478 @@ pub async fn quality_definitions_list(
     }
 }
 
-pub fn normalize_custom_format_v3(val: &Value, fallback_id: u64, kind: MediaKind) -> Value {
-    let compat_id = val
+/// Compat id of a control-plane row, or of a DTO that already carries a numeric one.
+pub(crate) fn row_compat_id(row: &Value) -> Option<u64> {
+    let id = row.get("id")?;
+    id.as_u64().or_else(|| {
+        id.as_str()
+            .filter(|s| !s.is_empty())
+            .map(monarr_scoring::compat_row_id)
+    })
+}
+
+/// The one row a client's numeric id stands for: 404 when none matches, 409 when several do.
+pub(crate) fn find_row_by_compat_id<'a>(
+    rows: &'a [Value],
+    id: u64,
+    resource: &str,
+) -> std::result::Result<&'a Value, Response> {
+    let mut hits = rows.iter().filter(|r| row_compat_id(r) == Some(id));
+    match (hits.next(), hits.next()) {
+        (Some(row), None) => Ok(row),
+        (None, _) => Err(json_err(
+            StatusCode::NOT_FOUND,
+            format!("{resource} {id} not found"),
+        )),
+        (Some(_), Some(_)) => Err(json_err(
+            StatusCode::CONFLICT,
+            format!("{resource} {id} is ambiguous: more than one entry has this id"),
+        )),
+    }
+}
+
+/// Like [`find_row_by_compat_id`], but returns the stored id to write to or delete.
+pub(crate) fn find_row_id_by_compat_id(
+    rows: &[Value],
+    id: u64,
+    resource: &str,
+) -> std::result::Result<String, Response> {
+    let row = find_row_by_compat_id(rows, id, resource)?;
+    Ok(row
         .get("id")
-        .and_then(Value::as_u64)
-        .or_else(|| {
-            val.get("id")
-                .and_then(Value::as_str)
-                .and_then(|s| s.rsplit(':').next())
-                .and_then(|s| s.parse::<u64>().ok())
+        .and_then(Value::as_str)
+        .map_or_else(|| id.to_string(), ToOwned::to_owned))
+}
+
+/// Tag labels by the numeric id clients of this domain use.
+pub(crate) async fn tag_labels_by_id(
+    st: &WebAppState,
+    domain: ArrCompatDomain,
+) -> std::result::Result<HashMap<u64, String>, Response> {
+    match st.control.arr_compat_tags(domain.as_str()).await {
+        Ok(tags) => Ok(labels_by_id(tags.as_array().map_or(&[], Vec::as_slice))),
+        Err(e) if e.is_module_unavailable() => Ok(HashMap::new()),
+        Err(e) => Err(monarr_err_response(&e)),
+    }
+}
+
+/// Labels of `[{"id":7,"label":"4k"}]` by id.
+pub(crate) fn labels_by_id(tags: &[Value]) -> HashMap<u64, String> {
+    tags.iter()
+        .filter_map(|t| {
+            Some((
+                t.get("id").and_then(Value::as_u64)?,
+                t.get("label").and_then(Value::as_str)?.to_string(),
+            ))
         })
-        .unwrap_or(fallback_id);
+        .collect()
+}
+
+/// Numeric ids for stored tag labels. A label without a tag has no id a client could use.
+fn tag_ids_for_labels(labels: &[String], labels_by_id: &HashMap<u64, String>) -> Vec<u64> {
+    let mut ids: Vec<u64> = labels
+        .iter()
+        .filter_map(|label| {
+            labels_by_id
+                .iter()
+                .find(|(_, l)| l.eq_ignore_ascii_case(label))
+                .map(|(id, _)| *id)
+        })
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Tags for a profile write: `sent` when the client sent any, else the stored ones. Stored labels
+/// the client could not see are kept.
+fn merged_tags(
+    sent: Option<&Value>,
+    stored: &[String],
+    labels_by_id: &HashMap<u64, String>,
+) -> std::result::Result<Value, String> {
+    let Some(sent) = sent.filter(|v| !v.is_null()) else {
+        return Ok(json!(stored));
+    };
+    let sent = sent
+        .as_array()
+        .ok_or_else(|| "'tags' must be a list".to_string())?;
+    if let Some(unknown) = sent
+        .iter()
+        .filter_map(Value::as_u64)
+        .find(|id| !labels_by_id.contains_key(id))
+    {
+        return Err(format!("tag {unknown} does not exist"));
+    }
+    let mut tags = sent.clone();
+    tags.extend(
+        stored
+            .iter()
+            .filter(|label| {
+                tag_ids_for_labels(std::slice::from_ref(label), labels_by_id).is_empty()
+            })
+            .map(|label| json!(label)),
+    );
+    Ok(Value::Array(tags))
+}
+
+fn row_text<'a>(row: Option<&'a Value>, key: &str) -> &'a str {
+    row.and_then(|r| r.get(key))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+/// Copies the fields a client sent, under either name, over `base`.
+fn overlay_fields(base: &mut Value, body: &Value, fields: &[(&str, &str)]) {
+    for (name, arr_name) in fields {
+        let sent = body
+            .get(arr_name)
+            .or_else(|| body.get(name))
+            .filter(|v| !v.is_null());
+        if let Some(v) = sent {
+            base[*name] = v.clone();
+        }
+    }
+}
+
+const DELAY_PROFILE_FIELDS: [(&str, &str); 8] = [
+    ("enable_usenet", "enableUsenet"),
+    ("enable_torrent", "enableTorrent"),
+    ("preferred_protocol", "preferredProtocol"),
+    ("usenet_delay_mins", "usenetDelay"),
+    ("torrent_delay_mins", "torrentDelay"),
+    ("bypass_if_highest_quality", "bypassIfHighestQuality"),
+    (
+        "bypass_if_above_custom_format_score",
+        "bypassIfAboveCustomFormatScore",
+    ),
+    ("minimum_custom_format_score", "minimumCustomFormatScore"),
+];
+
+const RELEASE_PROFILE_FIELDS: [(&str, &str); 5] = [
+    ("required", "required"),
+    ("ignored", "ignored"),
+    ("air_date_restriction", "airDateRestriction"),
+    ("air_date_grace_period_hours", "airDateGracePeriod"),
+    (
+        "allow_season_pack_without_all_episodes_aired",
+        "allowSeasonPackWithoutAllEpisodesAired",
+    ),
+];
+
+pub(crate) fn delay_profile_from_row(
+    row: &Value,
+    kind: MediaKind,
+    labels_by_id: &HashMap<u64, String>,
+) -> std::result::Result<monarr_scoring::DelayProfile, String> {
+    let order = row
+        .get("order_index")
+        .or_else(|| row.get("order"))
+        .and_then(Value::as_i64)
+        .and_then(|n| i32::try_from(n).ok())
+        .unwrap_or(0);
+    monarr_scoring::DelayProfile::from_row_json(
+        row.get("profile_json").unwrap_or(row),
+        row_text(Some(row), "id"),
+        row.get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("Delay Profile"),
+        kind,
+        order,
+        labels_by_id,
+    )
+}
+
+pub(crate) fn release_profile_from_row(
+    row: &Value,
+    kind: MediaKind,
+    labels_by_id: &HashMap<u64, String>,
+) -> std::result::Result<monarr_scoring::ReleaseProfile, String> {
+    let inner = row.get("profile_json").unwrap_or(row);
+    monarr_scoring::ReleaseProfile::from_row_json(
+        inner,
+        row_text(Some(row), "id"),
+        row.get("name")
+            .or_else(|| inner.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("Release Profile"),
+        kind,
+        row.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        labels_by_id,
+    )
+}
+
+fn unreadable_profile(row: &Value, what: &str, error: &str) {
+    tracing::warn!(
+        id = row_text(Some(row), "id"),
+        error,
+        "stored {what} cannot be read"
+    );
+}
+
+/// `/api/v3/delayprofile` fields of a stored row. A row that cannot be read shows as defaults.
+pub(crate) fn delay_profile_dto(
+    row: &Value,
+    kind: MediaKind,
+    labels_by_id: &HashMap<u64, String>,
+) -> Value {
+    let dp = delay_profile_from_row(row, kind, labels_by_id).unwrap_or_else(|e| {
+        unreadable_profile(row, "delay profile", &e);
+        monarr_scoring::DelayProfile {
+            order: 0,
+            ..Default::default()
+        }
+    });
+    json!({
+        "id": row_compat_id(row).unwrap_or(0),
+        "enableUsenet": dp.enable_usenet,
+        "enableTorrent": dp.enable_torrent,
+        "preferredProtocol": dp.preferred_protocol,
+        "usenetDelay": dp.usenet_delay_mins,
+        "torrentDelay": dp.torrent_delay_mins,
+        "bypassIfHighestQuality": dp.bypass_if_highest_quality,
+        "bypassIfAboveCustomFormatScore": dp.bypass_if_above_custom_format_score,
+        "minimumCustomFormatScore": dp.minimum_custom_format_score,
+        "order": dp.order,
+        "tags": tag_ids_for_labels(&dp.tags, labels_by_id),
+    })
+}
+
+/// `/api/v3/releaseprofile` fields of a stored row. A row that cannot be read shows as empty.
+pub(crate) fn release_profile_dto(
+    row: &Value,
+    kind: MediaKind,
+    labels_by_id: &HashMap<u64, String>,
+) -> Value {
+    let rp = release_profile_from_row(row, kind, labels_by_id).unwrap_or_else(|e| {
+        unreadable_profile(row, "release profile", &e);
+        monarr_scoring::ReleaseProfile {
+            name: row_text(Some(row), "name").to_string(),
+            ..Default::default()
+        }
+    });
+    json!({
+        "id": row_compat_id(row).unwrap_or(0),
+        "name": rp.name,
+        "enabled": rp.enabled,
+        "required": rp.required,
+        "ignored": rp.ignored,
+        "indexerId": rp.indexer_ids.first().map_or(0, |id| monarr_scoring::compat_row_id(id)),
+        "tags": tag_ids_for_labels(&rp.tags, labels_by_id),
+    })
+}
+
+/// Control-plane request for a delay profile write. Fields the client left out keep the value of
+/// `existing`; a value that cannot be read is an error.
+pub(crate) fn delay_profile_request(
+    body: &Value,
+    existing: Option<&Value>,
+    kind: MediaKind,
+    default_order: i64,
+    labels_by_id: &HashMap<u64, String>,
+) -> std::result::Result<Value, String> {
+    if !body.is_object() {
+        return Err("delayprofile expects a JSON object".into());
+    }
+    let stored = existing.and_then(|row| {
+        delay_profile_from_row(row, kind, labels_by_id)
+            .map_err(|e| unreadable_profile(row, "delay profile", &e))
+            .ok()
+    });
+    let order = match body.get("order").or_else(|| body.get("order_index")) {
+        Some(v) if !v.is_null() => v
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| "'order' must be a whole number in range".to_string())?,
+        _ => stored
+            .as_ref()
+            .map_or(i32::try_from(default_order).unwrap_or(0), |dp| dp.order),
+    };
+    let mut merged = stored.as_ref().map_or_else(|| json!({}), |dp| json!(dp));
+    overlay_fields(&mut merged, body, &DELAY_PROFILE_FIELDS);
+    merged["tags"] = merged_tags(
+        body.get("tags"),
+        stored.as_ref().map_or(&[], |dp| dp.tags.as_slice()),
+        labels_by_id,
+    )?;
+    let name = [row_text(Some(body), "name"), row_text(existing, "name")]
+        .into_iter()
+        .map(str::trim)
+        .find(|n| !n.is_empty())
+        .unwrap_or("Delay Profile");
+    let id = row_text(existing, "id");
+    let profile =
+        monarr_scoring::DelayProfile::from_row_json(&merged, id, name, kind, order, labels_by_id)?;
+    let mut req = json!({
+        "kind": kind.as_str(),
+        "name": name,
+        "order_index": order,
+        "profile_json": profile,
+    });
+    if !id.is_empty() {
+        req["id"] = json!(id);
+    }
+    Ok(req)
+}
+
+/// Control-plane request for a release profile write, by the rules of [`delay_profile_request`].
+/// `indexer_id` is the stored id behind the `indexerId` the client sent, if it sent one.
+pub(crate) fn release_profile_request(
+    body: &Value,
+    existing: Option<&Value>,
+    kind: MediaKind,
+    indexer_ids: Option<Vec<String>>,
+    labels_by_id: &HashMap<u64, String>,
+) -> std::result::Result<Value, String> {
+    if !body.is_object() {
+        return Err("releaseprofile expects a JSON object".into());
+    }
+    let stored = existing.and_then(|row| {
+        release_profile_from_row(row, kind, labels_by_id)
+            .map_err(|e| unreadable_profile(row, "release profile", &e))
+            .ok()
+    });
+    let enabled = match body.get("enabled") {
+        Some(v) if !v.is_null() => v
+            .as_bool()
+            .ok_or_else(|| "'enabled' must be true or false".to_string())?,
+        _ => stored.as_ref().is_none_or(|rp| rp.enabled),
+    };
+    let mut merged = stored.as_ref().map_or_else(|| json!({}), |rp| json!(rp));
+    overlay_fields(&mut merged, body, &RELEASE_PROFILE_FIELDS);
+    if let Some(ids) = indexer_ids {
+        merged["indexer_ids"] = json!(ids);
+    }
+    merged["tags"] = merged_tags(
+        body.get("tags"),
+        stored.as_ref().map_or(&[], |rp| rp.tags.as_slice()),
+        labels_by_id,
+    )?;
+    let name = [row_text(Some(body), "name"), row_text(existing, "name")]
+        .into_iter()
+        .map(str::trim)
+        .find(|n| !n.is_empty())
+        .unwrap_or("Release Profile");
+    let id = row_text(existing, "id");
+    let profile = monarr_scoring::ReleaseProfile::from_row_json(
+        &merged,
+        id,
+        name,
+        kind,
+        enabled,
+        labels_by_id,
+    )?;
+    let mut req = json!({
+        "kind": kind.as_str(),
+        "name": name,
+        "enabled": enabled,
+        "profile_json": profile,
+    });
+    if !id.is_empty() {
+        req["id"] = json!(id);
+    }
+    Ok(req)
+}
+
+/// Moves a delay profile behind `after` (first when that is missing or 0) and stores the new order
+/// of every profile, in the row and in its JSON.
+pub(crate) async fn reorder_delay_profiles(
+    st: &WebAppState,
+    domain: ArrCompatDomain,
+    id: u64,
+    after: Option<u64>,
+) -> std::result::Result<(Vec<Value>, HashMap<u64, String>), Response> {
+    let kind = domain.media_kind();
+    let mut rows = match st.control.delay_profiles_list(Some(kind)).await {
+        Ok(Value::Array(rows)) => rows,
+        Ok(_) => Vec::new(),
+        Err(e) => return Err(monarr_err_response(&e)),
+    };
+    let labels = tag_labels_by_id(st, domain).await?;
+    rows.sort_by_key(|r| {
+        r.get("order_index")
+            .and_then(Value::as_i64)
+            .unwrap_or(i64::MAX)
+    });
+    let position = |rows: &[Value], id: u64| {
+        let row = find_row_by_compat_id(rows, id, "delayprofile")?;
+        Ok::<_, Response>(rows.iter().position(|r| std::ptr::eq(r, row)).unwrap_or(0))
+    };
+    let from = position(&rows, id)?;
+    let moved = rows.remove(from);
+    let to = match after.filter(|&n| n > 0) {
+        Some(after) => position(&rows, after)? + 1,
+        None => 0,
+    };
+    rows.insert(to, moved);
+
+    let mut saved = Vec::with_capacity(rows.len());
+    for (idx, row) in rows.iter().enumerate() {
+        let order = idx + 1;
+        let mut profile_json = row
+            .get("profile_json")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if let Some(obj) = profile_json.as_object_mut() {
+            obj.insert("order".to_string(), json!(order));
+        }
+        let req = json!({
+            "id": row.get("id"),
+            "kind": kind.as_str(),
+            "name": row.get("name").and_then(Value::as_str).unwrap_or("Delay Profile"),
+            "order_index": order,
+            "profile_json": profile_json,
+        });
+        match st.control.upsert_delay_profile(req).await {
+            Ok(v) => saved.push(v),
+            Err(e) => return Err(monarr_err_response(&e)),
+        }
+    }
+    Ok((saved, labels))
+}
+
+/// Stored indexer for the `indexerId` of a release profile body: `None` when the client left it
+/// out, an empty list for 0 (all indexers).
+pub(crate) async fn release_profile_indexers(
+    st: &WebAppState,
+    body: &Value,
+    existing: Option<&Value>,
+) -> std::result::Result<Option<Vec<String>>, Response> {
+    let Some(raw) = body.get("indexerId").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(id) = raw.as_u64() else {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "'indexerId' must be a whole number",
+        ));
+    };
+    if id == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    // A client sends back what it was shown, even when that indexer is gone by now.
+    let shown = existing.and_then(|row| {
+        let ids = release_profile_from_row(row, MediaKind::Tv, &HashMap::new())
+            .ok()?
+            .indexer_ids;
+        (monarr_scoring::compat_row_id(ids.first()?) == id).then_some(ids)
+    });
+    if shown.is_some() {
+        return Ok(shown);
+    }
+    let rows = crate::radarr_compat::load_native_indexers(st).await?;
+    match find_row_id_by_compat_id(&rows, id, "indexer") {
+        Ok(rid) => Ok(Some(vec![rid])),
+        Err(resp) if resp.status() == StatusCode::NOT_FOUND => Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!("indexer {id} does not exist"),
+        )),
+        Err(resp) => Err(resp),
+    }
+}
+
+pub fn normalize_custom_format_v3(val: &Value, fallback_id: u64, kind: MediaKind) -> Value {
+    let compat_id = row_compat_id(val).unwrap_or(fallback_id);
     if let Ok(ccf) = CustomFormat::from_canonical_or_arr_json(val, kind) {
         return ccf.format.to_arr_v3_json_for_kind(compat_id, kind);
     }
@@ -817,6 +1284,16 @@ pub async fn custom_formats_list(
                 .enumerate()
                 .map(|(idx, v)| normalize_custom_format_v3(v, idx as u64 + 1, kind))
                 .collect();
+            let mut seen = HashSet::new();
+            for id in normalized.iter().filter_map(row_compat_id) {
+                if !seen.insert(id) {
+                    tracing::warn!(
+                        id,
+                        kind = kind.as_str(),
+                        "custom formats share a compat id; reads and writes by this id are refused"
+                    );
+                }
+            }
             Json(Value::Array(normalized)).into_response()
         }
         Ok(v) => Json(v).into_response(),
@@ -845,25 +1322,7 @@ pub async fn quality_profiles_list(
     let Some(arr) = profiles_val.as_array() else {
         return Json(profiles_val).into_response();
     };
-    let parsed_cfs: Vec<(u64, CustomFormat)> = st
-        .control
-        .arr_compat_custom_formats(kind)
-        .await
-        .ok()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, v)| {
-            let cid = v
-                .get("id")
-                .and_then(Value::as_u64)
-                .unwrap_or(idx as u64 + 1);
-            CustomFormat::from_canonical_or_arr_json(v, kind)
-                .ok()
-                .map(|ccf| (cid, ccf.format))
-        })
-        .collect();
+    let parsed_cfs = crate::sonarr_compat::load_parsed_cfs(&st, kind).await;
     let cf_refs: Vec<(u64, &CustomFormat)> = parsed_cfs.iter().map(|(id, cf)| (*id, cf)).collect();
     let normalized: Vec<Value> = arr
         .iter()
@@ -1609,6 +2068,42 @@ pub(crate) async fn config_host_get_with_cfg(
     .into_response()
 }
 
+/// Sonarr/Radarr "Use Hardlinks instead of Copy", derived from the import mode in effect.
+pub(crate) fn imports_use_hardlinks(cfg: &Value) -> bool {
+    matches!(
+        cfg.pointer("/storage/import_mode").and_then(Value::as_str),
+        None | Some("hardlink" | "hardlink_or_copy")
+    )
+}
+
+/// Config patch for a `config/mediamanagement` PUT. Clients send the whole object back, so
+/// `copyUsingHardlinks` only changes the import mode when it differs from the current value;
+/// an echo must not turn `move` or `reflink` into `copy`.
+pub(crate) async fn mediamanagement_patch(
+    st: &WebAppState,
+    body: &Value,
+) -> std::result::Result<serde_json::Map<String, Value>, Response> {
+    let mut patch = serde_json::Map::new();
+    if let Some(wanted) = body.get("copyUsingHardlinks").and_then(Value::as_bool) {
+        let cfg = st
+            .control
+            .get_redacted_config()
+            .await
+            .map_err(|e| monarr_err_response(&e))?;
+        if wanted != imports_use_hardlinks(&cfg) {
+            let mode = if wanted { "hardlink_or_copy" } else { "copy" };
+            patch.insert("storage".to_string(), json!({ "import_mode": mode }));
+        }
+    }
+    if let Some(extra) = body.get("importExtraFiles").and_then(Value::as_bool) {
+        patch.insert(
+            "media".to_string(),
+            json!({ "artwork_sidecar_read": extra }),
+        );
+    }
+    Ok(patch)
+}
+
 pub async fn config_mediamanagement_get(
     st: WebAppState,
     domain: ArrCompatDomain,
@@ -1623,10 +2118,7 @@ pub async fn config_mediamanagement_get(
         .get_redacted_config()
         .await
         .unwrap_or(Value::Null);
-    let copy_using_hardlinks = cfg_val
-        .pointer("/storage/preserve_hardlinks_default")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let copy_using_hardlinks = imports_use_hardlinks(&cfg_val);
     let import_extra_files = cfg_val
         .pointer("/media/artwork_sidecar_read")
         .and_then(Value::as_bool)
@@ -2129,6 +2621,62 @@ pub(crate) async fn queue_grab_by_id(
 mod tests {
     use super::*;
 
+    struct ImportModeControl(&'static str);
+
+    #[async_trait::async_trait]
+    impl monarr_kernel::ControlPlane for ImportModeControl {
+        async fn status_json(&self) -> monarr_core::Result<Value> {
+            Ok(json!({}))
+        }
+        async fn list_modules(&self) -> Vec<monarr_core::ModuleDescriptor> {
+            Vec::new()
+        }
+        async fn toggle_module(
+            &self,
+            _id: monarr_core::ModuleId,
+            _enabled: bool,
+        ) -> monarr_core::Result<monarr_core::ModuleDescriptor> {
+            Err(monarr_core::MonarrError::ModuleUnavailable("test".into()))
+        }
+        async fn get_redacted_config(&self) -> monarr_core::Result<Value> {
+            Ok(json!({ "storage": { "import_mode": self.0 } }))
+        }
+        async fn patch_config(&self, patch: Value) -> monarr_core::Result<Value> {
+            Ok(patch)
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_using_hardlinks_follows_and_changes_the_real_import_mode() {
+        for (mode, shown, flipped) in [
+            ("hardlink", true, "copy"),
+            ("hardlink_or_copy", true, "copy"),
+            ("copy", false, "hardlink_or_copy"),
+            ("move", false, "hardlink_or_copy"),
+            ("reflink", false, "hardlink_or_copy"),
+        ] {
+            let st = WebAppState {
+                cfg: crate::WebConfig::default(),
+                control: std::sync::Arc::new(ImportModeControl(mode)),
+                mcp: None,
+                events: monarr_core::EventBus::default(),
+            };
+            let cfg = st.control.get_redacted_config().await.unwrap();
+            assert_eq!(imports_use_hardlinks(&cfg), shown, "{mode}");
+
+            // Sending back what GET showed must not touch the mode.
+            let echo = mediamanagement_patch(&st, &json!({ "copyUsingHardlinks": shown }))
+                .await
+                .unwrap();
+            assert!(echo.is_empty(), "{mode}: {echo:?}");
+
+            let patch = mediamanagement_patch(&st, &json!({ "copyUsingHardlinks": !shown }))
+                .await
+                .unwrap();
+            assert_eq!(patch["storage"]["import_mode"], flipped, "{mode}");
+        }
+    }
+
     #[test]
     fn normalizes_custom_format_and_hydrates_quality_profile_format_items_v3() {
         let raw_cf = json!({
@@ -2145,8 +2693,10 @@ mod tests {
                 }
             ]
         });
+        // The id comes from the stored id alone, never from the position given as a fallback.
+        let cf_id = monarr_scoring::compat_row_id("trash:movie:dv-hdr10");
         let v3_cf = normalize_custom_format_v3(&raw_cf, 17, MediaKind::Movie);
-        assert_eq!(v3_cf["id"], 17);
+        assert_eq!(v3_cf["id"], cf_id);
         assert_eq!(v3_cf["name"], "DV HDR10");
         assert_eq!(v3_cf["includeCustomFormatWhenRenaming"], true);
         assert!(v3_cf["specifications"].is_array());
@@ -2157,11 +2707,11 @@ mod tests {
         let qp_val = serde_json::to_value(&qp).unwrap();
 
         let v3_qp =
-            normalize_quality_profile_v3(&qp_val, 6, MediaKind::Movie, &[(17, &ccf.format)]);
+            normalize_quality_profile_v3(&qp_val, 6, MediaKind::Movie, &[(cf_id, &ccf.format)]);
         assert_eq!(v3_qp["id"], 6);
         let format_items = v3_qp["formatItems"].as_array().unwrap();
         assert_eq!(format_items.len(), 1);
-        assert_eq!(format_items[0]["format"], 17);
+        assert_eq!(format_items[0]["format"], cf_id);
         assert_eq!(format_items[0]["name"], "DV HDR10");
         assert_eq!(format_items[0]["score"], 1500);
     }

@@ -101,6 +101,9 @@ pub struct StrikeEntry {
     downloaded_bytes: Option<u64>,
     #[serde(default)]
     progress_bits: Option<u64>,
+    /// When the client last had this download waiting for a free slot.
+    #[serde(default)]
+    last_queued_at: Option<DateTime<Utc>>,
     pub stalled_strikes: u32,
     pub slow_strikes: u32,
     pub first_stalled_at: Option<DateTime<Utc>>,
@@ -1329,8 +1332,16 @@ fn category_allowed(t: &TransferInfo, cfg: &CleanuperrConfig) -> bool {
 }
 
 fn stalled_grace(cfg: &CleanuperrConfig) -> ChronoDuration {
-    i64::try_from(cfg.stalled_threshold_minutes.max(5))
+    grace_minutes(cfg.stalled_threshold_minutes, 5)
+}
+
+/// A waiting time from the settings. One too large to represent never ends, so nothing is
+/// removed because of it.
+fn grace_minutes(minutes: impl TryInto<i64>, at_least: i64) -> ChronoDuration {
+    minutes
+        .try_into()
         .ok()
+        .map(|minutes| minutes.max(at_least))
         .and_then(ChronoDuration::try_minutes)
         .unwrap_or(ChronoDuration::MAX)
 }
@@ -1421,13 +1432,9 @@ fn evaluate_cleanuperr_candidates_with_hydration<'a>(
     }
 
     let stalled_grace = stalled_grace(cfg);
-    let unreg_grace = ChronoDuration::minutes(
-        i64::try_from(cfg.unregistered_grace_minutes)
-            .unwrap_or(60)
-            .max(15),
-    );
-    let meta_timeout = ChronoDuration::minutes(pcfg.queue_metadata_timeout_mins.max(5));
-    let unlinked_grace = ChronoDuration::minutes(pcfg.unlinked_download_grace_mins.max(5));
+    let unreg_grace = grace_minutes(cfg.unregistered_grace_minutes, 15);
+    let meta_timeout = grace_minutes(pcfg.queue_metadata_timeout_mins, 5);
+    let unlinked_grace = grace_minutes(pcfg.unlinked_download_grace_mins, 5);
 
     let mut out = Vec::new();
     for tr in transfers {
@@ -1448,7 +1455,16 @@ fn evaluate_cleanuperr_candidates_with_hydration<'a>(
             }
             entry.downloaded_bytes = Some(tr.downloaded_bytes);
             entry.progress_bits = Some(tr.progress.to_bits());
+            if tr.state == TransferState::Queued {
+                entry.last_queued_at = Some(now);
+            }
         }
+        // Waiting for a free slot in the client is not a stall, and neither is that time.
+        let last_queued_at = strikes
+            .entries
+            .get(&hash_low)
+            .and_then(|entry| entry.last_queued_at);
+        let waited_since = |at: DateTime<Utc>| now - last_queued_at.map_or(at, |q| at.max(q));
 
         // 1. Malware pattern match (instant blocklist + quarantine/remove).
         if let Some((path, pat)) = match_malware_pattern(tr, pcfg) {
@@ -1518,9 +1534,8 @@ fn evaluate_cleanuperr_candidates_with_hydration<'a>(
                 .client_state
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case("metaDL"))
-                || (matches!(tr.state, TransferState::Downloading | TransferState::Queued)
-                    && tr.total_bytes == 0))
-            && (now - tr.added_at) >= meta_timeout;
+                || (tr.state == TransferState::Downloading && tr.total_bytes == 0))
+            && waited_since(tr.added_at) >= meta_timeout;
         if is_meta_timeout {
             out.push(CleanuperrCandidate {
                 transfer: tr,
@@ -1534,10 +1549,7 @@ fn evaluate_cleanuperr_candidates_with_hydration<'a>(
         }
 
         let active_incomplete = !progressing
-            && matches!(
-                tr.state,
-                TransferState::Downloading | TransferState::Queued | TransferState::Error
-            )
+            && matches!(tr.state, TransferState::Downloading | TransferState::Error)
             && tr.progress < 0.9999;
 
         // 5. Stalled download strike counter.
@@ -1547,7 +1559,7 @@ fn evaluate_cleanuperr_candidates_with_hydration<'a>(
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case("stalledDL"))
                 || tr.download_rate_bps <= pcfg.stalled_min_speed_bps)
-            && (now - tr.last_activity_at.unwrap_or(tr.added_at)) >= stalled_grace;
+            && waited_since(tr.last_activity_at.unwrap_or(tr.added_at)) >= stalled_grace;
         if stalled_now && !(pcfg.stalled_ignore_private_trackers && tr.is_private) {
             if !hydration_degraded {
                 let count = strikes.inc_stalled(&hash_low, now);
@@ -1575,7 +1587,7 @@ fn evaluate_cleanuperr_candidates_with_hydration<'a>(
             && active_incomplete
             && tr.download_rate_bps > 0
             && tr.download_rate_bps < pcfg.slow_min_speed_bps
-            && (now - tr.added_at) >= stalled_grace;
+            && waited_since(tr.added_at) >= stalled_grace;
         if slow_now && !(pcfg.stalled_ignore_private_trackers && tr.is_private) {
             if !hydration_degraded {
                 let count = strikes.inc_slow(&hash_low, now);
@@ -1903,8 +1915,62 @@ async fn quarantine_or_clean_malware(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_waiting_times_never_end_instead_of_panicking() {
+        assert_eq!(grace_minutes(60u64, 15), ChronoDuration::minutes(60));
+        assert_eq!(grace_minutes(-3i64, 5), ChronoDuration::minutes(5));
+        assert_eq!(grace_minutes(u64::MAX, 15), ChronoDuration::MAX);
+        assert_eq!(grace_minutes(i64::MAX, 5), ChronoDuration::MAX);
+    }
     use monarr_core::config::GuardianConfig;
     use monarr_core::{TransferAction, TransferBackend, TransferBackendKind};
+
+    #[test]
+    fn a_download_waiting_for_a_slot_is_not_stalled() {
+        let start = Utc::now();
+        let qbit = TransferBackendKind::Qbittorrent;
+        let mut sized = sample_transfer("sized", qbit, None, None, 1, start);
+        sized.progress = 0.0;
+        sized.downloaded_bytes = 0;
+        let mut magnet = sized.clone();
+        magnet.info_hash = "magnet".into();
+        magnet.total_bytes = 0;
+        let mut rows = vec![sized, magnet];
+        let policy = CleanuperrPolicyConfig {
+            stalled_max_strikes: 1,
+            ..Default::default()
+        };
+        let mut strikes = StrikeCounter::default();
+        let mut verdicts = |state, client_state: &str, minutes| {
+            for row in &mut rows {
+                row.state = state;
+                row.client_state = Some(client_state.into());
+            }
+            let mut found: Vec<_> = evaluate_cleanuperr_candidates(
+                &rows,
+                &CleanuperrConfig::default(),
+                &policy,
+                &GuardianConfig::default(),
+                &ProtectedInodeContext::default(),
+                &mut strikes,
+                start + ChronoDuration::minutes(minutes),
+            )
+            .into_iter()
+            .map(|c| c.verdict)
+            .collect();
+            found.sort();
+            found
+        };
+        assert!(verdicts(TransferState::Queued, "queuedDL", 0).is_empty());
+        assert!(verdicts(TransferState::Queued, "queuedDL", 600).is_empty());
+        // The waiting time starts once the client gives it a slot.
+        assert!(verdicts(TransferState::Downloading, "stalledDL", 602).is_empty());
+        assert_eq!(
+            verdicts(TransferState::Downloading, "stalledDL", 1200),
+            ["metadata_timeout", "stalled_candidate_for_swap"]
+        );
+    }
 
     fn sample_transfer(
         hash: &str,

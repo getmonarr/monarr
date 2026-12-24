@@ -21,6 +21,7 @@ pub use catalog::{EpisodePreference, InodeWatch, MediaRevision};
 mod ecosystem;
 mod import_effects;
 mod profiles;
+pub use profiles::tag_compat_id;
 mod reader_deliveries;
 pub use reader_deliveries::ReaderDeliveryAction;
 mod reader_pages;
@@ -222,6 +223,9 @@ pub struct QualityProfileRow {
     pub source_app: Option<String>,
     pub profile_json: serde_json::Value,
     pub updated_at: DateTime<Utc>,
+    /// See [`Database::quality_profile_numbers`]. Filled in on read and ignored on write.
+    #[serde(default)]
+    pub compat_id: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -289,6 +293,8 @@ pub struct SonarrCompatWantedRow {
     pub episode: Option<i32>,
     pub title: String,
     pub air_or_release_at: Option<DateTime<Utc>>,
+    /// The provider's local date (`YYYY-MM-DD`), when it was stored.
+    pub air_date: Option<String>,
     pub has_file: bool,
     pub monitored: bool,
     pub current_quality: Option<String>,

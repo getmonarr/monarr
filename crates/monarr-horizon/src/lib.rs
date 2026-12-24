@@ -592,16 +592,6 @@ impl HorizonEngine {
             }
             Ok(batch) => {
                 let count = batch.sightings.len() + batch.epguides_entries.len();
-                self.http
-                    .record_source_result(
-                        &self.db,
-                        source,
-                        batch.etag,
-                        batch.last_modified,
-                        Some(count as u32),
-                        None,
-                    )
-                    .await;
                 if batch.http_fetched {
                     if let Ok(true) =
                         record_parser_drift_if_needed(&self.db, source, prev_count, count as u32)
@@ -633,6 +623,17 @@ impl HorizonEngine {
                         Err(e) => {
                             let msg = format!("reconcile error: {e}");
                             warn!(source, error = %msg, "horizon batch reconcile failed");
+                            // Without the new etag, the next sync fetches this content again.
+                            self.http
+                                .record_source_result(
+                                    &self.db,
+                                    source,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(&msg),
+                                )
+                                .await;
                             reports.push(SourceSyncReport {
                                 source: source.to_string(),
                                 status: "error".to_string(),
@@ -643,6 +644,16 @@ impl HorizonEngine {
                         }
                     }
                 }
+                self.http
+                    .record_source_result(
+                        &self.db,
+                        source,
+                        batch.etag,
+                        batch.last_modified,
+                        Some(count as u32),
+                        None,
+                    )
+                    .await;
                 reports.push(SourceSyncReport {
                     source: source.to_string(),
                     status: "ok".to_string(),
@@ -899,7 +910,7 @@ impl HorizonEngine {
                 if it.kind == "tv" {
                     let is_new = it.premiere_kind.as_deref() == Some("new_series")
                         || (it.season == Some(1) && it.episode == Some(1))
-                        || (it.is_new_series && it.episode == Some(1));
+                        || (it.is_new_series && it.season.is_none() && it.episode == Some(1));
                     let is_returning = !is_new
                         && (it.premiere_kind.as_deref() == Some("returning_season")
                             || (it.season.unwrap_or(0) > 1 && it.episode == Some(1)));
@@ -1008,22 +1019,7 @@ impl HorizonEngine {
         const MAX_HTTP_CALLS: usize = 64;
         const MISS_KV_KEY: &str = "horizon:tmdb_miss_cache";
         const MISS_TTL_HOURS: i64 = 72;
-        const MISS_MAX_ENTRIES: usize = 1000;
-
-        let candidates = match self
-            .db
-            .horizon_list_titles_for_tmdb_enrichment(CANDIDATE_FETCH)
-            .await
-        {
-            Ok(rows) => rows,
-            Err(e) => {
-                warn!(error = %e, "horizon tmdb enrichment candidate query failed");
-                return 0;
-            }
-        };
-        if candidates.is_empty() {
-            return 0;
-        }
+        const MISS_MAX_ENTRIES: usize = 4000;
 
         let now = Utc::now();
         let mut miss_cache: HashMap<String, String> = self
@@ -1041,6 +1037,19 @@ impl HorizonEngine {
                 .is_some_and(|dt| now - dt.with_timezone(&Utc) < Duration::hours(MISS_TTL_HOURS))
         });
         let mut cache_dirty = miss_cache.len() != prev_len;
+
+        // Look past the titles asked recently, or they would keep the others from their turn.
+        let candidates = match self
+            .db
+            .horizon_list_titles_for_tmdb_enrichment(CANDIDATE_FETCH + miss_cache.len())
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                warn!(error = %e, "horizon tmdb enrichment candidate query failed");
+                return 0;
+            }
+        };
 
         let mut enriched = 0usize;
         let mut processed = 0usize;
@@ -1164,6 +1173,11 @@ impl HorizonEngine {
                 }
             };
 
+            // TMDB may know a title without having a poster or a description for it.
+            if matches!(lookup_res, Ok(_) | Err(TmdbEnrichErr::NotFound)) {
+                miss_cache.insert(row.id.clone(), now.to_rfc3339());
+                cache_dirty = true;
+            }
             match lookup_res {
                 Ok(Some((tid, primary, fallback))) => {
                     let patch = extract_tmdb_patch(&row.id, tid, &primary, fallback.as_ref());
@@ -1173,13 +1187,7 @@ impl HorizonEngine {
                         enriched += 1;
                     }
                 }
-                Ok(None) | Err(TmdbEnrichErr::NotFound) => {
-                    if row.tmdb_id.is_none() {
-                        miss_cache.insert(row.id.clone(), now.to_rfc3339());
-                        cache_dirty = true;
-                    }
-                }
-                Err(TmdbEnrichErr::Transient) => {}
+                Ok(None) | Err(TmdbEnrichErr::NotFound | TmdbEnrichErr::Transient) => {}
                 Err(TmdbEnrichErr::Abort) => break,
             }
         }
@@ -1601,6 +1609,14 @@ mod tests {
             res[0].observed_time_utc,
             Some(Utc.with_ymd_and_hms(2026, 12, 3, 1, 0, 0).unwrap())
         );
+
+        // An absurd countdown falls back to the printed date instead of overflowing.
+        for junk in ["99999999 days", "9223372036854775807 hours"] {
+            let res = parse_pogdesign_next_airing(&html.replace("11 hours 30 minutes", junk), now)
+                .unwrap();
+            assert_eq!(res.len(), 1, "{junk}");
+            assert!(!res[0].has_exact_time, "{junk}");
+        }
     }
 
     #[test]
@@ -1945,6 +1961,68 @@ mod tests {
         assert_eq!(conflicts.len(), 3);
     }
 
+    #[tokio::test]
+    async fn a_merged_title_stays_merged_on_the_next_sync() {
+        let db = Database::open_in_memory().unwrap();
+        let sighting = |source: &str, year: u16, tvmaze_id: Option<u64>| RawSighting {
+            source: source.into(),
+            source_key: format!("{source}:film"),
+            kind: "tv".into(),
+            title: "The Return".into(),
+            year: Some(year),
+            tvmaze_id,
+            milestone: "episode_air".into(),
+            season: Some(1),
+            episode: Some(1),
+            observed_time_utc: Some(Utc::now() + Duration::days(5)),
+            source_url: "https://example.test".into(),
+            ..Default::default()
+        };
+        // First without any id, then with one that only the merged title had.
+        for (wrong_year, id) in [(2020, None), (2020, Some(77))] {
+            let batch = || {
+                vec![
+                    sighting("wikipedia", 2026, None),
+                    sighting("tvmaze", wrong_year, id),
+                ]
+            };
+            let first = reconcile_sightings(&db, batch(), &[], 12, false, false)
+                .await
+                .unwrap();
+            let open = db.horizon_list_conflicts(Some("open"), 20).await.unwrap();
+            if let Some(conflict) = open.first() {
+                assert_eq!(first.conflicts_opened, 1);
+                let target = conflict
+                    .candidate_title_ids
+                    .iter()
+                    .find(|t| Some(*t) != conflict.title_id.as_ref())
+                    .cloned();
+                HorizonEngine::new(Arc::new(RwLock::new(MonarrConfig::default())), db.clone())
+                    .unwrap()
+                    .resolve_conflict_human(
+                        &conflict.id,
+                        ResolveConflictInput {
+                            decision: "merge_entities".into(),
+                            chosen_observation_id: None,
+                            source_title_id: None,
+                            target_title_id: target,
+                            reasoning: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            for _ in 0..2 {
+                let again = reconcile_sightings(&db, batch(), &[], 12, false, false)
+                    .await
+                    .unwrap();
+                assert_eq!(again.conflicts_opened, 0);
+                let stats = db.horizon_stats().await.unwrap();
+                assert_eq!((stats.titles_total, stats.upcoming_events), (1, 1));
+            }
+        }
+    }
+
     struct MockCurator {
         reply: String,
     }
@@ -1956,6 +2034,40 @@ mod tests {
         async fn adjudicate(&self, _prompt: &str) -> Result<String> {
             Ok(self.reply.clone())
         }
+    }
+
+    #[tokio::test]
+    async fn the_curator_gives_every_open_conflict_a_turn() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        for (id, age) in [("conf:old", 2), ("conf:new", 1)] {
+            db.horizon_upsert_conflict(&HorizonConflictRow {
+                id: id.into(),
+                conflict_kind: "parser_drift".into(),
+                status: "open".into(),
+                title_id: None,
+                event_id: None,
+                summary: id.into(),
+                observation_ids: vec![],
+                candidate_title_ids: vec![],
+                resolution_json: None,
+                created_at: now - Duration::hours(age),
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        }
+        let unsure = MockCurator {
+            reply: r#"{"decision":"defer_human","confidence":0.5,"reasoning":"unsure"}"#.into(),
+        };
+        let mut asked = Vec::new();
+        for dry_run in [true, false, false, false] {
+            let report = run_curator_pass(&db, &unsure, 0.8, 1, dry_run)
+                .await
+                .unwrap();
+            asked.push(report.items[0].conflict_id.clone());
+        }
+        assert_eq!(asked, ["conf:new", "conf:new", "conf:old", "conf:new"]);
     }
 
     #[test]
@@ -2722,9 +2834,29 @@ mod tests {
         .await
         .unwrap();
 
+        // TMDB knows this film, but has no poster and no description yet.
+        let mut bare = db
+            .horizon_get_title("movie:slug:nomatch")
+            .await
+            .unwrap()
+            .unwrap();
+        bare.id = "movie:tmdb:555".into();
+        bare.title = "Bare Film".into();
+        bare.normalized_title = "bare film".into();
+        bare.tmdb_id = Some(555);
+        db.horizon_upsert_title(&bare).await.unwrap();
+
         let search_calls = Arc::new(AtomicUsize::new(0));
         let sc = Arc::clone(&search_calls);
+        let bare_calls = Arc::clone(&search_calls);
         let tmdb_app = Router::new()
+            .route(
+                "/movie/555",
+                get(move || async move {
+                    bare_calls.fetch_add(1, Ordering::Relaxed);
+                    Json(json!({ "id": 555, "title": "Bare Film" }))
+                }),
+            )
             .route(
                 "/search/movie",
                 get(
@@ -2791,7 +2923,7 @@ mod tests {
         let count1 = engine
             .enrich_missing_with_tmdb("tmdb_test_key", &format!("http://{addr}"))
             .await;
-        assert_eq!(count1, 1);
+        assert_eq!(count1, 2);
 
         let enriched = db
             .horizon_get_title("movie:slug:clayface")
@@ -2810,7 +2942,7 @@ mod tests {
             Some("A body-horror thriller.")
         );
 
-        // Second pass skips cached misses (nomatch + tv show already checked).
+        // Second pass skips every title that was just checked.
         let calls_before = search_calls.load(Ordering::Relaxed);
         let count2 = engine
             .enrich_missing_with_tmdb("tmdb_test_key", &format!("http://{addr}"))
@@ -3033,6 +3165,49 @@ mod tests {
         let br = sources::bluray_rss::parse_bluray_rss(br_xml).unwrap();
         assert_eq!(br.len(), 1);
         assert_eq!(br[0].year, Some(2017));
+    }
+
+    #[tokio::test]
+    async fn unsaved_calendar_data_is_fetched_again() {
+        let db = Database::open_in_memory().unwrap();
+        let engine =
+            HorizonEngine::new(Arc::new(RwLock::new(MonarrConfig::default())), db.clone()).unwrap();
+        let sync = || async {
+            let batch = SourceBatchResult {
+                sightings: vec![RawSighting {
+                    kind: "movie".into(),
+                    title: "Example".into(),
+                    ..Default::default()
+                }],
+                etag: Some("v1".into()),
+                ..Default::default()
+            };
+            let mut reports = Vec::new();
+            engine
+                .handle_source_outcome(
+                    "bluray_rss",
+                    Ok(batch),
+                    &mut reports,
+                    &mut Vec::new(),
+                    &mut 0,
+                    &mut ReconcileSummary::default(),
+                    24,
+                    false,
+                )
+                .await;
+            let state = db.horizon_get_source_state("bluray_rss").await.unwrap();
+            (reports.remove(0).status, state.unwrap().etag)
+        };
+        let rename = |from: &'static str, to: &'static str| {
+            db.with_conn(move |c| {
+                c.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+        };
+        rename("horizon_observations", "away").await.unwrap();
+        assert_eq!(sync().await, ("error".to_string(), None));
+        rename("away", "horizon_observations").await.unwrap();
+        assert_eq!(sync().await, ("ok".to_string(), Some("v1".to_string())));
     }
 
     #[tokio::test]

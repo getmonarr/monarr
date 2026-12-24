@@ -261,6 +261,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explicit_backfill_marks_new_and_promoted_uploads_to_skip_the_subscription_date() {
+        let feed = "<feed>
+            <entry><yt:videoId>newUpload01</yt:videoId><title>New</title><published>2020-01-01T00:00:00+00:00</published></entry>
+            <entry><yt:videoId>oldCutoff01</yt:videoId><title>Cutoff</title><published>2020-01-02T00:00:00+00:00</published></entry>
+            <entry><yt:videoId>dateFilter1</yt:videoId><title>Filtered</title><published>2020-01-03T00:00:00+00:00</published></entry>
+            <entry><yt:videoId>manualSkip1</yt:videoId><title>Manual</title><published>2020-01-04T00:00:00+00:00</published></entry>
+        </feed>";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/feeds/videos.xml",
+            axum::routing::get(move || async move { feed }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let db = Database::open_in_memory().unwrap();
+        let mut engine = YouTubeEngine::new(
+            FeedsDomainConfig {
+                yt_dlp_bin: "/nonexistent/yt-dlp".into(),
+                ..Default::default()
+            },
+            db.clone(),
+            EventBus::default(),
+        )
+        .with_test_endpoints(&base, &base);
+        // The test server refuses CONNECT, so nothing here can reach youtube.com.
+        engine.http = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::https(&base).unwrap())
+            .build()
+            .unwrap();
+        db.upsert_manual_youtube_channel(
+            CHANNEL,
+            "Channel",
+            None,
+            &format!("https://www.youtube.com/channel/{CHANNEL}"),
+            None,
+            true,
+            Some(Utc::now()),
+        )
+        .await
+        .unwrap();
+        for (id, reason) in [
+            ("oldCutoff01", "before_cutoff"),
+            ("dateFilter1", "filtered_by_rules"),
+            ("manualSkip1", "manual_skip"),
+        ] {
+            db.upsert_youtube_video_discovered(&NewYouTubeVideoInput {
+                video_id: id.into(),
+                channel_id: Some(CHANNEL.into()),
+                extractor: "youtube".into(),
+                title: id.into(),
+                webpage_url: format!("https://www.youtube.com/watch?v={id}"),
+                description: None,
+                thumbnail_url: None,
+                published_at: None,
+                duration_secs: None,
+                is_short: false,
+                is_live: false,
+                status: "skipped".into(),
+                skip_reason: Some(reason.into()),
+                quality_label: None,
+                playlist_index: None,
+            })
+            .await
+            .unwrap();
+        }
+
+        let result = engine.poll_channel(CHANNEL, Some(10)).await.unwrap();
+        assert_eq!(result["queued"], 3, "{result}");
+        for id in ["newUpload01", "oldCutoff01", "dateFilter1"] {
+            let video = db.get_youtube_video(id).await.unwrap().unwrap();
+            assert_eq!(video.status, "queued", "{id}");
+            assert_eq!(video.skip_reason, None, "{id}");
+            assert_eq!(video.extractor, UPLOADS_EXTRACTOR, "{id}");
+        }
+        let manual = db.get_youtube_video("manualSkip1").await.unwrap().unwrap();
+        assert_eq!(manual.status, "skipped");
+        assert_eq!(manual.extractor, "youtube");
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn channel_uploads_grab_reports_partial_scan_and_checks_authorization_each_page() {
         let db = Database::open_in_memory().unwrap();
         let engine = YouTubeEngine::new(

@@ -1008,6 +1008,13 @@ impl MonarrRuntime {
                 {
                     warn!(error = %err, "failed migrating TOML IRC networks to racer_networks table");
                 }
+                if let Err(err) = store
+                    .migrate_toml_filters_if_empty(&cfg.racer.filters)
+                    .await
+                {
+                    warn!(error = %err, "failed migrating TOML racer filters to racer_filters table");
+                    eng.hold_unsaved_toml_filters(&err);
+                }
                 if let Err(err) = eng.reload_from_store().await {
                     warn!(error = %err, "failed loading racer filters/actions from RacerStore");
                 }

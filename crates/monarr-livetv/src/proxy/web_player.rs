@@ -9,6 +9,7 @@ use crate::ingest::{load_source_secret, sanitize_container_ext};
 use crate::protocols::auth::{
     ct_eq_bytes, resolve_effective_stream_profile, unauthorized_response,
 };
+use crate::proxy::ingest_pipe::add_source_headers;
 use crate::proxy::{ClientConnectMeta, ClientStreamHandle, PassthroughGuard, SubscribeOutcome};
 use crate::LiveTvEngine;
 use axum::body::Body;
@@ -30,6 +31,7 @@ use monarr_kernel::{
 };
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::LazyLock;
@@ -71,6 +73,8 @@ pub struct ResolvedVodMedia {
     pub max_connections: usize,
     pub allow_private_ip: bool,
     pub user_agent: Option<String>,
+    /// Custom headers of the source, only for the origin of `upstream_url`.
+    pub headers: HashMap<String, String>,
     pub upstream_url: Zeroizing<String>,
     pub container_ext: String,
     pub title: String,
@@ -617,12 +621,22 @@ pub async fn resolve_vod_media(
                 let secret = decrypt_livetv_stream_url(engine.vault(), &stream.id, ct, nonce)?;
                 let url_str = monarr_core::SecretString::expose_secret(&secret).to_string();
                 let ext = sanitize_container_ext(mapping.container_ext.as_deref(), "mp4");
+                let headers = match source.vault_secret_key.as_deref() {
+                    Some(vk) => load_source_secret(engine.db(), engine.vault(), vk)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|creds| creds.headers.clone())
+                        .unwrap_or_default(),
+                    None => HashMap::new(),
+                };
                 return Ok(ResolvedVodMedia {
                     title: mapping.title.clone(),
                     source_id: source.id,
                     max_connections,
                     allow_private_ip: source.allow_private_ip,
                     user_agent: source.user_agent,
+                    headers,
                     upstream_url: Zeroizing::new(url_str),
                     container_ext: ext,
                     mapping,
@@ -670,6 +684,7 @@ pub async fn resolve_vod_media(
             max_connections,
             allow_private_ip: source.allow_private_ip,
             user_agent: source.user_agent,
+            headers: creds.headers.clone(),
             upstream_url,
             container_ext: ext,
             title,
@@ -690,6 +705,7 @@ pub async fn resolve_vod_media(
         max_connections,
         allow_private_ip: source.allow_private_ip,
         user_agent: source.user_agent,
+        headers: creds.headers.clone(),
         upstream_url,
         container_ext: ext,
         mapping,
@@ -770,6 +786,7 @@ async fn open_vod_watch_stream(
         IpScopePolicy::PublicOnly
     };
     let ua = resolved.user_agent.clone();
+    let headers = resolved.headers.clone();
     let forwarded_range = if direct_mp4 { range_hdr.clone() } else { None };
     let resp = match send_with_ssrf_redirects_with_policy(
         engine.http(),
@@ -778,10 +795,8 @@ async fn open_vod_watch_stream(
         policy,
         true,
         MAX_SSRF_REDIRECT_HOPS,
-        move |mut rb, _| {
-            if let Some(ref u) = ua {
-                rb = rb.header(reqwest::header::USER_AGENT, u.as_str());
-            }
+        move |rb, same_origin| {
+            let mut rb = add_source_headers(rb, ua.as_deref(), &headers, same_origin);
             if let Some(ref r) = forwarded_range {
                 rb = rb.header(reqwest::header::RANGE, r.as_str());
             }
@@ -889,6 +904,7 @@ async fn open_vod_download_response(
         IpScopePolicy::PublicOnly
     };
     let ua = resolved.user_agent.clone();
+    let headers = resolved.headers.clone();
     let resp = match send_with_ssrf_redirects_with_policy(
         engine.http(),
         reqwest::Method::GET,
@@ -896,12 +912,7 @@ async fn open_vod_download_response(
         policy,
         true,
         MAX_SSRF_REDIRECT_HOPS,
-        move |mut rb, _| {
-            if let Some(ref u) = ua {
-                rb = rb.header(reqwest::header::USER_AGENT, u.as_str());
-            }
-            rb
-        },
+        move |rb, same_origin| add_source_headers(rb, ua.as_deref(), &headers, same_origin),
     )
     .await
     {

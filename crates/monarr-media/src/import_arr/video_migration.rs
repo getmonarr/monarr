@@ -211,6 +211,7 @@ pub async fn review_detached_video_migration(
         if let Some(qp) = parsed {
             spec.quality_profiles.push(PlannedQualityProfile {
                 row: QualityProfileRow {
+                    compat_id: 0,
                     id: qp.id.clone(),
                     name: qp.name.clone(),
                     kind: media_kind,
@@ -1056,6 +1057,7 @@ pub async fn review_detached_video_migration(
                         .or_else(|| Some(format!("{}:s{s_i32:02}", parent.item.id)));
                     let ep_meta = json!({
                         "sonarr_episode_id": ep_arr_id,
+                        "air_date": ep.get("airDate").and_then(Value::as_str),
                         "tvdb_id": ep_tvdb_id,
                         "absolute_episode_number": ep.get("absoluteEpisodeNumber").and_then(Value::as_i64),
                         "scene_season_number": ep.get("sceneSeasonNumber").and_then(Value::as_i64),
@@ -2608,6 +2610,7 @@ mod tests {
 
             // Pre-populate user rules (managed_by = 'user')
             db.upsert_quality_profile(&QualityProfileRow {
+                compat_id: 0,
                 id: "user-tv-profile".into(),
                 name: "HD-1080p".into(),
                 kind: MediaKind::Tv,

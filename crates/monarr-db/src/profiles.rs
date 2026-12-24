@@ -10,6 +10,14 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+/// The number an app compatible with Sonarr or Radarr knows a tag by.
+pub fn tag_compat_id(tag_id: &str, prefix: &str) -> u64 {
+    tag_id
+        .strip_prefix(prefix)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or_else(|| monarr_core::deterministic_compat_id(tag_id, 100))
+}
+
 impl Database {
     pub fn upsert_policy_bundle_tx(
         conn: &Connection,
@@ -155,6 +163,72 @@ impl Database {
         .await
     }
 
+    /// The number that Sonarr and Radarr clients, and saved request rules, know each quality
+    /// profile of `kind` by, keyed by stored id.
+    ///
+    /// The number in `radarr:7` is kept. Any other profile gets one that is stored the first time
+    /// it is asked for, so adding or renaming a profile never makes a saved number mean another.
+    pub fn quality_profile_numbers(
+        conn: &Connection,
+        kind: MediaKind,
+    ) -> Result<HashMap<String, u64>> {
+        let db_err = |e: rusqlite::Error| MonarrError::Database(e.to_string());
+        let own_prefix = if kind == MediaKind::Movie {
+            "radarr:"
+        } else {
+            "sonarr:"
+        };
+        let mut stmt = conn
+            .prepare_cached("SELECT id FROM quality_profiles WHERE kind = ?1 ORDER BY name ASC")
+            .map_err(db_err)?;
+        let ids: Vec<String> = collect_rows(&mut stmt, params![kind.as_str()], |r| r.get(0))?;
+        let key = format!("quality_profile_numbers:{}", kind.as_str());
+        let mut stored: HashMap<String, u64> = conn
+            .prepare_cached("SELECT value_json FROM kv_settings WHERE key = ?1")
+            .and_then(|mut stmt| stmt.query_row([&key], |r| r.get::<_, String>(0)).optional())
+            .map_err(db_err)?
+            .map(|raw| serde_json::from_str(&raw))
+            .transpose()
+            .map_err(|e| MonarrError::Database(format!("{key}: {e}")))?
+            .unwrap_or_default();
+
+        let mut numbers = HashMap::with_capacity(ids.len());
+        let mut unnumbered = Vec::new();
+        for (place, id) in ids.into_iter().enumerate() {
+            let own = id
+                .strip_prefix(own_prefix)
+                .and_then(|n| n.parse::<u64>().ok())
+                .filter(|n| *n > 0);
+            match own.or_else(|| stored.get(&id).copied()) {
+                Some(number) => {
+                    numbers.insert(id, number);
+                }
+                None => unnumbered.push((place, id)),
+            }
+        }
+        if unnumbered.is_empty() {
+            return Ok(numbers);
+        }
+        // Until now the number was 100 plus the place in the list. Clients have saved those.
+        let next = stored.values().max().map(|highest| highest + 1);
+        for (place, id) in unnumbered {
+            let mut number = next.unwrap_or(100 + place as u64);
+            while numbers
+                .values()
+                .chain(stored.values())
+                .any(|n| *n == number)
+            {
+                number += 1;
+            }
+            stored.insert(id.clone(), number);
+            numbers.insert(id, number);
+        }
+        let raw =
+            serde_json::to_string(&stored).map_err(|e| MonarrError::Database(e.to_string()))?;
+        Self::set_kv_serialized_conn(conn, &key, &raw)?;
+        Ok(numbers)
+    }
+
     pub async fn list_quality_profiles(
         &self,
         kind: Option<MediaKind>,
@@ -181,16 +255,26 @@ impl Database {
                         row.get::<_, String>(5)?,
                     ))
                 };
-                if let Some(k) = kind {
-                    collect_rows(&mut stmt, params![k.as_str()], map_raw)
+                let rows = if let Some(k) = kind {
+                    collect_rows(&mut stmt, params![k.as_str()], map_raw)?
                 } else {
-                    collect_rows(&mut stmt, [], map_raw)
+                    collect_rows(&mut stmt, [], map_raw)?
+                };
+                let mut numbers = HashMap::new();
+                for row in &rows {
+                    if let Some(k) = MediaKind::parse(&row.2) {
+                        if !numbers.contains_key(&row.0) {
+                            numbers.extend(Self::quality_profile_numbers(conn, k)?);
+                        }
+                    }
                 }
+                Ok((rows, numbers))
             },
-            |raw| {
+            |(raw, numbers)| {
                 Ok(raw
                     .into_iter()
                     .map(|r| QualityProfileRow {
+                        compat_id: numbers.get(&r.0).copied().unwrap_or_default(),
                         id: r.0,
                         name: r.1,
                         kind: MediaKind::parse(&r.2).unwrap_or(MediaKind::Movie),

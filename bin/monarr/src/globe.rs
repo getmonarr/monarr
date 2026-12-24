@@ -12,7 +12,7 @@ use monarr_db::{Database, GlobeFlowDeltaRow};
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -24,6 +24,7 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 const MAX_TOKEN_CACHE: usize = 8192;
+const MAX_HISTORY_COUNTERS: usize = 16_384;
 const MAX_ATLAS_GZ_BYTES: usize = 160 * 1024 * 1024;
 const MAX_ATLAS_RAW_BYTES: usize = 320 * 1024 * 1024;
 const MAX_ASN_GZ_BYTES: usize = 64 * 1024 * 1024;
@@ -72,12 +73,39 @@ struct PrevCounter {
     have_rx_count: u64,
 }
 
+/// Last transfer totals read for each peer. A reading only covers the busiest
+/// torrents of the clients that answered, so totals outlive the readings that
+/// miss them. Otherwise a returning peer would be counted from zero again.
+#[derive(Debug, Default)]
+struct HistoryCounters {
+    /// Keyed by client and torrent, then peer.
+    peers: HashMap<(String, String), (PrevCounter, u64)>,
+    clients: HashSet<String>,
+    tick: u64,
+}
+
+impl HistoryCounters {
+    fn drop_oldest(&mut self, max: usize) {
+        let excess = self.peers.len().saturating_sub(max);
+        if excess == 0 {
+            return;
+        }
+        let mut seen: Vec<u64> = self.peers.values().map(|(_, tick)| *tick).collect();
+        let (_, newest_dropped, _) = seen.select_nth_unstable(excess - 1);
+        let newest_dropped = *newest_dropped;
+        // The latest reading stays whole, even if it exceeds the limit alone.
+        let latest = self.tick;
+        self.peers
+            .retain(|_, (_, tick)| *tick > newest_dropped || *tick == latest);
+    }
+}
+
 pub struct GlobeService {
     pub resolver: Arc<GeoResolver>,
     token_key: hmac::Key,
     tokens: Mutex<TokenRegistry>,
     prev_live: Mutex<HashMap<(String, String), PrevCounter>>,
-    prev_history: Mutex<HashMap<(String, String), PrevCounter>>,
+    prev_history: Mutex<HistoryCounters>,
     atlas_download_lock: tokio::sync::Mutex<()>,
     auto_home: Mutex<Option<GlobeHomeAnchor>>,
     last_wan_probe: Mutex<Option<Instant>>,
@@ -227,7 +255,7 @@ impl GlobeService {
             token_key,
             tokens: Mutex::new(TokenRegistry::default()),
             prev_live: Mutex::new(HashMap::new()),
-            prev_history: Mutex::new(HashMap::new()),
+            prev_history: Mutex::new(HistoryCounters::default()),
             atlas_download_lock: tokio::sync::Mutex::new(()),
             auto_home: Mutex::new(None),
             last_wan_probe: Mutex::new(None),
@@ -677,16 +705,23 @@ impl GlobeService {
     fn collect_history_tick_rows(&self, batches: &[TorrentPeerBatch]) -> Vec<GlobeFlowDeltaRow> {
         let now = Utc::now();
         let mut agg: HashMap<(String, String), GlobeFlowDeltaRow> = HashMap::new();
-        let mut next_counters: HashMap<(String, String), PrevCounter> = HashMap::new();
-
-        let prev_map = self
-            .prev_history
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let mut guard = self.prev_history.lock().unwrap_or_else(|e| e.into_inner());
+        let history = &mut *guard;
+        history.tick += 1;
+        let mut answered = HashSet::new();
 
         for batch in batches {
             let hash_low = batch.info_hash.to_ascii_lowercase();
+            let client = format!(
+                "{}:{}",
+                backend_key(batch.backend),
+                batch.instance_id.trim().to_ascii_lowercase()
+            );
+            let owner = format!("{client}:{hash_low}");
+            // Totals run since each peer connected. In a client's first reading they
+            // include traffic from before Monarr started, which may be recorded already.
+            let baseline_only = !history.clients.contains(&client);
+            answered.insert(client);
             for p in &batch.peers {
                 let Ok(ip) = p.ip.trim().parse::<IpAddr>() else {
                     continue;
@@ -699,8 +734,17 @@ impl GlobeService {
                     continue;
                 }
                 let token = self.derive_peer_token(ip, p.port);
-                let ckey = (hash_low.clone(), token);
-                let prev = prev_map.get(&ckey).cloned().unwrap_or_default();
+                let ckey = (owner.clone(), token);
+                let current = PrevCounter {
+                    downloaded: p.downloaded_bytes,
+                    uploaded: p.uploaded_bytes,
+                    have_rx_count: p.have_rx_count,
+                };
+                let prev = match history.peers.get(&ckey) {
+                    Some((prev, _)) => prev.clone(),
+                    None if baseline_only => current.clone(),
+                    None => PrevCounter::default(),
+                };
 
                 // Guard against reconnect counter resets.
                 let delta_in = if p.downloaded_bytes >= prev.downloaded {
@@ -715,14 +759,7 @@ impl GlobeService {
                 };
                 let delta_have = p.have_rx_count.saturating_sub(prev.have_rx_count);
 
-                next_counters.insert(
-                    ckey,
-                    PrevCounter {
-                        downloaded: p.downloaded_bytes,
-                        uploaded: p.uploaded_bytes,
-                        have_rx_count: p.have_rx_count,
-                    },
-                );
+                history.peers.insert(ckey, (current, history.tick));
 
                 if delta_in == 0
                     && delta_out == 0
@@ -759,11 +796,15 @@ impl GlobeService {
             }
         }
 
-        if let Ok(mut g) = self.prev_history.lock() {
-            *g = next_counters;
-        }
+        history.clients.extend(answered);
+        history.drop_oldest(MAX_HISTORY_COUNTERS);
 
         agg.into_values().collect()
+    }
+
+    /// Traffic that passes while recording is off must not appear once it is on again.
+    pub fn forget_history_totals(&self) {
+        *self.prev_history.lock().unwrap_or_else(|e| e.into_inner()) = HistoryCounters::default();
     }
 
     pub fn flush_history_tick_to_telemetry(
@@ -1249,6 +1290,86 @@ mod tests {
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use serde_json::json;
+
+    #[test]
+    fn traffic_history_counts_every_byte_once_across_gaps_and_restarts() {
+        let batch = |instance: &str, hash: &str, ip: &str, down: u64, up: u64| TorrentPeerBatch {
+            info_hash: hash.into(),
+            name: "Release".into(),
+            backend: TransferBackendKind::Qbittorrent,
+            instance_id: instance.into(),
+            state: monarr_core::TransferState::Downloading,
+            candidate_peers: 1,
+            peers: vec![monarr_core::TransferPeerInfo {
+                ip: ip.into(),
+                port: 6881,
+                client: "Peer".into(),
+                progress: 0.5,
+                download_rate_bps: 1,
+                upload_rate_bps: 0,
+                downloaded_bytes: down,
+                uploaded_bytes: up,
+                flags: String::new(),
+                flags_desc: None,
+                connection: "BT".into(),
+                country: Some("US".into()),
+                country_code: None,
+                relevance: None,
+                i2p_dest: None,
+                host_name: None,
+                contribution: None,
+                rtt_ms: None,
+                is_inbound: None,
+                have_rx_count: 0,
+            }],
+        };
+        let globe = GlobeService::init(&MonarrConfig::default());
+        let read = |batches: &[TorrentPeerBatch]| {
+            globe
+                .collect_history_tick_rows(batches)
+                .iter()
+                .fold((0, 0), |(i, o), r| (i + r.bytes_in, o + r.bytes_out))
+        };
+        // Connected before this start: earlier traffic may already be recorded.
+        assert_eq!(read(&[batch("a", "h1", "8.8.8.8", 5_000, 700)]), (0, 0));
+        assert_eq!(read(&[batch("a", "h1", "8.8.8.8", 5_100, 750)]), (100, 50));
+        // The torrent drops out of the busiest ones, or the client does not answer.
+        assert_eq!(read(&[batch("a", "h2", "1.1.1.1", 40, 0)]), (40, 0));
+        assert_eq!(read(&[]), (0, 0));
+        assert_eq!(read(&[batch("a", "h1", "8.8.8.8", 5_300, 750)]), (200, 0));
+        // A reconnected peer starts again at zero.
+        assert_eq!(read(&[batch("a", "h1", "8.8.8.8", 30, 0)]), (30, 0));
+        // Another client holding the same torrent keeps its own totals.
+        assert_eq!(read(&[batch("b", "h1", "8.8.8.8", 9_000, 0)]), (0, 0));
+        let both = [
+            batch("a", "h1", "8.8.8.8", 31, 0),
+            batch("b", "h1", "8.8.8.8", 9_002, 0),
+        ];
+        assert_eq!(read(&both), (3, 0));
+        globe.forget_history_totals();
+        assert_eq!(read(&[batch("a", "h1", "8.8.8.8", 900, 0)]), (0, 0));
+    }
+
+    #[test]
+    fn traffic_history_drops_the_longest_unseen_peers_first() {
+        let mut history = HistoryCounters::default();
+        for tick in 1..=10u64 {
+            let key = ("client:hash".to_string(), format!("p_{tick}"));
+            history.peers.insert(key, (PrevCounter::default(), tick));
+        }
+        history.drop_oldest(10);
+        assert_eq!(history.peers.len(), 10);
+        history.drop_oldest(4);
+        let mut left: Vec<u64> = history.peers.values().map(|(_, tick)| *tick).collect();
+        left.sort_unstable();
+        assert_eq!(left, [7, 8, 9, 10]);
+        for (_, tick) in history.peers.values_mut() {
+            *tick = 11;
+        }
+        history.tick = 11;
+        history.drop_oldest(2);
+        assert_eq!(history.peers.len(), 4);
+    }
 
     #[test]
     fn decompress_gz_file_bounded_streams_and_cleans_up_temp_files() {

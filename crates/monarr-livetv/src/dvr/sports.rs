@@ -518,7 +518,7 @@ impl LiveTvEngine {
             super::recording_window(start_utc, stop_utc, pre_pad_mins, post_pad_mins);
 
         let marker = sports_marker(&req.canonical_id, intent_rev, &req.variant);
-        let existing = self.db.list_livetv_dvr_recordings(None).await?;
+        let existing = self.db.list_all_livetv_dvr_recordings().await?;
 
         if let Some(reason) = check_existing_event_recordings(
             &existing,

@@ -10,6 +10,7 @@ use super::{
     json_err, monarr_err_response, parse_bool_exact, parse_positive_i32_exact,
     parse_positive_i32_json, reject_detail_query, reject_duplicate_param, WebAppState,
 };
+use crate::arr_compat::{row_compat_id, take_by_compat_id};
 use axum::body::Bytes;
 use axum::extract::{Extension, OriginalUri, Path as AxumPath, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -260,7 +261,7 @@ fn require_non_null_array_or_collection(
     }
     if let Some(obj) = val.as_object() {
         for key in [
-            "items", "profiles", "records", "channels", "indexers", "clients",
+            "items", "profiles", "records", "channels", "indexers", "clients", "configs",
         ] {
             if let Some(v) = obj.get(key) {
                 if let Some(arr) = v.as_array() {
@@ -684,15 +685,20 @@ pub(super) async fn import_list_action(
 // Indexers (`/api/v1/indexer*`, `/api/v1/indexerflag`)
 // ============================================================================
 
+/// Indexers are shared by every app, and Lidarr shows them in the same shape as Sonarr.
+async fn indexers(st: &WebAppState) -> Result<Vec<Value>, Response> {
+    let rows = crate::sonarr_compat::collect_sonarr_indexers(st).await?;
+    Ok(rows.into_iter().map(|(_, _, dto)| dto).collect())
+}
+
 pub(super) async fn indexer_list(State(st): State<WebAppState>, uri: OriginalUri) -> Response {
     if let Err(resp) = reject_detail_query(&uri) {
         return resp;
     }
-    let raw = match st.control.list_indexers().await {
-        Ok(v) => v,
-        Err(e) => return monarr_err_response(&e),
-    };
-    Json(redacted_list(raw)).into_response()
+    match indexers(&st).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(resp) => resp,
+    }
 }
 
 pub(super) async fn indexer_get(
@@ -707,19 +713,12 @@ pub(super) async fn indexer_get(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let raw = match st.control.list_indexers().await {
-        Ok(v) => v,
-        Err(e) => return monarr_err_response(&e),
-    };
-    match redacted_list(raw)
-        .into_iter()
-        .find(|r| r.get("id").and_then(Value::as_u64) == Some(target_id))
+    match indexers(&st)
+        .await
+        .and_then(|rows| take_by_compat_id(rows, target_id, "indexer", row_compat_id))
     {
-        Some(row) => Json(row).into_response(),
-        None => json_err(
-            StatusCode::NOT_FOUND,
-            format!("indexer {target_id} not found"),
-        ),
+        Ok(row) => Json(row).into_response(),
+        Err(resp) => resp,
     }
 }
 
@@ -891,42 +890,33 @@ pub(super) async fn indexer_bulk_delete(State(st): State<WebAppState>, body: Byt
     Json(json!({})).into_response()
 }
 
-pub(super) async fn indexer_schema(State(st): State<WebAppState>, uri: OriginalUri) -> Response {
+pub(super) async fn indexer_schema(uri: OriginalUri) -> Response {
     if let Err(resp) = reject_detail_query(&uri) {
         return resp;
     }
-    match st.control.indexer_presets().await {
-        Ok(mut v) => {
-            redact_integration_secrets(&mut v);
-            Json(extract_profile_vec(v)).into_response()
+    Json(json!([
+        {
+            "name": "Torznab",
+            "implementation": "Torznab",
+            "implementationName": "Torznab",
+            "protocol": "torrent",
+            "fields": [
+                { "name": "baseUrl", "label": "URL", "type": "textbox" },
+                { "name": "apiKey", "label": "API Key", "type": "password" }
+            ]
+        },
+        {
+            "name": "Newznab",
+            "implementation": "Newznab",
+            "implementationName": "Newznab",
+            "protocol": "usenet",
+            "fields": [
+                { "name": "baseUrl", "label": "URL", "type": "textbox" },
+                { "name": "apiKey", "label": "API Key", "type": "password" }
+            ]
         }
-        Err(MonarrError::ModuleNotCompiled(_)) | Err(MonarrError::ModuleDisabled(_)) => {
-            Json(json!([
-                {
-                    "name": "Torznab",
-                    "implementation": "Torznab",
-                    "implementationName": "Torznab",
-                    "protocol": "torrent",
-                    "fields": [
-                        { "name": "baseUrl", "label": "URL", "type": "textbox" },
-                        { "name": "apiKey", "label": "API Key", "type": "password" }
-                    ]
-                },
-                {
-                    "name": "Newznab",
-                    "implementation": "Newznab",
-                    "implementationName": "Newznab",
-                    "protocol": "usenet",
-                    "fields": [
-                        { "name": "baseUrl", "label": "URL", "type": "textbox" },
-                        { "name": "apiKey", "label": "API Key", "type": "password" }
-                    ]
-                }
-            ]))
-            .into_response()
-        }
-        Err(e) => monarr_err_response(&e),
-    }
+    ]))
+    .into_response()
 }
 
 pub(super) async fn indexer_test(State(st): State<WebAppState>, body: Bytes) -> Response {
@@ -1367,15 +1357,22 @@ pub(super) async fn download_client_action(
 // Notifications (`/api/v1/notification*`)
 // ============================================================================
 
+async fn notifications(st: &WebAppState) -> Result<Vec<Value>, Response> {
+    let mut rows = crate::sonarr_compat::collect_sonarr_notifications(st).await?;
+    for row in &mut rows {
+        row["onReleaseImport"] = row["onDownload"].clone();
+    }
+    Ok(rows)
+}
+
 pub(super) async fn notification_list(State(st): State<WebAppState>, uri: OriginalUri) -> Response {
     if let Err(resp) = reject_detail_query(&uri) {
         return resp;
     }
-    let raw = match st.control.notification_list_channels().await {
-        Ok(v) => v,
-        Err(e) => return monarr_err_response(&e),
-    };
-    Json(redacted_list(raw)).into_response()
+    match notifications(&st).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(resp) => resp,
+    }
 }
 
 pub(super) async fn notification_get(
@@ -1390,19 +1387,12 @@ pub(super) async fn notification_get(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let raw = match st.control.notification_list_channels().await {
-        Ok(v) => v,
-        Err(e) => return monarr_err_response(&e),
-    };
-    match redacted_list(raw)
-        .into_iter()
-        .find(|r| r.get("id").and_then(Value::as_u64) == Some(target_id))
+    match notifications(&st)
+        .await
+        .and_then(|rows| take_by_compat_id(rows, target_id, "notification", row_compat_id))
     {
-        Some(row) => Json(row).into_response(),
-        None => json_err(
-            StatusCode::NOT_FOUND,
-            format!("notification {target_id} not found"),
-        ),
+        Ok(row) => Json(row).into_response(),
+        Err(resp) => resp,
     }
 }
 
@@ -2135,8 +2125,7 @@ pub(super) async fn log_list(State(st): State<WebAppState>, uri: OriginalUri) ->
             Ok(v) => v,
             Err(resp) => return resp,
         };
-    let fetch_limit = page.saturating_mul(page_size).clamp(1, 500);
-    let rows = match st.control.activity_history(None, fetch_limit).await {
+    let rows = match st.control.activity_history(None, 500).await {
         Ok(v) => v
             .get("items")
             .and_then(Value::as_array)
@@ -2165,7 +2154,7 @@ pub(super) async fn log_list(State(st): State<WebAppState>, uri: OriginalUri) ->
             })
         })
         .collect();
-    let (total_records, paged) = paginate_records(records, page, page_size);
+    let (total_records, paged) = paginate_records(records, page, page_size, &sort_key, &sort_dir);
     Json(json!({
         "page": page,
         "pageSize": page_size,
@@ -2448,7 +2437,7 @@ async fn config_section_value(st: &WebAppState, section: &str) -> Result<Value, 
             "rescanAfterRefresh": "always",
             "allowFingerprinting": "newFiles",
             "setPermissionsLinux": false,
-            "copyUsingHardlinks": true,
+            "copyUsingHardlinks": crate::arr_compat::imports_use_hardlinks(&cfg),
             "importExtraFiles": false,
             "extraFileExtensions": "lrc,jpg,png",
             "musicRoot": cfg.pointer("/media/music_root").and_then(Value::as_str).unwrap_or(""),
@@ -3086,6 +3075,21 @@ pub(super) async fn localization_strings(uri: OriginalUri) -> Response {
     .into_response()
 }
 
+/// `24bit`, `24-bit` or `24-96`, but not a year such as 2024.
+fn names_24_bit(upper_title: &str) -> bool {
+    let words: Vec<&str> = upper_title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().any(|w| w.starts_with("24BIT"))
+        || words.windows(2).any(|pair| {
+            pair[0] == "24"
+                && ["BIT", "44", "48", "88", "96", "176", "192"]
+                    .iter()
+                    .any(|rate| pair[1].starts_with(rate))
+        })
+}
+
 pub(super) async fn parse_music_title(uri: OriginalUri) -> Response {
     let mut title: Option<String> = None;
     for (k, v) in url::form_urlencoded::parse(uri.0.query().unwrap_or_default().as_bytes()) {
@@ -3119,7 +3123,7 @@ pub(super) async fn parse_music_title(uri: OriginalUri) -> Response {
         None => (raw_title.as_str(), ""),
     };
     let upper = raw_title.to_ascii_uppercase();
-    let quality = if upper.contains("FLAC") && upper.contains("24") {
+    let quality = if upper.contains("FLAC") && names_24_bit(&upper) {
         "FLAC 24bit"
     } else if upper.contains("FLAC") {
         "FLAC"
@@ -3590,22 +3594,24 @@ mod tests {
             Ok(Vec::new())
         }
         async fn list_indexers(&self) -> Result<Value> {
-            Ok(json!([{
-                "id": 1,
+            Ok(json!({ "indexers": [{
+                "id": "ix-1",
                 "name": "SecretIndexer",
                 "apiKey": "super-secret-apikey-123",
+                "url": "https://tracker.example/api?apikey=leakme",
                 "fields": [
                     { "name": "apiKey", "value": "nested-secret-456" },
                     { "name": "baseUrl", "value": "https://tracker.example/api?apikey=leakme" }
                 ]
-            }]))
+            }] }))
         }
         async fn notification_list_channels(&self) -> Result<Value> {
-            Ok(json!([{
-                "id": 1,
+            Ok(json!({ "count": 1, "channels": [{
+                "id": "ch-1",
                 "name": "Discord",
+                "kind": "discord",
                 "password": "my-secret-password"
-            }]))
+            }] }))
         }
         async fn naming_config_get(&self, _kind: MediaKind) -> Result<Value> {
             Ok(json!({ "renameTracks": true }))
@@ -3793,6 +3799,7 @@ mod tests {
                 .unwrap(),
         )
         .await;
+        assert_eq!(idx[0]["name"], json!("SecretIndexer"));
         let idx_str = idx.to_string();
         assert!(!idx_str.contains("super-secret-apikey-123"));
         assert!(!idx_str.contains("nested-secret-456"));
@@ -3811,6 +3818,7 @@ mod tests {
                 .unwrap(),
         )
         .await;
+        assert_eq!(notif[0]["name"], json!("Discord"));
         assert!(!notif.to_string().contains("my-secret-password"));
 
         // System status, config/host, diskspace, and parse all work cleanly.
@@ -3847,6 +3855,13 @@ mod tests {
             parsed["parsedAlbumInfo"]["quality"]["quality"]["name"],
             json!("FLAC 24bit")
         );
+        for (title, hi_res) in [
+            ("ARTIST - ALBUM (2024) [FLAC]", false),
+            ("ARTIST - ALBUM [FLAC] [24/96]", true),
+            ("ARTIST - ALBUM [FLAC 24-BIT]", true),
+        ] {
+            assert_eq!(super::names_24_bit(title), hi_res, "{title}");
+        }
     }
 
     struct HardeningMockControl {

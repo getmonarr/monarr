@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use monarr_core::config::GuardianConfig;
 use monarr_core::{DeletePolicy, MediaKind, MonarrError, Result, TransferAttemptRef, TransferInfo};
 use monarr_db::rusqlite::{params, Connection, OptionalExtension};
@@ -947,7 +947,8 @@ impl GuardianStore {
         self.db
             .with_conn(move |conn| {
                 let cutoff =
-                    (Utc::now() - Duration::days(i64::from(retention_days.max(1)))).to_rfc3339();
+                    monarr_core::utc_days_ago(Utc::now(), u64::from(retention_days.max(1)))
+                        .to_rfc3339();
                 let tx = conn
                     .unchecked_transaction()
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -2068,6 +2069,7 @@ fn parse_json_string(b: &[u8], i: &mut usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Duration;
 
     fn sample_audit(
         id: &str,

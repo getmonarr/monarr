@@ -1239,7 +1239,8 @@ pub(crate) fn check_slots_valid(
                         f.priority != TransferFilePriority::DoNotDownload
                             && f.verified_bytes >= expected_min
                             && f.verified_bytes <= f.size_bytes
-                            && (expected_min == 0 || f.progress > 0.0)
+                            && expected_min > 0
+                            && f.progress > 0.0
                     }
                 } else {
                     f.priority != TransferFilePriority::DoNotDownload

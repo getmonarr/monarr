@@ -781,7 +781,7 @@ pub async fn run_curator_pass(
     dry_run: bool,
 ) -> Result<CurateRunReport> {
     let conflicts = db
-        .horizon_list_conflicts(Some("open"), max_conflicts.clamp(1, 100))
+        .horizon_list_conflicts_to_curate(max_conflicts.clamp(1, 100))
         .await?;
     let mut report = CurateRunReport {
         backend: backend.backend_label(),
@@ -898,7 +898,10 @@ pub async fn run_curator_pass(
                         "rejected_invalid_output",
                         None,
                         Some(&reason),
-                        &json!({"raw_excerpt": raw_resp.chars().take(400).collect::<String>()}),
+                        &json!({
+                            "dry_run": dry_run,
+                            "raw_excerpt": raw_resp.chars().take(400).collect::<String>(),
+                        }),
                     )
                     .await;
                 report.rejected += 1;

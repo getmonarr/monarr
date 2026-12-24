@@ -23,18 +23,24 @@ use monarr_kernel::IpScopePolicy;
 use serde::Deserialize;
 use serde_json::json;
 use serde_json::Value;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_SIDECAR_JSON_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_ASSISTANT_URL: &str = "http://127.0.0.1:8788";
+const DEFAULT_TV_GATEWAY_URL: &str = "http://127.0.0.1:8765";
+
+/// Whether the helper has answered since startup.
+static ASSISTANT_SEEN: AtomicBool = AtomicBool::new(false);
+static TV_GATEWAY_SEEN: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn resolved_assistant_url(cfg: &WebConfig) -> String {
     cfg.assistant_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("http://127.0.0.1:8788")
+        .unwrap_or(DEFAULT_ASSISTANT_URL)
         .trim_end_matches('/')
         .to_string()
 }
@@ -44,7 +50,7 @@ fn resolved_tv_gateway_url(cfg: &WebConfig) -> String {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("http://127.0.0.1:8765")
+        .unwrap_or(DEFAULT_TV_GATEWAY_URL)
         .trim_end_matches('/')
         .to_string()
 }
@@ -135,9 +141,31 @@ async fn proxy_json_get_with_auth(
         }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
-            json!({ "ok": false, "error": format!("unreachable: {e}") }),
+            json!({
+                "ok": false,
+                "error": format!("unreachable: {e}"),
+                "not_running": e.is_connect(),
+            }),
         ),
     }
+}
+
+/// Both helpers are optional, and the default settings already name an address for each. One that
+/// never answered at its default address is not in use, which is not a fault to show on every page.
+fn unused_helper_reports_nothing(
+    at_default_address: bool,
+    seen: &AtomicBool,
+    list: &str,
+    reply: (StatusCode, Value),
+) -> (StatusCode, Value) {
+    if reply.1["not_running"] != true {
+        seen.store(true, Ordering::Relaxed);
+        return reply;
+    }
+    if at_default_address && !seen.load(Ordering::Relaxed) {
+        return (StatusCode::OK, json!({ "ok": true, list: [] }));
+    }
+    reply
 }
 
 async fn proxy_json_post(url: String, payload: Value, timeout_secs: u64) -> (StatusCode, Value) {
@@ -520,7 +548,12 @@ pub(crate) async fn api_assistant_incidents(
         "/v1/incidents"
     };
     let url = format!("{}{}", resolved_assistant_url(eff_cfg), path);
-    let (status, mut payload) = assistant_json_get(url, 8).await;
+    let (status, mut payload) = unused_helper_reports_nothing(
+        resolved_assistant_url(eff_cfg) == DEFAULT_ASSISTANT_URL,
+        &ASSISTANT_SEEN,
+        "incidents",
+        assistant_json_get(url, 8).await,
+    );
     if let Some(obj) = payload.as_object_mut() {
         obj.insert(
             "allow_ui_merge".to_string(),
@@ -679,7 +712,12 @@ pub(crate) async fn api_tv_alerts_list(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let url = format!("{}/v1/alerts/active", resolved_tv_gateway_url(eff_cfg));
-    let (status, payload) = proxy_json_get(url, 5).await;
+    let (status, payload) = unused_helper_reports_nothing(
+        resolved_tv_gateway_url(eff_cfg) == DEFAULT_TV_GATEWAY_URL,
+        &TV_GATEWAY_SEEN,
+        "alerts",
+        proxy_json_get(url, 5).await,
+    );
     (status, Json(payload)).into_response()
 }
 
@@ -745,4 +783,31 @@ pub(crate) async fn api_tv_alerts_clear_all(
     let url = format!("{}/v1/alerts/clear-all", resolved_tv_gateway_url(eff_cfg));
     let (status, payload) = proxy_json_post(url, json!({}), 6).await;
     (status, Json(payload)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_a_helper_in_use_is_reported_as_down() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/alerts/active", listener.local_addr().unwrap());
+        drop(listener);
+        let down = proxy_json_get(url, 5).await;
+        assert_eq!(down.0, StatusCode::BAD_GATEWAY);
+        let seen = AtomicBool::new(false);
+        let report = |at_default, reply: &(StatusCode, Value)| {
+            unused_helper_reports_nothing(at_default, &seen, "alerts", reply.clone())
+        };
+
+        let (status, body) = report(true, &down);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["alerts"], json!([]));
+        assert_eq!(report(false, &down).0, StatusCode::BAD_GATEWAY);
+
+        let up = (StatusCode::OK, json!({ "alerts": [{ "id": "a" }] }));
+        assert_eq!(report(true, &up), up);
+        assert_eq!(report(true, &down).0, StatusCode::BAD_GATEWAY);
+    }
 }

@@ -1972,6 +1972,7 @@ mod tests {
 
         // Profile with upgrade_allowed = false must hold without searching.
         db.upsert_quality_profile(&monarr_db::QualityProfileRow {
+            compat_id: 0,
             id: "no-upgrade".into(),
             kind: MediaKind::Movie,
             name: "NoUpgrade".into(),

@@ -12,6 +12,7 @@ use crate::protocols::hdhr::set_live_stream_headers;
 use crate::protocols::m3u_out::{
     escape_m3u_attr, render_xmltv_for_channels, sanitize_m3u_text, sanitize_m3u_url,
 };
+use crate::proxy::ingest_pipe::add_source_headers;
 use crate::proxy::{ClientConnectMeta, SubscribeOutcome};
 use crate::LiveTvEngine;
 use axum::body::Body;
@@ -27,15 +28,103 @@ use chrono::{DateTime, TimeZone, Utc};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use monarr_core::{MonarrError, Result};
-use monarr_db::livetv::{decrypt_livetv_stream_url, LiveTvClientTokenRow};
+use monarr_db::livetv::{decrypt_livetv_stream_url, LiveTvClientTokenRow, LiveTvVodMappingRow};
 use monarr_kernel::{send_with_ssrf_redirects_with_policy, IpScopePolicy, MAX_SSRF_REDIRECT_HOPS};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
+use std::sync::Mutex;
 use std::time::Duration;
 use url::Url;
+
+const VOD_LIST_PAGE_SIZE: usize = 2000;
+/// Category ID for items whose provider gave no category; the others count from 1.
+const UNCATEGORIZED_VOD_ID: &str = "0";
+const MAX_INDEXED_SERIES: usize = 256;
+
+/// Container extension by episode ID.
+type Episodes = HashMap<String, Option<String>>;
+
+/// Episode IDs and container formats of the series whose details clients opened last.
+///
+/// Episodes have no rows of their own, and an episode ID alone does not say which series it
+/// belongs to, or therefore who may watch it.
+#[derive(Default)]
+pub(crate) struct XcEpisodeIndex {
+    /// By series mapping ID, newest first.
+    series: Mutex<VecDeque<(String, Episodes)>>,
+}
+
+impl XcEpisodeIndex {
+    pub(crate) fn remember(&self, mapping_id: &str, series_info: &Value) {
+        let episodes: Episodes = crate::vod::normalize_episodes(series_info.get("episodes"))
+            .into_values()
+            .flatten()
+            .filter_map(|ep| {
+                let ext = ep
+                    .get("container_extension")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                Some((ep.get("id")?.as_str()?.to_string(), ext))
+            })
+            .collect();
+        let mut series = self.series.lock().unwrap_or_else(|e| e.into_inner());
+        series.retain(|(id, _)| id != mapping_id);
+        series.push_front((mapping_id.to_string(), episodes));
+        series.truncate(MAX_INDEXED_SERIES);
+    }
+
+    /// Series mappings that list this episode, with its container extension, newest first.
+    fn parents_of(&self, episode_id: &str) -> Vec<(String, Option<String>)> {
+        let series = self.series.lock().unwrap_or_else(|e| e.into_inner());
+        series
+            .iter()
+            .filter_map(|(id, episodes)| Some((id.clone(), episodes.get(episode_id)?.clone())))
+            .collect()
+    }
+}
+
+fn may_access_vod_item(tok: &LiveTvClientTokenRow, item: &LiveTvVodMappingRow) -> bool {
+    item.enabled
+        && (tok.allow_adult_groups
+            || !item
+                .category_name
+                .as_deref()
+                .is_some_and(crate::curation::is_adult_group_name))
+}
+
+async fn find_xc_vod_item(
+    engine: &LiveTvEngine,
+    tok: &LiveTvClientTokenRow,
+    vod_kind: &str,
+    external_id: &str,
+) -> Result<Option<LiveTvVodMappingRow>> {
+    Ok(engine
+        .db()
+        .list_livetv_vod_mappings_by_external_id(vod_kind, external_id)
+        .await?
+        .into_iter()
+        .find(|m| may_access_vod_item(tok, m)))
+}
+
+/// The series an episode belongs to, if this token may watch that series, and the episode's
+/// container extension.
+async fn find_xc_episode_parent(
+    engine: &LiveTvEngine,
+    tok: &LiveTvClientTokenRow,
+    episode_id: &str,
+) -> Result<Option<(LiveTvVodMappingRow, Option<String>)>> {
+    for (mapping_id, ext) in engine.xc_episodes().parents_of(episode_id) {
+        if let Some(m) = engine.db().get_livetv_vod_mapping(&mapping_id).await? {
+            if may_access_vod_item(tok, &m) {
+                return Ok(Some((m, ext)));
+            }
+        }
+    }
+    Ok(None)
+}
 
 fn effective_xc_stream_id(ch: &monarr_db::livetv::LiveTvChannelRow) -> i64 {
     if let Some(id) = ch.xc_stream_id {
@@ -217,12 +306,12 @@ async fn handle_xc_player_api(
         }
         Some("get_vod_categories") => build_xc_vod_categories(&engine, &tok, "movie").await,
         Some("get_vod_streams") => {
-            build_xc_vod_streams(&engine, &tok, params.category_id.as_deref()).await
+            build_xc_vod_list(&engine, &tok, "movie", params.category_id.as_deref()).await
         }
         Some("get_vod_info") => build_xc_vod_info(&engine, &tok, params.vod_id.as_deref()).await,
         Some("get_series_categories") => build_xc_vod_categories(&engine, &tok, "series").await,
         Some("get_series") => {
-            build_xc_series_list(&engine, &tok, params.category_id.as_deref()).await
+            build_xc_vod_list(&engine, &tok, "series", params.category_id.as_deref()).await
         }
         Some("get_series_info") => {
             build_xc_series_info(&engine, &tok, params.series_id.as_deref()).await
@@ -493,6 +582,24 @@ async fn build_xc_epg_listings(
     Json(json!({ "epg_listings": listings })).into_response()
 }
 
+/// Category names this token may see. A category's ID is its position in this list plus one.
+async fn xc_vod_category_names(
+    engine: &LiveTvEngine,
+    tok: &LiveTvClientTokenRow,
+    vod_kind: &str,
+) -> Result<Vec<String>> {
+    let mut names: Vec<String> = engine
+        .db()
+        .list_livetv_vod_categories(None, Some(vod_kind))
+        .await?
+        .into_iter()
+        .map(|c| c.category_name)
+        .filter(|c| tok.allow_adult_groups || !crate::curation::is_adult_group_name(c))
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
 async fn build_xc_vod_categories(
     engine: &LiveTvEngine,
     tok: &LiveTvClientTokenRow,
@@ -501,24 +608,10 @@ async fn build_xc_vod_categories(
     if !tok.allow_vod {
         return Json(Value::Array(Vec::new())).into_response();
     }
-    let page = match engine
-        .db()
-        .list_livetv_vod_mappings(None, Some(vod_kind), 500, 0)
-        .await
-    {
-        Ok(p) => p,
-        Err(_) => return Json(Value::Array(Vec::new())).into_response(),
+    let Ok(names) = xc_vod_category_names(engine, tok, vod_kind).await else {
+        return Json(Value::Array(Vec::new())).into_response();
     };
-    let mut cats: Vec<String> = page
-        .items
-        .into_iter()
-        .filter(|m| m.enabled)
-        .filter_map(|m| m.category_name)
-        .filter(|c| tok.allow_adult_groups || !crate::curation::is_adult_group_name(c))
-        .collect();
-    cats.sort();
-    cats.dedup();
-    let arr: Vec<Value> = cats
+    let mut arr: Vec<Value> = names
         .into_iter()
         .enumerate()
         .map(|(i, name)| {
@@ -529,51 +622,123 @@ async fn build_xc_vod_categories(
             })
         })
         .collect();
+    let has_uncategorized = engine
+        .db()
+        .list_enabled_livetv_vod_items(vod_kind, Some(None), None, 1)
+        .await
+        .is_ok_and(|items| !items.is_empty());
+    if has_uncategorized {
+        arr.push(json!({
+            "category_id": UNCATEGORIZED_VOD_ID,
+            "category_name": "Uncategorized",
+            "parent_id": 0,
+        }));
+    }
     Json(Value::Array(arr)).into_response()
 }
 
-async fn build_xc_vod_streams(
+/// The `get_vod_streams` / `get_series` listing: every item, or one category of it.
+async fn build_xc_vod_list(
     engine: &LiveTvEngine,
     tok: &LiveTvClientTokenRow,
-    _category_id: Option<&str>,
+    vod_kind: &str,
+    category_id: Option<&str>,
 ) -> Response {
     if !tok.allow_vod {
         return Json(Value::Array(Vec::new())).into_response();
     }
-    let page = match engine
-        .db()
-        .list_livetv_vod_mappings(None, Some("movie"), 500, 0)
-        .await
-    {
-        Ok(p) => p,
-        Err(_) => return Json(Value::Array(Vec::new())).into_response(),
+    match render_xc_vod_list(engine, tok, vod_kind, category_id).await {
+        Ok(body) => (
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            body,
+        )
+            .into_response(),
+        Err(_) => Json(Value::Array(Vec::new())).into_response(),
+    }
+}
+
+/// Written page by page: a catalogue can hold several hundred thousand items.
+async fn render_xc_vod_list(
+    engine: &LiveTvEngine,
+    tok: &LiveTvClientTokenRow,
+    vod_kind: &str,
+    category_id: Option<&str>,
+) -> Result<Vec<u8>> {
+    let names = xc_vod_category_names(engine, tok, vod_kind).await?;
+    let category = match category_id.map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(UNCATEGORIZED_VOD_ID) => Some(None),
+        Some(id) => {
+            let name = id
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| names.get(n.checked_sub(1)?));
+            match name {
+                Some(name) => Some(Some(name.as_str())),
+                None => return Ok(b"[]".to_vec()),
+            }
+        }
     };
-    let arr: Vec<Value> = page
-        .items
-        .into_iter()
-        .filter(|m| {
-            m.enabled
-                && (tok.allow_adult_groups
-                    || !m
-                        .category_name
-                        .as_deref()
-                        .is_some_and(crate::curation::is_adult_group_name))
-        })
+    let ids: HashMap<&str, String> = names
+        .iter()
         .enumerate()
-        .map(|(i, m)| {
-            let sid = m.external_id.parse::<i64>().unwrap_or((i + 1) as i64);
-            json!({
-                "num": (i + 1) as i64,
-                "name": m.title,
-                "stream_type": "movie",
-                "stream_id": sid,
-                "container_extension": m.container_ext.unwrap_or_else(|| "mp4".into()),
-                "category_id": "1",
-                "tmdb": m.tmdb_id,
-            })
-        })
+        .map(|(i, name)| (name.as_str(), (i + 1).to_string()))
         .collect();
-    Json(Value::Array(arr)).into_response()
+
+    let mut body = vec![b'['];
+    let mut num = 0i64;
+    let mut after = None;
+    loop {
+        let mut page = engine
+            .db()
+            .list_enabled_livetv_vod_items(vod_kind, category, after.as_ref(), VOD_LIST_PAGE_SIZE)
+            .await?;
+        for m in &page {
+            let cat_id = match m.category_name.as_deref().filter(|c| !c.trim().is_empty()) {
+                None => UNCATEGORIZED_VOD_ID,
+                Some(name) => match ids.get(name) {
+                    Some(id) => id.as_str(),
+                    // Hidden from this token.
+                    None => continue,
+                },
+            };
+            num += 1;
+            let sid = m.external_id.parse::<i64>().unwrap_or(num);
+            let item = if vod_kind == "series" {
+                json!({
+                    "num": num,
+                    "name": m.title,
+                    "series_id": sid,
+                    "category_id": cat_id,
+                    "tmdb": m.tmdb_id,
+                })
+            } else {
+                json!({
+                    "num": num,
+                    "name": m.title,
+                    "stream_type": "movie",
+                    "stream_id": sid,
+                    "container_extension": m.container_ext.as_deref().unwrap_or("mp4"),
+                    "category_id": cat_id,
+                    "tmdb": m.tmdb_id,
+                })
+            };
+            if num > 1 {
+                body.push(b',');
+            }
+            serde_json::to_writer(&mut body, &item)
+                .map_err(|e| MonarrError::Internal(e.to_string()))?;
+        }
+        if page.len() < VOD_LIST_PAGE_SIZE {
+            break;
+        }
+        after = page.pop();
+    }
+    body.push(b']');
+    Ok(body)
 }
 
 async fn build_xc_vod_info(
@@ -587,23 +752,7 @@ async fn build_xc_vod_info(
     let Some(vid) = vod_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return Json(json!({})).into_response();
     };
-    let page = match engine
-        .db()
-        .list_livetv_vod_mappings(None, Some("movie"), 500, 0)
-        .await
-    {
-        Ok(p) => p,
-        Err(_) => return Json(json!({})).into_response(),
-    };
-    let Some(m) = page.items.into_iter().find(|m| {
-        m.enabled
-            && m.external_id == vid
-            && (tok.allow_adult_groups
-                || !m
-                    .category_name
-                    .as_deref()
-                    .is_some_and(crate::curation::is_adult_group_name))
-    }) else {
+    let Ok(Some(m)) = find_xc_vod_item(engine, tok, "movie", vid).await else {
         return Json(json!({})).into_response();
     };
     Json(json!({
@@ -620,48 +769,6 @@ async fn build_xc_vod_info(
     .into_response()
 }
 
-async fn build_xc_series_list(
-    engine: &LiveTvEngine,
-    tok: &LiveTvClientTokenRow,
-    _category_id: Option<&str>,
-) -> Response {
-    if !tok.allow_vod {
-        return Json(Value::Array(Vec::new())).into_response();
-    }
-    let page = match engine
-        .db()
-        .list_livetv_vod_mappings(None, Some("series"), 500, 0)
-        .await
-    {
-        Ok(p) => p,
-        Err(_) => return Json(Value::Array(Vec::new())).into_response(),
-    };
-    let arr: Vec<Value> = page
-        .items
-        .into_iter()
-        .filter(|m| {
-            m.enabled
-                && (tok.allow_adult_groups
-                    || !m
-                        .category_name
-                        .as_deref()
-                        .is_some_and(crate::curation::is_adult_group_name))
-        })
-        .enumerate()
-        .map(|(i, m)| {
-            let sid = m.external_id.parse::<i64>().unwrap_or((i + 1) as i64);
-            json!({
-                "num": (i + 1) as i64,
-                "name": m.title,
-                "series_id": sid,
-                "category_id": "1",
-                "tmdb": m.tmdb_id,
-            })
-        })
-        .collect();
-    Json(Value::Array(arr)).into_response()
-}
-
 async fn build_xc_series_info(
     engine: &LiveTvEngine,
     tok: &LiveTvClientTokenRow,
@@ -673,23 +780,7 @@ async fn build_xc_series_info(
     let Some(sid) = series_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return Json(json!({})).into_response();
     };
-    let page = match engine
-        .db()
-        .list_livetv_vod_mappings(None, Some("series"), 500, 0)
-        .await
-    {
-        Ok(p) => p,
-        Err(_) => return Json(json!({})).into_response(),
-    };
-    let Some(m) = page.items.into_iter().find(|m| {
-        m.enabled
-            && m.external_id == sid
-            && (tok.allow_adult_groups
-                || !m
-                    .category_name
-                    .as_deref()
-                    .is_some_and(crate::curation::is_adult_group_name))
-    }) else {
+    let Ok(Some(m)) = find_xc_vod_item(engine, tok, "series", sid).await else {
         return Json(json!({})).into_response();
     };
     if let Ok(Some(source)) = engine.db().get_livetv_source(&m.source_id).await {
@@ -700,6 +791,7 @@ async fn build_xc_series_info(
                         fetch_xc_series_info_json(engine.http(), &source, &creds, &m.external_id)
                             .await
                     {
+                        engine.xc_episodes().remember(&m.id, &val);
                         return Json(val).into_response();
                     }
                 }
@@ -1140,13 +1232,17 @@ async fn proxy_xc_vod(
         None => (stream_id_raw, None),
     };
 
-    let mapping = match engine
-        .db()
-        .get_livetv_vod_mapping_by_external_id(vod_kind, clean_id)
-        .await
-    {
-        Ok(Some(m)) if m.enabled => m,
-        Ok(_) => return (StatusCode::NOT_FOUND, "VOD item not found").into_response(),
+    // Clients play a series by episode ID; access is decided by the series it belongs to.
+    let found = if vod_kind == "series" {
+        find_xc_episode_parent(&engine, &tok, clean_id).await
+    } else {
+        find_xc_vod_item(&engine, &tok, vod_kind, clean_id)
+            .await
+            .map(|m| m.map(|m| (m, None)))
+    };
+    let (mapping, episode_ext) = match found {
+        Ok(Some(found)) => found,
+        Ok(None) => return (StatusCode::NOT_FOUND, "VOD item not found").into_response(),
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1155,14 +1251,6 @@ async fn proxy_xc_vod(
                 .into_response()
         }
     };
-    if !tok.allow_adult_groups
-        && mapping
-            .category_name
-            .as_deref()
-            .is_some_and(crate::curation::is_adult_group_name)
-    {
-        return (StatusCode::NOT_FOUND, "VOD item not found").into_response();
-    }
 
     let Some(source) = engine
         .db()
@@ -1182,10 +1270,13 @@ async fn proxy_xc_vod(
     let Ok(Some(creds)) = load_source_secret(engine.db(), engine.vault(), vk).await else {
         return (StatusCode::BAD_GATEWAY, "source credentials unreadable").into_response();
     };
-    let safe_ext = sanitize_container_ext(req_ext.or(mapping.container_ext.as_deref()), "mp4");
-    let Ok(upstream_url) =
-        build_xc_stream_url(&creds, vod_kind, &mapping.external_id, Some(&safe_ext))
-    else {
+    let safe_ext = sanitize_container_ext(
+        req_ext
+            .or(episode_ext.as_deref())
+            .or(mapping.container_ext.as_deref()),
+        "mp4",
+    );
+    let Ok(upstream_url) = build_xc_stream_url(&creds, vod_kind, clean_id, Some(&safe_ext)) else {
         return (StatusCode::BAD_GATEWAY, "invalid VOD upstream url").into_response();
     };
 
@@ -1219,7 +1310,7 @@ async fn proxy_xc_vod(
         owner_key: Some(format!("tok:{}", tok.id)),
         priority: 0,
     };
-    let channel_id = format!("vod:{vod_kind}:{}", mapping.external_id);
+    let channel_id = format!("vod:{vod_kind}:{clean_id}");
     proxy_passthrough_http(
         &engine,
         &source.id,
@@ -1228,6 +1319,8 @@ async fn proxy_xc_vod(
         &mapping.title,
         upstream_url.as_str(),
         source.allow_private_ip,
+        source.user_agent.as_deref(),
+        &creds.headers,
         range_hdr,
         client,
     )
@@ -1456,6 +1549,15 @@ async fn xc_timeshift_stream(
     if target_parsed.origin() != expected_origin {
         return (StatusCode::FORBIDDEN, "catchup URL origin mismatch").into_response();
     }
+    let source_headers = match source.vault_secret_key.as_deref() {
+        Some(vk) => load_source_secret(engine.db(), engine.vault(), vk)
+            .await
+            .ok()
+            .flatten()
+            .map(|creds| creds.headers.clone())
+            .unwrap_or_default(),
+        None => HashMap::new(),
+    };
 
     let client = ClientConnectMeta {
         token_id: Some(tok.id.clone()),
@@ -1478,6 +1580,8 @@ async fn xc_timeshift_stream(
         &ch.name,
         &target_url,
         source.allow_private_ip,
+        source.user_agent.as_deref(),
+        &source_headers,
         None,
         client,
     )
@@ -1535,6 +1639,8 @@ async fn proxy_passthrough_http(
     channel_name: &str,
     url: &str,
     allow_private: bool,
+    user_agent: Option<&str>,
+    source_headers: &HashMap<String, String>,
     range_hdr: Option<String>,
     client: ClientConnectMeta,
 ) -> Response {
@@ -1578,7 +1684,8 @@ async fn proxy_passthrough_http(
         policy,
         true,
         MAX_SSRF_REDIRECT_HOPS,
-        move |mut rb, _| {
+        move |rb, same_origin| {
+            let mut rb = add_source_headers(rb, user_agent, source_headers, same_origin);
             if let Some(ref r) = req_range {
                 rb = rb.header(reqwest::header::RANGE, r.as_str());
             }

@@ -474,11 +474,15 @@ pub fn build_transition_plan_with_options(
         patch_root.insert("usenet".into(), Value::Object(usenet_obj));
     }
 
-    if supports(ModuleId::Racer) && !discovery.ecosystem.irc_networks.is_empty() {
-        let nets: Vec<Value> = discovery
-            .ecosystem
-            .irc_networks
-            .iter()
+    // Monarr connects to every network in its settings, so one that is switched off stays out.
+    let mut irc_networks = discovery
+        .ecosystem
+        .irc_networks
+        .iter()
+        .filter(|n| n.enabled)
+        .peekable();
+    if supports(ModuleId::Racer) && irc_networks.peek().is_some() {
+        let nets: Vec<Value> = irc_networks
             .map(|n| {
                 let mut obj = Map::new();
                 obj.insert("name".into(), json!(n.name));
@@ -490,7 +494,6 @@ pub fn build_transition_plan_with_options(
                     obj.insert("sasl_username".into(), json!(su));
                 }
                 obj.insert("channels".into(), json!(n.channels));
-                obj.insert("enabled".into(), json!(n.enabled));
                 Value::Object(obj)
             })
             .collect();
@@ -1220,13 +1223,17 @@ fn toml_string(s: &str) -> String {
     toml::Value::String(s.to_string()).to_string()
 }
 
+/// Escape text for a double-quoted TOML string.
 fn escape_toml(s: &str) -> String {
-    let quoted = toml_string(s);
-    quoted
-        .strip_prefix('"')
-        .and_then(|v| v.strip_suffix('"'))
-        .unwrap_or(&quoted)
-        .to_string()
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' | '"' => out.extend(['\\', c]),
+            c if c.is_ascii_control() => out.push_str(&format!("\\u{:04X}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn sanitize_comment(s: &str) -> String {
@@ -1259,6 +1266,15 @@ fn is_safe_proxy_upstream(raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exported_toml_keeps_windows_paths_and_quotes() {
+        for raw in [r"D:\TV\new", r#"a "b" 'c'"#, "tab\there\u{7f}", "Séries"] {
+            let doc: toml::Value =
+                toml::from_str(&format!("v = \"{}\"", escape_toml(raw))).expect(raw);
+            assert_eq!(doc["v"].as_str(), Some(raw));
+        }
+    }
 
     #[test]
     fn docker_compose_and_toml_use_hardened_image_auth_env_and_no_default_docker_sock() {

@@ -27,7 +27,6 @@ pub fn parse_reddit_atom_titles(xml: &str, kind: &str) -> Vec<BuzzPost> {
     };
 
     let mut reader = Reader::from_str(capped);
-    reader.config_mut().trim_text(true);
     let mut in_entry = false;
     let mut in_title = false;
     let mut current_title = String::new();
@@ -46,6 +45,12 @@ pub fn parse_reddit_atom_titles(xml: &str, kind: &str) -> Vec<BuzzPost> {
             },
             Ok(Event::Text(e)) if in_title => {
                 current_title.push_str(&String::from_utf8_lossy(e.as_ref()));
+            }
+            // Decoded with the rest of the title.
+            Ok(Event::GeneralRef(e)) if in_title => {
+                current_title.push('&');
+                current_title.push_str(&String::from_utf8_lossy(e.as_ref()));
+                current_title.push(';');
             }
             Ok(Event::CData(e)) if in_title => {
                 if let Ok(t) = std::str::from_utf8(e.as_ref()) {
@@ -149,9 +154,10 @@ mod tests {
           <entry><title>[Spoilers] Severance theory thread</title></entry>
           <entry><title>From what I watched last night</title></entry>
           <entry><title>The Pitt is incredible medical drama</title></entry>
+          <entry><title>Law &amp; Order: what &#39;s next</title></entry>
         </feed>"#;
         let posts = parse_reddit_atom_titles(xml, "tv");
-        assert_eq!(posts.len(), 4);
+        assert_eq!(posts.len(), 5);
 
         let titles = vec![
             (
@@ -163,6 +169,11 @@ mod tests {
             ("tv:3".to_string(), "tv".to_string(), "you".to_string()),
             ("tv:4".to_string(), "tv".to_string(), "pitt".to_string()),
             (
+                "tv:5".to_string(),
+                "tv".to_string(),
+                normalize_title_key("Law & Order"),
+            ),
+            (
                 "mv:1".to_string(),
                 "movie".to_string(),
                 "severance".to_string(),
@@ -171,6 +182,7 @@ mod tests {
         let matched = match_reddit_mentions(&posts, &titles);
         assert_eq!(matched.get("tv:1").copied(), Some(2));
         assert_eq!(matched.get("tv:4").copied(), Some(1));
+        assert_eq!(matched.get("tv:5").copied(), Some(1));
         assert!(!matched.contains_key("tv:3")); // < 4 chars rejected
         assert!(!matched.contains_key("mv:1")); // wrong kind
     }

@@ -370,9 +370,13 @@ async fn sync_xtream_internal(
     let filter_groups = parse_filter_groups(&source.filter_groups_json);
     let max_cap = usize::try_from(source.max_streams_cap.max(1)).unwrap_or(100_000);
     let sync_started = Utc::now().to_rfc3339();
-    let live_cats = fetch_xc_categories_map(http, source, &creds, "get_live_categories")
-        .await
-        .unwrap_or_default();
+    let live_cats = fetch_xc_categories_map(http, source, &creds, "get_live_categories").await;
+    // The group filter works on category names: without them it would drop every channel.
+    let live_cats = if filter_groups.is_empty() {
+        live_cats.unwrap_or_default()
+    } else {
+        live_cats?
+    };
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<LiveTvStreamRow>>(4);
     let http_c = http.clone();
@@ -440,13 +444,15 @@ async fn sync_xtream_internal(
         live_count += batch.len();
         db.upsert_livetv_streams_batch(&batch).await?;
     }
-    stream_task
+    let received = stream_task
         .await
         .map_err(|e| MonarrError::Internal(format!("XC live stream task panicked: {e}")))??;
-
-    let marked_stale = db
-        .mark_livetv_streams_stale_before(&source.id, "live", &sync_started)
-        .await?;
+    let marked_stale = if received == 0 {
+        0
+    } else {
+        db.mark_livetv_streams_stale_before(&source.id, "live", &sync_started)
+            .await?
+    };
 
     let mut vod_synced = 0usize;
     let mut series_synced = 0usize;
@@ -472,6 +478,14 @@ async fn sync_xtream_internal(
                 warning = Some(monarr_kernel::redact_error(&e));
             }
         }
+    }
+
+    // Reported only now so an account without live channels still gets its VOD and series.
+    if received == 0 {
+        return Err(MonarrError::Parse(format!(
+            "xtream provider '{}' returned no channel list; keeping the existing streams",
+            source.name
+        )));
     }
 
     db.update_livetv_source_sync_status(
@@ -609,14 +623,17 @@ async fn sync_vod_kind_streaming(
         )
     };
 
-    let cats = fetch_xc_categories_map(http, source, creds, cat_action)
-        .await
-        .unwrap_or_default();
+    let cats = fetch_xc_categories_map(http, source, creds, cat_action).await;
     let filter_cats = parse_filter_groups(if is_series {
         &source.filter_series_categories_json
     } else {
         &source.filter_vod_categories_json
     });
+    let cats = if filter_cats.is_empty() {
+        cats.unwrap_or_default()
+    } else {
+        cats?
+    };
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<(LiveTvStreamRow, LiveTvVodMappingRow)>>(4);
     let http_c = http.clone();
@@ -767,9 +784,21 @@ async fn sync_vod_kind_streaming(
         db.upsert_livetv_streams_batch(&s_batch).await?;
         db.upsert_livetv_vod_mappings_batch(&m_batch).await?;
     }
-    task.await.map_err(|e| {
+    let received = task.await.map_err(|e| {
         MonarrError::Internal(format!("XC {stream_kind} sync task panicked: {e}"))
     })??;
+    // Many providers have no VOD at all, so an empty list is only wrong when there was one before.
+    if received == 0
+        && db
+            .list_livetv_vod_mappings(Some(&source.id), Some(map_kind), 1, 0)
+            .await?
+            .total
+            > 0
+    {
+        return Err(MonarrError::Parse(
+            "provider returned no item list; keeping the existing items".into(),
+        ));
+    }
     let _ = db
         .mark_livetv_streams_stale_before(&source.id, stream_kind, now_rfc3339)
         .await;

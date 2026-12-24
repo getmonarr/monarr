@@ -44,7 +44,7 @@ pub fn library_resolution(
     ] {
         for (px, names) in [
             (4320, &["4320p", "8k", "7680x4320"][..]),
-            (2160, &["2160p", "4k", "uhd", "3840x2160"]),
+            (2160, &["2160p", "3840x2160"]),
             (1440, &["1440p", "2560x1440"]),
             (1080, &["1080p", "1080i", "fhd", "1920x1080"]),
             (720, &["720p", "1280x720"]),
@@ -52,6 +52,8 @@ pub fn library_resolution(
             (480, &["480p", "480i"]),
             (360, &["360p"]),
             (240, &["240p"]),
+            // A disc or master label, so any pixel count above wins.
+            (2160, &["4k", "uhd"]),
         ] {
             if names.iter().any(|name| has_token(source, name)) {
                 return px;
@@ -102,6 +104,16 @@ mod tests {
             1080
         );
         assert_eq!(library_resolution(None, &Value::Null, "", p), 720);
+        for (name, px) in [
+            ("Movie.2019.1080p.UHD.BluRay.mkv", 1080),
+            ("Movie.2019.UHD.BluRay.mkv", 2160),
+        ] {
+            assert_eq!(
+                library_resolution(None, &Value::Null, "", Path::new(name)),
+                px,
+                "{name}"
+            );
+        }
         assert_eq!(
             library_resolution(
                 None,

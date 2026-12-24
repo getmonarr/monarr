@@ -83,14 +83,19 @@ impl MaintState {
                                 .transcode_jobs
                                 .try_set(arr_field(&v, &["jobs"]).to_vec());
                         }
+                        // Playback puts a scan off, and the server still answers with success.
+                        let (tone, msg) = if b_field(&v, &["deferred"]) {
+                            ("warn", summarize_maint_detail(kind, &v).0)
+                        } else {
+                            ("ok", crate::api::fmt_suf(&(lbl), " complete"))
+                        };
                         let _ = self.last_maint.try_set(Some(MaintOutput {
                             kind,
                             label: lbl.to_string(),
                             is_dry_run: is_dry,
                             data: v,
                         }));
-                        self.app
-                            .toast("ok", crate::api::fmt_suf(&(lbl), " complete"));
+                        self.app.toast(tone, msg);
                     }
                     Err(e) => self.app.toast("danger", e.to_string()),
                 }
@@ -111,6 +116,12 @@ struct RetentionState {
     exempting_id: RwSignal<Option<String>>,
     syncing_bundle_id: RwSignal<Option<String>>,
     bundle_sync_preview: RwSignal<Option<Value>>,
+}
+
+/// The server only removes queued items whose waiting time is over.
+fn retention_due(row: &Value) -> bool {
+    s_field(row, &["status"]).eq_ignore_ascii_case("queued")
+        && js_sys::Date::parse(s_field(row, &["eligible_at"])) <= js_sys::Date::now()
 }
 
 #[derive(Clone, Copy)]
@@ -1095,10 +1106,7 @@ pub fn automation_workspace() -> AnyView {
         };
 
         let rq = retention_q.get();
-        let due_cnt = rq
-            .iter()
-            .filter(|r| s_field(r, &["status"]).eq_ignore_ascii_case("queued"))
-            .count();
+        let due_cnt = rq.iter().filter(|r| retention_due(r)).count();
         let b_cnt = bundles.get().len();
         let n_cnt = notifs.get().len();
         let ret_val = crate::api::fmt_suf(&(due_cnt), " due");
@@ -3254,10 +3262,7 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
                         d::dyn_v_boxed(Box::new(move || {
                             let rq = retention_q.get();
                             let total_q = rq.len();
-                            let due_q = rq
-                                .iter()
-                                .filter(|r| s_field(r, &["status"]).eq_ignore_ascii_case("queued"))
-                                .count();
+                            let due_q = rq.iter().filter(|r| retention_due(r)).count();
                             let is_empty = total_q == 0;
                             let lbl = if total_q > 0 {
                                 crate::api::fmt_wrap("Execute Retention (Live · ", &(total_q), ")")

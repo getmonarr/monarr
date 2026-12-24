@@ -561,6 +561,117 @@ fn merge_u64_if_missing(
     }
 }
 
+/// Fill in only the movie fields that are still empty.
+fn merge_tmdb_movie(item: &mut CatalogItem, det: &tmdb::TmdbMovieDetail) -> bool {
+    let mut changed = false;
+    if item.year.is_none() {
+        if let Some(y) = det.year {
+            item.year = Some(y);
+            changed = true;
+        }
+    }
+    if item.external_id.is_none() {
+        item.external_id = Some(format!("tmdb:{}", det.tmdb_id));
+        changed = true;
+    }
+    if let Some(obj) = item.metadata_json.as_object_mut() {
+        changed |= merge_u64_if_missing(obj, "tmdb_id", Some(det.tmdb_id));
+        changed |= merge_str_if_empty(obj, "imdb_id", det.imdb_id.as_deref());
+        changed |= merge_str_if_empty(obj, "original_title", det.original_title.as_deref());
+        changed |= merge_str_if_empty(obj, "overview", det.overview.as_deref());
+        changed |= merge_str_if_empty(obj, "studio", det.studio.as_deref());
+        changed |= merge_str_if_empty(obj, "certification", det.certification.as_deref());
+        if obj.get("runtime").and_then(Value::as_u64).unwrap_or(0) == 0 && det.runtime > 0 {
+            obj.insert("runtime".to_string(), json!(det.runtime));
+            changed = true;
+        }
+        if !det.genres.is_empty()
+            && obj
+                .get("genres")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+        {
+            obj.insert("genres".to_string(), json!(det.genres));
+            changed = true;
+        }
+        if !det.alternative_titles.is_empty()
+            && obj
+                .get("alternative_titles")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+        {
+            obj.insert(
+                "alternative_titles".to_string(),
+                json!(det.alternative_titles),
+            );
+            changed = true;
+        }
+        if obj.get("in_cinemas").is_none() {
+            if let Some(dt) = det.in_cinemas {
+                obj.insert("in_cinemas".to_string(), json!(dt));
+                changed = true;
+            }
+        }
+        if obj.get("digital_release").is_none() {
+            if let Some(dt) = det.digital_release {
+                obj.insert("digital_release".to_string(), json!(dt));
+                changed = true;
+            }
+        }
+        if obj.get("physical_release").is_none() {
+            if let Some(dt) = det.physical_release {
+                obj.insert("physical_release".to_string(), json!(dt));
+                changed = true;
+            }
+        }
+        if merge_str_if_empty(obj, "status", Some(&det.status)) {
+            changed = true;
+        }
+        if let Some(cid) = det.collection_tmdb_id {
+            changed |= merge_u64_if_missing(obj, "collection_tmdb_id", Some(cid));
+            changed |= merge_str_if_empty(obj, "collection_title", det.collection_title.as_deref());
+        }
+        changed |= merge_str_if_empty(obj, "poster_url", det.poster_url.as_deref());
+        changed |= merge_str_if_empty(obj, "fanart_url", det.fanart_url.as_deref());
+    }
+    changed
+}
+
+/// Fill in only the series fields that are still empty.
+fn merge_tmdb_tv(item: &mut CatalogItem, det: &tmdb::TmdbTvDetail) -> bool {
+    let mut changed = false;
+    if item.year.is_none() {
+        if let Some(y) = det.year {
+            item.year = Some(y);
+            changed = true;
+        }
+    }
+    if let Some(obj) = item.metadata_json.as_object_mut() {
+        changed |= merge_u64_if_missing(obj, "tmdb_id", Some(det.tmdb_id));
+        changed |= merge_u64_if_missing(obj, "tvdb_id", det.tvdb_id);
+        changed |= merge_str_if_empty(obj, "imdb_id", det.imdb_id.as_deref());
+        changed |= merge_str_if_empty(obj, "overview", det.overview.as_deref());
+        changed |= merge_str_if_empty(obj, "network", det.network.as_deref());
+        changed |= merge_str_if_empty(obj, "certification", det.certification.as_deref());
+        if obj.get("runtime").and_then(Value::as_u64).unwrap_or(0) == 0 && det.runtime > 0 {
+            obj.insert("runtime".to_string(), json!(det.runtime));
+            changed = true;
+        }
+        if !det.genres.is_empty()
+            && obj
+                .get("genres")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+        {
+            obj.insert("genres".to_string(), json!(det.genres));
+            changed = true;
+        }
+        changed |= merge_str_if_empty(obj, "poster_url", det.poster_url.as_deref());
+        changed |= merge_str_if_empty(obj, "fanart_url", det.fanart_url.as_deref());
+    }
+    changed
+}
+
 fn is_strict_child_of_any_root(dir: &Path, allowed_roots: &[PathBuf]) -> bool {
     if allowed_roots.is_empty() || dir.parent().is_none() {
         return false;
@@ -1672,82 +1783,12 @@ impl MediaManager {
         det: &tmdb::TmdbMovieDetail,
     ) -> Result<bool> {
         let now = Utc::now();
-        let mut changed = false;
-        if item.year.is_none() {
-            if let Some(y) = det.year {
-                item.year = Some(y);
-                changed = true;
-            }
-        }
-        if item.external_id.is_none() {
-            item.external_id = Some(format!("tmdb:{}", det.tmdb_id));
-            changed = true;
-        }
-        if let Some(obj) = item.metadata_json.as_object_mut() {
-            changed |= merge_u64_if_missing(obj, "tmdb_id", Some(det.tmdb_id));
-            changed |= merge_str_if_empty(obj, "imdb_id", det.imdb_id.as_deref());
-            changed |= merge_str_if_empty(obj, "original_title", det.original_title.as_deref());
-            changed |= merge_str_if_empty(obj, "overview", det.overview.as_deref());
-            changed |= merge_str_if_empty(obj, "studio", det.studio.as_deref());
-            changed |= merge_str_if_empty(obj, "certification", det.certification.as_deref());
-            if obj.get("runtime").and_then(Value::as_u64).unwrap_or(0) == 0 && det.runtime > 0 {
-                obj.insert("runtime".to_string(), json!(det.runtime));
-                changed = true;
-            }
-            if !det.genres.is_empty()
-                && obj
-                    .get("genres")
-                    .and_then(Value::as_array)
-                    .is_none_or(Vec::is_empty)
-            {
-                obj.insert("genres".to_string(), json!(det.genres));
-                changed = true;
-            }
-            if !det.alternative_titles.is_empty()
-                && obj
-                    .get("alternative_titles")
-                    .and_then(Value::as_array)
-                    .is_none_or(Vec::is_empty)
-            {
-                obj.insert(
-                    "alternative_titles".to_string(),
-                    json!(det.alternative_titles),
-                );
-                changed = true;
-            }
-            if obj.get("in_cinemas").is_none() {
-                if let Some(dt) = det.in_cinemas {
-                    obj.insert("in_cinemas".to_string(), json!(dt));
-                    changed = true;
-                }
-            }
-            if obj.get("digital_release").is_none() {
-                if let Some(dt) = det.digital_release {
-                    obj.insert("digital_release".to_string(), json!(dt));
-                    changed = true;
-                }
-            }
-            if obj.get("physical_release").is_none() {
-                if let Some(dt) = det.physical_release {
-                    obj.insert("physical_release".to_string(), json!(dt));
-                    changed = true;
-                }
-            }
-            if merge_str_if_empty(obj, "status", Some(&det.status)) {
-                changed = true;
-            }
-            if let Some(cid) = det.collection_tmdb_id {
-                changed |= merge_u64_if_missing(obj, "collection_tmdb_id", Some(cid));
-                changed |=
-                    merge_str_if_empty(obj, "collection_title", det.collection_title.as_deref());
-            }
-            changed |= merge_str_if_empty(obj, "poster_url", det.poster_url.as_deref());
-            changed |= merge_str_if_empty(obj, "fanart_url", det.fanart_url.as_deref());
-        }
-        if changed {
-            item.updated_at = now;
-            self.db.upsert_catalog_item(item).await?;
-        }
+        let fetched = det.clone();
+        let (current, changed) = self
+            .db
+            .edit_catalog_metadata(&item.id, move |item| merge_tmdb_movie(item, &fetched))
+            .await?;
+        *item = current;
 
         let _ = self
             .db
@@ -1833,40 +1874,13 @@ impl MediaManager {
         det: &tmdb::TmdbTvDetail,
     ) -> Result<bool> {
         let now = Utc::now();
-        let mut changed = false;
-        if item.year.is_none() {
-            if let Some(y) = det.year {
-                item.year = Some(y);
-                changed = true;
-            }
-        }
-        if let Some(obj) = item.metadata_json.as_object_mut() {
-            changed |= merge_u64_if_missing(obj, "tmdb_id", Some(det.tmdb_id));
-            changed |= merge_u64_if_missing(obj, "tvdb_id", det.tvdb_id);
-            changed |= merge_str_if_empty(obj, "imdb_id", det.imdb_id.as_deref());
-            changed |= merge_str_if_empty(obj, "overview", det.overview.as_deref());
-            changed |= merge_str_if_empty(obj, "network", det.network.as_deref());
-            changed |= merge_str_if_empty(obj, "certification", det.certification.as_deref());
-            if obj.get("runtime").and_then(Value::as_u64).unwrap_or(0) == 0 && det.runtime > 0 {
-                obj.insert("runtime".to_string(), json!(det.runtime));
-                changed = true;
-            }
-            if !det.genres.is_empty()
-                && obj
-                    .get("genres")
-                    .and_then(Value::as_array)
-                    .is_none_or(Vec::is_empty)
-            {
-                obj.insert("genres".to_string(), json!(det.genres));
-                changed = true;
-            }
-            changed |= merge_str_if_empty(obj, "poster_url", det.poster_url.as_deref());
-            changed |= merge_str_if_empty(obj, "fanart_url", det.fanart_url.as_deref());
-        }
-        if changed {
-            item.updated_at = now;
-            self.db.upsert_catalog_item(item).await?;
-        }
+        let fetched = det.clone();
+        let (current, changed) = self
+            .db
+            .edit_catalog_metadata(&item.id, move |item| merge_tmdb_tv(item, &fetched))
+            .await?;
+        *item = current;
+
         let _ = self
             .db
             .upsert_external_id(&ExternalIdRef {
@@ -2331,7 +2345,7 @@ impl MediaManager {
     ) -> Result<Value> {
         let kind = ArtworkKind::parse(kind_raw, season)?;
         let season_eff = kind.season_number();
-        let mut item =
+        let item =
             self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
                 MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
             })?;
@@ -2431,16 +2445,22 @@ impl MediaManager {
                 "tmdb" | "tvmaze" | "custom" | "arr_legacy"
             )
         {
-            if let Some(obj) = item.metadata_json.as_object_mut() {
-                let key = if kind == ArtworkKind::Fanart {
-                    "fanart_url"
-                } else {
-                    "poster_url"
-                };
-                obj.insert(key.to_string(), json!(sref));
-            }
-            item.updated_at = Utc::now();
-            let _ = self.db.upsert_catalog_item(&item).await;
+            let key = if kind == ArtworkKind::Fanart {
+                "fanart_url"
+            } else {
+                "poster_url"
+            };
+            let url = json!(sref);
+            let _ = self
+                .db
+                .edit_catalog_metadata(item_id, move |item| {
+                    let Some(obj) = item.metadata_json.as_object_mut() else {
+                        return false;
+                    };
+                    obj.insert(key.to_string(), url);
+                    true
+                })
+                .await;
         }
 
         Ok(json!({

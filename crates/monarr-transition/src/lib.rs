@@ -913,6 +913,7 @@ mod tests {
                  CREATE TABLE irc_channel (id INTEGER PRIMARY KEY, network_id INTEGER, name TEXT, enabled INTEGER);
                  INSERT INTO irc_network VALUES (1, 'PTP', 'irc.passthepopcorn.me', 6697, 1, 'monarr_ptp', 'srv_pass_ignored_or_ns', 'SASL_PLAIN', 'sasl_user_1', 'super_secret_sasl_pw', 1);
                  INSERT INTO irc_network VALUES (2, 'RED', 'irc.scratch-network.net', 6697, 1, 'monarr_red', '', 'NICKSERV', '', 'super_secret_nickserv_pw', 1);
+                 INSERT INTO irc_network VALUES (3, 'OFF', 'irc.off.example', 6697, 1, 'monarr_off', '', '', '', '', 0);
                  INSERT INTO irc_channel VALUES (1, 1, '#ptp-announce', 1), (2, 2, '#red-announced', 1);",
             )
             .unwrap();
@@ -1043,6 +1044,13 @@ mod tests {
             .iter()
             .any(|s| s.vault_key == "racer.red.nickserv_password"
                 && s.value.expose_secret() == "super_secret_nickserv_pw"));
+
+        // Monarr would connect to a network in its settings, so a disabled one is left out.
+        assert_eq!(bundle.report.ecosystem.irc_networks.len(), 3);
+        let plan = build_transition_plan(&bundle.report, &TopologyReport::default());
+        let nets = plan.shadow_config_patch["racer"]["irc_networks"].as_array();
+        let names: Vec<_> = nets.unwrap().iter().map(|n| &n["name"]).collect();
+        assert_eq!(names, ["PTP", "RED"]);
     }
 
     #[test]

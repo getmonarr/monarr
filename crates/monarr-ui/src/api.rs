@@ -659,13 +659,17 @@ fn bind_ws_global_listeners() {
                 return None;
             }
             c.gen = c.gen.wrapping_add(1);
-            c.opened = false;
+            let was_open = std::mem::take(&mut c.opened);
             c.defer_reason = WsDeferReason::Offline;
             c.clear_timers();
             c.close_socket();
-            c.app
+            c.app.map(|app| (app, was_open))
         });
-        if let Some(app) = app {
+        if let Some((app, was_open)) = app {
+            // Closing the socket here skips its close handler, which notes this.
+            if was_open {
+                app.ws_last_live_ms.set(Some(js_sys::Date::now()));
+            }
             app.ws_state.set(WsConnState::Offline);
         }
     });

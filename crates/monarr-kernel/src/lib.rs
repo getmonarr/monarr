@@ -124,9 +124,11 @@ struct CircuitState {
 }
 
 fn duration_to_utc_deadline(remaining: Duration) -> DateTime<Utc> {
-    let delta = ChronoDuration::from_std(remaining)
-        .unwrap_or_else(|_| ChronoDuration::seconds(i64::MAX / 2));
-    Utc::now() + delta
+    let now = Utc::now();
+    ChronoDuration::from_std(remaining)
+        .ok()
+        .and_then(|delta| now.checked_add_signed(delta))
+        .unwrap_or_else(|| monarr_core::utc_secs_from(now, u64::MAX))
 }
 
 impl CircuitBreaker {

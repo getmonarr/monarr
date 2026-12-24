@@ -1118,6 +1118,11 @@ fn exec_horizon_upsert_conflict(
                 summary = excluded.summary,
                 observation_ids_json = excluded.observation_ids_json,
                 candidate_title_ids_json = excluded.candidate_title_ids_json,
+                -- 'resolved_auto' only means that the sources agreed for a while.
+                resolution_json = CASE WHEN horizon_conflicts.status = 'resolved_auto'
+                    THEN excluded.resolution_json ELSE horizon_conflicts.resolution_json END,
+                status = CASE WHEN horizon_conflicts.status = 'resolved_auto'
+                    THEN excluded.status ELSE horizon_conflicts.status END,
                 updated_at = excluded.updated_at",
         )
         .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -1430,6 +1435,43 @@ impl<'a> HorizonBatchTx<'a> {
         normalized_title: &str,
     ) -> Result<Vec<HorizonTitleRow>> {
         exec_horizon_find_titles_by_normalized(self.0, kind, normalized_title)
+    }
+
+    /// The title that an earlier merge put `title_id` into, if it still exists.
+    pub fn merged_title(&self, title_id: &str) -> Result<Option<HorizonTitleRow>> {
+        let db_err = |e: rusqlite::Error| MonarrError::Database(e.to_string());
+        let title_sql = format!("SELECT {TITLE_SELECT_COLS} FROM horizon_titles WHERE id = ?1");
+        let mut id = title_id.to_string();
+        for _ in 0..8 {
+            let target = self
+                .0
+                .query_row(
+                    "SELECT json_extract(resolution_json, '$.target_title_id')
+                     FROM horizon_conflicts
+                     WHERE conflict_kind = 'entity_ambiguity' AND status != 'open'
+                       AND json_extract(resolution_json, '$.decision') = 'merge_entities'
+                       AND COALESCE(json_extract(resolution_json, '$.source_title_id'), title_id) = ?1
+                     ORDER BY updated_at DESC LIMIT 1",
+                    params![id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .map_err(db_err)?
+                .flatten();
+            let Some(target) = target else {
+                return Ok(None);
+            };
+            let title = self
+                .0
+                .query_row(&title_sql, params![target], map_title_row)
+                .optional()
+                .map_err(db_err)?;
+            if title.is_some() {
+                return Ok(title);
+            }
+            id = target;
+        }
+        Ok(None)
     }
 
     pub fn upsert_title(&self, row: &HorizonTitleRow) -> Result<()> {
@@ -2574,7 +2616,8 @@ impl Database {
                     if r.kind == "tv" {
                         let is_new = r.premiere_kind.as_deref() == Some("new_series")
                             || (r.season == Some(1) && r.episode == Some(1))
-                            || (r.is_new_series && r.episode == Some(1));
+                            // The title keeps this mark after its first season.
+                            || (r.is_new_series && r.season.is_none() && r.episode == Some(1));
                         let is_returning = !is_new
                             && (r.premiere_kind.as_deref() == Some("returning_season")
                                 || (r.season.unwrap_or(0) > 1 && r.episode == Some(1)));
@@ -2777,6 +2820,39 @@ impl Database {
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
                     crate::collect_rows(&mut stmt, params![limit], map_raw_conflict_row)
                 }
+            },
+            |raw| Ok(raw.into_iter().map(build_conflict_row).collect()),
+        )
+        .await
+    }
+
+    /// Open conflicts for the curator: those never asked about first, then the ones
+    /// asked about longest ago. Previews do not count, so that a real run after a
+    /// preview gets the same conflicts.
+    pub async fn horizon_list_conflicts_to_curate(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<HorizonConflictRow>> {
+        let limit = limit.clamp(1, 500) as i64;
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT c.id, c.conflict_kind, c.status, c.title_id, c.event_id, c.summary,
+                                c.observation_ids_json, c.candidate_title_ids_json, c.resolution_json,
+                                c.created_at, c.updated_at
+                         FROM horizon_conflicts c
+                         LEFT JOIN (
+                             SELECT conflict_id, MAX(id) AS last_asked FROM horizon_audit_log
+                             WHERE outcome != 'dry_run_preview'
+                               AND COALESCE(json_extract(detail_json, '$.dry_run'), 0) = 0
+                             GROUP BY conflict_id
+                         ) a ON a.conflict_id = c.id
+                         WHERE c.status = 'open'
+                         ORDER BY COALESCE(a.last_asked, 0) ASC, c.created_at DESC LIMIT ?1",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                crate::collect_rows(&mut stmt, params![limit], map_raw_conflict_row)
             },
             |raw| Ok(raw.into_iter().map(build_conflict_row).collect()),
         )
@@ -3087,18 +3163,60 @@ impl Database {
                     "target horizon title '{dst}' not found"
                 )));
             }
-            tx.execute(
-                "UPDATE horizon_observations SET matched_title_id = ?2 WHERE matched_title_id = ?1",
-                params![src, dst],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-            tx.execute(
-                "UPDATE OR IGNORE horizon_events SET title_id = ?2 WHERE title_id = ?1",
-                params![src, dst],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-            tx.execute("DELETE FROM horizon_titles WHERE id = ?1", params![src])
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            // Event ids start with their title's id. The next sync looks for the target's.
+            let moved_id = |column: &str| {
+                format!(
+                    "CASE WHEN substr({column}, 1, length(?1) + 1) = ?1 || ':'
+                          THEN ?2 || substr({column}, length(?1) + 1) ELSE {column} END"
+                )
+            };
+            let event_id = moved_id("event_id");
+            for sql in [
+                // Without these ids the next sync would not recognise the source title.
+                "UPDATE horizon_titles AS d
+                 SET year = COALESCE(d.year, s.year),
+                     imdb_id = COALESCE(NULLIF(d.imdb_id, ''), s.imdb_id),
+                     tmdb_id = COALESCE(d.tmdb_id, s.tmdb_id),
+                     tvdb_id = COALESCE(d.tvdb_id, s.tvdb_id),
+                     tvmaze_id = COALESCE(d.tvmaze_id, s.tvmaze_id),
+                     network = COALESCE(d.network, s.network),
+                     genre = COALESCE(d.genre, s.genre),
+                     overview = COALESCE(NULLIF(d.overview, ''), s.overview),
+                     poster_url = COALESCE(NULLIF(d.poster_url, ''), s.poster_url),
+                     backdrop_url = COALESCE(NULLIF(d.backdrop_url, ''), s.backdrop_url),
+                     popularity_users = MAX(d.popularity_users, s.popularity_users),
+                     catalog_item_id = COALESCE(d.catalog_item_id, s.catalog_item_id)
+                 FROM horizon_titles AS s
+                 WHERE s.id = ?1 AND d.id = ?2"
+                    .to_string(),
+                format!(
+                    "UPDATE horizon_observations
+                     SET matched_title_id = ?2, matched_event_id = {}
+                     WHERE matched_title_id = ?1",
+                    moved_id("matched_event_id")
+                ),
+                format!(
+                    "UPDATE OR IGNORE horizon_events SET title_id = ?2, id = {}
+                     WHERE title_id = ?1",
+                    moved_id("id")
+                ),
+                format!(
+                    "UPDATE OR IGNORE horizon_conflicts
+                     SET id = 'conf:date:' || {event_id}, title_id = ?2, event_id = {event_id}
+                     WHERE conflict_kind = 'date_discrepancy' AND title_id = ?1"
+                ),
+            ] {
+                tx.execute(&sql, params![src, dst])
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+            }
+            for sql in [
+                "DELETE FROM horizon_conflicts
+                 WHERE conflict_kind = 'date_discrepancy' AND title_id = ?1",
+                "DELETE FROM horizon_titles WHERE id = ?1",
+            ] {
+                tx.execute(sql, params![src])
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+            }
             tx.commit()
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             Ok(())
@@ -3158,7 +3276,7 @@ impl Database {
         &self,
         limit: usize,
     ) -> Result<Vec<HorizonTitleRow>> {
-        let limit = limit.clamp(1, 200) as i64;
+        let limit = limit.clamp(1, 5000) as i64;
         let window_start = (Utc::now() - chrono::Duration::days(2)).to_rfc3339();
         self.with_conn_map(
             move |conn| {

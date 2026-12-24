@@ -18,6 +18,7 @@ enum PrefKind {
     Str,
     Layout,
     ShareMode,
+    ShareAction,
     ResumeStorage,
 }
 
@@ -28,14 +29,41 @@ const SHARE_LIMITS_MODE_OPTS: &[(&str, &str)] = &[
     ("MatchAll", "Match All"),
 ];
 
-const SHARE_LIMIT_ACT_OPTS: &[(&str, &str)] = &[
-    ("", "Client Default"),
-    ("Default", "Default"),
-    ("Stop", "Stop / Pause"),
-    ("Remove", "Remove Torrent"),
-    ("RemoveWithContent", "Remove + Content"),
-    ("EnableSuperSeeding", "Enable Super-Seeding"),
-];
+/// What qBittorrent does by itself at a share limit, by preference number.
+/// Monarr only ever sets Stop. The rest can come from qBittorrent's own settings.
+fn share_action_label(action: i64) -> String {
+    match action {
+        0 => "Stop / Pause".into(),
+        1 => "Remove Torrent".into(),
+        2 => "Enable Super-Seeding".into(),
+        3 => "Remove + Content".into(),
+        n => crate::api::fmt_pre("Action ", &n),
+    }
+}
+
+/// The label of an action that lets qBittorrent delete by itself, which Monarr refuses to send.
+fn removal_label(action: &str) -> Option<String> {
+    ["Remove", "RemoveWithContent"]
+        .iter()
+        .position(|a| action.trim().eq_ignore_ascii_case(a))
+        .map(|i| share_action_label([1, 3][i]))
+}
+
+/// A removal already set in qBittorrent shows as the unchanged choice, which sends nothing.
+fn category_action_opts(held: &str) -> Vec<(String, String)> {
+    let unchanged = removal_label(held).map_or_else(
+        || "Client Default".to_string(),
+        |l| crate::api::fmt_wrap("Unchanged (", &l, ")"),
+    );
+    [
+        ("", unchanged),
+        ("Default", "Default".into()),
+        ("Stop", share_action_label(0)),
+        ("EnableSuperSeeding", share_action_label(2)),
+    ]
+    .map(|(v, l)| (v.to_string(), l))
+    .to_vec()
+}
 
 const PIECE_SIZE_OPTS: &[(&str, &str)] = &[
     ("", "Auto"),
@@ -698,11 +726,7 @@ const PREF_SPEC: &[(&str, &str, PrefKind)] = &[
         "Max Inactive Seed (mins)",
         PrefKind::Int,
     ),
-    (
-        "max_ratio_act",
-        "Share Limit Action (0=Pause,1=Rm,3=RmFiles)",
-        PrefKind::Int,
-    ),
+    ("max_ratio_act", "Share Limit Action", PrefKind::ShareAction),
     ("async_io_threads", "Async I/O Threads", PrefKind::Int),
     ("disk_cache", "Disk Cache (MiB, -1=Auto)", PrefKind::Int),
     (
@@ -1211,6 +1235,8 @@ struct CatFormSigs {
     inact_m: RwSignal<String>,
     mode: RwSignal<String>,
     act: RwSignal<String>,
+    /// The action of the category being edited, when Monarr may not send it.
+    held_act: RwSignal<String>,
 }
 
 impl CatFormSigs {
@@ -1225,6 +1251,7 @@ impl CatFormSigs {
             self.inact_m,
             self.mode,
             self.act,
+            self.held_act,
         ] {
             let _ = s.try_set(String::new());
         }
@@ -1339,6 +1366,7 @@ pub fn render_qbit_cats_drawer(app: AppState, cats_cache: RwSignal<Vec<Value>>) 
         inact_m: d::sig_str(""),
         mode: d::sig_str(""),
         act: d::sig_str(""),
+        held_act: d::sig_str(""),
     };
     let new_tags = d::sig_str("");
     let armed_del_cat = d::sig_opt_str();
@@ -1424,10 +1452,17 @@ pub fn render_qbit_cats_drawer(app: AppState, cats_cache: RwSignal<Vec<Value>>) 
                         form.mode,
                         SHARE_LIMITS_MODE_OPTS,
                     ),
-                    d::field_select(
+                    d::label_field(
+                        "",
                         "Share Limit Action",
-                        form.act,
-                        SHARE_LIMIT_ACT_OPTS,
+                        d::select_ex(
+                            "",
+                            "",
+                            "Share Limit Action",
+                            Box::new(move || form.act.get()),
+                            Box::new(move |v| form.act.set(v)),
+                            Box::new(move || category_action_opts(&form.held_act.get())),
+                        ),
                     ),
                 ],
             );
@@ -1596,7 +1631,14 @@ pub fn render_qbit_cats_drawer(app: AppState, cats_cache: RwSignal<Vec<Value>>) 
                                             form.seed_m.set(s_e.clone());
                                             form.inact_m.set(i_e.clone());
                                             form.mode.set(m_e.clone());
-                                            form.act.set(a_e.clone());
+                                            let held = removal_label(&a_e).is_some();
+                                            let (act, held_act) = if held {
+                                                ("", a_e.as_str())
+                                            } else {
+                                                (a_e.as_str(), "")
+                                            };
+                                            form.held_act.set(held_act.to_string());
+                                            form.act.set(act.to_string());
                                         }),
                                         d::btn_dyn(
                                             move || "btn xs danger",
@@ -3058,9 +3100,53 @@ fn preference_table(
             let ctrl = if cur_val.is_null() {
                 d::span_t("field-hint", "Unavailable on this client".into())
             } else if locked {
-                d::span_t("sensitive-text", cur_val.to_string())
+                d::span_t(
+                    "sensitive-text",
+                    match (kind, cur_val.as_i64()) {
+                        (PrefKind::ShareAction, Some(n)) => share_action_label(n),
+                        _ => cur_val.to_string(),
+                    },
+                )
             } else {
                 match kind {
+                    PrefKind::ShareAction => {
+                        // Stop is the only action the server accepts here.
+                        let base = cur_val.as_i64().unwrap_or(0);
+                        d::select_ex(
+                            "",
+                            "input-sm",
+                            label,
+                            Box::new(move || {
+                                let shown = if draft.with(|m| m.contains_key(key)) {
+                                    0
+                                } else {
+                                    base
+                                };
+                                shown.to_string()
+                            }),
+                            Box::new(move |val| {
+                                draft.update(|m| {
+                                    if val == "0" && base != 0 {
+                                        m.insert(key.to_string(), json!(0));
+                                    } else {
+                                        m.remove(key);
+                                    }
+                                });
+                            }),
+                            Box::new(move || {
+                                let mut opts = vec![("0".to_string(), share_action_label(0))];
+                                if base != 0 {
+                                    let now = crate::api::fmt_wrap(
+                                        "Unchanged (",
+                                        &share_action_label(base),
+                                        ")",
+                                    );
+                                    opts.insert(0, (base.to_string(), now));
+                                }
+                                opts
+                            }),
+                        )
+                    }
                     PrefKind::Bool => {
                         let base = cur_val.as_bool().unwrap_or(false);
                         view! {
@@ -4081,8 +4167,9 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
 #[cfg(test)]
 mod tests {
     use super::{
-        dry_run_json, id_name_opts, inst_query, is_valid_qbit_api_key_fmt, or_dash, pct_or_dash,
-        qbit_inst_ep, u64_or_dash, vpn_interface_opts, vpn_interface_patch,
+        category_action_opts, dry_run_json, id_name_opts, inst_query, is_valid_qbit_api_key_fmt,
+        or_dash, pct_or_dash, qbit_inst_ep, removal_label, u64_or_dash, vpn_interface_opts,
+        vpn_interface_patch,
     };
     use crate::json_lite::json;
 
@@ -4112,6 +4199,20 @@ mod tests {
         assert_eq!(vpn_interface_patch(&bound, "wg0"), []);
         assert_eq!(vpn_interface_patch(&vpn("", ""), ""), []);
         assert_eq!(vpn_interface_patch(&vpn("any", ""), ""), []);
+    }
+
+    #[test]
+    fn a_removal_set_in_qbittorrent_is_shown_but_never_offered() {
+        for (held, first) in [
+            ("", "Client Default"),
+            ("Stop", "Client Default"),
+            ("Remove", "Unchanged (Remove Torrent)"),
+            ("RemoveWithContent", "Unchanged (Remove + Content)"),
+        ] {
+            let opts = category_action_opts(held);
+            assert_eq!(opts[0], (String::new(), first.to_string()));
+            assert!(opts.iter().all(|(value, _)| removal_label(value).is_none()));
+        }
     }
 
     #[test]

@@ -2981,8 +2981,14 @@ fn btn_sync_intel_tab(
                                 Some(intel_loading),
                                 "BTN intel failed",
                                 Box::new(move |v| {
+                                    // Each feed can fail alone, and the reply is still a success.
+                                    let failed = v["errors"].as_object().map_or(0, |e| e.len());
                                     let _ = btn_intel_out.try_set(v);
-                                    app.toast("ok", "BTN intel loaded");
+                                    if failed > 0 {
+                                        app.toast("warn", "Some BTN feeds could not be loaded");
+                                    } else {
+                                        app.toast("ok", "BTN intel loaded");
+                                    }
                                 }),
                             );
                         }),
@@ -3618,7 +3624,14 @@ fn open_prune_confirm(
         endpoint: "/api/v1/guardian/prune".to_string(),
         method: "POST".to_string(),
         payload: json!({ "dry_run": false, "info_hashes": hashes, "delete_policy": pol }),
-        on_done_msg: crate::api::fmt_wrap("Approved ", &(cnt), " prune(s) executed"),
+        on_done_msg: crate::api::sbuf!(
+            cnt,
+            if cnt == 1 {
+                " transfer removed"
+            } else {
+                " transfers removed"
+            }
+        ),
     }));
 }
 

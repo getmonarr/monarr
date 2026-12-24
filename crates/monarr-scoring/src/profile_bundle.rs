@@ -189,8 +189,7 @@ struct Import {
     dry_run: bool,
 }
 
-// Compatibility IDs for legacy rows depend on the name-sorted position.
-// A new profile must not change the resolved owner of an existing selector or
+// A new or renamed profile must not change the resolved owner of an existing selector or
 // capture a previously implicit preset. Compare on the same transaction.
 fn moves_bindings(
     conn: &Connection,
@@ -216,8 +215,8 @@ fn moves_bindings(
         .map_err(db_error)?;
     for selector in selectors {
         let selector = selector.map_err(db_error)?;
-        let before = resolve_profile_in_slice(current, kind, &selector).map(|p| &p.id);
-        let after = resolve_profile_in_slice(&next, kind, &selector).map(|p| &p.id);
+        let before = resolve_profile_in_slice(conn, current, kind, &selector)?.map(|p| &p.id);
+        let after = resolve_profile_in_slice(conn, &next, kind, &selector)?.map(|p| &p.id);
         if before != after {
             return Ok(true);
         }

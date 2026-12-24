@@ -359,11 +359,8 @@ fn evaluate_hnr_obligation(
         if t.progress < 0.10 {
             return (true, 0);
         }
-        let btn_ratio_floor = if policy.min_ratio > 0.0 {
-            policy.min_ratio
-        } else {
-            1.0
-        };
+        // A configured ratio can raise BTN's own 1:1 rule, never lower it.
+        let btn_ratio_floor = policy.min_ratio.max(1.0);
         if t.ratio >= btn_ratio_floor {
             return (true, 0);
         }
@@ -861,6 +858,11 @@ pub fn classify_transfer_with_rules(
     classify_transfer_with_links(t, cfg, rules, first_seen_unregistered, now, links)
 }
 
+/// The client still has data to fetch, whether it is running, paused or failed.
+pub(crate) fn is_incomplete(t: &TransferInfo) -> bool {
+    t.state != TransferState::Seeding && (t.progress.is_nan() || t.progress < 1.0)
+}
+
 fn classify_transfer_with_links(
     t: &TransferInfo,
     cfg: &GuardianConfig,
@@ -1025,6 +1027,19 @@ fn classify_transfer_with_links(
             format!("tracker reported unregistered/trumped status: '{status}'"),
             "remove_unregistered",
             true,
+        );
+    }
+
+    if is_incomplete(t) {
+        return make_entry(
+            GuardianClassification::ActiveDownloading,
+            format!(
+                "transfer is {:?} at {:.1}%; never pruned while incomplete",
+                t.state,
+                t.progress * 100.0
+            ),
+            "keep",
+            false,
         );
     }
 
@@ -1626,6 +1641,74 @@ mod tests {
             .reason
             .to_ascii_lowercase()
             .contains("dormant"));
+    }
+
+    #[test]
+    fn an_incomplete_transfer_is_never_prunable() {
+        let now = Utc::now();
+        let cfg = GuardianConfig {
+            enforce_hnr: false,
+            ..Default::default()
+        };
+        let mut limits = cfg.clone();
+        limits
+            .tracker_rules
+            .push(monarr_core::config::TrackerGuardianRule {
+                tracker_domain: "tracker.example".into(),
+                min_seed_hours: 0.0,
+                min_ratio: 0.0,
+                max_seed_days: Some(0.0),
+                bonus_point_keep: false,
+                delete_policy: None,
+                categories: vec![],
+            });
+        let rules = GuardianRuleSet::default();
+        let class = |t: &TransferInfo, cfg: &GuardianConfig| {
+            classify_transfer_with_rules(t, cfg, &rules, Some(now - ChronoDuration::days(10)), now)
+                .entry
+                .classification
+        };
+        for state in [
+            TransferState::Paused,
+            TransferState::Error,
+            TransferState::FetchingMetadata,
+        ] {
+            let mut t = sample_transfer_with_status(None, 10, now);
+            t.state = state;
+            for cfg in [&cfg, &limits] {
+                t.progress = 1.0;
+                assert_eq!(class(&t, cfg), GuardianClassification::EligibleForPrune);
+                for progress in [0.0, 0.4, 0.9999, f64::NAN] {
+                    t.progress = progress;
+                    assert_eq!(class(&t, cfg), GuardianClassification::ActiveDownloading);
+                }
+            }
+            // A torrent the tracker dropped is still handled as such.
+            t.tracker_status = Some("stopped (permanent): Unregistered torrent".into());
+            assert_eq!(class(&t, &cfg), GuardianClassification::Unregistered);
+        }
+    }
+
+    #[test]
+    fn a_low_configured_ratio_does_not_satisfy_btn() {
+        let now = Utc::now();
+        // Not seeded long enough, so only the ratio can satisfy the rule.
+        let mut t = sample_transfer_with_status(None, 0, now);
+        t.tracker_domain = Some("broadcasthe.net".into());
+        let mut policy =
+            resolve_tracker_policy(&t, &GuardianConfig::default(), &GuardianRuleSet::default());
+        assert!(policy.enforce_hnr);
+        policy.min_seed_hours = 24.0;
+        for (min_ratio, ratio, satisfied) in [
+            (0.5, 0.6, false),
+            (0.0, 1.0, true),
+            (0.5, 1.0, true),
+            (1.5, 1.2, false),
+        ] {
+            policy.min_ratio = min_ratio;
+            t.ratio = ratio;
+            assert_eq!(evaluate_hnr_obligation(&t, &policy, now).0, satisfied);
+        }
     }
 
     #[test]

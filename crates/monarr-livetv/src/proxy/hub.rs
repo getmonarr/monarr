@@ -375,6 +375,25 @@ impl StreamHub {
         in_use < entry.target_cap && entry.sem.available_permits() > 0
     }
 
+    /// Close sessions on `source_id` that have no clients left but still hold an upstream slot
+    /// until their drain grace ends. Returns whether there were any.
+    pub(crate) async fn release_idle_sessions_for_source(&self, source_id: &str) -> bool {
+        let map = self.sessions.read().await;
+        let mut released = false;
+        for sess in map.values() {
+            let on_source = sess
+                .active_source_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref()
+                == Some(source_id);
+            if on_source && sess.client_count.load(Ordering::SeqCst) == 0 {
+                released |= sess.ctrl_tx.send(SessionControlCmd::Shutdown).is_ok();
+            }
+        }
+        released
+    }
+
     /// Preempt the oldest non-DVR (`priority < 10`) active viewer/passthrough session on `source_id`
     /// so scheduled DVR recordings can reclaim an upstream slot immediately.
     pub async fn preempt_lowest_priority_for_source(&self, source_id: &str) -> Option<String> {
@@ -1428,12 +1447,14 @@ impl StreamHub {
                 }
             };
 
-            self.record_stream_failure(
-                &candidate.stream.id,
-                candidate.stream.consecutive_failures,
-                &fail_reason,
-            )
-            .await;
+            // `candidate` was loaded before the attempt; a healthy run has reset the count since.
+            let prev_failures = if health_reset_needed {
+                0
+            } else {
+                candidate.stream.consecutive_failures
+            };
+            self.record_stream_failure(&candidate.stream.id, prev_failures, &fail_reason)
+                .await;
 
             let can_continue = tracker.register_failure(&candidate.stream.id);
             if !can_continue {

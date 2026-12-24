@@ -54,6 +54,14 @@ const AUTH_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(300);
 const MAX_PLEX_PIN_POLL_KEYS: usize = 2048;
 const PLEX_PIN_POLL_MAX_ATTEMPTS: u32 = 60;
 const PLEX_PIN_POLL_WINDOW: Duration = Duration::from_secs(300);
+/// Distinct PIN ids one address may poll per window. Creating PINs is limited to
+/// `AUTH_RATE_LIMIT_MAX_ATTEMPTS` per window, so only a client walking ids gets here.
+const MAX_PLEX_PIN_IDS_PER_IP: usize = 20;
+const MAX_PLEX_PIN_NONCES: usize = 1024;
+/// Same lifetime as the PIN codes `monarr-plex` remembers.
+const PLEX_PIN_NONCE_TTL: Duration = Duration::from_secs(15 * 60);
+/// Where a client without cookies sends back `pin_nonce` from the create response.
+const PLEX_PIN_NONCE_HEADER: &str = "x-monarr-pin-nonce";
 
 pub(crate) const WS_TICKET_TTL_SECS: u64 = 30;
 const MAX_WS_TICKETS: usize = 256;
@@ -480,22 +488,73 @@ pub(crate) fn check_auth_ip_rate_limit(limiter: Option<&AuthIpLimiter>, ip: IpAd
     limiter.unwrap_or(&AUTH_IP_LIMITER).check(ip)
 }
 
+/// Per-app state of the public Plex PIN login: poll limits, and the nonce that ties each PIN
+/// to the client that asked for it. PIN ids are sequential at plex.tv, so an id alone must
+/// never be enough to pick up somebody else's login.
 #[derive(Debug)]
 pub(crate) struct PlexPinPollLimiter {
     entries: Mutex<HashMap<(IpAddr, u64), AuthAttemptBucket>>,
+    nonces: Mutex<HashMap<u64, (SecretString, Instant)>>,
 }
 
 impl PlexPinPollLimiter {
     pub(crate) fn new() -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
+            nonces: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn issue_nonce(&self, pin_id: u64, ttl: Duration) -> String {
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let now = Instant::now();
+        let mut guard = self.nonces.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, (_, expires)| *expires > now);
+        while guard.len() >= MAX_PLEX_PIN_NONCES {
+            let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, (_, expires))| *expires)
+                .map(|(id, _)| *id)
+            else {
+                break;
+            };
+            guard.remove(&oldest);
+        }
+        guard.insert(pin_id, (SecretString::new(nonce.clone()), now + ttl));
+        nonce
+    }
+
+    fn nonce_matches(&self, pin_id: u64, presented: Option<String>) -> bool {
+        let Some(presented) = presented.map(SecretString::new) else {
+            return false;
+        };
+        let guard = self.nonces.lock().unwrap_or_else(|e| e.into_inner());
+        // `SecretString` compares in constant time.
+        guard
+            .get(&pin_id)
+            .is_some_and(|(nonce, expires)| *expires > Instant::now() && *nonce == presented)
+    }
+
+    fn forget_nonce(&self, pin_id: u64) {
+        let mut guard = self.nonces.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&pin_id);
     }
 
     pub(crate) fn check(&self, ip: IpAddr, pin_id: u64) -> bool {
         let now = Instant::now();
         let key = (ip, pin_id);
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.contains_key(&key)
+            && guard
+                .iter()
+                .filter(|((addr, _), b)| {
+                    *addr == ip && now.duration_since(b.window_start) < PLEX_PIN_POLL_WINDOW
+                })
+                .count()
+                >= MAX_PLEX_PIN_IDS_PER_IP
+        {
+            return false;
+        }
         if guard.len() >= MAX_PLEX_PIN_POLL_KEYS && !guard.contains_key(&key) {
             guard.retain(|_, b| now.duration_since(b.window_start) < PLEX_PIN_POLL_WINDOW);
             if guard.len() >= MAX_PLEX_PIN_POLL_KEYS {
@@ -526,22 +585,41 @@ impl PlexPinPollLimiter {
 
 static PLEX_PIN_POLL_LIMITER: LazyLock<PlexPinPollLimiter> = LazyLock::new(PlexPinPollLimiter::new);
 
-pub(crate) fn check_plex_pin_poll_rate_limit(
-    limiter: Option<&PlexPinPollLimiter>,
-    ip: IpAddr,
-    pin_id: u64,
-) -> bool {
-    limiter.unwrap_or(&PLEX_PIN_POLL_LIMITER).check(ip, pin_id)
+/// One cookie per PIN, so a second login started in another tab does not break the first.
+fn plex_pin_cookie_name(pin_id: u64) -> String {
+    format!("monarr_plex_pin_{pin_id}")
+}
+
+fn build_plex_pin_cookie(pin_id: u64, nonce: &str, max_age_secs: u64, secure: bool) -> String {
+    let sec = if secure { "; Secure" } else { "" };
+    format!(
+        "{}={nonce}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}{sec}",
+        plex_pin_cookie_name(pin_id)
+    )
+}
+
+fn presented_plex_pin_nonce(headers: &HeaderMap, pin_id: u64) -> Option<String> {
+    headers
+        .get(PLEX_PIN_NONCE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| extract_cookie(headers, &plex_pin_cookie_name(pin_id)))
 }
 
 /// Extract `monarr_session` cookie value from HTTP headers.
 pub fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+    extract_cookie(headers, SESSION_COOKIE_NAME)
+}
+
+fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     let raw = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())?;
     for part in raw.split(';') {
         let Some((k, v)) = part.trim().split_once('=') else {
             continue;
         };
-        if k.trim() == SESSION_COOKIE_NAME {
+        if k.trim() == name {
             let tok = v.trim();
             if !tok.is_empty() {
                 return Some(tok.to_string());
@@ -2356,6 +2434,7 @@ async fn api_auth_plex_pin_create(
     State(st): State<WebAppState>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     ip_limiter: Option<Extension<Arc<AuthIpLimiter>>>,
+    pin_state: Option<Extension<Arc<PlexPinPollLimiter>>>,
     eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
     headers: HeaderMap,
 ) -> Response {
@@ -2366,18 +2445,41 @@ async fn api_auth_plex_pin_create(
     if !eff_cfg.enable_requests_portal {
         return json_err(StatusCode::FORBIDDEN, "requests portal is disabled");
     }
-    let peer_ip = resolve_request_client_ip(
-        connect_info.map(|Extension(ConnectInfo(sa))| sa),
-        &headers,
-        eff_cfg.trusted_proxy_hops,
-    );
+    let raw_sa = connect_info.map(|Extension(ConnectInfo(sa))| sa);
+    let peer_ip = resolve_request_client_ip(raw_sa, &headers, eff_cfg.trusted_proxy_hops);
     if !check_auth_ip_rate_limit(ip_limiter.as_ref().map(|Extension(l)| l.as_ref()), peer_ip) {
         return json_err(
             StatusCode::TOO_MANY_REQUESTS,
             "too many plex pin requests; try again later",
         );
     }
-    json_control_result(st.control.plex_auth_pin_create().await)
+    let mut pin = match st.control.plex_auth_pin_create().await {
+        Ok(v) => v,
+        Err(e) => return monarr_err_response(&e),
+    };
+    let mut resp_headers = HeaderMap::new();
+    if let Some(id) = pin.get("id").and_then(Value::as_u64) {
+        let ttl = pin
+            .get("expires_at")
+            .and_then(Value::as_str)
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .and_then(|at| at.signed_duration_since(chrono::Utc::now()).to_std().ok())
+            .map_or(PLEX_PIN_NONCE_TTL, |left| left.min(PLEX_PIN_NONCE_TTL));
+        let nonce = plex_pin_state(pin_state.as_ref()).issue_nonce(id, ttl);
+        let secure = is_request_secure_for_cfg(&headers, eff_cfg, raw_sa.map(|sa| sa.ip()));
+        let cookie = build_plex_pin_cookie(id, &nonce, ttl.as_secs(), secure);
+        if let Ok(hv) = HeaderValue::from_str(&cookie) {
+            resp_headers.append(header::SET_COOKIE, hv);
+        }
+        if let Some(obj) = pin.as_object_mut() {
+            obj.insert("pin_nonce".to_string(), json!(nonce));
+        }
+    }
+    with_no_store_private((StatusCode::OK, resp_headers, Json(pin)).into_response())
+}
+
+fn plex_pin_state(ext: Option<&Extension<Arc<PlexPinPollLimiter>>>) -> &PlexPinPollLimiter {
+    ext.map_or(&*PLEX_PIN_POLL_LIMITER, |Extension(s)| s.as_ref())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2402,11 +2504,8 @@ async fn api_auth_plex_pin_check(
         .unwrap_or(&st.cfg);
     let raw_sa = connect_info.map(|Extension(ConnectInfo(sa))| sa);
     let peer_ip = resolve_request_client_ip(raw_sa, &headers, eff_cfg.trusted_proxy_hops);
-    if !check_plex_pin_poll_rate_limit(
-        pin_limiter.as_ref().map(|Extension(l)| l.as_ref()),
-        peer_ip,
-        id,
-    ) {
+    let pin_state = plex_pin_state(pin_limiter.as_ref());
+    if !pin_state.check(peer_ip, id) {
         return json_err(
             StatusCode::TOO_MANY_REQUESTS,
             "too many plex pin check attempts; try again later",
@@ -2427,6 +2526,12 @@ async fn api_auth_plex_pin_check(
     }
     if !eff_cfg.enable_requests_portal {
         return json_err(StatusCode::FORBIDDEN, "requests portal is disabled");
+    }
+    if !pin_state.nonce_matches(id, presented_plex_pin_nonce(&headers, id)) {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "this Plex PIN expired or was not started by this client; start the sign-in again",
+        );
     }
     let mut pin_val = match st.control.plex_auth_pin_check(id, false, None).await {
         Ok(v) => v,
@@ -2463,6 +2568,12 @@ async fn api_auth_plex_pin_check(
                 raw_sa.map(|sa| sa.ip()),
                 &sess_val,
             );
+            // One login per PIN: the nonce must not bring the session back after a logout.
+            pin_state.forget_nonce(id);
+            let secure = is_request_secure_for_cfg(&headers, eff_cfg, raw_sa.map(|sa| sa.ip()));
+            if let Ok(hv) = HeaderValue::from_str(&build_plex_pin_cookie(id, "", 0, secure)) {
+                resp_headers.append(header::SET_COOKIE, hv);
+            }
             if let Some(obj) = pin_val.as_object_mut() {
                 obj.insert("session_authenticated".to_string(), json!(true));
                 if let Some(u) = sess_val.get("user").cloned() {
@@ -2554,6 +2665,9 @@ async fn api_users_update(
     Json(body): Json<Value>,
 ) -> Response {
     if let Err(r) = require_admin(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    if let Err(r) = refuse_own_password_without_current(principal.as_ref(), &id, &body) {
         return r;
     }
     json_control_result(st.control.seerr_update_user(&id, body).await)
@@ -3755,10 +3869,7 @@ fn redact_other_user_request_entry(item: &mut Value) {
 
 /// Redact other users' email addresses and internal user IDs from the shared
 /// Overseerr-style `/api/v1/request{,s}` feed for non-admin, non-manager requesters.
-pub(crate) fn redact_requests_feed_for_principal(
-    val: &mut Value,
-    principal: Option<&AuthPrincipal>,
-) {
+fn redact_requests_feed_for_principal(val: &mut Value, principal: Option<&AuthPrincipal>) {
     let Some(p) = principal else {
         return;
     };
@@ -3780,6 +3891,45 @@ pub(crate) fn redact_requests_feed_for_principal(
             }
             if let Some(Value::Array(arr)) = map.get_mut("items") {
                 scrub_slice(arr);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Prepare a request feed for its caller: apply `arr.requests.show_other_users_requests`,
+/// then redact whatever still belongs to someone else. Admins and managers see every row.
+pub(crate) async fn scope_requests_feed_for_principal(
+    st: &WebAppState,
+    val: &mut Value,
+    principal: Option<&AuthPrincipal>,
+) {
+    if let Some(p) = principal {
+        if !p.is_admin && !p.role.eq_ignore_ascii_case("manager") {
+            // An unreadable config hides other users' rows; an absent key keeps the default (shown).
+            let show_others = match st.control.get_redacted_config().await {
+                Ok(cfg) => cfg
+                    .pointer("/arr/requests/show_other_users_requests")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                Err(_) => false,
+            };
+            if !show_others {
+                retain_own_requests(val, p);
+            }
+        }
+    }
+    redact_requests_feed_for_principal(val, principal);
+}
+
+fn retain_own_requests(val: &mut Value, p: &AuthPrincipal) {
+    match val {
+        Value::Array(rows) => rows.retain(|r| is_request_owned_by_principal(r, p)),
+        Value::Object(map) => {
+            for key in ["requests", "items", "results"] {
+                if let Some(Value::Array(rows)) = map.get_mut(key) {
+                    rows.retain(|r| is_request_owned_by_principal(r, p));
+                }
             }
         }
         _ => {}
@@ -4022,7 +4172,7 @@ async fn api_seerr_requests_list(
     }
     match st.control.list_requests().await {
         Ok(mut v) => {
-            redact_requests_feed_for_principal(&mut v, principal.as_ref());
+            scope_requests_feed_for_principal(&st, &mut v, principal.as_ref()).await;
             Json(v).into_response()
         }
         Err(e) => monarr_err_response(&e),
@@ -4188,12 +4338,11 @@ pub(crate) async fn api_seerr_request_get(
         return json_err(StatusCode::NOT_FOUND, "request not found");
     };
     let mut wrapped = Value::Array(vec![found]);
-    redact_requests_feed_for_principal(&mut wrapped, principal.as_ref());
-    let single = wrapped
-        .as_array_mut()
-        .and_then(|a| a.pop())
-        .unwrap_or(Value::Null);
-    Json(single).into_response()
+    scope_requests_feed_for_principal(&st, &mut wrapped, principal.as_ref()).await;
+    match wrapped.as_array_mut().and_then(Vec::pop) {
+        Some(single) => Json(single).into_response(),
+        None => json_err(StatusCode::NOT_FOUND, "request not found"),
+    }
 }
 
 pub(crate) async fn api_seerr_request_edit(
@@ -4688,6 +4837,39 @@ async fn api_watchlist_delete(
     }
 }
 
+/// True when a session caller names their own account, whatever their role is.
+pub(crate) fn is_own_account(principal: Option<&AuthPrincipal>, target_user_id: &str) -> bool {
+    principal.is_some_and(|p| {
+        p.kind == "session" && p.user_id.as_deref().map(str::trim) == Some(target_user_id)
+    })
+}
+
+/// Tells the control layer whether the caller of a user-settings write is a full admin.
+/// Always overwrites the key, so a client cannot claim it in the request body.
+pub(crate) fn stamp_actor_is_admin(body: &mut Value, is_admin: bool) {
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("__actor_is_admin".into(), json!(is_admin));
+    }
+}
+
+/// The generic user update sets a password without asking for the current one, so nobody,
+/// admins included, may use it on their own account.
+pub(crate) fn refuse_own_password_without_current(
+    principal: Option<&AuthPrincipal>,
+    target_user_id: &str,
+    body: &Value,
+) -> std::result::Result<(), Response> {
+    if is_own_account(principal, target_user_id)
+        && body.get("password").is_some_and(|v| !v.is_null())
+    {
+        return Err(json_err(
+            StatusCode::FORBIDDEN,
+            "forbidden: change your own password through the password settings, with currentPassword",
+        ));
+    }
+    Ok(())
+}
+
 fn require_self_or_admin_user_scope(
     st: &WebAppState,
     headers: &HeaderMap,
@@ -4781,7 +4963,7 @@ async fn api_user_settings_update(
     Extension(principal): Extension<Option<AuthPrincipal>>,
     headers: HeaderMap,
     AxumPath((user_id, section)): AxumPath<(String, String)>,
-    Json(body): Json<Value>,
+    Json(mut body): Json<Value>,
 ) -> Response {
     let target = match validate_native_id(&user_id, "user id") {
         Ok(id) => id,
@@ -4796,11 +4978,14 @@ async fn api_user_settings_update(
             "invalid settings section; expected main|permissions|password|notifications",
         );
     }
-    let is_privileged =
+    let is_admin =
         match require_self_or_admin_user_scope(&st, &headers, principal.as_ref(), &target) {
             Ok(p) => p,
             Err(r) => return r,
         };
+    // Changing your own password takes the current one, whatever your role is.
+    let is_privileged =
+        is_admin && !(section == "password" && is_own_account(principal.as_ref(), &target));
     let Some(obj) = body.as_object() else {
         return json_err(
             StatusCode::BAD_REQUEST,
@@ -4868,6 +5053,7 @@ async fn api_user_settings_update(
             }
         }
     }
+    stamp_actor_is_admin(&mut body, is_admin);
     match st
         .control
         .seerr_user_settings_update(&target, &section, body, is_privileged)
@@ -6563,6 +6749,8 @@ mod p08_personal_requests_and_issues_tests {
 
     #[derive(Default)]
     struct MockPersonalControl {
+        config_response: Mutex<Option<Value>>,
+        requests_response: Mutex<Option<Value>>,
         snapshot_calls: Mutex<Vec<String>>,
         snapshot_response: Mutex<Option<Value>>,
         issue_list_calls: Mutex<Vec<Value>>,
@@ -6594,7 +6782,20 @@ mod p08_personal_requests_and_issues_tests {
             })
         }
         async fn get_redacted_config(&self) -> Result<Value> {
-            Ok(json!({}))
+            Ok(self
+                .config_response
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| json!({})))
+        }
+        async fn list_requests(&self) -> Result<Value> {
+            Ok(self
+                .requests_response
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| json!([])))
         }
         async fn patch_config(&self, _patch: Value) -> Result<Value> {
             Ok(json!({}))
@@ -6694,6 +6895,60 @@ mod p08_personal_requests_and_issues_tests {
                 st,
                 session_rbac_middleware,
             ))
+    }
+
+    #[tokio::test]
+    async fn show_other_users_requests_off_hides_other_rows_from_requesters_only() {
+        let ctrl = Arc::new(MockPersonalControl::default());
+        *ctrl.requests_response.lock().unwrap() = Some(json!([
+            { "id": "req-mine", "title": "Mine", "user_id": "u-alice" },
+            { "id": "req-theirs", "title": "Theirs", "user_id": "u-bob" },
+        ]));
+        let app = test_app(Arc::clone(&ctrl), false);
+        let get = |token: &'static str, uri: &'static str| {
+            let app = app.clone();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .uri(uri)
+                            .header(header::COOKIE, format!("monarr_session={token}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                (status, body)
+            }
+        };
+        let ids = |v: &Value| -> Vec<String> {
+            v.as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        // Default: everyone's rows, with the other user's identity redacted.
+        let (_, body) = get("valid-requester", "/api/v1/request").await;
+        assert_eq!(ids(&body), ["req-mine", "req-theirs"]);
+        assert!(body[1].get("user_id").is_none());
+
+        *ctrl.config_response.lock().unwrap() =
+            Some(json!({ "arr": { "requests": { "show_other_users_requests": false } } }));
+        let (_, body) = get("valid-requester", "/api/v1/request").await;
+        assert_eq!(ids(&body), ["req-mine"]);
+        let (status, _) = get("valid-requester", "/api/v1/request/req-theirs").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = get("valid-requester", "/api/v1/request/req-mine").await;
+        assert_eq!(status, StatusCode::OK);
+        for token in ["valid-manager", "valid-admin"] {
+            let (_, body) = get(token, "/api/v1/request").await;
+            assert_eq!(ids(&body), ["req-mine", "req-theirs"], "{token}");
+        }
     }
 
     #[tokio::test]
@@ -8402,6 +8657,9 @@ mod tests {
                 assert!(!apply, "GET pin check must never apply mutations");
                 Ok(json!({ "authenticated": false, "servers": [] }))
             }
+            async fn plex_auth_pin_create(&self) -> Result<Value> {
+                Ok(json!({ "id": 555, "code": "ABCD" }))
+            }
         }
 
         // 1. WEB-P0-07: ModuleNotCompiled with unset auth_token must fail closed (401), never grant admin.
@@ -8452,9 +8710,20 @@ mod tests {
 
         // 3. WEB-P1-03: 40x poll on GET /api/v1/auth/plex/pin/{id} succeeds without hitting 10-req AuthIpLimiter.
         let peer = SocketAddr::from(([203, 0, 113, 55], 5000));
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/auth/plex/pin")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer));
+        let created = unauth_app.clone().oneshot(req).await.unwrap();
+        let created: Value =
+            serde_json::from_slice(&to_bytes(created.into_body(), 65536).await.unwrap()).unwrap();
+        let nonce = created["pin_nonce"].as_str().unwrap();
         for i in 0..40 {
             let mut req = Request::builder()
                 .uri("/api/v1/auth/plex/pin/555")
+                .header(super::PLEX_PIN_NONCE_HEADER, nonce)
                 .body(Body::empty())
                 .unwrap();
             req.extensions_mut().insert(ConnectInfo(peer));

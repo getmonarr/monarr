@@ -332,7 +332,7 @@ impl Database {
         Ok(())
     }
 
-    fn set_kv_serialized_conn(
+    pub(crate) fn set_kv_serialized_conn(
         conn: &rusqlite::Connection,
         key: &str,
         value_json: &str,

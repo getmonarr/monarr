@@ -162,16 +162,41 @@ pub(crate) type Place = (usize, u8);
 
 pub(crate) type Report = RwSignal<Option<Result<Arc<Wall>, ()>>>;
 
-/// The full list is large and most of it never changes, so it follows the
-/// header's checks at a slower pace.
-pub(crate) fn report(app: AppState) -> Report {
+/// The least time between two reads of the full list.
+const PACE: f64 = 20_000.0;
+
+/// The full list is large and most of it never changes, so it is read at a
+/// slower pace: when the page refreshes, or when `changed` tracks a change.
+pub(crate) fn report(app: AppState, changed: impl Fn() + Send + Sync + 'static) -> Report {
     let report: Report = RwSignal::new(None);
     let last = StoredValue::new(0.0_f64);
     let busy = StoredValue::new(false);
+    let late = RwSignal::new(());
+    let timer = StoredValue::new(None::<TimeoutHandle>);
+    on_cleanup(move || {
+        if let Some(timer) = timer.try_get_value().flatten() {
+            timer.clear();
+        }
+    });
     Effect::new(move |_| {
         let _ = app.refresh_tick.get();
-        let now = js_sys::Date::now();
-        if busy.get_value() || now - last.get_value() < 20_000.0 {
+        changed();
+        late.track();
+        let wait = if busy.get_value() {
+            PACE
+        } else {
+            PACE - (js_sys::Date::now() - last.get_value())
+        };
+        if wait > 0.0 {
+            // Too soon. One read later covers every request until then.
+            if timer.with_value(Option::is_none) {
+                let again = move || {
+                    let _ = timer.try_set_value(None);
+                    let _ = late.try_set(());
+                };
+                let wait = std::time::Duration::from_millis(wait.min(PACE) as u64);
+                timer.set_value(set_timeout_with_handle(again, wait).ok());
+            }
             return;
         }
         busy.set_value(true);
@@ -455,7 +480,13 @@ impl Board {
                     let Some(from) = Self::frame_at(ev.target()) else { return };
                     ev.prevent_default();
                     if let Some(next) = self.step(&from, &key) {
-                        let _ = from.set_attribute("tabindex", "-1");
+                        // A click can focus a frame that is not the Tab stop.
+                        let stop = self.root.get_untracked().and_then(|root| {
+                            root.query_selector(".shot[tabindex='0']").ok().flatten()
+                        });
+                        if let Some(stop) = stop {
+                            let _ = stop.set_attribute("tabindex", "-1");
+                        }
                         let _ = next.set_attribute("tabindex", "0");
                         let _ = next.focus();
                     }
@@ -631,12 +662,17 @@ pub(crate) fn on_resize(again: RwSignal<()>) {
 }
 
 pub(crate) fn home_wall(app: AppState) -> AnyView {
-    let report = report(app);
+    let queue = expect_context::<crate::shell::nav::Queue>();
+    let counts = Memo::new(move |_| {
+        queue
+            .report
+            .with(|v| ["total", "arriving_total", "blocked"].map(|key| i_field(v, &[key])))
+    });
+    let report = report(app, move || counts.track());
     let board = Board::new();
     let again = RwSignal::new(());
     on_resize(again);
     let shown = RwSignal::new(0usize);
-    let queue = expect_context::<crate::shell::nav::Queue>();
     let inspector = expect_context::<Inspector>();
     Effect::new(move |_| {
         again.track();
@@ -659,8 +695,9 @@ pub(crate) fn home_wall(app: AppState) -> AnyView {
         Some(Ok(wall)) => {
             let bytes = wall.frames.iter().map(|f| f.bytes).sum();
             format!(
-                "{} transfers, {}. {}",
+                "{} transfer{}, {}. {}",
                 thousands(wall.frames.len() as u64),
+                if wall.frames.len() == 1 { "" } else { "s" },
                 fmt_bytes(bytes),
                 match shown.get() {
                     n if n > 0 && n < wall.frames.len() => format!("The newest {n}."),

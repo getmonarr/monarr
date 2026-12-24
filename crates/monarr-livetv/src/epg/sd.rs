@@ -1,5 +1,7 @@
 use crate::epg::matcher::normalize_callsign;
-use crate::epg::xmltv::{deterministic_epg_channel_id, XmltvIngestOutcome};
+use crate::epg::xmltv::{
+    delete_unseen_programmes, deterministic_epg_channel_id, XmltvIngestOutcome,
+};
 use crate::ingest::{encode_url_path_segment, load_json_vault_secret};
 use chrono::{DateTime, Utc};
 use monarr_core::{MonarrError, Result, SecretVault};
@@ -165,6 +167,7 @@ pub async fn sync_schedules_direct(
     // 3. Fetch stations from lineups
     let mut epg_channels: Vec<LiveTvEpgChannelRow> = Vec::new();
     let mut station_ids: Vec<String> = Vec::new();
+    let mut listed: HashSet<String> = HashSet::new();
     for lineup in &lineup_ids {
         let encoded_lineup = encode_url_path_segment(lineup);
         let map_resp = sd_request(
@@ -195,12 +198,18 @@ pub async fn sync_schedules_direct(
                     .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
                     .map(str::to_string);
                 let ec_id = deterministic_epg_channel_id(&source.id, sid);
-                if let Some(ref matched) = matched_epg_ids {
-                    if !matched.contains(&ec_id) && !matched.contains(sid) {
-                        continue;
-                    }
+                // A station can be in several lineups.
+                if !listed.insert(ec_id.clone()) {
+                    continue;
                 }
-                station_ids.push(sid.to_string());
+                // Every station is listed so channels can be matched to it; only matched ones
+                // get schedules.
+                if matched_epg_ids
+                    .as_ref()
+                    .is_none_or(|matched| matched.contains(&ec_id) || matched.contains(sid))
+                {
+                    station_ids.push(sid.to_string());
+                }
                 epg_channels.push(LiveTvEpgChannelRow {
                     id: ec_id,
                     epg_source_id: source.id.clone(),
@@ -222,6 +231,8 @@ pub async fn sync_schedules_direct(
 
     let mut raw_airings: Vec<(String, String, i64, i64)> = Vec::new();
     let mut program_ids: Vec<String> = Vec::new();
+    // Stations with a missing day or an unreadable airing: their old programmes must stay.
+    let mut incomplete: HashSet<String> = HashSet::new();
 
     for chunk in station_ids.chunks(50) {
         let req_body: Value = Value::Array(
@@ -247,13 +258,13 @@ pub async fn sync_schedules_direct(
                 let ec_id = deterministic_epg_channel_id(&source.id, sid);
                 if let Some(progs) = entry.get("programs").and_then(Value::as_array) {
                     for p in progs {
-                        let Some(pid) = p.get("programID").and_then(Value::as_str) else {
-                            continue;
-                        };
-                        let Some(air_s) = p.get("airDateTime").and_then(Value::as_str) else {
-                            continue;
-                        };
-                        let Ok(dt) = DateTime::parse_from_rfc3339(air_s) else {
+                        let airing = p.get("programID").and_then(Value::as_str).zip(
+                            p.get("airDateTime")
+                                .and_then(Value::as_str)
+                                .and_then(|s| DateTime::parse_from_rfc3339(s).ok()),
+                        );
+                        let Some((pid, dt)) = airing else {
+                            incomplete.insert(ec_id.clone());
                             continue;
                         };
                         let start_utc = dt.timestamp();
@@ -264,6 +275,8 @@ pub async fn sync_schedules_direct(
                             program_ids.push(pid.to_string());
                         }
                     }
+                } else {
+                    incomplete.insert(ec_id);
                 }
             }
         }
@@ -347,7 +360,17 @@ pub async fn sync_schedules_direct(
         .collect();
 
     let programmes_upserted = db.upsert_livetv_epg_programmes_chunked(&programmes).await?;
-    let pruned = db.prune_livetv_epg_programmes(past_cutoff).await?;
+    let mut seen_starts: HashMap<String, HashSet<i64>> = HashMap::new();
+    for p in programmes {
+        if !incomplete.contains(&p.epg_channel_id) {
+            seen_starts
+                .entry(p.epg_channel_id)
+                .or_default()
+                .insert(p.start_utc);
+        }
+    }
+    let mut pruned = db.prune_livetv_epg_programmes(past_cutoff).await?;
+    pruned += delete_unseen_programmes(db, seen_starts, future_cutoff).await?;
 
     Ok(XmltvIngestOutcome {
         not_modified: false,

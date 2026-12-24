@@ -286,6 +286,8 @@ enum Commands {
         #[command(subcommand)]
         action: SecretsCommands,
     },
+    /// Remove a mutation lock saved from the web page (offline: stop the daemon first)
+    UnlockMutations,
     /// Scan specific infohashes or local non-BTN transfers against BTN getTorrents({"hash": ...})
     CrossSeedBtnHashes {
         /// Specific 40-char SHA-1 infohash(es) to query (omit to scan active non-BTN transfers)
@@ -2241,6 +2243,30 @@ async fn async_main(cli: Cli) -> Result<()> {
             .await;
             let _ = rt.shutdown(Duration::from_secs(5)).await;
             println!("{}", serde_json::to_string_pretty(&out?)?);
+            Ok(())
+        }
+        Commands::UnlockMutations => {
+            let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            let removed =
+                MonarrRuntime::release_saved_mutation_lock(&cfg.resolved_db_path()).await?;
+            println!(
+                "{}",
+                if removed {
+                    "Removed the saved mutation lock."
+                } else {
+                    "No saved mutation lock was found."
+                }
+            );
+            let file_value = cfg.general.lock_runtime_mutations;
+            println!(
+                "{} sets general.lock_runtime_mutations = {file_value}, which applies from the next start{}.",
+                cli.config.display(),
+                if file_value {
+                    ", so changes stay locked until you edit that file"
+                } else {
+                    ""
+                }
+            );
             Ok(())
         }
         Commands::Secrets { action } => {

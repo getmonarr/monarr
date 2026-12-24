@@ -2529,8 +2529,18 @@ mod tests {
         assert_eq!(ctrl.snapshot().ffmpeg_available, 1);
         assert!(!active_hls_dirs().lock().unwrap().contains(&session_dir));
 
+        // With its runtime gone nothing reaps the child, so once killed it stays a zombie of
+        // this process, and `is_pid_alive` counts zombies as alive.
+        let still_running = |pid: u32| {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            let stat = String::from_utf8_lossy(&out.stdout);
+            !matches!(stat.trim().chars().next(), None | Some('Z'))
+        };
         let kill_deadline = Instant::now() + Duration::from_secs(2);
-        while is_pid_alive(pid) {
+        while still_running(pid) {
             assert!(
                 Instant::now() < kill_deadline,
                 "dummy HLS child process {pid} survived runtime teardown"

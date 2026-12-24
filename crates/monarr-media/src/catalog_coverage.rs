@@ -1989,6 +1989,7 @@ mod tests {
         qp.name = "cbz-hq".into();
         qp.format_scores.insert("Digital".into(), 250);
         db.upsert_quality_profile(&monarr_db::QualityProfileRow {
+            compat_id: 0,
             id: qp.id.clone(),
             name: qp.name.clone(),
             kind,
@@ -4823,6 +4824,7 @@ mod tests {
         qp.name = "lossless-flac".into();
         qp.format_scores.insert("24bit".into(), 250);
         db.upsert_quality_profile(&monarr_db::QualityProfileRow {
+            compat_id: 0,
             id: qp.id.clone(),
             name: qp.name.clone(),
             kind: MediaKind::Music,
@@ -5559,7 +5561,7 @@ mod tests {
 
         let mgr = MediaManager::new(
             cfg.clone(),
-            base_mgr.import_mode,
+            base_mgr.import_mode(),
             db.clone(),
             base_mgr.storage.clone(),
             base_mgr.indexers.clone(),
@@ -5629,7 +5631,7 @@ mod tests {
         let db_reopened = Database::open(&db_path)?;
         let mgr_reopened = MediaManager::new(
             cfg,
-            base_mgr.import_mode,
+            base_mgr.import_mode(),
             db_reopened.clone(),
             base_mgr.storage.clone(),
             base_mgr.indexers.clone(),
@@ -5695,7 +5697,7 @@ mod tests {
 
         let mgr = MediaManager::new(
             cfg.clone(),
-            base_mgr.import_mode,
+            base_mgr.import_mode(),
             db.clone(),
             base_mgr.storage.clone(),
             base_mgr.indexers.clone(),
@@ -5760,7 +5762,7 @@ mod tests {
         let db_reopened = Database::open(&db_path)?;
         let mgr_reopened = MediaManager::new(
             cfg,
-            base_mgr.import_mode,
+            base_mgr.import_mode(),
             db_reopened.clone(),
             base_mgr.storage.clone(),
             base_mgr.indexers.clone(),
@@ -5801,7 +5803,7 @@ mod tests {
 
         let mgr = MediaManager::new(
             cfg.clone(),
-            base_mgr.import_mode,
+            base_mgr.import_mode(),
             db.clone(),
             base_mgr.storage.clone(),
             base_mgr.indexers.clone(),
@@ -5900,7 +5902,7 @@ mod tests {
         let db_reopened = Database::open(&db_path)?;
         let mgr_reopened = MediaManager::new(
             cfg,
-            base_mgr.import_mode,
+            base_mgr.import_mode(),
             db_reopened.clone(),
             base_mgr.storage.clone(),
             base_mgr.indexers.clone(),
@@ -5999,7 +6001,7 @@ mod tests {
 
         let mgr = MediaManager::new(
             cfg.clone(),
-            base_mgr.import_mode,
+            base_mgr.import_mode(),
             db.clone(),
             base_mgr.storage.clone(),
             base_mgr.indexers.clone(),
@@ -6095,7 +6097,7 @@ mod tests {
         let db_reopened = Database::open(&db_path)?;
         let mgr_reopened = MediaManager::new(
             cfg,
-            base_mgr.import_mode,
+            base_mgr.import_mode(),
             db_reopened.clone(),
             base_mgr.storage.clone(),
             base_mgr.indexers.clone(),

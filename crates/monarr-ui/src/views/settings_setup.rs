@@ -310,10 +310,14 @@ fn ptr_i64_or(v: &Value, ptr: &str, fallback_key: &'static str) -> i64 {
         .unwrap_or_else(|| i_field(v, &[fallback_key]))
 }
 
-fn insert_non_empty(obj: &mut crate::json_lite::Map, key: &str, val: &str) {
-    if !val.is_empty() {
-        obj.insert(key.into(), json!(val));
-    }
+/// A config save keeps every key it is not sent, so an emptied field is sent as null.
+fn insert_or_clear(obj: &mut crate::json_lite::Map, key: &str, val: &str) {
+    let val = if val.is_empty() {
+        Value::Null
+    } else {
+        json!(val)
+    };
+    obj.insert(key.into(), val);
 }
 
 fn fetch_get_cb(app: AppState, path: String, on_ok: Box<dyn Fn(Value)>) {
@@ -1458,7 +1462,7 @@ impl QbitFormSignals {
         }
         let mut obj = crate::json_lite::Map::new();
         obj.insert("id".into(), json!(id));
-        insert_non_empty(&mut obj, "display_name", &dn);
+        insert_or_clear(&mut obj, "display_name", &dn);
         obj.insert(
             "mode".into(),
             json!(if md.is_empty() {
@@ -1469,10 +1473,10 @@ impl QbitFormSignals {
         );
         obj.insert("url".into(), json!(url.trim_end_matches('/')));
         obj.insert("username".into(), json!(self.user.get_untracked().trim()));
-        insert_non_empty(&mut obj, "default_category", &dc);
-        insert_non_empty(&mut obj, "profile_dir", &prof);
-        insert_non_empty(&mut obj, "binary_path", &binp);
-        insert_non_empty(&mut obj, "lt_series", &lts);
+        insert_or_clear(&mut obj, "default_category", &dc);
+        insert_or_clear(&mut obj, "profile_dir", &prof);
+        insert_or_clear(&mut obj, "binary_path", &binp);
+        insert_or_clear(&mut obj, "lt_series", &lts);
         obj.insert("hook_enabled".into(), json!(self.hook_en.get_untracked()));
         obj.insert("tuner_enabled".into(), json!(self.tuner_en.get_untracked()));
         obj.insert(
@@ -1644,6 +1648,8 @@ fn render_qbit_fleet_card(app: AppState) -> AnyView {
         diag_seq.set(seq);
         diag_inst.set(id.clone());
         let _ = diag_err.try_set(None);
+        diag_out.set(Value::Null);
+        verify_out.set(Value::Null);
         let enc = url_encode(&id);
         spawn_req_res(
             "GET",
@@ -2554,8 +2560,15 @@ pub fn setup_workspace() -> AnyView {
                                 Some(port_busy),
                                 "Shadow port failed",
                                 Box::new(move |v| {
+                                    let partial = ["/indexers_sync/error", "/library_discover/error"]
+                                        .iter()
+                                        .any(|path| !ptr_str(&v, path).is_empty());
                                     let _ = port_out.try_set(v);
-                                    app.toast("ok", "Shadow *arr port complete");
+                                    if partial {
+                                        app.toast("warn", "Shadow *arr port incomplete. See the summary.");
+                                    } else {
+                                        app.toast("ok", "Shadow *arr port complete");
+                                    }
                                     app.trigger_refresh();
                                 }),
                             );
@@ -2702,11 +2715,11 @@ mod tests {
     }
 
     #[test]
-    fn insert_non_empty_skips_blank_values() {
+    fn an_emptied_field_is_sent_as_null() {
         let mut map = crate::json_lite::Map::new();
-        insert_non_empty(&mut map, "empty_key", "");
-        insert_non_empty(&mut map, "present_key", "val");
-        assert!(!map.contains_key("empty_key"));
+        insert_or_clear(&mut map, "empty_key", "");
+        insert_or_clear(&mut map, "present_key", "val");
+        assert_eq!(map.get("empty_key"), Some(&Value::Null));
         assert_eq!(map.get("present_key"), Some(&json!("val")));
     }
 

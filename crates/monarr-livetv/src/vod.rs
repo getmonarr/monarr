@@ -6,6 +6,7 @@ use crate::dvr::{
 };
 use crate::ingest::xtream::{fetch_xc_series_info_json, parse_json_i64, parse_json_string_id};
 use crate::ingest::{load_source_secret, sanitize_container_ext};
+use crate::proxy::ingest_pipe::add_source_headers;
 use crate::proxy::web_player::resolve_vod_media;
 use crate::proxy::ClientConnectMeta;
 use crate::{opt_nonempty_str, LiveTvEngine};
@@ -104,7 +105,7 @@ async fn verify_vod_registration_intact(
 
 /// The dashboard expects season keys, string IDs and numeric episode numbers.
 /// Xtream providers also return flat lists and arrays indexed by season.
-fn normalize_episodes(raw: Option<&Value>) -> BTreeMap<i64, Vec<Value>> {
+pub(crate) fn normalize_episodes(raw: Option<&Value>) -> BTreeMap<i64, Vec<Value>> {
     let mut seasons = BTreeMap::<i64, Vec<Value>>::new();
     let mut add = |ep: &Value, fallback: i64| {
         let Some(id) = parse_json_string_id(ep.get("id")) else {
@@ -219,12 +220,12 @@ impl LiveTvEngine {
         let season_num = req.get("season_num").and_then(Value::as_i64);
         let episode_num = req.get("episode_num").and_then(Value::as_i64);
 
-        let existing = self.db.list_livetv_vod_downloads(None).await?;
+        let existing = self
+            .db
+            .list_livetv_vod_downloads_for_item(&resolved.mapping.id, &external_id)
+            .await?;
         let mut retry_failed_row: Option<LiveTvVodDownloadRow> = None;
         for dup in existing {
-            if dup.mapping_id != resolved.mapping.id || dup.external_id != external_id {
-                continue;
-            }
             if matches!(dup.status.as_str(), "queued" | "downloading") {
                 return serde_json::to_value(dup).map_err(|e| MonarrError::Internal(e.to_string()));
             }
@@ -561,7 +562,7 @@ impl LiveTvEngine {
 
     /// Periodic 5-second worker: runs at most 1 active VOD download per `source_id`.
     pub(crate) async fn run_vod_download_tick(&self, app_cancel: &CancellationToken) {
-        let Ok(queued) = self.db.list_livetv_vod_downloads(Some("queued")).await else {
+        let Ok(queued) = self.db.list_queued_livetv_vod_downloads().await else {
             return;
         };
         if queued.is_empty() {
@@ -569,7 +570,7 @@ impl LiveTvEngine {
         }
 
         let mut started_this_tick: HashSet<String> = HashSet::new();
-        for dl in queued.into_iter().rev() {
+        for dl in queued {
             if started_this_tick.contains(&dl.source_id) {
                 continue;
             }
@@ -751,6 +752,7 @@ async fn run_vod_download_transfer(
         IpScopePolicy::PublicOnly
     };
     let ua = resolved.user_agent.clone();
+    let headers = resolved.headers.clone();
     let mut resp = send_with_ssrf_redirects_with_policy(
         engine.http(),
         reqwest::Method::GET,
@@ -758,12 +760,7 @@ async fn run_vod_download_transfer(
         policy,
         true,
         MAX_SSRF_REDIRECT_HOPS,
-        move |mut rb, _| {
-            if let Some(ref u) = ua {
-                rb = rb.header(reqwest::header::USER_AGENT, u.as_str());
-            }
-            rb
-        },
+        move |rb, same_origin| add_source_headers(rb, ua.as_deref(), &headers, same_origin),
     )
     .await
     .map_err(|e| VodDownloadOutcome::Failed(monarr_kernel::redact_error(&e), 0, None))?;

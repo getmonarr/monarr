@@ -14,6 +14,7 @@ use super::{
     parse_positive_i32_json, reject_detail_query, reject_duplicate_param, take_snapshot_array,
     WebAppState,
 };
+use crate::arr_compat::{labels_by_id, release_profile_dto, row_compat_id, take_by_compat_id};
 use axum::body::Bytes;
 use axum::extract::{OriginalUri, Path as AxumPath, State};
 use axum::http::StatusCode;
@@ -180,11 +181,31 @@ pub(super) fn extract_paging(raw_query: &str) -> Result<(usize, usize, String, S
     ))
 }
 
+/// Sort by the field a client named, then cut out its page. Lidarr also sends keys with a table in
+/// front, such as `albums.title`.
 pub(super) fn paginate_records(
-    records: Vec<Value>,
+    mut records: Vec<Value>,
     page: usize,
     page_size: usize,
+    sort_key: &str,
+    sort_direction: &str,
 ) -> (usize, Vec<Value>) {
+    let field = sort_key.rsplit('.').next().unwrap_or(sort_key);
+    records.sort_by(|a, b| {
+        let (a, b) = (&a[field], &b[field]);
+        let order = match (a.as_f64(), b.as_f64()) {
+            (Some(a), Some(b)) => a.total_cmp(&b),
+            _ => {
+                let text = |v: &Value| v.as_str().unwrap_or_default().to_lowercase();
+                text(a).cmp(&text(b))
+            }
+        };
+        if sort_direction == "descending" {
+            order.reverse()
+        } else {
+            order
+        }
+    });
     let total = records.len();
     let offset = page.saturating_sub(1).saturating_mul(page_size);
     let sliced = records
@@ -1232,7 +1253,7 @@ pub(super) async fn wanted_cutoff_list(
         .or_else(|| raw.as_array())
         .cloned()
         .unwrap_or_default();
-    let (total_records, paged) = paginate_records(records, page, page_size);
+    let (total_records, paged) = paginate_records(records, page, page_size, &sort_key, &sort_dir);
 
     Json(json!({
         "page": page,
@@ -1285,102 +1306,299 @@ pub(super) async fn wanted_cutoff_detail(
 // Queue (`GET /api/v1/queue`, `/queue/details`, `/queue/status`, `DELETE /queue/{id}`)
 // ============================================================================
 
-pub(super) fn project_music_queue_records(raw_queue: &Value) -> Vec<Value> {
-    let rows = raw_queue
+fn queue_rows(raw_queue: &Value) -> &[Value] {
+    raw_queue
         .get("records")
         .or_else(|| raw_queue.get("items"))
         .or_else(|| raw_queue.get("queue"))
         .and_then(Value::as_array)
         .or_else(|| raw_queue.as_array())
+        .map_or(&[], Vec::as_slice)
+}
+
+pub(super) fn project_music_queue_records(raw_queue: &Value) -> Vec<Value> {
+    queue_rows(raw_queue)
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, row)| project_music_queue_record(idx, row))
+        .collect()
+}
+
+fn project_music_queue_record(idx: usize, row: &Value) -> Option<Value> {
+    let kind = row
+        .get("kind")
+        .or_else(|| row.get("media_kind"))
+        .or_else(|| row.get("mediaKind"))
+        .or_else(|| row.pointer("/catalog_item/kind"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !kind.eq_ignore_ascii_case("music") {
+        return None;
+    }
+    let hash = row
+        .get("downloadId")
+        .or_else(|| row.get("info_hash"))
+        .and_then(Value::as_str);
+    let id = row
+        .get("id")
+        .and_then(Value::as_u64)
+        .or_else(|| hash.map(monarr_scoring::compat_row_id))
+        .unwrap_or((idx + 1) as u64);
+    let title = row.get("title").or_else(|| row.get("name"));
+    let size = row
+        .get("size")
+        .or_else(|| row.get("size_bytes"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let size_left = row
+        .get("sizeleft")
+        .or_else(|| row.get("size_left"))
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| {
+            let done = row.get("progress").and_then(Value::as_f64).unwrap_or(1.0);
+            (size as f64 * (1.0 - done.clamp(0.0, 1.0))).round() as u64
+        });
+    let status_raw = row
+        .get("status")
+        .or_else(|| row.get("state"))
+        .and_then(Value::as_str)
+        .unwrap_or("downloading");
+    let hold_reason = row
+        .get("hold_reason")
+        .or_else(|| row.get("holdReason"))
+        .or_else(|| row.get("errorMessage"))
+        .or_else(|| row.get("error"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let is_held = hold_reason.is_some()
+        || status_raw.eq_ignore_ascii_case("blocked")
+        || status_raw.eq_ignore_ascii_case("held")
+        || status_raw.eq_ignore_ascii_case("importblocked")
+        || status_raw.eq_ignore_ascii_case("failed");
+    let is_error =
+        status_raw.eq_ignore_ascii_case("failed") || status_raw.eq_ignore_ascii_case("error");
+
+    let tracked_status = if is_error {
+        "error"
+    } else if is_held {
+        "warning"
+    } else {
+        "ok"
+    };
+    let tracked_state = if is_held {
+        "importBlocked"
+    } else if status_raw.eq_ignore_ascii_case("completed")
+        || status_raw.eq_ignore_ascii_case("seeding")
+    {
+        "importPending"
+    } else {
+        "downloading"
+    };
+
+    let mut status_messages = row
+        .get("statusMessages")
+        .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-
-    let mut out = Vec::new();
-    for (idx, row) in rows.into_iter().enumerate() {
-        let kind = row
-            .get("kind")
-            .or_else(|| row.get("media_kind"))
-            .or_else(|| row.get("mediaKind"))
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if !kind.eq_ignore_ascii_case("music") {
-            continue;
+    if let Some(reason) = hold_reason {
+        if status_messages.is_empty() {
+            status_messages.push(json!({
+                "title": title.and_then(Value::as_str).unwrap_or("Music transfer held"),
+                "messages": [reason],
+            }));
         }
-        let id = row
-            .get("id")
-            .and_then(Value::as_u64)
-            .unwrap_or((idx + 1) as u64);
-        let status_raw = row
-            .get("status")
-            .or_else(|| row.get("state"))
-            .and_then(Value::as_str)
-            .unwrap_or("downloading");
-        let hold_reason = row
-            .get("hold_reason")
-            .or_else(|| row.get("holdReason"))
-            .or_else(|| row.get("errorMessage"))
-            .or_else(|| row.get("error"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+    }
 
-        let is_held = hold_reason.is_some()
-            || status_raw.eq_ignore_ascii_case("blocked")
-            || status_raw.eq_ignore_ascii_case("held")
-            || status_raw.eq_ignore_ascii_case("importblocked")
-            || status_raw.eq_ignore_ascii_case("failed");
-        let is_error =
-            status_raw.eq_ignore_ascii_case("failed") || status_raw.eq_ignore_ascii_case("error");
+    // Lidarr clients have no word for the other states of a transfer.
+    let status = match status_raw {
+        "seeding" => "completed",
+        "error" => "failed",
+        "checking" | "fetching_metadata" => "downloading",
+        other => other,
+    };
 
-        let tracked_status = if is_error {
-            "error"
-        } else if is_held {
-            "warning"
-        } else {
-            "ok"
+    Some(json!({
+        "id": id,
+        "artistId": row.get("artistId").and_then(Value::as_u64),
+        "albumId": row.get("albumId").and_then(Value::as_u64),
+        "title": title.and_then(Value::as_str).unwrap_or_default(),
+        "size": size,
+        "sizeleft": size_left,
+        "status": status,
+        "trackedDownloadStatus": tracked_status,
+        "trackedDownloadState": tracked_state,
+        "statusMessages": status_messages,
+        "errorMessage": hold_reason,
+        "downloadId": hash,
+        "protocol": row.get("protocol").and_then(Value::as_str).unwrap_or("torrent"),
+        "downloadClient": row.get("downloadClient").or_else(|| row.get("client")).or_else(|| row.get("backend")).and_then(Value::as_str).unwrap_or("monarr"),
+    }))
+}
+
+/// Artist and album numbers of the music library, by stored item and node id.
+#[derive(Default)]
+pub(super) struct MusicNumbers {
+    artists: HashMap<String, u64>,
+    albums: HashMap<String, u64>,
+}
+
+impl MusicNumbers {
+    /// Loads the numbers for the owners of `rows`. A catalog that cannot be read leaves the rows
+    /// without numbers instead of hiding them.
+    pub(super) async fn for_rows(st: &WebAppState, rows: &[Value]) -> Self {
+        let mut numbers = Self::default();
+        let wanted: HashSet<&str> = rows.iter().filter_map(row_item_id).collect();
+        if wanted.is_empty() {
+            return numbers;
+        }
+        let (Ok(mut snapshot), Ok(items)) = (
+            st.control.music_catalog_snapshot(None).await,
+            st.control.list_library(Some(MediaKind::Music)).await,
+        ) else {
+            return numbers;
         };
-        let tracked_state = if is_held {
-            "importBlocked"
-        } else if status_raw.eq_ignore_ascii_case("completed")
-            || status_raw.eq_ignore_ascii_case("seeding")
-        {
-            "importPending"
-        } else {
-            "downloading"
-        };
-
-        let mut status_messages = row
-            .get("statusMessages")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if let Some(reason) = hold_reason {
-            if status_messages.is_empty() {
-                status_messages.push(json!({
-                    "title": row.get("title").and_then(Value::as_str).unwrap_or("Music transfer held"),
-                    "messages": [reason],
-                }));
+        let artists = take_snapshot_array(&mut snapshot, "artists").unwrap_or_default();
+        let albums = take_snapshot_array(&mut snapshot, "albums").unwrap_or_default();
+        for artist in &artists {
+            let Some(artist_id) = artist.get("id").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Some(item) = find_music_item_for_artist(&items, artist)
+                .filter(|item| wanted.contains(item.id.as_str()))
+            else {
+                continue;
+            };
+            numbers.artists.insert(item.id.clone(), artist_id);
+            let Ok(nodes) = st.control.library_item_nodes(&item.id).await else {
+                continue;
+            };
+            let nodes = node_rows(&nodes);
+            for album in &albums {
+                if album.get("artistId").and_then(Value::as_u64) != Some(artist_id) {
+                    continue;
+                }
+                if let (Some(node), Some(id)) = (
+                    album_node_id(nodes, album),
+                    album.get("id").and_then(Value::as_u64),
+                ) {
+                    numbers.albums.insert(node.to_string(), id);
+                }
+            }
+            // A release can be held for a single track or edition of an album.
+            for node in nodes {
+                let Some(id) = node.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let mut parent = node.get("parent_node_id").and_then(Value::as_str);
+                for _ in 0..4 {
+                    let Some(up) = parent else { break };
+                    if let Some(&album) = numbers.albums.get(up) {
+                        numbers.albums.entry(id.to_string()).or_insert(album);
+                        break;
+                    }
+                    parent = nodes
+                        .iter()
+                        .find(|n| n.get("id").and_then(Value::as_str) == Some(up))
+                        .and_then(|n| n.get("parent_node_id"))
+                        .and_then(Value::as_str);
+                }
             }
         }
-
-        out.push(json!({
-            "id": id,
-            "artistId": row.get("artistId").and_then(Value::as_u64),
-            "albumId": row.get("albumId").and_then(Value::as_u64),
-            "title": row.get("title").and_then(Value::as_str).unwrap_or_default(),
-            "size": row.get("size").or_else(|| row.get("size_bytes")).and_then(Value::as_u64).unwrap_or(0),
-            "sizeleft": row.get("sizeleft").or_else(|| row.get("size_left")).and_then(Value::as_u64).unwrap_or(0),
-            "status": status_raw,
-            "trackedDownloadStatus": tracked_status,
-            "trackedDownloadState": tracked_state,
-            "statusMessages": status_messages,
-            "errorMessage": hold_reason,
-            "downloadId": row.get("downloadId").or_else(|| row.get("info_hash")).and_then(Value::as_str),
-            "protocol": row.get("protocol").and_then(Value::as_str).unwrap_or("torrent"),
-            "downloadClient": row.get("downloadClient").or_else(|| row.get("client")).and_then(Value::as_str).unwrap_or("monarr"),
-        }));
+        numbers
     }
-    out
+
+    pub(super) fn artist(&self, row: &Value) -> Option<u64> {
+        self.artists.get(row_item_id(row)?).copied()
+    }
+
+    pub(super) fn albums(&self, row: &Value) -> Vec<u64> {
+        let nodes = row
+            .get("node_ids")
+            .or_else(|| row.pointer("/binding/node_ids"))
+            .and_then(Value::as_array);
+        let ids: BTreeSet<u64> = nodes
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(|id| self.albums.get(id).copied())
+            .collect();
+        ids.into_iter().collect()
+    }
+}
+
+/// Catalog item a queue or blocklist row belongs to.
+fn row_item_id(row: &Value) -> Option<&str> {
+    row.get("catalog_item_id")
+        .or_else(|| row.pointer("/catalog_item/id"))
+        .and_then(Value::as_str)
+}
+
+pub(super) fn node_rows(nodes: &Value) -> &[Value] {
+    nodes
+        .as_array()
+        .or_else(|| nodes.get("nodes").and_then(Value::as_array))
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Stored node of an album: by its release group, or by title when either side has none.
+pub(super) fn album_node_id<'a>(nodes: &'a [Value], album: &Value) -> Option<&'a str> {
+    let foreign = |v: Option<&'a Value>| {
+        v.and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let wanted = album
+        .get("foreignAlbumId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let title = album.get("title").and_then(Value::as_str)?;
+    let albums = || {
+        nodes.iter().filter(|n| {
+            n.get("node_kind")
+                .and_then(Value::as_str)
+                .is_none_or(|k| k.eq_ignore_ascii_case("album"))
+        })
+    };
+    let node_foreign = |n: &'a Value| foreign(n.pointer("/domain_meta/foreign_album_id"));
+    albums()
+        .find(|n| wanted.is_some() && node_foreign(n) == wanted)
+        .or_else(|| {
+            albums().find(|n| {
+                (wanted.is_none() || node_foreign(n).is_none())
+                    && n.get("title")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.eq_ignore_ascii_case(title))
+            })
+        })
+        .and_then(|n| n.get("id").and_then(Value::as_str))
+}
+
+/// The music part of the transfer queue, with the numbers of its artists and albums.
+async fn load_music_queue(st: &WebAppState) -> Result<Vec<Value>, Response> {
+    let raw = st
+        .control
+        .activity_queue()
+        .await
+        .map_err(|e| monarr_err_response(&e))?;
+    let rows = queue_rows(&raw);
+    let numbers = MusicNumbers::for_rows(st, rows).await;
+    let mut out = Vec::new();
+    for (idx, row) in rows.iter().enumerate() {
+        let Some(mut record) = project_music_queue_record(idx, row) else {
+            continue;
+        };
+        if record["artistId"].is_null() {
+            record["artistId"] = json!(numbers.artist(row));
+        }
+        if record["albumId"].is_null() {
+            record["albumId"] = json!(numbers.albums(row).first());
+        }
+        out.push(record);
+    }
+    Ok(out)
 }
 
 pub(super) async fn queue_list(State(st): State<WebAppState>, uri: OriginalUri) -> Response {
@@ -1389,12 +1607,11 @@ pub(super) async fn queue_list(State(st): State<WebAppState>, uri: OriginalUri) 
             Ok(v) => v,
             Err(resp) => return resp,
         };
-    let raw = match st.control.activity_queue().await {
+    let records = match load_music_queue(&st).await {
         Ok(v) => v,
-        Err(e) => return monarr_err_response(&e),
+        Err(resp) => return resp,
     };
-    let records = project_music_queue_records(&raw);
-    let (total_records, paged) = paginate_records(records, page, page_size);
+    let (total_records, paged) = paginate_records(records, page, page_size, &sort_key, &sort_dir);
     Json(json!({
         "page": page,
         "pageSize": page_size,
@@ -1443,11 +1660,10 @@ pub(super) async fn queue_details(State(st): State<WebAppState>, uri: OriginalUr
         }
     }
 
-    let raw = match st.control.activity_queue().await {
+    let mut records = match load_music_queue(&st).await {
         Ok(v) => v,
-        Err(e) => return monarr_err_response(&e),
+        Err(resp) => return resp,
     };
-    let mut records = project_music_queue_records(&raw);
     if let Some(aid) = artist_id {
         records.retain(|r| r.get("artistId").and_then(Value::as_u64) == Some(aid));
     }
@@ -1461,11 +1677,10 @@ pub(super) async fn queue_status(State(st): State<WebAppState>, uri: OriginalUri
     if let Err(resp) = reject_detail_query(&uri) {
         return resp;
     }
-    let raw = match st.control.activity_queue().await {
+    let records = match load_music_queue(&st).await {
         Ok(v) => v,
-        Err(e) => return monarr_err_response(&e),
+        Err(resp) => return resp,
     };
-    let records = project_music_queue_records(&raw);
     let total = records.len();
     let unknown_count = records
         .iter()
@@ -1554,20 +1769,21 @@ pub(super) async fn queue_delete(
 // ============================================================================
 
 pub(super) fn extract_profile_vec(raw: Value) -> Vec<Value> {
-    raw.as_array()
-        .cloned()
-        .or_else(|| raw.get("profiles").and_then(Value::as_array).cloned())
-        .or_else(|| raw.get("items").and_then(Value::as_array).cloned())
+    if let Value::Array(rows) = raw {
+        return rows;
+    }
+    ["profiles", "items", "indexers", "channels"]
+        .iter()
+        .find_map(|key| raw.get(*key).and_then(Value::as_array).cloned())
         .unwrap_or_default()
 }
 
+/// The number clients know a stored row by. It must not depend on the row's place in the list.
 pub(super) fn profile_numeric_id(entry: &Value, fallback_idx: usize) -> u64 {
     entry
-        .get("id")
-        .and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-        })
+        .get("compat_id")
+        .and_then(Value::as_u64)
+        .or_else(|| row_compat_id(entry))
         .unwrap_or((fallback_idx + 1) as u64)
 }
 
@@ -1651,11 +1867,45 @@ pub(super) async fn quality_profile_create(State(st): State<WebAppState>, body: 
             "quality profile requires non-empty 'name'",
         );
     }
+    obj.insert("kind".into(), json!("music"));
     obj.insert("media_kind".into(), json!("music"));
-    match st.control.quality_profile_upsert(Value::Object(obj)).await {
+    let mut req = Value::Object(obj);
+    if let Err(resp) =
+        crate::sonarr_compat::bind_format_items(&st, MediaKind::Music, &mut req).await
+    {
+        return resp;
+    }
+    match st.control.quality_profile_upsert(req).await {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
         Err(e) => monarr_err_response(&e),
     }
+}
+
+/// Stored id of the music quality profile listed under `target_id`.
+async fn stored_quality_profile_id(
+    st: &WebAppState,
+    target_id: u64,
+) -> std::result::Result<String, Response> {
+    let rows = st
+        .control
+        .quality_profiles_list(Some(MediaKind::Music))
+        .await
+        .map(extract_profile_vec)
+        .map_err(|e| monarr_err_response(&e))?;
+    rows.iter()
+        .enumerate()
+        .find(|(i, p)| profile_numeric_id(p, *i) == target_id)
+        .map(|(_, p)| {
+            p.get("id")
+                .and_then(Value::as_str)
+                .map_or_else(|| target_id.to_string(), ToOwned::to_owned)
+        })
+        .ok_or_else(|| {
+            json_err(
+                StatusCode::NOT_FOUND,
+                format!("quality profile {target_id} not found"),
+            )
+        })
 }
 
 pub(super) async fn quality_profile_update(
@@ -1671,9 +1921,20 @@ pub(super) async fn quality_profile_update(
         Ok(m) => m,
         Err(resp) => return resp,
     };
-    obj.insert("id".into(), json!(target_id));
+    let stored_id = match stored_quality_profile_id(&st, target_id).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    obj.insert("id".into(), json!(stored_id));
+    obj.insert("kind".into(), json!("music"));
     obj.insert("media_kind".into(), json!("music"));
-    match st.control.quality_profile_upsert(Value::Object(obj)).await {
+    let mut req = Value::Object(obj);
+    if let Err(resp) =
+        crate::sonarr_compat::bind_format_items(&st, MediaKind::Music, &mut req).await
+    {
+        return resp;
+    }
+    match st.control.quality_profile_upsert(req).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => monarr_err_response(&e),
     }
@@ -1691,11 +1952,11 @@ pub(super) async fn quality_profile_delete(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    match st
-        .control
-        .delete_quality_profile(&target_id.to_string(), None)
-        .await
-    {
+    let stored_id = match stored_quality_profile_id(&st, target_id).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    match st.control.delete_quality_profile(&stored_id, None).await {
         Ok(_) => Json(json!({})).into_response(),
         Err(e) => monarr_err_response(&e),
     }
@@ -1800,6 +2061,29 @@ pub(super) async fn metadata_profile_get(
     }
 }
 
+/// Tag labels by the numeric id Lidarr clients see.
+pub(super) async fn music_tag_labels(st: &WebAppState) -> Result<HashMap<u64, String>, Response> {
+    match st.control.arr_compat_tags("lidarr").await {
+        Ok(tags) => Ok(labels_by_id(tags.as_array().map_or(&[], Vec::as_slice))),
+        Err(e) if e.is_module_unavailable() => Ok(HashMap::new()),
+        Err(e) => Err(monarr_err_response(&e)),
+    }
+}
+
+async fn release_profiles(st: &WebAppState) -> Result<Vec<Value>, Response> {
+    let rows = st
+        .control
+        .release_profiles_list(Some(MediaKind::Music))
+        .await
+        .map(extract_profile_vec)
+        .map_err(|e| monarr_err_response(&e))?;
+    let labels = music_tag_labels(st).await?;
+    Ok(rows
+        .iter()
+        .map(|row| release_profile_dto(row, MediaKind::Music, &labels))
+        .collect())
+}
+
 pub(super) async fn release_profile_list(
     State(st): State<WebAppState>,
     uri: OriginalUri,
@@ -1807,26 +2091,10 @@ pub(super) async fn release_profile_list(
     if let Err(resp) = reject_detail_query(&uri) {
         return resp;
     }
-    let raw = match st
-        .control
-        .release_profiles_list(Some(MediaKind::Music))
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => return monarr_err_response(&e),
-    };
-    let profiles: Vec<Value> = extract_profile_vec(raw)
-        .into_iter()
-        .enumerate()
-        .map(|(i, mut p)| {
-            let nid = profile_numeric_id(&p, i);
-            if let Some(obj) = p.as_object_mut() {
-                obj.insert("id".into(), json!(nid));
-            }
-            p
-        })
-        .collect();
-    Json(profiles).into_response()
+    match release_profiles(&st).await {
+        Ok(profiles) => Json(profiles).into_response(),
+        Err(resp) => resp,
+    }
 }
 
 pub(super) async fn release_profile_get(
@@ -1841,27 +2109,13 @@ pub(super) async fn release_profile_get(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let raw = match st
-        .control
-        .release_profiles_list(Some(MediaKind::Music))
+    match release_profiles(&st)
         .await
+        .and_then(|rows| take_by_compat_id(rows, target_id, "release profile", row_compat_id))
     {
-        Ok(v) => v,
-        Err(e) => return monarr_err_response(&e),
-    };
-    for (i, mut p) in extract_profile_vec(raw).into_iter().enumerate() {
-        let nid = profile_numeric_id(&p, i);
-        if nid == target_id {
-            if let Some(obj) = p.as_object_mut() {
-                obj.insert("id".into(), json!(nid));
-            }
-            return Json(p).into_response();
-        }
+        Ok(profile) => Json(profile).into_response(),
+        Err(resp) => resp,
     }
-    json_err(
-        StatusCode::NOT_FOUND,
-        format!("release profile {target_id} not found"),
-    )
 }
 
 pub(super) async fn release_profile_create(State(st): State<WebAppState>, body: Bytes) -> Response {
@@ -2662,6 +2916,28 @@ mod tests {
                 false
             )]
         );
+    }
+
+    #[test]
+    fn lidarr_queue_reads_the_rows_of_the_transfer_queue() {
+        let row = |kind: &str, hash: &str| {
+            json!({
+                "info_hash": hash, "name": "Artist - Album [FLAC]", "backend": "seedbox",
+                "state": "seeding", "progress": 0.25, "size_bytes": 1000,
+                "binding": { "catalog_item_id": "a-1", "node_ids": [] },
+                "catalog_item": { "id": "a-1", "kind": kind, "title": "Artist" },
+            })
+        };
+        let queue = json!({ "count": 2, "items": [row("tv", "aa"), row("music", "bb")] });
+        let records = super::project_music_queue_records(&queue);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["title"], "Artist - Album [FLAC]");
+        assert_eq!(records[0]["sizeleft"], 750);
+        assert_eq!(records[0]["downloadId"], "bb");
+        assert_eq!(records[0]["status"], "completed");
+
+        let alone = super::project_music_queue_records(&json!({ "items": [row("music", "bb")] }));
+        assert_eq!(alone[0]["id"], records[0]["id"]);
     }
 
     #[tokio::test]

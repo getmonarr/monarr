@@ -854,23 +854,37 @@ async fn api_transfer_file_prio(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let indices: Vec<usize> = body
+    let indices: Option<Vec<usize>> = body
         .get("file_indices")
         .or_else(|| body.get("file_ids"))
         .or_else(|| body.get("indices"))
         .and_then(Value::as_array)
-        .map(|arr| {
+        .and_then(|arr| {
             arr.iter()
-                .filter_map(Value::as_u64)
-                .filter_map(|n| usize::try_from(n).ok())
+                .map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
                 .collect()
-        })
-        .unwrap_or_default();
-    let prio = body
+        });
+    let Some(indices) = indices.filter(|v| !v.is_empty()) else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "file_indices must be a non-empty array of file index numbers",
+        );
+    };
+    let prio = match body
         .get("priority")
-        .and_then(Value::as_u64)
-        .and_then(|n| u8::try_from(n).ok())
-        .unwrap_or(1);
+        .filter(|v| !v.is_null())
+        .map(Value::as_u64)
+    {
+        // An omitted priority has always meant "normal" here.
+        None => 1u8,
+        Some(Some(p @ (0 | 1 | 6 | 7))) => p as u8,
+        Some(_) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "priority must be 0 (skip), 1 (normal), 6 (high) or 7 (maximal)",
+            )
+        }
+    };
     match st.control.bt_set_file_priority(&id, indices, prio).await {
         Ok(v) => {
             cache.invalidate_transfers().await;
@@ -926,11 +940,30 @@ async fn api_transfer_share_limits(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let ratio_limit = body.get("ratio_limit").and_then(Value::as_f64);
-    let seed_time_mins = body
+    // -1 is "no limit" and -2 "use the global limit"; no other negative value means anything.
+    let ratio_field = body.get("ratio_limit").filter(|v| !v.is_null());
+    let ratio_limit = ratio_field
+        .and_then(Value::as_f64)
+        .filter(|r| *r >= 0.0 || *r == -1.0 || *r == -2.0);
+    let time_field = body
         .get("seeding_time_limit_mins")
         .or_else(|| body.get("seed_time_mins"))
-        .and_then(Value::as_i64);
+        .filter(|v| !v.is_null());
+    let seed_time_mins = time_field.and_then(Value::as_i64).filter(|m| *m >= -2);
+    if ratio_field.is_some() != ratio_limit.is_some()
+        || time_field.is_some() != seed_time_mins.is_some()
+    {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "ratio_limit and seeding_time_limit_mins must be numbers: 0 or more, -1 (no limit) or -2 (global limit)",
+        );
+    }
+    if ratio_limit.is_none() && seed_time_mins.is_none() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "ratio_limit or seeding_time_limit_mins is required",
+        );
+    }
     match st
         .control
         .bt_set_share_limits(&id, ratio_limit, seed_time_mins)
@@ -2202,6 +2235,22 @@ mod tests {
                 "upload_limit_bps": 0,
             }))
         }
+        async fn bt_set_file_priority(
+            &self,
+            info_hash: &str,
+            file_indices: Vec<usize>,
+            prio: u8,
+        ) -> Result<Value> {
+            Ok(json!({ "info_hash": info_hash, "file_indices": file_indices, "priority": prio }))
+        }
+        async fn bt_set_share_limits(
+            &self,
+            info_hash: &str,
+            ratio_limit: Option<f64>,
+            seed_time_mins: Option<i64>,
+        ) -> Result<Value> {
+            Ok(json!({ "info_hash": info_hash, "ratio": ratio_limit, "mins": seed_time_mins }))
+        }
         async fn bt_piece_states(&self, _info_hash: &str) -> Result<Value> {
             Ok(json!({ "pieces": [2, 1, 0] }))
         }
@@ -2556,6 +2605,70 @@ mod tests {
             None,
         );
         (app, ctrl)
+    }
+
+    #[tokio::test]
+    async fn file_priority_and_share_limits_reject_missing_or_invalid_values() {
+        let (app, _) = make_app();
+        let post = |path: &'static str, body: Value| {
+            let app = app.clone();
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/transfers/0123456789abcdef0123456789abcdef01234567/{path}"
+                    ))
+                    .header(header::AUTHORIZATION, "Bearer qbit-admin-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let val = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+                (status, val)
+            }
+        };
+        for body in [
+            json!({}),
+            json!({ "priority": 0 }),
+            json!({ "file_indices": [], "priority": 0 }),
+            json!({ "file_indices": [1, "2"], "priority": 0 }),
+            json!({ "file_indices": [1, -2], "priority": 0 }),
+            json!({ "file_indices": [1], "priority": 5 }),
+            json!({ "file_indices": [1], "priority": 256 }),
+            json!({ "file_indices": [1], "priority": "0" }),
+        ] {
+            let (status, val) = post("file-prio", body.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {val}");
+        }
+        let (status, val) = post("file-prio", json!({ "file_ids": [0, 3], "priority": 0 })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(val["file_indices"], json!([0, 3]));
+        assert_eq!(val["priority"], json!(0));
+        let (status, val) = post("file-prio", json!({ "file_indices": [2] })).await;
+        assert_eq!((status, &val["priority"]), (StatusCode::OK, &json!(1)));
+
+        for body in [
+            json!({}),
+            json!({ "ratio_limit": null }),
+            json!({ "ratio_limit": "2.0" }),
+            json!({ "ratio_limit": -3.0 }),
+            json!({ "ratio_limit": 2.0, "seeding_time_limit_mins": 10.5 }),
+            json!({ "seed_time_mins": -9 }),
+        ] {
+            let (status, val) = post("share-limits", body.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {val}");
+        }
+        let (status, val) = post(
+            "share-limits",
+            json!({ "ratio_limit": 2, "seed_time_mins": -1 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!((&val["ratio"], &val["mins"]), (&json!(2.0), &json!(-1)));
     }
 
     #[tokio::test]

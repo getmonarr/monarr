@@ -879,15 +879,9 @@ impl PolicySyncEngine {
                     for (path, val) in qp_fetched {
                         if let Some(tid) = val.get("trash_id").and_then(Value::as_str) {
                             if desired_profile_trash_ids.iter().any(|d| d == tid) {
-                                if let Some(fitems) =
-                                    val.get("formatItems").and_then(Value::as_object)
-                                {
-                                    for v in fitems.values() {
-                                        if let Some(cf_tid) = v.as_str() {
-                                            if !desired_trash_ids.iter().any(|x| x == cf_tid) {
-                                                desired_trash_ids.push(cf_tid.to_string());
-                                            }
-                                        }
+                                for cf_tid in guide_format_ids(&val) {
+                                    if !desired_trash_ids.iter().any(|x| x == cf_tid) {
+                                        desired_trash_ids.push(cf_tid.to_string());
                                     }
                                 }
                                 fetched_trash_profiles.insert(tid.to_string(), val);
@@ -1030,6 +1024,14 @@ impl PolicySyncEngine {
             )));
         }
 
+        // A pinned preview answers a 304 without the profile download above, so the
+        // formats that guide profiles list have to be added here as well.
+        for tid in fetched_trash_profiles.values().flat_map(guide_format_ids) {
+            if !desired_trash_ids.iter().any(|known| known == tid) {
+                desired_trash_ids.push(tid.to_string());
+            }
+        }
+
         for tid in &desired_trash_ids {
             if !fetched_cfs.contains_key(tid) {
                 diff.warnings.push(format!(
@@ -1151,6 +1153,21 @@ impl PolicySyncEngine {
                 for blk in parse_cf_blocks(&other.custom_formats_json) {
                     active_tids_for_kind.extend(blk.trash_ids);
                 }
+                // A guide profile names its formats upstream, not in the config.
+                for spec in parse_profile_specs(&other.quality_profiles_json) {
+                    let Some(profile) = existing_profiles
+                        .iter()
+                        .find(|p| p.trash_id.is_some() && p.trash_id == spec.trash_id)
+                    else {
+                        continue;
+                    };
+                    active_tids_for_kind.extend(
+                        existing_cfs
+                            .iter()
+                            .filter(|cf| profile.profile.format_scores.contains_key(&cf.id))
+                            .filter_map(|cf| cf.trash_id.clone()),
+                    );
+                }
             }
             for prev in &existing_cfs {
                 if prev.managed_by != "trash" {
@@ -1244,7 +1261,13 @@ impl PolicySyncEngine {
                     })
             });
             next_profile.id = target_qp_id.clone();
-            next_profile.name = qp_spec.name.clone();
+            // Without a name of its own the entry is called after its guide id.
+            let unnamed = qp_spec.trash_id.as_ref() == Some(&qp_spec.name);
+            if let Some(prev) = existing.filter(|_| unnamed) {
+                next_profile.name = prev.name.clone();
+            } else if !unnamed || next_profile.name.trim().is_empty() {
+                next_profile.name = qp_spec.name.clone();
+            }
             next_profile.kind = config.kind;
 
             let old_profile_snapshot = existing.map(|e| e.profile.clone());
@@ -1374,7 +1397,26 @@ impl PolicySyncEngine {
                 }
             }
 
+            if let Some(ref prev) = old_profile_snapshot {
+                settings_changes = profile_setting_changes(prev, &next_profile);
+            }
+
             let mut score_changes = Vec::new();
+            for (cf_id, &old_score) in old_profile_snapshot.iter().flat_map(|p| &p.format_scores) {
+                if old_score != 0
+                    && !next_profile.format_scores.contains_key(cf_id)
+                    && !pruned_id_set.contains(cf_id.as_str())
+                {
+                    score_changes.push(ScoreDelta {
+                        cf_id: cf_id.clone(),
+                        cf_name: cf_by_id
+                            .get(cf_id.as_str())
+                            .map_or_else(|| cf_id.clone(), |c| c.format.name.clone()),
+                        old_score: Some(old_score),
+                        new_score: 0,
+                    });
+                }
+            }
             for (cf_id, &new_score) in &next_profile.format_scores {
                 let old_score = old_profile_snapshot
                     .as_ref()
@@ -2466,6 +2508,72 @@ fn parse_cf_blocks(val: &Value) -> Vec<ParsedCustomFormatBlock> {
 
 fn parse_profile_specs(val: &Value) -> Vec<ParsedQualityProfileSpec> {
     serde_json::from_value::<Vec<ParsedQualityProfileSpec>>(val.clone()).unwrap_or_default()
+}
+
+/// The custom formats that a guide's quality profile refers to.
+fn guide_format_ids(profile: &Value) -> impl Iterator<Item = &str> {
+    profile
+        .get("formatItems")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|items| items.values().filter_map(Value::as_str))
+}
+
+/// What differs from the stored profile, apart from the format scores.
+fn profile_setting_changes(old: &ArrQualityProfile, new: &ArrQualityProfile) -> Vec<String> {
+    let mut changes = Vec::new();
+    let mut note = |field: &str, old: String, new: String| {
+        if old != new {
+            changes.push(format!("{field}: {old} -> {new}"));
+        }
+    };
+    note("name", old.name.clone(), new.name.clone());
+    for (field, old, new) in [
+        (
+            "min_format_score",
+            old.min_format_score,
+            new.min_format_score,
+        ),
+        (
+            "min_upgrade_format_score",
+            old.min_upgrade_format_score,
+            new.min_upgrade_format_score,
+        ),
+        (
+            "cutoff_format_score",
+            old.cutoff_format_score,
+            new.cutoff_format_score,
+        ),
+    ] {
+        note(field, old.to_string(), new.to_string());
+    }
+    note(
+        "upgrade_allowed",
+        old.upgrade_allowed.to_string(),
+        new.upgrade_allowed.to_string(),
+    );
+    note(
+        "cutoff_id",
+        old.cutoff_id.to_string(),
+        new.cutoff_id.to_string(),
+    );
+    if old.language != new.language {
+        changes.push("language".into());
+    }
+    let order = |p: &ArrQualityProfile| -> Vec<_> {
+        p.items
+            .iter()
+            .map(|i| (i.id, i.quality, i.items.clone(), i.allowed))
+            .collect()
+    };
+    if order(old) != order(new) {
+        changes.push(format!(
+            "items: {} -> {} entries (updated order/settings)",
+            old.items.len(),
+            new.items.len()
+        ));
+    }
+    changes
 }
 
 fn has_naming_keys(val: &Value) -> bool {
@@ -3597,6 +3705,128 @@ radarr:
         assert_eq!(kept.profile.format_scores.get(key), Some(&781));
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn a_guide_profile_brings_its_formats_and_follows_later_changes() {
+        let guide_version = Arc::new(AtomicUsize::new(1));
+        let served = Arc::clone(&guide_version);
+        let app = axum::Router::new().fallback(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                let version = served.load(AtomicOrdering::SeqCst);
+                async move {
+                    use axum::response::IntoResponse;
+                    let etag = format!("\"v{version}\"");
+                    if uri.path().starts_with("/git/trees/") {
+                        if headers.get("if-none-match").is_some_and(|v| v == etag.as_str()) {
+                            return (axum::http::StatusCode::NOT_MODIFIED, [("etag", etag)])
+                                .into_response();
+                        }
+                        let blob = |path: &str| {
+                            json!({ "path": path, "sha": format!("{path}-{version}"), "type": "blob", "size": 256 })
+                        };
+                        return (
+                            [("etag", etag)],
+                            axum::Json(json!({
+                                "sha": format!("tree{version}"),
+                                "tree": [blob("metadata.json"), blob("docs/json/cf/atmos.json"),
+                                         blob("docs/json/cf/lq.json"), blob("docs/json/qp/hd.json")]
+                            })),
+                        )
+                            .into_response();
+                    }
+                    let format = |id: &str, name: &str, score: i32| {
+                        json!({
+                            "trash_id": id, "name": name, "trash_scores": { "default": score },
+                            "specifications": [{
+                                "name": name, "implementation": "ReleaseTitleSpecification",
+                                "fields": { "value": name }
+                            }]
+                        })
+                    };
+                    axum::Json(match uri.path() {
+                        "/metadata.json" => json!({ "json_paths": { "sonarr": {}, "radarr": {
+                            "custom_formats": ["docs/json/cf"], "quality_profiles": ["docs/json/qp"],
+                            "qualities": [], "naming": [], "cf_groups": []
+                        }}}),
+                        "/docs/json/cf/atmos.json" => format("tid-atmos", "Atmos", 500),
+                        "/docs/json/cf/lq.json" => format("tid-lq", "LQ", -10000),
+                        _ => json!({
+                            "trash_id": "guide-hd", "name": "HD Guide", "upgradeAllowed": true,
+                            "cutoff": "Bluray-1080p", "minFormatScore": 10 * version,
+                            "items": [
+                                { "name": "Bluray-1080p", "allowed": true },
+                                { "name": "HDTV-1080p", "allowed": true }
+                            ],
+                            "formatItems": { "Atmos": "tid-atmos" }
+                        }),
+                    })
+                    .into_response()
+                }
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let db = Database::open_in_memory().unwrap();
+        let engine = PolicySyncEngine::new(
+            PolicySyncModuleConfig::default(),
+            db.clone(),
+            EventBus::default(),
+        )
+        .with_upstream_base_url(format!("http://{addr}"))
+        .with_http_client(reqwest::Client::builder().no_proxy().build().unwrap());
+        let yaml = "radarr:
+  guide:
+    quality_profiles:
+      - trash_id: guide-hd
+  other:
+    delete_old_custom_formats: true
+    quality_profiles:
+      - name: Mine
+    custom_formats:
+      - trash_ids: [tid-lq]
+        assign_scores_to:
+          - name: Mine
+";
+        let imported = engine.import_recyclarr_yaml(yaml, false).await.unwrap();
+        let id_of = |name: &str| {
+            let mut found = imported.imported_configs.iter();
+            found.find(|c| c.name.contains(name)).unwrap().id.clone()
+        };
+        let (guide, other) = (id_of("guide"), id_of("other"));
+
+        for version in [1, 2] {
+            guide_version.store(version, AtomicOrdering::SeqCst);
+            let sync =
+                |dry_run: bool| engine.sync_policy_config(&guide, Some(dry_run), false, None);
+            let preview = sync(true).await.unwrap();
+            assert_eq!(preview.diff.quality_profiles.len(), 1, "version {version}");
+            sync(false).await.unwrap();
+            let profiles = list_canonical_quality_profiles(&db, Some(MediaKind::Movie))
+                .await
+                .unwrap();
+            let profile = profiles
+                .iter()
+                .find(|p| p.trash_id.as_deref() == Some("guide-hd"))
+                .unwrap();
+            assert_eq!(profile.name, "HD Guide");
+            assert_eq!(profile.profile.min_format_score, 10 * version as i32);
+            let format = find_custom_format_by_trash_id(&db, MediaKind::Movie, "tid-atmos")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(profile.profile.format_scores.get(&format.id), Some(&500));
+            assert!(sync(true).await.unwrap().diff.quality_profiles.is_empty());
+        }
+
+        // The other config cleans up old formats, but this one is still in use.
+        let preview = engine
+            .sync_policy_config(&other, Some(true), false, None)
+            .await
+            .unwrap();
+        assert!(preview.diff.pruned_custom_formats.is_empty());
     }
 
     #[tokio::test]

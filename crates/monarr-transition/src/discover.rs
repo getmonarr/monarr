@@ -1114,22 +1114,34 @@ fn load_sibling_dotenv(compose_path: &Path) -> HashMap<String, String> {
 fn substitute_env(input: &str, env_map: &HashMap<String, String>) -> String {
     static ENV_RE: OnceLock<Regex> = OnceLock::new();
     let re = ENV_RE.get_or_init(|| {
-        Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}").expect("valid regex")
+        // `$$` is a literal `$`; the others are `${VAR}`, `${VAR:-default}`, `${VAR-default}`,
+        // `${VAR:?message}` and `$VAR`.
+        Regex::new(
+            r"\$\$|\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-?+])([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+        )
+        .expect("valid regex")
     });
     re.replace_all(input, |caps: &regex::Captures<'_>| {
-        let key = &caps[1];
-        if let Some(v) = env_map.get(key) {
-            return v.clone();
-        }
+        let Some(key) = caps.get(1).or_else(|| caps.get(4)) else {
+            return "$".to_string();
+        };
+        let key = key.as_str();
         // Never leak daemon process secrets (MONARR_VAULT_KEY, MONARR_AUTH_TOKEN, etc.)
-        if matches!(key, "PUID" | "PGID" | "TZ") {
-            if let Ok(v) = std::env::var(key) {
-                return v;
-            }
+        let value = env_map.get(key).cloned().or_else(|| {
+            matches!(key, "PUID" | "PGID" | "TZ")
+                .then(|| std::env::var(key).ok())
+                .flatten()
+        });
+        let operator = caps.get(2).map_or("", |m| m.as_str());
+        let word = caps.get(3).map_or("", |m| m.as_str());
+        // With a colon an empty variable counts as unset.
+        let value = value.filter(|v| !(v.is_empty() && operator.starts_with(':')));
+        match (value, operator.trim_start_matches(':')) {
+            (Some(_), "+") => word.to_string(),
+            (Some(value), _) => value,
+            (None, "-") => word.to_string(),
+            (None, _) => String::new(),
         }
-        caps.get(2)
-            .map(|m| m.as_str().to_string())
-            .unwrap_or_default()
     })
     .to_string()
 }
@@ -1332,7 +1344,14 @@ fn parse_compose_file_with_env(
             app.metadata
                 .insert("docker_network_mode".into(), Value::String(nm.clone()));
         }
-        let (host_port, container_port) = svc.ports.first().copied().unwrap_or((None, None));
+        // The web port need not be listed first: torrent clients publish their peer port too.
+        let (host_port, container_port) = svc
+            .ports
+            .iter()
+            .find(|(_, container)| *container == Some(kind.default_port()))
+            .or_else(|| svc.ports.first())
+            .copied()
+            .unwrap_or((None, None));
         let priv_port = container_port.or_else(|| {
             let dp = kind.default_port();
             (dp > 0).then_some(dp)
@@ -1395,13 +1414,16 @@ fn parse_compose_file_with_env(
 fn strip_yaml_comment(line: &str) -> &str {
     let mut in_single = false;
     let mut in_double = false;
+    let mut after_space = true;
     for (idx, ch) in line.char_indices() {
         match ch {
             '\'' if !in_double => in_single = !in_single,
             '"' if !in_single => in_double = !in_double,
-            '#' if !in_single && !in_double => return &line[..idx],
+            // Without a space before it, `#` belongs to the value.
+            '#' if after_space && !in_single && !in_double => return &line[..idx],
             _ => {}
         }
+        after_space = ch.is_whitespace();
     }
     line
 }
@@ -1467,8 +1489,8 @@ fn parse_unraid_with_inventory(
 ) -> Option<DiscoveredApp> {
     let raw =
         crate::harvesters::read_file_bounded_no_symlink(path, MAX_DISCOVERY_CONFIG_BYTES).ok()?;
-    let name = extract_xml_tag(&raw, "Name").unwrap_or_default();
-    let repo = extract_xml_tag(&raw, "Repository").unwrap_or_default();
+    let name = crate::harvesters::extract_xml_tag(&raw, "Name").unwrap_or_default();
+    let repo = crate::harvesters::extract_xml_tag(&raw, "Repository").unwrap_or_default();
     if let Some(source) = crate::client_inventory::deployment(
         &repo,
         path.as_os_str().as_encoded_bytes(),
@@ -1498,141 +1520,86 @@ fn parse_unraid_with_inventory(
     };
 
     // Parse <Config ... Type="Path|Port" Target="..." Default="...">value</Config>
+    use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(&raw);
-    reader.config_mut().trim_text(true);
-    let mut buf = Vec::new();
-    let mut active_type = String::new();
-    let mut active_target = String::new();
-    let mut active_mode = String::new();
-    let mut active_default = String::new();
-    let mut in_config = false;
-    let mut saw_text = false;
-    let apply_config = |app: &mut DiscoveredApp,
-                        active_type: &str,
-                        active_target: &str,
-                        active_mode: &str,
-                        val: &str| {
-        if active_type.eq_ignore_ascii_case("Port") && app.port.is_none() {
-            if let Ok(p) = val.parse::<u16>() {
-                app.port = Some(p);
-                app.url = Some(format!("http://127.0.0.1:{p}"));
-            }
-        } else if active_type.eq_ignore_ascii_case("Path")
-            && !val.is_empty()
-            && !active_target.is_empty()
-        {
-            let host_path = PathBuf::from(val);
-            let container_path = PathBuf::from(active_target);
-            if app.config_dir.is_none() && active_target.eq_ignore_ascii_case("/config") {
-                app.config_dir = Some(host_path.clone());
-            }
-            app.mounts.push(MountMapping {
-                host_path,
-                container_path,
-                read_only: active_mode.eq_ignore_ascii_case("ro"),
-            });
-        }
-    };
-
+    // The open <Config> and its text so far.
+    let mut active: Option<(UnraidConfig, String)> = None;
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(quick_xml::events::Event::Empty(e)) if e.name().as_ref() == b"Config" => {
-                let mut typ = String::new();
-                let mut target = String::new();
-                let mut mode = String::new();
-                let mut default = String::new();
-                for attr in e.attributes().flatten() {
-                    let k = String::from_utf8_lossy(attr.key.as_ref()).to_string();
-                    let v = String::from_utf8_lossy(&attr.value).to_string();
-                    match k.as_str() {
-                        "Type" => typ = v,
-                        "Target" => target = v,
-                        "Mode" => mode = v,
-                        "Default" => default = v,
-                        _ => {}
-                    }
-                }
-                let val = default.trim();
-                if !val.is_empty() {
-                    apply_config(&mut app, &typ, &target, &mode, val);
+        match reader.read_event() {
+            Ok(Event::Empty(e)) if e.name().as_ref() == b"Config" => {
+                UnraidConfig::from_tag(&e).apply(&mut app, "");
+            }
+            Ok(Event::Start(e)) if e.name().as_ref() == b"Config" => {
+                active = Some((UnraidConfig::from_tag(&e), String::new()));
+            }
+            Ok(Event::End(e)) if e.name().as_ref() == b"Config" => {
+                if let Some((config, text)) = active.take() {
+                    config.apply(&mut app, &text);
                 }
             }
-            Ok(quick_xml::events::Event::Start(e)) if e.name().as_ref() == b"Config" => {
-                in_config = true;
-                saw_text = false;
-                active_type.clear();
-                active_target.clear();
-                active_mode.clear();
-                active_default.clear();
-                for attr in e.attributes().flatten() {
-                    let k = String::from_utf8_lossy(attr.key.as_ref()).to_string();
-                    let v = String::from_utf8_lossy(&attr.value).to_string();
-                    match k.as_str() {
-                        "Type" => active_type = v,
-                        "Target" => active_target = v,
-                        "Mode" => active_mode = v,
-                        "Default" => active_default = v,
-                        _ => {}
-                    }
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(event) => {
+                if let Some((_, text)) = &mut active {
+                    text.push_str(&crate::harvesters::xml_text(&event).unwrap_or_default());
                 }
             }
-            Ok(quick_xml::events::Event::Text(t)) if in_config => {
-                saw_text = true;
-                let text = t
-                    .decode()
-                    .map(|s| s.into_owned())
-                    .unwrap_or_else(|_| String::from_utf8_lossy(t.as_ref()).into_owned());
-                let val = if text.trim().is_empty() {
-                    active_default.trim().to_string()
-                } else {
-                    text.trim().to_string()
-                };
-                apply_config(&mut app, &active_type, &active_target, &active_mode, &val);
-            }
-            Ok(quick_xml::events::Event::End(e)) if e.name().as_ref() == b"Config" => {
-                if in_config && !saw_text {
-                    let val = active_default.trim();
-                    if !val.is_empty() {
-                        apply_config(&mut app, &active_type, &active_target, &active_mode, val);
-                    }
-                }
-                in_config = false;
-            }
-            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-            _ => {}
         }
-        buf.clear();
     }
 
     Some(app)
 }
 
-fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
-    let mut reader = quick_xml::Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-    let mut buf = Vec::new();
-    let mut inside = false;
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(quick_xml::events::Event::Start(e)) if e.name().as_ref() == tag.as_bytes() => {
-                inside = true;
+/// One `<Config>` of an Unraid template.
+#[derive(Default)]
+struct UnraidConfig {
+    kind: String,
+    target: String,
+    mode: String,
+    default: String,
+}
+
+impl UnraidConfig {
+    fn from_tag(tag: &quick_xml::events::BytesStart<'_>) -> Self {
+        let mut config = Self::default();
+        for attr in tag.attributes().flatten() {
+            let value = crate::harvesters::xml_attr(&attr);
+            match attr.key.as_ref() {
+                b"Type" => config.kind = value,
+                b"Target" => config.target = value,
+                b"Mode" => config.mode = value,
+                b"Default" => config.default = value,
+                _ => {}
             }
-            Ok(quick_xml::events::Event::Text(t)) if inside => {
-                return Some(
-                    t.decode()
-                        .map(|s| s.into_owned())
-                        .unwrap_or_else(|_| String::from_utf8_lossy(t.as_ref()).into_owned()),
-                );
-            }
-            Ok(quick_xml::events::Event::End(e)) if e.name().as_ref() == tag.as_bytes() => {
-                inside = false;
-            }
-            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-            _ => {}
         }
-        buf.clear();
+        config
     }
-    None
+
+    /// Take over the port or path. The default counts when the template sets no value.
+    fn apply(&self, app: &mut DiscoveredApp, value: &str) {
+        let value = match value.trim() {
+            "" => self.default.trim(),
+            set => set,
+        };
+        if value.is_empty() {
+            return;
+        }
+        if self.kind.eq_ignore_ascii_case("Port") && app.port.is_none() {
+            if let Ok(p) = value.parse::<u16>() {
+                app.port = Some(p);
+                app.url = Some(format!("http://127.0.0.1:{p}"));
+            }
+        } else if self.kind.eq_ignore_ascii_case("Path") && !self.target.is_empty() {
+            let host_path = PathBuf::from(value);
+            if app.config_dir.is_none() && self.target.eq_ignore_ascii_case("/config") {
+                app.config_dir = Some(host_path.clone());
+            }
+            app.mounts.push(MountMapping {
+                host_path,
+                container_path: PathBuf::from(&self.target),
+                read_only: self.mode.eq_ignore_ascii_case("ro"),
+            });
+        }
+    }
 }
 
 // ---- Native Filesystem Config Discovery ----
@@ -1648,10 +1615,11 @@ fn derive_fs_instance_hint(
         if let Ok(raw) =
             crate::harvesters::read_file_bounded_no_symlink(config_file, MAX_DISCOVERY_CONFIG_BYTES)
         {
-            xml_name = extract_xml_tag(&raw, "InstanceName")
+            xml_name = crate::harvesters::extract_xml_tag(&raw, "InstanceName")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            xml_port = extract_xml_tag(&raw, "Port").and_then(|s| s.trim().parse::<u16>().ok());
+            xml_port = crate::harvesters::extract_xml_tag(&raw, "Port")
+                .and_then(|s| s.trim().parse::<u16>().ok());
         }
     }
 
@@ -1816,12 +1784,12 @@ fn detect_servarr_dir(config_xml: &Path, dir: &Path) -> Option<(UpstreamAppKind,
     if let Ok(raw) =
         crate::harvesters::read_file_bounded_no_symlink(config_xml, MAX_DISCOVERY_CONFIG_BYTES)
     {
-        if let Some(inst) = extract_xml_tag(&raw, "InstanceName") {
+        if let Some(inst) = crate::harvesters::extract_xml_tag(&raw, "InstanceName") {
             if let Some(kind) = infer_app_kind(&inst) {
                 return Some((kind, dir.to_path_buf()));
             }
         }
-        if let Some(port_s) = extract_xml_tag(&raw, "Port") {
+        if let Some(port_s) = crate::harvesters::extract_xml_tag(&raw, "Port") {
             if let Ok(port) = port_s.trim().parse::<u16>() {
                 for kind in [
                     UpstreamAppKind::Sonarr,
@@ -2311,6 +2279,36 @@ mod tests {
     }
 
     #[test]
+    fn compose_variables_ports_and_comments_are_read_as_compose_does() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(".env"), "DOCKERDIR=/srv/docker\nEMPTY=\n").unwrap();
+        let compose = root.path().join("compose.yml");
+        std::fs::write(
+            &compose,
+            r#"services:
+  qbittorrent:
+    image: ghcr.io/hotio/qbittorrent
+    ports:
+      - "6881:6881"
+      - "18080:8080" # web
+    volumes:
+      - $DOCKERDIR/qbit:/config
+      - ${EMPTY:-/mnt/disk#1}:/data
+      - ${EMPTY-/unused}/srv/$$cash:/cash
+"#,
+        )
+        .unwrap();
+        let app = parse_compose_file(&compose).unwrap().remove(0);
+        assert_eq!(app.port, Some(18080));
+        assert_eq!(app.config_dir, Some(PathBuf::from("/srv/docker/qbit")));
+        let hosts: Vec<_> = app.mounts.iter().map(|m| m.host_path.clone()).collect();
+        assert_eq!(
+            hosts,
+            ["/srv/docker/qbit", "/mnt/disk#1", "/srv/$cash"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
     fn container_docker_bridge_and_proc_route_parsing() {
         assert_eq!(
             parse_proc_net_route_gateway(
@@ -2721,7 +2719,8 @@ mod tests {
             &xml_path,
             "<Container><Name>Prowlarr</Name><Repository>lscr.io/linuxserver/prowlarr</Repository>\
              <Config Type=\"Port\" Target=\"9696\" Default=\"9696\" />\
-             <Config Type=\"Path\" Target=\"/config\" Default=\"/mnt/user/appdata/prowlarr\"></Config></Container>",
+             <Config Type=\"Path\" Target=\"/config\" Default=\"/mnt/user/appdata/prowlarr\"></Config>\
+             <Config Type=\"Path\" Target=\"/tv &amp; film\" Mode=\"ro\">/mnt/user/TV &amp; Bob&#39;s</Config></Container>",
         )
         .unwrap();
         let unraid = parse_unraid_template(&xml_path).expect("unraid parsed");
@@ -2730,5 +2729,10 @@ mod tests {
             unraid.config_dir,
             Some(PathBuf::from("/mnt/user/appdata/prowlarr"))
         );
+        let media = &unraid.mounts[1..];
+        assert_eq!(media.len(), 1);
+        assert_eq!(media[0].host_path, Path::new("/mnt/user/TV & Bob's"));
+        assert_eq!(media[0].container_path, Path::new("/tv & film"));
+        assert!(media[0].read_only);
     }
 }

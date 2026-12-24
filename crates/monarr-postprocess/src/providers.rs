@@ -3146,18 +3146,23 @@ impl OpenSubtitlesV1Provider {
                     .get("moviehash_match")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let imdb_match = feature
-                    .get("imdb_id")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|id| {
-                        q.imdb_id
-                            .as_deref()
-                            .is_some_and(|qi| opensubtitles::imdb_number(qi) == Some(id))
-                    });
-                let tmdb_match = feature
-                    .get("tmdb_id")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|id| q.tmdb_id == Some(id));
+                // For an episode `imdb_id` and `tmdb_id` are its own; the show's are `parent_*`.
+                let has_id = |keys: [&str; 2], wanted: Option<u64>| {
+                    let keys = if q.media_kind == MediaKind::Tv {
+                        &keys[..]
+                    } else {
+                        &keys[..1]
+                    };
+                    wanted.is_some()
+                        && keys
+                            .iter()
+                            .any(|k| feature.get(*k).and_then(Value::as_u64) == wanted)
+                };
+                let imdb_match = has_id(
+                    ["imdb_id", "parent_imdb_id"],
+                    q.imdb_id.as_deref().and_then(opensubtitles::imdb_number),
+                );
+                let tmdb_match = has_id(["tmdb_id", "parent_tmdb_id"], q.tmdb_id);
 
                 candidates.push(SubtitleCandidate {
                     provider: "opensubtitles".to_string(),
@@ -4222,7 +4227,8 @@ impl SubtitleProvider for GestdownProvider {
                 uploader: Some("Addic7ed".to_string()),
                 download_count: dl_count,
                 moviehash_match: false,
-                imdb_match: false,
+                // The show itself was looked up by its TVDB ID. `version` holds no title to compare.
+                imdb_match: true,
                 tmdb_match: false,
                 season: Some(season),
                 episode: Some(episode),
@@ -5246,6 +5252,14 @@ mod tests {
                                     "files": [{ "file_id": 77, "file_name": "Show.S01E01.srt" }]
                                 }
                             },
+                            {
+                                "attributes": {
+                                    "language": "en",
+                                    "release": "NTb",
+                                    "files": [{ "file_id": 81 }],
+                                    "feature_details": { "imdb_id": 959621, "parent_imdb_id": 903747 }
+                                }
+                            },
                             { "attributes": { "files": [{ "file_id": 78 }] } },
                             { "attributes": { "language": "und", "files": [{ "file_id": 79 }] } },
                             { "attributes": { "language": "fr", "files": [{ "file_id": 80 }] } }]
@@ -5322,7 +5336,9 @@ mod tests {
         );
         let start = std::time::Instant::now();
         let res = prov.search(&q).await.unwrap();
-        assert_eq!(res.candidates.len(), 1);
+        assert_eq!(res.candidates.len(), 2);
+        assert!(!res.candidates[0].imdb_match);
+        assert!(res.candidates[1].imdb_match, "matched by the show's ID");
         assert!(res.candidates[0].moviehash_match);
 
         let dl_err = prov
@@ -5559,7 +5575,7 @@ mod tests {
                 } else if req.contains("/subtitles/get/show-uuid-1/2/1/eng") {
                     (
                         "application/json",
-                        r#"{"matchingSubtitles":[{"subtitleId":"sub-99","language":"en","version":"Severance.S02E01.WEB-DL-GRP","hearingImpaired":false,"downloadUri":"/subtitles/download/sub-99","downloadCount":42}]}"#.to_string(),
+                        r#"{"matchingSubtitles":[{"subtitleId":"sub-99","language":"en","version":"NTb","hearingImpaired":false,"downloadUri":"/subtitles/download/sub-99","downloadCount":42}]}"#.to_string(),
                     )
                 } else if req.contains("/subtitles/download/sub-99") {
                     (
@@ -5607,6 +5623,9 @@ mod tests {
         assert_eq!(out.candidates.len(), 1);
         assert_eq!(out.candidates[0].provider, "gestdown");
         assert_eq!(out.candidates[0].provider_sub_id, "sub-99");
+        // The version names only the release group, so the show must count as matched by ID.
+        let score = score_candidate(&q, &out.candidates[0], None);
+        assert!(score.score_pct >= 70, "{score:?}");
         let dl = gest
             .download(&out.candidates[0], Some(2), Some(1))
             .await

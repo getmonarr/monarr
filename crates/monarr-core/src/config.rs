@@ -233,6 +233,121 @@ pub fn normalize_config_patch_module_aliases(patch: &serde_json::Value) -> serde
     out
 }
 
+/// Keys accepted so older files and patches still load, but read by nothing.
+const UNUSED_CONFIG_KEYS: &[&str] = &[
+    "arr.collections.max_overlay_height",
+    "arr.collections.max_overlay_width",
+    "arr.collections.overlay_canvas_preset",
+    "arr.collections.overlay_jpeg_quality",
+    "arr.subtitles.plex_refresh_on_download",
+    "crossseed.skip_hash_check_on_verified",
+    "indexers.rss_interval_secs",
+    "media.mediainfo_probe_concurrency",
+    "storage.delete_policy",
+    "storage.preserve_hardlinks_default",
+];
+
+/// Fields and sections captured when the daemon starts. A live patch saves them,
+/// but the running engines keep the old value until a restart.
+const RESTART_CONFIG_KEYS: &[&str] = &[
+    "arr.feeds.oauth",
+    "arr.feeds.poll_interval_secs",
+    "arr.feeds.rss_poll_interval_secs",
+    "arr.feeds.subscription_sync_interval_secs",
+    "arr.live_tv",
+    "arr.policy_sync.sync_interval_secs",
+    "arr.postprocess",
+    "arr.subtitles.alass_bin",
+    "arr.subtitles.allow_ffsubsync",
+    "arr.subtitles.sync_max_offset_secs",
+    "arr.subtitles.sync_mode",
+    "arr.subtitles.sync_timeout_secs",
+    "arr_sync",
+    "clients.sync_interval_secs",
+    "general.data_dir",
+    "general.db_path",
+    "general.log_json",
+    "general.log_level",
+    "guardian.check_interval_secs",
+    "horizon.curator.auto_curate_interval_secs",
+    "horizon.sync_interval_secs",
+    "indexers",
+    "mcp.enable_stdio",
+    "media.archive_watch_dir",
+    "media.artwork_cache_max_mb",
+    "media.discovery_roots",
+    "media.ffprobe_bin",
+    "media.torrent_archive_root",
+    "mediaserver.ffmpeg_bin",
+    "plex.artwork_cache_max_mb",
+    "racer.filters",
+    "racer.irc_networks",
+    "storage",
+    "web.auth_ban_secs",
+    "web.auth_max_failures",
+    "web.bind_addr",
+    "web.enable_ui",
+];
+
+/// Live fields inside a section listed in `RESTART_CONFIG_KEYS`.
+const LIVE_CONFIG_KEYS: &[&str] = &[
+    "arr.live_tv.plex_dvr_reload_on_epg_sync",
+    "arr.live_tv.vod_auto_plex_scan",
+    "arr.postprocess.job_retention_days",
+    "storage.import_mode",
+];
+
+/// True when nothing reads the dotted config `path`.
+pub fn config_key_is_unused(path: &str) -> bool {
+    UNUSED_CONFIG_KEYS.contains(&path)
+}
+
+/// True when a change to the dotted config `path` only takes effect after a restart.
+pub fn config_key_needs_restart(path: &str) -> bool {
+    !config_key_is_unused(path)
+        && !LIVE_CONFIG_KEYS.contains(&path)
+        && RESTART_CONFIG_KEYS.iter().any(|key| {
+            path.strip_prefix(key)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        })
+}
+
+/// Dotted paths that `patch` changed but the running daemon will not apply until it
+/// restarts. `before` and `after` are redacted views, so a replaced list that carries
+/// secrets counts as changed: the new secret itself is not visible here.
+pub fn config_patch_restart_paths(
+    patch: &serde_json::Value,
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+) -> Vec<String> {
+    fn walk(
+        path: &str,
+        patch: &serde_json::Value,
+        before: &serde_json::Value,
+        after: &serde_json::Value,
+        out: &mut Vec<String>,
+    ) {
+        if let Some(fields) = patch.as_object() {
+            for (name, value) in fields {
+                let child = if path.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{path}.{name}")
+                };
+                walk(&child, value, &before[name], &after[name], out);
+            }
+        } else if config_key_needs_restart(path)
+            && (before != after || (patch != before && after.to_string().contains("[REDACTED]")))
+        {
+            out.push(path.to_owned());
+        }
+    }
+    let mut out = Vec::new();
+    walk("", patch, before, after, &mut out);
+    out.sort_unstable();
+    out
+}
+
 const KNOWN_MODULES_CONFIG_KEYS: &[&str] = &[
     "indexers",
     "bt_external",
@@ -1225,8 +1340,12 @@ pub struct StorageConfig {
     pub download_roots: Vec<PathBuf>,
     pub media_roots: Vec<PathBuf>,
     pub staging_dir: PathBuf,
+    /// How imports place files. A live change applies to the next import.
     pub import_mode: ImportMode,
+    /// Not used: accepted so older files load. Each removal states its own policy and
+    /// scheduled cleanup uses `guardian.default_delete_policy`.
     pub delete_policy: DeletePolicy,
+    /// Not used: accepted so older files load. `import_mode` decides whether imports hardlink.
     pub preserve_hardlinks_default: bool,
 }
 
@@ -1571,6 +1690,7 @@ pub struct IndexerConfig {
     pub priority: i32,
     #[serde(default)]
     pub categories: Vec<u32>,
+    /// Not used: accepted so older files load. RSS polling follows `media.rss_sync_interval_secs`.
     #[serde(default)]
     pub rss_interval_secs: Option<u64>,
     /// Optional hard hourly query cap (e.g., 150 for BTN).
@@ -1837,7 +1957,7 @@ pub struct MediaConfig {
     /// Path or binary name for `ffprobe` used by the shared MediaInfo probe cache.
     #[serde(default = "default_ffprobe_bin")]
     pub ffprobe_bin: String,
-    /// Concurrent `ffprobe` child processes permitted (clamped `1..=4`).
+    /// Not used: accepted so older files load. The shared admission controller limits probes.
     #[serde(default = "default_mediainfo_probe_concurrency")]
     pub mediainfo_probe_concurrency: usize,
     /// Number of TV shows refreshed per incremental metadata cycle (clamped `5..=100`).
@@ -2074,6 +2194,7 @@ pub struct CrossSeedConfig {
     pub allow_partial_match: bool,
     pub verify_pieces_before_inject: bool,
     pub inject_paused: bool,
+    /// Not used: accepted so older files load. Injected cross-seeds are always rechecked.
     pub skip_hash_check_on_verified: bool,
     pub link_dir: PathBuf,
     pub category: String,
@@ -2870,6 +2991,7 @@ pub struct SubtitlesModuleConfig {
     pub allow_ffsubsync: bool,
     pub sync_timeout_secs: u64,
     pub sync_max_offset_secs: i64,
+    /// Not used: accepted so older files load. A subtitle download does not refresh Plex.
     pub plex_refresh_on_download: bool,
 }
 
@@ -2934,10 +3056,14 @@ pub struct CollectionsModuleConfig {
     pub dry_run: bool,
     pub schedule_cron: String,
     pub debounce_import_secs: u64,
+    /// Not used: accepted so older files load. Overlay styles set the canvas and quality.
     pub max_overlay_width: u32,
+    /// Not used, see `max_overlay_width`.
     pub max_overlay_height: u32,
+    /// Not used, see `max_overlay_width`.
     pub overlay_jpeg_quality: u8,
     pub originals_max_mb: u64,
+    /// Not used, see `max_overlay_width`.
     pub overlay_canvas_preset: String,
     pub sync_on_plex_library_sync: bool,
 }
@@ -3759,6 +3885,60 @@ mod tests {
                 .expose_secret(),
             "usenet-secret-pw"
         );
+    }
+
+    #[test]
+    fn patch_reports_only_changed_settings_that_wait_for_a_restart() {
+        let mut cfg = MonarrConfig::default();
+        let before = cfg.to_redacted_json().unwrap();
+        let patch = serde_json::json!({
+            "general": {"log_level": "debug", "instance_name": "live"},
+            "storage": {"import_mode": "copy", "staging_dir": "/new/staging", "delete_policy": "force_delete"},
+            "arr": {
+                "live_tv": {"max_active_channels": 9, "vod_auto_plex_scan": false, "xc_enabled": true},
+                "notifications": {"dry_run": false}
+            },
+            "indexers": [{"id": "a", "name": "a", "kind": "torznab", "url": "http://127.0.0.1:9"}]
+        });
+        cfg.apply_json_patch(&patch).unwrap();
+        let after = cfg.to_redacted_json().unwrap();
+        assert_eq!(
+            config_patch_restart_paths(&patch, &before, &after),
+            [
+                "arr.live_tv.max_active_channels",
+                "general.log_level",
+                "indexers",
+                "storage.staging_dir",
+            ]
+        );
+        // The same patch again changes nothing, so nothing waits for a restart.
+        assert!(config_patch_restart_paths(&patch, &after, &after).is_empty());
+    }
+
+    #[test]
+    fn restart_unused_and_live_config_keys_all_exist() {
+        let mut cfg = MonarrConfig::default();
+        cfg.apply_json_patch(&serde_json::json!({
+            "indexers": [{"id": "a", "name": "a", "kind": "torznab", "url": "http://127.0.0.1:9"}]
+        }))
+        .unwrap();
+        let json = cfg.to_redacted_json().unwrap();
+        for key in UNUSED_CONFIG_KEYS
+            .iter()
+            .chain(RESTART_CONFIG_KEYS)
+            .chain(LIVE_CONFIG_KEYS)
+        {
+            let mut node = &json;
+            for part in key.split('.') {
+                node = if node.is_array() { &node[0] } else { node };
+                node = node
+                    .get(part)
+                    .unwrap_or_else(|| panic!("{key} is not a config key"));
+            }
+        }
+        for key in LIVE_CONFIG_KEYS.iter().chain(UNUSED_CONFIG_KEYS) {
+            assert!(!config_key_needs_restart(key), "{key}");
+        }
     }
 
     #[test]

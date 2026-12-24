@@ -24,10 +24,13 @@ enum SortKey {
 
 impl SortKey {
     fn parse(raw: &str) -> Result<Self, Response> {
+        // Lidarr's own page and most tools send the names with their table.
         match raw {
-            "releaseDate" => Ok(Self::ReleaseDate),
-            "title" => Ok(Self::Title),
-            "artistName" => Ok(Self::ArtistName),
+            "releaseDate" | "albums.releaseDate" => Ok(Self::ReleaseDate),
+            "title" | "albums.title" => Ok(Self::Title),
+            "artistName" | "artistMetadata.sortName" | "artistMetadata.name" => {
+                Ok(Self::ArtistName)
+            }
             _ => Err(json_err(
                 StatusCode::BAD_REQUEST,
                 "unsupported sortKey: expected releaseDate, title, or artistName",
@@ -421,6 +424,15 @@ mod tests {
                 include_artist: false,
             }
         );
+
+        for (sent, key) in [
+            ("albums.releaseDate", SortKey::ReleaseDate),
+            ("albums.title", SortKey::Title),
+            ("artistMetadata.sortName", SortKey::ArtistName),
+        ] {
+            let query = parse_missing_query(&format!("sortKey={sent}")).unwrap();
+            assert_eq!(query.sort_key, key);
+        }
 
         let custom = parse_missing_query(
             "page=2&pageSize=1000&sortKey=artistName&sortDirection=ascending&includeArtist=true&monitored=true",

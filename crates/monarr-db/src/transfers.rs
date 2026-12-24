@@ -264,7 +264,7 @@ impl Database {
             let now = Utc::now();
             let now_str = now.to_rfc3339();
             let cutoff_str =
-                (now - chrono::Duration::days(i64::from(retention_days.max(1)))).to_rfc3339();
+                monarr_core::utc_days_ago(now, u64::from(retention_days.max(1))).to_rfc3339();
             let tx = conn
                 .unchecked_transaction()
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -4120,6 +4120,11 @@ fn commit_blocklist_decision_tx(
         ih.to_string()
     };
 
+    // A Usenet job never has a torrent attempt; its job row names the owning instance.
+    let usenet_instance = scope_instance_id.filter(|_| {
+        attempt_row.is_none() && scope_attempt_id.is_none() && scope_driver == Some("usenet")
+    });
+
     // Load affected catalog transfer_bindings scoped strictly to the resolved owner/attempt.
     let binding_rows: Vec<(
         String,
@@ -4152,15 +4157,18 @@ fn commit_blocklist_decision_tx(
                 r.get(8)?,
             ))
         })?
-    } else if !resolved_ih.is_empty() && !attempt_explicit_scope {
+    } else if !resolved_ih.is_empty() && (!attempt_explicit_scope || usenet_instance.is_some()) {
         let mut stmt = tx
             .prepare_cached(
                 "SELECT id, catalog_item_id, node_ids_json, release_title, indexer_id, grab_score, blocklisted, hnr_protected, state
                  FROM transfer_bindings
-                 WHERE lower(info_hash) = ?1",
+                 WHERE lower(info_hash) = ?1
+                   AND (?2 IS NULL OR (attempt_id = '' AND EXISTS(
+                        SELECT 1 FROM usenet_jobs u
+                        WHERE lower(u.info_hash) = ?1 AND u.instance_id = ?2 COLLATE NOCASE)))",
             )
             .map_err(err)?;
-        collect_rows(&mut stmt, params![&resolved_ih], |r| {
+        collect_rows(&mut stmt, params![&resolved_ih, usenet_instance], |r| {
             Ok((
                 r.get(0)?,
                 r.get(1)?,
@@ -4822,6 +4830,79 @@ mod w06_tests {
         assert_eq!(unique_after.len(), 1);
         assert_eq!(unique_after[0].id, "b-mir");
         assert!(!unique_after[0].blocklisted);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn usenet_blocklist_reaches_its_attemptless_binding() -> Result<()> {
+        let db = Database::open_in_memory()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO catalog_items(id,kind,title,root_path,created_at,updated_at)
+                 VALUES('movie-nzb','movie','Example','/movies','now','now');",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await?;
+        let now = Utc::now();
+        let hash = "ab".repeat(20);
+        db.bind_usenet_intent(
+            "usenet",
+            &TransferBinding {
+                id: "nzb-binding".into(),
+                info_hash: hash.clone(),
+                catalog_item_id: "movie-nzb".into(),
+                node_ids: Vec::new(),
+                indexer_id: Some("nzb-provider".into()),
+                release_title: "Example.2026.1080p".into(),
+                grab_score: Some(1),
+                grab_cf_score: 0,
+                grab_explanation: serde_json::json!({}),
+                state: TransferBindingState::Snatched,
+                hnr_protected: false,
+                blocklisted: false,
+                blocklist_reason: None,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await?;
+        let blocklist = |instance: &'static str| {
+            db.commit_blocklist_decision(
+                &hash,
+                "bad mux",
+                Some(TransferBackendKind::Usenet),
+                Some(instance),
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+        };
+
+        // Another instance does not own the job, so its binding is untouched.
+        assert_eq!(blocklist("other-sab").await?.1, 0);
+        assert!(!db.find_transfer_bindings_by_hash(&hash).await?[0].blocklisted);
+
+        let (_, affected, newly_blocked, item, _, _) = blocklist("usenet").await?;
+        assert_eq!(affected, 1);
+        assert!(newly_blocked);
+        assert_eq!(item.as_deref(), Some("movie-nzb"));
+        let binding = &db.find_transfer_bindings_by_hash(&hash).await?[0];
+        assert!(binding.blocklisted);
+        assert_eq!(binding.state, TransferBindingState::Blocklisted);
+        let pending: i64 = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT count(*) FROM transfer_recovery", [], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await?;
+        assert_eq!(
+            pending, 0,
+            "a blocklisted NZB must not stay queued for import"
+        );
         Ok(())
     }
 }

@@ -521,6 +521,16 @@ impl SonarrDomain {
         }
     }
 
+    /// The provider's local air date. An evening broadcast in the Americas falls on the
+    /// next day in UTC. Rows without the stored date fall back to the UTC one.
+    pub fn episode_air_date(node: &CatalogNode) -> Option<NaiveDate> {
+        node.domain_meta
+            .get("air_date")
+            .and_then(|v| v.as_str())
+            .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+            .or_else(|| node.air_or_release_at.map(|dt| dt.date_naive()))
+    }
+
     /// Build domain-accurate Sonarr search queries (Standard SxxExx / Season, Daily YYYY-MM-DD,
     /// Anime absolute/scene, plus SceneMapping search title overrides).
     pub fn build_sonarr_search_queries(
@@ -591,8 +601,7 @@ impl SonarrDomain {
             )
         });
         let daily_air_date = if meta.series_type == SeriesType::Daily {
-            node.and_then(|n| n.air_or_release_at)
-                .map(|dt| dt.date_naive())
+            node.and_then(Self::episode_air_date)
         } else {
             None
         };
@@ -635,8 +644,8 @@ impl SonarrDomain {
         for title in &search_titles {
             let text = match meta.series_type {
                 SeriesType::Daily => {
-                    if let Some(dt) = node.and_then(|n| n.air_or_release_at) {
-                        format!("{title} {}", dt.format("%Y-%m-%d"))
+                    if let Some(date) = daily_air_date {
+                        format!("{title} {date}")
                     } else if let (Some(s), Some(e)) = (season, episode) {
                         format!("{title} S{s:02}E{e:02}")
                     } else {
@@ -734,6 +743,23 @@ impl SonarrDomain {
             .join(" ")
     }
 
+    /// `Part.1` after an episode number is the story title only if the catalog says so.
+    fn is_titled_part(parsed: &ParsedEpisodeInfo, episode: &CatalogNode) -> bool {
+        let title = Self::episode_title_words(&episode.title);
+        let mut words = title.split(' ');
+        if !matches!(words.next(), Some("part" | "pt")) {
+            return false;
+        }
+        let number = match words.next() {
+            Some("1" | "one" | "i") => 1,
+            Some("2" | "two" | "ii") => 2,
+            Some("3" | "three" | "iii") => 3,
+            Some("4" | "four" | "iv") => 4,
+            _ => return false,
+        };
+        parsed.split_part_number() == Some(number)
+    }
+
     fn episode_titles_match(parsed: &ParsedEpisodeInfo, episodes: &[&CatalogNode]) -> bool {
         let Some(suffix) = parsed.multi_episode_suffix() else {
             return false;
@@ -796,7 +822,7 @@ impl SonarrDomain {
         if let Some(ref ad) = parsed.air_date {
             if let Ok(nd) = NaiveDate::parse_from_str(ad, "%Y-%m-%d") {
                 for n in &ep_nodes {
-                    if n.air_or_release_at.is_some_and(|dt| dt.date_naive() == nd) {
+                    if Self::episode_air_date(n) == Some(nd) {
                         matched.push(n.id.clone());
                     }
                 }
@@ -1112,6 +1138,10 @@ impl SonarrDomain {
                     runtimes.push(meta.runtime);
                 }
 
+                let allow_split_episode = matches!(target_ids.as_slice(), [id] if nodes
+                    .iter()
+                    .any(|n| n.id == *id && Self::is_titled_part(&parsed, n)));
+
                 let is_bl = cand
                     .info_hash
                     .as_ref()
@@ -1153,7 +1183,7 @@ impl SonarrDomain {
                         episode_runtimes_mins: runtimes,
                         episode_air_dates: air_dates,
                         allow_multi_season: true,
-                        allow_split_episode: false,
+                        allow_split_episode,
                         season_pack_only: false,
                         original_language: meta.original_language,
                     },
@@ -1281,8 +1311,8 @@ impl SonarrDomain {
             });
         let air_date = target_episodes
             .first()
-            .and_then(|n| n.air_or_release_at)
-            .map(|dt| dt.format("%Y-%m-%d").to_string())
+            .and_then(Self::episode_air_date)
+            .map(|date| date.to_string())
             .or(parsed.air_date.clone());
 
         let item_base_root = {
@@ -1894,6 +1924,132 @@ mod tests {
             );
             assert_eq!(row.target_node_ids, ["series:s05e21", "series:s05e22"]);
         }
+    }
+
+    #[test]
+    fn part_release_needs_the_same_part_as_the_catalog_title() {
+        let now = Utc::now();
+        let item = CatalogItem {
+            id: "series".into(),
+            kind: MediaKind::Tv,
+            title: "Series".into(),
+            year: Some(2021),
+            external_id: None,
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: PathBuf::from("/tv/Series"),
+            status: "wanted".into(),
+            metadata_json: serde_json::json!({"tvdb_id": 1, "runtime": 45}),
+            created_at: now,
+            updated_at: now,
+        };
+        let aired = Some(now - Duration::days(4));
+        let nodes = SonarrDomain::build_season_nodes(
+            &item.id,
+            1,
+            &[
+                (1, "Part One".into(), aired),
+                (2, "The Heist".into(), aired),
+                (3, "Part III".into(), aired),
+            ],
+            true,
+        );
+        let cases = [
+            ("Series.S01E01.Part.1.720p.WEB-DL-GRP", true),
+            ("Series.S01E01.Part.2.720p.WEB-DL-GRP", false),
+            ("Series.S01E01a.720p.WEB-DL-GRP", false),
+            ("Series.S01E02.Part.1.720p.WEB-DL-GRP", false),
+            ("Series.S01E03.Part.3.720p.WEB-DL-GRP", true),
+        ];
+        let rows = SonarrDomain::evaluate_sonarr_candidates(
+            &item,
+            &nodes,
+            None,
+            &cases.map(|(title, _)| btn_candidate(title, 1)),
+            &ArrQualityProfile::preset(&item.quality_profile, item.kind),
+            &[],
+            &DelayProfile::default(),
+            &[],
+            &[],
+            &[],
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            true,
+        );
+        for (title, approved) in cases {
+            let row = rows.iter().find(|r| r.candidate.title == title).unwrap();
+            assert_eq!(
+                row.decision.approved, approved,
+                "{title}: {:?}",
+                row.decision.rejections
+            );
+        }
+    }
+
+    #[test]
+    fn daily_episodes_use_the_local_air_date() {
+        let now = Utc::now();
+        // 23:00 on 13 March in New York is already 14 March in UTC.
+        let utc = "2025-03-14T03:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let item = CatalogItem {
+            id: "daily".into(),
+            kind: MediaKind::Tv,
+            title: "The Daily Show".into(),
+            year: Some(1996),
+            external_id: None,
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: PathBuf::from("/tv/The Daily Show"),
+            status: "wanted".into(),
+            metadata_json: serde_json::json!({ "series_type": "daily" }),
+            created_at: now,
+            updated_at: now,
+        };
+        let mut nodes = SonarrDomain::build_season_nodes(
+            &item.id,
+            30,
+            &[
+                (31, "First".into(), Some(utc)),
+                (32, "Second".into(), Some(utc + Duration::days(1))),
+            ],
+            true,
+        );
+        nodes.retain(|n| n.node_kind == CatalogNodeKind::Episode);
+        nodes[0].domain_meta["air_date"] = serde_json::json!("2025-03-13");
+        nodes[1].domain_meta["air_date"] = serde_json::json!("2025-03-14");
+
+        let local = NaiveDate::from_ymd_opt(2025, 3, 13).unwrap();
+        let queries = SonarrDomain::build_sonarr_search_queries(&item, nodes.first(), &[], &[]);
+        assert_eq!(queries[0].air_date, Some(local));
+        assert_eq!(
+            queries[0].text.as_deref(),
+            Some("The Daily Show 2025-03-13")
+        );
+
+        let title = "The.Daily.Show.2025.03.14.Guest.1080p.WEB.h264-GRP";
+        let parsed = parse_episode_title(title);
+        assert_eq!(
+            SonarrDomain::resolve_file_to_episodes(&parsed, &nodes, &[], false),
+            [nodes[1].id.clone()]
+        );
+        let path = SonarrDomain::plan_sonarr_import_path(
+            &item,
+            &nodes[..1],
+            Path::new("/downloads/file.mkv"),
+            &SonarrNamingConfig::default(),
+            title,
+            &[],
+        );
+        assert!(path.to_string_lossy().contains("2025-03-13"), "{path:?}");
+
+        // A row from before the date was stored still uses its UTC date.
+        nodes[0].domain_meta = serde_json::json!({});
+        assert_eq!(
+            SonarrDomain::episode_air_date(&nodes[0]),
+            Some(utc.date_naive())
+        );
     }
 
     #[test]

@@ -933,12 +933,17 @@ pub(crate) async fn api_transfer_add(
         None => None,
     };
     let share_limit_action = match clean_opt(body.share_limit_action) {
-        Some(a) if monarr_core::is_valid_share_limit_action(&a) => Some(a),
+        Some(a)
+            if monarr_core::is_valid_share_limit_action(&a)
+                && !matches!(a.as_str(), "Remove" | "RemoveWithContent") =>
+        {
+            Some(a)
+        }
         Some(a) => {
             return json_err(
                 StatusCode::BAD_REQUEST,
                 format!(
-                    "invalid 'share_limit_action' '{a}'; expected Default, Stop, Remove, RemoveWithContent, or EnableSuperSeeding"
+                    "invalid 'share_limit_action' '{a}'; expected Default, Stop, or EnableSuperSeeding"
                 ),
             );
         }
@@ -1721,7 +1726,7 @@ pub(crate) async fn api_racer_filter_upsert(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(st.control.upsert_racer_filter(body).await)
+    json_control_result(st.control.racer_upsert_filter(body).await)
 }
 
 pub(crate) async fn api_racer_filter_delete(
@@ -1732,7 +1737,7 @@ pub(crate) async fn api_racer_filter_delete(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(st.control.delete_racer_filter(&id).await)
+    json_control_result(st.control.racer_delete_filter(&id).await)
 }
 
 #[cfg(test)]

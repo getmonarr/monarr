@@ -14,10 +14,8 @@ struct CfgForm {
     guardian_dry_run: RwSignal<bool>,
     disable_qbt_limits: RwSignal<bool>,
     torznab_proxy: RwSignal<bool>,
-    assistant_url: RwSignal<String>,
     tv_gateway_url: RwSignal<String>,
     import_mode: RwSignal<String>,
-    preserve_hardlinks: RwSignal<bool>,
     sidecar_read: RwSignal<bool>,
     sidecar_write: RwSignal<bool>,
     dirty: RwSignal<bool>,
@@ -30,10 +28,8 @@ impl CfgForm {
             guardian_dry_run: d::sig_bool(true),
             disable_qbt_limits: d::sig_bool(false),
             torznab_proxy: d::sig_bool(false),
-            assistant_url: d::sig_str(""),
             tv_gateway_url: d::sig_str(""),
             import_mode: d::sig_str("hardlink_or_copy"),
-            preserve_hardlinks: d::sig_bool(true),
             sidecar_read: d::sig_bool(true),
             sidecar_write: d::sig_bool(false),
             dirty: d::sig_bool(false),
@@ -57,8 +53,6 @@ impl CfgForm {
             .set(b_field(guard, &["disable_qbt_default_share_limits"]));
         self.torznab_proxy
             .set(b_field(web, &["enable_torznab_proxy"]));
-        self.assistant_url
-            .set(s_field(web, &["assistant_url"]).to_string());
         self.tv_gateway_url
             .set(s_field(web, &["tv_gateway_url"]).to_string());
         let im = s_field(storage, &["import_mode"]);
@@ -67,13 +61,52 @@ impl CfgForm {
         } else {
             im.to_string()
         });
-        self.preserve_hardlinks
-            .set(b_field(storage, &["preserve_hardlinks_default"]));
         self.sidecar_read
             .set(b_field(media, &["artwork_sidecar_read"]));
         self.sidecar_write
             .set(b_field(media, &["artwork_sidecar_write"]));
         self.dirty.set(false);
+    }
+
+    fn patch(&self) -> Result<Value, String> {
+        let tv_url = validate_optional_url("TV Gateway URL", &self.tv_gateway_url.get_untracked())?;
+        Ok(json!({
+            "general": {
+                "lock_runtime_mutations": self.lock_mutations.get_untracked(),
+            },
+            "guardian": {
+                "dry_run": self.guardian_dry_run.get_untracked(),
+                "disable_qbt_default_share_limits": self.disable_qbt_limits.get_untracked(),
+            },
+            "web": {
+                "enable_torznab_proxy": self.torznab_proxy.get_untracked(),
+                "tv_gateway_url": tv_url,
+            },
+            "storage": {
+                "import_mode": self.import_mode.get_untracked(),
+            },
+            "media": {
+                "artwork_sidecar_read": self.sidecar_read.get_untracked(),
+                "artwork_sidecar_write": self.sidecar_write.get_untracked(),
+            }
+        }))
+    }
+
+    /// The server already holds every value here, as after a confirmed save.
+    fn saved(&self, cfg: &Value) -> bool {
+        let Ok(patch) = self.patch() else {
+            return false;
+        };
+        let null = Value::Null;
+        patch.as_object().is_some_and(|sections| {
+            sections.iter().all(|(section, keys)| {
+                let live = cfg.get(section.as_str()).unwrap_or(&null);
+                keys.as_object().is_some_and(|keys| {
+                    keys.iter()
+                        .all(|(key, v)| live.get(key.as_str()).unwrap_or(&null) == v)
+                })
+            })
+        })
     }
 }
 
@@ -572,22 +605,13 @@ fn render_config_editor_card(
         if cfg_saving.get_untracked() {
             return;
         }
-        let a_url =
-            match validate_optional_url("Assistant URL", &form.assistant_url.get_untracked()) {
-                Ok(v) => v,
-                Err(e) => {
-                    cfg_error.set(Some(e));
-                    return;
-                }
-            };
-        let tv_url =
-            match validate_optional_url("TV Gateway URL", &form.tv_gateway_url.get_untracked()) {
-                Ok(v) => v,
-                Err(e) => {
-                    cfg_error.set(Some(e));
-                    return;
-                }
-            };
+        let patch = match form.patch() {
+            Ok(patch) => patch,
+            Err(e) => {
+                cfg_error.set(Some(e));
+                return;
+            }
+        };
         let next_dry = form.guardian_dry_run.get_untracked();
         let next_disable_limits = form.disable_qbt_limits.get_untracked();
         let cur = cfg.get_untracked();
@@ -599,28 +623,6 @@ fn render_config_editor_card(
             .pointer("/guardian/disable_qbt_default_share_limits")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let patch = json!({
-            "general": {
-                "lock_runtime_mutations": form.lock_mutations.get_untracked(),
-            },
-            "guardian": {
-                "dry_run": next_dry,
-                "disable_qbt_default_share_limits": next_disable_limits,
-            },
-            "web": {
-                "enable_torznab_proxy": form.torznab_proxy.get_untracked(),
-                "assistant_url": a_url,
-                "tv_gateway_url": tv_url,
-            },
-            "storage": {
-                "import_mode": form.import_mode.get_untracked(),
-                "preserve_hardlinks_default": form.preserve_hardlinks.get_untracked(),
-            },
-            "media": {
-                "artwork_sidecar_read": form.sidecar_read.get_untracked(),
-                "artwork_sidecar_write": form.sidecar_write.get_untracked(),
-            }
-        });
         let weakening_dry = prev_dry && !next_dry;
         let weakening_limits = !prev_disable_limits && next_disable_limits;
         if weakening_dry || weakening_limits {
@@ -715,7 +717,7 @@ fn render_config_editor_card(
                         "",
                         vec![
                             d::strong_t("Runtime mutations are locked".to_string()),
-                            d::text(" — server policy rejects PATCH /api/v1/config until unlocked in monarr.toml."),
+                            d::text(" — settings cannot be changed here. To unlock, stop Monarr, run monarr unlock-mutations, set lock_runtime_mutations = false in monarr.toml and start it again."),
                         ],
                     ),
                 ],
@@ -754,6 +756,15 @@ fn render_config_editor_card(
                 "Lock runtime mutations (shadow mode)",
                 form.lock_mutations,
                 form.dirty,
+            ),
+            d::show_if_boxed(
+                Box::new(move || form.lock_mutations.get()),
+                Box::new(|| {
+                    d::div_t(
+                        "field-hint",
+                        "Once saved, this page cannot turn the lock off. Stop Monarr and run monarr unlock-mutations to release it.".to_string(),
+                    )
+                }),
             ),
             cfg_checkbox(
                 "Guardian dry-run (simulate prunes)",
@@ -794,13 +805,27 @@ fn render_config_editor_card(
             ),
             d::el(
                 "sensitive-text",
-                vec![cfg_url_field(
-                    "cfg-assistant-url",
-                    "Assistant Sidecar URL",
-                    "http://127.0.0.1:8788",
-                    form.assistant_url,
-                    form.dirty,
-                )],
+                vec![d::dyn_v_boxed(Box::new(move || {
+                    // The running daemon refuses a new assistant address, and one
+                    // refused key rejects the whole save.
+                    let url = cfg
+                        .get()
+                        .pointer("/web/assistant_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("not set")
+                        .to_string();
+                    d::el(
+                        "field",
+                        vec![
+                            d::strong_cls("fs-12", "Assistant Sidecar URL".to_string()),
+                            d::span_t("mono", url),
+                            d::div_t(
+                                "field-hint",
+                                "Change web.assistant_url in monarr.toml and restart.".to_string(),
+                            ),
+                        ],
+                    )
+                }))],
             ),
             d::el(
                 "sensitive-text",
@@ -847,11 +872,6 @@ fn render_config_editor_card(
                         }),
                     ),
                 ],
-            ),
-            cfg_checkbox(
-                "Preserve hardlinks by default",
-                form.preserve_hardlinks,
-                form.dirty,
             ),
             cfg_checkbox(
                 "Read local poster/fanart sidecars",
@@ -1083,7 +1103,7 @@ fn render_errors_panel(
                             if next {
                                 "Auto-remediate enabled"
                             } else {
-                                "Auto-remediate paused"
+                                "Auto-remediate paused until Monarr restarts"
                             },
                         );
                     }
@@ -1114,7 +1134,8 @@ fn render_errors_panel(
                     .cloned()
                     .collect();
 
-                if unavail && err_snap.is_null() {
+                // An old empty list does not show that nothing is wrong now.
+                if unavail && active_items.is_empty() {
                     return d::empty_state(
                         "Site errors endpoint unavailable",
                         "Could not query /api/v1/web/errors on this daemon.",
@@ -1307,7 +1328,7 @@ pub fn system_workspace() -> AnyView {
                     if sys_seq.try_get_untracked() != Some(seq) {
                         return;
                     }
-                    if !form.dirty.try_get_untracked().unwrap_or(true) {
+                    if !form.dirty.try_get_untracked().unwrap_or(true) || form.saved(&v) {
                         form.hydrate(&v);
                     }
                     let _ = cfg.try_set(v);

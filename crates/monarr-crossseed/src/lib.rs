@@ -200,20 +200,21 @@ pub struct BtnHashScanReport {
 const MAX_TORRENT_BYTES: usize = DEFAULT_MAX_TORRENT_BYTES;
 
 fn is_synthetic_irc_announce_url(url: &str) -> bool {
-    let trimmed = url.trim_start();
-    trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("irc://")
+    strip_irc_scheme(url).is_some()
+}
+
+/// Download URLs come from feeds, so byte 6 can fall inside a multi-byte character.
+fn strip_irc_scheme(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.trim_start().split_at_checked(6)?;
+    scheme.eq_ignore_ascii_case("irc://").then_some(rest)
 }
 
 fn extract_irc_tracker_domain(url: &str) -> String {
-    let trimmed = url.trim_start();
-    if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("irc://") {
-        if let Some(host) = trimmed[6..].split('/').next().map(str::trim) {
-            if !host.is_empty() {
-                return host.to_ascii_lowercase();
-            }
-        }
-    }
-    "unknown-tracker".to_string()
+    strip_irc_scheme(url)
+        .and_then(|rest| rest.split('/').next())
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .map_or_else(|| "unknown-tracker".to_string(), str::to_ascii_lowercase)
 }
 
 async fn read_torrent_body_capped(
@@ -2467,6 +2468,20 @@ mod tests {
     use sha1::{Digest, Sha1};
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn irc_announce_urls_are_recognized_without_panicking_on_multibyte_text() {
+        assert!(is_synthetic_irc_announce_url(" IRC://Tracker/torrent/1"));
+        assert_eq!(
+            extract_irc_tracker_domain(" IRC://Tracker/torrent/1"),
+            "tracker"
+        );
+        for url in ["https://t.example/1", "irc:/é/1", "abcd日本", "irc", ""] {
+            assert!(!is_synthetic_irc_announce_url(url), "{url}");
+            assert_eq!(extract_irc_tracker_domain(url), "unknown-tracker", "{url}");
+        }
+    }
+
     // macOS temporary paths normally begin with /var, a symlink. Fixtures
     // that exercise strict link roots must use the mounted physical path.
     fn tempdir() -> std::io::Result<tempfile::TempDir> {
@@ -3172,11 +3187,13 @@ mod tests {
         assert_eq!(plan.safe_to_replace, vec!["ep1".to_string()]);
         assert_eq!(plan.deferred_hnr_risk.len(), 1);
 
+        // The local episode fills its own piece, so it can be verified without the missing one.
+        std::fs::write(dir.path().join("ep3.mkv"), vec![8u8; 16384]).unwrap();
         let p_bytes = make_multi_file_torrent(
             "Show.S01.Partial",
             &[
-                (&["ep1.mkv"], &vec![7u8; 1024]),
-                (&["ep2_missing.mkv"], &vec![9u8; 2048]),
+                (&["ep3.mkv"], &vec![8u8; 16384]),
+                (&["ep4_missing.mkv"], &vec![9u8; 4096]),
             ],
             16384,
             "https://landof.tv/announce/pass",
@@ -8029,6 +8046,75 @@ mod tests {
             &remote,
             &receipt.root
         ));
+    }
+
+    #[test]
+    fn a_partial_match_never_links_a_file_it_could_not_verify() {
+        let record = |name: &str, size_bytes| InodeRecord {
+            path: PathBuf::from("/library").join(name),
+            dev: 1,
+            ino: 1,
+            nlink: 1,
+            size_bytes,
+            partial_hash: None,
+            source_transfer_hash: Some(name.into()),
+            modified_at: Utc::now(),
+        };
+        let (movie, sample, info) = (vec![1u8; 48 * 1024], vec![2u8; 3 * 1024], vec![3u8; 1024]);
+        let torrent = |files: &[(&[&str], &[u8])]| {
+            TorrentMetainfo::from_bytes(&make_multi_file_torrent(
+                "Pack",
+                files,
+                16 * 1024,
+                "https://pack.example/announce",
+            ))
+            .unwrap()
+        };
+        let cfg = CrossSeedConfig {
+            match_mode: CrossSeedMatchMode::Partial,
+            max_size_diff_bytes: 4096,
+            ..Default::default()
+        };
+        // The local sample only has the right size. The missing info file shares its one piece.
+        let local = HashMap::from([
+            (
+                sample.len() as u64,
+                vec![record("other-sample.mkv", sample.len() as u64)],
+            ),
+            (
+                movie.len() as u64,
+                vec![record("movie.mkv", movie.len() as u64)],
+            ),
+        ]);
+        let meta = torrent(&[
+            (&["movie.mkv"], &movie),
+            (&["sample.mkv"], &sample),
+            (&["info.nfo"], &info),
+        ]);
+        let plan = matcher::match_torrent_files(&meta, &local, &cfg).unwrap();
+        assert_eq!(
+            plan.matched_paths,
+            [Some(PathBuf::from("/library/movie.mkv")), None, None]
+        );
+        assert_eq!(plan.skipped_indices, [1, 2]);
+        assert_eq!((plan.matched_files, plan.missing_bytes), (1, 4096));
+        assert_eq!(plan.matched_bytes, movie.len() as u64);
+        assert_eq!(plan.source_hash_opt.as_deref(), Some("movie.mkv"));
+        assert_eq!(
+            build_partial_file_priorities(&plan.matched_paths)[&1],
+            TransferFilePriority::DoNotDownload
+        );
+
+        // The skipped sample counts against the budget for missing bytes.
+        let tight = CrossSeedConfig {
+            max_size_diff_bytes: 2048,
+            ..cfg.clone()
+        };
+        assert!(matcher::match_torrent_files(&meta, &local, &tight).is_err());
+
+        let meta = torrent(&[(&["sample.mkv"], &sample), (&["info.nfo"], &info)]);
+        let err = matcher::match_torrent_files(&meta, &local, &cfg).unwrap_err();
+        assert!(err.contains("no matched file can be verified"), "{err}");
     }
 
     #[test]

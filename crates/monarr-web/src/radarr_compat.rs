@@ -1510,39 +1510,27 @@ async fn build_tag_details(st: &WebAppState) -> std::result::Result<Vec<Value>, 
             .collect();
         let delay_ids: Vec<u64> = delay_profiles
             .iter()
-            .enumerate()
-            .filter(|(_, dp)| {
+            .filter(|dp| {
                 let pj = dp.get("profile_json").unwrap_or(dp);
                 value_has_tag(pj.get("tags"), tid, &label)
             })
-            .map(|(idx, dp)| {
-                let raw = dp.get("id").and_then(Value::as_str).unwrap_or_default();
-                radarr_stable_id(raw, idx as u64 + 1)
-            })
+            .filter_map(arr_compat::row_compat_id)
             .collect();
         let import_list_ids: Vec<u64> = import_lists
             .iter()
-            .enumerate()
-            .filter(|(_, il)| value_has_tag(il.get("tags"), tid, &label))
-            .map(|(idx, il)| {
-                let raw = il.get("id").and_then(Value::as_str).unwrap_or_default();
-                radarr_stable_id(raw, idx as u64 + 1)
-            })
+            .filter(|il| value_has_tag(il.get("tags"), tid, &label))
+            .filter_map(arr_compat::row_compat_id)
             .collect();
         let notification_ids: Vec<u64> = notifications
             .iter()
-            .enumerate()
-            .filter(|(_, ch)| {
+            .filter(|ch| {
                 value_has_tag(
                     ch.get("include_tags").or_else(|| ch.get("tags")),
                     tid,
                     &label,
                 )
             })
-            .map(|(idx, ch)| {
-                let raw = ch.get("id").and_then(Value::as_str).unwrap_or_default();
-                radarr_stable_id(raw, idx as u64 + 1)
-            })
+            .filter_map(arr_compat::row_compat_id)
             .collect();
         out.push(json!({
             "id": tid,
@@ -2376,7 +2364,7 @@ fn extract_credits_from_movie_detail(
             .and_then(Value::as_u64)
             .unwrap_or(0);
         let credit_key = format!("{movie_id}:{kind}:{person_tmdb_id}:{person_name}:{idx}");
-        let credit_id = radarr_stable_id(&credit_key, idx as u64 + 1);
+        let credit_id = monarr_scoring::compat_row_id(&credit_key);
         let images = entry
             .get("images")
             .and_then(Value::as_array)
@@ -2582,8 +2570,7 @@ async fn extrafile_list(
                     .map(|e| format!(".{e}"))
                     .unwrap_or_default();
                 let extra_type = classify_extra_file_type(&ext);
-                let extra_id =
-                    radarr_stable_id(&format!("{movie_id}:{rel_path}"), out.len() as u64 + 1);
+                let extra_id = monarr_scoring::compat_row_id(&format!("{movie_id}:{rel_path}"));
                 let language_tags: Vec<String> = lang
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -3913,15 +3900,14 @@ async fn download_client_action(
     }
 }
 
-fn db_notification_channel_to_radarr(idx: usize, ch: &Value) -> Value {
+fn db_notification_channel_to_radarr(ch: &Value) -> Value {
     let raw_id = ch.get("id").and_then(Value::as_str).unwrap_or_default();
-    let id = radarr_stable_id(raw_id, idx as u64 + 1);
+    let id = monarr_scoring::compat_row_id(raw_id);
     let name = ch
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or("Notification");
     let kind = ch.get("kind").and_then(Value::as_str).unwrap_or("webhook");
-    let enabled = ch.get("enabled").and_then(Value::as_bool).unwrap_or(true);
     let raw_target = ch.get("target").and_then(Value::as_str).unwrap_or("");
     let safe_target =
         if raw_target.trim().starts_with("http://") || raw_target.trim().starts_with("https://") {
@@ -3944,22 +3930,6 @@ fn db_notification_channel_to_radarr(idx: usize, ch: &Value) -> Value {
     if has_secret {
         fields.push(json!({ "name": "webhookSecret", "value": "[REDACTED]" }));
     }
-    let events: HashSet<String> = ch
-        .get("events")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(|s| s.to_ascii_lowercase())
-                .collect()
-        })
-        .unwrap_or_default();
-    let event_on = |keys: &[&str]| -> bool {
-        if !enabled {
-            return false;
-        }
-        events.is_empty() || keys.iter().any(|k| events.contains(*k))
-    };
     let mut dto = json!({
         "id": id,
         "monarrId": raw_id,
@@ -3968,13 +3938,6 @@ fn db_notification_channel_to_radarr(idx: usize, ch: &Value) -> Value {
         "implementationName": kind,
         "implementation": if kind.eq_ignore_ascii_case("webhook") { "Webhook" } else { kind },
         "configContract": "WebhookSettings",
-        "onGrab": event_on(&["grab", "ongrab", "release_grabbed"]),
-        "onDownload": event_on(&["download", "ondownload", "import", "imported"]),
-        "onUpgrade": event_on(&["upgrade", "onupgrade"]),
-        "onRename": event_on(&["rename", "onrename"]),
-        "onMovieDelete": event_on(&["moviedelete", "onmoviedelete", "delete"]),
-        "onMovieFileDelete": event_on(&["moviefiledelete", "onmoviefiledelete", "file_delete"]),
-        "onHealthIssue": event_on(&["health", "onhealthissue", "health_issue"]),
         "supportsOnGrab": true,
         "supportsOnDownload": true,
         "supportsOnUpgrade": true,
@@ -3984,50 +3947,24 @@ fn db_notification_channel_to_radarr(idx: usize, ch: &Value) -> Value {
         "supportsOnHealthIssue": true,
         "tags": ch.get("include_tags").and_then(Value::as_array).cloned().unwrap_or_default(),
     });
+    arr_compat::set_notification_flags(&mut dto, ch, DOMAIN);
     scrub_arr_field_secrets(&mut dto);
     dto
 }
 
-fn radarr_notification_body_to_upsert(
+async fn radarr_notification_body_to_upsert(
+    st: &WebAppState,
     body: &Value,
-    id_override: Option<String>,
+    existing: Option<&Value>,
 ) -> std::result::Result<Value, Response> {
-    let Some(name) = body
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return Err(json_err(
-            StatusCode::BAD_REQUEST,
-            "notification missing 'name'",
-        ));
-    };
-    let kind = parse_radarr_field_str(body, "channelType")
-        .or_else(|| body.get("kind").and_then(Value::as_str))
-        .or_else(|| body.get("implementation").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("webhook")
-        .to_ascii_lowercase();
-    let target = parse_radarr_field_str(body, "url")
-        .or_else(|| body.get("target").and_then(Value::as_str))
-        .map(str::trim)
-        .unwrap_or_default();
-    if target.is_empty() {
-        return Err(json_err(
-            StatusCode::BAD_REQUEST,
-            "notification missing target 'url' field",
-        ));
-    }
-    if target.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
-        return Err(json_err(
-            StatusCode::BAD_REQUEST,
-            "notification target contains invalid control characters",
-        ));
-    }
-    if (kind == "webhook" || kind == "discord" || kind == "slack")
-        && !url::Url::parse(target).is_ok_and(|u| {
+    let labels = arr_compat::tag_labels_by_id(st, DOMAIN).await?;
+    let req = arr_compat::notification_request(body, existing, DOMAIN, &labels)
+        .map_err(|e| json_err(StatusCode::BAD_REQUEST, e))?;
+    let text = |key: &str| req.get(key).and_then(Value::as_str).unwrap_or_default();
+    let unchanged = existing.is_some_and(|ch| ch.get("target") == req.get("target"));
+    if matches!(text("kind"), "webhook" | "discord" | "slack")
+        && !unchanged
+        && !url::Url::parse(text("target")).is_ok_and(|u| {
             u.scheme().eq_ignore_ascii_case("http") || u.scheme().eq_ignore_ascii_case("https")
         })
     {
@@ -4036,64 +3973,25 @@ fn radarr_notification_body_to_upsert(
             "webhook notification target must be a valid http(s) URL",
         ));
     }
-    let mut events = Vec::new();
-    for (flag, ev) in [
-        ("onGrab", "grab"),
-        ("onDownload", "download"),
-        ("onUpgrade", "upgrade"),
-        ("onRename", "rename"),
-        ("onMovieDelete", "movieDelete"),
-        ("onMovieFileDelete", "movieFileDelete"),
-        ("onHealthIssue", "health"),
-    ] {
-        if body.get(flag).and_then(Value::as_bool).unwrap_or(false) {
-            events.push(ev.to_string());
-        }
-    }
-    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-    let secret = parse_radarr_field_str(body, "webhookSecret")
-        .or_else(|| parse_radarr_field_str(body, "secret"))
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "[REDACTED]")
-        .map(ToOwned::to_owned);
-    let include_tags: Vec<String> = body
-        .get("tags")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|t| {
-                    t.as_str()
-                        .map(ToOwned::to_owned)
-                        .or_else(|| t.as_u64().map(|n| n.to_string()))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let mut req = json!({
-        "name": name,
-        "kind": kind,
-        "target": target,
-        "enabled": enabled,
-        "events": events,
-        "include_tags": include_tags,
-    });
-    if let Some(sec) = secret {
-        if let Some(obj) = req.as_object_mut() {
-            obj.insert("secret".to_string(), json!(sec));
-        }
-    }
-    if let Some(rid) = id_override {
-        if let Some(obj) = req.as_object_mut() {
-            obj.insert("id".to_string(), json!(rid));
-        }
-    }
     Ok(req)
+}
+
+struct RadarrNotification {
+    raw_id: String,
+    dto: Value,
+    /// The stored channel; `None` for one from the configuration file, which cannot be changed.
+    stored: Option<Value>,
+}
+
+impl RadarrNotification {
+    fn compat_id(&self) -> Option<u64> {
+        self.dto.get("id").and_then(Value::as_u64)
+    }
 }
 
 async fn load_radarr_notifications(
     st: &WebAppState,
-) -> std::result::Result<Vec<(String, Value)>, Response> {
+) -> std::result::Result<Vec<RadarrNotification>, Response> {
     if let Ok(val) = st.control.notification_list_channels().await {
         let arr = val
             .get("channels")
@@ -4103,15 +4001,15 @@ async fn load_radarr_notifications(
             .unwrap_or_default();
         if !arr.is_empty() {
             return Ok(arr
-                .iter()
-                .enumerate()
-                .map(|(idx, ch)| {
-                    let raw_id = ch
+                .into_iter()
+                .map(|ch| RadarrNotification {
+                    raw_id: ch
                         .get("id")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
-                        .to_string();
-                    (raw_id, db_notification_channel_to_radarr(idx, ch))
+                        .to_string(),
+                    dto: db_notification_channel_to_radarr(&ch),
+                    stored: Some(ch),
                 })
                 .collect());
         }
@@ -4122,18 +4020,42 @@ async fn load_radarr_notifications(
         .iter()
         .enumerate()
         .map(|(idx, ch)| {
-            let raw_id = ch
-                .get("id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| format!("cfg:{}", idx + 1));
-            let mut dto = db_notification_channel_to_radarr(idx, ch);
-            if let Some(obj) = dto.as_object_mut() {
-                obj.insert("id".to_string(), json!(idx as u64 + 1));
+            let mut dto = db_notification_channel_to_radarr(ch);
+            dto["id"] = json!(idx as u64 + 1);
+            RadarrNotification {
+                raw_id: ch
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("cfg:{}", idx + 1)),
+                dto,
+                stored: None,
             }
-            (raw_id, dto)
         })
         .collect())
+}
+
+async fn find_radarr_notification(
+    st: &WebAppState,
+    id: u64,
+) -> std::result::Result<RadarrNotification, Response> {
+    let items = load_radarr_notifications(st).await?;
+    arr_compat::take_by_compat_id(items, id, "notification", RadarrNotification::compat_id)
+}
+
+/// The stored channel to change or delete, with its id.
+async fn find_stored_radarr_notification(
+    st: &WebAppState,
+    id: u64,
+) -> std::result::Result<(String, Value), Response> {
+    let item = find_radarr_notification(st, id).await?;
+    match item.stored {
+        Some(channel) => Ok((item.raw_id, channel)),
+        None => Err(json_err(
+            StatusCode::CONFLICT,
+            format!("notification {id} is defined in static config and cannot be changed here"),
+        )),
+    }
 }
 
 async fn notifications_list(
@@ -4146,7 +4068,7 @@ async fn notifications_list(
     }
     match load_radarr_notifications(&st).await {
         Ok(items) => {
-            let mut out = Value::Array(items.into_iter().map(|(_, dto)| dto).collect());
+            let mut out = Value::Array(items.into_iter().map(|item| item.dto).collect());
             scrub_arr_field_secrets(&mut out);
             Json(out).into_response()
         }
@@ -4163,23 +4085,12 @@ async fn notification_get(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let items = match load_radarr_notifications(&st).await {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    match items
-        .into_iter()
-        .map(|(_, dto)| dto)
-        .find(|d| d.get("id").and_then(Value::as_u64) == Some(id))
-    {
-        Some(mut found) => {
-            scrub_arr_field_secrets(&mut found);
-            Json(found).into_response()
+    match find_radarr_notification(&st, id).await {
+        Ok(mut item) => {
+            scrub_arr_field_secrets(&mut item.dto);
+            Json(item.dto).into_response()
         }
-        None => json_err(
-            StatusCode::NOT_FOUND,
-            format!("notification {id} not found"),
-        ),
+        Err(resp) => resp,
     }
 }
 
@@ -4198,13 +4109,13 @@ async fn notification_create(
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
     }
-    let req = match radarr_notification_body_to_upsert(&body, None) {
+    let req = match radarr_notification_body_to_upsert(&st, &body, None).await {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     match st.control.notification_upsert_channel(req).await {
         Ok(saved) => {
-            let mut dto = db_notification_channel_to_radarr(0, &saved);
+            let mut dto = db_notification_channel_to_radarr(&saved);
             scrub_arr_field_secrets(&mut dto);
             (StatusCode::CREATED, Json(dto)).into_response()
         }
@@ -4228,26 +4139,17 @@ async fn notification_update(
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
     }
-    let items = match load_radarr_notifications(&st).await {
-        Ok(v) => v,
+    let (_, channel) = match find_stored_radarr_notification(&st, id).await {
+        Ok(found) => found,
         Err(resp) => return resp,
     };
-    let Some((raw_id, _)) = items
-        .into_iter()
-        .find(|(_, d)| d.get("id").and_then(Value::as_u64) == Some(id))
-    else {
-        return json_err(
-            StatusCode::NOT_FOUND,
-            format!("notification {id} not found"),
-        );
-    };
-    let req = match radarr_notification_body_to_upsert(&body, Some(raw_id)) {
+    let req = match radarr_notification_body_to_upsert(&st, &body, Some(&channel)).await {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     match st.control.notification_upsert_channel(req).await {
         Ok(saved) => {
-            let mut dto = db_notification_channel_to_radarr(0, &saved);
+            let mut dto = db_notification_channel_to_radarr(&saved);
             scrub_arr_field_secrets(&mut dto);
             Json(dto).into_response()
         }
@@ -4270,18 +4172,9 @@ async fn notification_delete(
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
     }
-    let items = match load_radarr_notifications(&st).await {
-        Ok(v) => v,
+    let (raw_id, _) = match find_stored_radarr_notification(&st, id).await {
+        Ok(found) => found,
         Err(resp) => return resp,
-    };
-    let Some((raw_id, _)) = items
-        .into_iter()
-        .find(|(_, d)| d.get("id").and_then(Value::as_u64) == Some(id))
-    else {
-        return json_err(
-            StatusCode::NOT_FOUND,
-            format!("notification {id} not found"),
-        );
     };
     match st.control.notification_delete_channel(&raw_id).await {
         Ok(v) => Json(v).into_response(),
@@ -4363,15 +4256,8 @@ async fn notification_test(
         return unauth_response();
     }
     if let Some(id) = body.get("id").and_then(Value::as_u64).filter(|&n| n > 0) {
-        let items = match load_radarr_notifications(&st).await {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
-        if let Some((raw_id, _)) = items
-            .into_iter()
-            .find(|(_, d)| d.get("id").and_then(Value::as_u64) == Some(id))
-        {
-            return match st.control.notification_test_channel(&raw_id).await {
+        if let Ok(item) = find_radarr_notification(&st, id).await {
+            return match st.control.notification_test_channel(&item.raw_id).await {
                 Ok(mut v) => {
                     scrub_arr_field_secrets(&mut v);
                     Json(json!({ "isValid": true, "validationFailures": [], "result": v }))
@@ -4381,7 +4267,7 @@ async fn notification_test(
             };
         }
     }
-    let req = match radarr_notification_body_to_upsert(&body, None) {
+    let req = match radarr_notification_body_to_upsert(&st, &body, None).await {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -4414,9 +4300,9 @@ async fn notification_testall(
         Err(resp) => return resp,
     };
     let mut results = Vec::with_capacity(items.len());
-    for (raw_id, dto) in items {
-        let id = dto.get("id").and_then(Value::as_u64).unwrap_or(0);
-        match st.control.notification_test_channel(&raw_id).await {
+    for item in items {
+        let id = item.compat_id().unwrap_or(0);
+        match st.control.notification_test_channel(&item.raw_id).await {
             Ok(_) => results.push(json!({
                 "id": id,
                 "isValid": true,
@@ -5002,27 +4888,23 @@ async fn quality_profile_get(
         cfs.iter().map(|(cid, cf)| (*cid, cf)).collect();
     match st.control.radarr_compat_quality_profiles().await {
         Ok(v) => {
-            let found = v.as_array().and_then(|arr| {
-                arr.iter().enumerate().find_map(|(idx, p)| {
-                    let norm = arr_compat::normalize_quality_profile_v3(
+            let mapped: Vec<Value> = v
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(idx, p)| {
+                    arr_compat::normalize_quality_profile_v3(
                         p,
                         idx as u64 + 1,
                         MediaKind::Movie,
                         &cf_refs,
-                    );
-                    if norm.get("id").and_then(Value::as_u64) == Some(id) {
-                        Some(norm)
-                    } else {
-                        None
-                    }
+                    )
                 })
-            });
-            match found {
-                Some(p) => Json(p).into_response(),
-                None => json_err(
-                    StatusCode::NOT_FOUND,
-                    format!("qualityprofile {id} not found"),
-                ),
+                .collect();
+            match arr_compat::find_row_by_compat_id(&mapped, id, "qualityprofile") {
+                Ok(p) => Json(p).into_response(),
+                Err(resp) => resp,
             }
         }
         Err(e) => monarr_err_response(&e),
@@ -5044,66 +4926,27 @@ async fn quality_profile_create(
         obj.entry("source_app".to_string())
             .or_insert_with(|| json!("radarr-compat"));
     }
+    if let Err(resp) =
+        crate::sonarr_compat::bind_format_items(&st, MediaKind::Movie, &mut body).await
+    {
+        return resp;
+    }
     match st.control.quality_profile_upsert(body).await {
         Ok(v) => {
             cache.invalidate_arr_compat().await;
+            let id =
+                crate::sonarr_compat::saved_quality_profile_compat_id(&st, MediaKind::Movie, &v)
+                    .await;
             let dto = crate::sonarr_compat::hydrate_and_normalize_quality_profile_v3(
                 &st,
                 MediaKind::Movie,
                 &v,
-                1,
+                id,
             )
             .await;
             (StatusCode::CREATED, Json(dto)).into_response()
         }
         Err(e) => monarr_err_response(&e),
-    }
-}
-
-async fn resolve_radarr_qp_id(
-    st: &WebAppState,
-    id: u64,
-    fallback_prefix: bool,
-) -> std::result::Result<String, Response> {
-    match st
-        .control
-        .quality_profiles_list(Some(MediaKind::Movie))
-        .await
-    {
-        Ok(Value::Array(arr)) => {
-            if let Some(matched) = arr.iter().enumerate().find_map(|(idx, r)| {
-                let rid = r.get("id").and_then(Value::as_str)?;
-                let compat_id = rid
-                    .strip_prefix("radarr:")
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or_else(|| {
-                        monarr_scoring::compat_quality_profile_id(rid, "radarr:", idx)
-                    });
-                if compat_id == id || rid == id.to_string() {
-                    Some(rid.to_string())
-                } else {
-                    None
-                }
-            }) {
-                Ok(matched)
-            } else {
-                Err(json_err(
-                    StatusCode::NOT_FOUND,
-                    format!("qualityprofile {id} not found"),
-                ))
-            }
-        }
-        Ok(_) => Ok(if fallback_prefix {
-            format!("radarr:{id}")
-        } else {
-            id.to_string()
-        }),
-        Err(e) if e.is_module_unavailable() => Ok(if fallback_prefix {
-            format!("radarr:{id}")
-        } else {
-            id.to_string()
-        }),
-        Err(e) => Err(monarr_err_response(&e)),
     }
 }
 
@@ -5118,10 +4961,16 @@ async fn quality_profile_update(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let resolved_id = match resolve_radarr_qp_id(&st, id, true).await {
-        Ok(rid) => rid,
-        Err(resp) => return resp,
-    };
+    let resolved_id =
+        match crate::sonarr_compat::resolve_quality_profile_id(&st, MediaKind::Movie, id).await {
+            Ok(rid) => rid,
+            Err(resp) => return resp,
+        };
+    if let Err(resp) =
+        crate::sonarr_compat::bind_format_items(&st, MediaKind::Movie, &mut body).await
+    {
+        return resp;
+    }
     let name = body
         .get("name")
         .and_then(Value::as_str)
@@ -5170,28 +5019,20 @@ async fn quality_profile_delete(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let target_id = match resolve_radarr_qp_id(&st, id, false).await {
-        Ok(rid) => rid,
-        Err(resp) => return resp,
-    };
-    let reassign_target = match q
-        .reassign_to
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let target_id =
+        match crate::sonarr_compat::resolve_quality_profile_id(&st, MediaKind::Movie, id).await {
+            Ok(rid) => rid,
+            Err(resp) => return resp,
+        };
+    let reassign_target = match crate::sonarr_compat::resolve_reassign_target(
+        &st,
+        MediaKind::Movie,
+        q.reassign_to.as_deref(),
+    )
+    .await
     {
-        Some(raw) => {
-            if let Ok(num) = raw.parse::<u64>() {
-                Some(
-                    resolve_radarr_qp_id(&st, num, false)
-                        .await
-                        .unwrap_or_else(|_| raw.to_string()),
-                )
-            } else {
-                Some(raw.to_string())
-            }
-        }
-        None => None,
+        Ok(target) => target,
+        Err(resp) => return resp,
     };
     match st
         .control
@@ -5451,26 +5292,22 @@ async fn custom_format_get(
     }
     match st.control.arr_compat_custom_formats(MediaKind::Movie).await {
         Ok(v) => {
-            let found = v.as_array().and_then(|arr| {
-                arr.iter().enumerate().find_map(|(idx, cf)| {
-                    let norm = crate::sonarr_compat::normalize_custom_format_dto(
+            let mapped: Vec<Value> = v
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(idx, cf)| {
+                    crate::sonarr_compat::normalize_custom_format_dto(
                         cf,
                         idx as u64 + 1,
                         MediaKind::Movie,
-                    );
-                    if norm.get("id").and_then(Value::as_u64) == Some(id) {
-                        Some(norm)
-                    } else {
-                        None
-                    }
+                    )
                 })
-            });
-            match found {
-                Some(cf) => Json(cf).into_response(),
-                None => json_err(
-                    StatusCode::NOT_FOUND,
-                    format!("customformat {id} not found"),
-                ),
+                .collect();
+            match arr_compat::find_row_by_compat_id(&mapped, id, "customformat") {
+                Ok(cf) => Json(cf).into_response(),
+                Err(resp) => resp,
             }
         }
         Err(e) => monarr_err_response(&e),
@@ -5695,80 +5532,27 @@ async fn custom_format_bulk_delete(
     Json(json!({ "deleted": resolved.len(), "ids": ids })).into_response()
 }
 
-fn delay_profile_row_to_radarr(idx: usize, row: &Value) -> Value {
-    let raw_id = row.get("id").and_then(Value::as_str).unwrap_or_default();
-    let id = radarr_stable_id(raw_id, idx as u64 + 1);
-    let pj = row.get("profile_json").unwrap_or(row);
-    let order = row
-        .get("order_index")
-        .or_else(|| pj.get("order"))
-        .and_then(Value::as_i64)
-        .unwrap_or(idx as i64 + 1);
-    json!({
-        "id": id,
-        "monarrId": raw_id,
-        "enableUsenet": pj.get("enableUsenet").or_else(|| pj.get("enable_usenet")).and_then(Value::as_bool).unwrap_or(true),
-        "enableTorrent": pj.get("enableTorrent").or_else(|| pj.get("enable_torrent")).and_then(Value::as_bool).unwrap_or(true),
-        "preferredProtocol": pj.get("preferredProtocol").or_else(|| pj.get("preferred_protocol")).and_then(Value::as_str).unwrap_or("usenet"),
-        "usenetDelay": pj.get("usenetDelay").or_else(|| pj.get("usenet_delay_mins")).and_then(Value::as_u64).unwrap_or(0),
-        "torrentDelay": pj.get("torrentDelay").or_else(|| pj.get("torrent_delay_mins")).and_then(Value::as_u64).unwrap_or(0),
-        "bypassIfHighestQuality": pj.get("bypassIfHighestQuality").or_else(|| pj.get("bypass_if_highest_quality")).and_then(Value::as_bool).unwrap_or(false),
-        "bypassIfAboveCustomFormatScore": pj.get("bypassIfAboveCustomFormatScore").or_else(|| pj.get("bypass_if_above_custom_format_score")).and_then(Value::as_bool).unwrap_or(false),
-        "minimumCustomFormatScore": pj.get("minimumCustomFormatScore").or_else(|| pj.get("minimum_custom_format_score")).and_then(Value::as_i64).unwrap_or(0),
-        "order": order,
-        "tags": pj.get("tags").and_then(Value::as_array).cloned().unwrap_or_default(),
-    })
+fn delay_profile_row_to_radarr(row: &Value, labels: &HashMap<u64, String>) -> Value {
+    let mut dto = arr_compat::delay_profile_dto(row, MediaKind::Movie, labels);
+    dto["monarrId"] = json!(row.get("id").and_then(Value::as_str).unwrap_or_default());
+    dto
 }
 
-fn delay_profile_body_to_req(
-    body: &Value,
-    id_override: Option<String>,
-    order_override: Option<i64>,
-) -> Value {
-    let order_index = order_override
-        .or_else(|| {
-            body.get("order")
-                .or_else(|| body.get("order_index"))
-                .and_then(Value::as_i64)
-        })
-        .unwrap_or(1);
-    let name = body
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Delay Profile");
-    let mut profile_json = body.clone();
-    if let Some(obj) = profile_json.as_object_mut() {
-        obj.insert("order".to_string(), json!(order_index));
-    }
-    let mut req = json!({
-        "kind": "movie",
-        "name": name,
-        "order_index": order_index,
-        "profile_json": profile_json,
-    });
-    if let Some(rid) = id_override {
-        if let Some(obj) = req.as_object_mut() {
-            obj.insert("id".to_string(), json!(rid));
-        }
-    }
-    req
-}
-
-async fn resolve_delay_profile_row(
+async fn delay_profile_rows(
     st: &WebAppState,
-    id: u64,
-) -> std::result::Result<Option<(usize, Value)>, Response> {
-    let rows = match st.control.delay_profiles_list(Some(MediaKind::Movie)).await {
-        Ok(Value::Array(arr)) => arr,
+) -> std::result::Result<(Vec<Value>, HashMap<u64, String>), Response> {
+    let mut rows = match st.control.delay_profiles_list(Some(MediaKind::Movie)).await {
+        Ok(Value::Array(rows)) => rows,
         Ok(_) => Vec::new(),
+        Err(e) if e.is_module_unavailable() => Vec::new(),
         Err(e) => return Err(monarr_err_response(&e)),
     };
-    Ok(rows.into_iter().enumerate().find(|(idx, r)| {
-        let raw = r.get("id").and_then(Value::as_str).unwrap_or_default();
-        radarr_stable_id(raw, *idx as u64 + 1) == id || raw == id.to_string()
-    }))
+    rows.sort_by_key(|r| {
+        r.get("order_index")
+            .and_then(Value::as_i64)
+            .unwrap_or(i64::MAX)
+    });
+    Ok((rows, arr_compat::tag_labels_by_id(st, DOMAIN).await?))
 }
 
 async fn delay_profile_list(
@@ -5779,23 +5563,15 @@ async fn delay_profile_list(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    match st.control.delay_profiles_list(Some(MediaKind::Movie)).await {
-        Ok(Value::Array(mut rows)) => {
-            rows.sort_by_key(|r| {
-                r.get("order_index")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(i64::MAX)
-            });
+    match delay_profile_rows(&st).await {
+        Ok((rows, labels)) => {
             let mapped: Vec<Value> = rows
                 .iter()
-                .enumerate()
-                .map(|(idx, r)| delay_profile_row_to_radarr(idx, r))
+                .map(|r| delay_profile_row_to_radarr(r, &labels))
                 .collect();
             Json(Value::Array(mapped)).into_response()
         }
-        Ok(_) => Json(json!([])).into_response(),
-        Err(e) if e.is_module_unavailable() => Json(json!([])).into_response(),
-        Err(e) => monarr_err_response(&e),
+        Err(resp) => resp,
     }
 }
 
@@ -5808,12 +5584,12 @@ async fn delay_profile_get(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    match resolve_delay_profile_row(&st, id).await {
-        Ok(Some((idx, row))) => Json(delay_profile_row_to_radarr(idx, &row)).into_response(),
-        Ok(None) => json_err(
-            StatusCode::NOT_FOUND,
-            format!("delayprofile {id} not found"),
-        ),
+    let (rows, labels) = match delay_profile_rows(&st).await {
+        Ok(loaded) => loaded,
+        Err(resp) => return resp,
+    };
+    match arr_compat::find_row_by_compat_id(&rows, id, "delayprofile") {
+        Ok(row) => Json(delay_profile_row_to_radarr(row, &labels)).into_response(),
         Err(resp) => resp,
     }
 }
@@ -5828,19 +5604,20 @@ async fn delay_profile_create(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    if !body.is_object() {
-        return json_err(
-            StatusCode::BAD_REQUEST,
-            "delayprofile expects a JSON object",
-        );
-    }
-    let req = delay_profile_body_to_req(&body, None, None);
+    let labels = match arr_compat::tag_labels_by_id(&st, DOMAIN).await {
+        Ok(labels) => labels,
+        Err(resp) => return resp,
+    };
+    let req = match arr_compat::delay_profile_request(&body, None, MediaKind::Movie, 1, &labels) {
+        Ok(req) => req,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+    };
     match st.control.upsert_delay_profile(req).await {
         Ok(v) => {
             cache.invalidate_arr_compat().await;
             (
                 StatusCode::CREATED,
-                Json(delay_profile_row_to_radarr(0, &v)),
+                Json(delay_profile_row_to_radarr(&v, &labels)),
             )
                 .into_response()
         }
@@ -5859,33 +5636,23 @@ async fn delay_profile_update(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    if !body.is_object() {
-        return json_err(
-            StatusCode::BAD_REQUEST,
-            "delayprofile expects a JSON object",
-        );
-    }
-    let existing = match resolve_delay_profile_row(&st, id).await {
-        Ok(Some((idx, row))) => (idx, row),
-        Ok(None) => {
-            return json_err(
-                StatusCode::NOT_FOUND,
-                format!("delayprofile {id} not found"),
-            );
-        }
+    let (rows, labels) = match delay_profile_rows(&st).await {
+        Ok(loaded) => loaded,
         Err(resp) => return resp,
     };
-    let raw_id = existing
-        .1
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let req = delay_profile_body_to_req(&body, Some(raw_id), None);
+    let row = match arr_compat::find_row_by_compat_id(&rows, id, "delayprofile") {
+        Ok(row) => row,
+        Err(resp) => return resp,
+    };
+    let req =
+        match arr_compat::delay_profile_request(&body, Some(row), MediaKind::Movie, 1, &labels) {
+            Ok(req) => req,
+            Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+        };
     match st.control.upsert_delay_profile(req).await {
         Ok(v) => {
             cache.invalidate_arr_compat().await;
-            Json(delay_profile_row_to_radarr(existing.0, &v)).into_response()
+            Json(delay_profile_row_to_radarr(&v, &labels)).into_response()
         }
         Err(e) => monarr_err_response(&e),
     }
@@ -5901,21 +5668,14 @@ async fn delay_profile_delete(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let existing = match resolve_delay_profile_row(&st, id).await {
-        Ok(Some((_, row))) => row,
-        Ok(None) => {
-            return json_err(
-                StatusCode::NOT_FOUND,
-                format!("delayprofile {id} not found"),
-            );
-        }
+    let resolved = match delay_profile_rows(&st)
+        .await
+        .and_then(|(rows, _)| arr_compat::find_row_id_by_compat_id(&rows, id, "delayprofile"))
+    {
+        Ok(rid) => rid,
         Err(resp) => return resp,
     };
-    let raw_id = existing
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    match st.control.delete_delay_profile(raw_id).await {
+    match st.control.delete_delay_profile(&resolved).await {
         Ok(v) => {
             cache.invalidate_arr_compat().await;
             Json(v).into_response()
@@ -5942,113 +5702,70 @@ async fn delay_profile_reorder(
     let after_id = q
         .after
         .or_else(|| body.get("after").and_then(Value::as_u64));
-    let mut rows = match st.control.delay_profiles_list(Some(MediaKind::Movie)).await {
-        Ok(Value::Array(arr)) => arr,
-        Ok(_) => Vec::new(),
-        Err(e) => return monarr_err_response(&e),
-    };
-    rows.sort_by_key(|r| {
-        r.get("order_index")
-            .and_then(Value::as_i64)
-            .unwrap_or(i64::MAX)
-    });
-    let Some(pos) = rows.iter().enumerate().position(|(idx, r)| {
-        let raw = r.get("id").and_then(Value::as_str).unwrap_or_default();
-        radarr_stable_id(raw, idx as u64 + 1) == id || raw == id.to_string()
-    }) else {
-        return json_err(
-            StatusCode::NOT_FOUND,
-            format!("delayprofile {id} not found"),
-        );
-    };
-    let moved = rows.remove(pos);
-    let insert_idx = match after_id {
-        Some(target) if target > 0 => rows
-            .iter()
-            .enumerate()
-            .position(|(idx, r)| {
-                let raw = r.get("id").and_then(Value::as_str).unwrap_or_default();
-                radarr_stable_id(raw, idx as u64 + 1) == target || raw == target.to_string()
-            })
-            .map(|p| p + 1)
-            .unwrap_or(rows.len()),
-        _ => 0,
-    };
-    rows.insert(insert_idx, moved);
-
-    let mut out = Vec::with_capacity(rows.len());
-    for (new_idx, row) in rows.iter().enumerate() {
-        let raw_id = row
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let pj = row.get("profile_json").unwrap_or(row);
-        let req = delay_profile_body_to_req(pj, Some(raw_id), Some((new_idx + 1) as i64));
-        match st.control.upsert_delay_profile(req).await {
-            Ok(saved) => out.push(delay_profile_row_to_radarr(new_idx, &saved)),
-            Err(e) => return monarr_err_response(&e),
+    match arr_compat::reorder_delay_profiles(&st, DOMAIN, id, after_id).await {
+        Ok((rows, labels)) => {
+            cache.invalidate_arr_compat().await;
+            let mapped: Vec<Value> = rows
+                .iter()
+                .map(|r| delay_profile_row_to_radarr(r, &labels))
+                .collect();
+            Json(Value::Array(mapped)).into_response()
         }
+        Err(resp) => resp,
     }
-    cache.invalidate_arr_compat().await;
-    Json(Value::Array(out)).into_response()
 }
 
-fn release_profile_row_to_radarr(idx: usize, row: &Value) -> Value {
-    let raw_id = row.get("id").and_then(Value::as_str).unwrap_or_default();
-    let id = radarr_stable_id(raw_id, idx as u64 + 1);
-    let pj = row.get("profile_json").unwrap_or(row);
-    json!({
-        "id": id,
-        "monarrId": raw_id,
-        "name": row.get("name").or_else(|| pj.get("name")).and_then(Value::as_str).unwrap_or("Release Profile"),
-        "enabled": row.get("enabled").or_else(|| pj.get("enabled")).and_then(Value::as_bool).unwrap_or(true),
-        "required": pj.get("required").cloned().unwrap_or_else(|| json!([])),
-        "ignored": pj.get("ignored").cloned().unwrap_or_else(|| json!([])),
-        "indexerId": pj.get("indexerId").or_else(|| pj.get("indexer_id")).and_then(Value::as_u64).unwrap_or(0),
-        "tags": pj.get("tags").and_then(Value::as_array).cloned().unwrap_or_default(),
-    })
+fn release_profile_row_to_radarr(row: &Value, labels: &HashMap<u64, String>) -> Value {
+    let mut dto = arr_compat::release_profile_dto(row, MediaKind::Movie, labels);
+    dto["monarrId"] = json!(row.get("id").and_then(Value::as_str).unwrap_or_default());
+    dto
 }
 
-fn release_profile_body_to_req(body: &Value, id_override: Option<String>) -> Value {
-    let name = body
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Release Profile");
-    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-    let mut req = json!({
-        "kind": "movie",
-        "name": name,
-        "enabled": enabled,
-        "profile_json": body,
-    });
-    if let Some(rid) = id_override {
-        if let Some(obj) = req.as_object_mut() {
-            obj.insert("id".to_string(), json!(rid));
-        }
-    }
-    req
-}
-
-async fn resolve_release_profile_row(
+async fn release_profile_rows(
     st: &WebAppState,
-    id: u64,
-) -> std::result::Result<Option<(usize, Value)>, Response> {
+) -> std::result::Result<(Vec<Value>, HashMap<u64, String>), Response> {
     let rows = match st
         .control
         .release_profiles_list(Some(MediaKind::Movie))
         .await
     {
-        Ok(Value::Array(arr)) => arr,
+        Ok(Value::Array(rows)) => rows,
         Ok(_) => Vec::new(),
+        Err(e) if e.is_module_unavailable() => Vec::new(),
         Err(e) => return Err(monarr_err_response(&e)),
     };
-    Ok(rows.into_iter().enumerate().find(|(idx, r)| {
-        let raw = r.get("id").and_then(Value::as_str).unwrap_or_default();
-        radarr_stable_id(raw, *idx as u64 + 1) == id || raw == id.to_string()
-    }))
+    Ok((rows, arr_compat::tag_labels_by_id(st, DOMAIN).await?))
+}
+
+async fn save_release_profile(
+    st: &WebAppState,
+    cache: &WebReadCache,
+    body: &Value,
+    existing: Option<&Value>,
+    labels: &HashMap<u64, String>,
+    done: StatusCode,
+) -> Response {
+    let indexers = match arr_compat::release_profile_indexers(st, body, existing).await {
+        Ok(indexers) => indexers,
+        Err(resp) => return resp,
+    };
+    let req = match arr_compat::release_profile_request(
+        body,
+        existing,
+        MediaKind::Movie,
+        indexers,
+        labels,
+    ) {
+        Ok(req) => req,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+    };
+    match st.control.upsert_release_profile(req).await {
+        Ok(v) => {
+            cache.invalidate_arr_compat().await;
+            (done, Json(release_profile_row_to_radarr(&v, labels))).into_response()
+        }
+        Err(e) => monarr_err_response(&e),
+    }
 }
 
 async fn release_profile_list(
@@ -6059,22 +5776,15 @@ async fn release_profile_list(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    match st
-        .control
-        .release_profiles_list(Some(MediaKind::Movie))
-        .await
-    {
-        Ok(Value::Array(rows)) => {
+    match release_profile_rows(&st).await {
+        Ok((rows, labels)) => {
             let mapped: Vec<Value> = rows
                 .iter()
-                .enumerate()
-                .map(|(idx, r)| release_profile_row_to_radarr(idx, r))
+                .map(|r| release_profile_row_to_radarr(r, &labels))
                 .collect();
             Json(Value::Array(mapped)).into_response()
         }
-        Ok(_) => Json(json!([])).into_response(),
-        Err(e) if e.is_module_unavailable() => Json(json!([])).into_response(),
-        Err(e) => monarr_err_response(&e),
+        Err(resp) => resp,
     }
 }
 
@@ -6087,12 +5797,12 @@ async fn release_profile_get(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    match resolve_release_profile_row(&st, id).await {
-        Ok(Some((idx, row))) => Json(release_profile_row_to_radarr(idx, &row)).into_response(),
-        Ok(None) => json_err(
-            StatusCode::NOT_FOUND,
-            format!("releaseprofile {id} not found"),
-        ),
+    let (rows, labels) = match release_profile_rows(&st).await {
+        Ok(loaded) => loaded,
+        Err(resp) => return resp,
+    };
+    match arr_compat::find_row_by_compat_id(&rows, id, "releaseprofile") {
+        Ok(row) => Json(release_profile_row_to_radarr(row, &labels)).into_response(),
         Err(resp) => resp,
     }
 }
@@ -6107,24 +5817,11 @@ async fn release_profile_create(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    if !body.is_object() {
-        return json_err(
-            StatusCode::BAD_REQUEST,
-            "releaseprofile expects a JSON object",
-        );
-    }
-    let req = release_profile_body_to_req(&body, None);
-    match st.control.upsert_release_profile(req).await {
-        Ok(v) => {
-            cache.invalidate_arr_compat().await;
-            (
-                StatusCode::CREATED,
-                Json(release_profile_row_to_radarr(0, &v)),
-            )
-                .into_response()
-        }
-        Err(e) => monarr_err_response(&e),
-    }
+    let labels = match arr_compat::tag_labels_by_id(&st, DOMAIN).await {
+        Ok(labels) => labels,
+        Err(resp) => return resp,
+    };
+    save_release_profile(&st, &cache, &body, None, &labels, StatusCode::CREATED).await
 }
 
 async fn release_profile_update(
@@ -6138,35 +5835,15 @@ async fn release_profile_update(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    if !body.is_object() {
-        return json_err(
-            StatusCode::BAD_REQUEST,
-            "releaseprofile expects a JSON object",
-        );
-    }
-    let existing = match resolve_release_profile_row(&st, id).await {
-        Ok(Some((idx, row))) => (idx, row),
-        Ok(None) => {
-            return json_err(
-                StatusCode::NOT_FOUND,
-                format!("releaseprofile {id} not found"),
-            );
-        }
+    let (rows, labels) = match release_profile_rows(&st).await {
+        Ok(loaded) => loaded,
         Err(resp) => return resp,
     };
-    let raw_id = existing
-        .1
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let req = release_profile_body_to_req(&body, Some(raw_id));
-    match st.control.upsert_release_profile(req).await {
-        Ok(v) => {
-            cache.invalidate_arr_compat().await;
-            Json(release_profile_row_to_radarr(existing.0, &v)).into_response()
+    match arr_compat::find_row_by_compat_id(&rows, id, "releaseprofile") {
+        Ok(row) => {
+            save_release_profile(&st, &cache, &body, Some(row), &labels, StatusCode::OK).await
         }
-        Err(e) => monarr_err_response(&e),
+        Err(resp) => resp,
     }
 }
 
@@ -6180,21 +5857,14 @@ async fn release_profile_delete(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let existing = match resolve_release_profile_row(&st, id).await {
-        Ok(Some((_, row))) => row,
-        Ok(None) => {
-            return json_err(
-                StatusCode::NOT_FOUND,
-                format!("releaseprofile {id} not found"),
-            );
-        }
+    let resolved = match release_profile_rows(&st)
+        .await
+        .and_then(|(rows, _)| arr_compat::find_row_id_by_compat_id(&rows, id, "releaseprofile"))
+    {
+        Ok(rid) => rid,
         Err(resp) => return resp,
     };
-    let raw_id = existing
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    match st.control.delete_release_profile(raw_id).await {
+    match st.control.delete_release_profile(&resolved).await {
         Ok(v) => {
             cache.invalidate_arr_compat().await;
             Json(v).into_response()
@@ -6315,25 +5985,10 @@ async fn collection_get(
     }
 }
 
-fn radarr_stable_id(raw: &str, fallback: u64) -> u64 {
-    raw.rsplit(':')
-        .next()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or_else(|| {
-            let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ fallback;
-            for b in raw.as_bytes() {
-                h ^= u64::from(*b);
-                h = h.wrapping_mul(0x0100_0000_01b3);
-            }
-            (h & 0x7fff_ffff).max(1)
-        })
-}
-
-fn import_list_row_to_radarr(idx: usize, row: &Value) -> Value {
+fn import_list_row_to_radarr(row: &Value, labels: &HashMap<u64, String>) -> Value {
     let raw_id = row.get("id").and_then(Value::as_str).unwrap_or_default();
-    let id = radarr_stable_id(raw_id, idx as u64 + 1);
     let mut dto = json!({
-        "id": id,
+        "id": arr_compat::row_compat_id(row).unwrap_or(0),
         "monarrId": raw_id,
         "name": row.get("name").cloned().unwrap_or_else(|| json!("Import List")),
         "enabled": row.get("enabled").and_then(Value::as_bool).unwrap_or(true),
@@ -6341,48 +5996,18 @@ fn import_list_row_to_radarr(idx: usize, row: &Value) -> Value {
         "searchOnAdd": row.get("search_on_add").and_then(Value::as_bool).unwrap_or(false),
         "implementation": row.get("provider").cloned().unwrap_or_else(|| json!("rss_feed")),
         "rootFolderPath": row.get("root_path").cloned().unwrap_or_else(|| json!("/media/movies")),
-        "fields": [],
+        "fields": arr_compat::import_list_fields(row, DOMAIN),
+        "tags": arr_compat::import_list_tags(row, labels),
     });
     scrub_arr_field_secrets(&mut dto);
     dto
 }
 
-fn radarr_import_list_body_to_req(body: &Value, id_override: Option<String>) -> Value {
-    let mut out = json!({
-        "name": body.get("name").and_then(Value::as_str).unwrap_or("Import List"),
-        "kind": "movie",
-        "provider": body.get("provider").or_else(|| body.get("implementation")).and_then(Value::as_str).unwrap_or("rss_feed"),
-        "enabled": body.get("enabled").or_else(|| body.get("enable")).and_then(Value::as_bool).unwrap_or(true),
-        "enable_auto_add": body.get("enableAuto").or_else(|| body.get("enable_auto_add")).and_then(Value::as_bool).unwrap_or(true),
-        "search_on_add": body.get("searchOnAdd").or_else(|| body.get("search_on_add")).and_then(Value::as_bool).unwrap_or(false),
-        "root_path": body.get("rootFolderPath").or_else(|| body.get("root_path")).cloned().unwrap_or(Value::Null),
-    });
-    if let Some(rid) = id_override {
-        if let Some(obj) = out.as_object_mut() {
-            obj.insert("id".to_string(), json!(rid));
-        }
-    }
-    out
-}
-
-async fn resolve_radarr_import_list_id(st: &WebAppState, id: u64) -> Option<String> {
-    let v = st
-        .control
-        .list_import_lists(Some(MediaKind::Movie))
-        .await
-        .ok()?;
-    let arr = v
-        .get("items")
-        .and_then(Value::as_array)
-        .or_else(|| v.as_array())?;
-    arr.iter().enumerate().find_map(|(idx, r)| {
-        let raw = r.get("id").and_then(Value::as_str)?;
-        if radarr_stable_id(raw, idx as u64 + 1) == id || raw == id.to_string() {
-            Some(raw.to_string())
-        } else {
-            None
-        }
-    })
+async fn load_import_lists(
+    st: &WebAppState,
+) -> std::result::Result<(Vec<Value>, HashMap<u64, String>), Response> {
+    let rows = arr_compat::import_list_rows(st, DOMAIN).await?;
+    Ok((rows, arr_compat::tag_labels_by_id(st, DOMAIN).await?))
 }
 
 async fn importlist_list(
@@ -6393,23 +6018,20 @@ async fn importlist_list(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    match st.control.list_import_lists(Some(MediaKind::Movie)).await {
-        Ok(v) => {
-            let arr = v
-                .get("items")
-                .and_then(Value::as_array)
-                .or_else(|| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let mapped: Vec<Value> = arr
+    let rows = match st.control.list_import_lists(Some(MediaKind::Movie)).await {
+        Ok(v) => arr_compat::listed_items(&v),
+        Err(e) if e.is_module_unavailable() => Vec::new(),
+        Err(e) => return monarr_err_response(&e),
+    };
+    match arr_compat::tag_labels_by_id(&st, DOMAIN).await {
+        Ok(labels) => {
+            let mapped: Vec<Value> = rows
                 .iter()
-                .enumerate()
-                .map(|(idx, r)| import_list_row_to_radarr(idx, r))
+                .map(|r| import_list_row_to_radarr(r, &labels))
                 .collect();
             Json(Value::Array(mapped)).into_response()
         }
-        Err(e) if e.is_module_unavailable() => Json(json!([])).into_response(),
-        Err(e) => monarr_err_response(&e),
+        Err(resp) => resp,
     }
 }
 
@@ -6426,9 +6048,20 @@ async fn importlist_create(
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
     }
-    let req = radarr_import_list_body_to_req(&body, None);
+    let labels = match arr_compat::tag_labels_by_id(&st, DOMAIN).await {
+        Ok(labels) => labels,
+        Err(resp) => return resp,
+    };
+    let req = match arr_compat::import_list_request(&body, None, DOMAIN, &labels) {
+        Ok(req) => req,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+    };
     match st.control.upsert_import_list(req).await {
-        Ok(v) => (StatusCode::CREATED, Json(import_list_row_to_radarr(0, &v))).into_response(),
+        Ok(v) => (
+            StatusCode::CREATED,
+            Json(import_list_row_to_radarr(&v, &labels)),
+        )
+            .into_response(),
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -6442,25 +6075,13 @@ async fn importlist_get(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    match st.control.list_import_lists(Some(MediaKind::Movie)).await {
-        Ok(v) => {
-            let arr = v
-                .get("items")
-                .and_then(Value::as_array)
-                .or_else(|| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let found = arr
-                .iter()
-                .enumerate()
-                .map(|(idx, r)| import_list_row_to_radarr(idx, r))
-                .find(|item| item.get("id").and_then(Value::as_u64) == Some(id));
-            match found {
-                Some(item) => Json(item).into_response(),
-                None => json_err(StatusCode::NOT_FOUND, format!("importlist {id} not found")),
-            }
-        }
-        Err(e) => monarr_err_response(&e),
+    let (rows, labels) = match load_import_lists(&st).await {
+        Ok(loaded) => loaded,
+        Err(resp) => return resp,
+    };
+    match arr_compat::find_row_by_compat_id(&rows, id, "importlist") {
+        Ok(row) => Json(import_list_row_to_radarr(row, &labels)).into_response(),
+        Err(resp) => resp,
     }
 }
 
@@ -6478,12 +6099,20 @@ async fn importlist_update(
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
     }
-    let resolved = resolve_radarr_import_list_id(&st, id)
-        .await
-        .unwrap_or_else(|| id.to_string());
-    let req = radarr_import_list_body_to_req(&body, Some(resolved));
+    let (rows, labels) = match load_import_lists(&st).await {
+        Ok(loaded) => loaded,
+        Err(resp) => return resp,
+    };
+    let row = match arr_compat::find_row_by_compat_id(&rows, id, "importlist") {
+        Ok(row) => row,
+        Err(resp) => return resp,
+    };
+    let req = match arr_compat::import_list_request(&body, Some(row), DOMAIN, &labels) {
+        Ok(req) => req,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+    };
     match st.control.upsert_import_list(req).await {
-        Ok(v) => Json(import_list_row_to_radarr(0, &v)).into_response(),
+        Ok(v) => Json(import_list_row_to_radarr(&v, &labels)).into_response(),
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -6501,8 +6130,12 @@ async fn importlist_delete(
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
     }
-    let Some(resolved) = resolve_radarr_import_list_id(&st, id).await else {
-        return json_err(StatusCode::NOT_FOUND, format!("importlist {id} not found"));
+    let resolved = match arr_compat::import_list_rows(&st, DOMAIN)
+        .await
+        .and_then(|rows| arr_compat::find_row_id_by_compat_id(&rows, id, "importlist"))
+    {
+        Ok(rid) => rid,
+        Err(resp) => return resp,
     };
     match st.control.delete_import_list(&resolved).await {
         Ok(v) => Json(v).into_response(),
@@ -6548,7 +6181,8 @@ async fn importlist_schema(
             "minRefreshInterval": "12:00:00",
             "fields": [
                 { "name": "username", "label": "Username", "type": "textbox", "value": "" },
-                { "name": "listname", "label": "List Name", "type": "textbox", "value": "" }
+                { "name": "listname", "label": "List Name", "type": "textbox", "value": "" },
+                { "name": "clientId", "label": "Client ID", "type": "password", "value": "" }
             ],
             "tags": []
         },
@@ -6683,25 +6317,16 @@ async fn importlist_testall(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let lists = match st.control.list_import_lists(Some(MediaKind::Movie)).await {
-        Ok(v) => v
-            .get("items")
-            .and_then(Value::as_array)
-            .or_else(|| v.as_array())
-            .cloned()
-            .unwrap_or_default(),
-        Err(e) => return monarr_err_response(&e),
+    let (lists, labels) = match load_import_lists(&st).await {
+        Ok(loaded) => loaded,
+        Err(resp) => return resp,
     };
     let mut results = Vec::with_capacity(lists.len());
-    for (idx, row) in lists.iter().enumerate() {
-        let dto = import_list_row_to_radarr(idx, row);
-        let id = dto
-            .get("id")
-            .and_then(Value::as_u64)
-            .unwrap_or(idx as u64 + 1);
+    for row in &lists {
+        let dto = import_list_row_to_radarr(row, &labels);
         let failures = validate_import_list_payload(&dto);
         results.push(json!({
-            "id": id,
+            "id": dto["id"],
             "isValid": failures.is_empty(),
             "validationFailures": failures,
         }));
@@ -6732,11 +6357,12 @@ async fn importlist_action(
         );
     }
     if let Some(target_id) = body.get("id").and_then(Value::as_u64).filter(|&n| n > 0) {
-        let Some(resolved) = resolve_radarr_import_list_id(&st, target_id).await else {
-            return json_err(
-                StatusCode::NOT_FOUND,
-                format!("importlist {target_id} not found"),
-            );
+        let resolved = match arr_compat::import_list_rows(&st, DOMAIN)
+            .await
+            .and_then(|rows| arr_compat::find_row_id_by_compat_id(&rows, target_id, "importlist"))
+        {
+            Ok(rid) => rid,
+            Err(resp) => return resp,
         };
         return match st.control.sync_import_list(&resolved).await {
             Ok(rep) => {
@@ -6793,53 +6419,38 @@ async fn importlist_bulk_update(
             return resp;
         }
     }
-    let existing = match st.control.list_import_lists(Some(MediaKind::Movie)).await {
-        Ok(v) => v
-            .get("items")
-            .and_then(Value::as_array)
-            .or_else(|| v.as_array())
-            .cloned()
-            .unwrap_or_default(),
-        Err(e) => return monarr_err_response(&e),
+    let (rows, labels) = match load_import_lists(&st).await {
+        Ok(loaded) => loaded,
+        Err(resp) => return resp,
     };
-    let mut resolved_rows = Vec::with_capacity(ids.len());
-    for &id in &ids {
-        let matched = existing.iter().enumerate().find(|(idx, r)| {
-            r.get("id").and_then(Value::as_str).is_some_and(|raw| {
-                radarr_stable_id(raw, *idx as u64 + 1) == id || raw == id.to_string()
-            })
-        });
-        let Some((idx, row)) = matched else {
-            return json_err(StatusCode::NOT_FOUND, format!("importlist {id} not found"));
-        };
-        resolved_rows.push((idx, row.clone()));
-    }
-    let mut updated = Vec::with_capacity(resolved_rows.len());
-    for (idx, row) in resolved_rows {
-        let raw_id = row
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let mut merged = import_list_row_to_radarr(idx, &row);
-        if let Some(obj) = merged.as_object_mut() {
-            for k in [
-                "enabled",
-                "enable",
-                "enableAuto",
-                "searchOnAdd",
-                "rootFolderPath",
-                "qualityProfileId",
-                "tags",
-            ] {
-                if let Some(val) = body.get(k) {
-                    obj.insert(k.to_string(), val.clone());
-                }
-            }
+    let mut patch = json!({});
+    for key in [
+        "enabled",
+        "enable",
+        "enableAuto",
+        "enableAutomaticAdd",
+        "searchOnAdd",
+        "rootFolderPath",
+    ] {
+        if let Some(v) = body.get(key) {
+            patch[key] = v.clone();
         }
-        let req = radarr_import_list_body_to_req(&merged, Some(raw_id));
+    }
+    let mut requests = Vec::with_capacity(ids.len());
+    for &id in &ids {
+        let row = match arr_compat::find_row_by_compat_id(&rows, id, "importlist") {
+            Ok(row) => row,
+            Err(resp) => return resp,
+        };
+        match arr_compat::import_list_request(&patch, Some(row), DOMAIN, &labels) {
+            Ok(req) => requests.push(req),
+            Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+        }
+    }
+    let mut updated = Vec::with_capacity(requests.len());
+    for req in requests {
         match st.control.upsert_import_list(req).await {
-            Ok(v) => updated.push(import_list_row_to_radarr(idx, &v)),
+            Ok(v) => updated.push(import_list_row_to_radarr(&v, &labels)),
             Err(e) => return monarr_err_response(&e),
         }
     }
@@ -6863,12 +6474,16 @@ async fn importlist_bulk_delete(
         Ok(ids) => ids,
         Err(resp) => return resp,
     };
+    let rows = match arr_compat::import_list_rows(&st, DOMAIN).await {
+        Ok(rows) => rows,
+        Err(resp) => return resp,
+    };
     let mut resolved = Vec::with_capacity(ids.len());
     for &id in &ids {
-        let Some(rid) = resolve_radarr_import_list_id(&st, id).await else {
-            return json_err(StatusCode::NOT_FOUND, format!("importlist {id} not found"));
-        };
-        resolved.push(rid);
+        match arr_compat::find_row_id_by_compat_id(&rows, id, "importlist") {
+            Ok(rid) => resolved.push(rid),
+            Err(resp) => return resp,
+        }
     }
     for rid in &resolved {
         if let Err(e) = st.control.delete_import_list(rid).await {
@@ -7815,7 +7430,7 @@ fn extract_alttitles_for_movie(movie: &Value) -> Vec<Value> {
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(primary))
     {
         if seen.insert(orig.to_ascii_lowercase()) {
-            let aid = radarr_stable_id(&format!("alt:{movie_id}:orig:{orig}"), 1);
+            let aid = monarr_scoring::compat_row_id(&format!("alt:{movie_id}:orig:{orig}"));
             out.push(json!({
                 "id": aid,
                 "sourceType": "tmdb",
@@ -7845,7 +7460,7 @@ fn extract_alttitles_for_movie(movie: &Value) -> Vec<Value> {
                 .and_then(Value::as_u64)
                 .filter(|&n| n > 0)
                 .unwrap_or_else(|| {
-                    radarr_stable_id(&format!("alt:{movie_id}:{idx}:{t}"), idx as u64 + 2)
+                    monarr_scoring::compat_row_id(&format!("alt:{movie_id}:{idx}:{t}"))
                 });
             out.push(json!({
                 "id": aid,
@@ -8322,9 +7937,9 @@ async fn customfilter_delete(
     }
 }
 
-fn map_native_indexer_to_radarr(idx: usize, row: &Value) -> Value {
+fn map_native_indexer_to_radarr(row: &Value) -> Value {
     let raw_id = row.get("id").and_then(Value::as_str).unwrap_or_default();
-    let id = radarr_stable_id(raw_id, idx as u64 + 1);
+    let id = monarr_scoring::compat_row_id(raw_id);
     let name = row.get("name").and_then(Value::as_str).unwrap_or("Indexer");
     let kind = row
         .get("kind")
@@ -8447,7 +8062,9 @@ fn radarr_indexer_body_to_native(
     Ok(req)
 }
 
-async fn load_native_indexers(st: &WebAppState) -> std::result::Result<Vec<Value>, Response> {
+pub(crate) async fn load_native_indexers(
+    st: &WebAppState,
+) -> std::result::Result<Vec<Value>, Response> {
     match st.control.list_indexers().await {
         Ok(val) => Ok(val
             .get("indexers")
@@ -8472,11 +8089,7 @@ async fn indexer_list(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let mapped: Vec<Value> = rows
-        .iter()
-        .enumerate()
-        .map(|(idx, r)| map_native_indexer_to_radarr(idx, r))
-        .collect();
+    let mapped: Vec<Value> = rows.iter().map(map_native_indexer_to_radarr).collect();
     Json(Value::Array(mapped)).into_response()
 }
 
@@ -8493,14 +8106,9 @@ async fn indexer_get(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    match rows
-        .iter()
-        .enumerate()
-        .map(|(idx, r)| map_native_indexer_to_radarr(idx, r))
-        .find(|d| d.get("id").and_then(Value::as_u64) == Some(id))
-    {
-        Some(found) => Json(found).into_response(),
-        None => json_err(StatusCode::NOT_FOUND, format!("indexer {id} not found")),
+    match arr_compat::find_row_by_compat_id(&rows, id, "indexer") {
+        Ok(row) => Json(map_native_indexer_to_radarr(row)).into_response(),
+        Err(resp) => resp,
     }
 }
 
@@ -8526,7 +8134,7 @@ async fn indexer_create(
     match st.control.upsert_native_indexer(req).await {
         Ok(saved) => {
             cache.invalidate_arr_compat().await;
-            let mut dto = map_native_indexer_to_radarr(0, &saved);
+            let mut dto = map_native_indexer_to_radarr(&saved);
             scrub_arr_field_secrets(&mut dto);
             (StatusCode::CREATED, Json(dto)).into_response()
         }
@@ -8554,17 +8162,10 @@ async fn indexer_update(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let Some((idx, row)) = rows.iter().enumerate().find(|(i, r)| {
-        let raw = r.get("id").and_then(Value::as_str).unwrap_or_default();
-        radarr_stable_id(raw, *i as u64 + 1) == id || raw == id.to_string()
-    }) else {
-        return json_err(StatusCode::NOT_FOUND, format!("indexer {id} not found"));
+    let raw_id = match arr_compat::find_row_id_by_compat_id(&rows, id, "indexer") {
+        Ok(rid) => rid,
+        Err(resp) => return resp,
     };
-    let raw_id = row
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
     let req = match radarr_indexer_body_to_native(&body, Some(raw_id)) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -8572,7 +8173,7 @@ async fn indexer_update(
     match st.control.upsert_native_indexer(req).await {
         Ok(saved) => {
             cache.invalidate_arr_compat().await;
-            let mut dto = map_native_indexer_to_radarr(idx, &saved);
+            let mut dto = map_native_indexer_to_radarr(&saved);
             scrub_arr_field_secrets(&mut dto);
             Json(dto).into_response()
         }
@@ -8599,12 +8200,9 @@ async fn indexer_delete(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let Some(raw_id) = rows.iter().enumerate().find_map(|(i, r)| {
-        let raw = r.get("id").and_then(Value::as_str)?;
-        (radarr_stable_id(raw, i as u64 + 1) == id || raw == id.to_string())
-            .then(|| raw.to_string())
-    }) else {
-        return json_err(StatusCode::NOT_FOUND, format!("indexer {id} not found"));
+    let raw_id = match arr_compat::find_row_id_by_compat_id(&rows, id, "indexer") {
+        Ok(rid) => rid,
+        Err(resp) => return resp,
     };
     match st.control.delete_native_indexer(&raw_id).await {
         Ok(v) => {
@@ -8640,18 +8238,11 @@ async fn indexer_bulk_update(
     };
     let mut targets = Vec::with_capacity(ids.len());
     for &id in &ids {
-        let Some((idx, row)) = rows.iter().enumerate().find(|(i, r)| {
-            let raw = r.get("id").and_then(Value::as_str).unwrap_or_default();
-            radarr_stable_id(raw, *i as u64 + 1) == id || raw == id.to_string()
-        }) else {
-            return json_err(StatusCode::NOT_FOUND, format!("indexer {id} not found"));
+        let raw_id = match arr_compat::find_row_id_by_compat_id(&rows, id, "indexer") {
+            Ok(rid) => rid,
+            Err(resp) => return resp,
         };
-        let raw_id = row
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        targets.push((idx, raw_id));
+        targets.push(raw_id);
     }
     let mut patch = serde_json::Map::new();
     if let Some(enabled) = body
@@ -8667,13 +8258,13 @@ async fn indexer_bulk_update(
     }
     let patch_val = Value::Object(patch);
     let mut updated = Vec::with_capacity(targets.len());
-    for (idx, raw_id) in targets {
+    for raw_id in targets {
         match st
             .control
             .patch_runtime_indexer(&raw_id, patch_val.clone())
             .await
         {
-            Ok(v) => updated.push(map_native_indexer_to_radarr(idx, &v)),
+            Ok(v) => updated.push(map_native_indexer_to_radarr(&v)),
             Err(e) => return monarr_err_response(&e),
         }
     }
@@ -8706,12 +8297,9 @@ async fn indexer_bulk_delete(
     };
     let mut raw_ids = Vec::with_capacity(ids.len());
     for &id in &ids {
-        let Some(raw_id) = rows.iter().enumerate().find_map(|(i, r)| {
-            let raw = r.get("id").and_then(Value::as_str)?;
-            (radarr_stable_id(raw, i as u64 + 1) == id || raw == id.to_string())
-                .then(|| raw.to_string())
-        }) else {
-            return json_err(StatusCode::NOT_FOUND, format!("indexer {id} not found"));
+        let raw_id = match arr_compat::find_row_id_by_compat_id(&rows, id, "indexer") {
+            Ok(rid) => rid,
+            Err(resp) => return resp,
         };
         raw_ids.push(raw_id);
     }
@@ -8790,11 +8378,7 @@ async fn indexer_test(
             Ok(v) => v,
             Err(resp) => return resp,
         };
-        if let Some(raw_id) = rows.iter().enumerate().find_map(|(i, r)| {
-            let raw = r.get("id").and_then(Value::as_str)?;
-            (radarr_stable_id(raw, i as u64 + 1) == id || raw == id.to_string())
-                .then(|| raw.to_string())
-        }) {
+        if let Ok(raw_id) = arr_compat::find_row_id_by_compat_id(&rows, id, "indexer") {
             return match st.control.test_indexer(&raw_id).await {
                 Ok(msg) => {
                     Json(json!({ "isValid": true, "validationFailures": [], "message": msg }))
@@ -8831,9 +8415,9 @@ async fn indexer_testall(
         Err(resp) => return resp,
     };
     let mut results = Vec::with_capacity(rows.len());
-    for (idx, row) in rows.iter().enumerate() {
+    for row in &rows {
         let raw_id = row.get("id").and_then(Value::as_str).unwrap_or_default();
-        let id = radarr_stable_id(raw_id, idx as u64 + 1);
+        let id = monarr_scoring::compat_row_id(raw_id);
         match st.control.test_indexer(raw_id).await {
             Ok(_) => results.push(json!({
                 "id": id,
@@ -8880,12 +8464,9 @@ async fn indexer_action(
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
-            let Some(raw_id) = rows.iter().enumerate().find_map(|(i, r)| {
-                let raw = r.get("id").and_then(Value::as_str)?;
-                (radarr_stable_id(raw, i as u64 + 1) == id || raw == id.to_string())
-                    .then(|| raw.to_string())
-            }) else {
-                return json_err(StatusCode::NOT_FOUND, format!("indexer {id} not found"));
+            let raw_id = match arr_compat::find_row_id_by_compat_id(&rows, id, "indexer") {
+                Ok(rid) => rid,
+                Err(resp) => return resp,
             };
             match st.control.reset_indexer_circuit(&raw_id).await {
                 Ok(v) => Json(v).into_response(),
@@ -9577,19 +9158,10 @@ async fn config_mediamanagement_put(
             "config/mediamanagement expects a JSON object",
         );
     }
-    let mut patch = serde_json::Map::new();
-    if let Some(hl) = body.get("copyUsingHardlinks").and_then(Value::as_bool) {
-        patch.insert(
-            "storage".to_string(),
-            json!({ "preserve_hardlinks_default": hl }),
-        );
-    }
-    if let Some(extra) = body.get("importExtraFiles").and_then(Value::as_bool) {
-        patch.insert(
-            "media".to_string(),
-            json!({ "artwork_sidecar_read": extra }),
-        );
-    }
+    let patch = match arr_compat::mediamanagement_patch(&st, &body).await {
+        Ok(patch) => patch,
+        Err(resp) => return resp,
+    };
     if !patch.is_empty() {
         if let Err(e) = st.control.patch_config(Value::Object(patch)).await {
             return monarr_err_response(&e);
@@ -12025,6 +11597,9 @@ mod tests {
             self.upserted_cfs.lock().unwrap().push(req.clone());
             Ok(req)
         }
+        async fn quality_profiles_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
+            Ok(json!([{ "id": "radarr:4", "name": "Ultra-HD", "kind": "movie" }]))
+        }
         async fn quality_profile_upsert(&self, req: Value) -> Result<Value> {
             self.upserted_qps.lock().unwrap().push(req.clone());
             Ok(req)
@@ -12983,12 +12558,12 @@ mod tests {
                 "items": [{
                     "id": "il:5",
                     "name": "Top Movies",
-                    "provider": "tmdb_list",
+                    "provider": "tmdb",
                     "enabled": true,
                     "enable_auto_add": true,
                     "search_on_add": false,
                     "root_path": "/media/movies",
-                    "tags": [1]
+                    "tags": ["uhd"]
                 }]
             }))
         }
@@ -13023,6 +12598,15 @@ mod tests {
         async fn quality_definition_upsert(&self, req: Value) -> Result<Value> {
             self.upserted_qdefs.lock().unwrap().push(req.clone());
             Ok(req)
+        }
+        async fn custom_formats_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
+            Ok(json!([{
+                "id": "cf:7",
+                "name": "x265",
+                "kind": "movie",
+                "include_when_renaming": false,
+                "specs_json": []
+            }]))
         }
         async fn arr_compat_custom_formats(&self, _kind: MediaKind) -> Result<Value> {
             Ok(json!([{

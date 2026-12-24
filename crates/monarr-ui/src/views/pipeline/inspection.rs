@@ -157,6 +157,7 @@ impl Inspector {
             if let Ok(timer) = set_interval_with_handle(
                 move || {
                     if document_is_visible()
+                        && !inspecting()
                         && self.data.with_untracked(|v| v.get("info").is_some())
                     {
                         if let Some(h) = self.hash.get_untracked() {

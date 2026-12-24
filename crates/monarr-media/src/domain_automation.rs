@@ -756,17 +756,6 @@ pub fn radarr_compat_movie_id_preferred(item: &CatalogItem) -> u64 {
     deterministic_compat_id(&item.id, 100_000_000)
 }
 
-pub fn compat_quality_profile_id(row_id: &str, prefix: &str, fallback_idx: usize) -> u64 {
-    if let Some(rest) = row_id.strip_prefix(prefix) {
-        if let Ok(parsed) = rest.parse::<u64>() {
-            if parsed > 0 {
-                return parsed;
-            }
-        }
-    }
-    100 + fallback_idx as u64
-}
-
 fn quality_json_for_compat(kind: MediaKind, qm: &QualityModel) -> Value {
     let qid = match kind {
         MediaKind::Movie => qm.quality.radarr_id(),
@@ -1132,7 +1121,11 @@ pub async fn recompute_movie_status(
     if item.status != desired {
         item.status = desired.to_string();
         item.updated_at = now;
-        db.upsert_catalog_item(item).await?;
+        // An import can hold this snapshot for minutes. Store only the verdict, so a
+        // profile or monitoring change made meanwhile survives.
+        let id = item.id.clone();
+        db.with_conn(move |conn| Database::set_catalog_item_status_conn(conn, &id, desired, now))
+            .await?;
         return Ok(true);
     }
     Ok(false)
@@ -1159,15 +1152,12 @@ fn resolve_quality_profile_row_for_movie<'a>(
         .or_else(|| trimmed.strip_prefix("sonarr:"))
         .unwrap_or(trimmed);
     if let Ok(pid) = num_candidate.parse::<u64>() {
-        return profiles
-            .iter()
-            .enumerate()
-            .find(|(idx, p)| {
-                compat_quality_profile_id(&p.id, "radarr:", *idx) == pid
-                    || p.id == pid.to_string()
+        return profiles.iter().find(|p| p.compat_id == pid).or_else(|| {
+            profiles.iter().find(|p| {
+                p.id == pid.to_string()
                     || p.profile_json.get("id").and_then(Value::as_u64) == Some(pid)
             })
-            .map(|(_, p)| p);
+        });
     }
     None
 }
@@ -3377,11 +3367,6 @@ impl MediaManager {
 
     pub async fn arr_compat_quality_profiles(&self, kind: MediaKind) -> Result<Value> {
         kind.ensure_public_catalog()?;
-        let prefix = if kind == MediaKind::Tv {
-            "sonarr:"
-        } else {
-            "radarr:"
-        };
         let rows = self.db.list_quality_profiles(Some(kind)).await?;
         let cf_rows = self
             .db
@@ -3390,13 +3375,8 @@ impl MediaManager {
             .unwrap_or_default();
         let parsed_cfs: Vec<(u64, CustomFormat)> = cf_rows
             .iter()
-            .enumerate()
-            .map(|(idx, r)| {
-                let cid =
-                    r.id.rsplit(':')
-                        .next()
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(idx as u64 + 1);
+            .map(|r| {
+                let cid = monarr_scoring::compat_row_id(&r.id);
                 let specs: Vec<CustomFormatSpecification> =
                     serde_json::from_value(r.specs_json.clone()).unwrap_or_default();
                 let cf = CustomFormat {
@@ -3413,8 +3393,8 @@ impl MediaManager {
             parsed_cfs.iter().map(|(id, cf)| (*id, cf)).collect();
 
         let mut out = Vec::with_capacity(rows.len());
-        for (idx, row) in rows.iter().enumerate() {
-            let pid = compat_quality_profile_id(&row.id, prefix, idx);
+        for row in &rows {
+            let pid = row.compat_id;
             let qp = ArrQualityProfile::from_canonical_or_legacy_json(
                 &row.profile_json,
                 &row.id,
@@ -3483,15 +3463,7 @@ impl MediaManager {
         let rows = self.db.list_custom_formats(Some(kind)).await?;
         let arr: Vec<Value> = rows
             .iter()
-            .enumerate()
-            .map(|(idx, r)| {
-                let cid =
-                    r.id.rsplit(':')
-                        .next()
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(idx as u64 + 1);
-                custom_format_to_arr_v3_json(r, cid)
-            })
+            .map(|r| custom_format_to_arr_v3_json(r, monarr_scoring::compat_row_id(&r.id)))
             .collect();
         Ok(Value::Array(arr))
     }
@@ -3973,13 +3945,6 @@ impl MediaManager {
         }
     }
 
-    fn tag_compat_id(tag_id: &str, prefix: &str) -> u64 {
-        tag_id
-            .strip_prefix(prefix)
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or_else(|| deterministic_compat_id(tag_id, 100))
-    }
-
     pub async fn arr_compat_tags(&self, domain: &str) -> Result<Value> {
         let (prefix, other_prefix) = Self::arr_tag_prefixes(domain);
         let tags = self.db.list_tags().await?;
@@ -3987,7 +3952,7 @@ impl MediaManager {
             .into_iter()
             .filter(|t| t.id.starts_with(prefix) || !t.id.starts_with(other_prefix))
             .map(|t| {
-                let tid = Self::tag_compat_id(&t.id, prefix);
+                let tid = monarr_db::tag_compat_id(&t.id, prefix);
                 json!({ "id": tid, "label": t.label })
             })
             .collect();
@@ -4006,7 +3971,7 @@ impl MediaManager {
             .filter(|t| t.id.starts_with(prefix) || !t.id.starts_with(other_prefix))
             .find(|t| t.label.eq_ignore_ascii_case(trimmed))
         {
-            let tid = Self::tag_compat_id(&found.id, prefix);
+            let tid = monarr_db::tag_compat_id(&found.id, prefix);
             return Ok(json!({ "id": tid, "label": found.label }));
         }
         let next_num = existing
@@ -4031,7 +3996,7 @@ impl MediaManager {
             .iter()
             .filter(|t| t.id.starts_with(prefix) || !t.id.starts_with(other_prefix))
             .find(|t| {
-                Self::tag_compat_id(&t.id, prefix) == id
+                monarr_db::tag_compat_id(&t.id, prefix) == id
                     || t.id == id.to_string()
                     || t.id == format!("{prefix}{id}")
             })
@@ -4042,7 +4007,7 @@ impl MediaManager {
             .await?
             .ok_or_else(|| MonarrError::NotFound(format!("{domain} tag {id} not found")))?;
         Ok(json!({
-            "id": Self::tag_compat_id(&updated.id, prefix),
+            "id": monarr_db::tag_compat_id(&updated.id, prefix),
             "label": updated.label,
         }))
     }
@@ -4054,7 +4019,7 @@ impl MediaManager {
             .iter()
             .filter(|t| t.id.starts_with(prefix) || !t.id.starts_with(other_prefix))
             .find(|t| {
-                Self::tag_compat_id(&t.id, prefix) == id
+                monarr_db::tag_compat_id(&t.id, prefix) == id
                     || t.id == id.to_string()
                     || t.id == format!("{prefix}{id}")
             })
@@ -4326,10 +4291,9 @@ impl MediaManager {
         let meta = RadarrMovieMeta::from_catalog_item(item);
         let qp_id = profiles
             .iter()
-            .enumerate()
-            .find(|(_, p)| p.name.eq_ignore_ascii_case(&item.quality_profile))
-            .map(|(idx, p)| compat_quality_profile_id(&p.id, "radarr:", idx))
-            .unwrap_or(100);
+            .find(|p| p.name.eq_ignore_ascii_case(&item.quality_profile))
+            .or_else(|| profiles.first())
+            .map_or(1, |p| p.compat_id);
         let root_folder_path = item
             .metadata_json
             .get("root_folder_path")
@@ -4450,7 +4414,7 @@ impl MediaManager {
         let mut by_label = HashMap::with_capacity(tags.len());
         for t in tags {
             if !t.id.starts_with("sonarr:") {
-                let cid = Self::tag_compat_id(&t.id, "radarr:");
+                let cid = monarr_db::tag_compat_id(&t.id, "radarr:");
                 by_label.insert(t.label.to_ascii_lowercase(), cid);
             }
         }
@@ -8760,96 +8724,6 @@ impl MediaManager {
     }
 
     #[cfg(feature = "movies")]
-    pub async fn radarr_compat_custom_format_delete(&self, compat_id: u64) -> Result<Value> {
-        self.ensure_domain_mutation_allowed(MediaKind::Movie, "custom_format_delete")?;
-        let rows = self.db.list_custom_formats(Some(MediaKind::Movie)).await?;
-        let target = rows
-            .into_iter()
-            .enumerate()
-            .find(|(idx, r)| {
-                r.id.strip_prefix("radarr:")
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(10 + *idx as u64)
-                    == compat_id
-                    || deterministic_compat_id(&r.id, 300_000_000) == compat_id
-            })
-            .map(|(_, r)| r.id)
-            .ok_or_else(|| MonarrError::NotFound(format!("custom format {compat_id} not found")))?;
-        let target_c = target.clone();
-        self.db
-            .with_conn(move |conn| {
-                conn.execute(
-                    "DELETE FROM custom_formats WHERE id = ?1",
-                    params![target_c],
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))
-            })
-            .await?;
-        Ok(json!({ "deleted": true, "id": compat_id }))
-    }
-
-    #[cfg(feature = "movies")]
-    pub async fn radarr_compat_quality_profile_upsert(
-        &self,
-        body: &Value,
-        id_override: Option<u64>,
-    ) -> Result<Value> {
-        self.ensure_domain_mutation_allowed(MediaKind::Movie, "quality_profile_upsert")?;
-        let cf_rows = self
-            .db
-            .list_custom_formats(Some(MediaKind::Movie))
-            .await
-            .unwrap_or_default();
-        let cf_name_map: HashMap<u64, String> = cf_rows
-            .iter()
-            .enumerate()
-            .map(|(idx, r)| {
-                let cid =
-                    r.id.strip_prefix("radarr:")
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(10 + idx as u64);
-                (cid, r.name.clone())
-            })
-            .collect();
-        let qp = ArrQualityProfile::from_arr_v3_json(
-            body,
-            MediaKind::Movie,
-            &cf_name_map,
-            "radarr-compat",
-        )
-        .ok_or_else(|| MonarrError::Parse("invalid quality profile payload".into()))?;
-        let id = id_override
-            .map(|n| format!("radarr:{n}"))
-            .unwrap_or_else(|| {
-                format!("radarr:{}", qp.name.to_ascii_lowercase().replace(' ', "-"))
-            });
-        let mut profile_json = body.clone();
-        if let Some(obj) = profile_json.as_object_mut() {
-            if let Some(cid) = id_override {
-                obj.insert("id".to_string(), json!(cid));
-            }
-        }
-        let row = QualityProfileRow {
-            id: id.clone(),
-            name: qp.name.clone(),
-            kind: MediaKind::Movie,
-            source_app: Some("radarr-compat".to_string()),
-            profile_json,
-            updated_at: Utc::now(),
-        };
-        self.db.upsert_quality_profile(&row).await?;
-        let cid = id_override.unwrap_or_else(|| compat_quality_profile_id(&id, "radarr:", 0));
-        Ok(json!({
-            "id": cid,
-            "name": row.name,
-            "upgradeAllowed": qp.upgrade_allowed,
-            "cutoff": qp.cutoff_id,
-            "minFormatScore": qp.min_format_score,
-            "cutoffFormatScore": qp.cutoff_format_score,
-        }))
-    }
-
-    #[cfg(feature = "movies")]
     pub async fn radarr_compat_import_lists(&self) -> Result<Value> {
         let rows: Vec<Value> = self
             .db
@@ -9368,6 +9242,7 @@ mod tests {
                 profile.format_scores.insert("50".into(), 150);
                 profile.format_scores.insert("DDP5.1".into(), 150);
                 db.upsert_quality_profile(&QualityProfileRow {
+                    compat_id: 0,
                     id: "radarr:hd-1080p".into(),
                     name: "hd-1080p".into(),
                     kind: MediaKind::Movie,
@@ -10297,6 +10172,7 @@ mod tests {
 
         let now = Utc::now();
         db.upsert_quality_profile(&monarr_db::QualityProfileRow {
+            compat_id: 0,
             id: "radarr:4".into(),
             name: "Ultra-HD".into(),
             kind: MediaKind::Movie,
@@ -10553,6 +10429,200 @@ mod tests {
         assert_eq!(recs[0]["quality"]["quality"]["name"], "WEBDL-2160p");
     }
 
+    fn build_test_movie_manager(movie_root: PathBuf) -> (Database, MediaManager) {
+        let db = Database::open_in_memory().unwrap();
+        let events = EventBus::default();
+        let mgr = MediaManager::with_discovery(
+            MediaConfig {
+                movie_root: movie_root.clone(),
+                ..Default::default()
+            },
+            ImportMode::Copy,
+            vec![movie_root],
+            Vec::new(),
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap(),
+            TransferRouter::new(ExternalClientsConfig::default()),
+            events,
+        );
+        (db, mgr)
+    }
+
+    fn heat(root_path: PathBuf) -> CatalogItem {
+        let now = Utc::now();
+        CatalogItem {
+            id: "radarr:949".into(),
+            kind: MediaKind::Movie,
+            title: "Heat".into(),
+            year: Some(1995),
+            external_id: Some("tmdb:949".into()),
+            monitored: true,
+            quality_profile: "hd-bluray-web".into(),
+            root_path,
+            status: "wanted".into(),
+            metadata_json: json!({"tmdb_id": 949}),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    async fn run_sql(db: &Database, sql: &'static str) -> Result<usize> {
+        db.with_conn(move |c| {
+            c.execute(sql, [])
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn movie_import_keeps_edits_made_while_the_file_was_copied() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path().join("movies");
+        let (db, mgr) = build_test_movie_manager(root.clone());
+        let item = heat(root.join("Heat (1995)"));
+        db.upsert_catalog_item(&item).await?;
+        // The details row is written after the import read the movie and before it finishes.
+        run_sql(
+            &db,
+            "CREATE TRIGGER user_edit AFTER INSERT ON media_file_details BEGIN
+                 UPDATE catalog_items SET monitored = 0, quality_profile = 'uhd-remux',
+                     metadata_json = json_set(metadata_json, '$.note', 'mine')
+                 WHERE id = 'radarr:949';
+             END",
+        )
+        .await?;
+        let source = dir.path().join("Heat.1995.1080p.BluRay-GRP.mkv");
+        std::fs::write(&source, b"movie")?;
+        mgr.import_file_for_item(&item.id, &source, "Heat.1995.1080p.BluRay-GRP", None)
+            .await?;
+        let stored = db.get_catalog_item(&item.id).await?.unwrap();
+        assert_eq!(stored.status, "available");
+        assert!(!stored.monitored);
+        assert_eq!(stored.quality_profile, "uhd-remux");
+        assert_eq!(stored.metadata_json["note"], "mine");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discovery_keeps_a_held_movie_and_edits_made_during_the_scan() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path().join("movies");
+        let folder = root.join("Heat (1995)");
+        std::fs::create_dir_all(&folder)?;
+        std::fs::write(folder.join("Heat.1995.1080p.BluRay.mkv"), b"movie")?;
+        let (db, mgr) = build_test_movie_manager(root);
+        mgr.discover_and_catalog(crate::DiscoverLibraryRequest::default())
+            .await?;
+        let found = db.list_catalog_items(Some(MediaKind::Movie)).await?;
+        assert_eq!(found.len(), 1);
+        let found_id = found[0].id.clone();
+        assert!(found_id.starts_with("fs:"));
+
+        // The user adds the same movie while a worker still holds a download of the
+        // discovered one.
+        db.upsert_catalog_item(&heat(PathBuf::new())).await?;
+        let now = Utc::now();
+        db.upsert_transfer_binding(&TransferBinding {
+            id: "job".into(),
+            info_hash: "ab".repeat(20),
+            catalog_item_id: found_id.clone(),
+            node_ids: Vec::new(),
+            indexer_id: None,
+            release_title: "Heat.1995.1080p.BluRay-GRP".into(),
+            grab_score: None,
+            grab_cf_score: 0,
+            grab_explanation: json!({}),
+            state: TransferBindingState::Downloading,
+            hnr_protected: true,
+            blocklisted: false,
+            blocklist_reason: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await?;
+        let leased = "UPDATE transfer_recovery SET lease_until_ms = 9000000000000000";
+        assert_eq!(run_sql(&db, leased).await?, 1);
+        mgr.discover_and_catalog(crate::DiscoverLibraryRequest::default())
+            .await?;
+        assert!(db.get_catalog_item(&found_id).await?.is_some());
+        assert_eq!(
+            db.list_transfer_bindings_for_item(&found_id).await?.len(),
+            1
+        );
+        assert_eq!(db.list_media_files(Some(found_id.clone())).await?.len(), 1);
+        let kept = db.get_catalog_item("radarr:949").await?.unwrap();
+        assert!(kept.metadata_json.get("discovered_root").is_none());
+
+        // Once the lease ends the two merge. The user turns monitoring off right after
+        // the scan read the catalog.
+        run_sql(&db, "UPDATE transfer_recovery SET lease_until_ms = 0").await?;
+        run_sql(
+            &db,
+            "CREATE TRIGGER user_edit AFTER DELETE ON catalog_items BEGIN
+                 UPDATE catalog_items SET monitored = 0, quality_profile = 'uhd-remux'
+                 WHERE id = 'radarr:949';
+             END",
+        )
+        .await?;
+        mgr.discover_and_catalog(crate::DiscoverLibraryRequest::default())
+            .await?;
+        assert!(db.get_catalog_item(&found_id).await?.is_none());
+        let merged = db.get_catalog_item("radarr:949").await?.unwrap();
+        assert!(!merged.monitored);
+        assert_eq!(merged.quality_profile, "uhd-remux");
+        assert_eq!(merged.root_path, folder);
+        assert!(merged.metadata_json.get("discovered_root").is_some());
+        assert_eq!(
+            db.list_transfer_bindings_for_item("radarr:949")
+                .await?
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.list_media_files(Some("radarr:949".into())).await?.len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn metadata_edit_cannot_undo_a_change_made_after_the_item_was_read() -> Result<()> {
+        let db = Database::open_in_memory()?;
+        let read = heat("/movies/Heat (1995)".into());
+        db.upsert_catalog_item(&read).await?;
+        let mut user = read.clone();
+        user.monitored = false;
+        user.quality_profile = "uhd-remux".into();
+        user.root_path = "/archive/Heat (1995)".into();
+        user.status = "unmonitored".into();
+        user.metadata_json["note"] = json!("mine");
+        db.upsert_catalog_item(&user).await?;
+
+        // Even an edit that puts the whole stale row back writes only the provider's columns.
+        let (seen, changed) = db
+            .edit_catalog_metadata("radarr:949", move |row| {
+                let mut metadata = row.metadata_json.clone();
+                metadata["overview"] = json!("Crew against cop.");
+                *row = CatalogItem {
+                    metadata_json: metadata,
+                    ..read
+                };
+                true
+            })
+            .await?;
+        assert!(changed);
+        assert_eq!(seen.metadata_json["note"], "mine");
+        let stored = db.get_catalog_item("radarr:949").await?.unwrap();
+        assert!(!stored.monitored);
+        assert_eq!(stored.quality_profile, "uhd-remux");
+        assert_eq!(stored.root_path, user.root_path);
+        assert_eq!(stored.status, "unmonitored");
+        assert_eq!(stored.metadata_json["note"], "mine");
+        assert_eq!(stored.metadata_json["overview"], "Crew against cop.");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn movie_update_patch_string_profile_tags_availability_and_file_delete_status_recompute()
     {
@@ -10586,6 +10656,7 @@ mod tests {
 
         let now = Utc::now();
         db.upsert_quality_profile(&QualityProfileRow {
+            compat_id: 0,
             id: "radarr:4".into(),
             name: "Ultra-HD".into(),
             kind: MediaKind::Movie,
@@ -10892,6 +10963,7 @@ mod tests {
         .unwrap();
 
         db.upsert_quality_profile(&QualityProfileRow {
+            compat_id: 0,
             id: "radarr:9".into(),
             name: "CF-Test".into(),
             kind: MediaKind::Movie,

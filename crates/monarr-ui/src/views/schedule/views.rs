@@ -1231,6 +1231,27 @@ pub struct PremieresFilterOpts<'a> {
     pub query: &'a str,
 }
 
+/// The new, returning and film premieres the page lists under these filters.
+pub fn shown_premieres(
+    all: &PremieresGroups,
+    kind: KindFilter,
+    only: PremiereFilter,
+    query: &str,
+) -> [Vec<CalendarEvent>; 3] {
+    let pick = |on: bool, items: &[CalendarEvent]| {
+        if on {
+            filter_premiere_bucket(items, kind, query)
+        } else {
+            Vec::new()
+        }
+    };
+    [
+        pick(only != PremiereFilter::Returning, &all.new_tv),
+        pick(only != PremiereFilter::SeriesPremieres, &all.returning_tv),
+        pick(only == PremiereFilter::All, &all.movies),
+    ]
+}
+
 pub fn render_premieres_view(
     app: AppState,
     anchor: CalDate,
@@ -1244,21 +1265,7 @@ pub fn render_premieres_view(
         card_size,
         query,
     } = opts;
-    let new_tv = if premiere_filter == PremiereFilter::Returning {
-        Vec::new()
-    } else {
-        filter_premiere_bucket(&premieres.new_tv, kind, query)
-    };
-    let returning_tv = if premiere_filter == PremiereFilter::SeriesPremieres {
-        Vec::new()
-    } else {
-        filter_premiere_bucket(&premieres.returning_tv, kind, query)
-    };
-    let movies = if premiere_filter != PremiereFilter::All {
-        Vec::new()
-    } else {
-        filter_premiere_bucket(&premieres.movies, kind, query)
-    };
+    let [new_tv, returning_tv, movies] = shown_premieres(premieres, kind, premiere_filter, query);
 
     let mut sections: Vec<AnyView> = Vec::new();
     if !new_tv.is_empty() {

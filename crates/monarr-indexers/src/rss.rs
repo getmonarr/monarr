@@ -634,7 +634,7 @@ fn split_tag_name(raw: &[u8]) -> (String, String) {
     }
 }
 
-fn attr_value(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
+pub(crate) fn attr_value(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
     attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
         .map(|s| s.into_owned())
         .unwrap_or_else(|_| String::from_utf8_lossy(attr.value.as_ref()).to_string())

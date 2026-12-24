@@ -357,6 +357,29 @@ impl McpServer {
                     }
                 };
                 let mut req = AddTransferRequest::from_source(source);
+                req.ratio_limit = crate::qbit::ratio_limit(&args)?;
+                req.seeding_time_limit_mins =
+                    crate::qbit::int_limit(&args, "seeding_time_limit_mins", -2)?;
+                req.inactive_seeding_time_limit_mins =
+                    crate::qbit::int_limit(&args, "inactive_seeding_time_limit_mins", -2)?;
+                req.dl_limit_bps = crate::qbit::int_limit(&args, "download_limit_bps", 0)?;
+                req.up_limit_bps = crate::qbit::int_limit(&args, "upload_limit_bps", 0)?;
+                let limits = json!({
+                    "ratio_limit": req.ratio_limit,
+                    "seeding_time_limit_mins": req.seeding_time_limit_mins,
+                    "inactive_seeding_time_limit_mins": req.inactive_seeding_time_limit_mins,
+                    "download_limit_bps": req.dl_limit_bps,
+                    "upload_limit_bps": req.up_limit_bps,
+                });
+                if matches!(req.source, TransferSource::NzbBytes(_))
+                    && limits
+                        .as_object()
+                        .is_some_and(|l| l.values().any(|v| !v.is_null()))
+                {
+                    return Err(MonarrError::Policy(
+                        "ratio, seeding time and speed limits cannot be used for NZBs".into(),
+                    ));
+                }
                 if let Some(sp) = opt_str(&args, "save_path") {
                     validate_mcp_safe_path(sp, "save_path")?;
                     req.save_path = Some(std::path::PathBuf::from(sp));
@@ -403,7 +426,7 @@ impl McpServer {
                     let opts = crate::qbit::add_options(&args)?;
                     let review = json!({
                         "instance_id": req.instance_id, "category": req.category, "paused": req.paused,
-                        "save_path": req.save_path, "options": opts,
+                        "save_path": req.save_path, "options": opts, "limits": limits,
                     });
                     if let Some(preview) = self.confirm_review(name, &args, &review).await? {
                         return Ok(preview);
@@ -956,22 +979,31 @@ impl McpServer {
                         }
                         let download_path_enabled =
                             args.get("download_path_enabled").and_then(Value::as_bool);
-                        let ratio_limit = args.get("ratio_limit").and_then(Value::as_f64);
-                        if let Some(r) = ratio_limit {
-                            if !r.is_finite() {
-                                return Err(MonarrError::Parse(
-                                    "'ratio_limit' must be a finite number".into(),
-                                ));
-                            }
+                        if ["download_limit_bps", "upload_limit_bps"]
+                            .iter()
+                            .any(|key| args.get(*key).is_some_and(|v| !v.is_null()))
+                        {
+                            return Err(MonarrError::Policy(
+                                "qBittorrent categories have no speed limits; use monarr_transfer_tune on the transfers or monarr_qbit_speed_limits".into(),
+                            ));
                         }
-                        let seeding_time_limit = args
-                            .get("seeding_time_limit")
-                            .or_else(|| args.get("seeding_time_limit_mins"))
-                            .and_then(Value::as_i64);
-                        let inactive_seeding_time_limit = args
-                            .get("inactive_seeding_time_limit")
-                            .or_else(|| args.get("inactive_seeding_time_limit_mins"))
-                            .and_then(Value::as_i64);
+                        let ratio_limit = crate::qbit::ratio_limit(&args)?;
+                        let seeding_time_limit =
+                            match crate::qbit::int_limit(&args, "seeding_time_limit", -2)? {
+                                Some(mins) => Some(mins),
+                                None => {
+                                    crate::qbit::int_limit(&args, "seeding_time_limit_mins", -2)?
+                                }
+                            };
+                        let inactive_seeding_time_limit =
+                            match crate::qbit::int_limit(&args, "inactive_seeding_time_limit", -2)? {
+                                Some(mins) => Some(mins),
+                                None => crate::qbit::int_limit(
+                                    &args,
+                                    "inactive_seeding_time_limit_mins",
+                                    -2,
+                                )?,
+                            };
                         let share_limits_mode = match opt_str(&args, "share_limits_mode") {
                             Some(m) if is_valid_share_limits_mode(m) => Some(m.to_string()),
                             Some(m) => {
@@ -993,12 +1025,15 @@ impl McpServer {
                             instance_id.unwrap_or("default")
                         );
                         self.check_read_only(name, &action_desc).await?;
-                        let has_ext = download_path_enabled.is_some()
-                            || ratio_limit.is_some()
+                        let has_limits = ratio_limit.is_some()
                             || seeding_time_limit.is_some()
                             || inactive_seeding_time_limit.is_some()
                             || share_limits_mode.is_some()
                             || share_limit_action.is_some();
+                        if has_limits {
+                            self.require_category_share_limits(instance_id).await?;
+                        }
+                        let has_ext = download_path_enabled.is_some() || has_limits;
                         let res = if has_ext {
                             self.control
                                 .bt_upsert_category_with_options(

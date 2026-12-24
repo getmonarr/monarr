@@ -590,7 +590,9 @@ impl NotificationsEngine {
         channel: &ResolvedChannel,
         notif: &super::OutboundNotification,
     ) -> Result<Option<(&'static str, &'static str)>> {
-        let (channels, routes, _) = self.resolve_routes_and_policy(notif).await?;
+        let (channels, routes, _) = self
+            .resolve_routes_and_policy(notif, self.cfg().dry_run)
+            .await?;
         let Some((live, _)) = channels.into_iter().zip(routes).find(|(_, r)| r == route) else {
             return Ok(Some(("revoked", "channel_changed")));
         };
@@ -693,7 +695,9 @@ impl NotificationsEngine {
             return hold_revoked_recipient(&self.db, id, snap.user_id.clone()).await;
         }
 
-        let (channels, routes, base_policy_digest) = self.resolve_routes_and_policy(&notif).await?;
+        let dry_run = self.cfg().dry_run;
+        let (channels, routes, base_policy_digest) =
+            self.resolve_routes_and_policy(&notif, dry_run).await?;
         let now_s = Utc::now().to_rfc3339();
         let mut eligible: Vec<(&ResolvedChannel, &str)> = Vec::with_capacity(channels.len());
         let mut pre_outcomes: Vec<AvailabilityRecipientOutcome> = Vec::new();
@@ -816,7 +820,7 @@ impl NotificationsEngine {
                 .deliver_one_channel(
                     ch,
                     &notif,
-                    self.cfg.dry_run,
+                    dry_run,
                     Some(DurableEffectClaim::Availability(id, route)),
                 )
                 .await
@@ -886,7 +890,7 @@ impl NotificationsEngine {
             return Ok(());
         }
 
-        let Some((state, reason)) = self.classify_durable_deliveries(&deliveries) else {
+        let Some((state, reason)) = self.classify_durable_deliveries(&deliveries, dry_run) else {
             return defer_availability_effect(&self.db, id).await;
         };
         let (final_state, final_reason) = if ledger_has_uncertain && state != "held" {
@@ -895,7 +899,7 @@ impl NotificationsEngine {
             (state, reason)
         };
         if finish_availability_effect(&self.db, id, final_state, final_reason).await? {
-            self.publish_dispatched_deliveries(deliveries);
+            self.publish_dispatched_deliveries(deliveries, dry_run);
         }
         Ok(())
     }

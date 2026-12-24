@@ -353,7 +353,14 @@ fn run_plex_sync_action(app: AppState, syncing: RwSignal<bool>) {
                     } else {
                         "Plex library index synced".to_string()
                     };
-                    app.toast("ok", msg);
+                    if rep.get("complete").and_then(Value::as_bool) == Some(false) {
+                        app.toast(
+                            "warn",
+                            crate::api::fmt_suf(&msg, ". Some sections are incomplete."),
+                        );
+                    } else {
+                        app.toast("ok", msg);
+                    }
                     app.trigger_refresh();
                 }
                 Err(e) => {
@@ -2129,8 +2136,8 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                             }
                         }
                         app.toast(
-                            if err_c > 0 { "warn" } else { "ok" },
-                            format!("Live Plex scan applied: {ok_c} sent, {err_c} error(s)"),
+                            if ok_c < n { "warn" } else { "ok" },
+                            format!("Live Plex scan: {ok_c} of {n} sent, {err_c} error(s)"),
                         );
                         let _ = s.scan_progress.try_set(None);
                         let _ = s.scan_cancel.try_set(false);

@@ -460,6 +460,16 @@ pub async fn sync_m3u_source_with_allowed_roots(
         if !batch.is_empty() {
             let _ = tx.blocking_send(batch);
         }
+        // An error page or an empty file must not look like "the provider dropped every channel".
+        // A playlist whose entries were all removed by the group filter is still a playlist.
+        if count == 0 {
+            let f = File::open(&source_path)?;
+            if parse_m3u_reader(BufReader::new(f), &HashSet::new(), 1, |_| Ok(()))? == 0 {
+                return Err(MonarrError::Parse(
+                    "M3U reply contains no playlist entries; keeping the existing streams".into(),
+                ));
+            }
+        }
         Ok(count)
     });
 

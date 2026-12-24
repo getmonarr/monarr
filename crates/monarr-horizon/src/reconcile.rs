@@ -361,6 +361,11 @@ pub async fn reconcile_sightings_batch(
                         ambiguity_candidates = Some(candidates);
                     }
                 }
+                if ambiguity_candidates.is_some() {
+                    // Someone may have merged this title before.
+                    let id = canonical_title_id(&s, &norm_title, year);
+                    matched = tx.merged_title(&id)?;
+                }
             }
 
             let title_id = if let Some(existing) = matched {
@@ -588,7 +593,8 @@ pub async fn reconcile_sightings_batch(
         let mut obs_by_event = tx.observations_for_events_batch(&event_ids)?;
         let existing_events = tx.get_events_batch(&event_ids)?;
 
-        let threshold = Duration::hours(conflict_threshold_hours.max(1));
+        let threshold =
+            Duration::try_hours(conflict_threshold_hours.max(1)).unwrap_or(Duration::MAX);
         for (title_id, event_id) in touched_events {
             let obs = obs_by_event.remove(&event_id).unwrap_or_default();
             let dated_obs: Vec<&HorizonObservationRow> = obs

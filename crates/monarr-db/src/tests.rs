@@ -172,6 +172,7 @@ async fn migration_v2_and_v3_fidelity_tables_and_cascades_work() {
     );
 
     db.upsert_quality_profile(&QualityProfileRow {
+        compat_id: 0,
         id: "sonarr:1".into(),
         name: "HD-1080p".into(),
         kind: MediaKind::Tv,
@@ -1374,7 +1375,16 @@ async fn horizon_monthly_premieres_not_truncated_by_regular_episodes() {
         updated_at: now,
     };
     db.horizon_upsert_title(&premiere_show).await.unwrap();
-    db.horizon_upsert_event(&HorizonEventRow {
+    // The title still counts as a new show, but this is its second season.
+    let returning = HorizonTitleRow {
+        id: "tv:returning:998".into(),
+        title: "Second Season".into(),
+        normalized_title: "second season".into(),
+        tvmaze_id: Some(998),
+        ..premiere_show.clone()
+    };
+    db.horizon_upsert_title(&returning).await.unwrap();
+    let premiere = HorizonEventRow {
         id: "tv:premiere:999:s01e01".into(),
         title_id: premiere_show.id.clone(),
         kind: "tv".into(),
@@ -1392,6 +1402,14 @@ async fn horizon_monthly_premieres_not_truncated_by_regular_episodes() {
         confidence: 0.95,
         pinned_observation_id: None,
         updated_at: now,
+    };
+    db.horizon_upsert_event(&premiere).await.unwrap();
+    db.horizon_upsert_event(&HorizonEventRow {
+        id: "tv:returning:998:s02e01".into(),
+        title_id: returning.id.clone(),
+        premiere_kind: None,
+        season: Some(2),
+        ..premiere.clone()
     })
     .await
     .unwrap();
@@ -1412,6 +1430,8 @@ async fn horizon_monthly_premieres_not_truncated_by_regular_episodes() {
         .unwrap();
     assert_eq!(premieres.new_tv.len(), 1);
     assert_eq!(premieres.new_tv[0].title, "Late Month Premiere");
+    assert_eq!(premieres.returning_tv.len(), 1);
+    assert_eq!(premieres.returning_tv[0].title, "Second Season");
 }
 
 #[tokio::test]
@@ -7357,4 +7377,67 @@ async fn protected_inode_snapshot_skips_crossseed_receipts_without_hash_and_keep
     .unwrap();
     assert!(db.load_protected_inode_snapshot().await.is_err());
     assert!(db.load_protected_inode_raw().await.is_err());
+}
+
+#[tokio::test]
+async fn quality_profile_numbers_stay_when_the_list_changes() {
+    let db = Database::open_in_memory().unwrap();
+    let row = |id: &str, name: &str, kind| QualityProfileRow {
+        id: id.into(),
+        name: name.into(),
+        kind,
+        source_app: None,
+        profile_json: serde_json::json!({}),
+        updated_at: Utc::now(),
+        compat_id: 0,
+    };
+    let numbers = |kind| {
+        let db = db.clone();
+        async move {
+            let rows = db.list_quality_profiles(Some(kind)).await.unwrap();
+            rows.into_iter()
+                .map(|r| (r.name, r.compat_id))
+                .collect::<Vec<_>>()
+        }
+    };
+    let named = |rows: &[(&str, u64)]| {
+        rows.iter()
+            .map(|(name, n)| (name.to_string(), *n))
+            .collect::<Vec<_>>()
+    };
+    for (id, name) in [
+        ("monarr:movie:hd", "HD"),
+        ("radarr:7", "Old"),
+        ("monarr:movie:uhd", "UHD"),
+    ] {
+        db.upsert_quality_profile(&row(id, name, MediaKind::Movie))
+            .await
+            .unwrap();
+    }
+    // The first numbers are the ones that clients already have.
+    let first = named(&[("HD", 100), ("Old", 7), ("UHD", 102)]);
+    assert_eq!(numbers(MediaKind::Movie).await, first);
+
+    // A new profile at the top of the list, a renamed and a deleted one.
+    db.upsert_quality_profile(&row("monarr:movie:4k", "4K", MediaKind::Movie))
+        .await
+        .unwrap();
+    db.upsert_quality_profile(&row("monarr:movie:uhd", "Best", MediaKind::Movie))
+        .await
+        .unwrap();
+    db.with_conn(|conn| {
+        conn.execute("DELETE FROM quality_profiles WHERE name = 'HD'", [])
+            .map_err(|e| MonarrError::Database(e.to_string()))
+    })
+    .await
+    .unwrap();
+    let after = named(&[("4K", 103), ("Best", 102), ("Old", 7)]);
+    assert_eq!(numbers(MediaKind::Movie).await, after);
+
+    db.upsert_quality_profile(&row("monarr:tv:hd", "HD", MediaKind::Tv))
+        .await
+        .unwrap();
+    assert_eq!(numbers(MediaKind::Tv).await, named(&[("HD", 100)]));
+    let all = db.list_quality_profiles(None).await.unwrap();
+    assert!(all.iter().all(|r| r.compat_id > 0), "{all:?}");
 }

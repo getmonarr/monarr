@@ -1422,8 +1422,6 @@ impl MediaManager {
             || receipt.video.source != source
             || receipt.root != item.root_path
             || receipt.kind != item.kind
-            || receipt.mode
-                != self.effective_import_mode(source, receipt.file.source_info_hash.as_deref())
         {
             return Err(conflict());
         }
@@ -4121,6 +4119,100 @@ mod tests {
         );
         assert_eq!(StorageEngine::inspect_file(&cbz_src).unwrap().nlink, 1);
         assert!(db.list_media_files(Some(item.id)).await.unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manual_import_finishes_with_its_starting_mode_after_a_live_mode_change() {
+        use monarr_clients::TransferRouter;
+        use monarr_core::config::{ExternalClientsConfig, MediaConfig};
+        use monarr_core::EventBus;
+        use monarr_indexers::IndexerHub;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dl_root = dir.path().join("downloads");
+        let movie_root = dir.path().join("movies");
+        std::fs::create_dir_all(&dl_root).unwrap();
+        let db = Database::open(&dir.path().join("monarr.db")).unwrap();
+        let events = EventBus::default();
+        let mgr = MediaManager::new(
+            MediaConfig {
+                movie_root: movie_root.clone(),
+                ..Default::default()
+            },
+            ImportMode::Move,
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap(),
+            TransferRouter::new(ExternalClientsConfig::default()),
+            events,
+        );
+        mgr.set_storage_download_roots(vec![dl_root.clone()]);
+        mgr.set_storage_media_roots(vec![movie_root.clone()]);
+
+        let now = Utc::now();
+        let mut imports = Vec::new();
+        for title in ["First Film", "Second Film"] {
+            let root_path = movie_root.join(format!("{title} (2025)"));
+            std::fs::create_dir_all(&root_path).unwrap();
+            let source = dl_root.join(format!("{title}.2025.1080p.mkv"));
+            std::fs::write(&source, title.as_bytes()).unwrap();
+            let dest = root_path.join(format!("{title} (2025).mkv"));
+            let item = CatalogItem {
+                id: format!("movie:{title}"),
+                kind: MediaKind::Movie,
+                title: title.into(),
+                year: Some(2025),
+                external_id: None,
+                monitored: true,
+                quality_profile: "default".into(),
+                root_path,
+                status: "wanted".into(),
+                metadata_json: json!({}),
+                created_at: now,
+                updated_at: now,
+            };
+            db.upsert_catalog_items_batch(std::slice::from_ref(&item))
+                .await
+                .unwrap();
+            imports.push((item, source, dest));
+        }
+        let publish = |i: usize| {
+            let (item, source, dest) = imports[i].clone();
+            let mgr = mgr.clone();
+            async move {
+                let expected = StorageEngine::inspect_file(&source).unwrap();
+                mgr.publish_video_import(
+                    &item,
+                    &source,
+                    expected,
+                    dest,
+                    None,
+                    "WEBDL-1080p".into(),
+                    100,
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        let (first_id, first) = publish(0).await;
+        assert!(first.moved);
+        // Clones share the setting, as the web handlers and workers hold their own.
+        mgr.clone().set_import_mode(ImportMode::Copy);
+        mgr.finish_manual_import(&imports[0].0, &imports[0].1, &first_id)
+            .await
+            .unwrap();
+        assert!(!imports[0].1.exists(), "the started move must complete");
+        assert!(imports[0].2.exists());
+
+        let (second_id, second) = publish(1).await;
+        assert!(second.copied && !second.moved);
+        mgr.finish_manual_import(&imports[1].0, &imports[1].1, &second_id)
+            .await
+            .unwrap();
+        assert!(imports[1].1.exists(), "the next import must copy");
+        assert!(imports[1].2.exists());
     }
 
     #[cfg(unix)]

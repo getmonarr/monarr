@@ -273,7 +273,6 @@ mod lt {
 
     pub fn vlist_viewport(
         extra_cls: &'static str,
-        style: &'static str,
         role: &'static str,
         aria: &'static str,
         scroll_top: RwSignal<f64>,
@@ -287,7 +286,6 @@ mod lt {
         };
         let r = (!role.is_empty()).then_some(role);
         let a = (!aria.is_empty()).then_some(aria);
-        let st = (!style.is_empty()).then_some(style);
         let vp_ref = NodeRef::<leptos::html::Div>::new();
         let is_epg = extra_cls.split_whitespace().any(|c| c == "epg-viewport");
 
@@ -330,7 +328,6 @@ mod lt {
             <div
                 node_ref=vp_ref
                 class=cls
-                style=st
                 role=r
                 aria-label=a
                 on:scroll=move |ev| {
@@ -2774,7 +2771,6 @@ fn studio_catalog_view(
     let vp_h = RwSignal::new(lt::estimate_vlist_height(false));
     left_kids.push(lt::vlist_viewport(
         "",
-        "",
         "listbox",
         if is_streams {
             "Raw Streams List"
@@ -3526,7 +3522,6 @@ fn live_tv_guide(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyVie
                     ),
                     lt::vlist_viewport(
                         "epg-viewport",
-                        "",
                         "",
                         "",
                         scroll_top,
@@ -5886,6 +5881,7 @@ fn live_tv_dvr(app: AppState) -> AnyView {
                     let bytes = i_field(&r, &["bytes_written"]).max(0) as u64;
                     let start = i_field(&r, &["start_utc"]);
                     let outp = s_field(&r, &["output_path", "temp_ts_path"]).to_string();
+                    let note = s_field(&r, &["error_msg"]).to_string();
                     let tone = match st.as_str() {
                         "completed" => "ok",
                         "recording" | "remuxing" => "accent",
@@ -5949,6 +5945,9 @@ fn live_tv_dvr(app: AppState) -> AnyView {
                                             outp
                                         },
                                     ),
+                                    (!note.is_empty())
+                                        .then(|| k::div_text("field-hint sensitive-text", note))
+                                        .into_any(),
                                 ],
                             ),
                             k::div("flex wrap", btns),

@@ -27,9 +27,9 @@ use base64::Engine as _;
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, Utc};
 use monarr_core::config::{FeedsDomainConfig, YouTubeOAuthConfig};
 use monarr_core::{
-    mask_secret_hint, mediainfo_fingerprint, CatalogItem, CatalogNode, EventBus, MediaAudioTrack,
-    MediaInfoSummary, MediaKind, MonarrError, MonarrEvent, NodeStatus, PostProcessJobKind, Result,
-    SecretString, SecretVault,
+    escape_xml, mask_secret_hint, mediainfo_fingerprint, CatalogItem, CatalogNode, EventBus,
+    MediaAudioTrack, MediaInfoSummary, MediaKind, MonarrError, MonarrEvent, NodeStatus,
+    PostProcessJobKind, Result, SecretString, SecretVault,
 };
 use monarr_db::metadata::CatalogArtworkRow;
 use monarr_db::playlist_occurrences::{PlaylistPageOutcome, PlaylistPageState};
@@ -817,6 +817,15 @@ impl YouTubeEngine {
         let mut sync_tick = tokio::time::interval(std::time::Duration::from_secs(sync_secs));
         let mut queue_tick = tokio::time::interval(std::time::Duration::from_secs(30));
         let mut retention_tick = tokio::time::interval(retention_interval);
+        // A long download blocks this loop. Missed ticks must not then run as a burst.
+        for tick in [
+            &mut poll_tick,
+            &mut sync_tick,
+            &mut queue_tick,
+            &mut retention_tick,
+        ] {
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        }
 
         // Consume initial immediate ticks so startup stays fast/lightweight; queue runs on notify or 30s.
         poll_tick.tick().await;
@@ -830,10 +839,14 @@ impl YouTubeEngine {
                     break;
                 }
                 _ = self.queue_notify.notified() => {
-                    let _ = self.process_queue_batch(8).await;
+                    if let Err(e) = self.process_queue_batch(8).await {
+                        warn!(error = %e, "youtube download queue pass failed");
+                    }
                 }
                 _ = queue_tick.tick() => {
-                    let _ = self.process_queue_batch(4).await;
+                    if let Err(e) = self.process_queue_batch(4).await {
+                        warn!(error = %e, "scheduled youtube download queue pass failed");
+                    }
                 }
                 _ = poll_tick.tick() => {
                     let auto_poll = self.resolve_oauth_creds().await.auto_poll_enabled;
@@ -2065,7 +2078,10 @@ impl YouTubeEngine {
         } else {
             raw_scope.to_string()
         };
-        let expires_at = Some(Utc::now() + ChronoDuration::seconds(expires_in.max(60)));
+        let expires_at = Some(monarr_core::utc_secs_from(
+            Utc::now(),
+            expires_in.max(60).unsigned_abs(),
+        ));
 
         let profile = self
             .fetch_mine_channel_profile(&access_token, is_tv_flow)
@@ -2462,7 +2478,10 @@ impl YouTubeEngine {
             .get("expires_in")
             .and_then(Value::as_i64)
             .unwrap_or(3600);
-        let exp = Some(Utc::now() + ChronoDuration::seconds(expires_in.max(60)));
+        let exp = Some(monarr_core::utc_secs_from(
+            Utc::now(),
+            expires_in.max(60).unsigned_abs(),
+        ));
         self.seal_oauth_tokens(&acct.id, &access_token, effective_refresh)
             .await?;
         let sentinel = monarr_db::youtube::OAUTH_TOKEN_VAULT_SENTINEL;
@@ -3456,12 +3475,20 @@ impl YouTubeEngine {
                 }
             };
 
+            // An explicit backfill includes uploads before the subscription date, so
+            // mark them like a channel grab. The downloader would drop them otherwise.
+            let explicit = backfill_limit.is_some() && status == "queued";
+            let extractor = if explicit {
+                channel_grab::UPLOADS_EXTRACTOR
+            } else {
+                "youtube"
+            };
             let inserted = self
                 .db
                 .upsert_youtube_video_discovered(&NewYouTubeVideoInput {
                     video_id: entry.video_id.clone(),
                     channel_id: Some(channel.channel_id.clone()),
-                    extractor: "youtube".to_string(),
+                    extractor: extractor.to_string(),
                     title: entry.title.clone(),
                     webpage_url: format!("https://www.youtube.com/watch?v={}", entry.video_id),
                     description: entry.description.clone(),
@@ -3487,17 +3514,22 @@ impl YouTubeEngine {
                     "skipped" => skipped += 1,
                     _ => {}
                 }
-            } else if backfill_limit.is_some() && status == "queued" {
+            } else if explicit {
                 // Explicit backfill can promote previously 'discovered' videos to 'queued'.
-                if let Some(existing) = self.db.get_youtube_video(&entry.video_id).await? {
-                    if existing.status == "discovered" || existing.status == "skipped" {
-                        let _ = self
-                            .db
-                            .set_youtube_video_status(&entry.video_id, "queued", None)
-                            .await;
-                        queued += 1;
-                    }
-                }
+                let video_id = entry.video_id.clone();
+                queued += self
+                    .db
+                    .with_conn(move |conn| {
+                        conn.execute(
+                            "UPDATE youtube_videos
+                             SET status = 'queued', skip_reason = NULL, error_message = NULL,
+                                 extractor = ?2, updated_at = ?3
+                             WHERE video_id = ?1 AND status IN ('discovered', 'skipped')",
+                            params![video_id, extractor, Utc::now().to_rfc3339()],
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))
+                    })
+                    .await?;
             }
         }
 
@@ -6940,7 +6972,7 @@ impl YouTubeEngine {
                     continue;
                 }
                 let cutoff =
-                    (ret_days > 0).then(|| now - ChronoDuration::days(i64::from(ret_days)));
+                    (ret_days > 0).then(|| monarr_core::utc_days_ago(now, u64::from(ret_days)));
                 for (idx, v) in videos.iter().enumerate() {
                     let over_count = max_keep.is_some_and(|max_k| idx >= max_k as usize);
                     let over_age = cutoff.is_some_and(|cut| {
@@ -7008,7 +7040,7 @@ impl YouTubeEngine {
                 }
                 let root = spec.output_root;
                 let cutoff =
-                    (ret_days > 0).then(|| now - ChronoDuration::days(i64::from(ret_days)));
+                    (ret_days > 0).then(|| monarr_core::utc_days_ago(now, u64::from(ret_days)));
 
                 for (idx, v) in videos.iter().enumerate() {
                     let over_count = max_keep.is_some_and(|max_k| idx >= max_k as usize);
@@ -9192,9 +9224,9 @@ pub fn plan_plex_output_path(
 }
 
 pub fn render_tvshow_nfo(title: &str, channel_id: &str, plot: Option<&str>) -> String {
-    let t = xml_escape(title);
-    let cid = xml_escape(channel_id);
-    let p = xml_escape(plot.unwrap_or("YouTube Channel"));
+    let t = escape_xml(title);
+    let cid = escape_xml(channel_id);
+    let p = escape_xml(plot.unwrap_or("YouTube Channel"));
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<tvshow>\n  <title>{t}</title>\n  <plot>{p}</plot>\n  <uniqueid type=\"youtube\" default=\"true\">{cid}</uniqueid>\n</tvshow>\n"
     )
@@ -9206,31 +9238,16 @@ pub fn render_episode_nfo(
     published_at: Option<DateTime<Utc>>,
     plot: Option<&str>,
 ) -> String {
-    let t = xml_escape(title);
-    let vid = xml_escape(video_id);
+    let t = escape_xml(title);
+    let vid = escape_xml(video_id);
     let dt = published_at.unwrap_or_else(Utc::now);
     let aired = dt.format("%Y-%m-%d");
     let year = dt.year();
     let mmdd = format!("{:02}{:02}", dt.month(), dt.day());
-    let p = xml_escape(plot.unwrap_or(""));
+    let p = escape_xml(plot.unwrap_or(""));
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<episodedetails>\n  <title>{t}</title>\n  <season>{year}</season>\n  <episode>{mmdd}</episode>\n  <aired>{aired}</aired>\n  <plot>{p}</plot>\n  <uniqueid type=\"youtube\" default=\"true\">{vid}</uniqueid>\n</episodedetails>\n"
     )
-}
-
-fn xml_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
-        }
-    }
-    out
 }
 
 fn parse_monarr_meta_line(raw: &str) -> Option<PrintedYtDlpMeta> {
@@ -10595,9 +10612,9 @@ pub mod presets {
         plot: Option<&str>,
         include_artwork_tags: bool,
     ) -> String {
-        let t = xml_escape(title);
-        let cid = xml_escape(channel_id);
-        let p = xml_escape(plot.unwrap_or("YouTube Channel"));
+        let t = escape_xml(title);
+        let cid = escape_xml(channel_id);
+        let p = escape_xml(plot.unwrap_or("YouTube Channel"));
         let art = if include_artwork_tags {
             "  <thumb aspect=\"poster\">poster.jpg</thumb>\n  <fanart>\n    <thumb>fanart.jpg</thumb>\n  </fanart>\n"
         } else {
@@ -10617,13 +10634,13 @@ pub mod presets {
         plot: Option<&str>,
         thumb_filename: Option<&str>,
     ) -> String {
-        let t = xml_escape(title);
-        let vid = xml_escape(video_id);
+        let t = escape_xml(title);
+        let vid = escape_xml(video_id);
         let dt = published_at.unwrap_or_else(Utc::now);
         let aired = dt.format("%Y-%m-%d");
-        let p = xml_escape(plot.unwrap_or(""));
+        let p = escape_xml(plot.unwrap_or(""));
         let thumb_tag = thumb_filename
-            .map(|f| format!("  <thumb>{}</thumb>\n", xml_escape(f)))
+            .map(|f| format!("  <thumb>{}</thumb>\n", escape_xml(f)))
             .unwrap_or_default();
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<episodedetails>\n  <title>{t}</title>\n  <season>{season}</season>\n  <episode>{episode}</episode>\n  <aired>{aired}</aired>\n  <plot>{p}</plot>\n{thumb_tag}  <uniqueid type=\"youtube\" default=\"true\">{vid}</uniqueid>\n</episodedetails>\n"

@@ -109,46 +109,30 @@ async fn spawn_loopback_ts_server(
     (port, handle)
 }
 
+/// Stands in for ffmpeg: copies the file after `-i` to the last argument.
 #[cfg(unix)]
-#[tokio::test]
-async fn dvr_shares_active_channel_session_with_concurrent_viewers_and_releases_tuner_permits_on_stop(
-) {
+fn copying_remux_tool(dir: &std::path::Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = tempdir().unwrap();
-    let remux_tool = dir.path().join("remux.sh");
+    let tool = dir.join("remux.sh");
     std::fs::write(
-        &remux_tool,
+        &tool,
         "#!/bin/sh\nin=\"\"\nout=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"-i\" ]; then in=\"$a\"; fi\n  prev=\"$a\"\n  out=\"$a\"\ndone\ncp \"$in\" \"$out\"\n",
     )
     .unwrap();
-    std::fs::set_permissions(&remux_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tool
+}
 
-    let cfg = LiveTvModuleConfig {
-        ffmpeg_bin: remux_tool.to_string_lossy().to_string(),
-        max_total_clients: 8,
-        max_active_channels: 8,
-        drain_grace_secs: 1,
-        dvr_preempt_live_viewers: true,
-        ..Default::default()
-    };
-    let engine = test_engine(cfg, dir.path()).with_media_roots(
-        dir.path().join("movies"),
-        dir.path().join("tv"),
-        dir.path().join("staging"),
-    );
-
-    let server_cancel = CancellationToken::new();
-    let upstream_conns = Arc::new(AtomicUsize::new(0));
-    let (port, server_task) =
-        spawn_loopback_ts_server(server_cancel.child_token(), Arc::clone(&upstream_conns)).await;
-
-    let now_dt = Utc::now();
-    let now_str = now_dt.to_rfc3339();
-    let now = now_dt.timestamp();
-
+/// A one-tuner source served from `port` with two channels on it, all named after `tag`.
+async fn seed_loopback_channels(
+    engine: &crate::LiveTvEngine,
+    port: u16,
+    tag: &str,
+) -> (LiveTvStreamProfileRow, Vec<LiveTvChannelRow>) {
+    let now_str = Utc::now().to_rfc3339();
     let profile = LiveTvStreamProfileRow {
-        id: "prof-p15d".into(),
+        id: format!("prof-{tag}"),
         name: "P15D Direct TS".into(),
         kind: "direct_ts".into(),
         output_format: "mpegts".into(),
@@ -172,7 +156,7 @@ async fn dvr_shares_active_channel_session_with_concurrent_viewers_and_releases_
     engine
         .db()
         .upsert_livetv_source(&LiveTvSourceRow {
-            id: "src-p15d".into(),
+            id: format!("src-{tag}"),
             name: "P15D Loopback Source".into(),
             kind: "custom".into(),
             enabled: true,
@@ -204,16 +188,14 @@ async fn dvr_shares_active_channel_session_with_concurrent_viewers_and_releases_
         .unwrap();
 
     let mut channels = Vec::new();
-    for (idx, (cid, name)) in [("ch-p15d-1", "Shared One"), ("ch-p15d-2", "Capped Two")]
-        .into_iter()
-        .enumerate()
-    {
+    for (idx, name) in ["Shared One", "Capped Two"].into_iter().enumerate() {
+        let cid = format!("ch-{tag}-{}", idx + 1);
         let ch = LiveTvChannelRow {
-            id: cid.into(),
+            id: cid.clone(),
             xc_stream_id: None,
             channel_number: Some((idx + 1) as f64),
             name: name.into(),
-            slug: cid.into(),
+            slug: cid.clone(),
             group_id: None,
             logo_url_hint: None,
             logo_cache_key: None,
@@ -233,7 +215,7 @@ async fn dvr_shares_active_channel_session_with_concurrent_viewers_and_releases_
         };
         engine.db().upsert_livetv_channel(&ch).await.unwrap();
 
-        let stream_id = format!("stream-p15d-{}", idx + 1);
+        let stream_id = format!("stream-{tag}-{}", idx + 1);
         let url = format!("http://127.0.0.1:{port}/ch{}.ts", idx + 1);
         let (ct, nonce, hint) =
             encrypt_livetv_stream_url(engine.vault(), &stream_id, &url).unwrap();
@@ -241,7 +223,7 @@ async fn dvr_shares_active_channel_session_with_concurrent_viewers_and_releases_
             .db()
             .upsert_livetv_stream(&LiveTvStreamRow {
                 id: stream_id.clone(),
-                source_id: "src-p15d".into(),
+                source_id: format!("src-{tag}"),
                 external_id: stream_id.clone(),
                 stream_kind: "live".into(),
                 name: name.into(),
@@ -267,9 +249,9 @@ async fn dvr_shares_active_channel_session_with_concurrent_viewers_and_releases_
         engine
             .db()
             .set_livetv_channel_streams(
-                cid,
+                &cid,
                 &[LiveTvChannelStreamRow {
-                    channel_id: cid.into(),
+                    channel_id: cid.clone(),
                     stream_id,
                     priority: 0,
                     enabled: true,
@@ -280,6 +262,38 @@ async fn dvr_shares_active_channel_session_with_concurrent_viewers_and_releases_
             .unwrap();
         channels.push(ch);
     }
+    (profile, channels)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dvr_shares_active_channel_session_with_concurrent_viewers_and_releases_tuner_permits_on_stop(
+) {
+    let dir = tempdir().unwrap();
+    let remux_tool = copying_remux_tool(dir.path());
+
+    let cfg = LiveTvModuleConfig {
+        ffmpeg_bin: remux_tool.to_string_lossy().to_string(),
+        max_total_clients: 8,
+        max_active_channels: 8,
+        drain_grace_secs: 1,
+        dvr_preempt_live_viewers: true,
+        ..Default::default()
+    };
+    let engine = test_engine(cfg, dir.path()).with_media_roots(
+        dir.path().join("movies"),
+        dir.path().join("tv"),
+        dir.path().join("staging"),
+    );
+
+    let server_cancel = CancellationToken::new();
+    let upstream_conns = Arc::new(AtomicUsize::new(0));
+    let (port, server_task) =
+        spawn_loopback_ts_server(server_cancel.child_token(), Arc::clone(&upstream_conns)).await;
+
+    let now = Utc::now().timestamp();
+
+    let (profile, channels) = seed_loopback_channels(&engine, port, "p15d").await;
     let ch1 = &channels[0];
     let ch2 = &channels[1];
 
@@ -465,4 +479,168 @@ async fn dvr_shares_active_channel_session_with_concurrent_viewers_and_releases_
     engine.hub().shutdown_all().await;
     server_cancel.cancel();
     let _ = server_task.await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dvr_gives_up_post_padding_but_not_core_time_for_the_next_recording() {
+    let dir = tempdir().unwrap();
+    let remux_tool = copying_remux_tool(dir.path());
+    // A long drain grace and no preemption: only the early release can free the tuner in time.
+    let cfg = LiveTvModuleConfig {
+        ffmpeg_bin: remux_tool.to_string_lossy().to_string(),
+        drain_grace_secs: 60,
+        dvr_preempt_live_viewers: false,
+        ..Default::default()
+    };
+    let engine = test_engine(cfg, dir.path()).with_media_roots(
+        dir.path().join("movies"),
+        dir.path().join("tv"),
+        dir.path().join("staging"),
+    );
+    let server_cancel = CancellationToken::new();
+    let upstream_conns = Arc::new(AtomicUsize::new(0));
+    let (port, server_task) =
+        spawn_loopback_ts_server(server_cancel.child_token(), Arc::clone(&upstream_conns)).await;
+    let (_, channels) = seed_loopback_channels(&engine, port, "yield").await;
+
+    let status = |id: String| {
+        let db = engine.db().clone();
+        async move {
+            db.get_livetv_dvr_recording(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+        }
+    };
+    let first_stop = Utc::now().timestamp() + 5;
+    let first = engine
+        .livetv_dvr_schedule_recording(json!({
+            "channel_id": channels[0].id, "title": "First",
+            "start_utc": first_stop - 60, "stop_utc": first_stop,
+            "pre_pad_mins": 0, "post_pad_mins": 30
+        }))
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while engine.hub().has_available_provider_slot("src-yield", 1) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the first recording should take the only tuner");
+
+    // Due now through its pre-padding, on another channel of the same one-tuner source.
+    let second = engine
+        .livetv_dvr_schedule_recording(json!({
+            "channel_id": channels[1].id, "title": "Second",
+            "start_utc": first_stop, "stop_utc": first_stop + 600,
+            "pre_pad_mins": 5, "post_pad_mins": 0
+        }))
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(status(second.clone()).await, "scheduled");
+
+    // The capture itself announces that the tuner is free; no DVR tick runs here.
+    tokio::time::timeout(Duration::from_secs(20), engine.dvr_tasks().capture_ended())
+        .await
+        .expect("the first recording should give up its post-padding");
+    assert!(
+        Utc::now().timestamp() >= first_stop,
+        "core time was cut short"
+    );
+    engine
+        .launch_due_dvr_recordings_with_cancel(&CancellationToken::new())
+        .await;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let captured = std::fs::metadata(dir.path().join(format!("staging/dvr/{second}.ts")))
+                .is_ok_and(|m| m.len() > 0);
+            if captured && status(first.clone()).await == "completed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the second recording should capture once the first one is done");
+    assert_eq!(status(second).await, "recording");
+    assert_eq!(upstream_conns.load(Ordering::SeqCst), 2);
+
+    engine.shutdown_dvr_tasks().await;
+    engine.hub().shutdown_all().await;
+    server_cancel.cancel();
+    let _ = server_task.await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dvr_keeps_a_recording_whose_stream_ended_early() {
+    let dir = tempdir().unwrap();
+    let cfg = LiveTvModuleConfig {
+        ffmpeg_bin: copying_remux_tool(dir.path()).to_string_lossy().to_string(),
+        ..Default::default()
+    };
+    let engine = test_engine(cfg, dir.path()).with_media_roots(
+        dir.path().join("movies"),
+        dir.path().join("tv"),
+        dir.path().join("staging"),
+    );
+    let server_cancel = CancellationToken::new();
+    let (port, server_task) =
+        spawn_loopback_ts_server(server_cancel.child_token(), Arc::default()).await;
+    let (_, channels) = seed_loopback_channels(&engine, port, "early").await;
+    let now = Utc::now().timestamp();
+    let id = engine
+        .livetv_dvr_schedule_recording(json!({
+            "channel_id": channels[0].id, "title": "Cut Short",
+            "start_utc": now - 30, "stop_utc": now + 1800,
+            "pre_pad_mins": 0, "post_pad_mins": 0
+        }))
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let capture = dir.path().join(format!("staging/dvr/{id}.ts"));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !std::fs::metadata(&capture).is_ok_and(|m| m.len() > 0) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the capture should start");
+
+    server_cancel.cancel();
+    let _ = server_task.await;
+    let row = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let row = engine
+                .db()
+                .get_livetv_dvr_recording(&id)
+                .await
+                .unwrap()
+                .unwrap();
+            if !matches!(row.status.as_str(), "recording" | "remuxing") {
+                break row;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a recording without a stream should finish");
+    assert_eq!(row.status, "completed");
+    assert_eq!(row.error_msg.as_deref(), Some(super::ENDED_EARLY_NOTE));
+    assert!(std::path::Path::new(row.output_path.as_deref().unwrap()).is_file());
+
+    engine.shutdown_dvr_tasks().await;
+    engine.hub().shutdown_all().await;
 }

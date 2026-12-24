@@ -2500,8 +2500,8 @@ pub fn indexers_workspace() -> AnyView {
                     }),
                     d::btn_busy_lbl(
                         "btn",
-                        "Sync from *arr",
-                        "Syncing...",
+                        "Reload indexers",
+                        "Reloading...",
                         Box::new(move || syncing_arr.get()),
                         Box::new(move || {
                             spawn_req_cb(
@@ -2510,12 +2510,12 @@ pub fn indexers_workspace() -> AnyView {
                                 "/api/v1/indexers/sync".to_string(),
                                 Some(json!({})),
                                 Some(syncing_arr),
-                                "Indexer sync failed",
+                                "Indexer reload failed",
                                 Box::new(move |v| {
-                                    let cnt = i_field(&v, &["synced_count", "total_indexers"]);
+                                    let cnt = i_field(&v, &["total_indexers"]);
                                     app.toast(
                                         "ok",
-                                        crate::api::fmt_wrap("Synced ", &(cnt), " *arr indexer(s)"),
+                                        crate::api::fmt_wrap("Reloaded ", &(cnt), " indexer(s)"),
                                     );
                                     app.trigger_refresh();
                                 }),
@@ -2593,11 +2593,21 @@ pub fn indexers_workspace() -> AnyView {
             return d::p_t("workspace-description", "Loading your indexers…".into());
         };
         if list.is_empty() {
-            return d::section("card",vec![
-                d::h3_t("card-title","Connect your first indexer".into()),
-                d::p_t("workspace-description","Choose Add indexer for a preset or a custom Torznab or Newznab feed. To reuse an existing setup, sync from a connected *arr app.".into()),
-                d::p_t("workspace-description","Testing a connection contacts the provider and updates its status.".into()),
-            ]);
+            return d::section(
+                "card",
+                vec![
+                    d::h3_t("card-title", "Connect your first indexer".into()),
+                    d::p_t(
+                        "workspace-description",
+                        "Choose Add indexer for a preset or a custom Torznab or Newznab feed."
+                            .into(),
+                    ),
+                    d::p_t(
+                        "workspace-description",
+                        "Testing a connection contacts the provider and updates its status.".into(),
+                    ),
+                ],
+            );
         }
         // Keep source ordering within each group without sorting large records.
         let mut issues = Vec::new();

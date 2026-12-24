@@ -3,7 +3,8 @@ use async_trait::async_trait;
 use chrono::{Duration as ChronoDuration, Utc};
 use monarr_core::config::LiveTvModuleConfig;
 use monarr_core::{
-    ArrModuleMeta, LifecycleCoordinator, LiveChannelSpec, Module, ModuleId, MonarrError, Result,
+    escape_xml, ArrModuleMeta, LifecycleCoordinator, LiveChannelSpec, Module, ModuleId,
+    MonarrError, Result,
 };
 use monarr_db::Database;
 use serde::{Deserialize, Serialize};
@@ -385,15 +386,6 @@ fn escape_attr(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('\'', "&apos;")
-}
-
-fn escape_xml(s: &str) -> String {
-    s.chars()
-        .filter(|c| !c.is_control())
-        .collect::<String>()
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
 }
 
 #[async_trait]

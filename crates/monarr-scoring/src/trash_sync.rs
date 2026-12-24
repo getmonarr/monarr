@@ -22,9 +22,9 @@ use monarr_db::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// Canonical `0019` SQLite row for `quality_profiles`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,16 +202,30 @@ pub struct ScoringRepairReport {
     pub skipped: bool,
 }
 
-/// Deterministic Sonarr/Radarr v3 compat ID matching `monarr-media::domain_automation::compat_quality_profile_id`.
-pub fn compat_quality_profile_id(row_id: &str, prefix: &str, fallback_idx: usize) -> u64 {
-    if let Some(rest) = row_id.strip_prefix(prefix) {
-        if let Ok(parsed) = rest.parse::<u64>() {
-            if parsed > 0 {
-                return parsed;
-            }
-        }
+/// First id of the range used for rows without a numeric suffix. Imported numeric ids stay far
+/// below it, and the range ends at `i32::MAX` because Sonarr and Radarr clients store int32.
+const HASHED_COMPAT_ID_BASE: u64 = 1_000_000_000;
+
+/// Sonarr/Radarr v3 compat id of a stored row (custom format, delay profile, import list, ...).
+///
+/// The numeric suffix of `source:7` is kept. Any other id is hashed, so it never depends on the
+/// position of the row or on other rows. Two rows can still share an id (`a:7` and `b:7`): code
+/// that reads an id back must refuse that case instead of picking one.
+pub fn compat_row_id(row_id: &str) -> u64 {
+    if let Some(suffix) = row_id
+        .rsplit(':')
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        return suffix;
     }
-    100 + fallback_idx as u64
+    HASHED_COMPAT_ID_BASE + fnv1a_64(row_id) % (i32::MAX as u64 - HASHED_COMPAT_ID_BASE + 1)
+}
+
+fn fnv1a_64(raw: &str) -> u64 {
+    raw.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 fn parse_rfc3339_or_now(raw: &str) -> DateTime<Utc> {
@@ -343,8 +357,126 @@ fn map_policy_sync_state_row(
     })
 }
 
+enum TvCutoffScope<'a> {
+    Series(&'a str),
+    Profile(&'a str),
+}
+
+/// Searches and the cutoff-unmet list filter on a verdict stored with each episode.
+/// Judge it again after the profile behind it changed. Returns the corrected episodes.
+fn refresh_tv_cutoffs_conn(conn: &Connection, scope: TvCutoffScope<'_>) -> Result<usize> {
+    let db_err = |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());
+    if !(table_exists(conn, "catalog_items")? && table_exists(conn, "media_file_details")?) {
+        return Ok(0);
+    }
+    let (series_id, profile_id) = match scope {
+        TvCutoffScope::Series(id) => (Some(id), None),
+        TvCutoffScope::Profile(id) => (None, Some(id)),
+    };
+    let rows = query_quality_profiles_conn(conn, Some(MediaKind::Tv))?;
+    let mut series_by_profile: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT quality_profile, id FROM catalog_items
+             WHERE kind = 'tv' AND (?1 IS NULL OR id = ?1)",
+        )
+        .map_err(db_err)?;
+    let series = stmt
+        .query_map(params![series_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(db_err)?;
+    for row in series {
+        let (name, id): (String, String) = row.map_err(db_err)?;
+        series_by_profile.entry(name).or_default().push(id);
+    }
+
+    let mut files = conn
+        .prepare_cached(
+            "SELECT n.id, n.cutoff_met, d.quality_json
+             FROM media_files f
+             JOIN media_file_details d ON d.media_file_id = f.id
+             JOIN json_each(CASE WHEN json_valid(d.node_ids_json)
+                                 THEN d.node_ids_json ELSE '[]' END) j
+             JOIN catalog_nodes n ON n.id = j.value AND n.catalog_item_id = f.catalog_item_id
+             WHERE f.catalog_item_id = ?1 AND f.superseded = 0
+               AND n.node_kind = 'episode' AND n.status = 'available'",
+        )
+        .map_err(db_err)?;
+    let mut update = conn
+        .prepare_cached("UPDATE catalog_nodes SET cutoff_met = ?2, updated_at = ?3 WHERE id = ?1")
+        .map_err(db_err)?;
+    let now = Utc::now().to_rfc3339();
+    let mut corrected = 0;
+    for (name, ids) in series_by_profile {
+        let row = resolve_profile_in_slice(conn, &rows, MediaKind::Tv, &name)?;
+        if profile_id.is_some_and(|id| row.is_none_or(|r| r.id != id)) {
+            continue;
+        }
+        let profile = row.map_or_else(
+            || ArrQualityProfile::preset(&name, MediaKind::Tv),
+            |r| r.profile.clone(),
+        );
+        let mut met_by_quality: HashMap<String, Option<bool>> = HashMap::new();
+        for id in ids {
+            // The best file decides. An unreadable quality is no evidence, so an episode
+            // with such a file keeps the verdict its importer stored.
+            let mut verdicts: BTreeMap<String, (bool, Option<bool>)> = BTreeMap::new();
+            let linked = files
+                .query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(db_err)?;
+            for row in linked {
+                let (node_id, stored, quality): (String, bool, String) = row.map_err(db_err)?;
+                let met = *met_by_quality.entry(quality).or_insert_with_key(|raw| {
+                    serde_json::from_str::<QualityModel>(raw).ok().map(|q| {
+                        !UpgradableSpecification::quality_cutoff_not_met(&profile, &q, None)
+                    })
+                });
+                verdicts
+                    .entry(node_id)
+                    .and_modify(|v| v.1 = v.1.zip(met).map(|(a, b)| a || b))
+                    .or_insert((stored, met));
+            }
+            for (node_id, (stored, met)) in verdicts {
+                if let Some(met) = met.filter(|&met| met != stored) {
+                    corrected += update.execute(params![node_id, met, now]).map_err(db_err)?;
+                }
+            }
+        }
+    }
+    Ok(corrected)
+}
+
+/// Judge one series again after it was assigned another quality profile.
+pub fn refresh_tv_series_cutoffs_conn(conn: &Connection, series_id: &str) -> Result<usize> {
+    refresh_tv_cutoffs_conn(conn, TvCutoffScope::Series(series_id))
+}
+
+/// [`refresh_tv_series_cutoffs_conn`] in its own transaction.
+pub async fn refresh_tv_series_cutoffs(db: &Database, series_id: &str) -> Result<usize> {
+    let id = series_id.to_owned();
+    db.with_conn(move |conn| {
+        let db_err = |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let corrected = refresh_tv_series_cutoffs_conn(&tx, &id)?;
+        tx.commit().map_err(db_err)?;
+        Ok(corrected)
+    })
+    .await
+}
+
+/// Every profile writer comes through here, so a changed definition also corrects the
+/// stored cutoff verdicts of the series that use it, in the caller's transaction.
 fn exec_upsert_quality_profile(conn: &Connection, r: &CanonicalQualityProfileRow) -> Result<()> {
     let pj = serde_json::to_string(&r.profile).map_err(|e| MonarrError::Database(e.to_string()))?;
+    let before: Option<String> = conn
+        .query_row(
+            "SELECT profile_json FROM quality_profiles WHERE id = ?1",
+            params![r.id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
     conn.execute(
         "INSERT INTO quality_profiles (id, name, kind, source_app, profile_json, updated_at, trash_id, score_set, managed_by)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -370,6 +502,9 @@ fn exec_upsert_quality_profile(conn: &Connection, r: &CanonicalQualityProfileRow
         ],
     )
     .map_err(|e| MonarrError::Database(e.to_string()))?;
+    if r.kind == MediaKind::Tv && before.as_deref() != Some(pj.as_str()) {
+        refresh_tv_cutoffs_conn(conn, TvCutoffScope::Profile(&r.id))?;
+    }
     Ok(())
 }
 
@@ -483,44 +618,38 @@ fn query_profile_rows<T>(
 }
 
 fn resolve_profile_in_slice<'a>(
+    conn: &Connection,
     rows: &'a [CanonicalQualityProfileRow],
     kind: MediaKind,
     id_or_name_or_compat_id: &str,
-) -> Option<&'a CanonicalQualityProfileRow> {
+) -> Result<Option<&'a CanonicalQualityProfileRow>> {
     let needle = id_or_name_or_compat_id.trim();
     if needle.is_empty() {
-        return None;
+        return Ok(None);
     }
     let needle_l = needle.to_ascii_lowercase();
     if let Some(found) = rows.iter().find(|r| r.id == needle) {
-        return Some(found);
+        return Ok(Some(found));
     }
     if let Some(found) = rows.iter().find(|r| r.id.to_ascii_lowercase() == needle_l) {
-        return Some(found);
+        return Ok(Some(found));
     }
     if let Some(found) = rows.iter().find(|r| {
         r.trash_id
             .as_deref()
             .is_some_and(|t| t.eq_ignore_ascii_case(needle))
     }) {
-        return Some(found);
+        return Ok(Some(found));
     }
     if let Ok(compat_id) = needle.parse::<u64>() {
-        let prefix = if kind == MediaKind::Movie {
-            "radarr:"
-        } else {
-            "sonarr:"
-        };
-        if let Some((_, found)) = rows
-            .iter()
-            .enumerate()
-            .find(|(idx, r)| compat_quality_profile_id(&r.id, prefix, *idx) == compat_id)
-        {
-            return Some(found);
+        let numbers = Database::quality_profile_numbers(conn, kind)?;
+        if let Some(found) = rows.iter().find(|r| numbers.get(&r.id) == Some(&compat_id)) {
+            return Ok(Some(found));
         }
     }
-    rows.iter()
-        .find(|r| r.name.to_ascii_lowercase() == needle_l)
+    Ok(rows
+        .iter()
+        .find(|r| r.name.to_ascii_lowercase() == needle_l))
 }
 
 fn check_usage_conn(
@@ -604,7 +733,7 @@ pub async fn resolve_quality_profile_identifier(
     let needle = id_or_name_or_compat_id.to_string();
     db.with_conn(move |conn| {
         let rows = query_quality_profiles_conn(conn, Some(kind))?;
-        Ok(resolve_profile_in_slice(&rows, kind, &needle).cloned())
+        Ok(resolve_profile_in_slice(conn, &rows, kind, &needle)?.cloned())
     })
     .await
 }
@@ -639,8 +768,22 @@ pub async fn list_editable_quality_profiles(
     db: &Database,
     kind: Option<MediaKind>,
 ) -> Result<Value> {
-    db.with_conn(move |conn| query_profile_rows(conn, kind, map_editable_profile).map(Value::Array))
-        .await
+    db.with_conn(move |conn| {
+        let mut rows = query_profile_rows(conn, kind, map_editable_profile)?;
+        let mut numbers = HashMap::new();
+        for row in &mut rows {
+            let text = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or_default();
+            let id = text("id").to_string();
+            if let Some(kind) = MediaKind::parse(text("kind")) {
+                if !numbers.contains_key(&id) {
+                    numbers.extend(Database::quality_profile_numbers(conn, kind)?);
+                }
+            }
+            row["compat_id"] = json!(numbers.get(&id));
+        }
+        Ok(Value::Array(rows))
+    })
+    .await
 }
 
 pub const QUALITY_PROFILE_CONFLICT: &str =
@@ -729,8 +872,15 @@ pub async fn upsert_canonical_quality_profile(
     row: &CanonicalQualityProfileRow,
 ) -> Result<()> {
     let r = row.clone();
-    db.with_conn(move |conn| exec_upsert_quality_profile(conn, &r))
-        .await
+    db.with_conn(move |conn| {
+        let db_err = |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        exec_upsert_quality_profile(&tx, &r)?;
+        tx.commit().map_err(db_err)
+    })
+    .await
 }
 
 pub async fn find_quality_profile_by_trash_id(
@@ -762,7 +912,7 @@ pub async fn check_quality_profile_in_use(
     let ident = id_or_name.to_string();
     db.with_conn(move |conn| {
         let rows = query_quality_profiles_conn(conn, Some(kind))?;
-        if let Some(target) = resolve_profile_in_slice(&rows, kind, &ident) {
+        if let Some(target) = resolve_profile_in_slice(conn, &rows, kind, &ident)? {
             check_usage_conn(conn, target)
         } else {
             let synthetic = CanonicalQualityProfileRow {
@@ -821,7 +971,7 @@ pub async fn delete_quality_profile_tx(
                 .into_iter()
                 .filter(|r| r.kind == target.kind)
                 .collect();
-            let dest = resolve_profile_in_slice(&same_kind_rows, target.kind, dest_ident)
+            let dest = resolve_profile_in_slice(&tx, &same_kind_rows, target.kind, dest_ident)?
                 .ok_or_else(|| {
                     MonarrError::NotFound(format!(
                         "reassignment target profile '{dest_ident}' not found for kind {}",
@@ -871,6 +1021,9 @@ pub async fn delete_quality_profile_tx(
                         ],
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
+            }
+            if target.kind == MediaKind::Tv {
+                refresh_tv_cutoffs_conn(&tx, TvCutoffScope::Profile(&dest.id))?;
             }
             reassigned_target_name = Some(dest.name.clone());
         }
@@ -1949,7 +2102,7 @@ fn load_canonical_scoring_policy_for_tags_conn(
     fail_closed_unknown: bool,
 ) -> Result<CanonicalScoringPolicy> {
     let profiles = query_quality_profiles_conn(conn, Some(kind))?;
-    let mut profile = match resolve_profile_in_slice(&profiles, kind, profile_ident) {
+    let mut profile = match resolve_profile_in_slice(conn, &profiles, kind, profile_ident)? {
         Some(row) => row.profile.clone(),
         None if !fail_closed_unknown => ArrQualityProfile::preset(profile_ident, kind),
         None => match resolve_builtin_catalog_quality_profile(kind, profile_ident) {
@@ -2008,50 +2161,9 @@ fn load_canonical_scoring_policy_for_tags_conn(
 
     let custom_formats = query_custom_formats_models_arc_conn(conn, kind)?;
 
-    let mut dp_stmt = conn
-        .prepare_cached(
-            "SELECT profile_json FROM delay_profiles WHERE kind = ?1 ORDER BY order_index ASC",
-        )
-        .map_err(|e| MonarrError::Database(e.to_string()))?;
-    let dp_rows = dp_stmt
-        .query_map(params![kind.as_str()], |r| r.get::<_, String>(0))
-        .map_err(|e| MonarrError::Database(e.to_string()))?;
-    let mut all_delay_profiles = Vec::new();
-    for raw_res in dp_rows {
-        let raw = raw_res.map_err(|e| MonarrError::Database(e.to_string()))?;
-        match serde_json::from_str::<DelayProfile>(&raw) {
-            Ok(dp) => all_delay_profiles.push(dp),
-            Err(e) if fail_closed_unknown => {
-                return Err(MonarrError::Policy(format!(
-                    "invalid delay profile JSON for {}: {e}",
-                    kind.as_str()
-                )));
-            }
-            Err(_) => {}
-        }
-    }
+    let all_delay_profiles = load_delay_profiles_conn(conn, kind, fail_closed_unknown)?;
     let delay_profile = DelayProfile::best_for_tags(&all_delay_profiles, item_tags).clone();
-
-    let mut rp_stmt = conn
-        .prepare_cached("SELECT profile_json FROM release_profiles WHERE kind = ?1 AND enabled = 1")
-        .map_err(|e| MonarrError::Database(e.to_string()))?;
-    let rp_rows = rp_stmt
-        .query_map(params![kind.as_str()], |r| r.get::<_, String>(0))
-        .map_err(|e| MonarrError::Database(e.to_string()))?;
-    let mut release_profiles = Vec::new();
-    for row in rp_rows {
-        let s = row.map_err(|e| MonarrError::Database(e.to_string()))?;
-        match serde_json::from_str::<ReleaseProfile>(&s) {
-            Ok(rp) => release_profiles.push(rp),
-            Err(e) if fail_closed_unknown => {
-                return Err(MonarrError::Policy(format!(
-                    "invalid release profile JSON for {}: {e}",
-                    kind.as_str()
-                )));
-            }
-            Err(_) => {}
-        }
-    }
+    let release_profiles = load_release_profiles_conn(conn, kind, fail_closed_unknown)?;
 
     Ok(CanonicalScoringPolicy {
         profile,
@@ -2059,6 +2171,167 @@ fn load_canonical_scoring_policy_for_tags_conn(
         delay_profile,
         release_profiles,
     })
+}
+
+/// Labels by the numeric tag id Sonarr/Radarr clients use for this media kind.
+fn tag_labels_by_compat_id_conn(
+    conn: &Connection,
+    kind: MediaKind,
+) -> Result<HashMap<u64, String>> {
+    if !table_exists(conn, "tags")? {
+        return Ok(HashMap::new());
+    }
+    let (prefix, other_prefix) = if kind == MediaKind::Movie {
+        ("radarr:", "sonarr:")
+    } else {
+        ("sonarr:", "radarr:")
+    };
+    let mut stmt = conn
+        .prepare_cached("SELECT id, label FROM tags")
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    let mut labels = HashMap::new();
+    for row in rows {
+        let (id, label) = row.map_err(|e| MonarrError::Database(e.to_string()))?;
+        if id.starts_with(other_prefix) {
+            continue;
+        }
+        let compat_id = id
+            .strip_prefix(prefix)
+            .and_then(|s| s.parse::<u64>().ok())
+            // Same id as the tag listing gives (`tag_compat_id` in monarr-media).
+            .unwrap_or_else(|| fnv1a_64(&id) % 1_000_000_000 + 100);
+        labels.insert(compat_id, label);
+    }
+    Ok(labels)
+}
+
+/// Columns of a stored delay or release profile. `rank` is `order_index` or `enabled`.
+struct StoredProfile {
+    id: String,
+    name: Option<String>,
+    rank: i64,
+    json: String,
+}
+
+/// Parses each stored profile with `parse`. One that cannot be read is an error when `fail_closed`,
+/// and is logged and left out otherwise.
+fn load_stored_profiles_conn<T>(
+    conn: &Connection,
+    kind: MediaKind,
+    fail_closed: bool,
+    what: &str,
+    sql: &str,
+    rank_column: &str,
+    parse: impl Fn(&Value, &StoredProfile, &HashMap<u64, String>) -> std::result::Result<T, String>,
+) -> Result<Vec<T>> {
+    let mut stmt = conn
+        .prepare_cached(sql)
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    let rows = stmt
+        .query_map(params![kind.as_str()], |r| {
+            Ok(StoredProfile {
+                id: r.get("id")?,
+                name: r.get("name").ok(),
+                rank: r.get(rank_column)?,
+                json: r.get("profile_json")?,
+            })
+        })
+        .map_err(|e| MonarrError::Database(e.to_string()))?
+        .collect::<monarr_db::rusqlite::Result<Vec<_>>>()
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let labels = tag_labels_by_compat_id_conn(conn, kind)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let parsed = serde_json::from_str::<Value>(&row.json)
+            .map_err(|e| e.to_string())
+            .and_then(|json| parse(&json, row, &labels));
+        match parsed {
+            Ok(profile) => out.push(profile),
+            Err(e) if fail_closed => {
+                return Err(MonarrError::Policy(format!(
+                    "invalid {what} JSON for {}: {e}",
+                    kind.as_str()
+                )));
+            }
+            Err(e) => {
+                // This runs for every candidate, so report each broken row once.
+                static REPORTED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+                let first = REPORTED
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(format!("{what}:{}:{e}", row.id));
+                if first {
+                    tracing::warn!(id = %row.id, kind = kind.as_str(), error = %e, "stored {what} cannot be read and is not applied");
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn stored_name<'a>(row: &'a StoredProfile, json: &'a Value, fallback: &'a str) -> &'a str {
+    row.name
+        .as_deref()
+        .or_else(|| json.get("name").and_then(Value::as_str))
+        .unwrap_or(fallback)
+}
+
+/// Delay profiles of one media kind in the order the engine tries them.
+pub fn load_delay_profiles_conn(
+    conn: &Connection,
+    kind: MediaKind,
+    fail_closed: bool,
+) -> Result<Vec<DelayProfile>> {
+    load_stored_profiles_conn(
+        conn,
+        kind,
+        fail_closed,
+        "delay profile",
+        "SELECT * FROM delay_profiles WHERE kind = ?1 ORDER BY order_index ASC",
+        "order_index",
+        |json, row, labels| {
+            DelayProfile::from_row_json(
+                json,
+                &row.id,
+                stored_name(row, json, "Delay Profile"),
+                kind,
+                i32::try_from(row.rank).unwrap_or(i32::MAX),
+                labels,
+            )
+        },
+    )
+}
+
+/// Enabled release profiles of one media kind.
+pub fn load_release_profiles_conn(
+    conn: &Connection,
+    kind: MediaKind,
+    fail_closed: bool,
+) -> Result<Vec<ReleaseProfile>> {
+    load_stored_profiles_conn(
+        conn,
+        kind,
+        fail_closed,
+        "release profile",
+        "SELECT * FROM release_profiles WHERE kind = ?1 AND enabled = 1",
+        "enabled",
+        |json, row, labels| {
+            ReleaseProfile::from_row_json(
+                json,
+                &row.id,
+                stored_name(row, json, "Release Profile"),
+                kind,
+                true,
+                labels,
+            )
+        },
+    )
 }
 
 fn held_unbound_catalog_decision(
@@ -5234,5 +5507,75 @@ mod tests {
             .unwrap();
         let after_del = query_custom_formats_conn(&conn, Some(MediaKind::Movie)).unwrap();
         assert!(after_del.is_empty());
+    }
+
+    #[test]
+    fn compat_row_ids_keep_numeric_suffixes_and_fit_int32() {
+        assert_eq!(compat_row_id("sonarr:12"), 12);
+        assert_eq!(compat_row_id("monarr:cf:movie:7"), 7);
+        assert_eq!(compat_row_id("5"), 5);
+        for id in [
+            "trash:496f355514737f7d83bf7aa4d24f8169",
+            "0b7c3f0e-5d3c-4d7e-9c55-0f3a4f1f2a11",
+            "monarr:cf:tv:own format",
+            "",
+        ] {
+            let compat = compat_row_id(id);
+            assert!(
+                (HASHED_COMPAT_ID_BASE..=i32::MAX as u64).contains(&compat),
+                "{id}: {compat}"
+            );
+        }
+    }
+
+    #[test]
+    fn stored_arr_profiles_load_with_row_order_and_tag_labels() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE tags (id TEXT PRIMARY KEY, label TEXT NOT NULL);
+            CREATE TABLE delay_profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL,
+                order_index INTEGER NOT NULL, profile_json TEXT NOT NULL);
+            CREATE TABLE release_profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL,
+                enabled INTEGER NOT NULL, profile_json TEXT NOT NULL);
+            INSERT INTO tags VALUES ('sonarr:7', '4k'), ('radarr:7', 'other app');
+            INSERT INTO delay_profiles VALUES
+                ('dp-a', 'As a client sent it', 'tv', 2,
+                 '{"id":3,"enableUsenet":false,"preferredProtocol":"torrent","torrentDelay":45,"order":9,"tags":[7]}'),
+                ('dp-b', 'Own format', 'tv', 1,
+                 '{"enable_usenet":true,"usenet_delay_mins":10,"order":5,"tags":["4k"]}'),
+                ('dp-c', 'Broken', 'movie', 1, '{"torrentDelay":"soon"}');
+            INSERT INTO release_profiles VALUES
+                ('rp-a', 'No CAM', 'tv', 1, '{"id":4,"enabled":true,"ignored":"CAM, TS","tags":[7]}'),
+                ('rp-b', 'Off', 'tv', 0, '{"ignored":["x265"]}');"#,
+        )
+        .unwrap();
+
+        let delays = load_delay_profiles_conn(&conn, MediaKind::Tv, true).unwrap();
+        let ids: Vec<&str> = delays.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, ["dp-b", "dp-a"]);
+        assert_eq!(delays[1].torrent_delay_mins, 45);
+        assert!(!delays[1].enable_usenet);
+        assert_eq!(delays[1].tags, ["4k"]);
+        assert_eq!(delays[0].usenet_delay_mins, 10);
+        // The row's order decides, not the older number inside the JSON.
+        let tags = ["4k".to_string()];
+        assert_eq!(DelayProfile::best_for_tags(&delays, &tags).id, "dp-b");
+        conn.execute(
+            "UPDATE delay_profiles SET order_index = 3 WHERE id = 'dp-b'",
+            [],
+        )
+        .unwrap();
+        let delays = load_delay_profiles_conn(&conn, MediaKind::Tv, true).unwrap();
+        assert_eq!(DelayProfile::best_for_tags(&delays, &tags).id, "dp-a");
+
+        let releases = load_release_profiles_conn(&conn, MediaKind::Tv, true).unwrap();
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].ignored, ["CAM", "TS"]);
+        assert_eq!(releases[0].tags, ["4k"]);
+
+        assert!(load_delay_profiles_conn(&conn, MediaKind::Movie, true).is_err());
+        assert!(load_delay_profiles_conn(&conn, MediaKind::Movie, false)
+            .unwrap()
+            .is_empty());
     }
 }

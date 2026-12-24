@@ -256,11 +256,11 @@ impl MonarrRuntime {
                             let (watch_retain_days, job_retain_days) = {
                                 let c = maint_cfg.read().await;
                                 (
-                                    i64::from(c.arr.telemetry.retain_days.max(1)),
-                                    i64::from(c.arr.postprocess.job_retention_days.max(1)),
+                                    u64::from(c.arr.telemetry.retain_days.max(1)),
+                                    u64::from(c.arr.postprocess.job_retention_days.max(1)),
                                 )
                             };
-                            let cutoff = now - chrono::Duration::days(watch_retain_days);
+                            let cutoff = monarr_core::utc_days_ago(now, watch_retain_days);
                             match maint_db.prune_watch_events_older_than(cutoff).await {
                                 Ok(_) => {
                                     last_watch_prune.store(
@@ -273,7 +273,7 @@ impl MonarrRuntime {
                                 }
                             }
                             let job_cutoff =
-                                (now - chrono::Duration::days(job_retain_days)).to_rfc3339();
+                                monarr_core::utc_days_ago(now, job_retain_days).to_rfc3339();
                             if let Err(err) = maint_db
                                 .with_conn(move |conn| {
                                     conn.execute(
@@ -394,11 +394,17 @@ impl MonarrRuntime {
                 }
             };
             tokio::pin!(fallback_imports);
-            let mut in_flight_emails = tokio::task::JoinSet::new();
+            // An alert task returns its event and whether the email was sent.
+            let mut in_flight_emails =
+                tokio::task::JoinSet::<Option<(monarr_core::MonarrEvent, bool)>>::new();
             loop {
                 tokio::select! {
                     _ = email_cancel.cancelled() => break,
-                    Some(_) = in_flight_emails.join_next(), if !in_flight_emails.is_empty() => {},
+                    Some(done) = in_flight_emails.join_next(), if !in_flight_emails.is_empty() => {
+                        if let Ok(Some((ev, sent))) = done {
+                            alert_gate.finish_send(&email_db, &ev, sent, chrono::Utc::now()).await;
+                        }
+                    }
                     _ = &mut fallback_imports => break,
                     recv = rx.recv() => {
                         match recv {
@@ -543,6 +549,7 @@ impl MonarrRuntime {
                                                 {
                                                     warn!(error = %err, subject = %rendered.subject, "failed to send IRC bridge notification email");
                                                 }
+                                                None
                                             });
                                             continue;
                                         }
@@ -584,6 +591,7 @@ impl MonarrRuntime {
                                     {
                                         warn!(error = %err, subject = %rendered.subject, "failed to send event notification email");
                                     }
+                                    None
                                 });
                             }
                             Ok(ev) => {
@@ -621,7 +629,6 @@ impl MonarrRuntime {
                                 if !alert_gate.should_send(&ev, now) {
                                     continue;
                                 }
-                                alert_gate.persist_to_db(&email_db, now).await;
                                 let db_clone = email_db.clone();
                                 in_flight_emails.spawn(async move {
                                     let ctx = load_email_event_context(&db_clone, &ev).await;
@@ -629,19 +636,20 @@ impl MonarrRuntime {
                                         &ev,
                                         ctx.as_ref(),
                                     ) else {
-                                        return;
+                                        return Some((ev, true));
                                     };
-                                    if let Err(err) = crate::email::send_smtp_email_html(
+                                    let sent = crate::email::send_smtp_email_html(
                                         &email_cfg,
                                         None,
                                         &rendered.subject,
                                         &rendered.text,
                                         Some(&rendered.html),
                                     )
-                                    .await
-                                    {
+                                    .await;
+                                    if let Err(err) = &sent {
                                         warn!(error = %err, subject = %rendered.subject, "failed to send event notification email");
                                     }
+                                    Some((ev, sent.is_ok()))
                                 });
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -655,12 +663,17 @@ impl MonarrRuntime {
             }
             let drain_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
             while !in_flight_emails.is_empty() {
-                if tokio::time::timeout_at(drain_deadline, in_flight_emails.join_next())
-                    .await
-                    .is_err()
-                {
-                    in_flight_emails.abort_all();
-                    break;
+                match tokio::time::timeout_at(drain_deadline, in_flight_emails.join_next()).await {
+                    Ok(Some(Ok(Some((ev, sent))))) => {
+                        alert_gate
+                            .finish_send(&email_db, &ev, sent, chrono::Utc::now())
+                            .await;
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        in_flight_emails.abort_all();
+                        break;
+                    }
                 }
             }
         });
@@ -674,6 +687,9 @@ impl MonarrRuntime {
             let poll_db = runtime.db.clone();
             let poll_racer = runtime.racer.callback_handle();
             let poll_tel = Arc::clone(&runtime.irc_bridge_telemetry);
+            // Outlives racer restarts, so a relayed reply is never relayed again.
+            let poll_inbox =
+                Arc::new(tokio::sync::Mutex::new(crate::email::BridgeInbox::default()));
             runtime
                 .racer
                 .attach_extra_task(Arc::new(move |bridge_cancel| {
@@ -681,6 +697,7 @@ impl MonarrRuntime {
                     let poll_db = poll_db.clone();
                     let poll_racer = poll_racer.clone();
                     let poll_tel = Arc::clone(&poll_tel);
+                    let poll_inbox = Arc::clone(&poll_inbox);
                     Box::pin(async move {
                         let mut failures = 0_u32;
                         loop {
@@ -697,187 +714,30 @@ impl MonarrRuntime {
 
                             if bcfg.enabled {
                                 let poll_ts = chrono::Utc::now().to_rfc3339();
-                                match crate::email::fetch_unseen_imap_messages(&bcfg).await {
-                                    Ok(messages) => {
+                                let mut inbox = poll_inbox.lock().await;
+                                let polled = crate::email::relay_unseen_imap_messages(
+                                    &bcfg,
+                                    &poll_db,
+                                    &mut inbox,
+                                    |msg| {
+                                        relay_bridge_reply(
+                                            msg,
+                                            &bcfg,
+                                            &poll_db,
+                                            &poll_racer,
+                                            &poll_tel,
+                                        )
+                                    },
+                                )
+                                .await;
+                                drop(inbox);
+                                match polled {
+                                    Ok(relay_error) => {
                                         failures = 0;
-                                        {
-                                            let mut guard =
-                                                poll_tel.lock().unwrap_or_else(|e| e.into_inner());
-                                            guard.last_poll_at = Some(poll_ts);
-                                            guard.last_error = None;
-                                        }
-                                        if !messages.is_empty() {
-                                            let mut seen_uids =
-                                                crate::email::load_seen_uids(&poll_db)
-                                                    .await
-                                                    .unwrap_or_default();
-                                            let mut seen_dirty = false;
-                                            let allowed: Vec<String> =
-                                                if !bcfg.allowed_reply_senders.is_empty() {
-                                                    bcfg.allowed_reply_senders
-                                                        .iter()
-                                                        .map(|s| s.trim().to_ascii_lowercase())
-                                                        .collect()
-                                                } else {
-                                                    bcfg.notify_to
-                                                        .iter()
-                                                        .map(|s| s.trim().to_ascii_lowercase())
-                                                        .collect()
-                                                };
-
-                                            for msg in messages {
-                                                if seen_uids.contains(&msg.uid) {
-                                                    continue;
-                                                }
-
-                                                let sender_email = msg
-                                                    .from
-                                                    .as_deref()
-                                                    .and_then(crate::email::extract_bare_email);
-                                                let sender_ok = sender_email.as_deref().is_some_and(
-                                                    |e| allowed.iter().any(|a| a == e),
-                                                );
-                                                let auth_ok =
-                                                    crate::email::verify_inbound_bridge_email_auth(
-                                                        &msg,
-                                                        sender_email.as_deref(),
-                                                        bcfg.trusted_authserv_id.as_deref(),
-                                                        bcfg.require_dkim_or_spf_pass,
-                                                    );
-                                                if !sender_ok || !auth_ok {
-                                                    seen_uids.push(msg.uid);
-                                                    seen_dirty = true;
-                                                    let mut guard = poll_tel
-                                                        .lock()
-                                                        .unwrap_or_else(|e| e.into_inner());
-                                                    guard.replies_rejected += 1;
-                                                    warn!(
-                                                        uid = msg.uid,
-                                                        sender_ok,
-                                                        auth_ok,
-                                                        "rejected inbound IRC bridge email (unauthorized sender or missing DKIM/SPF)"
-                                                    );
-                                                    continue;
-                                                }
-
-                                                if let Some(auto_reason) =
-                                                    crate::email::is_automated_or_bounce_email(&msg)
-                                                {
-                                                    seen_uids.push(msg.uid);
-                                                    seen_dirty = true;
-                                                    let mut guard = poll_tel
-                                                        .lock()
-                                                        .unwrap_or_else(|e| e.into_inner());
-                                                    guard.replies_rejected += 1;
-                                                    warn!(
-                                                        uid = msg.uid,
-                                                        reason = auto_reason,
-                                                        "rejected automated/vacation/bounce IRC bridge email"
-                                                    );
-                                                    continue;
-                                                }
-
-                                                let Some(tid) = crate::email::extract_thread_id(
-                                                    msg.in_reply_to.as_deref(),
-                                                    msg.references.as_deref(),
-                                                    &msg.subject,
-                                                ) else {
-                                                    seen_uids.push(msg.uid);
-                                                    seen_dirty = true;
-                                                    let mut guard = poll_tel
-                                                        .lock()
-                                                        .unwrap_or_else(|e| e.into_inner());
-                                                    guard.replies_rejected += 1;
-                                                    warn!(uid = msg.uid, "rejected inbound IRC bridge email without valid thread ID");
-                                                    continue;
-                                                };
-
-                                                let Ok(Some(thread)) =
-                                                    crate::email::lookup_irc_bridge_thread(
-                                                        &poll_db, &tid,
-                                                    )
-                                                    .await
-                                                else {
-                                                    seen_uids.push(msg.uid);
-                                                    seen_dirty = true;
-                                                    let mut guard = poll_tel
-                                                        .lock()
-                                                        .unwrap_or_else(|e| e.into_inner());
-                                                    guard.replies_rejected += 1;
-                                                    warn!(uid = msg.uid, thread_id = %tid, "unknown IRC bridge thread ID");
-                                                    continue;
-                                                };
-
-                                                let reply_lines =
-                                                    crate::email::extract_clean_email_reply(
-                                                        &msg.text_body,
-                                                        bcfg.max_reply_lines,
-                                                    );
-                                                if reply_lines.is_empty() {
-                                                    seen_uids.push(msg.uid);
-                                                    seen_dirty = true;
-                                                    continue;
-                                                }
-
-                                                let reply_proof =
-                                                    monarr_racer::EmailBridgeReplyProof {
-                                                        email_uid: msg.uid,
-                                                        thread_id: tid.clone(),
-                                                        sender_email: sender_email
-                                                            .clone()
-                                                            .unwrap_or_default(),
-                                                    };
-                                                match poll_racer.send_irc_reply(
-                                                    &thread.network,
-                                                    &thread.target,
-                                                    reply_lines,
-                                                    &bcfg.blocked_outbound_channels,
-                                                    reply_proof,
-                                                ) {
-                                                    Ok(_cnt) => {
-                                                        seen_uids.push(msg.uid);
-                                                        seen_dirty = true;
-                                                        let mut guard = poll_tel
-                                                            .lock()
-                                                            .unwrap_or_else(|e| e.into_inner());
-                                                        guard.replies_relayed += 1;
-                                                        guard.last_reply_at = Some(
-                                                            chrono::Utc::now().to_rfc3339(),
-                                                        );
-                                                    }
-                                                    Err(err) => {
-                                                        let err_l = err.to_ascii_lowercase();
-                                                        let permanent = err_l.contains("blocked")
-                                                            || err_l.contains("forbidden")
-                                                            || err_l.contains("not permitted")
-                                                            || err_l.contains("without verified")
-                                                            || err_l.contains("invalid target");
-                                                        if permanent {
-                                                            seen_uids.push(msg.uid);
-                                                            seen_dirty = true;
-                                                        }
-                                                        let mut guard = poll_tel
-                                                            .lock()
-                                                            .unwrap_or_else(|e| e.into_inner());
-                                                        guard.replies_rejected += 1;
-                                                        guard.last_error = Some(err.clone());
-                                                        warn!(
-                                                            error = %err,
-                                                            uid = msg.uid,
-                                                            thread_id = %tid,
-                                                            retryable = !permanent,
-                                                            "failed to relay email reply to IRC"
-                                                        );
-                                                    }
-                                                }
-                                            }
-
-                                            if seen_dirty {
-                                                let _ =
-                                                    crate::email::save_seen_uids(&poll_db, &seen_uids)
-                                                        .await;
-                                            }
-                                        }
+                                        let mut guard =
+                                            poll_tel.lock().unwrap_or_else(|e| e.into_inner());
+                                        guard.last_poll_at = Some(poll_ts);
+                                        guard.last_error = relay_error;
                                     }
                                     Err(err) => {
                                         // Avoid hammering an unavailable or locked mailbox.
@@ -922,45 +782,18 @@ impl MonarrRuntime {
         ))]
         {
             let stream_flag = Arc::clone(&stream_defer_flag);
-            let mut rx = defer_events.subscribe();
+            let rx = defer_events.subscribe();
             let d_cfg = Arc::clone(&runtime.config);
             let d_plex = runtime.plex.clone();
             let defer_cancel = runtime.core_cancel.child_token();
-            let defer_handle = tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = defer_cancel.cancelled() => break,
-                        res = rx.recv() => match res {
-                            Ok(monarr_core::MonarrEvent::PlexSessionUpdated { active_count, .. }) => {
-                                let defer_enabled = d_cfg
-                                    .read()
-                                    .await
-                                    .effective_plex_config()
-                                    .defer_maintenance_during_streams;
-                                stream_flag.store(
-                                    defer_enabled && active_count > 0,
-                                    std::sync::atomic::Ordering::SeqCst,
-                                );
-                            }
-                            Ok(_) => {}
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                                warn!(skipped, "stream_deferral event receiver lagged; resyncing stream state");
-                                let defer_enabled = d_cfg
-                                    .read()
-                                    .await
-                                    .effective_plex_config()
-                                    .defer_maintenance_during_streams;
-                                let active = d_plex.should_defer_maintenance().is_some();
-                                stream_flag.store(
-                                    defer_enabled && active,
-                                    std::sync::atomic::Ordering::SeqCst,
-                                );
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        }
-                    }
-                }
-            });
+            let defer_handle = tokio::spawn(track_stream_deferral(
+                stream_flag,
+                rx,
+                d_cfg,
+                d_plex,
+                STREAM_DEFERRAL_REFRESH,
+                defer_cancel,
+            ));
             core_tasks.push(("stream_deferral", defer_handle));
         }
 
@@ -1031,6 +864,9 @@ impl MonarrRuntime {
                             c.globe.history_hourly_retention_days.max(1),
                         )
                     };
+                    if !(globe_enabled && history_enabled) {
+                        g_svc.forget_history_totals();
+                    }
                     if globe_enabled {
                         tokio::select! {
                             biased;
@@ -1213,6 +1049,192 @@ async fn send_import_email(
     Ok(())
 }
 
+#[cfg(all(
+    feature = "plex",
+    any(
+        feature = "mediaserver",
+        feature = "media-subtitles",
+        feature = "media-feeds",
+        feature = "collections",
+        feature = "media-library",
+        feature = "retention"
+    )
+))]
+const STREAM_DEFERRAL_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Keep the shared "Plex is streaming" flag current. Plex sends no event when it becomes
+/// unreachable, so the engine's own view, which expires, is also read every `refresh`.
+#[cfg(all(
+    feature = "plex",
+    any(
+        feature = "mediaserver",
+        feature = "media-subtitles",
+        feature = "media-feeds",
+        feature = "collections",
+        feature = "media-library",
+        feature = "retention"
+    )
+))]
+async fn track_stream_deferral(
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    mut events: tokio::sync::broadcast::Receiver<monarr_core::MonarrEvent>,
+    config: Arc<tokio::sync::RwLock<MonarrConfig>>,
+    plex: monarr_plex::PlexEngine,
+    refresh: std::time::Duration,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+
+    let mut tick = tokio::time::interval(refresh);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let streaming = tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = tick.tick() => plex.should_defer_maintenance().is_some(),
+            event = events.recv() => match event {
+                Ok(monarr_core::MonarrEvent::PlexSessionUpdated { active_count, .. }) => {
+                    active_count > 0
+                        && config
+                            .read()
+                            .await
+                            .effective_plex_config()
+                            .defer_maintenance_during_streams
+                }
+                Ok(_) => continue,
+                Err(RecvError::Lagged(skipped)) => {
+                    warn!(skipped, "stream_deferral event receiver lagged; resyncing stream state");
+                    plex.should_defer_maintenance().is_some()
+                }
+                Err(RecvError::Closed) => break,
+            },
+        };
+        flag.store(streaming, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Check one inbound bridge email and send its text to the IRC thread it answers.
+#[cfg(feature = "racer")]
+async fn relay_bridge_reply(
+    msg: crate::email::InboundBridgeEmail,
+    bcfg: &monarr_core::config::IrcEmailBridgeConfig,
+    db: &Database,
+    racer: &monarr_racer::RacerEngine,
+    telemetry: &std::sync::Mutex<IrcBridgeTelemetry>,
+) -> crate::email::BridgeReply {
+    use crate::email::BridgeReply;
+
+    let telemetry = || telemetry.lock().unwrap_or_else(|e| e.into_inner());
+    let allowed = if bcfg.allowed_reply_senders.is_empty() {
+        &bcfg.notify_to
+    } else {
+        &bcfg.allowed_reply_senders
+    };
+    let sender_email = msg
+        .from
+        .as_deref()
+        .and_then(crate::email::extract_bare_email);
+    let sender_ok = sender_email
+        .as_deref()
+        .is_some_and(|e| allowed.iter().any(|a| a.trim().eq_ignore_ascii_case(e)));
+    let auth_ok = crate::email::verify_inbound_bridge_email_auth(
+        &msg,
+        sender_email.as_deref(),
+        bcfg.trusted_authserv_id.as_deref(),
+        bcfg.require_dkim_or_spf_pass,
+    );
+    if !sender_ok || !auth_ok {
+        telemetry().replies_rejected += 1;
+        warn!(
+            uid = msg.uid,
+            sender_ok,
+            auth_ok,
+            "rejected inbound IRC bridge email (unauthorized sender or missing DKIM/SPF)"
+        );
+        return BridgeReply::Done;
+    }
+    if let Some(reason) = crate::email::is_automated_or_bounce_email(&msg) {
+        telemetry().replies_rejected += 1;
+        warn!(
+            uid = msg.uid,
+            reason, "rejected automated/vacation/bounce IRC bridge email"
+        );
+        return BridgeReply::Done;
+    }
+    let Some(tid) = crate::email::extract_thread_id(
+        msg.in_reply_to.as_deref(),
+        msg.references.as_deref(),
+        &msg.subject,
+    ) else {
+        telemetry().replies_rejected += 1;
+        warn!(
+            uid = msg.uid,
+            "rejected inbound IRC bridge email without valid thread ID"
+        );
+        return BridgeReply::Done;
+    };
+    let thread = match crate::email::lookup_irc_bridge_thread(db, &tid).await {
+        Ok(Some(thread)) => thread,
+        Ok(None) => {
+            telemetry().replies_rejected += 1;
+            warn!(uid = msg.uid, thread_id = %tid, "unknown IRC bridge thread ID");
+            return BridgeReply::Done;
+        }
+        Err(err) => {
+            warn!(error = %err, uid = msg.uid, thread_id = %tid, "could not look up IRC bridge thread");
+            return BridgeReply::Retry(err.to_string());
+        }
+    };
+    let reply_lines = crate::email::extract_clean_email_reply(&msg.text_body, bcfg.max_reply_lines);
+    if reply_lines.is_empty() {
+        return BridgeReply::Done;
+    }
+
+    let proof = monarr_racer::EmailBridgeReplyProof {
+        email_uid: msg.uid,
+        thread_id: tid.clone(),
+        sender_email: sender_email.unwrap_or_default(),
+    };
+    match racer.send_irc_reply(
+        &thread.network,
+        &thread.target,
+        reply_lines,
+        &bcfg.blocked_outbound_channels,
+        proof,
+    ) {
+        Ok(_) => {
+            let mut guard = telemetry();
+            guard.replies_relayed += 1;
+            guard.last_reply_at = Some(chrono::Utc::now().to_rfc3339());
+            BridgeReply::Done
+        }
+        Err(err) => {
+            let retryable = bridge_reply_error_is_temporary(&err);
+            warn!(
+                error = %err,
+                uid = msg.uid,
+                thread_id = %tid,
+                retryable,
+                "failed to relay email reply to IRC"
+            );
+            if retryable {
+                BridgeReply::Retry(err)
+            } else {
+                telemetry().replies_rejected += 1;
+                BridgeReply::Refused(err)
+            }
+        }
+    }
+}
+
+/// Whether a refused IRC reply can work later. The racer returns text, and every other refusal
+/// is about the message or its target, so it stays refused.
+#[cfg(feature = "racer")]
+fn bridge_reply_error_is_temporary(err: &str) -> bool {
+    ["kill-switch", "not currently connected", "queue closed"]
+        .iter()
+        .any(|text| err.contains(text))
+}
+
 pub(super) const EMAIL_ALERT_COOLDOWNS_KV_KEY: &str = "email_alert_cooldowns";
 
 pub(super) const EMAIL_INDEXER_DEGRADED_COOLDOWN_SECS: i64 = 6 * 3600;
@@ -1220,6 +1242,9 @@ pub(super) const EMAIL_INDEXER_DEGRADED_COOLDOWN_SECS: i64 = 6 * 3600;
 pub(super) const EMAIL_REPEAT_EVENT_COOLDOWN_SECS: i64 = 15 * 60;
 
 pub(super) const EMAIL_COOLDOWN_RETENTION_SECS: i64 = 7 * 86_400;
+
+/// Wait after a failed alert email before the same alert may be tried again.
+pub(super) const EMAIL_FAILED_RETRY_SECS: i64 = 60;
 
 /// Defense-in-depth deduplication and cooldown gate for outbound event emails.
 ///
@@ -1229,6 +1254,9 @@ pub(super) const EMAIL_COOLDOWN_RETENTION_SECS: i64 = 7 * 86_400;
 pub(super) struct EmailAlertGate {
     pub(super) degraded_indexers: std::collections::HashSet<String>,
     pub(super) last_sent_utc: std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
+    /// Alerts being sent, or waiting after a failed attempt. Not saved: only a sent email
+    /// starts the cooldown.
+    held_until: std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>,
 }
 
 impl EmailAlertGate {
@@ -1261,70 +1289,104 @@ impl EmailAlertGate {
         self.degraded_indexers.remove(indexer_id);
     }
 
-    pub(super) fn should_send(
-        &mut self,
-        ev: &monarr_core::MonarrEvent,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> bool {
+    /// The name an alert is repeated under and how long one email silences it.
+    fn alert_cooldown(ev: &monarr_core::MonarrEvent) -> Option<(String, i64)> {
         match ev {
-            monarr_core::MonarrEvent::IndexerHealthChanged {
-                indexer_id,
-                healthy: true,
-                ..
-            } => {
-                self.degraded_indexers.remove(indexer_id);
-                false
-            }
             monarr_core::MonarrEvent::IndexerHealthChanged {
                 indexer_id,
                 healthy: false,
                 ..
-            } => {
-                if self.degraded_indexers.contains(indexer_id) {
-                    return false;
-                }
-                let key = format!("indexer_degraded:{indexer_id}");
-                self.degraded_indexers.insert(indexer_id.clone());
-                if let Some(prev) = self.last_sent_utc.get(&key) {
-                    if (now - *prev).num_seconds() < EMAIL_INDEXER_DEGRADED_COOLDOWN_SECS {
-                        return false;
-                    }
-                }
-                self.last_sent_utc.insert(key, now);
-                true
-            }
+            } => Some((
+                format!("indexer_degraded:{indexer_id}"),
+                EMAIL_INDEXER_DEGRADED_COOLDOWN_SECS,
+            )),
             monarr_core::MonarrEvent::ReleaseBlocklisted {
                 release_title,
                 reason,
                 ..
-            } => {
-                let key = format!("blocklist:{release_title}:{reason}");
-                if let Some(prev) = self.last_sent_utc.get(&key) {
-                    if (now - *prev).num_seconds() < EMAIL_REPEAT_EVENT_COOLDOWN_SECS {
-                        return false;
-                    }
-                }
-                self.last_sent_utc.insert(key, now);
-                true
-            }
+            } => Some((
+                format!("blocklist:{release_title}:{reason}"),
+                EMAIL_REPEAT_EVENT_COOLDOWN_SECS,
+            )),
             monarr_core::MonarrEvent::GuardianAction {
                 info_hash,
                 action,
                 dry_run: false,
                 ..
-            } => {
-                let key = format!("guardian:{action}:{info_hash}");
-                if let Some(prev) = self.last_sent_utc.get(&key) {
-                    if (now - *prev).num_seconds() < EMAIL_REPEAT_EVENT_COOLDOWN_SECS {
-                        return false;
-                    }
-                }
-                self.last_sent_utc.insert(key, now);
-                true
+            } => Some((
+                format!("guardian:{action}:{info_hash}"),
+                EMAIL_REPEAT_EVENT_COOLDOWN_SECS,
+            )),
+            _ => None,
+        }
+    }
+
+    /// True when `ev` should be emailed now. The caller must report the result to
+    /// `finish_send`.
+    pub(super) fn should_send(
+        &mut self,
+        ev: &monarr_core::MonarrEvent,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> bool {
+        if let monarr_core::MonarrEvent::IndexerHealthChanged {
+            indexer_id,
+            healthy: true,
+            ..
+        } = ev
+        {
+            self.mark_indexer_recovered(indexer_id);
+            return false;
+        }
+        let Some((key, cooldown_secs)) = Self::alert_cooldown(ev) else {
+            return matches!(
+                ev,
+                monarr_core::MonarrEvent::FileImported { .. }
+                    | monarr_core::MonarrEvent::IrcMentioned { .. }
+            );
+        };
+        if self.held_until.get(&key).is_some_and(|until| now < *until) {
+            return false;
+        }
+        if let monarr_core::MonarrEvent::IndexerHealthChanged { indexer_id, .. } = ev {
+            if !self.degraded_indexers.insert(indexer_id.clone()) {
+                return false;
             }
-            monarr_core::MonarrEvent::FileImported { .. }
-            | monarr_core::MonarrEvent::IrcMentioned { .. } => true,
-            _ => false,
+        }
+        if self
+            .last_sent_utc
+            .get(&key)
+            .is_some_and(|prev| (now - *prev).num_seconds() < cooldown_secs)
+        {
+            return false;
+        }
+        self.held_until
+            .insert(key, now + chrono::Duration::seconds(cooldown_secs));
+        true
+    }
+
+    /// Start the cooldown for a sent alert. A failed one may be tried again shortly.
+    pub(super) async fn finish_send(
+        &mut self,
+        db: &Database,
+        ev: &monarr_core::MonarrEvent,
+        sent: bool,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        let Some((key, _)) = Self::alert_cooldown(ev) else {
+            return;
+        };
+        if sent {
+            self.held_until.remove(&key);
+            self.last_sent_utc.insert(key, now);
+            self.persist_to_db(db, now).await;
+            return;
+        }
+        self.held_until.insert(
+            key,
+            now + chrono::Duration::seconds(EMAIL_FAILED_RETRY_SECS),
+        );
+        if let monarr_core::MonarrEvent::IndexerHealthChanged { indexer_id, .. } = ev {
+            self.degraded_indexers.remove(indexer_id);
         }
     }
 
@@ -1335,6 +1397,7 @@ impl EmailAlertGate {
     ) {
         self.last_sent_utc
             .retain(|_, ts| (now - *ts).num_seconds() <= EMAIL_COOLDOWN_RETENTION_SECS);
+        self.held_until.retain(|_, until| now < *until);
         let mut obj = serde_json::Map::with_capacity(self.last_sent_utc.len());
         for (k, ts) in &self.last_sent_utc {
             obj.insert(k.clone(), Value::String(ts.to_rfc3339()));
@@ -1653,5 +1716,113 @@ mod tests {
         assert_eq!(final_state, "done");
 
         smtp_task.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_alert_email_keeps_the_cooldown_free_but_waits_before_retrying() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let t0 = chrono::Utc::now();
+        let secs = |n| t0 + chrono::Duration::seconds(n);
+        let outage = monarr_core::MonarrEvent::IndexerHealthChanged {
+            indexer_id: "idx".into(),
+            healthy: false,
+            reason: None,
+            at: t0,
+        };
+        let guardian = monarr_core::MonarrEvent::GuardianAction {
+            info_hash: "ab".repeat(20),
+            action: "pause".into(),
+            dry_run: false,
+            reason: "ratio".into(),
+            at: t0,
+        };
+        for ev in [&outage, &guardian] {
+            let mut gate = EmailAlertGate::load_from_db(&db).await;
+            assert!(gate.should_send(ev, t0));
+            assert!(!gate.should_send(ev, secs(1)), "still being sent");
+
+            gate.finish_send(&db, ev, false, secs(2)).await;
+            assert!(!gate.should_send(ev, secs(30)), "waits before a retry");
+            assert!(
+                EmailAlertGate::load_from_db(&db)
+                    .await
+                    .should_send(ev, secs(30)),
+                "a restart must not read a failed email as sent"
+            );
+            assert!(gate.should_send(ev, secs(63)), "retried after the wait");
+
+            gate.finish_send(&db, ev, true, secs(64)).await;
+            assert!(!gate.should_send(ev, secs(600)), "sent: cooldown applies");
+            assert!(
+                !EmailAlertGate::load_from_db(&db)
+                    .await
+                    .should_send(ev, secs(600)),
+                "the cooldown survives a restart"
+            );
+        }
+    }
+
+    #[cfg(feature = "racer")]
+    #[test]
+    fn only_connection_problems_leave_a_bridge_reply_for_later() {
+        for err in [
+            "IRC emergency kill-switch is active for this network; outbound replies disabled",
+            "IRC network 'btn' is not currently connected",
+            "IRC outbound queue closed for 'btn'",
+        ] {
+            assert!(bridge_reply_error_is_temporary(err), "{err}");
+        }
+        for err in [
+            "invalid IRC reply target",
+            "outbound IRC replies to '#x' are blocked by policy",
+            "slash IRC commands are rejected for safety",
+            "reply contained no non-empty text lines",
+        ] {
+            assert!(!bridge_reply_error_is_temporary(err), "{err}");
+        }
+    }
+
+    #[cfg(all(feature = "plex", feature = "media-library"))]
+    #[tokio::test]
+    async fn stream_deferral_clears_without_an_event_when_plex_stops_answering() {
+        let mut cfg = MonarrConfig::default();
+        cfg.plex.enabled = true;
+        cfg.plex.defer_maintenance_during_streams = true;
+        let events = EventBus::new(8);
+        // This engine has no live session, as after an outage.
+        let plex = monarr_plex::PlexEngine::new(
+            &cfg,
+            Database::open_in_memory().expect("in-memory db"),
+            events.clone(),
+            b"test-hmac-secret".to_vec(),
+        )
+        .await
+        .expect("plex engine");
+        // Set by an event from before the outage.
+        let flag = Arc::new(AtomicBool::new(true));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(track_stream_deferral(
+            Arc::clone(&flag),
+            events.subscribe(),
+            Arc::new(tokio::sync::RwLock::new(cfg)),
+            plex,
+            std::time::Duration::from_millis(10),
+            cancel.clone(),
+        ));
+
+        // Twice, so a single check at startup is not enough.
+        for _ in 0..2 {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while flag.load(Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the timer clears the flag");
+            flag.store(true, Ordering::SeqCst);
+        }
+
+        cancel.cancel();
+        task.await.expect("task ends on cancel");
     }
 }

@@ -2,9 +2,10 @@
 //! backed strictly by `ControlPlane` (zero volatile in-process stores).
 
 use super::extended::{
-    build_music_root_folders, extract_paging, extract_profile_vec, find_music_item_for_artist,
-    paginate_records, parse_json_object, profile_numeric_id, project_music_queue_records,
-    validate_canonical_abs_path, MAX_BATCH_IDS,
+    album_node_id, build_music_root_folders, extract_paging, extract_profile_vec,
+    find_music_item_for_artist, music_tag_labels, node_rows, paginate_records, parse_json_object,
+    profile_numeric_id, project_music_queue_records, validate_canonical_abs_path, MusicNumbers,
+    MAX_BATCH_IDS,
 };
 use super::system_ops::{
     enforce_runtime_mutations_unlocked, ensure_music_root_confined, load_validated_config,
@@ -14,6 +15,10 @@ use super::{
     json_err, monarr_err_response, parse_bool_exact, parse_positive_i32_exact,
     parse_positive_i32_json, reject_detail_query, reject_duplicate_param, take_snapshot_array,
     WebAppState,
+};
+use crate::arr_compat::{
+    delay_profile_dto, find_row_by_compat_id, find_row_id_by_compat_id, row_compat_id,
+    take_by_compat_id,
 };
 use axum::body::Bytes;
 use axum::extract::{OriginalUri, Path as AxumPath, State};
@@ -910,30 +915,43 @@ pub(super) async fn blocklist_list(State(st): State<WebAppState>, uri: OriginalU
         .or_else(|| raw.as_array())
         .cloned()
         .unwrap_or_default();
-    let records: Vec<Value> = rows
+    let music: HashSet<String> = match st.control.list_library(Some(MediaKind::Music)).await {
+        Ok(items) => items.into_iter().map(|item| item.id).collect(),
+        Err(e) => return monarr_err_response(&e),
+    };
+    // The list holds every kind of media, and a row names only the item it belongs to.
+    let rows: Vec<Value> = rows
         .into_iter()
         .filter(|r| {
-            r.get("kind")
-                .or_else(|| r.get("media_kind"))
+            r.get("catalog_item_id")
                 .and_then(Value::as_str)
-                .is_none_or(|k| k.eq_ignore_ascii_case("music"))
+                .is_some_and(|id| music.contains(id))
         })
+        .collect();
+    let numbers = MusicNumbers::for_rows(&st, &rows).await;
+    let text = |r: &Value, key: &str| {
+        r.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let records: Vec<Value> = rows
+        .iter()
         .enumerate()
         .map(|(idx, r)| {
-            let id = profile_numeric_id(&r, idx);
             json!({
-                "id": id,
-                "artistId": r.get("artistId").and_then(Value::as_u64),
-                "albumIds": r.get("albumIds").cloned().unwrap_or_else(|| json!([])),
-                "sourceTitle": r.get("sourceTitle").or_else(|| r.get("release_title")).and_then(Value::as_str).unwrap_or_default(),
+                "id": profile_numeric_id(r, idx),
+                "artistId": numbers.artist(r),
+                "albumIds": numbers.albums(r),
+                "sourceTitle": text(r, "source_title"),
                 "protocol": r.get("protocol").and_then(Value::as_str).unwrap_or("torrent"),
-                "indexer": r.get("indexer").and_then(Value::as_str).unwrap_or_default(),
-                "message": r.get("message").or_else(|| r.get("reason")).and_then(Value::as_str).unwrap_or_default(),
-                "date": r.get("date").or_else(|| r.get("created_at")).cloned().unwrap_or_else(|| json!(chrono::Utc::now().to_rfc3339())),
+                "indexer": text(r, "indexer"),
+                "message": text(r, "message"),
+                "date": r.get("created_at"),
             })
         })
         .collect();
-    let (total_records, paged) = paginate_records(records, page, page_size);
+    let (total_records, paged) = paginate_records(records, page, page_size, &sort_key, &sort_dir);
     Json(json!({
         "page": page,
         "pageSize": page_size,
@@ -1192,16 +1210,25 @@ pub(super) async fn custom_format_list(
     };
     let list: Vec<Value> = extract_profile_vec(raw)
         .into_iter()
-        .enumerate()
-        .map(|(i, mut cf)| {
-            let nid = profile_numeric_id(&cf, i);
-            if let Some(obj) = cf.as_object_mut() {
-                obj.insert("id".into(), json!(nid));
-            }
-            cf
-        })
+        .map(with_compat_id)
         .collect();
     Json(list).into_response()
+}
+
+/// Custom format row with the numeric id Lidarr clients use, derived from the stored id alone.
+fn with_compat_id(mut row: Value) -> Value {
+    if let Some(id) = row_compat_id(&row) {
+        row["id"] = json!(id);
+    }
+    row
+}
+
+async fn stored_music_formats(st: &WebAppState) -> std::result::Result<Vec<Value>, Response> {
+    st.control
+        .custom_formats_list(Some(MediaKind::Music))
+        .await
+        .map(extract_profile_vec)
+        .map_err(|e| monarr_err_response(&e))
 }
 
 pub(super) async fn custom_format_get(
@@ -1216,23 +1243,14 @@ pub(super) async fn custom_format_get(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let raw = match st.control.custom_formats_list(Some(MediaKind::Music)).await {
-        Ok(v) => v,
-        Err(e) => return monarr_err_response(&e),
+    let rows = match stored_music_formats(&st).await {
+        Ok(rows) => rows,
+        Err(resp) => return resp,
     };
-    for (i, mut cf) in extract_profile_vec(raw).into_iter().enumerate() {
-        let nid = profile_numeric_id(&cf, i);
-        if nid == target_id {
-            if let Some(obj) = cf.as_object_mut() {
-                obj.insert("id".into(), json!(nid));
-            }
-            return Json(cf).into_response();
-        }
+    match find_row_by_compat_id(&rows, target_id, "customformat") {
+        Ok(row) => Json(with_compat_id(row.clone())).into_response(),
+        Err(resp) => resp,
     }
-    json_err(
-        StatusCode::NOT_FOUND,
-        format!("customformat {target_id} not found"),
-    )
 }
 
 pub(super) async fn custom_format_create(State(st): State<WebAppState>, body: Bytes) -> Response {
@@ -1251,9 +1269,10 @@ pub(super) async fn custom_format_create(State(st): State<WebAppState>, body: By
             "customformat requires non-empty 'name' (<= 128 chars)",
         );
     }
+    obj.insert("kind".into(), json!("music"));
     obj.insert("media_kind".into(), json!("music"));
     match st.control.custom_format_upsert(Value::Object(obj)).await {
-        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Ok(v) => (StatusCode::CREATED, Json(with_compat_id(v))).into_response(),
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -1271,10 +1290,18 @@ pub(super) async fn custom_format_update(
         Ok(m) => m,
         Err(resp) => return resp,
     };
-    obj.insert("id".into(), json!(target_id));
+    let stored_id = match stored_music_formats(&st)
+        .await
+        .and_then(|rows| find_row_id_by_compat_id(&rows, target_id, "customformat"))
+    {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    obj.insert("id".into(), json!(stored_id));
+    obj.insert("kind".into(), json!("music"));
     obj.insert("media_kind".into(), json!("music"));
     match st.control.custom_format_upsert(Value::Object(obj)).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => Json(with_compat_id(v)).into_response(),
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -1291,11 +1318,14 @@ pub(super) async fn custom_format_delete(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    match st
-        .control
-        .delete_custom_format(&target_id.to_string())
+    let stored_id = match stored_music_formats(&st)
         .await
+        .and_then(|rows| find_row_id_by_compat_id(&rows, target_id, "customformat"))
     {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    match st.control.delete_custom_format(&stored_id).await {
         Ok(_) => Json(json!({})).into_response(),
         Err(e) => monarr_err_response(&e),
     }
@@ -1325,36 +1355,32 @@ pub(super) async fn custom_format_bulk_update(
             Err(resp) => return resp,
         }
     }
-    let raw = match st.control.custom_formats_list(Some(MediaKind::Music)).await {
-        Ok(v) => v,
-        Err(e) => return monarr_err_response(&e),
+    let existing = match stored_music_formats(&st).await {
+        Ok(rows) => rows,
+        Err(resp) => return resp,
     };
-    let existing = extract_profile_vec(raw);
-    let mut updated = Vec::with_capacity(ids.len());
+    let mut targets = Vec::with_capacity(ids.len());
     for id in ids {
-        let Some(mut cf) = existing
-            .iter()
-            .enumerate()
-            .find(|(i, c)| profile_numeric_id(c, *i) == id)
-            .map(|(_, c)| c.clone())
-        else {
-            return json_err(
-                StatusCode::NOT_FOUND,
-                format!("customformat {id} not found"),
-            );
-        };
+        match find_row_by_compat_id(&existing, id, "customformat") {
+            Ok(row) => targets.push(row.clone()),
+            Err(resp) => return resp,
+        }
+    }
+    let mut updated = Vec::with_capacity(targets.len());
+    for mut cf in targets {
         if let Some(map) = cf.as_object_mut() {
             if let Some(inc) = obj
                 .get("includeCustomFormatWhenRenaming")
                 .and_then(Value::as_bool)
             {
+                map.insert("include_when_renaming".into(), json!(inc));
                 map.insert("includeCustomFormatWhenRenaming".into(), json!(inc));
             }
-            map.insert("id".into(), json!(id));
+            map.insert("kind".into(), json!("music"));
             map.insert("media_kind".into(), json!("music"));
         }
         match st.control.custom_format_upsert(cf).await {
-            Ok(v) => updated.push(v),
+            Ok(v) => updated.push(with_compat_id(v)),
             Err(e) => return monarr_err_response(&e),
         }
     }
@@ -1385,8 +1411,19 @@ pub(super) async fn custom_format_bulk_delete(
             Err(resp) => return resp,
         }
     }
+    let existing = match stored_music_formats(&st).await {
+        Ok(rows) => rows,
+        Err(resp) => return resp,
+    };
+    let mut stored_ids = Vec::with_capacity(ids.len());
     for id in ids {
-        if let Err(e) = st.control.delete_custom_format(&id.to_string()).await {
+        match find_row_id_by_compat_id(&existing, id, "customformat") {
+            Ok(stored_id) => stored_ids.push(stored_id),
+            Err(resp) => return resp,
+        }
+    }
+    for id in &stored_ids {
+        if let Err(e) = st.control.delete_custom_format(id).await {
             return monarr_err_response(&e);
         }
     }
@@ -1815,6 +1852,20 @@ pub(super) async fn custom_filter_delete(
 // Delay Profiles (`/api/v1/delayprofile*`)
 // ============================================================================
 
+async fn delay_profiles(st: &WebAppState) -> Result<Vec<Value>, Response> {
+    let rows = st
+        .control
+        .delay_profiles_list(Some(MediaKind::Music))
+        .await
+        .map(extract_profile_vec)
+        .map_err(|e| monarr_err_response(&e))?;
+    let labels = music_tag_labels(st).await?;
+    Ok(rows
+        .iter()
+        .map(|row| delay_profile_dto(row, MediaKind::Music, &labels))
+        .collect())
+}
+
 pub(super) async fn delay_profile_list(
     State(st): State<WebAppState>,
     uri: OriginalUri,
@@ -1822,22 +1873,10 @@ pub(super) async fn delay_profile_list(
     if let Err(resp) = reject_detail_query(&uri) {
         return resp;
     }
-    let raw = match st.control.delay_profiles_list(Some(MediaKind::Music)).await {
-        Ok(v) => v,
-        Err(e) => return monarr_err_response(&e),
-    };
-    let list: Vec<Value> = extract_profile_vec(raw)
-        .into_iter()
-        .enumerate()
-        .map(|(i, mut p)| {
-            let nid = profile_numeric_id(&p, i);
-            if let Some(obj) = p.as_object_mut() {
-                obj.insert("id".into(), json!(nid));
-            }
-            p
-        })
-        .collect();
-    Json(list).into_response()
+    match delay_profiles(&st).await {
+        Ok(profiles) => Json(profiles).into_response(),
+        Err(resp) => resp,
+    }
 }
 
 pub(super) async fn delay_profile_get(
@@ -1852,23 +1891,13 @@ pub(super) async fn delay_profile_get(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let raw = match st.control.delay_profiles_list(Some(MediaKind::Music)).await {
-        Ok(v) => v,
-        Err(e) => return monarr_err_response(&e),
-    };
-    for (i, mut p) in extract_profile_vec(raw).into_iter().enumerate() {
-        let nid = profile_numeric_id(&p, i);
-        if nid == target_id {
-            if let Some(obj) = p.as_object_mut() {
-                obj.insert("id".into(), json!(nid));
-            }
-            return Json(p).into_response();
-        }
+    match delay_profiles(&st)
+        .await
+        .and_then(|rows| take_by_compat_id(rows, target_id, "delayprofile", row_compat_id))
+    {
+        Ok(profile) => Json(profile).into_response(),
+        Err(resp) => resp,
     }
-    json_err(
-        StatusCode::NOT_FOUND,
-        format!("delayprofile {target_id} not found"),
-    )
 }
 
 pub(super) async fn delay_profile_create(State(st): State<WebAppState>, body: Bytes) -> Response {
@@ -2536,6 +2565,26 @@ pub(super) async fn root_folder_delete(
 // Import List Exclusions & Remote Path Mappings
 // ============================================================================
 
+async fn import_list_exclusions(st: &WebAppState) -> Result<Vec<Value>, Response> {
+    let rows = st
+        .control
+        .list_import_exclusions(Some(MediaKind::Music))
+        .await
+        .map(extract_profile_vec)
+        .map_err(|e| monarr_err_response(&e))?;
+    Ok(rows
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| {
+            json!({
+                "id": profile_numeric_id(row, idx),
+                "foreignId": row.get("external_id"),
+                "artistName": row.get("title"),
+            })
+        })
+        .collect())
+}
+
 pub(super) async fn import_list_exclusion_list(
     State(st): State<WebAppState>,
     uri: OriginalUri,
@@ -2543,15 +2592,10 @@ pub(super) async fn import_list_exclusion_list(
     if let Err(resp) = reject_detail_query(&uri) {
         return resp;
     }
-    let raw = match st
-        .control
-        .list_import_exclusions(Some(MediaKind::Music))
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => return monarr_err_response(&e),
-    };
-    Json(extract_profile_vec(raw)).into_response()
+    match import_list_exclusions(&st).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(resp) => resp,
+    }
 }
 
 pub(super) async fn import_list_exclusion_get(
@@ -2566,27 +2610,13 @@ pub(super) async fn import_list_exclusion_get(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let raw = match st
-        .control
-        .list_import_exclusions(Some(MediaKind::Music))
+    match import_list_exclusions(&st)
         .await
+        .and_then(|rows| take_by_compat_id(rows, target_id, "importlistexclusion", row_compat_id))
     {
-        Ok(v) => v,
-        Err(e) => return monarr_err_response(&e),
-    };
-    for (i, mut row) in extract_profile_vec(raw).into_iter().enumerate() {
-        let nid = profile_numeric_id(&row, i);
-        if nid == target_id {
-            if let Some(obj) = row.as_object_mut() {
-                obj.insert("id".into(), json!(nid));
-            }
-            return Json(row).into_response();
-        }
+        Ok(row) => Json(row).into_response(),
+        Err(resp) => resp,
     }
-    json_err(
-        StatusCode::NOT_FOUND,
-        format!("importlistexclusion {target_id} not found"),
-    )
 }
 
 pub(super) async fn import_list_exclusion_create(
@@ -2859,24 +2889,96 @@ pub(super) async fn release_list(State(st): State<WebAppState>, uri: OriginalUri
             }
         }
     }
+    let album = match album_id {
+        None => None,
+        Some(id) => {
+            let mut snapshot = match st.control.music_catalog_snapshot(None).await {
+                Ok(v) => v,
+                Err(e) => return monarr_err_response(&e),
+            };
+            let albums = match take_snapshot_array(&mut snapshot, "albums") {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let artist_of = |a: &Value| a.get("artistId").and_then(Value::as_u64);
+            match albums.into_iter().find(|a| {
+                a.get("id").and_then(Value::as_u64) == Some(id)
+                    && (artist_id.is_none() || artist_of(a) == artist_id)
+            }) {
+                Some(album) => {
+                    artist_id = artist_of(&album);
+                    Some(album)
+                }
+                None => return json_err(StatusCode::NOT_FOUND, format!("album {id} not found")),
+            }
+        }
+    };
     let Some(aid) = artist_id else {
         return json_err(
             StatusCode::BAD_REQUEST,
-            "missing required query parameter 'artistId'",
+            "missing required query parameter 'artistId' or 'albumId'",
         );
     };
     let (_artist, item) = match resolve_artist_item_by_id(&st, aid).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    match st
-        .control
-        .interactive_search(&item.id, json!({ "albumId": album_id }))
-        .await
-    {
-        Ok(v) => Json(extract_profile_vec(v)).into_response(),
-        Err(e) => monarr_err_response(&e),
+    let mut search = json!({ "user_invoked": true });
+    if let Some(album) = &album {
+        let nodes = match st.control.library_item_nodes(&item.id).await {
+            Ok(v) => v,
+            Err(e) => return monarr_err_response(&e),
+        };
+        let Some(node) = album_node_id(node_rows(&nodes), album) else {
+            return json_err(
+                StatusCode::NOT_FOUND,
+                "the album is not in the library any more",
+            );
+        };
+        search["node_id"] = json!(node);
     }
+    let report = match st.control.interactive_search(&item.id, search).await {
+        Ok(v) => v,
+        Err(e) => return monarr_err_response(&e),
+    };
+    let results = report.get("results").and_then(Value::as_array);
+    let releases: Vec<Value> = results
+        .into_iter()
+        .flatten()
+        .map(|r| release_resource(r, aid, album_id))
+        .collect();
+    Json(releases).into_response()
+}
+
+/// One search result. The download link carries indexer keys, so it is never sent.
+fn release_resource(result: &Value, artist_id: u64, album_id: Option<u64>) -> Value {
+    let candidate = result.get("candidate").unwrap_or(&Value::Null);
+    let approved = result.get("approved").and_then(Value::as_bool) == Some(true);
+    let rejections: Vec<&str> = result
+        .get("rejections")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.get("message").and_then(Value::as_str))
+        .collect();
+    json!({
+        "guid": candidate.get("id"),
+        "title": candidate.get("title"),
+        "indexer": candidate.get("indexer_name"),
+        "size": candidate.get("size_bytes"),
+        "seeders": candidate.get("seeders"),
+        "leechers": candidate.get("leechers"),
+        "protocol": candidate.get("protocol"),
+        "infoHash": candidate.get("info_hash"),
+        "publishDate": candidate.get("published_at"),
+        "quality": { "quality": { "name": result.get("quality_label") } },
+        "customFormatScore": result.get("custom_format_score"),
+        "approved": approved,
+        "rejected": !approved,
+        "rejections": rejections,
+        "artistId": artist_id,
+        "albumId": album_id,
+    })
 }
 
 pub(super) async fn release_grab(State(st): State<WebAppState>, body: Bytes) -> Response {
@@ -3217,7 +3319,16 @@ mod tests {
             }
         }
         async fn blocklist_list(&self, _item_id: Option<&str>) -> Result<Value> {
-            Ok(json!([{ "id": 42, "kind": "music", "sourceTitle": "Bad.Release-FLAC" }]))
+            let row = |id: &str, item: &str, title: &str| {
+                json!({
+                    "id": id, "catalog_item_id": item, "node_ids": ["node-alb-100"],
+                    "source_title": title, "protocol": "torrent",
+                })
+            };
+            Ok(json!([
+                row("41", "cat-show-1", "Some.Show.S01E01"),
+                row("42", "cat-artist-10", "Bad.Release-FLAC"),
+            ]))
         }
         async fn blocklist_remove(&self, id: &str) -> Result<Value> {
             self.blocklist_removed.lock().unwrap().push(id.to_string());
@@ -3384,7 +3495,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bl.status(), StatusCode::OK);
-        assert_eq!(read_json(bl).await["totalRecords"], json!(1));
+        let blocked = read_json(bl).await;
+        assert_eq!(blocked["totalRecords"], json!(1));
+        let record = &blocked["records"][0];
+        assert_eq!(record["id"], json!(42));
+        assert_eq!(record["sourceTitle"], json!("Bad.Release-FLAC"));
+        assert_eq!(record["artistId"], json!(10));
+        assert_eq!(record["albumIds"], json!([100]));
 
         let bl_del = app
             .clone()

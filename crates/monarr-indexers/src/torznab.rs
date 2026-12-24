@@ -11,8 +11,9 @@ use crate::download::{
 use crate::IndexerHub;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use monarr_core::{
-    prowlarr_stable_id, redact_embedded_urls, ExternalIdScheme, IndexerSearchIntent, MediaKind,
-    MonarrError, ReleaseCandidate, Result, SearchQuery, SecretString,
+    prowlarr_stable_id, redact_embedded_urls, strip_invalid_xml_chars, ExternalIdScheme,
+    IndexerSearchIntent, MediaKind, MonarrError, ReleaseCandidate, Result, SearchQuery,
+    SecretString,
 };
 use monarr_kernel::LruCache;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
@@ -419,7 +420,7 @@ pub fn render_error_xml(code: u16, description: &str) -> String {
     let code_s = code.to_string();
     let safe_desc = redact_embedded_urls(description);
     elem.push_attribute(("code", code_s.as_str()));
-    elem.push_attribute(("description", safe_desc.as_str()));
+    elem.push_attribute(("description", strip_invalid_xml_chars(&safe_desc).as_ref()));
     let _ = writer.write_event(Event::Empty(elem));
     String::from_utf8(writer.into_inner().into_inner()).unwrap_or_default()
 }
@@ -429,7 +430,7 @@ fn write_text_elem(writer: &mut Writer<Cursor<Vec<u8>>>, tag: &str, text: &str) 
         .write_event(Event::Start(BytesStart::new(tag)))
         .map_err(|e| MonarrError::Internal(format!("xml start {tag}: {e}")))?;
     writer
-        .write_event(Event::Text(BytesText::new(text)))
+        .write_event(Event::Text(BytesText::new(&strip_invalid_xml_chars(text))))
         .map_err(|e| MonarrError::Internal(format!("xml text {tag}: {e}")))?;
     writer
         .write_event(Event::End(BytesEnd::new(tag)))
@@ -440,7 +441,7 @@ fn write_text_elem(writer: &mut Writer<Cursor<Vec<u8>>>, tag: &str, text: &str) 
 fn write_torznab_attr(writer: &mut Writer<Cursor<Vec<u8>>>, name: &str, value: &str) -> Result<()> {
     let mut elem = BytesStart::new("torznab:attr");
     elem.push_attribute(("name", name));
-    elem.push_attribute(("value", value));
+    elem.push_attribute(("value", strip_invalid_xml_chars(value).as_ref()));
     writer
         .write_event(Event::Empty(elem))
         .map_err(|e| MonarrError::Internal(format!("xml attr {name}: {e}")))?;
@@ -796,7 +797,9 @@ fn render_scoped_rss(
             .map_err(|e| MonarrError::Internal(e.to_string()))?;
         let guid_val = format!("{}:{}", cand.indexer_id, cand.id);
         writer
-            .write_event(Event::Text(BytesText::new(&guid_val)))
+            .write_event(Event::Text(BytesText::new(&strip_invalid_xml_chars(
+                &guid_val,
+            ))))
             .map_err(|e| MonarrError::Internal(e.to_string()))?;
         writer
             .write_event(Event::End(BytesEnd::new("guid")))
@@ -2325,7 +2328,8 @@ mod tests {
             id: "1".into(),
             indexer_id: "idx".into(),
             indexer_name: "Idx".into(),
-            title: "Sample".into(),
+            // One control character in a title would make the whole feed unreadable.
+            title: "Sam\u{B}ple & Co".into(),
             download_url: "https://example.invalid/dl/1".into(),
             info_hash: None,
             size_bytes: 1024,
@@ -2352,6 +2356,7 @@ mod tests {
             &goals,
         )
         .unwrap();
+        assert!(xml.contains("<title>Sample &amp; Co</title>"));
         assert!(xml.contains(r#"<torznab:response offset="0" total="1"/>"#));
         assert_eq!(xml.matches("<torznab:response ").count(), 1);
 

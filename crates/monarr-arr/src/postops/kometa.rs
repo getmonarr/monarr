@@ -724,6 +724,22 @@ pub mod db {
         upsert_overlay_state_and_receipt_claimed(db, claim, row, None).await
     }
 
+    /// Follow a poster upload at once. The next library sync would only do so much later.
+    fn set_plex_thumb(
+        conn: &monarr_db::rusqlite::Connection,
+        rating_key: &str,
+        thumb: Option<&str>,
+    ) -> Result<()> {
+        if let Some(thumb) = thumb {
+            conn.execute(
+                "UPDATE plex_items SET thumb_path = ?2 WHERE rating_key = ?1",
+                params![rating_key, thumb],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn upsert_overlay_state_and_receipt_claimed(
         db: &Database,
         claim: Option<super::claim::KometaClaim>,
@@ -770,6 +786,14 @@ pub mod db {
                 ],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
+            // A held row means that Plex shows someone else's poster, so its path has to stay.
+            if row.applied_hash.is_some() && row.last_error.is_none() {
+                set_plex_thumb(
+                    tx,
+                    &row.plex_item_rating_key,
+                    row.applied_plex_thumb_path.as_deref(),
+                )?;
+            }
             if let Some((key, value)) = receipt_owned {
                 let value_json = serde_json::to_string(&value)
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -794,13 +818,14 @@ pub mod db {
         claim: Option<super::claim::KometaClaim>,
         rating_key: &str,
     ) -> Result<()> {
-        clear_overlay_applied_and_receipt_claimed(db, claim, rating_key, None).await
+        clear_overlay_applied_and_receipt_claimed(db, claim, rating_key, None, None).await
     }
 
     pub(super) async fn clear_overlay_applied_and_receipt_claimed(
         db: &Database,
         claim: Option<super::claim::KometaClaim>,
         rating_key: &str,
+        restored_thumb: Option<String>,
         receipt: Option<(&str, &Value)>,
     ) -> Result<()> {
         let rk = rating_key.to_string();
@@ -814,11 +839,13 @@ pub mod db {
                      applied_plex_thumb_path = NULL,
                      applied_at = NULL,
                      last_error = NULL,
+                     original_plex_thumb_path = COALESCE(?3, original_plex_thumb_path),
                      updated_at = ?2
                  WHERE plex_item_rating_key = ?1",
-                params![rk, now],
+                params![rk, now, restored_thumb],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
+            set_plex_thumb(tx, &rk, restored_thumb.as_deref())?;
             if let Some((key, value)) = receipt_owned {
                 let value_json = serde_json::to_string(&value)
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -992,7 +1019,7 @@ pub mod db {
         days: Option<u32>,
         limit: usize,
     ) -> Result<Vec<LocalWatchStat>> {
-        let cutoff = days.map(|d| (Utc::now() - chrono::Duration::days(i64::from(d))).to_rfc3339());
+        let cutoff = days.map(|d| monarr_core::utc_days_ago(Utc::now(), u64::from(d)).to_rfc3339());
         let lim = limit.clamp(1, 500);
         let lim_i = lim as i64;
         db.with_conn(move |conn| {
@@ -1292,11 +1319,16 @@ pub mod rules {
             let dom = dt.day();
             let mon = dt.month();
             let dow = dt.weekday().num_days_from_sunday();
+            // As in cron, two limited day fields mean either one of them.
+            let either_day = self.days_of_month.len() < 31 && self.days_of_week.len() < 7;
+            let (dom, dow) = (
+                self.days_of_month.contains(&dom),
+                self.days_of_week.contains(&dow),
+            );
             self.minutes.contains(&min)
                 && self.hours.contains(&hr)
-                && self.days_of_month.contains(&dom)
                 && self.months.contains(&mon)
-                && self.days_of_week.contains(&dow)
+                && ((dom && dow) || (either_day && (dom || dow)))
         }
     }
 
@@ -3561,10 +3593,11 @@ pub mod connectors {
 
             // Native fallback: Monarr local watch telemetry (`watch_events`).
             if let Some(database) = db {
-                let stats = load_local_watch_stats(database, Some(days), count).await?;
+                let stats = load_local_watch_stats(database, Some(days), 500).await?;
                 return Ok(stats
                     .into_iter()
                     .filter(|s| s.kind == kind)
+                    .take(count)
                     .enumerate()
                     .map(|(idx, s)| ExternalMediaCandidate {
                         scheme: "catalog".to_string(),
@@ -4917,8 +4950,11 @@ pub mod overlays {
             "ita" | "it" | "italian" => "IT".to_string(),
             "por" | "pt" | "portuguese" => "PT".to_string(),
             "rus" | "ru" | "russian" => "RU".to_string(),
-            other if other.len() >= 2 => other[..2].to_ascii_uppercase(),
-            _ => String::new(),
+            // Language tags come from media files and need not be ASCII.
+            other => other
+                .get(..2)
+                .map(str::to_ascii_uppercase)
+                .unwrap_or_default(),
         }
     }
 
@@ -5593,7 +5629,7 @@ pub mod overlays {
                 "kometa.overlay.receipt.{}",
                 hex::encode(Sha256::digest(plex_item.rating_key.as_bytes()))
             );
-            let existing_state = get_kometa_overlay_state(db, &plex_item.rating_key).await?;
+            let mut existing_state = get_kometa_overlay_state(db, &plex_item.rating_key).await?;
 
             if let Some(st) = &existing_state {
                 if st.catalog_item_id.as_deref() != Some(catalog_item.id.as_str())
@@ -5607,13 +5643,33 @@ pub mod overlays {
             // Detect whether Plex poster changed externally or needs initial clean backup.
             let max_w = style.canvas_width.clamp(400, 1200);
             let max_h = style.canvas_height.clamp(600, 1800);
+            let receipt = db.get_kv(&receipt_key).await?;
+            if let Some(st) = &mut existing_state {
+                // The path carries a timestamp, so it changes with every metadata refresh. Only
+                // another picture is an edit.
+                if let (Some(_), Some(applied), Some(listed)) = (
+                    &st.applied_hash,
+                    &st.applied_plex_thumb_path,
+                    &plex_item.thumb_path,
+                ) {
+                    if (applied != listed || is_held(st))
+                        && shows_applied_poster(transport, listed, receipt.as_ref()).await?
+                    {
+                        st.applied_plex_thumb_path = Some(listed.clone());
+                        st.last_error = None;
+                        if !dry_run {
+                            upsert_kometa_overlay_state_claimed(db, transport.job_claim(), st)
+                                .await?;
+                        }
+                    }
+                }
+            }
+            let mut original_thumb = existing_state
+                .as_ref()
+                .and_then(|s| s.original_plex_thumb_path.clone())
+                .or_else(|| plex_item.thumb_path.clone());
             let (rel_path, original_sha256, original_bytes_opt) = match existing_state.as_ref() {
-                Some(st)
-                    if st
-                        .last_error
-                        .as_deref()
-                        .is_some_and(|e| e.starts_with("held_remote_poster_edit")) =>
-                {
+                Some(st) if is_held(st) => {
                     return Err(MonarrError::Policy(
                         st.last_error
                             .clone()
@@ -5658,7 +5714,7 @@ pub mod overlays {
                     }
                     // Recover interrupted apply if a pending receipt matches the remote poster digest.
                     if st.applied_hash.is_none() {
-                        if let Some(receipt) = db.get_kv(&receipt_key).await? {
+                        if let Some(receipt) = &receipt {
                             if receipt.get("status").and_then(Value::as_str) == Some("pending") {
                                 if let (Some(pending_sha), Some(pending_hash), Some(thumb)) = (
                                     receipt.get("pending_poster_sha256").and_then(Value::as_str),
@@ -5754,6 +5810,23 @@ pub mod overlays {
                                 "Original poster checksum changed.".into(),
                             ))
                         }
+                        Ok(bytes)
+                            if replaced_since_restore(
+                                transport,
+                                st,
+                                plex_item.thumb_path.as_deref(),
+                                receipt.as_ref(),
+                                &bytes,
+                                (max_w, max_h),
+                            )
+                            .await? =>
+                        {
+                            original_thumb = plex_item.thumb_path.clone();
+                            self.fetch_and_prepare_original(
+                                db, transport, plex_item, max_w, max_h, dry_run,
+                            )
+                            .await?
+                        }
                         Ok(bytes) => (
                             st.original_rel_path.clone(),
                             st.original_sha256.clone(),
@@ -5821,14 +5894,10 @@ pub mod overlays {
             let rendered_sha256 = sha256_hex(&rendered_jpeg);
             let pending_visual_sig = compute_poster_visual_sig(&rendered_jpeg);
             let pending_at = Utc::now();
-            let orig_thumb = existing_state
-                .as_ref()
-                .and_then(|s| s.original_plex_thumb_path.clone())
-                .or_else(|| plex_item.thumb_path.clone());
             let pending_receipt = json!({
                 "status": "pending",
                 "original_sha256": original_sha256,
-                "original_plex_thumb_path": orig_thumb,
+                "original_plex_thumb_path": original_thumb,
                 "pending_applied_hash": applied_hash,
                 "pending_poster_sha256": rendered_sha256,
                 "pending_visual_sig": pending_visual_sig,
@@ -5844,7 +5913,7 @@ pub mod overlays {
                     catalog_item_id: Some(catalog_item.id.clone()),
                     original_rel_path: rel_path.clone(),
                     original_sha256: original_sha256.clone(),
-                    original_plex_thumb_path: orig_thumb.clone(),
+                    original_plex_thumb_path: original_thumb.clone(),
                     applied_hash: existing_state.as_ref().and_then(|s| s.applied_hash.clone()),
                     applied_badges: existing_state
                         .as_ref()
@@ -5914,7 +5983,7 @@ pub mod overlays {
                     catalog_item_id: Some(catalog_item.id.clone()),
                     original_rel_path: rel_path,
                     original_sha256: original_sha256.clone(),
-                    original_plex_thumb_path: orig_thumb,
+                    original_plex_thumb_path: original_thumb,
                     applied_hash: Some(applied_hash.clone()),
                     applied_badges: active_badge_texts.clone(),
                     applied_plex_thumb_path: final_thumb.clone(),
@@ -5956,24 +6025,31 @@ pub mod overlays {
             let Some(st) = get_kometa_overlay_state(db, rating_key).await? else {
                 return Ok(false);
             };
-            if st
-                .last_error
-                .as_deref()
-                .is_some_and(|e| e.starts_with("held_remote_poster_edit"))
-            {
-                return Err(MonarrError::Policy(
-                    st.last_error
-                        .unwrap_or_else(|| "held_remote_poster_edit".to_string()),
-                ));
-            }
             if st.applied_hash.is_none() {
                 return Ok(false);
             }
-            if let Some(pitem) = db.get_plex_item_by_rating_key(rating_key).await? {
-                if st.applied_plex_thumb_path.is_some()
-                    && pitem.thumb_path.is_some()
-                    && pitem.thumb_path != st.applied_plex_thumb_path
-                {
+            let listed_thumb = db
+                .get_plex_item_by_rating_key(rating_key)
+                .await?
+                .and_then(|item| item.thumb_path);
+            let receipt_key = format!(
+                "kometa.overlay.receipt.{}",
+                hex::encode(Sha256::digest(rating_key.as_bytes()))
+            );
+            let receipt = db.get_kv(&receipt_key).await?;
+            if let Some(applied_thumb) = &st.applied_plex_thumb_path {
+                let thumb = listed_thumb.as_ref().unwrap_or(applied_thumb);
+                // Without a checksum only an unchanged path shows that it is still our poster.
+                let unmoved = thumb == applied_thumb && !is_held(&st);
+                let ours = if unmoved && !has_applied_digest(receipt.as_ref()) {
+                    true
+                } else {
+                    match shows_applied_poster(transport, thumb, receipt.as_ref()).await {
+                        Err(MonarrError::NotFound(_)) => unmoved,
+                        shown => shown?,
+                    }
+                };
+                if !ours {
                     let msg = "held_remote_poster_edit: remote poster changed after apply; refusing rollback";
                     if !dry_run {
                         let mut err_row = st.clone();
@@ -5989,48 +6065,6 @@ pub mod overlays {
                     return Err(MonarrError::Policy(msg.into()));
                 }
             }
-            let receipt_key = format!(
-                "kometa.overlay.receipt.{}",
-                hex::encode(Sha256::digest(rating_key.as_bytes()))
-            );
-            let receipt = db.get_kv(&receipt_key).await?;
-            if let Some(ref applied_thumb) = st.applied_plex_thumb_path {
-                match fetch_overlay_poster_with_retry(transport, applied_thumb, 1200, 1800).await {
-                    Ok((remote_bytes, _)) => {
-                        let remote_sha = sha256_hex(&remote_bytes);
-                        let expected_local = receipt
-                            .as_ref()
-                            .and_then(|r| r.get("applied_poster_sha256"))
-                            .and_then(Value::as_str);
-                        let expected_transcoded = receipt
-                            .as_ref()
-                            .and_then(|r| r.get("applied_transcoded_sha256"))
-                            .and_then(Value::as_str);
-                        let has_expected =
-                            expected_local.is_some() || expected_transcoded.is_some();
-                        let digest_matches = !has_expected
-                            || expected_local == Some(remote_sha.as_str())
-                            || expected_transcoded == Some(remote_sha.as_str());
-                        if !digest_matches {
-                            let msg = "held_remote_poster_edit: remote poster digest mismatch; refusing rollback";
-                            if !dry_run {
-                                let mut err_row = st.clone();
-                                err_row.last_error = Some(msg.to_string());
-                                err_row.updated_at = Utc::now();
-                                let _ = upsert_kometa_overlay_state_claimed(
-                                    db,
-                                    transport.job_claim(),
-                                    &err_row,
-                                )
-                                .await;
-                            }
-                            return Err(MonarrError::Policy(msg.into()));
-                        }
-                    }
-                    Err(MonarrError::NotFound(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
 
             let clean_bytes = self.originals.read(&st.original_rel_path)?;
             let actual_sha = sha256_hex(&clean_bytes);
@@ -6044,7 +6078,7 @@ pub mod overlays {
                 return Ok(true);
             }
             let ct = validate_image_magic(&clean_bytes).unwrap_or("image/jpeg");
-            super::sync::retry_transient_transport(
+            let restored_thumb = super::sync::retry_transient_transport(
                 "revert_upload_poster",
                 Duration::from_secs(30),
                 || transport.upload_poster(rating_key, clean_bytes.clone(), ct),
@@ -6059,11 +6093,67 @@ pub mod overlays {
                 db,
                 transport.job_claim(),
                 rating_key,
+                restored_thumb,
                 Some((&receipt_key, &reverted_receipt)),
             )
             .await?;
             Ok(true)
         }
+    }
+
+    /// Whether the poster was found to be changed by someone else.
+    fn is_held(st: &KometaOverlayStateRow) -> bool {
+        st.last_error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("held_remote_poster_edit"))
+    }
+
+    /// The checksums of the poster that was applied, as uploaded and as Plex serves it.
+    fn applied_digests(receipt: Option<&Value>) -> impl Iterator<Item = &str> {
+        ["applied_poster_sha256", "applied_transcoded_sha256"]
+            .into_iter()
+            .filter_map(move |key| receipt?.get(key)?.as_str())
+    }
+
+    fn has_applied_digest(receipt: Option<&Value>) -> bool {
+        applied_digests(receipt).next().is_some()
+    }
+
+    /// Whether Plex still shows the poster that was applied, whatever its path is now.
+    async fn shows_applied_poster(
+        transport: &dyn PlexCollectionTransport,
+        thumb: &str,
+        receipt: Option<&Value>,
+    ) -> Result<bool> {
+        if !has_applied_digest(receipt) {
+            return Ok(false);
+        }
+        let (bytes, _) = fetch_overlay_poster_with_retry(transport, thumb, 1200, 1800).await?;
+        let sha = sha256_hex(&bytes);
+        let same = applied_digests(receipt).any(|digest| digest == sha);
+        Ok(same)
+    }
+
+    /// Whether someone chose another poster after the saved original was put back.
+    async fn replaced_since_restore(
+        transport: &dyn PlexCollectionTransport,
+        st: &KometaOverlayStateRow,
+        thumb: Option<&str>,
+        receipt: Option<&Value>,
+        original: &[u8],
+        (max_w, max_h): (u32, u32),
+    ) -> Result<bool> {
+        let restored = receipt.and_then(|r| r.get("status")?.as_str()) == Some("reverted");
+        let Some(thumb) = thumb.filter(|t| st.original_plex_thumb_path.as_deref() != Some(t))
+        else {
+            return Ok(false);
+        };
+        if st.applied_hash.is_some() || !restored {
+            return Ok(false);
+        }
+        let (bytes, _) = fetch_overlay_poster_with_retry(transport, thumb, max_w, max_h).await?;
+        Ok(!compute_poster_visual_sig(original)
+            .is_some_and(|sig| visual_sig_matches_reencoded(&sig, &bytes)))
     }
 
     async fn fetch_overlay_poster_with_retry(
@@ -6952,20 +7042,28 @@ impl CollectionsEngine {
         for rule in rules {
             let mut matched_ids = Vec::new();
             let mut matched_titles = Vec::new();
+            let quality = rule.query_filter.strip_prefix("quality:");
+            let quality = quality.map(str::to_ascii_lowercase);
+            // Look the files up once, not once for every title.
+            let with_quality: HashSet<&str> = files
+                .iter()
+                .filter(|f| {
+                    quality.as_deref().is_some_and(|ql| {
+                        f.quality_label.to_ascii_lowercase().contains(ql)
+                            || (ql == "uhd" && f.quality_label.contains("2160"))
+                    })
+                })
+                .map(|f| f.catalog_item_id.as_str())
+                .collect();
             for item in items.iter().filter(|i| i.kind == rule.media_kind) {
                 let matches = if let Some(yr_s) = rule.query_filter.strip_prefix("year>=") {
                     yr_s.parse::<u16>()
                         .is_ok_and(|min_y| item.year.is_some_and(|y| y >= min_y))
                 } else if let Some(st) = rule.query_filter.strip_prefix("status:") {
                     item.status.eq_ignore_ascii_case(st)
-                } else if let Some(q) = rule.query_filter.strip_prefix("quality:") {
-                    let ql = q.to_ascii_lowercase();
-                    item.quality_profile.to_ascii_lowercase().contains(&ql)
-                        || files.iter().any(|f| {
-                            f.catalog_item_id == item.id
-                                && (f.quality_label.to_ascii_lowercase().contains(&ql)
-                                    || (ql == "uhd" && f.quality_label.contains("2160")))
-                        })
+                } else if let Some(ql) = quality.as_deref() {
+                    item.quality_profile.to_ascii_lowercase().contains(ql)
+                        || with_quality.contains(item.id.as_str())
                 } else {
                     item.title
                         .to_ascii_lowercase()
@@ -7604,11 +7702,21 @@ impl CollectionsEngine {
             ..Default::default()
         };
         let now = Utc::now();
+        let mut first_error = None;
 
         for rule in &rules {
-            rules::validate_rule(rule)?;
-            let target_kind = MediaKind::parse(&rule.media_kind)
-                .ok_or_else(|| MonarrError::Parse("Unsupported library kind".into()))?;
+            let checked = rules::validate_rule(rule).and_then(|()| {
+                MediaKind::parse(&rule.media_kind)
+                    .ok_or_else(|| MonarrError::Parse("Unsupported library kind".into()))
+            });
+            let target_kind = match checked {
+                Ok(kind) => kind,
+                Err(err) => {
+                    warn!(rule_id = %rule.id, error = %err, "collection rule skipped");
+                    first_error.get_or_insert(err);
+                    continue;
+                }
+            };
             let matched_map = sync::match_catalog_items_to_plex(
                 &items,
                 &plex_items,
@@ -7617,7 +7725,8 @@ impl CollectionsEngine {
                 rule.include_channel_feeds,
             );
 
-            let groups = self
+            // One list that cannot be loaded must not hold back the other collections.
+            let groups = match self
                 .resolve_rule_groups(
                     rule,
                     target_kind,
@@ -7630,7 +7739,15 @@ impl CollectionsEngine {
                     now,
                     &mut report.missing_candidates,
                 )
-                .await?;
+                .await
+            {
+                Ok(groups) => groups,
+                Err(err) => {
+                    warn!(rule_id = %rule.id, error = %err, "collection rule skipped");
+                    first_error.get_or_insert(err);
+                    continue;
+                }
+            };
 
             let target_sec_type =
                 if target_kind == MediaKind::Tv || target_kind == MediaKind::ChannelFeed {
@@ -7807,7 +7924,7 @@ impl CollectionsEngine {
             });
         }
 
-        Ok(report)
+        first_error.map_or(Ok(report), Err)
     }
 
     fn scheduled_rule_due(rule: &db::KometaRuleRow, now: DateTime<Utc>) -> bool {
@@ -7818,7 +7935,7 @@ impl CollectionsEngine {
 
     fn overlay_rule_matches(rule: &db::KometaRuleRow, ctx: &rules::FilterEvalContext<'_>) -> bool {
         if rule.rule_kind != "overlay"
-            || !Self::scheduled_rule_due(rule, ctx.now)
+            || !rule.enabled
             || ctx.item.kind.is_restricted()
             || ctx.item.kind == MediaKind::ChannelFeed
             || MediaKind::parse(&rule.media_kind) != Some(ctx.item.kind)
@@ -7851,15 +7968,27 @@ impl CollectionsEngine {
         match job_kind {
             "kometa_collection_sync" => {
                 let sec = detail.get("section_key").and_then(Value::as_str);
-                let ids: Vec<_> = db::list_kometa_rules(&self.db, Some("collection"), true)
-                    .await?
-                    .into_iter()
-                    .filter(|rule| Self::scheduled_rule_due(rule, Utc::now()))
-                    .map(|rule| rule.id)
-                    .collect();
+                let mut ids = Vec::new();
+                let mut waiting = Vec::new();
+                for rule in db::list_kometa_rules(&self.db, Some("collection"), true).await? {
+                    // The job may start long after the minute that made the rule due.
+                    let key = Self::rule_waiting_kv_key(&rule.id);
+                    let slot = self.db.get_kv(&key).await?.filter(|v| v.is_string());
+                    let paused = rule.schedule_cron.as_deref() == Some("never");
+                    if (slot.is_some() && !paused) || Self::scheduled_rule_due(&rule, Utc::now()) {
+                        ids.push(rule.id);
+                    }
+                    waiting.extend(slot.map(|slot| (key, slot)));
+                }
                 let rep = self
                     .reconcile_rules_with_plex(tx, Some(&ids), sec, Some(dry_run), false)
                     .await?;
+                for (key, slot) in waiting {
+                    // Keep a slot that became due while this job ran.
+                    if self.db.get_kv(&key).await? == Some(slot) {
+                        self.db.set_kv(&key, &Value::Null).await?;
+                    }
+                }
                 serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
             }
             "kometa_overlay_render" => {
@@ -8040,6 +8169,8 @@ impl Module for CollectionsEngine {
         let mut minute_tick = tokio::time::interval(Duration::from_secs(60));
         let mut pending_items: HashSet<String> = HashSet::new();
         let mut last_event_at: Option<Instant> = None;
+        let minute_of = |at: DateTime<Utc>| at.timestamp().div_euclid(60);
+        let mut last_minute = minute_of(Utc::now());
 
         loop {
             tokio::select! {
@@ -8073,6 +8204,7 @@ impl Module for CollectionsEngine {
                             debug!(debounced_items = count, "kometa debounce window elapsed");
                             if let Err(e) = self
                                 .enqueue_postprocess_sync_jobs(
+                                    Utc::now(),
                                     cfg.dry_run,
                                     "debounce_import",
                                     cfg.apply_overlays,
@@ -8097,8 +8229,15 @@ impl Module for CollectionsEngine {
                             }
                         }
                     }
-                    if let Err(e) = self.tick_schedule_at(Utc::now()).await {
-                        warn!(error = %e, "kometa scheduled tick failed");
+                    let now = Utc::now();
+                    // A late tick must not skip the one minute a cron schedule names.
+                    let missed = (last_minute + 1).max(minute_of(now) - 10)..minute_of(now);
+                    last_minute = minute_of(now);
+                    let missed = missed.filter_map(|m| DateTime::from_timestamp(m * 60, 0));
+                    for at in missed.chain([now]) {
+                        if let Err(e) = self.tick_schedule_at(at).await {
+                            warn!(error = %e, "kometa scheduled tick failed");
+                        }
                     }
                 }
             }
@@ -8128,6 +8267,10 @@ impl CollectionsEngine {
         )
     }
 
+    fn rule_waiting_kv_key(rule_id: &str) -> String {
+        Self::rule_slot_kv_key(rule_id).replace(".last_slot.", ".waiting.")
+    }
+
     /// Evaluates the engine schedule and per-rule schedules at `now`, persisting
     /// `last_scheduled_slot` in `kv_settings` so `All`/`Daily`/`Weekly`/`Monthly`/`Cron`
     /// windows fire at most once per slot across repeated 60s ticker runs.
@@ -8147,7 +8290,7 @@ impl CollectionsEngine {
             .is_some_and(|slot| prev_engine_slot.as_deref() != Some(slot));
 
         let enabled_rules = db::list_kometa_rules(&self.db, None, true).await?;
-        let mut newly_due_rules: Vec<(String, String)> = Vec::new();
+        let mut newly_due_rules: Vec<(&str, String, String)> = Vec::new();
         for rule in &enabled_rules {
             let sched_expr = rule.schedule_cron.as_deref().unwrap_or(&cfg.schedule_cron);
             let Some(slot) = rules::KometaSchedule::parse(sched_expr)
@@ -8163,7 +8306,7 @@ impl CollectionsEngine {
                 .await?
                 .and_then(|v| v.as_str().map(ToOwned::to_owned));
             if prev.as_deref() != Some(slot.as_str()) {
-                newly_due_rules.push((rk, slot));
+                newly_due_rules.push((&rule.id, rk, slot));
             }
         }
 
@@ -8171,15 +8314,26 @@ impl CollectionsEngine {
             return Ok(false);
         }
 
-        self.enqueue_postprocess_sync_jobs(cfg.dry_run, "cron_schedule", cfg.apply_overlays, &[])
-            .await?;
+        for (rule_id, _, slot) in newly_due_rules.iter().filter(|_| !cfg.dry_run) {
+            self.db
+                .set_kv(&Self::rule_waiting_kv_key(rule_id), &json!(slot))
+                .await?;
+        }
+        self.enqueue_postprocess_sync_jobs(
+            now,
+            cfg.dry_run,
+            "cron_schedule",
+            cfg.apply_overlays,
+            &[],
+        )
+        .await?;
 
         if let Some(slot) = engine_slot_opt {
             if engine_due {
                 self.db.set_kv(engine_kv_key, &json!(slot)).await?;
             }
         }
-        for (rk, slot) in newly_due_rules {
+        for (_, rk, slot) in newly_due_rules {
             self.db.set_kv(&rk, &json!(slot)).await?;
         }
 
@@ -8427,12 +8581,12 @@ impl CollectionsEngine {
 
     async fn enqueue_postprocess_sync_jobs(
         &self,
+        now: DateTime<Utc>,
         dry_run: bool,
         trigger: &str,
         overlays_enabled: bool,
         item_ids: &[String],
     ) -> Result<()> {
-        let now = Utc::now();
         let status = if dry_run { "planned" } else { "queued" }.to_string();
         let mut jobs = vec![monarr_db::PostprocessJobV2Row {
             id: "kometa:collection_sync".to_string(),
@@ -8489,6 +8643,7 @@ impl CollectionsEngine {
                     };
                     let Some(rule) = enabled
                         .iter()
+                        .filter(|rule| Self::scheduled_rule_due(rule, now))
                         .find(|rule| Self::overlay_rule_matches(rule, &ctx))
                     else {
                         continue;
@@ -8925,6 +9080,24 @@ collections:
         assert_eq!(groups[0].collection_name, "Legendary Pictures");
         assert_eq!(groups[0].items.len(), 1);
         assert_eq!(groups[0].items[0].id, "m-dune-21");
+    }
+
+    #[test]
+    fn overlay_language_badges_accept_non_ascii_tags_from_media_files() {
+        let item = make_item("m-1", MediaKind::Movie, "Ran", Some(1985), json!({}));
+        let details = MediaInfoDetailsRecord {
+            catalog_item_id: "m-1".into(),
+            media_file_id: "mf-1".into(),
+            quality_label: "Bluray-1080p".into(),
+            edition: None,
+            mediainfo: Some(MediaInfoSummary {
+                audio_languages: vec!["日本語".into(), "jpn".into(), "nld".into()],
+                ..Default::default()
+            }),
+            mediainfo_fingerprint: None,
+        };
+        let sig = OverlaySignals::from_item_and_mediainfo(&item, Some(&details));
+        assert_eq!(sig.audio_languages, ["JA", "NL"]);
     }
 
     struct MockPlexTransport {
@@ -10186,6 +10359,9 @@ collections:
             "/library/metadata/201/thumb/user_custom".into(),
             edited_png.clone(),
         );
+        db.upsert_plex_items_batch(std::slice::from_ref(&p_201_edited))
+            .await
+            .unwrap();
         let err_apply = compositor
             .apply_overlay_for_item(&db, &tx, &p_201_edited, &item_201, None, &style, false)
             .await
@@ -11429,6 +11605,95 @@ collections:
     }
 
     #[tokio::test]
+    async fn a_due_collection_still_runs_when_its_job_starts_late() {
+        let db = Database::open_in_memory().unwrap();
+        let cfg = CollectionsModuleConfig {
+            schedule_cron: "never".into(),
+            dry_run: false,
+            ..Default::default()
+        };
+        let engine = CollectionsEngine::new(cfg, db.clone());
+        // A day that is over, so the rule is due only because of the slot below.
+        let slot = Utc::now() - chrono::Duration::days(3);
+        let rule = |id: &str, builder: &str, schedule: String| KometaRuleRow {
+            id: id.into(),
+            name: id.into(),
+            rule_kind: "collection".into(),
+            media_kind: "movie".into(),
+            enabled: true,
+            priority: 10,
+            plex_section_keys: vec![],
+            include_channel_feeds: false,
+            builder_type: builder.into(),
+            builder_config_json: json!({ "all_items": true }),
+            presentation_json: json!({}),
+            overlay_style_json: json!({}),
+            schedule_cron: Some(schedule),
+            source_yaml_hash: None,
+            created_at: slot,
+            updated_at: slot,
+        };
+        let monthly = rule(
+            "monthly",
+            "smart_filter",
+            format!("monthly({})", slot.day()),
+        );
+        upsert_kometa_rule(&db, &monthly).await.unwrap();
+        let transport = MockPlexTransport {
+            sections: vec![TransportSectionInfo {
+                key: "1".into(),
+                title: "Movies".into(),
+                section_type: "movie".into(),
+            }],
+            collections: Mutex::new(vec![]),
+            members: Mutex::new(HashMap::new()),
+            posters: Mutex::new(HashMap::new()),
+            source_posters: HashMap::new(),
+            write_calls: AtomicUsize::new(0),
+            source_fetch_calls: AtomicUsize::new(0),
+        };
+        let detail = json!({});
+        let run = || {
+            engine.handle_postprocess_job(
+                "kometa_collection_sync",
+                &detail,
+                false,
+                Some(&transport),
+            )
+        };
+        assert_eq!(run().await.unwrap()["collections_evaluated"], 0);
+        assert!(engine.tick_schedule_at(slot).await.unwrap());
+        assert_eq!(run().await.unwrap()["collections_evaluated"], 1);
+        assert_eq!(run().await.unwrap()["collections_evaluated"], 0);
+
+        // A list that cannot be loaded fails the job but not the other collection.
+        let mut broken = rule("broken", "import_list", "all".into());
+        broken.priority = 99;
+        broken.builder_config_json = json!({ "provider": "trakt_trending", "spec": 10 });
+        upsert_kometa_rule(&db, &broken).await.unwrap();
+        let shelf = rule("shelf", "smart_filter", "all".into());
+        upsert_kometa_rule(&db, &shelf).await.unwrap();
+        let film = make_item("film", MediaKind::Movie, "Film", Some(2020), json!({}));
+        db.upsert_catalog_item(&film).await.unwrap();
+        let plex = make_plex_item("rk-film", "1", "movie", "Film", Some("film"), vec![], None);
+        db.upsert_plex_items_batch(&[plex]).await.unwrap();
+        assert!(run().await.is_err());
+        assert_eq!(transport.collections.lock().unwrap()[0].title, "shelf");
+    }
+
+    #[test]
+    fn cron_day_fields_match_either_day_when_both_are_limited() {
+        let at = |s: &str| s.parse::<DateTime<Utc>>().unwrap();
+        // 2026-12-14 is a Monday, 2026-12-15 a Tuesday.
+        let both = CronSchedule::parse("0 4 15 * 1").unwrap();
+        assert!(both.matches(at("2026-12-14T04:00:00Z")));
+        assert!(both.matches(at("2026-12-15T04:00:00Z")));
+        assert!(!both.matches(at("2026-12-16T04:00:00Z")));
+        let monday = CronSchedule::parse("0 4 * * 1").unwrap();
+        assert!(!monday.matches(at("2026-12-15T04:00:00Z")));
+    }
+
+    #[tokio::test]
     async fn as92_channel_feed_maps_to_show_tautulli_scoped_and_awards_tmdb_collection_wired() {
         let feed_item = make_item(
             "cf-1",
@@ -11864,9 +12129,31 @@ collections:
             .await
             .unwrap();
         assert!(applied.uploaded);
-        let mut pitem_applied = pitem.clone();
-        pitem_applied.thumb_path = applied.new_thumb_path.clone();
-        db.upsert_plex_items_batch(&[pitem_applied]).await.unwrap();
+        // The upload is known before the next library sync.
+        let listed = || async {
+            let item = db.get_plex_item_by_rating_key("rk-reenc").await.unwrap();
+            item.unwrap()
+        };
+        assert_eq!(listed().await.thumb_path, applied.new_thumb_path);
+        // Plex lists `thumb` with this picture from now on.
+        let show = |thumb: &str, bytes: Vec<u8>| {
+            let path = format!("/library/metadata/rk-reenc/thumb/{thumb}");
+            tx.posters.lock().unwrap().insert(path.clone(), bytes);
+            let mut item = pitem.clone();
+            item.thumb_path = Some(path);
+            item
+        };
+        // A metadata refresh changes the path but not the picture.
+        let ours = tx.posters.lock().unwrap()[applied.new_thumb_path.as_ref().unwrap()].clone();
+        let refreshed = show("refreshed", ours);
+        db.upsert_plex_items_batch(std::slice::from_ref(&refreshed))
+            .await
+            .unwrap();
+        let again = compositor
+            .apply_overlay_for_item(&db, &tx, &refreshed, &item, None, &style, false)
+            .await
+            .unwrap();
+        assert!(again.skipped_unchanged);
         // Revert must succeed even though /photo/:/transcode returns different SHA-256 bytes.
         assert!(compositor
             .revert_overlay_for_item(&db, &tx, "rk-reenc", false)
@@ -11876,6 +12163,26 @@ collections:
             tx.raw_uploaded.lock().unwrap().get("rk-reenc").unwrap(),
             &clean_png
         );
+
+        // A poster chosen after that is the one that gets the badges, and comes back.
+        let mut chosen = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(400, 600, image::Rgb([200, 30, 90]))
+            .write_to(&mut chosen, image::ImageFormat::Png)
+            .unwrap();
+        let chosen = chosen.into_inner();
+        let picked = show("picked", chosen.clone());
+        db.upsert_plex_items_batch(std::slice::from_ref(&picked))
+            .await
+            .unwrap();
+        compositor
+            .apply_overlay_for_item(&db, &tx, &picked, &item, None, &style, false)
+            .await
+            .unwrap();
+        assert!(compositor
+            .revert_overlay_for_item(&db, &tx, "rk-reenc", false)
+            .await
+            .unwrap());
+        assert_eq!(tx.raw_uploaded.lock().unwrap()["rk-reenc"], chosen);
 
         // Interrupted-apply recovery with transcoded bytes and changed thumb_path also succeeds.
         let signals = OverlaySignals::from_item_and_mediainfo(&item, None);

@@ -1694,35 +1694,171 @@ async fn disk_space(
     }
 }
 
+async fn stored_custom_formats(
+    st: &WebAppState,
+    kind: MediaKind,
+) -> std::result::Result<Vec<Value>, Response> {
+    match st.control.custom_formats_list(Some(kind)).await {
+        Ok(Value::Array(rows)) => Ok(rows),
+        Ok(_) => Ok(Vec::new()),
+        Err(e) => Err(monarr_err_response(&e)),
+    }
+}
+
+/// Stored custom formats with their compat ids. They keep their stored ids, which is what
+/// quality profile scores are keyed by.
 pub(crate) async fn load_parsed_cfs(
     st: &WebAppState,
     kind: MediaKind,
 ) -> Vec<(u64, monarr_scoring::CustomFormat)> {
-    st.control
-        .arr_compat_custom_formats(kind)
-        .await
-        .ok()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, v)| {
-            let cid = v
-                .get("id")
-                .and_then(Value::as_u64)
-                .unwrap_or(idx as u64 + 1);
-            monarr_scoring::CustomFormat::from_canonical_or_arr_json(v, kind)
-                .ok()
-                .map(|ccf| (cid, ccf.format))
+    let rows = stored_custom_formats(st, kind).await.unwrap_or_default();
+    rows.iter()
+        .filter_map(|row| {
+            let cid = arr_compat::row_compat_id(row)?;
+            let specifications = row
+                .get("specs_json")
+                .or_else(|| row.get("specifications"))
+                .and_then(|specs| {
+                    monarr_scoring::CustomFormat::parse_specifications_canonical_or_arr(specs, kind)
+                        .ok()
+                })
+                .unwrap_or_default();
+            let cf = monarr_scoring::CustomFormat {
+                id: row
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| cid.to_string(), ToOwned::to_owned),
+                name: row.get("name").and_then(Value::as_str)?.to_string(),
+                include_when_renaming: row
+                    .get("include_when_renaming")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                specifications,
+                default_score: None,
+            };
+            Some((cid, cf))
         })
         .collect()
+}
+
+/// Replaces every `formatItems[].format` a client sent with the stored id of that custom format,
+/// so a score cannot land on another one. An id that several formats share is accepted only when
+/// the item's name tells them apart. An unknown id is refused, unless its score is 0: clients list
+/// every format they know, and a 0 for one that is gone changes nothing.
+pub(crate) async fn bind_format_items(
+    st: &WebAppState,
+    kind: MediaKind,
+    body: &mut Value,
+) -> std::result::Result<(), Response> {
+    let profile = if body.get("profile_json").is_some_and(Value::is_object) {
+        &mut body["profile_json"]
+    } else {
+        body
+    };
+    let Some(items) = profile.get_mut("formatItems").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    if items.is_empty() {
+        return Ok(());
+    }
+    let rows = stored_custom_formats(st, kind).await?;
+    let mut bound = Vec::with_capacity(items.len());
+    for item in items.iter() {
+        let Some(id) = item.get("format").and_then(Value::as_u64) else {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                "every formatItems entry needs a numeric 'format' id",
+            ));
+        };
+        let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
+        let mut hits: Vec<&Value> = rows
+            .iter()
+            .filter(|r| arr_compat::row_compat_id(r) == Some(id))
+            .collect();
+        if hits.len() > 1 {
+            hits.retain(|r| r.get("name").and_then(Value::as_str) == Some(name));
+            if hits.len() != 1 {
+                return Err(json_err(
+                    StatusCode::CONFLICT,
+                    format!("customformat {id} is ambiguous: more than one entry has this id"),
+                ));
+            }
+        }
+        let score = item.get("score").cloned().unwrap_or_else(|| json!(0));
+        let Some(row) = hits.first() else {
+            if score.as_f64() == Some(0.0) {
+                continue;
+            }
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                format!("formatItems refers to customformat {id}, which does not exist"),
+            ));
+        };
+        let stored_id = row
+            .get("id")
+            .and_then(Value::as_str)
+            .map_or_else(|| id.to_string(), ToOwned::to_owned);
+        bound.push(json!({ "name": stored_id, "score": score }));
+    }
+    *items = bound;
+    Ok(())
+}
+
+/// The number the listing gives a stored quality profile.
+fn quality_profile_number(row: &Value) -> Option<u64> {
+    row.get("compat_id")
+        .and_then(Value::as_u64)
+        .or_else(|| arr_compat::row_compat_id(row))
+}
+
+/// Stored id of the quality profile a client's numeric id stands for, by the rule the listing uses.
+pub(crate) async fn resolve_quality_profile_id(
+    st: &WebAppState,
+    kind: MediaKind,
+    id: u64,
+) -> std::result::Result<String, Response> {
+    let rows = match st.control.quality_profiles_list(Some(kind)).await {
+        Ok(Value::Array(rows)) => rows,
+        Ok(_) => Vec::new(),
+        Err(e) => return Err(monarr_err_response(&e)),
+    };
+    let mut hits = rows.iter().filter_map(|r| {
+        let rid = r.get("id").and_then(Value::as_str)?;
+        (quality_profile_number(r) == Some(id)).then_some(rid)
+    });
+    match (hits.next(), hits.next()) {
+        (Some(rid), None) => Ok(rid.to_string()),
+        (None, _) => Err(json_err(
+            StatusCode::NOT_FOUND,
+            format!("qualityprofile {id} not found"),
+        )),
+        (Some(_), Some(_)) => Err(json_err(
+            StatusCode::CONFLICT,
+            format!("qualityprofile {id} is ambiguous: more than one entry has this id"),
+        )),
+    }
+}
+
+/// Resolves `reassignTo`: a numeric id must name an existing profile, anything else is a stored id.
+pub(crate) async fn resolve_reassign_target(
+    st: &WebAppState,
+    kind: MediaKind,
+    raw: Option<&str>,
+) -> std::result::Result<Option<String>, Response> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match raw.parse::<u64>() {
+        Ok(id) => resolve_quality_profile_id(st, kind, id).await.map(Some),
+        Err(_) => Ok(Some(raw.to_string())),
+    }
 }
 
 pub(crate) async fn hydrate_and_normalize_quality_profile_v3(
     st: &WebAppState,
     kind: MediaKind,
     raw: &Value,
-    fallback_id: u64,
+    compat_id: u64,
 ) -> Value {
     let mut inner = raw
         .get("profile_json")
@@ -1730,11 +1866,7 @@ pub(crate) async fn hydrate_and_normalize_quality_profile_v3(
         .cloned()
         .unwrap_or_else(|| raw.clone());
     if let Some(obj) = inner.as_object_mut() {
-        if !obj.contains_key("id") {
-            if let Some(id_v) = raw.get("id") {
-                obj.insert("id".to_string(), id_v.clone());
-            }
-        }
+        obj.insert("id".to_string(), json!(compat_id));
         if !obj.contains_key("name") {
             if let Some(name_v) = raw.get("name") {
                 obj.insert("name".to_string(), name_v.clone());
@@ -1744,7 +1876,26 @@ pub(crate) async fn hydrate_and_normalize_quality_profile_v3(
     let cfs = load_parsed_cfs(st, kind).await;
     let cf_refs: Vec<(u64, &monarr_scoring::CustomFormat)> =
         cfs.iter().map(|(id, cf)| (*id, cf)).collect();
-    arr_compat::normalize_quality_profile_v3(&inner, fallback_id, kind, &cf_refs)
+    arr_compat::normalize_quality_profile_v3(&inner, compat_id, kind, &cf_refs)
+}
+
+/// Id the listing gives a quality profile that was just saved; 0 when it is not listed.
+pub(crate) async fn saved_quality_profile_compat_id(
+    st: &WebAppState,
+    kind: MediaKind,
+    saved: &Value,
+) -> u64 {
+    let Some(saved_id) = saved.get("id").and_then(Value::as_str) else {
+        return 0;
+    };
+    let rows = match st.control.quality_profiles_list(Some(kind)).await {
+        Ok(Value::Array(rows)) => rows,
+        _ => Vec::new(),
+    };
+    rows.iter()
+        .find(|r| r.get("id").and_then(Value::as_str) == Some(saved_id))
+        .and_then(quality_profile_number)
+        .unwrap_or(0)
 }
 
 pub(crate) fn normalize_custom_format_dto(val: &Value, fallback_id: u64, kind: MediaKind) -> Value {
@@ -1756,17 +1907,7 @@ pub(crate) fn normalize_custom_format_dto(val: &Value, fallback_id: u64, kind: M
             }
         }
     }
-    let compat_id = prepared
-        .get("id")
-        .and_then(Value::as_u64)
-        .or_else(|| {
-            prepared
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(|s| s.rsplit(':').next())
-                .and_then(|s| s.parse::<u64>().ok())
-        })
-        .unwrap_or(fallback_id);
+    let compat_id = arr_compat::row_compat_id(&prepared).unwrap_or(fallback_id);
     let norm = arr_compat::normalize_custom_format_v3(&prepared, compat_id, kind);
     if norm.get("id").and_then(Value::as_u64).is_some()
         && norm.get("includeCustomFormatWhenRenaming").is_some()
@@ -1799,33 +1940,8 @@ pub(crate) async fn resolve_custom_format_id(
     kind: MediaKind,
     id: u64,
 ) -> std::result::Result<String, Response> {
-    match st.control.custom_formats_list(Some(kind)).await {
-        Ok(Value::Array(arr)) => {
-            if let Some(matched) = arr.iter().enumerate().find_map(|(idx, r)| {
-                let rid = r.get("id").and_then(Value::as_str)?;
-                let compat_id = rid
-                    .rsplit(':')
-                    .next()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(idx as u64 + 1);
-                if compat_id == id || rid == id.to_string() {
-                    Some(rid.to_string())
-                } else {
-                    None
-                }
-            }) {
-                Ok(matched)
-            } else {
-                Err(json_err(
-                    StatusCode::NOT_FOUND,
-                    format!("customformat {id} not found"),
-                ))
-            }
-        }
-        Ok(_) => Ok(id.to_string()),
-        Err(e) if e.is_module_unavailable() => Ok(id.to_string()),
-        Err(e) => Err(monarr_err_response(&e)),
-    }
+    let rows = stored_custom_formats(st, kind).await?;
+    arr_compat::find_row_id_by_compat_id(&rows, id, "customformat")
 }
 
 async fn quality_profile_get(
@@ -1842,27 +1958,23 @@ async fn quality_profile_get(
         cfs.iter().map(|(cid, cf)| (*cid, cf)).collect();
     match st.control.sonarr_compat_quality_profiles().await {
         Ok(v) => {
-            let found = v.as_array().and_then(|arr| {
-                arr.iter().enumerate().find_map(|(idx, p)| {
-                    let norm = arr_compat::normalize_quality_profile_v3(
+            let mapped: Vec<Value> = v
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(idx, p)| {
+                    arr_compat::normalize_quality_profile_v3(
                         p,
                         idx as u64 + 1,
                         MediaKind::Tv,
                         &cf_refs,
-                    );
-                    if norm.get("id").and_then(Value::as_u64) == Some(id) {
-                        Some(norm)
-                    } else {
-                        None
-                    }
+                    )
                 })
-            });
-            match found {
-                Some(p) => Json(p).into_response(),
-                None => json_err(
-                    StatusCode::NOT_FOUND,
-                    format!("qualityprofile {id} not found"),
-                ),
+                .collect();
+            match arr_compat::find_row_by_compat_id(&mapped, id, "qualityprofile") {
+                Ok(p) => Json(p).into_response(),
+                Err(resp) => resp,
             }
         }
         Err(e) => monarr_err_response(&e),
@@ -1882,10 +1994,14 @@ async fn quality_profile_create(
     if let Some(obj) = body.as_object_mut() {
         obj.insert("kind".to_string(), json!("tv"));
     }
+    if let Err(resp) = bind_format_items(&st, MediaKind::Tv, &mut body).await {
+        return resp;
+    }
     match st.control.quality_profile_upsert(body).await {
         Ok(v) => {
             cache.invalidate_arr_compat().await;
-            let dto = hydrate_and_normalize_quality_profile_v3(&st, MediaKind::Tv, &v, 1).await;
+            let id = saved_quality_profile_compat_id(&st, MediaKind::Tv, &v).await;
+            let dto = hydrate_and_normalize_quality_profile_v3(&st, MediaKind::Tv, &v, id).await;
             (StatusCode::CREATED, Json(dto)).into_response()
         }
         Err(e) => monarr_err_response(&e),
@@ -1903,28 +2019,16 @@ async fn quality_profile_update(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    if let Ok(rows) = st.control.quality_profiles_list(Some(MediaKind::Tv)).await {
-        if let Some(arr) = rows.as_array() {
-            if let Some(matched) = arr.iter().enumerate().find_map(|(idx, r)| {
-                let rid = r.get("id").and_then(Value::as_str)?;
-                let compat_id = rid
-                    .strip_prefix("sonarr:")
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or_else(|| deterministic_sonarr_id(rid, 100 + idx as u64));
-                if compat_id == id || rid == id.to_string() {
-                    Some(rid.to_string())
-                } else {
-                    None
-                }
-            }) {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.insert("id".to_string(), json!(matched));
-                }
-            }
-        }
-    }
+    let resolved_id = match resolve_quality_profile_id(&st, MediaKind::Tv, id).await {
+        Ok(rid) => rid,
+        Err(resp) => return resp,
+    };
     if let Some(obj) = body.as_object_mut() {
+        obj.insert("id".to_string(), json!(resolved_id));
         obj.insert("kind".to_string(), json!("tv"));
+    }
+    if let Err(resp) = bind_format_items(&st, MediaKind::Tv, &mut body).await {
+        return resp;
     }
     match st.control.quality_profile_upsert(body).await {
         Ok(v) => {
@@ -1953,38 +2057,15 @@ async fn quality_profile_delete(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let rows = st
-        .control
-        .quality_profiles_list(Some(MediaKind::Tv))
-        .await
-        .ok();
-    let resolve_qp = |raw_num: u64| -> Option<String> {
-        let arr = rows.as_ref()?.as_array()?;
-        arr.iter().enumerate().find_map(|(idx, r)| {
-            let rid = r.get("id").and_then(Value::as_str)?;
-            let compat_id = rid
-                .strip_prefix("sonarr:")
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or_else(|| deterministic_sonarr_id(rid, 100 + idx as u64));
-            if compat_id == raw_num || rid == raw_num.to_string() {
-                Some(rid.to_string())
-            } else {
-                None
-            }
-        })
+    let target_id = match resolve_quality_profile_id(&st, MediaKind::Tv, id).await {
+        Ok(rid) => rid,
+        Err(resp) => return resp,
     };
-    let target_id = resolve_qp(id).unwrap_or_else(|| id.to_string());
-    let reassign_target = q
-        .reassign_to
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            s.parse::<u64>()
-                .ok()
-                .and_then(resolve_qp)
-                .unwrap_or_else(|| s.to_string())
-        });
+    let reassign_target =
+        match resolve_reassign_target(&st, MediaKind::Tv, q.reassign_to.as_deref()).await {
+            Ok(target) => target,
+            Err(resp) => return resp,
+        };
     match st
         .control
         .delete_quality_profile(&target_id, reassign_target.as_deref())
@@ -2012,22 +2093,16 @@ async fn custom_format_get(
     }
     match st.control.arr_compat_custom_formats(MediaKind::Tv).await {
         Ok(v) => {
-            let found = v.as_array().and_then(|arr| {
-                arr.iter().enumerate().find_map(|(idx, cf)| {
-                    let norm = normalize_custom_format_dto(cf, idx as u64 + 1, MediaKind::Tv);
-                    if norm.get("id").and_then(Value::as_u64) == Some(id) {
-                        Some(norm)
-                    } else {
-                        None
-                    }
-                })
-            });
-            match found {
-                Some(cf) => Json(cf).into_response(),
-                None => json_err(
-                    StatusCode::NOT_FOUND,
-                    format!("customformat {id} not found"),
-                ),
+            let mapped: Vec<Value> = v
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(idx, cf)| normalize_custom_format_dto(cf, idx as u64 + 1, MediaKind::Tv))
+                .collect();
+            match arr_compat::find_row_by_compat_id(&mapped, id, "customformat") {
+                Ok(cf) => Json(cf).into_response(),
+                Err(resp) => resp,
             }
         }
         Err(e) => monarr_err_response(&e),
@@ -2106,26 +2181,10 @@ async fn custom_format_delete(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let mut target_id = id.to_string();
-    if let Ok(rows) = st.control.custom_formats_list(Some(MediaKind::Tv)).await {
-        if let Some(arr) = rows.as_array() {
-            if let Some(matched) = arr.iter().enumerate().find_map(|(idx, r)| {
-                let rid = r.get("id").and_then(Value::as_str)?;
-                let compat_id = rid
-                    .rsplit(':')
-                    .next()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(idx as u64 + 1);
-                if compat_id == id || rid == id.to_string() {
-                    Some(rid.to_string())
-                } else {
-                    None
-                }
-            }) {
-                target_id = matched;
-            }
-        }
-    }
+    let target_id = match resolve_custom_format_id(&st, MediaKind::Tv, id).await {
+        Ok(rid) => rid,
+        Err(resp) => return resp,
+    };
     match st.control.delete_custom_format(&target_id).await {
         Ok(v) => {
             cache.invalidate_arr_compat().await;
@@ -2135,28 +2194,21 @@ async fn custom_format_delete(
     }
 }
 
-fn delay_profile_row_to_sonarr(idx: usize, row: &Value) -> Value {
-    let raw_id = row.get("id").and_then(Value::as_str).unwrap_or_default();
-    let id = raw_id
-        .rsplit(':')
-        .next()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(idx as u64 + 1);
-    let pj = row.get("profile_json").unwrap_or(row);
-    json!({
-        "id": id,
-        "name": row.get("name").cloned().unwrap_or(json!("Default")),
-        "enableUsenet": pj.get("enable_usenet").and_then(Value::as_bool).unwrap_or(true),
-        "enableTorrent": pj.get("enable_torrent").and_then(Value::as_bool).unwrap_or(true),
-        "preferredProtocol": pj.get("preferred_protocol").and_then(Value::as_str).unwrap_or("torrent"),
-        "usenetDelay": pj.get("usenet_delay_mins").and_then(Value::as_u64).unwrap_or(0),
-        "torrentDelay": pj.get("torrent_delay_mins").and_then(Value::as_u64).unwrap_or(0),
-        "bypassIfHighestQuality": pj.get("bypass_if_highest_quality").and_then(Value::as_bool).unwrap_or(false),
-        "bypassIfAboveCustomFormatScore": pj.get("bypass_if_above_custom_format_score").and_then(Value::as_bool).unwrap_or(false),
-        "minimumCustomFormatScore": pj.get("minimum_custom_format_score").and_then(Value::as_i64).unwrap_or(0),
-        "order": row.get("order_index").and_then(Value::as_i64).unwrap_or(idx as i64 + 1),
-        "tags": [],
-    })
+fn delay_profile_row_to_sonarr(row: &Value, labels: &HashMap<u64, String>) -> Value {
+    let mut dto = arr_compat::delay_profile_dto(row, MediaKind::Tv, labels);
+    dto["name"] = row.get("name").cloned().unwrap_or(json!("Default"));
+    dto
+}
+
+/// Stored delay profiles, and the tag labels by the ids clients use.
+async fn delay_profile_rows(
+    st: &WebAppState,
+) -> std::result::Result<(Vec<Value>, HashMap<u64, String>), Response> {
+    let rows = match st.control.delay_profiles_list(Some(MediaKind::Tv)).await {
+        Ok(v) => v.as_array().cloned().unwrap_or_default(),
+        Err(e) => return Err(monarr_err_response(&e)),
+    };
+    Ok((rows, arr_compat::tag_labels_by_id(st, DOMAIN).await?))
 }
 
 async fn delay_profiles_list(
@@ -2167,17 +2219,15 @@ async fn delay_profiles_list(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    match st.control.delay_profiles_list(Some(MediaKind::Tv)).await {
-        Ok(v) => {
-            let rows = v.as_array().cloned().unwrap_or_default();
+    match delay_profile_rows(&st).await {
+        Ok((rows, labels)) => {
             let mapped: Vec<Value> = rows
                 .iter()
-                .enumerate()
-                .map(|(idx, r)| delay_profile_row_to_sonarr(idx, r))
+                .map(|r| delay_profile_row_to_sonarr(r, &labels))
                 .collect();
             Json(Value::Array(mapped)).into_response()
         }
-        Err(e) => monarr_err_response(&e),
+        Err(resp) => resp,
     }
 }
 
@@ -2190,106 +2240,14 @@ async fn delay_profile_get(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    match st.control.delay_profiles_list(Some(MediaKind::Tv)).await {
-        Ok(v) => {
-            let rows = v.as_array().cloned().unwrap_or_default();
-            let found = rows
-                .iter()
-                .enumerate()
-                .map(|(idx, r)| delay_profile_row_to_sonarr(idx, r))
-                .find(|dp| dp.get("id").and_then(Value::as_u64) == Some(id));
-            match found {
-                Some(dp) => Json(dp).into_response(),
-                None => json_err(
-                    StatusCode::NOT_FOUND,
-                    format!("delayprofile {id} not found"),
-                ),
-            }
-        }
-        Err(e) => monarr_err_response(&e),
+    let (rows, labels) = match delay_profile_rows(&st).await {
+        Ok(loaded) => loaded,
+        Err(resp) => return resp,
+    };
+    match arr_compat::find_row_by_compat_id(&rows, id, "delayprofile") {
+        Ok(row) => Json(delay_profile_row_to_sonarr(row, &labels)).into_response(),
+        Err(resp) => resp,
     }
-}
-
-fn sonarr_delay_body_to_req(body: &Value, id_override: Option<String>) -> Value {
-    let mut pj = serde_json::Map::new();
-    if let Some(v) = body
-        .get("enableUsenet")
-        .or_else(|| body.get("enable_usenet"))
-    {
-        pj.insert("enable_usenet".to_string(), v.clone());
-    }
-    if let Some(v) = body
-        .get("enableTorrent")
-        .or_else(|| body.get("enable_torrent"))
-    {
-        pj.insert("enable_torrent".to_string(), v.clone());
-    }
-    if let Some(v) = body
-        .get("preferredProtocol")
-        .or_else(|| body.get("preferred_protocol"))
-    {
-        pj.insert("preferred_protocol".to_string(), v.clone());
-    }
-    if let Some(v) = body
-        .get("usenetDelay")
-        .or_else(|| body.get("usenet_delay_mins"))
-    {
-        pj.insert("usenet_delay_mins".to_string(), v.clone());
-    }
-    if let Some(v) = body
-        .get("torrentDelay")
-        .or_else(|| body.get("torrent_delay_mins"))
-    {
-        pj.insert("torrent_delay_mins".to_string(), v.clone());
-    }
-    if let Some(v) = body
-        .get("bypassIfHighestQuality")
-        .or_else(|| body.get("bypass_if_highest_quality"))
-    {
-        pj.insert("bypass_if_highest_quality".to_string(), v.clone());
-    }
-    if let Some(v) = body
-        .get("bypassIfAboveCustomFormatScore")
-        .or_else(|| body.get("bypass_if_above_custom_format_score"))
-    {
-        pj.insert("bypass_if_above_custom_format_score".to_string(), v.clone());
-    }
-    if let Some(v) = body
-        .get("minimumCustomFormatScore")
-        .or_else(|| body.get("minimum_custom_format_score"))
-    {
-        pj.insert("minimum_custom_format_score".to_string(), v.clone());
-    }
-    let mut out = json!({
-        "kind": "tv",
-        "name": body.get("name").and_then(Value::as_str).unwrap_or("Delay Profile"),
-        "order_index": body.get("order").or_else(|| body.get("order_index")).and_then(Value::as_i64).unwrap_or(0),
-        "profile_json": Value::Object(pj),
-    });
-    if let Some(rid) = id_override {
-        if let Some(obj) = out.as_object_mut() {
-            obj.insert("id".to_string(), json!(rid));
-        }
-    }
-    out
-}
-
-async fn resolve_sonarr_delay_id(st: &WebAppState, id: u64) -> Option<String> {
-    let rows = st
-        .control
-        .delay_profiles_list(Some(MediaKind::Tv))
-        .await
-        .ok()?;
-    let arr = rows.as_array()?;
-    arr.iter().enumerate().find_map(|(idx, r)| {
-        let raw_id = r.get("id").and_then(Value::as_str)?;
-        let mapped = delay_profile_row_to_sonarr(idx, r);
-        if mapped.get("id").and_then(Value::as_u64) == Some(id) || raw_id == id.to_string() {
-            Some(raw_id.to_string())
-        } else {
-            None
-        }
-    })
 }
 
 async fn delay_profile_create(
@@ -2301,11 +2259,18 @@ async fn delay_profile_create(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let req = sonarr_delay_body_to_req(&body, None);
+    let labels = match arr_compat::tag_labels_by_id(&st, DOMAIN).await {
+        Ok(labels) => labels,
+        Err(resp) => return resp,
+    };
+    let req = match arr_compat::delay_profile_request(&body, None, MediaKind::Tv, 0, &labels) {
+        Ok(req) => req,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+    };
     match st.control.upsert_delay_profile(req).await {
         Ok(v) => (
             StatusCode::CREATED,
-            Json(delay_profile_row_to_sonarr(0, &v)),
+            Json(delay_profile_row_to_sonarr(&v, &labels)),
         )
             .into_response(),
         Err(e) => monarr_err_response(&e),
@@ -2322,12 +2287,20 @@ async fn delay_profile_update(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let resolved = resolve_sonarr_delay_id(&st, id)
-        .await
-        .unwrap_or_else(|| id.to_string());
-    let req = sonarr_delay_body_to_req(&body, Some(resolved));
+    let (rows, labels) = match delay_profile_rows(&st).await {
+        Ok(loaded) => loaded,
+        Err(resp) => return resp,
+    };
+    let row = match arr_compat::find_row_by_compat_id(&rows, id, "delayprofile") {
+        Ok(row) => row,
+        Err(resp) => return resp,
+    };
+    let req = match arr_compat::delay_profile_request(&body, Some(row), MediaKind::Tv, 0, &labels) {
+        Ok(req) => req,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+    };
     match st.control.upsert_delay_profile(req).await {
-        Ok(v) => Json(delay_profile_row_to_sonarr(0, &v)).into_response(),
+        Ok(v) => Json(delay_profile_row_to_sonarr(&v, &labels)).into_response(),
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -2341,11 +2314,12 @@ async fn delay_profile_delete(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let Some(resolved) = resolve_sonarr_delay_id(&st, id).await else {
-        return json_err(
-            StatusCode::NOT_FOUND,
-            format!("delayprofile {id} not found"),
-        );
+    let resolved = match delay_profile_rows(&st)
+        .await
+        .and_then(|(rows, _)| arr_compat::find_row_id_by_compat_id(&rows, id, "delayprofile"))
+    {
+        Ok(rid) => rid,
+        Err(resp) => return resp,
     };
     match st.control.delete_delay_profile(&resolved).await {
         Ok(v) => Json(v).into_response(),
@@ -2353,23 +2327,14 @@ async fn delay_profile_delete(
     }
 }
 
-fn release_profile_row_to_sonarr(idx: usize, row: &Value) -> Value {
-    let raw_id = row.get("id").and_then(Value::as_str).unwrap_or_default();
-    let id = raw_id
-        .rsplit(':')
-        .next()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(idx as u64 + 1);
-    let pj = row.get("profile_json").unwrap_or(row);
-    json!({
-        "id": id,
-        "name": row.get("name").cloned().unwrap_or(json!("Release Profile")),
-        "enabled": row.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-        "required": pj.get("required").cloned().unwrap_or_else(|| json!([])),
-        "ignored": pj.get("ignored").cloned().unwrap_or_else(|| json!([])),
-        "indexerId": 0,
-        "tags": [],
-    })
+async fn release_profile_rows(
+    st: &WebAppState,
+) -> std::result::Result<(Vec<Value>, HashMap<u64, String>), Response> {
+    let rows = match st.control.release_profiles_list(Some(MediaKind::Tv)).await {
+        Ok(v) => v.as_array().cloned().unwrap_or_default(),
+        Err(e) => return Err(monarr_err_response(&e)),
+    };
+    Ok((rows, arr_compat::tag_labels_by_id(st, DOMAIN).await?))
 }
 
 async fn release_profiles_list(
@@ -2380,17 +2345,15 @@ async fn release_profiles_list(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    match st.control.release_profiles_list(Some(MediaKind::Tv)).await {
-        Ok(v) => {
-            let rows = v.as_array().cloned().unwrap_or_default();
+    match release_profile_rows(&st).await {
+        Ok((rows, labels)) => {
             let mapped: Vec<Value> = rows
                 .iter()
-                .enumerate()
-                .map(|(idx, r)| release_profile_row_to_sonarr(idx, r))
+                .map(|r| arr_compat::release_profile_dto(r, MediaKind::Tv, &labels))
                 .collect();
             Json(Value::Array(mapped)).into_response()
         }
-        Err(e) => monarr_err_response(&e),
+        Err(resp) => resp,
     }
 }
 
@@ -2403,65 +2366,16 @@ async fn release_profile_get(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    match st.control.release_profiles_list(Some(MediaKind::Tv)).await {
-        Ok(v) => {
-            let rows = v.as_array().cloned().unwrap_or_default();
-            let found = rows
-                .iter()
-                .enumerate()
-                .map(|(idx, r)| release_profile_row_to_sonarr(idx, r))
-                .find(|rp| rp.get("id").and_then(Value::as_u64) == Some(id));
-            match found {
-                Some(rp) => Json(rp).into_response(),
-                None => json_err(
-                    StatusCode::NOT_FOUND,
-                    format!("releaseprofile {id} not found"),
-                ),
-            }
+    let (rows, labels) = match release_profile_rows(&st).await {
+        Ok(loaded) => loaded,
+        Err(resp) => return resp,
+    };
+    match arr_compat::find_row_by_compat_id(&rows, id, "releaseprofile") {
+        Ok(row) => {
+            Json(arr_compat::release_profile_dto(row, MediaKind::Tv, &labels)).into_response()
         }
-        Err(e) => monarr_err_response(&e),
+        Err(resp) => resp,
     }
-}
-
-fn sonarr_release_body_to_req(body: &Value, id_override: Option<String>) -> Value {
-    let mut pj = serde_json::Map::new();
-    if let Some(v) = body.get("required") {
-        pj.insert("required".to_string(), v.clone());
-    }
-    if let Some(v) = body.get("ignored") {
-        pj.insert("ignored".to_string(), v.clone());
-    }
-    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-    let mut out = json!({
-        "kind": "tv",
-        "name": body.get("name").and_then(Value::as_str).unwrap_or("Release Profile"),
-        "enabled": enabled,
-        "profile_json": Value::Object(pj),
-    });
-    if let Some(rid) = id_override {
-        if let Some(obj) = out.as_object_mut() {
-            obj.insert("id".to_string(), json!(rid));
-        }
-    }
-    out
-}
-
-async fn resolve_sonarr_release_id(st: &WebAppState, id: u64) -> Option<String> {
-    let rows = st
-        .control
-        .release_profiles_list(Some(MediaKind::Tv))
-        .await
-        .ok()?;
-    let arr = rows.as_array()?;
-    arr.iter().enumerate().find_map(|(idx, r)| {
-        let raw_id = r.get("id").and_then(Value::as_str)?;
-        let mapped = release_profile_row_to_sonarr(idx, r);
-        if mapped.get("id").and_then(Value::as_u64) == Some(id) || raw_id == id.to_string() {
-            Some(raw_id.to_string())
-        } else {
-            None
-        }
-    })
 }
 
 async fn release_profile_create(
@@ -2473,11 +2387,38 @@ async fn release_profile_create(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let req = sonarr_release_body_to_req(&body, None);
+    let labels = match arr_compat::tag_labels_by_id(&st, DOMAIN).await {
+        Ok(labels) => labels,
+        Err(resp) => return resp,
+    };
+    save_release_profile(&st, &body, None, &labels, StatusCode::CREATED).await
+}
+
+async fn save_release_profile(
+    st: &WebAppState,
+    body: &Value,
+    existing: Option<&Value>,
+    labels: &HashMap<u64, String>,
+    done: StatusCode,
+) -> Response {
+    let indexers = match arr_compat::release_profile_indexers(st, body, existing).await {
+        Ok(indexers) => indexers,
+        Err(resp) => return resp,
+    };
+    let req = match arr_compat::release_profile_request(
+        body,
+        existing,
+        MediaKind::Tv,
+        indexers,
+        labels,
+    ) {
+        Ok(req) => req,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+    };
     match st.control.upsert_release_profile(req).await {
         Ok(v) => (
-            StatusCode::CREATED,
-            Json(release_profile_row_to_sonarr(0, &v)),
+            done,
+            Json(arr_compat::release_profile_dto(&v, MediaKind::Tv, labels)),
         )
             .into_response(),
         Err(e) => monarr_err_response(&e),
@@ -2494,13 +2435,13 @@ async fn release_profile_update(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let resolved = resolve_sonarr_release_id(&st, id)
-        .await
-        .unwrap_or_else(|| id.to_string());
-    let req = sonarr_release_body_to_req(&body, Some(resolved));
-    match st.control.upsert_release_profile(req).await {
-        Ok(v) => Json(release_profile_row_to_sonarr(0, &v)).into_response(),
-        Err(e) => monarr_err_response(&e),
+    let (rows, labels) = match release_profile_rows(&st).await {
+        Ok(loaded) => loaded,
+        Err(resp) => return resp,
+    };
+    match arr_compat::find_row_by_compat_id(&rows, id, "releaseprofile") {
+        Ok(row) => save_release_profile(&st, &body, Some(row), &labels, StatusCode::OK).await,
+        Err(resp) => resp,
     }
 }
 
@@ -2513,11 +2454,12 @@ async fn release_profile_delete(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let Some(resolved) = resolve_sonarr_release_id(&st, id).await else {
-        return json_err(
-            StatusCode::NOT_FOUND,
-            format!("releaseprofile {id} not found"),
-        );
+    let resolved = match release_profile_rows(&st)
+        .await
+        .and_then(|(rows, _)| arr_compat::find_row_id_by_compat_id(&rows, id, "releaseprofile"))
+    {
+        Ok(rid) => rid,
+        Err(resp) => return resp,
     };
     match st.control.delete_release_profile(&resolved).await {
         Ok(v) => Json(v).into_response(),
@@ -3129,11 +3071,10 @@ async fn blocklist_bulk_delete(
     Json(json!({ "deleted": removed })).into_response()
 }
 
-fn import_list_row_to_sonarr(idx: usize, row: &Value) -> Value {
+fn import_list_row_to_sonarr(row: &Value, labels: &HashMap<u64, String>) -> Value {
     let raw_id = row.get("id").and_then(Value::as_str).unwrap_or_default();
-    let id = deterministic_sonarr_id(raw_id, idx as u64 + 1);
     let mut dto = json!({
-        "id": id,
+        "id": arr_compat::row_compat_id(row).unwrap_or(0),
         "monarrId": raw_id,
         "name": row.get("name").cloned().unwrap_or_else(|| json!("Import List")),
         "enable": row.get("enabled").and_then(Value::as_bool).unwrap_or(true),
@@ -3141,48 +3082,18 @@ fn import_list_row_to_sonarr(idx: usize, row: &Value) -> Value {
         "searchForMissingEpisodes": row.get("search_on_add").and_then(Value::as_bool).unwrap_or(false),
         "implementation": row.get("provider").cloned().unwrap_or_else(|| json!("rss_feed")),
         "rootFolderPath": row.get("root_path").cloned().unwrap_or_else(|| json!("/media/tv")),
-        "fields": row.get("fields").cloned().unwrap_or_else(|| json!([])),
+        "fields": arr_compat::import_list_fields(row, DOMAIN),
+        "tags": arr_compat::import_list_tags(row, labels),
     });
     scrub_arr_field_secrets(&mut dto);
     dto
 }
 
-fn sonarr_import_list_body_to_req(body: &Value, id_override: Option<String>) -> Value {
-    let mut out = json!({
-        "name": body.get("name").and_then(Value::as_str).unwrap_or("Import List"),
-        "kind": "tv",
-        "provider": body.get("provider").or_else(|| body.get("implementation")).and_then(Value::as_str).unwrap_or("rss_feed"),
-        "enabled": body.get("enable").or_else(|| body.get("enabled")).and_then(Value::as_bool).unwrap_or(true),
-        "enable_auto_add": body.get("enableAuto").or_else(|| body.get("enable_auto_add")).and_then(Value::as_bool).unwrap_or(true),
-        "search_on_add": body.get("searchForMissingEpisodes").or_else(|| body.get("search_on_add")).and_then(Value::as_bool).unwrap_or(false),
-        "root_path": body.get("rootFolderPath").or_else(|| body.get("root_path")).cloned().unwrap_or(Value::Null),
-    });
-    if let Some(rid) = id_override {
-        if let Some(obj) = out.as_object_mut() {
-            obj.insert("id".to_string(), json!(rid));
-        }
-    }
-    out
-}
-
-async fn resolve_sonarr_import_list_id(st: &WebAppState, id: u64) -> Option<String> {
-    let v = st
-        .control
-        .list_import_lists(Some(MediaKind::Tv))
-        .await
-        .ok()?;
-    let arr = v
-        .get("items")
-        .and_then(Value::as_array)
-        .or_else(|| v.as_array())?;
-    arr.iter().enumerate().find_map(|(idx, r)| {
-        let raw = r.get("id").and_then(Value::as_str)?;
-        if deterministic_sonarr_id(raw, idx as u64 + 1) == id || raw == id.to_string() {
-            Some(raw.to_string())
-        } else {
-            None
-        }
-    })
+async fn load_import_lists(
+    st: &WebAppState,
+) -> std::result::Result<(Vec<Value>, HashMap<u64, String>), Response> {
+    let rows = arr_compat::import_list_rows(st, DOMAIN).await?;
+    Ok((rows, arr_compat::tag_labels_by_id(st, DOMAIN).await?))
 }
 
 async fn import_lists_list(
@@ -3193,22 +3104,15 @@ async fn import_lists_list(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    match st.control.list_import_lists(Some(MediaKind::Tv)).await {
-        Ok(v) => {
-            let arr = v
-                .get("items")
-                .and_then(Value::as_array)
-                .or_else(|| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let mapped: Vec<Value> = arr
+    match load_import_lists(&st).await {
+        Ok((rows, labels)) => {
+            let mapped: Vec<Value> = rows
                 .iter()
-                .enumerate()
-                .map(|(idx, r)| import_list_row_to_sonarr(idx, r))
+                .map(|r| import_list_row_to_sonarr(r, &labels))
                 .collect();
             Json(Value::Array(mapped)).into_response()
         }
-        Err(e) => monarr_err_response(&e),
+        Err(resp) => resp,
     }
 }
 
@@ -3221,9 +3125,20 @@ async fn import_lists_create(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let req = sonarr_import_list_body_to_req(&body, None);
+    let labels = match arr_compat::tag_labels_by_id(&st, DOMAIN).await {
+        Ok(labels) => labels,
+        Err(resp) => return resp,
+    };
+    let req = match arr_compat::import_list_request(&body, None, DOMAIN, &labels) {
+        Ok(req) => req,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+    };
     match st.control.upsert_import_list(req).await {
-        Ok(v) => (StatusCode::CREATED, Json(import_list_row_to_sonarr(0, &v))).into_response(),
+        Ok(v) => (
+            StatusCode::CREATED,
+            Json(import_list_row_to_sonarr(&v, &labels)),
+        )
+            .into_response(),
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -3237,25 +3152,13 @@ async fn import_list_get(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    match st.control.list_import_lists(Some(MediaKind::Tv)).await {
-        Ok(v) => {
-            let arr = v
-                .get("items")
-                .and_then(Value::as_array)
-                .or_else(|| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let found = arr
-                .iter()
-                .enumerate()
-                .map(|(idx, r)| import_list_row_to_sonarr(idx, r))
-                .find(|item| item.get("id").and_then(Value::as_u64) == Some(id));
-            match found {
-                Some(item) => Json(item).into_response(),
-                None => json_err(StatusCode::NOT_FOUND, format!("importlist {id} not found")),
-            }
-        }
-        Err(e) => monarr_err_response(&e),
+    let (rows, labels) = match load_import_lists(&st).await {
+        Ok(loaded) => loaded,
+        Err(resp) => return resp,
+    };
+    match arr_compat::find_row_by_compat_id(&rows, id, "importlist") {
+        Ok(row) => Json(import_list_row_to_sonarr(row, &labels)).into_response(),
+        Err(resp) => resp,
     }
 }
 
@@ -3269,12 +3172,20 @@ async fn import_list_update(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let resolved = resolve_sonarr_import_list_id(&st, id)
-        .await
-        .unwrap_or_else(|| id.to_string());
-    let req = sonarr_import_list_body_to_req(&body, Some(resolved));
+    let (rows, labels) = match load_import_lists(&st).await {
+        Ok(loaded) => loaded,
+        Err(resp) => return resp,
+    };
+    let row = match arr_compat::find_row_by_compat_id(&rows, id, "importlist") {
+        Ok(row) => row,
+        Err(resp) => return resp,
+    };
+    let req = match arr_compat::import_list_request(&body, Some(row), DOMAIN, &labels) {
+        Ok(req) => req,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+    };
     match st.control.upsert_import_list(req).await {
-        Ok(v) => Json(import_list_row_to_sonarr(0, &v)).into_response(),
+        Ok(v) => Json(import_list_row_to_sonarr(&v, &labels)).into_response(),
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -3288,8 +3199,12 @@ async fn import_list_delete(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let Some(resolved) = resolve_sonarr_import_list_id(&st, id).await else {
-        return json_err(StatusCode::NOT_FOUND, format!("importlist {id} not found"));
+    let resolved = match arr_compat::import_list_rows(&st, DOMAIN)
+        .await
+        .and_then(|rows| arr_compat::find_row_id_by_compat_id(&rows, id, "importlist"))
+    {
+        Ok(rid) => rid,
+        Err(resp) => return resp,
     };
     match st.control.delete_import_list(&resolved).await {
         Ok(v) => Json(v).into_response(),
@@ -3327,7 +3242,7 @@ async fn import_lists_sync_all(
     Json(json!({ "synced": synced.len(), "reports": synced })).into_response()
 }
 
-fn exclusion_row_to_sonarr(idx: usize, row: &Value) -> Value {
+fn exclusion_row_to_sonarr(row: &Value) -> Value {
     let raw_id = row.get("id").and_then(Value::as_str).unwrap_or_default();
     let tvdb_id = row
         .get("external_id")
@@ -3337,7 +3252,7 @@ fn exclusion_row_to_sonarr(idx: usize, row: &Value) -> Value {
         .or_else(|| row.get("tvdb_id").and_then(Value::as_u64))
         .unwrap_or(0);
     json!({
-        "id": deterministic_sonarr_id(raw_id, idx as u64 + 1),
+        "id": arr_compat::row_compat_id(row).unwrap_or(0),
         "monarrId": raw_id,
         "tvdbId": tvdb_id,
         "title": row.get("title").cloned().unwrap_or_else(|| json!("")),
@@ -3360,11 +3275,7 @@ async fn import_exclusions_list(
                 .or_else(|| v.as_array())
                 .cloned()
                 .unwrap_or_default();
-            let mapped: Vec<Value> = arr
-                .iter()
-                .enumerate()
-                .map(|(idx, r)| exclusion_row_to_sonarr(idx, r))
-                .collect();
+            let mapped: Vec<Value> = arr.iter().map(exclusion_row_to_sonarr).collect();
             Json(Value::Array(mapped)).into_response()
         }
         Err(e) => monarr_err_response(&e),
@@ -3387,7 +3298,7 @@ async fn import_exclusions_create(
         "title": body.get("title").and_then(Value::as_str).unwrap_or(""),
     });
     match st.control.add_import_exclusion(req).await {
-        Ok(v) => (StatusCode::CREATED, Json(exclusion_row_to_sonarr(0, &v))).into_response(),
+        Ok(v) => (StatusCode::CREATED, Json(exclusion_row_to_sonarr(&v))).into_response(),
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -3410,18 +3321,9 @@ async fn import_exclusions_delete(
             .unwrap_or_default(),
         Err(e) => return monarr_err_response(&e),
     };
-    let Some(resolved) = rows.iter().enumerate().find_map(|(idx, r)| {
-        let raw = r.get("id").and_then(Value::as_str)?;
-        if deterministic_sonarr_id(raw, idx as u64 + 1) == id || raw == id.to_string() {
-            Some(raw.to_string())
-        } else {
-            None
-        }
-    }) else {
-        return json_err(
-            StatusCode::NOT_FOUND,
-            format!("importlistexclusion {id} not found"),
-        );
+    let resolved = match arr_compat::find_row_id_by_compat_id(&rows, id, "importlistexclusion") {
+        Ok(rid) => rid,
+        Err(resp) => return resp,
     };
     match st.control.delete_import_exclusion(&resolved).await {
         Ok(v) => Json(v).into_response(),
@@ -3454,14 +3356,9 @@ async fn import_exclusions_bulk_delete(
     };
     let mut deleted = 0usize;
     for target in ids {
-        if let Some(resolved) = rows.iter().enumerate().find_map(|(idx, r)| {
-            let raw = r.get("id").and_then(Value::as_str)?;
-            if deterministic_sonarr_id(raw, idx as u64 + 1) == target {
-                Some(raw.to_string())
-            } else {
-                None
-            }
-        }) {
+        if let Ok(resolved) =
+            arr_compat::find_row_id_by_compat_id(&rows, target, "importlistexclusion")
+        {
             if st.control.delete_import_exclusion(&resolved).await.is_ok() {
                 deleted += 1;
             }
@@ -5112,33 +5009,17 @@ async fn custom_format_bulk_update(
         .get("includeCustomFormatWhenRenaming")
         .or_else(|| body.get("include_when_renaming"))
         .and_then(Value::as_bool);
-    let existing_rows = match st.control.custom_formats_list(Some(MediaKind::Tv)).await {
-        Ok(Value::Array(arr)) => arr,
-        Ok(_) => Vec::new(),
-        Err(e) => return monarr_err_response(&e),
+    let existing_rows = match stored_custom_formats(&st, MediaKind::Tv).await {
+        Ok(rows) => rows,
+        Err(resp) => return resp,
     };
 
     let mut targets: Vec<(u64, Value)> = Vec::with_capacity(ids.len());
     for cid in ids {
-        let Some(matched) = existing_rows.iter().enumerate().find_map(|(idx, r)| {
-            let rid = r.get("id").and_then(Value::as_str)?;
-            let compat_id = rid
-                .rsplit(':')
-                .next()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(idx as u64 + 1);
-            if compat_id == cid || rid == cid.to_string() {
-                Some(r.clone())
-            } else {
-                None
-            }
-        }) else {
-            return json_err(
-                StatusCode::NOT_FOUND,
-                format!("customformat {cid} not found"),
-            );
-        };
-        targets.push((cid, matched));
+        match arr_compat::find_row_by_compat_id(&existing_rows, cid, "customformat") {
+            Ok(row) => targets.push((cid, row.clone())),
+            Err(resp) => return resp,
+        }
     }
 
     let mut updated = Vec::with_capacity(targets.len());
@@ -5217,75 +5098,17 @@ async fn delay_profile_reorder(
     if id == 0 {
         return json_err(StatusCode::BAD_REQUEST, "invalid delayprofile id");
     }
-    let rows = match st.control.delay_profiles_list(Some(MediaKind::Tv)).await {
-        Ok(Value::Array(arr)) => arr,
-        Ok(_) => Vec::new(),
-        Err(e) => return monarr_err_response(&e),
-    };
-    let mut entries: Vec<(u64, String, Value)> = rows
-        .iter()
-        .enumerate()
-        .map(|(idx, r)| {
-            let mapped = delay_profile_row_to_sonarr(idx, r);
-            let cid = mapped
-                .get("id")
-                .and_then(Value::as_u64)
-                .unwrap_or(idx as u64 + 1);
-            let raw_id = r
-                .get("id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| cid.to_string());
-            (cid, raw_id, r.clone())
-        })
-        .collect();
-    entries.sort_by_key(|(_, _, r)| {
-        r.get("order_index")
-            .and_then(Value::as_i64)
-            .unwrap_or(i64::MAX)
-    });
-
-    let Some(target_pos) = entries.iter().position(|(cid, _, _)| *cid == id) else {
-        return json_err(
-            StatusCode::NOT_FOUND,
-            format!("delayprofile {id} not found"),
-        );
-    };
-    let target = entries.remove(target_pos);
     let after = q.after.or(q.after_id);
-    match after {
-        None | Some(0) => entries.insert(0, target),
-        Some(after_id) => {
-            let Some(after_pos) = entries.iter().position(|(cid, _, _)| *cid == after_id) else {
-                return json_err(
-                    StatusCode::NOT_FOUND,
-                    format!("delayprofile {after_id} not found"),
-                );
-            };
-            entries.insert(after_pos + 1, target);
+    match arr_compat::reorder_delay_profiles(&st, DOMAIN, id, after).await {
+        Ok((rows, labels)) => {
+            let mapped: Vec<Value> = rows
+                .iter()
+                .map(|r| delay_profile_row_to_sonarr(r, &labels))
+                .collect();
+            Json(Value::Array(mapped)).into_response()
         }
+        Err(resp) => resp,
     }
-
-    let mut out = Vec::with_capacity(entries.len());
-    for (idx, (_, raw_id, row)) in entries.into_iter().enumerate() {
-        let new_order = (idx as i64) + 1;
-        let pj = row
-            .get("profile_json")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let req = json!({
-            "id": raw_id,
-            "kind": "tv",
-            "name": row.get("name").and_then(Value::as_str).unwrap_or("Delay Profile"),
-            "order_index": new_order,
-            "profile_json": pj,
-        });
-        match st.control.upsert_delay_profile(req).await {
-            Ok(v) => out.push(delay_profile_row_to_sonarr(idx, &v)),
-            Err(e) => return monarr_err_response(&e),
-        }
-    }
-    Json(Value::Array(out)).into_response()
 }
 
 fn canonical_sonarr_languages() -> Vec<Value> {
@@ -5440,6 +5263,7 @@ async fn build_tag_details(st: &WebAppState) -> std::result::Result<Vec<Value>, 
         })
         .unwrap_or_default();
 
+    let labels = arr_compat::labels_by_id(&tags);
     let mut out = Vec::with_capacity(tags.len());
     for tag in tags {
         let Some(tid) = tag.get("id").and_then(Value::as_u64) else {
@@ -5457,22 +5281,19 @@ async fn build_tag_details(st: &WebAppState) -> std::result::Result<Vec<Value>, 
             .collect();
         let delay_ids: Vec<u64> = delay_rows
             .iter()
-            .enumerate()
-            .map(|(i, r)| delay_profile_row_to_sonarr(i, r))
+            .map(|r| delay_profile_row_to_sonarr(r, &labels))
             .filter(|d| tag_ids_from_row(d).contains(&tid))
             .filter_map(|d| d.get("id").and_then(Value::as_u64))
             .collect();
         let restriction_ids: Vec<u64> = release_rows
             .iter()
-            .enumerate()
-            .map(|(i, r)| release_profile_row_to_sonarr(i, r))
+            .map(|r| arr_compat::release_profile_dto(r, MediaKind::Tv, &labels))
             .filter(|r| tag_ids_from_row(r).contains(&tid))
             .filter_map(|r| r.get("id").and_then(Value::as_u64))
             .collect();
         let import_ids: Vec<u64> = import_rows
             .iter()
-            .enumerate()
-            .map(|(i, r)| import_list_row_to_sonarr(i, r))
+            .map(|r| import_list_row_to_sonarr(r, &labels))
             .filter(|l| tag_ids_from_row(l).contains(&tid))
             .filter_map(|l| l.get("id").and_then(Value::as_u64))
             .collect();
@@ -5944,14 +5765,13 @@ fn notification_channel_to_sonarr(idx: usize, ch: &Value) -> Value {
     let numeric_id = if raw_id.is_empty() {
         (idx as u64) + 1
     } else {
-        deterministic_sonarr_id(raw_id, idx as u64 + 1)
+        monarr_scoring::compat_row_id(raw_id)
     };
     let name = ch
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or("Notification");
     let kind = ch.get("kind").and_then(Value::as_str).unwrap_or("webhook");
-    let enabled = ch.get("enabled").and_then(Value::as_bool).unwrap_or(false);
     let raw_target = ch.get("target").and_then(Value::as_str).unwrap_or("");
     let safe_target =
         if raw_target.trim().starts_with("http://") || raw_target.trim().starts_with("https://") {
@@ -5973,19 +5793,6 @@ fn notification_channel_to_sonarr(idx: usize, ch: &Value) -> Value {
     if has_secret {
         fields.push(json!({ "name": "webhookSecret", "value": "[REDACTED]" }));
     }
-    let events: Vec<String> = ch
-        .get("events")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(|s| s.to_ascii_lowercase())
-                .collect()
-        })
-        .unwrap_or_default();
-    let event_enabled = |needle: &str| {
-        enabled && (events.is_empty() || events.iter().any(|e| e == needle || e == "*"))
-    };
     let mut item = json!({
         "id": numeric_id,
         "monarrId": raw_id,
@@ -5994,13 +5801,7 @@ fn notification_channel_to_sonarr(idx: usize, ch: &Value) -> Value {
         "implementationName": kind,
         "implementation": if kind.eq_ignore_ascii_case("webhook") { "Webhook" } else { kind },
         "configContract": "WebhookSettings",
-        "onGrab": event_enabled("grab"),
-        "onDownload": event_enabled("import"),
-        "onUpgrade": event_enabled("upgrade"),
         "onRename": false,
-        "onSeriesDelete": event_enabled("delete"),
-        "onEpisodeFileDelete": event_enabled("delete"),
-        "onHealthIssue": event_enabled("health"),
         "supportsOnGrab": true,
         "supportsOnDownload": true,
         "supportsOnUpgrade": true,
@@ -6009,14 +5810,22 @@ fn notification_channel_to_sonarr(idx: usize, ch: &Value) -> Value {
         "supportsOnHealthIssue": true,
         "tags": [],
     });
+    arr_compat::set_notification_flags(&mut item, ch, DOMAIN);
     scrub_arr_field_secrets(&mut item);
     item
 }
 
+struct SonarrNotification {
+    id: u64,
+    dto: Value,
+    /// The stored channel and its id; `None` for one from the configuration file.
+    stored: Option<(String, Value)>,
+}
+
 async fn collect_sonarr_notifications_raw(
     st: &WebAppState,
-) -> std::result::Result<Vec<(u64, Option<String>, Value)>, Response> {
-    let mut out: Vec<(u64, Option<String>, Value)> = Vec::new();
+) -> std::result::Result<Vec<SonarrNotification>, Response> {
+    let mut out: Vec<SonarrNotification> = Vec::new();
     let mut seen_names = HashSet::new();
 
     match st.control.notification_list_channels().await {
@@ -6041,7 +5850,11 @@ async fn collect_sonarr_notifications_raw(
                 if let Some(name) = ch.get("name").and_then(Value::as_str) {
                     seen_names.insert(name.to_ascii_lowercase());
                 }
-                out.push((cid, raw_id, dto));
+                out.push(SonarrNotification {
+                    id: cid,
+                    dto,
+                    stored: raw_id.map(|rid| (rid, ch.clone())),
+                });
             }
         }
         Err(e) if e.is_module_unavailable() => {}
@@ -6068,19 +5881,31 @@ async fn collect_sonarr_notifications_raw(
         if let Some(obj) = dto.as_object_mut() {
             obj.insert("id".to_string(), json!(cid));
         }
-        out.push((cid, None, dto));
+        out.push(SonarrNotification {
+            id: cid,
+            dto,
+            stored: None,
+        });
     }
     Ok(out)
 }
 
-async fn collect_sonarr_notifications(
+pub(crate) async fn collect_sonarr_notifications(
     st: &WebAppState,
 ) -> std::result::Result<Vec<Value>, Response> {
     Ok(collect_sonarr_notifications_raw(st)
         .await?
         .into_iter()
-        .map(|(_, _, dto)| dto)
+        .map(|item| item.dto)
         .collect())
+}
+
+async fn find_sonarr_notification(
+    st: &WebAppState,
+    id: u64,
+) -> std::result::Result<SonarrNotification, Response> {
+    let items = collect_sonarr_notifications_raw(st).await?;
+    arr_compat::take_by_compat_id(items, id, "notification", |item| Some(item.id))
 }
 
 fn sonarr_field_str<'a>(body: &'a Value, names: &[&str]) -> Option<&'a str> {
@@ -6113,91 +5938,10 @@ fn sonarr_field_str<'a>(body: &'a Value, names: &[&str]) -> Option<&'a str> {
 
 fn sonarr_notification_body_to_upsert(
     body: &Value,
-    id_override: Option<String>,
+    existing: Option<&Value>,
 ) -> std::result::Result<Value, Response> {
-    let name = body
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            json_err(
-                StatusCode::BAD_REQUEST,
-                "notification requires non-empty 'name'",
-            )
-        })?;
-    let target = sonarr_field_str(body, &["url", "target", "webhookUrl", "webhook_url"])
-        .ok_or_else(|| {
-            json_err(
-                StatusCode::BAD_REQUEST,
-                "notification requires a non-empty 'url' or 'target' field",
-            )
-        })?;
-    let kind = sonarr_field_str(body, &["channelType", "kind"])
-        .or_else(|| body.get("implementation").and_then(Value::as_str))
-        .unwrap_or("webhook")
-        .to_ascii_lowercase();
-    let mut events = Vec::new();
-    if body.get("onGrab").and_then(Value::as_bool).unwrap_or(false) {
-        events.push("grab");
-    }
-    if body
-        .get("onDownload")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        events.push("import");
-    }
-    if body
-        .get("onUpgrade")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        events.push("upgrade");
-    }
-    if body
-        .get("onHealthIssue")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        events.push("health");
-    }
-    if body
-        .get("onSeriesDelete")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || body
-            .get("onEpisodeFileDelete")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    {
-        events.push("delete");
-    }
-    let enabled = body
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(!events.is_empty());
-    let secret = sonarr_field_str(body, &["webhookSecret", "secret", "password"])
-        .filter(|s| *s != "[REDACTED]");
-
-    let mut req = json!({
-        "name": name,
-        "kind": kind,
-        "target": target,
-        "enabled": enabled,
-        "events": events,
-    });
-    if let Some(rid) = id_override {
-        if let Some(obj) = req.as_object_mut() {
-            obj.insert("id".to_string(), json!(rid));
-        }
-    }
-    if let Some(sec) = secret {
-        if let Some(obj) = req.as_object_mut() {
-            obj.insert("secret".to_string(), json!(sec));
-        }
-    }
-    Ok(req)
+    arr_compat::notification_request(body, existing, DOMAIN, &HashMap::new())
+        .map_err(|e| json_err(StatusCode::BAD_REQUEST, e))
 }
 
 async fn notification_get(
@@ -6209,17 +5953,11 @@ async fn notification_get(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    match collect_sonarr_notifications_raw(&st).await {
-        Ok(items) => match items.into_iter().find(|(cid, _, _)| *cid == id) {
-            Some((_, _, mut dto)) => {
-                scrub_arr_field_secrets(&mut dto);
-                Json(dto).into_response()
-            }
-            None => json_err(
-                StatusCode::NOT_FOUND,
-                format!("notification {id} not found"),
-            ),
-        },
+    match find_sonarr_notification(&st, id).await {
+        Ok(mut item) => {
+            scrub_arr_field_secrets(&mut item.dto);
+            Json(item.dto).into_response()
+        }
         Err(resp) => resp,
     }
 }
@@ -6261,23 +5999,17 @@ async fn notification_update(
     {
         return resp;
     }
-    let items = match collect_sonarr_notifications_raw(&st).await {
-        Ok(v) => v,
+    let item = match find_sonarr_notification(&st, id).await {
+        Ok(item) => item,
         Err(resp) => return resp,
     };
-    let Some((_, raw_id, _)) = items.into_iter().find(|(cid, _, _)| *cid == id) else {
-        return json_err(
-            StatusCode::NOT_FOUND,
-            format!("notification {id} not found"),
-        );
-    };
-    let Some(resolved) = raw_id else {
+    let Some((_, channel)) = item.stored else {
         return json_err(
             StatusCode::CONFLICT,
             format!("notification {id} is defined in static config and cannot be mutated here"),
         );
     };
-    let req = match sonarr_notification_body_to_upsert(&body, Some(resolved)) {
+    let req = match sonarr_notification_body_to_upsert(&body, Some(&channel)) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -6302,17 +6034,11 @@ async fn notification_delete(
     {
         return resp;
     }
-    let items = match collect_sonarr_notifications_raw(&st).await {
-        Ok(v) => v,
+    let item = match find_sonarr_notification(&st, id).await {
+        Ok(item) => item,
         Err(resp) => return resp,
     };
-    let Some((_, raw_id, _)) = items.into_iter().find(|(cid, _, _)| *cid == id) else {
-        return json_err(
-            StatusCode::NOT_FOUND,
-            format!("notification {id} not found"),
-        );
-    };
-    let Some(resolved) = raw_id else {
+    let Some((resolved, _)) = item.stored else {
         return json_err(
             StatusCode::CONFLICT,
             format!("notification {id} is defined in static config and cannot be deleted here"),
@@ -6376,11 +6102,11 @@ async fn notification_test(
         return unauth_response();
     }
     if let Some(id) = body.get("id").and_then(Value::as_u64).filter(|&v| v > 0) {
-        let items = match collect_sonarr_notifications_raw(&st).await {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
-        if let Some((_, Some(raw_id), _)) = items.into_iter().find(|(cid, _, _)| *cid == id) {
+        let stored = find_sonarr_notification(&st, id)
+            .await
+            .ok()
+            .and_then(|item| item.stored);
+        if let Some((raw_id, _)) = stored {
             return match st.control.notification_test_channel(&raw_id).await {
                 Ok(mut v) => {
                     scrub_arr_field_secrets(&mut v);
@@ -6432,8 +6158,9 @@ async fn notification_testall(
         Err(resp) => return resp,
     };
     let mut results = Vec::with_capacity(items.len());
-    for (cid, raw_id, _) in items {
-        let test_res = if let Some(rid) = raw_id {
+    for item in items {
+        let cid = item.id;
+        let test_res = if let Some((rid, _)) = item.stored {
             st.control.notification_test_channel(&rid).await
         } else {
             Ok(json!({ "status": "configured" }))
@@ -6670,7 +6397,7 @@ fn indexer_row_to_sonarr(idx: usize, row: &Value) -> (u64, String, Value) {
     let cid = if raw_id.is_empty() {
         (idx as u64) + 1
     } else {
-        deterministic_sonarr_id(&raw_id, idx as u64 + 1)
+        monarr_scoring::compat_row_id(&raw_id)
     };
     let name = row
         .get("name")
@@ -6727,7 +6454,7 @@ fn indexer_row_to_sonarr(idx: usize, row: &Value) -> (u64, String, Value) {
     (cid, raw_id, dto)
 }
 
-async fn collect_sonarr_indexers(
+pub(crate) async fn collect_sonarr_indexers(
     st: &WebAppState,
 ) -> std::result::Result<Vec<(u64, String, Value)>, Response> {
     let raw = st
@@ -6775,14 +6502,14 @@ async fn indexer_get(
     if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    match collect_sonarr_indexers(&st).await {
-        Ok(items) => match items.into_iter().find(|(cid, _, _)| *cid == id) {
-            Some((_, _, mut dto)) => {
-                scrub_arr_field_secrets(&mut dto);
-                Json(dto).into_response()
-            }
-            None => json_err(StatusCode::NOT_FOUND, format!("indexer {id} not found")),
-        },
+    match collect_sonarr_indexers(&st)
+        .await
+        .and_then(|items| arr_compat::take_by_compat_id(items, id, "indexer", |i| Some(i.0)))
+    {
+        Ok((_, _, mut dto)) => {
+            scrub_arr_field_secrets(&mut dto);
+            Json(dto).into_response()
+        }
         Err(resp) => resp,
     }
 }
@@ -6979,7 +6706,11 @@ async fn import_list_schema(
             "implementationName": "Trakt List",
             "configContract": "TraktListSettings",
             "listType": "trakt",
-            "fields": [{ "name": "listname", "label": "List Name", "type": "textbox", "value": "" }]
+            "fields": [
+                { "name": "listname", "label": "List Name", "type": "textbox", "value": "" },
+                { "name": "username", "label": "Username", "type": "textbox", "value": "" },
+                { "name": "clientId", "label": "Client ID", "type": "password", "value": "" }
+            ]
         },
         {
             "implementation": "imdb_list",
@@ -7009,8 +6740,12 @@ async fn import_list_test(
         return unauth_response();
     }
     if let Some(id) = body.get("id").and_then(Value::as_u64).filter(|&v| v > 0) {
-        let Some(resolved) = resolve_sonarr_import_list_id(&st, id).await else {
-            return json_err(StatusCode::NOT_FOUND, format!("importlist {id} not found"));
+        let resolved = match arr_compat::import_list_rows(&st, DOMAIN)
+            .await
+            .and_then(|rows| arr_compat::find_row_id_by_compat_id(&rows, id, "importlist"))
+        {
+            Ok(rid) => rid,
+            Err(resp) => return resp,
         };
         return match st.control.sync_import_list(&resolved).await {
             Ok(rep) => Json(json!({ "isValid": true, "report": rep })).into_response(),
@@ -7063,12 +6798,8 @@ async fn import_list_testall(
         Err(e) => return monarr_err_response(&e),
     };
     let mut results = Vec::with_capacity(lists.len());
-    for (idx, l) in lists.iter().enumerate() {
-        let mapped = import_list_row_to_sonarr(idx, l);
-        let cid = mapped
-            .get("id")
-            .and_then(Value::as_u64)
-            .unwrap_or(idx as u64 + 1);
+    for l in &lists {
+        let cid = arr_compat::row_compat_id(l).unwrap_or(0);
         let raw_id = l.get("id").and_then(Value::as_str).unwrap_or_default();
         match st.control.sync_import_list(raw_id).await {
             Ok(_) => results.push(json!({
@@ -7107,12 +6838,16 @@ async fn import_lists_bulk_delete(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let rows = match arr_compat::import_list_rows(&st, DOMAIN).await {
+        Ok(rows) => rows,
+        Err(resp) => return resp,
+    };
     let mut resolved = Vec::with_capacity(ids.len());
     for cid in &ids {
-        let Some(rid) = resolve_sonarr_import_list_id(&st, *cid).await else {
-            return json_err(StatusCode::NOT_FOUND, format!("importlist {cid} not found"));
-        };
-        resolved.push((*cid, rid));
+        match arr_compat::find_row_id_by_compat_id(&rows, *cid, "importlist") {
+            Ok(rid) => resolved.push((*cid, rid)),
+            Err(resp) => return resp,
+        }
     }
     let mut deleted = Vec::with_capacity(resolved.len());
     for (cid, rid) in resolved {
@@ -7160,11 +6895,7 @@ async fn import_exclusions_paged(
                 .or_else(|| v.as_array())
                 .cloned()
                 .unwrap_or_default();
-            let mapped: Vec<Value> = arr
-                .iter()
-                .enumerate()
-                .map(|(idx, r)| exclusion_row_to_sonarr(idx, r))
-                .collect();
+            let mapped: Vec<Value> = arr.iter().map(exclusion_row_to_sonarr).collect();
             let wrapped = json!({
                 "page": page,
                 "pageSize": page_size,
@@ -7196,17 +6927,9 @@ async fn import_exclusions_get(
                 .or_else(|| v.as_array())
                 .cloned()
                 .unwrap_or_default();
-            let found = arr
-                .iter()
-                .enumerate()
-                .map(|(idx, r)| exclusion_row_to_sonarr(idx, r))
-                .find(|e| e.get("id").and_then(Value::as_u64) == Some(id));
-            match found {
-                Some(item) => Json(item).into_response(),
-                None => json_err(
-                    StatusCode::NOT_FOUND,
-                    format!("importlistexclusion {id} not found"),
-                ),
+            match arr_compat::find_row_by_compat_id(&arr, id, "importlistexclusion") {
+                Ok(row) => Json(exclusion_row_to_sonarr(row)).into_response(),
+                Err(resp) => resp,
             }
         }
         Err(e) => monarr_err_response(&e),
@@ -7232,19 +6955,15 @@ async fn import_exclusions_update(
             .unwrap_or_default(),
         Err(e) => return monarr_err_response(&e),
     };
-    let Some((raw_id, existing)) = rows.iter().enumerate().find_map(|(idx, r)| {
-        let raw = r.get("id").and_then(Value::as_str)?;
-        if deterministic_sonarr_id(raw, idx as u64 + 1) == id || raw == id.to_string() {
-            Some((raw.to_string(), r.clone()))
-        } else {
-            None
-        }
-    }) else {
-        return json_err(
-            StatusCode::NOT_FOUND,
-            format!("importlistexclusion {id} not found"),
-        );
+    let existing = match arr_compat::find_row_by_compat_id(&rows, id, "importlistexclusion") {
+        Ok(row) => row,
+        Err(resp) => return resp,
     };
+    let raw_id = existing
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let tvdb_id = body
         .get("tvdbId")
         .or_else(|| body.get("tvdb_id"))
@@ -7266,7 +6985,7 @@ async fn import_exclusions_update(
         "title": title,
     });
     match st.control.add_import_exclusion(req).await {
-        Ok(v) => Json(exclusion_row_to_sonarr(0, &v)).into_response(),
+        Ok(v) => Json(exclusion_row_to_sonarr(&v)).into_response(),
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -7621,7 +7340,8 @@ async fn build_system_tasks(st: &WebAppState) -> Vec<Value> {
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| now.to_rfc3339());
-            let next_exec = (now + chrono::Duration::minutes(interval as i64)).to_rfc3339();
+            let next_exec =
+                monarr_core::utc_secs_from(now, interval.saturating_mul(60)).to_rfc3339();
             json!({
                 "id": id,
                 "name": name,
@@ -9855,12 +9575,12 @@ async fn indexer_update(
     if id == 0 {
         return json_err(StatusCode::BAD_REQUEST, "invalid indexer id");
     }
-    let items = match collect_sonarr_indexers(&st).await {
-        Ok(v) => v,
+    let raw_id = match collect_sonarr_indexers(&st)
+        .await
+        .and_then(|items| arr_compat::take_by_compat_id(items, id, "indexer", |i| Some(i.0)))
+    {
+        Ok((_, raw_id, _)) => raw_id,
         Err(resp) => return resp,
-    };
-    let Some((_, raw_id, _)) = items.into_iter().find(|(cid, _, _)| *cid == id) else {
-        return json_err(StatusCode::NOT_FOUND, format!("indexer {id} not found"));
     };
     let req = match sonarr_indexer_body_to_native_req(&body, Some(raw_id.clone())) {
         Ok(r) => r,
@@ -9898,12 +9618,12 @@ async fn indexer_delete(
     if id == 0 {
         return json_err(StatusCode::BAD_REQUEST, "invalid indexer id");
     }
-    let items = match collect_sonarr_indexers(&st).await {
-        Ok(v) => v,
+    let raw_id = match collect_sonarr_indexers(&st)
+        .await
+        .and_then(|items| arr_compat::take_by_compat_id(items, id, "indexer", |i| Some(i.0)))
+    {
+        Ok((_, raw_id, _)) => raw_id,
         Err(resp) => return resp,
-    };
-    let Some((_, raw_id, _)) = items.into_iter().find(|(cid, _, _)| *cid == id) else {
-        return json_err(StatusCode::NOT_FOUND, format!("indexer {id} not found"));
     };
     match st.control.delete_native_indexer(&raw_id).await {
         Ok(v) => Json(v).into_response(),
@@ -9936,10 +9656,10 @@ async fn indexer_bulk_update(
     };
     let mut targets = Vec::with_capacity(ids.len());
     for cid in &ids {
-        let Some((_, raw_id, _)) = items.iter().find(|(id, _, _)| id == cid) else {
-            return json_err(StatusCode::NOT_FOUND, format!("indexer {cid} not found"));
-        };
-        targets.push((*cid, raw_id.clone()));
+        match arr_compat::take_by_compat_id(&items, *cid, "indexer", |i| Some(i.0)) {
+            Ok((_, raw_id, _)) => targets.push((*cid, raw_id.clone())),
+            Err(resp) => return resp,
+        }
     }
     let mut patch = serde_json::Map::new();
     if let Some(v) = body
@@ -9998,10 +9718,10 @@ async fn indexer_bulk_delete(
     };
     let mut targets = Vec::with_capacity(ids.len());
     for cid in &ids {
-        let Some((_, raw_id, _)) = items.iter().find(|(id, _, _)| id == cid) else {
-            return json_err(StatusCode::NOT_FOUND, format!("indexer {cid} not found"));
-        };
-        targets.push((*cid, raw_id.clone()));
+        match arr_compat::take_by_compat_id(&items, *cid, "indexer", |i| Some(i.0)) {
+            Ok((_, raw_id, _)) => targets.push((*cid, raw_id.clone())),
+            Err(resp) => return resp,
+        }
     }
     let mut deleted = Vec::with_capacity(targets.len());
     for (cid, raw_id) in targets {
@@ -10080,63 +9800,42 @@ async fn import_lists_bulk_update(
         None
     };
 
-    let lists = match st.control.list_import_lists(Some(MediaKind::Tv)).await {
-        Ok(v) => v
-            .get("items")
-            .and_then(Value::as_array)
-            .or_else(|| v.as_array())
-            .cloned()
-            .unwrap_or_default(),
-        Err(e) => return monarr_err_response(&e),
+    let (rows, labels) = match load_import_lists(&st).await {
+        Ok(loaded) => loaded,
+        Err(resp) => return resp,
     };
-    let mut targets = Vec::with_capacity(ids.len());
-    for cid in &ids {
-        let Some((idx, row)) = lists.iter().enumerate().find(|(idx, r)| {
-            r.get("id").and_then(Value::as_str).is_some_and(|raw| {
-                deterministic_sonarr_id(raw, *idx as u64 + 1) == *cid || raw == cid.to_string()
-            })
-        }) else {
-            return json_err(StatusCode::NOT_FOUND, format!("importlist {cid} not found"));
-        };
-        targets.push((idx, row.clone()));
-    }
-
-    let mut updated = Vec::with_capacity(targets.len());
-    for (idx, mut row) in targets {
-        let raw_id = row
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        if let Some(obj) = row.as_object_mut() {
-            if let Some(v) = body
-                .get("enable")
-                .or_else(|| body.get("enabled"))
-                .and_then(Value::as_bool)
-            {
-                obj.insert("enabled".to_string(), json!(v));
-            }
-            if let Some(v) = body
-                .get("enableAuto")
-                .or_else(|| body.get("enable_auto_add"))
-                .and_then(Value::as_bool)
-            {
-                obj.insert("enable_auto_add".to_string(), json!(v));
-            }
-            if let Some(v) = body
-                .get("searchForMissingEpisodes")
-                .or_else(|| body.get("search_on_add"))
-                .and_then(Value::as_bool)
-            {
-                obj.insert("search_on_add".to_string(), json!(v));
-            }
-            if let Some(ref root) = clean_root {
-                obj.insert("root_path".to_string(), json!(root));
-            }
+    let mut patch = json!({});
+    for key in [
+        "enable",
+        "enabled",
+        "enableAuto",
+        "enableAutomaticAdd",
+        "enable_auto_add",
+        "searchForMissingEpisodes",
+        "search_on_add",
+    ] {
+        if let Some(v) = body.get(key) {
+            patch[key] = v.clone();
         }
-        let req = sonarr_import_list_body_to_req(&row, Some(raw_id));
+    }
+    if let Some(root) = clean_root {
+        patch["rootFolderPath"] = json!(root);
+    }
+    let mut requests = Vec::with_capacity(ids.len());
+    for cid in &ids {
+        let row = match arr_compat::find_row_by_compat_id(&rows, *cid, "importlist") {
+            Ok(row) => row,
+            Err(resp) => return resp,
+        };
+        match arr_compat::import_list_request(&patch, Some(row), DOMAIN, &labels) {
+            Ok(req) => requests.push(req),
+            Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
+        }
+    }
+    let mut updated = Vec::with_capacity(requests.len());
+    for req in requests {
         match st.control.upsert_import_list(req).await {
-            Ok(v) => updated.push(import_list_row_to_sonarr(idx, &v)),
+            Ok(v) => updated.push(import_list_row_to_sonarr(&v, &labels)),
             Err(e) => return monarr_err_response(&e),
         }
     }
@@ -10452,19 +10151,10 @@ async fn config_mediamanagement_put_by_id(
     if let Err(resp) = check_runtime_mutations_locked(&st, &cache).await {
         return resp;
     }
-    let mut patch = serde_json::Map::new();
-    if let Some(hl) = body.get("copyUsingHardlinks").and_then(Value::as_bool) {
-        patch.insert(
-            "storage".to_string(),
-            json!({ "preserve_hardlinks_default": hl }),
-        );
-    }
-    if let Some(extra) = body.get("importExtraFiles").and_then(Value::as_bool) {
-        patch.insert(
-            "media".to_string(),
-            json!({ "artwork_sidecar_read": extra }),
-        );
-    }
+    let patch = match arr_compat::mediamanagement_patch(&st, &body).await {
+        Ok(patch) => patch,
+        Err(resp) => return resp,
+    };
     if !patch.is_empty() {
         if let Err(e) = st.control.patch_config(Value::Object(patch)).await {
             return monarr_err_response(&e);
