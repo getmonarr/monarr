@@ -853,6 +853,7 @@ fn ensure_no_pending_caption_job(
     }
     #[cfg(not(feature = "subtitles"))]
     let _ = (
+        tx,
         dry_run,
         module_id,
         catalog_item_id,

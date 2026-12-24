@@ -10,7 +10,7 @@
   <a href="https://github.com/getmonarr/monarr/actions/workflows/ci.yml"><img src="https://github.com/getmonarr/monarr/actions/workflows/ci.yml/badge.svg" alt="Workspace CI" /></a>
   <a href="https://github.com/getmonarr/monarr/actions/workflows/privacy-security-guard.yml"><img src="https://github.com/getmonarr/monarr/actions/workflows/privacy-security-guard.yml/badge.svg" alt="Privacy &amp; Security Guard" /></a>
   <a href="./LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-0ea5e9.svg" alt="License: MIT / Apache-2.0" /></a>
-  <a href="./Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.88%2B-dea584.svg" alt="Rust 1.88+" /></a>
+  <a href="./Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.99%2B-dea584.svg" alt="Rust 1.99+" /></a>
   <a href="./Cargo.toml"><img src="https://img.shields.io/badge/%23!%5Bforbid(unsafe__code)%5D-enforced-16a34a.svg" alt="#![forbid(unsafe_code)]" /></a>
 </p>
 
@@ -70,7 +70,7 @@ docker compose up -d --build
 
 ### Path B: Build Unified `monarr` from Source (`cargo`)
 
-Requires **Rust 1.88+** and, if rebuilding the WASM UI via [`scripts/build_ui_wasm.sh`](./scripts/build_ui_wasm.sh), `wasm32-unknown-unknown`, `wasm-bindgen-cli`, and `binaryen` (`wasm-opt`).
+Requires **Rust 1.99+** and, if rebuilding the WASM UI via [`scripts/build_ui_wasm.sh`](./scripts/build_ui_wasm.sh), `wasm32-unknown-unknown`, `wasm-bindgen-cli`, and `binaryen` (`wasm-opt`).
 
 ```bash
 # 1. Generate a documented, safe-by-default monarr.toml
