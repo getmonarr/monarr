@@ -125,6 +125,53 @@ impl StorageEngine {
         }
     }
 
+    /// Pin the one file behind a library name and its download name. Hold this
+    /// from before verification until the purge below has finished.
+    pub fn lock_released_pair(
+        library: &Path,
+        download: &Path,
+        expected: &FileIdentity,
+    ) -> Result<std::fs::File> {
+        #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
+        {
+            let (lib, dl) = Self::superseded_destinations(library, download, expected)?;
+            exclusive::lock_released([(library, &lib), (download, &dl)], expected)
+        }
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "android")))]
+        {
+            let _ = (library, download, expected);
+            Err(hold("descriptor-based purge unsupported"))
+        }
+    }
+
+    /// Permanently remove both names of a file whose torrent has left every
+    /// client. Works in place, for filesystems without exclusive rename. The
+    /// download name goes first, so an interruption leaves an ordinary,
+    /// single-link library file that a new review can pick up.
+    pub fn purge_released_pair(
+        library: &Path,
+        download: &Path,
+        expected: &FileIdentity,
+        lock: &std::fs::File,
+        final_check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
+        {
+            let (lib, dl) = Self::superseded_destinations(library, download, expected)?;
+            exclusive::purge_released(
+                [(library, &lib), (download, &dl)],
+                expected,
+                lock,
+                final_check,
+            )
+        }
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "android")))]
+        {
+            let _ = (library, download, expected, lock, final_check);
+            Err(hold("descriptor-based purge unsupported"))
+        }
+    }
+
     /// Permanently remove a previously staged original. The caller must
     /// authorize and journal this separately from staging. A pair is ordered
     /// library, download. An error can mean a partial purge, never retry it.
@@ -374,6 +421,61 @@ mod exclusive {
         Ok(())
     }
 
+    pub(super) fn lock_released(
+        paths: [(&Path, &Path); 2],
+        expected: &FileIdentity,
+    ) -> Result<std::fs::File> {
+        let pair = [Side::open(paths[0])?, Side::open(paths[1])?];
+        if inspect(&pair, expected)? != [Original, Original] {
+            return Err(hold("released file already moved"));
+        }
+        Ok(pair[0].lock(Original, expected)?.into())
+    }
+
+    pub(super) fn purge_released(
+        paths: [(&Path, &Path); 2],
+        expected: &FileIdentity,
+        lock: &std::fs::File,
+        final_check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let pair = [Side::open(paths[0])?, Side::open(paths[1])?];
+        let pinned = |now: &FileIdentity| -> Result<()> {
+            if StorageEngine::identity_from_stat(&fstat(lock).map_err(IoError::from)?) != *now {
+                return Err(hold("released file changed or gained another link"));
+            }
+            Ok(())
+        };
+        let check = || -> Result<()> {
+            pinned(expected)?;
+            if inspect(&pair, expected)? != [Original, Original] {
+                return Err(hold("released file already moved"));
+            }
+            Ok(())
+        };
+        flock(lock, FlockOperation::NonBlockingLockExclusive)
+            .map_err(|_| hold("released file busy"))?;
+        check()?;
+        final_check()?;
+        check()?;
+        let mut current = expected.clone();
+        for side in pair.iter().rev() {
+            if !present(&side.from, side.source, &current)? {
+                return Err(hold("released name vanished before purge"));
+            }
+            unlinkat(&side.from, side.source, AtFlags::empty()).map_err(IoError::from)?;
+            fsync(&side.from).map_err(IoError::from)?;
+            current.nlink -= 1;
+            pinned(&current)?;
+            let mut dirs = Vec::with_capacity(4);
+            for (index, other) in pair.iter().enumerate() {
+                if other.names(&current, &mut dirs)? != ((index as u64) < current.nlink, false) {
+                    return Err(hold("released name reused during purge"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     // After removing the download, only the library's staged name may remain.
     // Check even the emptied side for directory swaps or reappearing names.
     fn check_purge(sides: &[Side<'_>], expected: &FileIdentity) -> Result<()> {
@@ -542,6 +644,43 @@ mod tests {
         assert!(!old.exists() && !recovery.exists());
         assert_eq!(std::os::unix::fs::MetadataExt::nlink(&lock.metadata()?), 0);
         assert!(purge().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn released_purge_needs_exactly_the_two_known_names() -> Result<()> {
+        let (_dir, lib, dl, expected) = fixture()?;
+        let other = lib.with_file_name("other.mkv");
+        fs::write(&other, b"video")?;
+        let lock = StorageEngine::lock_released_pair(&lib, &dl, &expected)?;
+        let purge = |id: &FileIdentity, lock: &fs::File| {
+            StorageEngine::purge_released_pair(&lib, &dl, id, lock, || Ok(()))
+        };
+        assert!(
+            StorageEngine::purge_released_pair(&lib, &dl, &expected, &lock, || Err(hold(
+                "revoked"
+            )))
+            .is_err()
+        );
+        assert!(purge(&expected, &fs::File::open(&other)?).is_err());
+        // A third name belongs to something this review never saw.
+        let third = dl.with_file_name("third.mkv");
+        fs::hard_link(&dl, &third)?;
+        assert!(purge(&expected, &lock).is_err());
+        assert!(purge(&StorageEngine::inspect_file(&lib)?, &lock).is_err());
+        assert!(StorageEngine::lock_released_pair(&lib, &dl, &expected).is_err());
+        fs::remove_file(&third)?;
+        // The download name now leads to a different file.
+        fs::rename(&dl, &third)?;
+        fs::write(&dl, b"video")?;
+        assert!(purge(&expected, &lock).is_err());
+        assert!(lib.exists() && dl.exists() && third.exists());
+        fs::remove_file(&dl)?;
+        fs::rename(&third, &dl)?;
+        purge(&expected, &lock)?;
+        assert!(!lib.exists() && !dl.exists());
+        assert_eq!(fs::read(&other)?, b"video");
+        assert!(purge(&expected, &lock).is_err());
         Ok(())
     }
 

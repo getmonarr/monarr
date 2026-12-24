@@ -8,7 +8,7 @@ Participation in this repository is governed by the [Code of Conduct](CODE_OF_CO
 
 ## Development Toolchain
 
-- **Rust Toolchain:** Minimum Supported Rust Version is **Rust 1.88** (`rust-version = "1.88"` in [Cargo.toml](Cargo.toml)) with `rustfmt` and `clippy` components.
+- **Rust Toolchain:** Minimum Supported Rust Version is **Rust 1.99** (`rust-version = "1.99"` in [Cargo.toml](Cargo.toml)) with `rustfmt` and `clippy` components.
 - **Web UI WASM Toolchain (only when modifying `crates/monarr-ui` or UI assets):**
   - `rustup target add wasm32-unknown-unknown`
   - `wasm-bindgen-cli` matching [crates/monarr-ui/Cargo.toml](crates/monarr-ui/Cargo.toml) (`wasm-bindgen = "=0.2.130"`)

@@ -180,6 +180,24 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   const consoleDialog = page.getByRole('dialog', { name: 'qBittorrent console' });
   await consoleDialog.getByText('tun0', { exact: true }).first().waitFor();
   await consoleDialog.getByText('This snapshot cannot verify routing or a VPN kill switch.').waitFor();
+  // Reaching qBittorrent says nothing about its VPN, so the heading keeps them apart.
+  const consoleHeading = consoleDialog.locator('.qbit-heading');
+  const opened = page.viewportSize();
+  for (const size of [opened, { width: 390, height: 844 }]) {
+    await page.setViewportSize(size);
+    for (const [health, says] of [['interface_missing', 'VPN interface missing'], ['bound_disconnected', 'VPN disconnected'],
+      ['bound_connected', 'VPN connected'], ['unbound', null]]) {
+      await showClients([client('c', health, 'tun0')]);
+      await consoleHeading.filter({ hasText: says ?? 'Responding' }).waitFor();
+      const words = await consoleHeading.innerText();
+      assert.match(words, /Responding · Synced/);
+      assert.equal(/VPN/.test(words), says !== null, words);
+      assert.ok(!/\bConnected\b/.test(words), words);
+      if (says) assert.ok(words.indexOf(says) < words.indexOf('Responding'), words);
+      assert.ok(await consoleHeading.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    }
+  }
+  await page.setViewportSize(opened);
   assert.deepEqual(errors, []);
   clients = demo;
   console.log('PASS lost VPN interfaces lead Home and open the matching client');

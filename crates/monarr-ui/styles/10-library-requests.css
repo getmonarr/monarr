@@ -91,6 +91,7 @@ dialog.duplicate-review {
 .dup-path { flex-basis: 100%; min-width: 0; color: var(--ink-2); font-size: var(--text-sm); white-space: pre-wrap; }
 @media (max-width: 900px), (pointer: coarse) {
   .duplicate-review .btn, .library-quality .duplicate-open { min-height: 44px; min-width: 44px; }
+  .cleanup-details summary { min-height: 44px; line-height: 1.5; padding-block: 10px; }
 }
 @media (max-width: 620px) {
   .duplicate-review :is(.modal-head,.modal-body,.modal-foot) { padding: 10px 12px; }
@@ -140,6 +141,16 @@ dialog.duplicate-review {
 .storage-line > div { gap: 4px; align-content: start; grid-template-columns: minmax(0,1fr); }
 .storage-line { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
 .storage-line .badge { justify-self: start; white-space: normal; }
+.cleanup-panel h3 { font-size: var(--text-lg); }
+.cleanup-panel .dup-pick { flex-wrap: nowrap; }
+.cleanup-panel .dup-pick input { flex-shrink: 0; }
+.cleanup-panel .btn.danger:disabled { border-color: var(--border); color: var(--ink-3); }
+.cleanup-job { display: block; margin-bottom: 14px; }
+.cleanup-bar > .flex { gap: 8px 12px; align-items: center; }
+.cleanup-reasons { display: grid; gap: 6px; font-size: var(--text-sm); color: var(--ink-2); }
+.cleanup-reasons > div { display: grid; grid-template-columns: 5.5rem minmax(0, 1fr); gap: 10px; }
+.cleanup-details summary { cursor: pointer; color: var(--accent-fg); font-size: var(--text-sm); }
+.cleanup-details .field-hint { padding-block: 3px; }
 @media (max-width: 1200px) {
   .storage-rule { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }

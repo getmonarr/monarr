@@ -69,7 +69,7 @@ impl CatalogQuality {
         self.copies.set(String::new());
     }
 
-    pub fn notice(self) -> AnyView {
+    pub fn notice(self, app: AppState) -> AnyView {
         dyn_v(move || {
             if self.failed.get() {
                 div_t(
@@ -77,7 +77,12 @@ impl CatalogQuality {
                     "Resolution and duplicate details are unavailable. Refresh to retry.".into(),
                 )
             } else if self.copies.get() == "duplicates" {
-                div_t("field-hint", "Review duplicates on a title to compare copies of the same episode or movie. File counts include the copy you keep.".into())
+                matched(app, "Review duplicates on a title to compare copies of the same episode or movie. File counts include the copy you keep.")
+            } else if self.copies.get() == "savings" {
+                matched(
+                    app,
+                    "Showing titles where a larger file has a copy at your target resolution.",
+                )
             } else if self.copies.get() == "recovery" {
                 div_t(
                     "field-hint",
@@ -137,6 +142,19 @@ impl CatalogQuality {
         ]
         .into_any()
     }
+}
+
+// One title at a time is slow for a whole library, so point at the list.
+fn matched(app: AppState, hint: &'static str) -> AnyView {
+    el(
+        "flex wrap",
+        vec![
+            span_t("field-hint", hint.into()),
+            btn("btn sm", "Find and delete replaced files", move || {
+                app.navigate(Route::Library(LibraryTab::Storage))
+            }),
+        ],
+    )
 }
 
 fn is_video(item: &Value) -> bool {

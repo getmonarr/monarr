@@ -1211,7 +1211,7 @@ pub(super) async fn detach_with_final_check(
     require_pending: bool,
     active_reader_check: Option<ActiveReaderCheck>,
     evidence: Option<SafetyEvidenceFacts>,
-    withdrawal: Option<Arc<super::withdrawal::Guard>>,
+    withdrawal: Option<Arc<super::withdrawal::DetachGuard>>,
 ) -> Result<(usize, Option<monarr_core::TransferAttemptRef>)> {
     if active_reader_check.as_ref().is_some_and(|f| f(t)) {
         return Err(MonarrError::Policy(

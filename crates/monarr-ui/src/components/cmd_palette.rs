@@ -289,7 +289,7 @@ pub fn cmd_palette() -> AnyView {
                 ),
                 (
                     "Library · Storage & seeding",
-                    "720p, duplicates, cleanup, tracker rules, ratio, rare seeds and bonuses",
+                    "Delete 1080p files with a verified 720p copy, duplicates, cleanup, tracker rules, ratio, rare seeds and bonuses",
                     Route::Library(LibraryTab::Storage),
                 ),
                 (

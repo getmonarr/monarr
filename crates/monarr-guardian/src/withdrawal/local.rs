@@ -14,7 +14,10 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 mod recovery;
+mod reviewed;
 use recovery::{journal_key, Recovery};
+pub(super) use reviewed::PackGuard;
+pub use reviewed::ReviewedOriginal;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub(super) struct LocalPair {
@@ -291,6 +294,11 @@ impl LocalPair {
     }
 
     fn inspect_at(&self, source: &Path) -> Option<[FileIdentity; 2]> {
+        self.inspect_links(source)
+            .filter(|[original, _]| original.nlink == 1)
+    }
+
+    fn inspect_links(&self, source: &Path) -> Option<[FileIdentity; 2]> {
         let roots = std::slice::from_ref(&self.root);
         if self.root.parent().is_none() || !self.root.is_absolute() {
             return None;
@@ -310,7 +318,6 @@ impl LocalPair {
         let original = StorageEngine::catalog_source_identity(source, roots).ok()?;
         let new = StorageEngine::catalog_source_identity(&self.kept, roots).ok()?;
         (no_sidecars(&self.original)?
-            && original.nlink == 1
             && original.ino != 0
             && new.ino != 0
             && (original.dev, original.ino) != (new.dev, new.ino))

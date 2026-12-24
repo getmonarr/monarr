@@ -448,6 +448,11 @@ fn build_router_with_telemetry_live_config_and_livetv(
             post(handlers_media::api_library_duplicates),
         )
         .route(
+            "/api/v1/library/cleanup",
+            get(handlers_media::api_library_cleanup)
+                .post(handlers_media::api_library_cleanup_action),
+        )
+        .route(
             "/api/v1/library/storage",
             get(handlers_media::api_library_storage)
                 .post(handlers_media::api_library_storage_review),

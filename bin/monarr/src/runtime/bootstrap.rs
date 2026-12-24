@@ -47,14 +47,17 @@ fn contains_retired_usenet_tracker_route(val: &Value) -> bool {
     })
 }
 
-#[cfg(all(
-    feature = "racer",
-    any(
-        feature = "bt-external",
-        feature = "usenet",
-        feature = "crossseed",
-        feature = "guardian",
-        feature = "media-library"
+#[cfg(any(
+    test,
+    all(
+        feature = "racer",
+        any(
+            feature = "bt-external",
+            feature = "usenet",
+            feature = "crossseed",
+            feature = "guardian",
+            feature = "media-library"
+        )
     )
 ))]
 fn canonical_tracker_domain(tracker_key: &str) -> String {
@@ -1707,6 +1710,8 @@ impl MonarrRuntime {
             config_patch_lock: tokio::sync::Mutex::new(()),
             artwork_enrichment_cache,
             poster_sheet_build: tokio::sync::Mutex::new(()),
+            #[cfg(all(feature = "media-library", feature = "guardian"))]
+            library_cleanup: Default::default(),
             globe_inputs_cache,
             #[cfg(feature = "media-subtitles")]
             wanted_subtitles_cache,

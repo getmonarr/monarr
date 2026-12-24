@@ -718,7 +718,8 @@ mod tests {
             zip::write::SimpleFileOptions::default().large_file(true),
         )?;
         zip.write_all(b"sample")?;
-        zip.set_zip64_comment(Some(""));
+        // An empty extra sector still makes the writer add the ZIP64 end records.
+        zip.set_raw_zip64_extensible_data_sector(Box::default());
         let mut bytes = zip.finish()?.into_inner();
         let footer = bytes.len() - 98;
         let central = u64::from_le_bytes(bytes[footer + 48..footer + 56].try_into()?) as usize;

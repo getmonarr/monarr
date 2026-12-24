@@ -319,3 +319,43 @@ fn archive_zip_aes_keeps_inner_stream_bounds_and_checksums() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn archive_zip_refuses_a_damaged_or_different_unicode_copy() -> Result<()> {
+    let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    zip.start_file("a.mkv", zip::write::SimpleFileOptions::default())?;
+    zip.write_all(b"sample")?;
+    let plain = zip.finish()?.into_inner();
+    let end = plain.len() - 22;
+    let central = u32::from_le_bytes(plain[end + 16..end + 20].try_into()?) as usize;
+    let with = |tag: u8, original: &[u8], text: &[u8]| -> Result<Vec<u8>> {
+        let mut extra = vec![0x75, tag, 5 + u8::try_from(text.len())?, 0, 1];
+        extra.extend(crc32fast::hash(original).to_le_bytes());
+        extra.extend(text);
+        let mut bytes = plain.clone();
+        bytes[central + 30] = u8::try_from(extra.len())?;
+        let size = u32::try_from(end - central + extra.len())?;
+        bytes[end + 12..end + 16].copy_from_slice(&size.to_le_bytes());
+        bytes.splice(central + 46 + 5..central + 46 + 5, extra);
+        Ok(bytes)
+    };
+    let mut expected = Vec::new();
+    call(&plain, Mode::Plain, &mut expected)?;
+    for (tag, original, text) in [
+        (0x70, b"a.mkv".as_slice(), b"a.mkv".as_slice()),
+        (0x63, b"", "caf\u{e9}".as_bytes()),
+    ] {
+        let mut out = Vec::new();
+        call(&with(tag, original, text)?, Mode::Plain, &mut out)?;
+        assert_eq!(out, expected);
+        for bad in [
+            with(tag, b"other", text)?,
+            with(tag, original, b"\xff\xfe")?,
+        ] {
+            assert!(call(&bad, Mode::Plain, &mut Vec::new()).is_err());
+        }
+    }
+    let renamed = with(0x70, b"a.mkv", b"b.mkv")?;
+    assert!(call(&renamed, Mode::Plain, &mut Vec::new()).is_err());
+    Ok(())
+}

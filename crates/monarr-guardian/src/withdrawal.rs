@@ -22,6 +22,7 @@ pub(super) mod episode;
 mod local;
 mod preference;
 
+pub use local::ReviewedOriginal;
 pub use monarr_core::STORAGE_POLICY_KEY;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -156,6 +157,29 @@ async fn recheck_writer(
         return Err(held());
     }
     Ok(())
+}
+
+/// The last word before a client is told to drop a torrent.
+pub(super) enum DetachGuard {
+    Single(Box<Guard>),
+    Pack(Box<local::PackGuard>),
+}
+
+impl DetachGuard {
+    pub(super) fn storage_checked(&self) -> bool {
+        match self {
+            Self::Single(guard) => guard.storage_checked(),
+            // Reads the seed again under the saved storage policy.
+            Self::Pack(_) => true,
+        }
+    }
+
+    pub(super) async fn before_detach(&self, current: &TransferInfo) -> Result<()> {
+        match self {
+            Self::Single(guard) => guard.before_detach(current).await,
+            Self::Pack(guard) => guard.before_detach(current).await,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -302,7 +326,7 @@ impl Guard {
             false,
             e.active_reader_check(),
             Some(self.decision.facts.clone()),
-            Some(Arc::new(self.clone())),
+            Some(Arc::new(DetachGuard::Single(Box::new(self.clone())))),
         ))
         .await?;
         let owner = owner.ok_or_else(held)?;
@@ -484,21 +508,37 @@ impl GuardianEngine {
         hash: &str,
         policy: &StoragePolicy,
     ) -> Result<TransferInfo> {
+        let info = self
+            .inspect_cleared_seed(client, hash, policy, policy.permanent_delete)
+            .await?;
+        // Standalone cleanup preserves active seeds even when the separately
+        // reviewed resolution policy would otherwise permit retirement.
+        if (policy.cleanup_replaced && info.state == monarr_core::TransferState::Seeding)
+            || !matches!(info.files.as_slice(), [file] if client.translate_remote_to_local(&file.path)? == file.path)
+        {
+            return Err(held());
+        }
+        Ok(info)
+    }
+
+    /// Tracker clearance alone, for any number of files. The caller decides
+    /// which payloads and which kind of approval it accepts.
+    async fn inspect_cleared_seed(
+        &self,
+        client: &QbittorrentBackend,
+        hash: &str,
+        policy: &StoragePolicy,
+        permanent: bool,
+    ) -> Result<TransferInfo> {
         let d = client.inspect_transfer(hash).await?;
         self.set_rule_set(self.store().load_rule_set().await?);
         let statuses = self.storage_seed_status(&d, policy);
-        // Standalone cleanup preserves active seeds even when the separately
-        // reviewed resolution policy would otherwise permit retirement.
-        if (policy.cleanup_replaced && d.info.state == monarr_core::TransferState::Seeding)
-            || d.info.info_hash != hash
+        if d.info.info_hash != hash
             || d.info.instance_id != client.instance_id()
             || d.verified_seed_routes().is_none()
             || d.info.tracker_domain.as_deref().is_none_or(str::is_empty)
             || statuses.is_empty()
-            || statuses
-                .iter()
-                .any(|s| s.storage_hold(policy.permanent_delete).is_some())
-            || !matches!(d.info.files.as_slice(), [file] if client.translate_remote_to_local(&file.path)? == file.path)
+            || statuses.iter().any(|s| s.storage_hold(permanent).is_some())
         {
             return Err(held());
         }
@@ -509,12 +549,16 @@ impl GuardianEngine {
         let [file] = t.files.as_slice() else {
             return Err(held());
         };
+        StorageEngine::catalog_source_identity(&file.path, &self.download_roots)?;
+        self.seed_decision(t, policy)
+    }
+
+    fn seed_decision(&self, t: &TransferInfo, policy: &StoragePolicy) -> Result<SafetyDecision> {
         if !self.storage_recycling_allowed(policy)
             || self.active_reader_check().is_none_or(|check| check(t))
         {
             return Err(held());
         }
-        StorageEngine::catalog_source_identity(&file.path, &self.download_roots)?;
         let now = Utc::now();
         let mut cfg = self.config();
         let mut rules = self.rule_set();
@@ -709,6 +753,13 @@ impl GuardianEngine {
                 format!("recycled_for_{}p", resolution.px()),
                 format!(
                     "Verified {}p copy retained. Original moved to recovery.",
+                    resolution.px()
+                ),
+            ),
+            ("released", Some(resolution)) => (
+                format!("released_for_{}p", resolution.px()),
+                format!(
+                    "Reviewed removal of files with a verified {}p copy. Seeding stopped after its goals were met.",
                     resolution.px()
                 ),
             ),

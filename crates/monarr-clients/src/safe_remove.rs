@@ -1089,6 +1089,29 @@ impl TransferRouter {
         current: &Path,
         original: &Path,
     ) -> Result<()> {
+        self.verify_absent_transfer(hash, expected, (current, original), 1)
+            .await
+    }
+
+    /// A reviewed detach leaves the library and download names in place. The
+    /// caller owns the proof that these two are the only names of the file.
+    pub async fn verify_released_payload(
+        &self,
+        hash: &str,
+        expected: &FileIdentity,
+        library: &Path,
+    ) -> Result<()> {
+        self.verify_absent_transfer(hash, expected, (library, library), 2)
+            .await
+    }
+
+    async fn verify_absent_transfer(
+        &self,
+        hash: &str,
+        expected: &FileIdentity,
+        (current, original): (&Path, &Path),
+        links: u64,
+    ) -> Result<()> {
         use monarr_core::TransferBackendKind::Usenet;
         let held = || MonarrError::Policy("Archived transfer absence is unverified".into());
         let valid_v1 = |s: &str| {
@@ -1098,7 +1121,7 @@ impl TransferRouter {
         };
         let clients = self.active_backends().await;
         if !valid_v1(hash)
-            || expected.nlink != 1
+            || expected.nlink != links
             || !clients.iter().any(|c| c.kind() != Usenet)
             || clients.len() != self.backends.read().await.len()
         {

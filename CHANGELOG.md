@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- **ZIP files:** Updated the ZIP library from version 2 to 9, which fixes crashes on damaged archives. Monarr still refuses an archive whose second copy of a name or comment is damaged.
+- **Rust 1.99:** Building Monarr from source now needs Rust 1.99 or newer, up from 1.88. The interface that loads first is about 36 KB smaller as a result.
 - **New look for every main screen:** Posters now show the state of things. Full colour is here, grey is on its way and orange needs you. Home, Activity, Library, Calendar, Discover and Seeding protection each open with one sentence that sums them up. Activity can be arranged by stage, by the space removing a transfer would free, or as the full list. The Library has a distance slider, from every title at once to large posters. Its earlier cards are under Details. Seeding rules are set by moving a line across a chart of what each rule holds, and a rule that protects less asks for confirmation.
 - **Extracted `monarr-bt` into standalone repository (`getmonarr/monarr-bt`):** Removed embedded `monarr-bt`, `monarr-qbit-compat`, `monarr-capmail`, `bt-native`/`bt-public-bench` features, and native-BT UI/MCP surfaces from `monarr` while keeping `monarr-metainfo`, `monarr-maker`, historical SQLite migration `0028`, and graceful config/DB deserialization compatibility for legacy `native_bt` entries.
 - **Deep qBittorrent 4.x & 5.x fleet integration:** Upgraded `monarr-clients`, `bin/monarr`, `monarr-web`, `monarr-mcp`, and `monarr-ui` with a single-source-of-truth `sync/maindata` + `sync/torrentPeers` incremental `rid` engine, automatic 4.x/5.x WebAPI capability negotiation (`stop`/`start` vs `pause`/`resume`), multi-instance fleet control, native batch `h1|h2` mutations, categories/tags/pieces/rename/queue/webseeds/logs, VPN kill-switch monitoring, strict safe-allowlist preferences control, `RemotePathMapping` hardlink/`EXDEV` verification, and unified `SafeHardlink` unshared-file cleanup.
@@ -23,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **VPN state in the qBittorrent console:** The heading said "Connected" whenever Monarr could reach qBittorrent, even with its VPN down. It now gives the VPN's state first and the client's separately.
 - **qBittorrent without a VPN:** Leaving the network interface open is no longer shown as a warning, since you may not use a VPN or one may already cover the whole host. The client's Overview now sets, changes or clears the VPN interface. Clearing it also clears the VPN's address, which would otherwise keep qBittorrent on it. A chosen interface that disconnects or disappears still raises an alert.
 - **Safari:** Closing a window returns you to the button that opened it, and right-clicking a transfer column heading keeps the column chooser open, as in other browsers.
 - **Live TV guide:** Programmes stand at their time. The page's security policy blocked their position.
@@ -60,6 +63,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Delete replaced files:** Library → Storage & seeding now opens with every larger file that has a verified copy at your target resolution. Search and sort the list, select files, review the exact result and delete them in one run. Season packs can be cleared once their seeding goals are met. Files that must stay show the reason. See [Delete replaced files across the library](./docs/DUPLICATE_REVIEW.md#delete-replaced-files-across-the-library).
 - Flagship repository documentation (`README.md`, `CHANGELOG.md`) and minimalist vector brand mark ([`docs/assets/monarr-icon.svg`](./docs/assets/monarr-icon.svg)).
 - Dual MIT / Apache-2.0 license texts ([`LICENSE-MIT`](./LICENSE-MIT), [`LICENSE-APACHE`](./LICENSE-APACHE)), vulnerability disclosure policy ([`SECURITY.md`](./SECURITY.md)), contributor guide ([`CONTRIBUTING.md`](./CONTRIBUTING.md)), code of conduct ([`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md)), and GitHub issue/PR templates.
 - Workspace CI workflow, Dependabot configuration, Cargo workspace metadata, and `getmonarr/monarr` deployment URL alignment.

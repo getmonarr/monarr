@@ -9,6 +9,8 @@ use std::path::Path;
 #[cfg(feature = "guardian")]
 mod automation;
 #[cfg(feature = "guardian")]
+pub(super) mod cleanup;
+#[cfg(feature = "guardian")]
 mod duplicates;
 
 #[derive(Debug)]

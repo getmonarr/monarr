@@ -286,6 +286,40 @@ pub(crate) async fn api_library_duplicates(
     }
 }
 
+pub(crate) async fn api_library_cleanup(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let principal = crate::handlers_transfers::derive_web_principal(&st.cfg, &headers);
+    json_control_result(st.control.library_cleanup(&principal, None).await)
+}
+
+pub(crate) async fn api_library_cleanup_action(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    Json(request): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let principal = crate::handlers_transfers::derive_web_principal(&st.cfg, &headers);
+    let review = request["action"] == "review";
+    let result = st.control.library_cleanup(&principal, Some(request)).await;
+    if !review {
+        // The job removes files between requests. A status check follows each
+        // stretch of work, so lists elsewhere catch up as it goes.
+        cache.invalidate_library_and_wanted().await;
+    }
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => crate::handlers_transfers::review_conflict_or_err(&e),
+    }
+}
+
 pub(crate) async fn api_library_storage(
     State(st): State<WebAppState>,
     headers: HeaderMap,

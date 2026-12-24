@@ -25,6 +25,7 @@ impl GuardianEngine {
                         "SELECT value_json, 'deleted' FROM kv_settings
                          WHERE key GLOB 'guardian.withdrawal.v1.?*'
                             OR key GLOB 'library.storage.recycle.v1.?*'
+                            OR key GLOB 'library.storage.reviewed.v1.?*'
                             OR (key GLOB 'library.storage.archive.v1.?*'
                                 AND key NOT GLOB 'library.storage.archive.v1.*.prior.*')
                          UNION ALL
@@ -115,10 +116,12 @@ async fn replacement_totals_count_committed_revisions_once() -> Result<()> {
     let archive = annotate(legacy("deleted", "b", 2));
     let local = legacy("deleted", "c", 4);
     let obsolete = annotate(legacy("reclaimed", "d", 8));
+    let reviewed = annotate(legacy("deleted", "e", 64));
     db.set_kv_batch(&[
         ("guardian.withdrawal.v1.pair.1", &hardlinks),
         ("library.storage.archive.v1.pack", &archive),
         ("library.storage.recycle.v1.local", &local),
+        ("library.storage.reviewed.v1.e", &reviewed),
         ("library.storage.obsolete.v1.old", &obsolete),
         ("library.storage.obsolete.v1.copy", &obsolete),
     ])
@@ -126,6 +129,7 @@ async fn replacement_totals_count_committed_revisions_once() -> Result<()> {
     for (key, state) in [
         ("library.storage.archive.v1.pack.prior.attempt", "deleted"),
         ("library.storage.archive.v1.pending", "pending"),
+        ("library.storage.reviewed.v1.pending", "pending"),
         ("library.storage.obsolete.v1.staged", "deleted"),
         ("library.storage.recycle.v1.bin", "recycled"),
         ("library.storage.recycle.v1.staged", "delete_pending"),
@@ -140,13 +144,13 @@ async fn replacement_totals_count_committed_revisions_once() -> Result<()> {
     db.set_kv(status, &report).await?;
     assert_eq!(
         guardian.replacement_removal_totals().await?,
-        expected(4, 15)
+        expected(5, 79)
     );
     db.set_kv("guardian.withdrawal.v1.pair.2", &legacy("deleted", "a", 16))
         .await?;
     assert_eq!(
         guardian.replacement_removal_totals().await?,
-        expected(5, 31)
+        expected(6, 95)
     );
     let review = guardian.archive_cleanup_report().await?.unwrap();
     assert_eq!(review["logical_removed_bytes"], 2);

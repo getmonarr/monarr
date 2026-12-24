@@ -1,0 +1,625 @@
+//! Originals a person chose to delete because a verified copy replaced them.
+//! Automation cannot retire these: they came from an earlier manager, and most
+//! are one file of a larger torrent. The review only lifts the rule against
+//! stopping an active seed. Tracker, seeder, reader and file checks all stay.
+use super::*;
+use crate::tagging;
+use monarr_clients::QbittorrentBackend;
+use monarr_core::{SafetyDecision, ScheduledWriteGate, TransferFilePriority, TransferInfo};
+use monarr_db::rusqlite::{Connection, TransactionBehavior};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+const DELETED: &str = "library.storage.reviewed.v1.";
+const RELEASED: &str = "library.storage.released.v1.";
+
+/// Evidence for the review screen. It authorizes nothing by itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReviewedOriginal {
+    pub fingerprint: String,
+    /// The library name shares its data with a download.
+    pub linked: bool,
+    /// That download's torrent was already removed by an earlier review.
+    pub released: bool,
+}
+
+/// Where the second name of a library file is, once no client can say so.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Released {
+    info_hash: String,
+    library: PathBuf,
+    download: PathBuf,
+    identity: FileIdentity,
+}
+
+struct Verified {
+    pair: LocalPair,
+    files: [FileIdentity; 2],
+    released: Option<Released>,
+}
+
+type Held = &'static str;
+type Rows = Result<Vec<std::result::Result<(LocalPair, Option<Released>), Held>>>;
+
+const CHUNK: usize = 16;
+
+// Shown to a person in the result of a run, unlike automation's own holds.
+fn held() -> MonarrError {
+    MonarrError::Policy("A last check of the files, torrent or playback did not pass.".into())
+}
+
+fn db_error(e: monarr_db::rusqlite::Error) -> MonarrError {
+    MonarrError::Database(e.to_string())
+}
+
+// The pair query is one strict yes or no. Name the causes a person can act on.
+fn hold_reason(c: &Connection, old: &str) -> Result<Held> {
+    let [subtitles, unhashed, recovery, busy]: [bool; 4] = c
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM subtitle_tracks WHERE media_file_id=?1),
+              NOT EXISTS(SELECT 1 FROM media_file_revisions WHERE media_file_id=?1),
+              EXISTS(SELECT 1 FROM kv_settings WHERE key='library.duplicates.v1.'||?1),
+              EXISTS(SELECT 1 FROM media_files f JOIN postprocess_jobs j ON j.catalog_item_id=f.catalog_item_id
+                WHERE f.id=?1 AND j.status IN ('queued','pending','running','retry_wait'))",
+        )
+        .and_then(|mut q| q.query_row([old], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?])))
+        .map_err(db_error)?;
+    Ok(if subtitles {
+        "Has its own subtitle files. Deleting it would orphan them."
+    } else if unhashed {
+        "No recorded checksum for this file yet."
+    } else if recovery {
+        "Already handled in the title's duplicate review."
+    } else if busy {
+        "Work is still queued for this title."
+    } else {
+        "Monarr can’t confirm its import record, episode match or languages."
+    })
+}
+
+impl LocalPair {
+    fn verified(self, released: Option<Released>) -> std::result::Result<Verified, Held> {
+        let Some(files) = self.inspect_links(&self.original) else {
+            return Err(if no_sidecars(&self.original) == Some(false) {
+                "Other files share its name, such as subtitles."
+            } else {
+                "One of the two files is missing or out of place."
+            });
+        };
+        if self.mapping != files.each_ref().map(|f| (f.dev, f.ino, f.size_bytes)) {
+            return Err("A file changed on disk after it was verified.");
+        }
+        let released = released.filter(|r| {
+            r.library == self.original
+                && r.identity == files[0]
+                && StorageEngine::inspect_file(&r.download).is_ok_and(|id| id == files[0])
+        });
+        if files[0].nlink > 2 {
+            return Err("More than one other file shares its data.");
+        }
+        Ok(Verified {
+            released: released.filter(|_| files[0].nlink == 2),
+            pair: self,
+            files,
+        })
+    }
+}
+
+impl Verified {
+    // Leaves out catalog timestamps. A metadata refresh during a long run must
+    // not void the review. Every deletion repeats the full pair query anyway.
+    fn fingerprint(&self, old: &str, new: &str) -> String {
+        let p = &self.pair;
+        monarr_core::compute_policy_digest(
+            &json!([
+                "reviewed.v1",
+                old,
+                new,
+                p.item,
+                p.episode,
+                p.original,
+                p.kept,
+                p.original_digest,
+                p.kept_sha256,
+                p.dimensions,
+                self.files
+            ])
+            .to_string(),
+            None,
+        )
+    }
+}
+
+/// Re-reads everything the review relied on just before the client is told to
+/// drop the torrent.
+pub(crate) struct PackGuard {
+    engine: GuardianEngine,
+    gate: Arc<dyn ScheduledWriteGate>,
+    client: Arc<QbittorrentBackend>,
+    policy: StoragePolicy,
+    original: TransferInfo,
+    decision: SafetyDecision,
+    files: Vec<(String, String, String)>,
+}
+
+fn same_pack(a: &TransferInfo, b: &TransferInfo) -> bool {
+    tagging::same_observation(a, b).is_ok()
+        && a.save_path == b.save_path
+        && a.category == b.category
+        && a.tags == b.tags
+        && a.state == b.state
+        && a.is_private == b.is_private
+        && a.tracker_domain == b.tracker_domain
+        && a.total_bytes == b.total_bytes
+        && b.progress == 1.0
+        && b.ratio >= a.ratio
+        && b.seed_time_secs >= a.seed_time_secs
+        && a.files.len() == b.files.len()
+        && a.files.iter().zip(&b.files).all(|(x, y)| {
+            x.path == y.path
+                && x.index == y.index
+                && x.size_bytes == y.size_bytes
+                && x.priority == y.priority
+        })
+}
+
+impl PackGuard {
+    pub(crate) async fn before_detach(&self, current: &TransferInfo) -> Result<()> {
+        tagging::same_observation(&self.original, current)?;
+        let e = &self.engine;
+        let hash = &self.original.info_hash;
+        let fresh = e
+            .inspect_cleared_seed(&self.client, hash, &self.policy, true)
+            .await?;
+        self.client.validate_removal(&fresh)?;
+        e.check_recycle_authority(&self.gate, MediaKind::Tv, &self.policy)
+            .await?;
+        let decision = e.seed_decision(&self.original, &self.policy)?;
+        if !same_pack(&self.original, &fresh)
+            || decision.policy_digest != self.decision.policy_digest
+            || !matches!(e.transfers.qbit_backends().await.as_slice(), [qb] if Arc::ptr_eq(qb, &self.client))
+            || e.db.transfer_hash_is_restricted(hash).await?
+            || !e.reviewed_unchanged(&self.files).await?
+            || e.playback_hold().is_none_or(|check| check())
+        {
+            return Err(held());
+        }
+        Ok(())
+    }
+}
+
+impl GuardianEngine {
+    async fn verified_originals(
+        &self,
+        pairs: Vec<(String, String)>,
+    ) -> Result<Vec<std::result::Result<Verified, Held>>> {
+        let target = StoragePolicy::load(&self.db).await?.target_resolution;
+        // One connection serves the whole app. Give it back between chunks so a
+        // library of candidates cannot hold up everything else.
+        let mut rows = Vec::with_capacity(pairs.len());
+        for chunk in pairs.chunks(CHUNK) {
+            rows.extend(self.pair_rows(chunk.to_vec(), target).await?);
+        }
+        tokio::task::spawn_blocking(move || {
+            rows.into_iter()
+                .map(|row| row.and_then(|(pair, released)| pair.verified(released)))
+                .collect()
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    async fn pair_rows(&self, pairs: Vec<(String, String)>, target: StorageResolution) -> Rows {
+        self.db
+            .with_conn_background(move |c| {
+                pairs
+                    .iter()
+                    .map(|(old, new)| {
+                        let Some(pair) = lookup_bound(c, old, new, Original::Archive)? else {
+                            return Ok(Err(hold_reason(c, old)?));
+                        };
+                        if pair.identical || !pair.manual_match(target) {
+                            return Ok(Err("Your saved resolution no longer matches this pair."));
+                        }
+                        if monarr_db::video_reservations::ensure_catalog_acquisition_allowed(
+                            c, &pair.item,
+                        )
+                        .is_err()
+                        {
+                            return Ok(Err("Paused until a kept download is reviewed."));
+                        }
+                        let released = c
+                            .prepare_cached("SELECT value_json FROM kv_settings WHERE key=?1")
+                            .and_then(|mut q| {
+                                q.query_row([format!("{RELEASED}{old}")], |r| r.get::<_, String>(0))
+                                    .optional()
+                            })
+                            .map_err(db_error)?
+                            .and_then(|raw| serde_json::from_str(&raw).ok());
+                        Ok(Ok((pair, released)))
+                    })
+                    .collect()
+            })
+            .await
+    }
+
+    /// One answer per `(original, keeper)` pair, in order. Reads the catalog
+    /// and file names only. No hashing and no client requests.
+    pub async fn reviewed_originals(
+        &self,
+        pairs: Vec<(String, String)>,
+    ) -> Result<Vec<std::result::Result<ReviewedOriginal, Held>>> {
+        let rows = self.verified_originals(pairs.clone()).await?;
+        Ok(rows
+            .into_iter()
+            .zip(&pairs)
+            .map(|(row, (old, new))| {
+                row.map(|v| ReviewedOriginal {
+                    fingerprint: v.fingerprint(old, new),
+                    linked: v.files[0].nlink == 2,
+                    released: v.released.is_some(),
+                })
+            })
+            .collect())
+    }
+
+    async fn reviewed_unchanged(&self, files: &[(String, String, String)]) -> Result<bool> {
+        let pairs = files.iter().map(|(a, b, _)| (a.clone(), b.clone()));
+        let rows = self.verified_originals(pairs.collect()).await?;
+        Ok(!files.is_empty()
+            && rows.iter().zip(files).all(|(row, (old, new, expected))| {
+                row.as_ref()
+                    .is_ok_and(|v| v.fingerprint(old, new) == *expected)
+            }))
+    }
+
+    // Written before the detach. Once the torrent is gone nothing else knows
+    // the download name, and files the person kept need it for a later review.
+    async fn record_download_names(
+        &self,
+        client: &QbittorrentBackend,
+        t: &TransferInfo,
+        required: &[(String, String, String)],
+    ) -> Result<()> {
+        let mut paths = Vec::new();
+        for f in &t.files {
+            if f.priority == TransferFilePriority::DoNotDownload {
+                continue;
+            }
+            if client.translate_remote_to_local(&f.path)? != f.path {
+                return Err(held());
+            }
+            paths.push(f.path.clone());
+        }
+        let roots = self.download_roots.clone();
+        let names = tokio::task::spawn_blocking(move || {
+            let mut names = HashMap::new();
+            for path in paths {
+                let id = StorageEngine::inspect_file(&path)?;
+                let safe = roots.iter().any(|r| path.starts_with(r))
+                    && path.canonicalize()? == path
+                    && id.ino != 0;
+                if !safe || names.insert((id.dev, id.ino), (path, id)).is_some() {
+                    return Err(held());
+                }
+            }
+            Ok(names)
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(e.to_string()))??;
+        let hash = t.info_hash.clone();
+        let receipts = self
+            .db
+            .with_conn(move |c| {
+                let mut query = c
+                    .prepare_cached(
+                        "SELECT id,path FROM media_files WHERE dev=?1 AND ino=?2 AND superseded=0",
+                    )
+                    .map_err(db_error)?;
+                let mut out = Vec::new();
+                for ((dev, ino), (download, identity)) in names {
+                    let rows = query
+                        .query_map(params![dev as i64, ino as i64], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .and_then(|rows| rows.collect::<monarr_db::rusqlite::Result<Vec<_>>>())
+                        .map_err(db_error)?;
+                    // Two catalog rows for one file leave no single owner.
+                    if let [(id, library)] = rows.as_slice() {
+                        if identity.nlink == 2 && Path::new(library) != download {
+                            out.push((
+                                id.clone(),
+                                json!(Released {
+                                    info_hash: hash.clone(),
+                                    library: library.into(),
+                                    download,
+                                    identity,
+                                }),
+                            ));
+                        }
+                    }
+                }
+                Ok(out)
+            })
+            .await?;
+        if !required
+            .iter()
+            .all(|(old, ..)| receipts.iter().any(|(id, _)| id == old))
+        {
+            return Err(held());
+        }
+        let receipts: Vec<_> = receipts
+            .iter()
+            .map(|(id, v)| (format!("{RELEASED}{id}"), v))
+            .collect();
+        let batch: Vec<_> = receipts.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        self.db.set_kv_batch(&batch).await
+    }
+
+    pub async fn saved_storage_policy(&self) -> Result<StoragePolicy> {
+        StoragePolicy::load(&self.db).await
+    }
+
+    /// Say now, in the review, if this torrent could not be stopped anyway.
+    pub async fn release_allowed(&self, policy: &StoragePolicy, hash: &str) -> bool {
+        let clients = self.transfers.qbit_backends().await;
+        let [client] = clients.as_slice() else {
+            return false;
+        };
+        let Ok(seed) = self.inspect_cleared_seed(client, hash, policy, true).await else {
+            return false;
+        };
+        client.validate_removal(&seed).is_ok()
+            && self.seed_decision(&seed, policy).is_ok()
+            && !self
+                .db
+                .transfer_hash_is_restricted(hash)
+                .await
+                .unwrap_or(true)
+    }
+
+    /// Stop one torrent that holds reviewed originals. Its data stays on disk.
+    /// `files` lists `(original, keeper, fingerprint)` exactly as reviewed.
+    pub async fn release_reviewed(
+        &self,
+        policy: &StoragePolicy,
+        hash: &str,
+        files: &[(String, String, String)],
+    ) -> Result<()> {
+        let _lock = self.audit_lock.lock().await;
+        let clients = self.transfers.qbit_backends().await;
+        let [client] = clients.as_slice() else {
+            return Err(held());
+        };
+        let gate = self.scheduled_write_gate().ok_or_else(held)?;
+        let _permit = ScheduledWritePermit::acquire(
+            Some(gate.as_ref()),
+            "library_storage",
+            Some(MediaKind::Tv),
+        )
+        .await?;
+        self.check_recycle_authority(&gate, MediaKind::Tv, policy)
+            .await?;
+        let (audit, rows) = self.audit_with_policies(false).await?;
+        if audit.hydration_degraded
+            || audit.fleet_ip_limit_exceeded
+            || rows
+                .iter()
+                .filter(|(t, _)| t.info_hash.eq_ignore_ascii_case(hash))
+                .count()
+                != 1
+        {
+            return Err(held());
+        }
+        let original = self
+            .inspect_cleared_seed(client, hash, policy, true)
+            .await?;
+        let decision = self.seed_decision(&original, policy)?;
+        let guard = PackGuard {
+            engine: self.clone(),
+            gate,
+            client: client.clone(),
+            policy: policy.clone(),
+            original: original.clone(),
+            decision: decision.clone(),
+            files: files.to_vec(),
+        };
+        guard.before_detach(&original).await?;
+        self.record_download_names(client, &original, files).await?;
+        let (deleted, owner) = Box::pin(tagging::detach_with_final_check(
+            &self.transfers,
+            &self.db,
+            &original,
+            DeletePolicy::TorrentOnly,
+            false,
+            self.active_reader_check(),
+            Some(decision.facts),
+            Some(Arc::new(DetachGuard::Pack(Box::new(guard)))),
+        ))
+        .await?;
+        if let Some(owner) = &owner {
+            self.db.confirm_torrent_removal(owner).await?;
+        }
+        self.withdrawal_event(&original, "released", Some(policy.target_resolution))
+            .await?;
+        if deleted != 0 {
+            return Err(held());
+        }
+        Ok(())
+    }
+
+    /// Permanently delete one reviewed original and return its size. Both files
+    /// are read in full first, and the verified copy is never touched.
+    pub async fn delete_reviewed(
+        &self,
+        policy: &StoragePolicy,
+        old: &str,
+        new: &str,
+        bin: &Path,
+        expected: &str,
+    ) -> Result<u64> {
+        let _lock = self.audit_lock.lock().await;
+        let gate = self.scheduled_write_gate().ok_or_else(held)?;
+        let _permit = ScheduledWritePermit::acquire(
+            Some(gate.as_ref()),
+            "library_storage",
+            Some(MediaKind::Tv),
+        )
+        .await?;
+        let idle = || self.playback_hold().is_some_and(|playing| !playing());
+        self.check_recycle_authority(&gate, MediaKind::Tv, policy)
+            .await?;
+        let Verified {
+            pair: p,
+            files,
+            released,
+        } = self
+            .verified_originals(vec![(old.into(), new.into())])
+            .await?
+            .pop()
+            .ok_or_else(held)?
+            .and_then(|v| {
+                (v.fingerprint(old, new) == expected)
+                    .then_some(v)
+                    .ok_or("The file or its copy changed after the review.")
+            })
+            .map_err(|reason| MonarrError::Policy(reason.into()))?;
+        let identity = &files[0];
+        if !idle() || (identity.nlink == 2) != released.is_some() {
+            return Err(held());
+        }
+        let (Some(a), Some(b)) = (
+            self.db.get_media_file(old).await?,
+            self.db.get_media_file(new).await?,
+        ) else {
+            return Err(held());
+        };
+        if a.path != p.original || b.path != p.kept {
+            return Err(held());
+        }
+        StorageEngine::new(self.db.clone())
+            .ensure_public_paths(&[&a.path, &b.path])
+            .await?;
+        // An opaque name for the single-link purge to prove unused. This path
+        // never moves a file into recovery.
+        let recovery = a
+            .path
+            .parent()
+            .ok_or_else(held)?
+            .join(".monarr-recycle")
+            .join(monarr_core::compute_policy_digest(expected, None));
+        let file_lock = match &released {
+            Some(r) => StorageEngine::lock_released_pair(&a.path, &r.download, identity)?,
+            None => StorageEngine::lock_recycle_pair(&a.path, &recovery, identity)?,
+        };
+        let ra = self.db.capture_file_revision(&a).await?;
+        let rb = self.db.capture_file_revision(&b).await?;
+        if ra.sha256() != p.original_digest || rb.sha256() != p.kept_sha256 {
+            return Err(MonarrError::Policy(
+                "The file contents no longer match their recorded checksums.".into(),
+            ));
+        }
+        if !streams_match(bin, &a.path, &b.path, policy.target_resolution).await {
+            return Err(MonarrError::Policy(
+                "The two files no longer have the same length or expected resolution.".into(),
+            ));
+        }
+        let ctx = self.store().load_protected_inode_context().await?;
+        if ctx.crossseed_paths.contains(&a.path)
+            || !ctx.library_paths.contains(&a.path)
+            || !ctx.library_paths.contains(&b.path)
+            || released.as_ref().is_some_and(|r| {
+                ctx.crossseed_paths.contains(&r.download)
+                    || ctx.library_paths.contains(&r.download)
+                    || ctx.crossseed_hashes.contains(&r.info_hash)
+            })
+        {
+            return Err(held());
+        }
+        let absent = || async {
+            match &released {
+                Some(r) => {
+                    self.transfers
+                        .verify_released_payload(&r.info_hash, identity, &a.path)
+                        .await
+                }
+                None => {
+                    self.transfers
+                        .verify_unseeded_payload_at(identity, &a.path)
+                        .await
+                }
+            }
+        };
+        absent().await?;
+        let _commit = self.lock_storage_policy().await;
+        self.check_recycle_authority(&gate, MediaKind::Tv, policy)
+            .await?;
+        if !idle() || self.transfers.qbit_backends().await.is_empty() {
+            return Err(held());
+        }
+        let key = format!("{DELETED}{old}");
+        let mut receipt = accounting::annotate(json!({
+            "state":"pending","old":old,"replacement":new,"original":a.path,"identity":identity,
+            "download":released.as_ref().map(|r| &r.download),
+            "hash":released.as_ref().map(|r| &r.info_hash),
+            "target_resolution":policy.target_resolution,"review":expected,"at":Utc::now()}));
+        // The intent is on disk before the first unlink. An interrupted attempt
+        // stays pending and is never counted as freed space.
+        self.db.set_kv(&key, &receipt).await?;
+        absent().await?;
+        receipt["state"] = json!("deleted");
+        receipt["freed_bytes"] = json!(identity.size_bytes);
+        let receipt = accounting::annotate(receipt);
+        let playing = self.playback_hold().ok_or_else(held)?;
+        let (old, new, identity) = (old.to_owned(), new.to_owned(), identity.clone());
+        let bytes = identity.size_bytes;
+        self.db
+            .with_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(db_error)?;
+                if !archive_unchanged(&tx, &old, &new, &p, false)?
+                    || tx
+                        .execute(
+                            "UPDATE media_files SET superseded=1 WHERE id=?1 AND superseded=0",
+                            [&old],
+                        )
+                        .map_err(db_error)?
+                        != 1
+                {
+                    return Err(held());
+                }
+                Database::set_kv_tx(&tx, &key, &receipt)?;
+                tx.execute(
+                    "DELETE FROM kv_settings WHERE key=?1",
+                    [format!("{RELEASED}{old}")],
+                )
+                .map_err(db_error)?;
+                let last = || {
+                    if playing() || p.inspect_links(&a.path).as_ref() != Some(&files) {
+                        return Err(held());
+                    }
+                    rb.check_current(&b)?;
+                    ra.check_current(&a)
+                };
+                match &released {
+                    Some(r) => StorageEngine::purge_released_pair(
+                        &a.path,
+                        &r.download,
+                        &identity,
+                        &file_lock,
+                        last,
+                    )?,
+                    None => StorageEngine::purge_archived_original(
+                        &a.path, &recovery, &identity, &file_lock, last,
+                    )?,
+                }
+                tx.commit().map_err(db_error)
+            })
+            .await?;
+        Ok(bytes)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests;
