@@ -3224,9 +3224,6 @@ impl QbittorrentBackend {
         let mut warnings = Vec::new();
         let health = if configured_iface.is_empty() || configured_iface.eq_ignore_ascii_case("any")
         {
-            warnings.push(
-                "qBittorrent is not bound to a specific VPN network interface (current_network_interface is unset)".into(),
-            );
             QbitVpnHealth::Unbound
         } else if !ifaces.is_empty() && !iface_present {
             warnings.push(format!(
@@ -3672,7 +3669,9 @@ impl QbittorrentBackend {
                         "Bound VPN interface '{}' is missing on qBittorrent host",
                         v.configured_interface
                     ),
-                    suggested_action: "Restore VPN tunnel or update current_network_interface in qBit Preferences".into(),
+                    suggested_action:
+                        "Restore VPN tunnel or update current_network_interface in qBit Preferences"
+                            .into(),
                 }),
                 QbitVpnHealth::BoundDisconnected => issues.push(QbitDiagnosticIssue {
                     code: "vpn_disconnected".into(),
@@ -3684,15 +3683,11 @@ impl QbittorrentBackend {
                     code: "vpn_firewalled".into(),
                     severity: "warning".into(),
                     summary: "qBittorrent is firewalled (not connectable)".into(),
-                    suggested_action: "Verify listen_port forwarding on VPN provider or router".into(),
+                    suggested_action: "Verify listen_port forwarding on VPN provider or router"
+                        .into(),
                 }),
-                QbitVpnHealth::Unbound => issues.push(QbitDiagnosticIssue {
-                    code: "vpn_unbound".into(),
-                    severity: "info".into(),
-                    summary: "qBittorrent is not bound to a specific network interface".into(),
-                    suggested_action: "Bind current_network_interface to your VPN interface (e.g. wg0/tun0) for kill-switch protection".into(),
-                }),
-                QbitVpnHealth::BoundConnected | QbitVpnHealth::Unknown => {}
+                QbitVpnHealth::Unbound | QbitVpnHealth::BoundConnected | QbitVpnHealth::Unknown => {
+                }
             }
         }
 

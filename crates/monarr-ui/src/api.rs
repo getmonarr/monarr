@@ -424,7 +424,7 @@ pub fn qbit_vpn_visual(vpn: &Value) -> (&'static str, String) {
         "bound_firewalled" => ("warn", crate::api::fmt_suf(&(tag), " · Firewalled")),
         "bound_disconnected" => ("danger", crate::api::fmt_suf(&(tag), " · Disconnected")),
         "interface_missing" => ("danger", crate::api::fmt_suf(&(tag), " · Missing")),
-        "unbound" => ("warn", "VPN Unbound".to_string()),
+        "unbound" => ("info", "Any interface".to_string()),
         _ => {
             let cs = s_field(vpn, &["connection_status"]);
             match cs {
@@ -2678,7 +2678,21 @@ pub fn url_encode(raw: &str) -> String {
 
 #[cfg(test)]
 mod api_ws_tests {
-    use super::{compute_ws_backoff_ms, fmt_fixed1, fmt_fixed2, parse_retry_after_header};
+    use super::{
+        compute_ws_backoff_ms, fmt_fixed1, fmt_fixed2, parse_retry_after_header, qbit_vpn_visual,
+    };
+    use crate::json_lite::json;
+
+    #[test]
+    fn only_a_chosen_interface_can_raise_a_vpn_alert() {
+        let tone = |health: &str, iface: &str| {
+            qbit_vpn_visual(&json!({"health": health, "configured_interface": iface})).0
+        };
+        assert_eq!(tone("unbound", ""), "info");
+        assert_eq!(tone("bound_connected", "wg0"), "ok");
+        assert_eq!(tone("bound_disconnected", "wg0"), "danger");
+        assert_eq!(tone("interface_missing", "wg0"), "danger");
+    }
 
     #[test]
     fn ws_backoff_matches_schedule_with_jitter() {
