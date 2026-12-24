@@ -1,5 +1,5 @@
 //! Single-disk and multipart ZIP and ZIP64. Validate the indexed records independently:
-//! zip 2.x indexes by name, tolerates some incomplete extra fields, and
+//! the zip crate indexes by name, tolerates some damaged extra fields, and
 //! can skip the ZIP64 footer when all classic offsets still fit in 32 bits.
 //! Check compressed stream termination separately from the decoded size and CRC.
 mod directory;
@@ -77,6 +77,36 @@ fn resolve<const N: usize>(mut extra: &[u8], fields: [u32; N], disk: u16) -> Res
     })
 }
 
+// Info-ZIP can store a second, UTF-8 copy of a name or comment, with a CRC over
+// the original. The zip crate ignores a damaged copy. Refuse it instead, along
+// with a second name that differs from the one checked here.
+fn check_unicode(mut extra: &[u8], name: &[u8], comment: &[u8]) -> Result<()> {
+    while let Some((tag, rest)) = extra.split_at_checked(4) {
+        let len = u16::from_le_bytes([tag[2], tag[3]]) as usize;
+        let (data, rest) = rest
+            .split_at_checked(len)
+            .context("truncated ZIP extra field")?;
+        let original = match tag[..2] {
+            [0x75, 0x70] => Some(name),
+            [0x75, 0x63] => Some(comment),
+            _ => None,
+        };
+        if let Some(original) = original {
+            let (head, text) = data
+                .split_at_checked(5)
+                .context("truncated ZIP Unicode field")?;
+            ensure!(
+                head[1..] == crc32fast::hash(original).to_le_bytes()
+                    && std::str::from_utf8(text).is_ok()
+                    && (tag[1] != 0x70 || text == name),
+                "invalid ZIP Unicode field"
+            );
+        }
+        extra = rest;
+    }
+    Ok(())
+}
+
 struct Member {
     offset: u64,
     data: u64,
@@ -119,6 +149,7 @@ impl Member {
         reader.read_exact(&mut fields)?;
         let mut comment = vec![0; comment];
         reader.read_exact(&mut comment)?;
+        check_unicode(&fields, &name, &comment)?;
         let resolved = resolve(
             &fields,
             [
@@ -495,9 +526,9 @@ fn run(mut file: Parts, split: bool, list: &mut Listing<'_>, mode: Mode<'_>) -> 
         let kind = item.unix_mode().unwrap_or(0) & 0o170000;
         ensure!(
             item.name_raw() == entry.name
-                && name == item.name()
+                && item.name().is_ok_and(|n| n == name)
                 && item.header_start() == entry.offset
-                && item.data_start() == entry.data
+                && item.data_start() == Some(entry.data)
                 && item.size() == entry.size
                 && item.compressed_size() == entry.compressed
                 && item.crc32() == entry.crc

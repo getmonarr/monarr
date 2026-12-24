@@ -47,6 +47,19 @@ fn contains_retired_usenet_tracker_route(val: &Value) -> bool {
     })
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "racer",
+        any(
+            feature = "bt-external",
+            feature = "usenet",
+            feature = "crossseed",
+            feature = "guardian",
+            feature = "media-library"
+        )
+    )
+))]
 fn canonical_tracker_domain(tracker_key: &str) -> String {
     let trimmed = tracker_key.trim().to_ascii_lowercase();
     let domain = match trimmed.as_str() {

@@ -1845,11 +1845,9 @@ struct ClientSlotGuard {
 
 impl Drop for ClientSlotGuard {
     fn drop(&mut self) {
-        // Newer toolchains rename this to `try_update`, which Rust 1.88 lacks.
-        #[allow(deprecated)]
         let _ = self
             .counter
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
                 Some(v.saturating_sub(1))
             });
     }
@@ -2033,12 +2031,10 @@ impl ClientStreamHandle {
 
 impl Drop for ClientStreamHandle {
     fn drop(&mut self) {
-        // Newer toolchains rename this to `try_update`, which Rust 1.88 lacks.
-        #[allow(deprecated)]
         let prev = self
             .session
             .client_count
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
                 Some(v.saturating_sub(1))
             })
             .unwrap_or(0);
