@@ -12464,11 +12464,14 @@ mod tests {
         assert_eq!(missing.health, QbitVpnHealth::InterfaceMissing);
         assert!(!missing.interface_present);
 
-        // Empty interface reports Unbound.
+        // Empty interface reports Unbound, which is a choice and not a problem.
         *qb.vpn_cache.write().await = None;
         *iface_cfg.lock().unwrap() = (String::new(), "connected".into());
         let unbound = qb.vpn_status().await.unwrap();
         assert_eq!(unbound.health, QbitVpnHealth::Unbound);
+        assert_eq!(unbound.warnings, Vec::<String>::new());
+        let diagnosis = qb.diagnose_instance().await.unwrap();
+        assert!(!diagnosis.issues.iter().any(|i| i.code.starts_with("vpn")));
     }
 
     #[tokio::test]

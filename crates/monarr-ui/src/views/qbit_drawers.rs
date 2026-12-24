@@ -189,6 +189,53 @@ fn id_name_opts(
     opts
 }
 
+/// The interface qBittorrent is limited to. Empty means it can use any of them.
+fn bound_interface(vpn: &Value) -> &str {
+    let name = s_field(vpn, &["configured_interface"]).trim();
+    if name.eq_ignore_ascii_case("any") {
+        ""
+    } else {
+        name
+    }
+}
+
+/// The single address qBittorrent is limited to. The wildcards match every interface.
+fn bound_address(vpn: &Value) -> &str {
+    match s_field(vpn, &["configured_address"]).trim() {
+        "0.0.0.0" | "::" => "",
+        address => address,
+    }
+}
+
+/// An interface that has gone away stays listed, so the choice shown is the real one.
+fn vpn_interface_opts(ifaces: &[Value], vpn: &Value) -> Vec<(String, String)> {
+    let mut opts = id_name_opts(ifaces, "None (any interface)", "id", "name", true);
+    let bound = bound_interface(vpn);
+    if !opts.iter().any(|(id, _)| id == bound) {
+        let label = if s_field(vpn, &["health"]) == "interface_missing" {
+            crate::api::fmt_suf(&(bound), " (not found)")
+        } else {
+            bound.to_string()
+        };
+        opts.push((bound.to_string(), label));
+    }
+    opts
+}
+
+/// Settings to change for the chosen interface. The old address goes too, because
+/// qBittorrent would otherwise stay limited to it after leaving the VPN.
+fn vpn_interface_patch(vpn: &Value, chosen: &str) -> Vec<(&'static str, Value)> {
+    let moved = chosen != bound_interface(vpn);
+    let mut patch = Vec::new();
+    if moved {
+        patch.push(("current_network_interface", json!(chosen)));
+    }
+    if (moved || chosen.is_empty()) && !bound_address(vpn).is_empty() {
+        patch.push(("current_interface_address", json!("")));
+    }
+    patch
+}
+
 #[inline(never)]
 pub fn render_whitelist_badges(caps: &Value) -> Vec<AnyView> {
     let av = s_field(caps, &["app_version"]);
@@ -3363,7 +3410,8 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
     let verify_armed = d::sig_bool(false);
     let dry_preview = d::sig_null();
     let ifaces = d::sig_vals();
-    let bind_iface = d::sig_str("");
+    // Unset until the user picks one, so the picker follows the client's own setting.
+    let bind_iface = d::sig_opt_str();
     let diag = d::sig_null();
     let path_rep = d::sig_null();
     let fs_path = d::sig_str("");
@@ -3459,13 +3507,7 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
             }
             ifaces.set(Vec::new());
             fs_path.set(String::new());
-            let current = app.qbit_instances.with_untracked(|list| {
-                list.iter()
-                    .find(|x| s_field(x, &["instance_id"]) == id)
-                    .map(|x| s_field(&x["vpn"], &["configured_interface"]).to_string())
-                    .unwrap_or_default()
-            });
-            bind_iface.set(current);
+            bind_iface.set(None);
         }
         log_view.reset_filter();
         load_tab_data(app, &id, &t, &lk, load_sigs);
@@ -3830,22 +3872,42 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
                                 // VPN & Diagnostics tab
                                 let vpn = snap.get("vpn").cloned().unwrap_or(Value::Null);
                                 let ss = snap.get("server_state").cloned().unwrap_or(Value::Null);
-                                let configured = s_field(&vpn, &["configured_interface"]);
-                                let advice = if stale {
-                                    "Check client connectivity before relying on these figures."
+                                let configured = bound_interface(&vpn);
+                                let address = bound_address(&vpn);
+                                const UNVERIFIED: &str =
+                                    "This snapshot cannot verify routing or a VPN kill switch.";
+                                let (advice, hint) = if stale {
+                                    (
+                                        "Check client connectivity before relying on these figures.",
+                                        UNVERIFIED.into(),
+                                    )
                                 } else if vpn.is_null() {
-                                    "Network interface information is unavailable."
-                                } else if configured.is_empty() {
-                                    "Any interface selected. If you require a VPN, review which interface qBittorrent should use."
+                                    (
+                                        "Network interface information is unavailable.",
+                                        UNVERIFIED.into(),
+                                    )
+                                } else if !configured.is_empty() {
+                                    (
+                                        "An interface is selected. Check routing and VPN protection on the client host.",
+                                        UNVERIFIED.into(),
+                                    )
+                                } else if !address.is_empty() {
+                                    (
+                                        "No VPN interface is set, but qBittorrent is limited to one address.",
+                                        crate::api::sbuf!(
+                                            "It only uses ",
+                                            address,
+                                            ". Clear that address to use any connection."
+                                        ),
+                                    )
                                 } else {
-                                    "An interface is selected. Check routing and VPN protection on the client host."
+                                    (
+                                        "No VPN interface is set. qBittorrent can use any connection.",
+                                        "That is fine if you don't use a VPN, or if one already covers the whole host or container.".into(),
+                                    )
                                 };
                                 out.push(d::strong_t(advice.into()));
-                                out.push(d::div_t(
-                                    "field-hint",
-                                    "This snapshot cannot verify routing or a VPN kill switch."
-                                        .into(),
-                                ));
+                                out.push(d::div_t("field-hint sensitive-text", hint));
                                 let port = i_field(&vpn, &["listen_port"]);
                                 let free_b = i_field(&ss, &["free_space_on_disk"]).max(0) as u64;
                                 let disk = if ss["free_space_on_disk"].is_null() || stale {
@@ -3855,13 +3917,7 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
                                 };
                                 let warnings = arr_field(&vpn, &["warnings"]);
 
-                                let iface_opts = id_name_opts(
-                                    &ifaces.get(),
-                                    "Any Interface (Unbound)",
-                                    "id",
-                                    "name",
-                                    true,
-                                );
+                                let iface_opts = vpn_interface_opts(&ifaces.get(), &vpn);
 
                                 let mut vpn_kids = vec![
                                     d::el(
@@ -3909,31 +3965,49 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
                                 } else {
                                     notes.push(render_instance_diag(&detail));
                                 }
-                                if !locked && !ifaces.get().is_empty() {
+                                // With only "None" to offer there is nothing to choose.
+                                if !locked
+                                    && !vpn.is_null()
+                                    && (iface_opts.len() > 1 || !address.is_empty())
+                                {
+                                    let current = configured.to_string();
+                                    let chosen =
+                                        move || bind_iface.get().unwrap_or_else(|| current.clone());
+                                    let shown = chosen.clone();
+                                    let picked = chosen.clone();
+                                    let reading = vpn.clone();
+                                    let before = vpn.clone();
                                     vpn_kids.push(d::el(
                                         "flex wrap g-6 ai-c",
                                         vec![
-                                            d::span_t("field-label", "Bind Interface:".to_string()),
+                                            d::span_t("field-label", "VPN interface:".to_string()),
                                             d::select_ex(
                                                 "",
                                                 "input-sm",
-                                                "Bind Interface",
-                                                Box::new(move || bind_iface.get()),
-                                                Box::new(move |v| bind_iface.set(v)),
+                                                "VPN interface",
+                                                Box::new(shown),
+                                                Box::new(move |v| bind_iface.set(Some(v))),
                                                 Box::new(move || iface_opts.clone()),
                                             ),
-                                            busy_btn(
+                                            d::btn_busy_dis(
                                                 "btn sm primary",
-                                                "Preview VPN Bind",
+                                                "Preview change",
                                                 "Validating...",
-                                                busy,
+                                                Box::new(move || busy.get()),
                                                 Box::new(move || {
-                                                    let chosen = bind_iface.get_untracked();
+                                                    busy.get()
+                                                        || vpn_interface_patch(&reading, &picked())
+                                                            .is_empty()
+                                                }),
+                                                Box::new(move || {
                                                     let mut map = draft.get_untracked();
-                                                    map.insert(
-                                                        "current_network_interface".to_string(),
-                                                        json!(chosen),
-                                                    );
+                                                    // Drop what an earlier choice here staged.
+                                                    map.remove("current_network_interface");
+                                                    for (key, value) in
+                                                        vpn_interface_patch(&before, &chosen())
+                                                    {
+                                                        map.insert(key.to_string(), value);
+                                                    }
                                                     draft.set(map.clone());
                                                     apply_pref_patch(app, patch_sigs, true, map);
                                                     tab.set("prefs".to_string());
@@ -4008,9 +4082,56 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
 mod tests {
     use super::{
         dry_run_json, id_name_opts, inst_query, is_valid_qbit_api_key_fmt, or_dash, pct_or_dash,
-        qbit_inst_ep, u64_or_dash,
+        qbit_inst_ep, u64_or_dash, vpn_interface_opts, vpn_interface_patch,
     };
     use crate::json_lite::json;
+
+    #[test]
+    fn a_vpn_interface_can_be_set_changed_and_cleared() {
+        let vpn = |iface: &str, address: &str| json!({"configured_interface": iface, "configured_address": address});
+        let iface = |name: &str| ("current_network_interface", json!(name));
+        let no_address = ("current_interface_address", json!(""));
+
+        assert_eq!(vpn_interface_patch(&vpn("", ""), "wg0"), [iface("wg0")]);
+        assert_eq!(vpn_interface_patch(&vpn("wg0", ""), ""), [iface("")]);
+        // The VPN's address must not outlive its interface.
+        let bound = vpn("wg0", "10.64.0.2");
+        assert_eq!(
+            vpn_interface_patch(&bound, ""),
+            [iface(""), no_address.clone()]
+        );
+        assert_eq!(
+            vpn_interface_patch(&bound, "tun0"),
+            [iface("tun0"), no_address.clone()]
+        );
+        assert_eq!(vpn_interface_patch(&vpn("", "10.64.0.2"), ""), [no_address]);
+        // Every IPv4 address is not one interface's address.
+        assert_eq!(vpn_interface_patch(&vpn("wg0", "0.0.0.0"), ""), [iface("")]);
+
+        // Nothing to preview when the choice is already in effect.
+        assert_eq!(vpn_interface_patch(&bound, "wg0"), []);
+        assert_eq!(vpn_interface_patch(&vpn("", ""), ""), []);
+        assert_eq!(vpn_interface_patch(&vpn("any", ""), ""), []);
+    }
+
+    #[test]
+    fn a_lost_vpn_interface_stays_in_the_picker() {
+        let found = [json!({"id": "eth0", "name": "eth0"})];
+        let labels = |vpn| -> Vec<String> {
+            vpn_interface_opts(&found, &vpn)
+                .into_iter()
+                .map(|(_, label)| label)
+                .collect()
+        };
+        assert_eq!(
+            labels(json!({"health": "unbound", "configured_interface": ""})),
+            ["None (any interface)", "eth0"]
+        );
+        assert_eq!(
+            labels(json!({"health": "interface_missing", "configured_interface": "wg0"})),
+            ["None (any interface)", "eth0", "wg0 (not found)"]
+        );
+    }
 
     #[test]
     fn reviewed_settings_must_match_the_client_and_exact_proposal() {
