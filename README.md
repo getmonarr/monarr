@@ -200,6 +200,7 @@ Monarr separates compile-time Cargo features (`compiled`) from runtime activatio
 | [Architecture gap implementation plan](./docs/ARCHITECTURE_GAP_PLAN.md) | Risk priorities, dependencies, implementation steps, acceptance checks and rollback for the December 14 review |
 | [Monarr finish plan](./docs/ROADMAP.md) | [Current audit](./docs/arr-rebuild/evidence/status-2026-12-13.md), [next TV and movie checks](./docs/arr-rebuild/07-tv-and-movies.md#remaining-work) and [delivery order](./docs/ROADMAP.md#replacement-order) |
 | [Rust consolidation and compatibility](./docs/RUST_CONSOLIDATION.md) | Retained engines, native replacements, parity checks, performance targets and remaining work |
+| [Media engine plan](./docs/MEDIA_ENGINE_PLAN.md) | Staged plan to replace FFmpeg with a Rust engine: current FFmpeg jobs, design, comparison rules and exit checks |
 | [Rebuild status by phase](./docs/arr-rebuild/README.md#delivery-sequence) | Results for 92 tasks across 19 phases, [dependencies](./docs/arr-rebuild/delivery.csv), [delivery plan](./docs/arr-rebuild/DELIVERY.md) and [verification history](./docs/arr-rebuild/EXECUTION.md) |
 | [`monarr.example.toml`](./monarr.example.toml) | Full `monarr` configuration reference (including multi-instance qBittorrent & `path_mappings`) |
 | [`CHANGELOG.md`](./CHANGELOG.md) | Release history for `monarr` |

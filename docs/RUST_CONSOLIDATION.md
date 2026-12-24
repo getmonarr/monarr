@@ -14,7 +14,7 @@ Monarr should do each unit of work once and preserve its result across restart. 
 | --- | --- |
 | Official, unmodified qBittorrent | Sole owner of peers, protocol identity, tracker traffic and accounting on its routes. Monarr consumes supported WebAPI and sync data. Keep per-tracker version rules, HnR policy and the operator's manual settings. Retire MonarrBT as a runtime. Reuse its scheduling ideas only. |
 | Transmission | Maintain the existing separate adapter and explicit route. No silent backend switching when a tracker restriction blocks a job. |
-| FFmpeg | Keep encoding, decoding, hardware acceleration, remux, PCM extraction, HLS and DVR. The FFprobe executable has its own retirement gate. |
+| FFmpeg | Keep encoding, decoding, hardware acceleration, remux, PCM extraction, HLS and DVR. The FFprobe executable has its own retirement gate. The [media engine plan](MEDIA_ENGINE_PLAN.md) sets out how a Rust engine could replace FFmpeg one job at a time. |
 | FlareSolverr and Byparr | Optional external browser workers behind per-provider policy. Disabled where disallowed. No browser inside the daemon. |
 | SQLite WAL, mimalloc, ring and musl | Retain the storage, allocator, crypto and runtime foundations. Keep the lockfile, audit dependencies locally and measure changes against the same workload. |
 | Rust compiler, wasm-bindgen and Binaryen | Retain compilation, binding generation and optimization. Port the surrounding packaging, comparison and verification logic. |
