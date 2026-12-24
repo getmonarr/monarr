@@ -63,7 +63,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- **Delete replaced files:** Library → Storage & seeding now opens with every larger file that has a verified copy at your target resolution. Search and sort the list, select files, review the exact result and delete them in one run. Season packs can be cleared once their seeding goals are met. Files that must stay show the reason. See [Delete replaced files across the library](./docs/DUPLICATE_REVIEW.md#delete-replaced-files-across-the-library).
+- **Delete replaced files:** Library → Storage & seeding now opens with every larger file that has a verified copy at your target resolution. Search and sort the list, select files, review the exact result and delete them in one run. Season packs can be cleared once their seeding goals are met. Subtitle files that Monarr saved for the larger file go with it when the copy has the same languages. Files that must stay show the reason. See [Delete replaced files across the library](./docs/DUPLICATE_REVIEW.md#delete-replaced-files-across-the-library).
 - Flagship repository documentation (`README.md`, `CHANGELOG.md`) and minimalist vector brand mark ([`docs/assets/monarr-icon.svg`](./docs/assets/monarr-icon.svg)).
 - Dual MIT / Apache-2.0 license texts ([`LICENSE-MIT`](./LICENSE-MIT), [`LICENSE-APACHE`](./LICENSE-APACHE)), vulnerability disclosure policy ([`SECURITY.md`](./SECURITY.md)), contributor guide ([`CONTRIBUTING.md`](./CONTRIBUTING.md)), code of conduct ([`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md)), and GitHub issue/PR templates.
 - Workspace CI workflow, Dependabot configuration, Cargo workspace metadata, and `getmonarr/monarr` deployment URL alignment.

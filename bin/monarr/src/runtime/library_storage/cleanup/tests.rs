@@ -38,6 +38,7 @@ fn check(linked: bool, released: bool) -> ReviewedOriginal {
         fingerprint: "seen".into(),
         linked,
         released,
+        subtitles: Vec::new(),
     }
 }
 
@@ -48,6 +49,7 @@ fn step(id: &str) -> Step {
         name: format!("Example {id}"),
         fingerprint: "seen".into(),
         bytes: 10,
+        subtitles: 0,
     }
 }
 

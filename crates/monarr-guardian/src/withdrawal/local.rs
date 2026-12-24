@@ -90,6 +90,8 @@ enum Original {
     ManualStaged,
     Replaced,
     Archive,
+    /// Like `Archive`, but the caller answers for the original's subtitles.
+    Reviewed,
     Reordered,
     ReorderedRetired,
 }
@@ -189,7 +191,7 @@ fn lookup_bound(
            AND NOT EXISTS(SELECT 1 FROM transfer_bindings b WHERE b.catalog_item_id=c.id
               AND b.info_hash IS NOT k.source_info_hash AND (n.id IS NULL OR json_array_length(b.node_ids_json)=0
                    OR EXISTS(SELECT 1 FROM json_each(b.node_ids_json) WHERE value=n.id)))
-           AND NOT EXISTS(SELECT 1 FROM subtitle_tracks WHERE media_file_id=f.id)
+           AND (?7 OR NOT EXISTS(SELECT 1 FROM subtitle_tracks WHERE media_file_id=f.id))
            AND NOT EXISTS(SELECT 1 FROM reader_deliveries WHERE media_file_id=f.id)
            AND NOT EXISTS(SELECT 1 FROM retention_queue WHERE catalog_item_id=c.id AND status IN ('staging','restoring','queued'))
            AND NOT EXISTS(SELECT 1 FROM postprocess_jobs WHERE catalog_item_id=c.id AND status IN ('queued','pending','running','retry_wait')
@@ -200,7 +202,7 @@ fn lookup_bound(
                            AND json_array_length(y.node_ids_json)=1 AND y.node_ids_json->>0<>n.id)))
            AND NOT EXISTS(SELECT 1 FROM import_effects WHERE catalog_item_id=c.id AND state NOT IN ('suppressed','done') AND (NOT ?5 OR state<>'preview'))
            AND NOT EXISTS(SELECT 1 FROM kv_settings WHERE key IN ('publication.rename.v1.'||f.id,'publication.rename.v1.'||k.id))",
-         params![old,new,matches!(original,Original::Staged|Original::ManualStaged|Original::Replaced|Original::ReorderedRetired),original == Original::Replaced, matches!(original,Original::Archive|Original::Reordered|Original::ReorderedRetired), matches!(original, Original::Manual|Original::ManualStaged)], |r| {
+         params![old,new,matches!(original,Original::Staged|Original::ManualStaged|Original::Replaced|Original::ReorderedRetired),original == Original::Replaced, matches!(original,Original::Archive|Original::Reviewed|Original::Reordered|Original::ReorderedRetired), matches!(original, Original::Manual|Original::ManualStaged), original == Original::Reviewed], |r| {
             let original = PathBuf::from(r.get::<_,String>(3)?);
             let kept = PathBuf::from(r.get::<_,String>(4)?);
             Ok(LocalPair {
@@ -299,6 +301,12 @@ impl LocalPair {
     }
 
     fn inspect_links(&self, source: &Path) -> Option<[FileIdentity; 2]> {
+        self.inspect_videos(source)
+            .filter(|_| no_sidecars(&self.original) == Some(true))
+    }
+
+    // Leaves companion files to the caller.
+    fn inspect_videos(&self, source: &Path) -> Option<[FileIdentity; 2]> {
         let roots = std::slice::from_ref(&self.root);
         if self.root.parent().is_none() || !self.root.is_absolute() {
             return None;
@@ -317,10 +325,7 @@ impl LocalPair {
         }
         let original = StorageEngine::catalog_source_identity(source, roots).ok()?;
         let new = StorageEngine::catalog_source_identity(&self.kept, roots).ok()?;
-        (no_sidecars(&self.original)?
-            && original.ino != 0
-            && new.ino != 0
-            && (original.dev, original.ino) != (new.dev, new.ino))
+        (original.ino != 0 && new.ino != 0 && (original.dev, original.ino) != (new.dev, new.ino))
             .then_some([original, new])
     }
 

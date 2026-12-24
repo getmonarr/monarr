@@ -10,6 +10,29 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+/// One definite language from a track tag or file suffix. Containers use either
+/// set of three-letter codes.
+pub(super) fn tagged_language(tag: &str) -> Option<Language> {
+    let language = match tag.to_ascii_lowercase().as_str() {
+        "fra" => Language::French,
+        "dut" => Language::Dutch,
+        "ces" => Language::Czech,
+        "ell" => Language::Greek,
+        "ron" => Language::Romanian,
+        "fas" => Language::Persian,
+        "slk" => Language::Slovak,
+        "sqi" => Language::Albanian,
+        "ice" => Language::Icelandic,
+        "mac" => Language::Macedonian,
+        _ => Language::from_name(tag),
+    };
+    (!matches!(
+        language,
+        Language::Unknown | Language::Any | Language::Multi | Language::Original
+    ))
+    .then_some(language)
+}
+
 pub(super) fn audio_languages(report: &Value, catalog: &str) -> Option<HashSet<Language>> {
     let expected = local::languages(catalog)?;
     let tracks: Vec<_> = report["streams"]
@@ -28,26 +51,7 @@ pub(super) fn audio_languages(report: &Value, catalog: &str) -> Option<HashSet<L
             // A single untagged track can use an unambiguous catalog language.
             return (tracks.len() == 1 && expected.len() == 1).then_some(expected);
         }
-        let language = match tag.to_ascii_lowercase().as_str() {
-            "fra" => Language::French,
-            "dut" => Language::Dutch,
-            "ces" => Language::Czech,
-            "ell" => Language::Greek,
-            "ron" => Language::Romanian,
-            "fas" => Language::Persian,
-            "slk" => Language::Slovak,
-            "sqi" => Language::Albanian,
-            "ice" => Language::Icelandic,
-            "mac" => Language::Macedonian,
-            _ => Language::from_name(tag),
-        };
-        if matches!(
-            language,
-            Language::Unknown | Language::Any | Language::Multi | Language::Original
-        ) {
-            return None;
-        }
-        actual.insert(language);
+        actual.insert(tagged_language(tag)?);
     }
     expected.is_subset(&actual).then_some(actual)
 }

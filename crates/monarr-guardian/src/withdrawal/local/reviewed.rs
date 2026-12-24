@@ -10,6 +10,9 @@ use monarr_db::rusqlite::{Connection, TransactionBehavior};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+mod subtitles;
+use subtitles::Subtitles;
+
 const DELETED: &str = "library.storage.reviewed.v1.";
 const RELEASED: &str = "library.storage.released.v1.";
 
@@ -21,6 +24,8 @@ pub struct ReviewedOriginal {
     pub linked: bool,
     /// That download's torrent was already removed by an earlier review.
     pub released: bool,
+    /// Its own subtitle files, which are deleted with it.
+    pub subtitles: Vec<PathBuf>,
 }
 
 /// Where the second name of a library file is, once no client can say so.
@@ -36,10 +41,13 @@ struct Verified {
     pair: LocalPair,
     files: [FileIdentity; 2],
     released: Option<Released>,
+    subtitles: Subtitles,
+    subtitle_files: Vec<FileIdentity>,
 }
 
 type Held = &'static str;
-type Rows = Result<Vec<std::result::Result<(LocalPair, Option<Released>), Held>>>;
+type Row = (LocalPair, Option<Released>, Subtitles);
+type Rows = Result<Vec<std::result::Result<Row, Held>>>;
 
 const CHUNK: usize = 16;
 
@@ -54,19 +62,16 @@ fn db_error(e: monarr_db::rusqlite::Error) -> MonarrError {
 
 // The pair query is one strict yes or no. Name the causes a person can act on.
 fn hold_reason(c: &Connection, old: &str) -> Result<Held> {
-    let [subtitles, unhashed, recovery, busy]: [bool; 4] = c
+    let [unhashed, recovery, busy]: [bool; 3] = c
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM subtitle_tracks WHERE media_file_id=?1),
-              NOT EXISTS(SELECT 1 FROM media_file_revisions WHERE media_file_id=?1),
+            "SELECT NOT EXISTS(SELECT 1 FROM media_file_revisions WHERE media_file_id=?1),
               EXISTS(SELECT 1 FROM kv_settings WHERE key='library.duplicates.v1.'||?1),
               EXISTS(SELECT 1 FROM media_files f JOIN postprocess_jobs j ON j.catalog_item_id=f.catalog_item_id
                 WHERE f.id=?1 AND j.status IN ('queued','pending','running','retry_wait'))",
         )
-        .and_then(|mut q| q.query_row([old], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?])))
+        .and_then(|mut q| q.query_row([old], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?])))
         .map_err(db_error)?;
-    Ok(if subtitles {
-        "Has its own subtitle files. Deleting it would orphan them."
-    } else if unhashed {
+    Ok(if unhashed {
         "No recorded checksum for this file yet."
     } else if recovery {
         "Already handled in the title's duplicate review."
@@ -78,14 +83,14 @@ fn hold_reason(c: &Connection, old: &str) -> Result<Held> {
 }
 
 impl LocalPair {
-    fn verified(self, released: Option<Released>) -> std::result::Result<Verified, Held> {
-        let Some(files) = self.inspect_links(&self.original) else {
-            return Err(if no_sidecars(&self.original) == Some(false) {
-                "Other files share its name, such as subtitles."
-            } else {
-                "One of the two files is missing or out of place."
-            });
-        };
+    fn verified(
+        self,
+        released: Option<Released>,
+        subtitles: Subtitles,
+    ) -> std::result::Result<Verified, Held> {
+        let files = self
+            .inspect_videos(&self.original)
+            .ok_or("One of the two files is missing or out of place.")?;
         if self.mapping != files.each_ref().map(|f| (f.dev, f.ino, f.size_bytes)) {
             return Err("A file changed on disk after it was verified.");
         }
@@ -98,6 +103,8 @@ impl LocalPair {
             return Err("More than one other file shares its data.");
         }
         Ok(Verified {
+            subtitle_files: subtitles.inspect(&self, false)?,
+            subtitles,
             released: released.filter(|_| files[0].nlink == 2),
             pair: self,
             files,
@@ -112,7 +119,7 @@ impl Verified {
         let p = &self.pair;
         monarr_core::compute_policy_digest(
             &json!([
-                "reviewed.v1",
+                "reviewed.v2",
                 old,
                 new,
                 p.item,
@@ -122,7 +129,9 @@ impl Verified {
                 p.original_digest,
                 p.kept_sha256,
                 p.dimensions,
-                self.files
+                self.files,
+                self.subtitles.own,
+                self.subtitle_files
             ])
             .to_string(),
             None,
@@ -202,7 +211,7 @@ impl GuardianEngine {
         }
         tokio::task::spawn_blocking(move || {
             rows.into_iter()
-                .map(|row| row.and_then(|(pair, released)| pair.verified(released)))
+                .map(|row| row.and_then(|(pair, released, subs)| pair.verified(released, subs)))
                 .collect()
         })
         .await
@@ -215,7 +224,7 @@ impl GuardianEngine {
                 pairs
                     .iter()
                     .map(|(old, new)| {
-                        let Some(pair) = lookup_bound(c, old, new, Original::Archive)? else {
+                        let Some(pair) = lookup_bound(c, old, new, Original::Reviewed)? else {
                             return Ok(Err(hold_reason(c, old)?));
                         };
                         if pair.identical || !pair.manual_match(target) {
@@ -236,7 +245,7 @@ impl GuardianEngine {
                             })
                             .map_err(db_error)?
                             .and_then(|raw| serde_json::from_str(&raw).ok());
-                        Ok(Ok((pair, released)))
+                        Ok(Ok((pair, released, subtitles::load(c, old, new)?)))
                     })
                     .collect()
             })
@@ -258,6 +267,7 @@ impl GuardianEngine {
                     fingerprint: v.fingerprint(old, new),
                     linked: v.files[0].nlink == 2,
                     released: v.released.is_some(),
+                    subtitles: v.subtitles.own.into_iter().map(|s| s.path).collect(),
                 })
             })
             .collect())
@@ -448,8 +458,9 @@ impl GuardianEngine {
         Ok(())
     }
 
-    /// Permanently delete one reviewed original and return its size. Both files
-    /// are read in full first, and the verified copy is never touched.
+    /// Permanently delete one reviewed original with its own subtitles, and
+    /// return the video's size. Everything is read in full first, and the
+    /// verified copy and its subtitles are never touched.
     pub async fn delete_reviewed(
         &self,
         policy: &StoragePolicy,
@@ -473,6 +484,8 @@ impl GuardianEngine {
             pair: p,
             files,
             released,
+            subtitles,
+            subtitle_files,
         } = self
             .verified_originals(vec![(old.into(), new.into())])
             .await?
@@ -498,7 +511,12 @@ impl GuardianEngine {
             return Err(held());
         }
         StorageEngine::new(self.db.clone())
-            .ensure_public_paths(&[&a.path, &b.path])
+            .ensure_public_paths(
+                &[a.path.as_path(), &b.path]
+                    .into_iter()
+                    .chain(subtitles.own.iter().map(|s| s.path.as_path()))
+                    .collect::<Vec<_>>(),
+            )
             .await?;
         // An opaque name for the single-link purge to prove unused. This path
         // never moves a file into recovery.
@@ -512,6 +530,12 @@ impl GuardianEngine {
             Some(r) => StorageEngine::lock_released_pair(&a.path, &r.download, identity)?,
             None => StorageEngine::lock_recycle_pair(&a.path, &recovery, identity)?,
         };
+        let subtitle_locks = subtitles
+            .own
+            .iter()
+            .zip(&subtitle_files)
+            .map(|(s, id)| StorageEngine::lock_recycle_pair(&s.path, &recovery, id))
+            .collect::<Result<Vec<_>>>()?;
         let ra = self.db.capture_file_revision(&a).await?;
         let rb = self.db.capture_file_revision(&b).await?;
         if ra.sha256() != p.original_digest || rb.sha256() != p.kept_sha256 {
@@ -524,8 +548,20 @@ impl GuardianEngine {
                 "The two files no longer have the same length or expected resolution.".into(),
             ));
         }
+        let (pair, subs) = (p.clone(), subtitles.clone());
+        let read = tokio::task::spawn_blocking(move || subs.inspect(&pair, true))
+            .await
+            .map_err(|e| MonarrError::Internal(e.to_string()))?;
+        if read.as_ref() != Ok(&subtitle_files) {
+            return Err(MonarrError::Policy(
+                "Its subtitles changed after the review.".into(),
+            ));
+        }
         let ctx = self.store().load_protected_inode_context().await?;
         if ctx.crossseed_paths.contains(&a.path)
+            || subtitles.own.iter().any(|s| {
+                ctx.crossseed_paths.contains(&s.path) || ctx.library_paths.contains(&s.path)
+            })
             || !ctx.library_paths.contains(&a.path)
             || !ctx.library_paths.contains(&b.path)
             || released.as_ref().is_some_and(|r| {
@@ -551,6 +587,11 @@ impl GuardianEngine {
             }
         };
         absent().await?;
+        for (s, id) in subtitles.own.iter().zip(&subtitle_files) {
+            self.transfers
+                .verify_unseeded_payload_at(id, &s.path)
+                .await?;
+        }
         let _commit = self.lock_storage_policy().await;
         self.check_recycle_authority(&gate, MediaKind::Tv, policy)
             .await?;
@@ -561,7 +602,7 @@ impl GuardianEngine {
         let mut receipt = accounting::annotate(json!({
             "state":"pending","old":old,"replacement":new,"original":a.path,"identity":identity,
             "download":released.as_ref().map(|r| &r.download),
-            "hash":released.as_ref().map(|r| &r.info_hash),
+            "hash":released.as_ref().map(|r| &r.info_hash),"subtitles":subtitles.own,
             "target_resolution":policy.target_resolution,"review":expected,"at":Utc::now()}));
         // The intent is on disk before the first unlink. An interrupted attempt
         // stays pending and is never counted as freed space.
@@ -578,7 +619,8 @@ impl GuardianEngine {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(db_error)?;
-                if !archive_unchanged(&tx, &old, &new, &p, false)?
+                if lookup_bound(&tx, &old, &new, Original::Reviewed)?.as_ref() != Some(&p)
+                    || subtitles::load(&tx, &old, &new)? != subtitles
                     || tx
                         .execute(
                             "UPDATE media_files SET superseded=1 WHERE id=?1 AND superseded=0",
@@ -596,7 +638,10 @@ impl GuardianEngine {
                 )
                 .map_err(db_error)?;
                 let last = || {
-                    if playing() || p.inspect_links(&a.path).as_ref() != Some(&files) {
+                    if playing()
+                        || p.inspect_videos(&a.path).as_ref() != Some(&files)
+                        || subtitles.inspect(&p, false).as_ref() != Ok(&subtitle_files)
+                    {
                         return Err(held());
                     }
                     rb.check_current(&b)?;
@@ -613,6 +658,25 @@ impl GuardianEngine {
                     None => StorageEngine::purge_archived_original(
                         &a.path, &recovery, &identity, &file_lock, last,
                     )?,
+                }
+                // The video is gone, so its removal must be saved whatever
+                // happens here. A subtitle left behind harms nothing.
+                for ((s, id), lock) in subtitles
+                    .own
+                    .iter()
+                    .zip(&subtitle_files)
+                    .zip(&subtitle_locks)
+                {
+                    let gone = StorageEngine::purge_archived_original(
+                        &s.path,
+                        &recovery,
+                        id,
+                        lock,
+                        || Ok(()),
+                    );
+                    if let Err(e) = gone.and_then(|()| subtitles::forget(&tx, &old, s)) {
+                        tracing::warn!(error = %e, "a deleted video left a subtitle behind");
+                    }
                 }
                 tx.commit().map_err(db_error)
             })
