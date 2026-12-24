@@ -1,0 +1,346 @@
+//! Guardian's own tests cover the files on disk. These cover what may be
+//! offered, what an approval is worth, and how a long run behaves.
+use super::*;
+use monarr_core::ReviewReceiptStore;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+const FAST: Duration = Duration::from_millis(2);
+
+fn seed(hash: &str) -> SeedStatus {
+    SeedStatus {
+        transfer_id: 1,
+        info_hash: hash.into(),
+        instance_id: "home".into(),
+        name: "Pack".into(),
+        tracker_domain: "tracker.example".into(),
+        seed_hours: 100.0,
+        ratio: 2.0,
+        min_seed_hours: 72.0,
+        min_ratio: 1.0,
+        mode: monarr_guardian::seeding::SeedMode::Both,
+        age_days: None,
+        age_source: "client",
+        seeders: Some(8),
+        other_seeders: Some(7),
+        minimum_other_seeders: 5,
+        seeding: true,
+        rare: false,
+        sole_seeder: false,
+        bonus_multiplier: None,
+        bonus_per_day: None,
+        satisfied: true,
+        reason: "Goals met".into(),
+    }
+}
+
+fn check(linked: bool, released: bool) -> ReviewedOriginal {
+    ReviewedOriginal {
+        fingerprint: "seen".into(),
+        linked,
+        released,
+    }
+}
+
+fn step(id: &str) -> Step {
+    Step {
+        id: id.into(),
+        keep: format!("{id}-720"),
+        name: format!("Example {id}"),
+        fingerprint: "seen".into(),
+        bytes: 10,
+    }
+}
+
+#[test]
+fn only_one_cleared_torrent_or_no_torrent_makes_a_file_ready() {
+    let ready = |seeds: &[SeedStatus], c| place(seeds, &c).map(|(p, _)| p);
+    assert_eq!(ready(&[], check(false, false)), Ok(Place::Alone));
+    // A stopped torrent leaves its download name behind until deletion.
+    assert_eq!(ready(&[], check(true, true)), Ok(Place::Alone));
+    assert!(ready(&[], check(true, false)).is_err());
+    assert_eq!(
+        ready(&[seed("a"), seed("a")], check(true, false)),
+        Ok(Place::Torrent("a".into()))
+    );
+    assert!(ready(&[seed("a"), seed("b")], check(true, false)).is_err());
+    assert!(ready(&[seed("a")], check(false, false)).is_err());
+    let unmet = SeedStatus {
+        satisfied: false,
+        reason: "Needs 20 more hours".into(),
+        ..seed("a")
+    };
+    assert_eq!(
+        ready(&[seed("a"), unmet], check(true, false)),
+        Err("Needs 20 more hours".into())
+    );
+    for other_seeders in [None, Some(4)] {
+        let few = SeedStatus {
+            other_seeders,
+            ..seed("a")
+        };
+        assert!(ready(&[few], check(true, false)).is_err());
+    }
+}
+
+#[test]
+fn approval_covers_one_exact_list_for_one_person_once() {
+    let store = ReviewReceiptStore::default();
+    let policy = StoragePolicy::default();
+    let plan = Plan(vec![
+        (None, vec![step("a")]),
+        (Some("hash".into()), vec![step("b"), step("c")]),
+    ]);
+    let issue = || {
+        let now = Utc::now();
+        let digest = plan.digest(&policy, now);
+        let receipt = BatchReviewReceipt::from_decisions_for_principal(&digest, "A", &[], now, 900);
+        store.issue(SCOPE, "A", receipt, now).review_digest
+    };
+    let apply = |who: &str, token: &str, plan: &Plan, policy: &StoragePolicy| -> Result<()> {
+        let seen = store.peek_for_apply(SCOPE, who, token, Utc::now())?;
+        let current = plan.digest(policy, seen.reviewed_at);
+        store
+            .validate_and_consume(
+                SCOPE,
+                who,
+                token,
+                &seen.policy_digest,
+                &[],
+                &current,
+                Utc::now(),
+            )
+            .map(|_| ())
+    };
+    let token = issue();
+    assert!(apply("B", &token, &plan, &policy).is_err());
+    apply("A", &token, &plan, &policy).unwrap();
+    assert!(apply("A", &token, &plan, &policy).is_err());
+
+    let mut changes = vec![plan.clone(); 5];
+    changes[0].0[1].1.pop();
+    changes[1].0[1].0 = Some("other".into());
+    changes[2].0[0].1[0].fingerprint = "changed".into();
+    changes[3].0[0].1[0].keep = "another copy".into();
+    changes[4].0[0].1.push(step("d"));
+    for changed in changes {
+        assert!(apply("A", &issue(), &changed, &policy).is_err());
+    }
+    let stricter = StoragePolicy {
+        enabled: !policy.enabled,
+        ..policy.clone()
+    };
+    assert!(apply("A", &issue(), &plan, &stricter).is_err());
+}
+
+#[derive(Clone, Default)]
+struct Fake {
+    playing: Arc<AtomicBool>,
+    changed: Arc<AtomicBool>,
+    refuse: Vec<&'static str>,
+    calls: Arc<Mutex<Vec<String>>>,
+    // Request a stop from inside this many deletions.
+    stop_at: Option<(usize, Job)>,
+    seen: Arc<AtomicUsize>,
+}
+
+impl Fake {
+    fn call(&self, kind: &str, id: &str) -> Result<()> {
+        self.calls.lock().unwrap().push(format!("{kind} {id}"));
+        if self.refuse.contains(&id) {
+            return Err(MonarrError::Policy("Protected.".into()));
+        }
+        Ok(())
+    }
+}
+
+impl Effects for Fake {
+    fn playing(&self) -> bool {
+        self.playing.load(Ordering::SeqCst)
+    }
+    async fn unchanged(&self) -> bool {
+        !self.changed.load(Ordering::SeqCst)
+    }
+    async fn release(&self, hash: &str, _: &[Step]) -> Result<()> {
+        self.call("release", hash)
+    }
+    async fn delete(&self, step: &Step) -> Result<u64> {
+        let n = self.seen.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some((_, job)) = self.stop_at.as_ref().filter(|(at, _)| *at == n) {
+            job.request_stop();
+        }
+        self.call("delete", &step.id).map(|_| step.bytes)
+    }
+}
+
+fn plan() -> Plan {
+    Plan(vec![
+        (None, vec![step("a"), step("b")]),
+        (Some("one".into()), vec![step("c")]),
+        (Some("two".into()), vec![step("d"), step("e")]),
+    ])
+}
+
+#[tokio::test]
+async fn a_failure_keeps_its_own_files_and_the_run_goes_on() {
+    let job = Job::default();
+    assert_eq!(job.snapshot(), Value::Null);
+    let fx = Fake {
+        refuse: vec!["b", "one"],
+        ..Default::default()
+    };
+    let calls = fx.calls.clone();
+    let stop = job.begin(&plan(), &CancellationToken::new()).unwrap();
+    // One run at a time.
+    assert!(job.begin(&plan(), &CancellationToken::new()).is_none());
+    run(fx, plan(), job.clone(), stop, FAST).await;
+    // Nothing from a torrent that stayed.
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            "delete a",
+            "delete b",
+            "release one",
+            "release two",
+            "delete d",
+            "delete e"
+        ]
+    );
+    let v = job.snapshot();
+    assert_eq!(v["state"], "done");
+    assert_eq!((&v["files"], &v["bytes"]), (&json!(5), &json!(50)));
+    assert_eq!((&v["deleted"], &v["freed_bytes"]), (&json!(3), &json!(30)));
+    assert_eq!((&v["kept"], &v["torrents_stopped"]), (&json!(2), &json!(1)));
+    assert_eq!(v["problems"][0]["reason"], "Protected.");
+    assert_eq!(
+        v["problems"][1]["reason"],
+        "Its torrent could not be stopped safely. Protected."
+    );
+    assert!(job.begin(&plan(), &CancellationToken::new()).is_some());
+}
+
+#[tokio::test]
+async fn a_run_waits_for_playback_and_stops_between_files() {
+    let job = Job::default();
+    let fx = Fake::default();
+    fx.playing.store(true, Ordering::SeqCst);
+    let (playing, calls) = (fx.playing.clone(), fx.calls.clone());
+    let stop = job.begin(&plan(), &CancellationToken::new()).unwrap();
+    let task = tokio::spawn(run(fx, plan(), job.clone(), stop, FAST));
+    let wait = async {
+        while job.snapshot()["state"] != "waiting" {
+            tokio::time::sleep(FAST).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .unwrap();
+    assert!(calls.lock().unwrap().is_empty());
+    playing.store(false, Ordering::SeqCst);
+    task.await.unwrap();
+    assert_eq!(job.snapshot()["state"], "done");
+    assert_eq!(job.snapshot()["deleted"], 5);
+
+    // The file in hand finishes. The next torrent keeps seeding.
+    let job = Job::default();
+    let fx = Fake {
+        stop_at: Some((3, job.clone())),
+        ..Default::default()
+    };
+    let calls = fx.calls.clone();
+    let stop = job.begin(&plan(), &CancellationToken::new()).unwrap();
+    run(fx, plan(), job.clone(), stop, FAST).await;
+    assert_eq!(
+        *calls.lock().unwrap(),
+        ["delete a", "delete b", "release one", "delete c"]
+    );
+    let v = job.snapshot();
+    assert_eq!((&v["state"], &v["deleted"]), (&json!("stopped"), &json!(3)));
+    assert!(!v["finished_at"].is_null());
+
+    // Shutdown and a changed setting both end it before any effect.
+    for shutdown in [true, false] {
+        let (job, fx, parent) = (Job::default(), Fake::default(), CancellationToken::new());
+        fx.changed.store(!shutdown, Ordering::SeqCst);
+        let calls = fx.calls.clone();
+        let stop = job.begin(&plan(), &parent).unwrap();
+        if shutdown {
+            parent.cancel();
+        }
+        run(fx, plan(), job.clone(), stop, FAST).await;
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(job.snapshot()["state"], "stopped");
+        assert_eq!(
+            job.snapshot()["problems"].as_array().unwrap().len(),
+            usize::from(!shutdown)
+        );
+    }
+}
+
+#[tokio::test]
+async fn cleanup_lists_every_match_with_its_reason_and_takes_no_shortcuts() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut cfg = MonarrConfig::default();
+    cfg.general.data_dir = tmp.path().to_owned();
+    cfg.general.db_path = Some(tmp.path().join("test.db"));
+    cfg.modules.media_tv = true;
+    cfg.modules.media_movies = cfg!(feature = "media-movies");
+    cfg.modules.bt_external = false;
+    let rt = MonarrRuntime::build_for_inspection(cfg).await?;
+    rt.db.with_conn(|c| c.execute_batch(r#"
+        INSERT INTO catalog_items(id,kind,title,root_path,created_at,updated_at) VALUES
+            ('tv','tv','Example','/tv','1','1'),('m','movie','Movie','/movies','1','1');
+        INSERT INTO catalog_nodes(id,catalog_item_id,node_kind,index_number,secondary_index,title,created_at,updated_at) VALUES
+            ('ep1','tv','episode',1,1,'One','1','1'),('ep2','tv','episode',1,2,'Two','1','1');
+        INSERT INTO media_files(id,catalog_item_id,path,size_bytes,dev,ino,imported_at,quality_label) VALUES
+            ('new','tv','/tv/1.720p.mkv',10,1,1,'2020-01-01','720p'),
+            ('old','tv','/tv/1.1080p.mkv',20,1,2,'2020-01-01','1080p'),
+            ('only','tv','/tv/2.1080p.mkv',20,1,3,'2020-01-01','1080p'),
+            ('m1','m','/movies/1080p.mkv',40,1,4,'2020-01-01','1080p'),
+            ('m2','m','/movies/720p.mkv',10,1,5,'2020-01-01','720p');
+        INSERT INTO media_file_details(media_file_id,node_ids_json,languages_json,updated_at) VALUES
+            ('new','["ep1"]','["English"]','1'),('old','["ep1"]','["English"]','1'),
+            ('only','["ep2"]','["English"]','1');
+    "#).map_err(db_err)).await?;
+    let v = rt.library_cleanup("A", None).await?;
+    assert!(v["hold"].is_string() && v["job"].is_null());
+    let files = v["files"].as_array().unwrap();
+    // An episode with no second copy is never a candidate.
+    let old = files.iter().find(|f| f["id"] == "old").unwrap();
+    assert!(!files.iter().any(|f| f["id"] == "only" || f["id"] == "new"));
+    assert_eq!(old["keep"]["id"], "new");
+    assert_eq!(
+        (&old["ready"], &old["verified"]),
+        (&json!(false), &json!(false))
+    );
+    assert_eq!(old["reason"], "The 720p copy is not verified yet.");
+    if cfg!(feature = "media-movies") {
+        let movie = files.iter().find(|f| f["id"] == "m1").unwrap();
+        assert!(movie["reason"].as_str().unwrap().starts_with("Movies"));
+    }
+    let review = json!({"action":"review","file_ids":["old","gone"]});
+    let v = rt.library_cleanup("A", Some(review)).await?;
+    assert_eq!((&v["files"], &v["bytes"]), (&json!(0), &json!(0)));
+    assert_eq!(v["skipped"].as_array().unwrap().len(), 2);
+    assert!(v["review_digest"].is_null());
+    for invalid in [
+        json!({"action":"review","file_ids":[]}),
+        json!({"action":"review","file_ids":["old"],"force":true}),
+        json!({"action":"delete","file_ids":["old"],"review_digest":"x"}),
+        json!({"action":"delete","file_ids":["old"],"review_digest":"x","confirm_permanent":false}),
+    ] {
+        assert!(matches!(
+            rt.library_cleanup("A", Some(invalid)).await,
+            Err(MonarrError::Parse(_))
+        ));
+    }
+    let forged =
+        json!({"action":"delete","file_ids":["old"],"review_digest":"x","confirm_permanent":true});
+    assert!(rt.library_cleanup("A", Some(forged)).await.is_err());
+    for action in ["status", "stop"] {
+        let v = rt
+            .library_cleanup("A", Some(json!({"action":action})))
+            .await?;
+        assert!(v["job"].is_null());
+    }
+    Ok(())
+}

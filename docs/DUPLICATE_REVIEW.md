@@ -1,5 +1,7 @@
 # Review duplicates and free disk space
 
+To clear 1080p files that already have a verified 720p version across the whole library, go to [Delete replaced files](#delete-replaced-files-across-the-library). To compare copies one title at a time, start here.
+
 Open **Library → All media**, choose **Duplicates** under **All copies**, then choose **Review duplicates** on a poster or table row. Clear other filters first to see every title. A series with 10 episodes and 20 files might have 10 extra copies. Some may need to stay.
 
 1. Compare **Keep** and **To recovery** for each episode or movie. Check both paths. Matching checksums indicate identical recorded content. Different resolutions are versions of the same catalog entry and may look or sound different.
@@ -22,6 +24,25 @@ The result counts confirmed deletions and shows their combined file size. Snapsh
 
 An older recovery entry without a record of the kept copy can be restored and reviewed again. If a deletion was interrupted, Monarr blocks further deletion of that entry. **Restore** is available only when Monarr can still verify the recovery file and safely return it to its original location.
 
+## Delete replaced files across the library
+
+Open **Library → Storage & seeding**. The list at the top shows every larger file that has a copy of the same episode at your target resolution. This is separate from recovery: files deleted here cannot be restored.
+
+1. Search by title, episode or path. Sort by size, title or age. **Can be deleted** shows what is ready now. **Kept for now** shows everything else, with a count for each reason.
+2. Select files, or use **Select all** for everything that matches your search. Nothing starts selected.
+3. Choose **Review deletion**. Monarr checks every file and torrent again and shows the number of files, their size, each torrent that will stop seeding and any files that will be kept.
+4. Acknowledge the result and choose **Permanently delete**. The server works through the list, so you can leave the page. It pauses while something is playing. **Stop after this file** ends the run between two files.
+
+A file is ready when all of these are true:
+
+* The smaller copy is verified: same episode, matching running time and at least the same audio languages. Monarr does this in the background when automatic replacement is on.
+* The file has no torrent, or exactly one, and that torrent has met its seeding goals with enough other seeders. Protected tags, categories and hit-and-run rules still apply.
+* No subtitle or other companion file depends on it, and nothing else on disk shares its data except that torrent's download.
+
+**A torrent stops as a whole.** Deleting one episode of a season pack stops the entire pack. The other episodes stay in your library without seeding, and the review lists them. They remain available to delete later.
+
+Before each deletion Monarr reads both files in full and compares them with the recorded checksums, compares their tracks, and confirms that qBittorrent no longer has the torrent. If a check fails, that file is kept and the run continues with the next one. A review expires after 15 minutes, works once, and covers one exact list. If anything changes, you get a new review and nothing is deleted. A restart ends the run. Files that were not reached are listed again.
+
 ## Why a copy can be protected
 
 | What Monarr finds | What happens |
@@ -29,7 +50,7 @@ An older recovery entry without a record of the kept copy can be restored and re
 | Different episodes, episode packs or distinct editions | Monarr groups only an exact episode or the same movie edition. Mixed resolution alone says nothing about overlap. |
 | More than two files, a named edition, a special, or unclear ownership | Leave the group intact. Review the paths and catalog mappings. |
 | Same resolution with different or missing checksums | Keep both. The copies could differ in cut, language or encoding. |
-| Torrent ownership, shared original, companion file, missing import evidence, conflicting episode reference or a retention rule | Protect the original. Check **Storage & seeding** for transfer obligations. This workflow cannot detach a torrent. |
+| Torrent ownership, shared original, companion file, missing import evidence, conflicting episode reference or a retention rule | Protect the original. Check **Storage & seeding** for transfer obligations. Reviewing one title cannot stop a torrent. [Delete replaced files](#delete-replaced-files-across-the-library) can, once its goals are met. |
 | Guardian dry run, locked writes, missing client, or uncertain playback | Compare only. A live move requires Guardian, external qBittorrent and permission to change the library. |
 
 Before moving a file, Monarr rechecks the two file revisions, client ownership, playback, video dimensions, duration and audio/subtitle track metadata. Similar duration and track tags cannot establish that two different encodes contain the same cut. Leave both if uncertain. A review expires after 15 minutes. Each action is bound to its user, file and review and can run once. A move or restore approval cannot authorize permanent deletion.

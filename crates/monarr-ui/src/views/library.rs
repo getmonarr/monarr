@@ -1328,7 +1328,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                 show_if(move || total.get() != 0, move || quality.controls()),
             ],
         ),
-        quality.notice(),
+        quality.notice(app),
         review.dialog(),
     ];
     let main_section = dyn_v(move || {

@@ -1,4 +1,5 @@
 mod automation;
+mod cleanup;
 mod guardian;
 mod plex;
 mod rule;

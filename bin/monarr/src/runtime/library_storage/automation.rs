@@ -72,7 +72,7 @@ impl Video {
         }
     }
 
-    fn seeds(&self, inventory: &SeedInventory) -> Vec<SeedStatus> {
+    pub(super) fn seeds(&self, inventory: &SeedInventory) -> Vec<SeedStatus> {
         let mut statuses = self
             .hash
             .as_deref()

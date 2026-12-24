@@ -1703,6 +1703,8 @@ impl MonarrRuntime {
             config_patch_lock: tokio::sync::Mutex::new(()),
             artwork_enrichment_cache,
             poster_sheet_build: tokio::sync::Mutex::new(()),
+            #[cfg(all(feature = "media-library", feature = "guardian"))]
+            library_cleanup: Default::default(),
             globe_inputs_cache,
             #[cfg(feature = "media-subtitles")]
             wanted_subtitles_cache,

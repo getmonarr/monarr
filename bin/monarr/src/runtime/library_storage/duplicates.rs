@@ -242,6 +242,21 @@ impl MonarrRuntime {
         kind: MediaKind,
         policy: &StoragePolicy,
     ) -> Option<&'static str> {
+        if let Some(hold) = self.library_hold(kind, policy).await {
+            return Some(hold);
+        }
+        self.guardian
+            .playback_hold()
+            .is_none_or(|check| check())
+            .then_some("Playback is active or cannot be checked. Try again when playback is idle.")
+    }
+
+    /// Everything that blocks a reviewed change except playback, which passes.
+    pub(super) async fn library_hold(
+        &self,
+        kind: MediaKind,
+        policy: &StoragePolicy,
+    ) -> Option<&'static str> {
         let config = self.guardian.config();
         if self
             .config
@@ -266,8 +281,6 @@ impl MonarrRuntime {
             || self.transfers.qbit_backends().await.is_empty()
         {
             Some("No connected qBittorrent client. Monarr cannot rule out active transfers.")
-        } else if self.guardian.playback_hold().is_none_or(|check| check()) {
-            Some("Playback is active or cannot be checked. Try again when playback is idle.")
         } else {
             None
         }

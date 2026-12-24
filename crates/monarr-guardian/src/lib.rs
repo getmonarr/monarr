@@ -12,7 +12,7 @@ pub mod store;
 pub mod tagging;
 mod withdrawal;
 mod withdrawal_proof;
-pub use withdrawal::{StoragePolicy, STORAGE_POLICY_KEY};
+pub use withdrawal::{ReviewedOriginal, StoragePolicy, STORAGE_POLICY_KEY};
 
 pub use cleanuperr::{
     CleanuperrActionOutcome, CleanuperrExecutionSummary, CleanuperrPolicyConfig, CleanuperrRunner,

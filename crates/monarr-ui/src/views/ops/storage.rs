@@ -40,6 +40,7 @@ pub(in crate::views) fn workspace(app: AppState) -> AnyView {
         "page-wrap library-storage",
         vec![
             h2_cls("workspace-title", vec![text("Storage & seeding")]),
+            super::cleanup::panel(app),
             dyn_v(move || {
                 if !error.get().is_empty() {
                     return el_role(
@@ -87,7 +88,7 @@ pub(in crate::views) fn workspace(app: AppState) -> AnyView {
     )
 }
 
-fn size(row: &Value, key: &str) -> String {
+pub(super) fn size(row: &Value, key: &str) -> String {
     row[key]
         .as_u64()
         .map(fmt_bytes)
