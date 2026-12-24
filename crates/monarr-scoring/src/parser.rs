@@ -804,6 +804,37 @@ fn push_episode_range(episodes: &mut Vec<i32>, first: i32, last: Option<regex::M
     episodes.extend(first..=last);
 }
 
+/// The season and episodes that a file name states beyond doubt, to tell that it
+/// is some other episode. Also reads the tight scene forms `s16e14720p` and
+/// `grp-show-0401-720`, which are too loose for matching a release. None when
+/// the name is unclear or states more than one position.
+pub fn stated_episodes(name: &str) -> Option<(i32, Vec<i32>)> {
+    static ANY: OnceLock<Regex> = OnceLock::new();
+    static TIGHT: OnceLock<Regex> = OnceLock::new();
+    let any = ANY.get_or_init(|| Regex::new(r"(?i)s\d{1,4}[\s._-]*e\d").unwrap());
+    let ratio = has_token(name, "16x9") || has_token(name, "4x3");
+    if ratio || any.find_iter(name).count() > 1 {
+        return None;
+    }
+    let info = parse_episode_title(name);
+    if let ([season], [_, ..]) = (
+        info.season_numbers.as_slice(),
+        info.episode_numbers.as_slice(),
+    ) {
+        return Some((*season, info.episode_numbers));
+    }
+    let tight = TIGHT.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:s(\d{1,2})e(\d{2})(?:480|576|720|1080|2160)[ip]|^[a-z0-9]+-[a-z0-9]+-0([1-9])(\d{2})-(?:480|576|720|1080|2160)[ip]?)(?:$|[\s._-])",
+        )
+        .unwrap()
+    });
+    let found = tight.captures(name)?;
+    let number = |a, b| found.get(a).or_else(|| found.get(b))?.as_str().parse().ok();
+    let (season, episode) = (number(1, 3)?, number(2, 4)?);
+    (episode > 0).then(|| (season, vec![episode]))
+}
+
 /// Parse TV release title into full Sonarr `ParsedEpisodeInfo`.
 pub fn parse_episode_title(raw_title: &str) -> ParsedEpisodeInfo {
     let release_group = parse_release_group(raw_title);
@@ -1155,6 +1186,37 @@ pub fn parse_movie_title(raw_title: &str) -> ParsedMovieInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stated_episodes_reads_only_names_that_leave_no_doubt() {
+        for (name, season, episodes) in [
+            ("snow-simpsonss16e14720p", 16, vec![14]),
+            ("grp-examplelouderandprouder-0401-720-web", 4, vec![1]),
+            (
+                "Example.S00E501.Inside.the.Episode.720p.BluRay",
+                0,
+                vec![501],
+            ),
+            ("Example - 4x03 - Name", 4, vec![3]),
+            ("Example.S01E02-E04.720p", 1, vec![2, 3, 4]),
+        ] {
+            assert_eq!(stated_episodes(name), Some((season, episodes)), "{name}");
+        }
+        for name in [
+            "Example",
+            "Example.S16.720p",
+            "Example.S01E02.S01E03.720p",
+            "Example.16x9.Featurette",
+            "Example 4x3 Promo",
+            "grp-example-1401-720-web",
+            "grp-example-0400-720-web",
+            "examples16e141080x",
+            "Example.2024.05.06.720p",
+            "[Group] Example - 14 [720p]",
+        ] {
+            assert_eq!(stated_episodes(name), None, "{name}");
+        }
+    }
 
     #[test]
     fn unicode_titles_preserve_character_boundaries() {

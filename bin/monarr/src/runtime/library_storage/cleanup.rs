@@ -438,7 +438,7 @@ impl MonarrRuntime {
                             subtitles = check.subtitles;
                             outcome
                         }
-                        Some(Err(reason)) => Err(reason.to_owned()),
+                        Some(Err(reason)) => Err(reason.into_owned()),
                         None => Err("This file could not be checked.".to_owned()),
                     }
                 };

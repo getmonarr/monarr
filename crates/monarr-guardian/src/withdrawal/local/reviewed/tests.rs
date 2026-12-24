@@ -586,3 +586,81 @@ async fn subtitles_go_with_the_original_only_when_the_kept_copy_has_them() -> Re
     f.server.abort();
     Ok(())
 }
+
+/// Deleting stays possible for every episode that an unmatched video is not.
+#[tokio::test]
+async fn an_unmatched_video_holds_only_the_episodes_it_could_be() -> Result<()> {
+    let f = Fixture::new().await?;
+    f.client.present.store(false, Ordering::SeqCst);
+    let name = |id: &'static str, name: &'static str| {
+        f.db.with_conn(move |c| {
+            c.execute(
+                "INSERT INTO media_files(id,catalog_item_id,path,quality_label,size_bytes,dev,ino,score,imported_at)
+                 VALUES(?1,'series','/shows/'||?2,'720p',1,1,length(?1),0,'1')
+                 ON CONFLICT(id) DO UPDATE SET path=excluded.path",
+                params![id, name],
+            )
+            .unwrap();
+            Ok(())
+        })
+    };
+    let archive = || archive_pair(&f.db, "sonarr:ef:4", "new4", false);
+    assert!(archive().await?.is_some());
+
+    for (file, holds_1, holds_4) in [
+        ("grp-examples01e04720p.mkv", false, true),
+        ("grp-example-0104-720-web.mkv", false, true),
+        ("Example.S01E02-E04.720p.mkv", false, true),
+        ("Example.S00E04.Extra.720p.mkv", false, false),
+        ("Example.S02E01.720p.mkv", false, false),
+        // Another order of the same stories.
+        ("Example.S01E03.Title.1.720p.mkv", true, false),
+        // Nothing here says for certain which episode it is.
+        ("Example.Bonus.720p.mkv", true, true),
+        ("Example.S02.720p.mkv", true, true),
+        ("Example.S02E01.S02E03.720p.mkv", true, true),
+        ("Example.Extra.16x9.720p.mkv", true, true),
+    ] {
+        name("x", file).await?;
+        for (n, held) in [(1, holds_1), (4, holds_4)] {
+            let review = f.review(n).await?;
+            assert_eq!(review.is_err(), held, "{file} {n}");
+            if let Err(reason) = review {
+                assert!(reason.ends_with(file), "{reason}");
+            }
+        }
+        // Without a person's review, any unmatched video holds the show.
+        assert!(archive().await?.is_none(), "{file}");
+    }
+
+    // An empty episode list says as little as a missing one.
+    f.db.with_conn(|c| {
+        c.execute(
+            "INSERT INTO media_file_details(media_file_id,node_ids_json,languages_json,updated_at)
+             VALUES('x','[]','[]','1')",
+            [],
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await?;
+    name("xx", "Example.Another.720p.mkv").await?;
+    let reason = f.review(4).await?.unwrap_err();
+    assert!(
+        reason.ends_with("Example.Another.720p.mkv and 1 more"),
+        "{reason}"
+    );
+
+    // The deletion asks again: a video that turned up since the review counts.
+    name("x", "Example.S02E01.720p.mkv").await?;
+    name("xx", "Example.S02E02.720p.mkv").await?;
+    let review = f.review(4).await?.unwrap().fingerprint;
+    name("xx", "Example.S01E04.720p.mkv").await?;
+    assert!(f.delete(4, &review).await.is_err());
+    assert!(f.lib.old(4).exists());
+    name("xx", "Example.S02E02.720p.mkv").await?;
+    assert_eq!(f.delete(4, &review).await?, 10);
+    assert!(!f.lib.old(4).exists() && f.lib.kept(4).exists());
+    f.server.abort();
+    Ok(())
+}

@@ -39,6 +39,7 @@ A file is ready when all of these are true:
 * The file has no torrent, or exactly one, and that torrent has met its seeding goals with enough other seeders. Protected tags, categories and hit-and-run rules still apply.
 * The smaller copy has a subtitle in every language that Monarr saved for the larger file, either as its own file or as a text track inside the video. Forced subtitles and subtitles for the hard of hearing only match their own kind.
 * No other file shares its name, and nothing else on disk shares its data except that torrent's download.
+* No other video could be the same episode. A video that Monarr could not match to an episode holds only the episode its name states. If the name is unclear, it holds the whole show. The reason names the video.
 
 **Subtitles go with their video.** Subtitle files that Monarr saved for the larger file are deleted right after it. The copy you keep and its subtitles are never touched. A companion file that Monarr did not add, such as artwork or your own subtitle, keeps the larger file in place.
 
