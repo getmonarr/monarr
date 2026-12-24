@@ -90,7 +90,9 @@ enum Original {
     ManualStaged,
     Replaced,
     Archive,
-    /// Like `Archive`, but the caller answers for the original's subtitles.
+    /// Like `Archive`, for a pair that a person reviews. The caller answers for
+    /// the original's subtitles. A video without an episode holds only the
+    /// episodes it could be, not its whole show.
     Reviewed,
     Reordered,
     ReorderedRetired,
@@ -107,6 +109,52 @@ async fn lookup(
         .await
 }
 
+/// Videos in the same show that have no episode in the catalog and could be
+/// this one. A name that clearly states other episodes rules a video out,
+/// unless it also carries this episode's title.
+fn unmatched_videos(
+    c: &monarr_db::rusqlite::Connection,
+    old: &str,
+    new: &str,
+) -> Result<Vec<String>> {
+    let rows = c
+        .prepare_cached(
+            "SELECT a.path,n.index_number,n.secondary_index,n.title FROM media_files f
+             JOIN media_file_details d ON d.media_file_id=f.id
+             JOIN catalog_nodes n ON n.id=json_extract(d.node_ids_json,'$[0]')
+             JOIN media_files a ON a.catalog_item_id=f.catalog_item_id
+             LEFT JOIN media_file_details b ON b.media_file_id=a.id
+             WHERE f.id=?1 AND a.id NOT IN (?1,?2) AND a.superseded<>1
+               AND (b.media_file_id IS NULL OR json_array_length(b.node_ids_json)=0)
+             ORDER BY a.path",
+        )
+        .and_then(|mut q| {
+            q.query_map([old, new], |r| {
+                let place: [Option<i64>; 2] = [r.get(1)?, r.get(2)?];
+                Ok((r.get::<_, String>(0)?, place, r.get::<_, String>(3)?))
+            })?
+            .collect::<monarr_db::rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(path, [season, number], title)| {
+            let path = Path::new(&path);
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            let title = format!(" {} ", episode::words(&title));
+            let titled = format!(" {} ", episode::words(&stem)).contains(&title);
+            let other = !titled
+                && monarr_scoring::stated_episodes(&stem).is_some_and(|(s, numbers)| {
+                    season != Some(s.into()) || !numbers.iter().any(|n| number == Some((*n).into()))
+                });
+            (!other).then(|| {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                name.to_string_lossy().into_owned()
+            })
+        })
+        .collect())
+}
+
 fn lookup_bound(
     c: &monarr_db::rusqlite::Connection,
     old: &str,
@@ -114,6 +162,9 @@ fn lookup_bound(
     original: Original,
 ) -> Result<Option<LocalPair>> {
     let owner = monarr_core::movie_owner::current()?;
+    if original == Original::Reviewed && !unmatched_videos(c, old, new)?.is_empty() {
+        return Ok(None);
+    }
     c.query_row("SELECT c.id,c.kind,c.root_path,f.path,k.path,
             json_array(c.metadata_json,c.updated_at,c.quality_profile,n.updated_at,n.domain_meta_json,
                f.imported_at,f.dev,f.ino,f.size_bytes,hex(r.sha256),d.updated_at,
@@ -185,7 +236,7 @@ fn lookup_bound(
            AND NOT EXISTS(SELECT 1 FROM media_files a LEFT JOIN media_file_details b ON b.media_file_id=a.id
                 WHERE (a.id<>f.id AND a.dev=f.dev AND a.ino=f.ino) OR
                   (a.catalog_item_id=c.id AND a.id NOT IN (f.id,k.id) AND a.superseded<>1 AND
-                    (c.kind='movie' OR b.media_file_id IS NULL OR json_array_length(b.node_ids_json)=0
+                    (c.kind='movie' OR (NOT ?7 AND (b.media_file_id IS NULL OR json_array_length(b.node_ids_json)=0))
                     OR EXISTS(SELECT 1 FROM json_each(b.node_ids_json) WHERE value=n.id))))
            AND NOT EXISTS(SELECT 1 FROM transfer_file_bindings WHERE media_file_id=f.id OR (dev=f.dev AND ino=f.ino))
            AND NOT EXISTS(SELECT 1 FROM transfer_bindings b WHERE b.catalog_item_id=c.id

@@ -18,7 +18,7 @@ enum Label {
     ConflictingTitle,
 }
 
-fn words(text: &str) -> String {
+pub(super) fn words(text: &str) -> String {
     text.to_lowercase()
         .replace(['\'', '’'], "")
         .replace('&', " and ")

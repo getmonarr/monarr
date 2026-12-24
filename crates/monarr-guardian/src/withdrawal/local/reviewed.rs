@@ -7,6 +7,7 @@ use crate::tagging;
 use monarr_clients::QbittorrentBackend;
 use monarr_core::{SafetyDecision, ScheduledWriteGate, TransferFilePriority, TransferInfo};
 use monarr_db::rusqlite::{Connection, TransactionBehavior};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -45,7 +46,7 @@ struct Verified {
     subtitle_files: Vec<FileIdentity>,
 }
 
-type Held = &'static str;
+type Held = Cow<'static, str>;
 type Row = (LocalPair, Option<Released>, Subtitles);
 type Rows = Result<Vec<std::result::Result<Row, Held>>>;
 
@@ -61,7 +62,7 @@ fn db_error(e: monarr_db::rusqlite::Error) -> MonarrError {
 }
 
 // The pair query is one strict yes or no. Name the causes a person can act on.
-fn hold_reason(c: &Connection, old: &str) -> Result<Held> {
+fn hold_reason(c: &Connection, old: &str, new: &str) -> Result<Held> {
     let [unhashed, recovery, busy]: [bool; 3] = c
         .prepare_cached(
             "SELECT NOT EXISTS(SELECT 1 FROM media_file_revisions WHERE media_file_id=?1),
@@ -71,14 +72,25 @@ fn hold_reason(c: &Connection, old: &str) -> Result<Held> {
         )
         .and_then(|mut q| q.query_row([old], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?])))
         .map_err(db_error)?;
-    Ok(if unhashed {
-        "No recorded checksum for this file yet."
-    } else if recovery {
-        "Already handled in the title's duplicate review."
-    } else if busy {
-        "Work is still queued for this title."
-    } else {
-        "Monarr can’t confirm its import record, episode match or languages."
+    if unhashed {
+        return Ok("No recorded checksum for this file yet.".into());
+    }
+    if recovery {
+        return Ok("Already handled in the title's duplicate review.".into());
+    }
+    if busy {
+        return Ok("Work is still queued for this title.".into());
+    }
+    Ok(match unmatched_videos(c, old, new)?.as_slice() {
+        [] => "Monarr can’t confirm its import record, episode match or languages.".into(),
+        [name] => {
+            format!("This video has no episode in Monarr and could be the same one: {name}").into()
+        }
+        [name, rest @ ..] => format!(
+            "These videos have no episode in Monarr and could be the same one: {name} and {} more",
+            rest.len()
+        )
+        .into(),
     })
 }
 
@@ -92,7 +104,7 @@ impl LocalPair {
             .inspect_videos(&self.original)
             .ok_or("One of the two files is missing or out of place.")?;
         if self.mapping != files.each_ref().map(|f| (f.dev, f.ino, f.size_bytes)) {
-            return Err("A file changed on disk after it was verified.");
+            return Err("A file changed on disk after it was verified.".into());
         }
         let released = released.filter(|r| {
             r.library == self.original
@@ -100,7 +112,7 @@ impl LocalPair {
                 && StorageEngine::inspect_file(&r.download).is_ok_and(|id| id == files[0])
         });
         if files[0].nlink > 2 {
-            return Err("More than one other file shares its data.");
+            return Err("More than one other file shares its data.".into());
         }
         Ok(Verified {
             subtitle_files: subtitles.inspect(&self, false)?,
@@ -225,17 +237,19 @@ impl GuardianEngine {
                     .iter()
                     .map(|(old, new)| {
                         let Some(pair) = lookup_bound(c, old, new, Original::Reviewed)? else {
-                            return Ok(Err(hold_reason(c, old)?));
+                            return Ok(Err(hold_reason(c, old, new)?));
                         };
                         if pair.identical || !pair.manual_match(target) {
-                            return Ok(Err("Your saved resolution no longer matches this pair."));
+                            return Ok(Err(
+                                "Your saved resolution no longer matches this pair.".into()
+                            ));
                         }
                         if monarr_db::video_reservations::ensure_catalog_acquisition_allowed(
                             c, &pair.item,
                         )
                         .is_err()
                         {
-                            return Ok(Err("Paused until a kept download is reviewed."));
+                            return Ok(Err("Paused until a kept download is reviewed.".into()));
                         }
                         let released = c
                             .prepare_cached("SELECT value_json FROM kv_settings WHERE key=?1")
@@ -494,7 +508,7 @@ impl GuardianEngine {
             .and_then(|v| {
                 (v.fingerprint(old, new) == expected)
                     .then_some(v)
-                    .ok_or("The file or its copy changed after the review.")
+                    .ok_or("The file or its copy changed after the review.".into())
             })
             .map_err(|reason| MonarrError::Policy(reason.into()))?;
         let identity = &files[0];

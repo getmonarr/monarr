@@ -39,8 +39,8 @@ pub use organizer::{
 pub use parser::{
     canonical_title_matches, has_token, is_hashed_or_obfuscated_title, is_sample_filename,
     normalize_search_title, parse_episode_title, parse_languages, parse_movie_edition,
-    parse_movie_title, parse_quality, parse_release_group, ParsedEpisodeInfo, ParsedMovieInfo,
-    ReleaseType,
+    parse_movie_title, parse_quality, parse_release_group, stated_episodes, ParsedEpisodeInfo,
+    ParsedMovieInfo, ReleaseType,
 };
 pub use profiles::{
     compare_quality_and_revision, ArrQualityProfile, DelayProfile, MediaKindDefaultWrapper,

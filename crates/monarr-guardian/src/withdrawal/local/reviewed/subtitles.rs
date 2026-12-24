@@ -5,9 +5,12 @@ use super::*;
 use crate::withdrawal::preference::tagged_language;
 use monarr_core::mediainfo::MediaSubtitleTrack;
 
-pub(super) const FOREIGN: Held = "Other files share its name that Monarr did not add.";
-pub(super) const CHANGED: Held = "Its subtitle files changed after Monarr saved them.";
-pub(super) const UNMATCHED: Held = "The smaller copy lacks one of its subtitle languages.";
+pub(super) const FOREIGN: Held =
+    Cow::Borrowed("Other files share its name that Monarr did not add.");
+pub(super) const CHANGED: Held =
+    Cow::Borrowed("Its subtitle files changed after Monarr saved them.");
+pub(super) const UNMATCHED: Held =
+    Cow::Borrowed("The smaller copy lacks one of its subtitle languages.");
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub(super) struct Subtitle {
