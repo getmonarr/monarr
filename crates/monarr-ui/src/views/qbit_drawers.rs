@@ -3331,6 +3331,26 @@ fn render_storage_tools(app: AppState, ctx: StorageToolCtx) -> Vec<AnyView> {
     out
 }
 
+/// What the console heading says about a client. Monarr can reach qBittorrent
+/// while its VPN is down, so the two are reported apart and the VPN comes first.
+fn console_badges(snap: &Value) -> Vec<(&'static str, String)> {
+    let reachable = b_field(snap, &["reachable"]);
+    let (tone, synced) = qbit_freshness_visual(&snap["freshness"], reachable);
+    if !reachable {
+        return vec![(tone, synced)];
+    }
+    let vpn = match s_field(&snap["vpn"], &["health"]) {
+        "bound_connected" => Some(("ok", "VPN connected")),
+        "bound_firewalled" => Some(("warn", "VPN connected · Firewalled")),
+        "bound_disconnected" => Some(("danger", "VPN disconnected")),
+        "interface_missing" => Some(("danger", "VPN interface missing")),
+        _ => None,
+    };
+    let mut badges: Vec<_> = vpn.map(|(t, l)| (t, l.to_string())).into_iter().collect();
+    badges.push((tone, format!("Responding · {synced}")));
+    badges
+}
+
 #[inline(never)]
 pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
     let inst_id = d::sig_str("");
@@ -3481,20 +3501,11 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
                         .cloned()
                         .unwrap_or(Value::Null)
                 });
-                let reach = b_field(&snap, &["reachable"]);
-                let (ft, fl) = qbit_freshness_visual(&snap["freshness"], reach);
                 let name = s_field(&snap, &["display_name", "instance_id"]);
-                let mut bits = vec![
-                    d::strong_t(format!("qBittorrent · {}", or_dash(name))),
-                    d::status_badge(
-                        ft,
-                        if reach {
-                            format!("Connected · {fl}")
-                        } else {
-                            fl
-                        },
-                    ),
-                ];
+                let mut bits = vec![d::strong_t(format!("qBittorrent · {}", or_dash(name)))];
+                for (tone, label) in console_badges(&snap) {
+                    bits.push(d::status_badge(tone, label));
+                }
                 if b_field(&snap, &["read_only"]) {
                     bits.push(d::status_badge("warn", "Read only".into()));
                 }
@@ -4016,6 +4027,41 @@ mod tests {
         let mut stale = review;
         stale["expected_current"] = json!({});
         assert!(!super::reviewed_patch(&stale, "primary", &patch));
+    }
+
+    #[test]
+    fn a_reachable_client_never_reads_as_a_working_vpn() {
+        let heading = |reachable: bool, health: &str| {
+            super::console_badges(
+                &json!({"reachable": reachable, "freshness": {"state": "fresh"},
+                "vpn": {"health": health, "connection_status": "connected"}}),
+            )
+        };
+        for (health, tone, label) in [
+            ("bound_connected", "ok", "VPN connected"),
+            ("bound_firewalled", "warn", "VPN connected · Firewalled"),
+            ("bound_disconnected", "danger", "VPN disconnected"),
+            ("interface_missing", "danger", "VPN interface missing"),
+        ] {
+            assert_eq!(
+                heading(true, health),
+                [
+                    (tone, label.to_string()),
+                    ("ok", "Responding · Synced".to_string())
+                ]
+            );
+        }
+        // No chosen interface, or no answer about it, says nothing about a VPN.
+        for health in ["unbound", "unknown", ""] {
+            assert_eq!(
+                heading(true, health),
+                [("ok", "Responding · Synced".to_string())]
+            );
+        }
+        assert_eq!(
+            heading(false, "bound_connected"),
+            [("danger", "Offline".to_string())]
+        );
     }
 
     #[test]
