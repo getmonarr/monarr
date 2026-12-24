@@ -1457,6 +1457,7 @@ impl BatchReviewReceipt {
 pub enum ReviewScopeKind {
     LibraryStorage,
     LibraryDuplicates,
+    LibraryCleanup,
     TransferRemove,
     GuardianPrune,
     RetentionExecute,

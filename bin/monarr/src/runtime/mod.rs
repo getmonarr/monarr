@@ -633,6 +633,8 @@ pub struct MonarrRuntime {
     /// Only one poster sheet is drawn at a time.
     #[allow(dead_code)]
     poster_sheet_build: tokio::sync::Mutex<()>,
+    #[cfg(all(feature = "media-library", feature = "guardian"))]
+    library_cleanup: library_storage::cleanup::Job,
     globe_inputs_cache: Arc<GlobeInputsCache>,
     #[cfg(feature = "media-subtitles")]
     wanted_subtitles_cache: Arc<WantedSubtitlesCache>,
