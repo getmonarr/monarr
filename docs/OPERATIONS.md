@@ -13,7 +13,13 @@ Monarr fails closed on authentication boundaries:
    - On first start without `MONARR_AUTH_TOKEN`, `docker-entrypoint.sh` generates a 256-bit CSPRNG hex token at `/config/bootstrap.token` (`0600`) and writes `/config/monarr.toml` (`0600`) plus `/config/vault.key` (`0600`).
    - All pre-`gosu` entrypoint operations reject symlinks inside `/config` (`[ -L "$path" ]`), enforce `chown -h` and `set -C` (`noclobber`), and use unpredictable `mktemp -d /tmp/monarr-bootstrap.XXXXXX` directories when `/config` is mounted read-only.
 2. **Bare-Metal / `systemd` (`deploy/monarr.service`):**
-   - Generate `/etc/monarr/monarr.toml` via `monarr init-config --output /etc/monarr/monarr.toml`.
+   - Generate `/etc/monarr/monarr.toml` and anchor `./monarr-data` to an absolute `/var/lib/monarr` `data_dir` so CLI maintenance commands (`db backup`, `drain`) locate `/var/lib/monarr/monarr.db.cli.sock` regardless of the operator's shell `cwd`:
+     ```bash
+     sudo -u monarr /usr/local/bin/monarr init-config --output /var/lib/monarr/monarr.toml
+     sudo -u monarr sed -i 's|\./monarr-data|/var/lib/monarr|g' /var/lib/monarr/monarr.toml
+     sudo install -m 0640 -o root -g monarr /var/lib/monarr/monarr.toml /etc/monarr/monarr.toml
+     sudo rm -f /var/lib/monarr/monarr.toml
+     ```
    - When `monarr serve` starts without `[web].auth_token`, zero configured user accounts, and `auth_bypass_local_lan = false`, it auto-generates `<data_dir>/bootstrap.token` (`0600`) and logs its path.
    - Remote HTTP `/mcp` (`[web].enable_mcp_http = false`, `[mcp].enable_http = false`) and MCP write mutations (`[mcp].read_only = true`) default to **off / read-only** across both bare-metal and Docker.
 
@@ -77,7 +83,7 @@ Same-UID `monarr` CLI commands automatically proxy over the `0600` Unix domain s
 # Docker online compacted VACUUM INTO backup (mode 0600, verified atomic write)
 docker exec monarr monarr db backup /config/backups/monarr-$(date -u +%Y%m%dT%H%M%SZ).db
 
-# Bare-metal / systemd online backup & integrity check
+# Bare-metal / systemd online backup & integrity check (with absolute data_dir = "/var/lib/monarr" in /etc/monarr/monarr.toml)
 sudo -u monarr monarr --config /etc/monarr/monarr.toml db check
 sudo -u monarr monarr --config /etc/monarr/monarr.toml db checkpoint
 sudo -u monarr monarr --config /etc/monarr/monarr.toml db backup /var/lib/monarr/backups/monarr.db

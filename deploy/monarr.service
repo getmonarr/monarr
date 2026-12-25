@@ -5,12 +5,14 @@
 #   sudo install -d -m 0750 -o root -g monarr /etc/monarr
 #   sudo install -d -m 0700 -o monarr -g monarr /var/lib/monarr
 #   sudo -u monarr /usr/local/bin/monarr init-config --output /var/lib/monarr/monarr.toml
+#   sudo -u monarr sed -i 's|\./monarr-data|/var/lib/monarr|g' /var/lib/monarr/monarr.toml
 #   sudo install -m 0640 -o root -g monarr /var/lib/monarr/monarr.toml /etc/monarr/monarr.toml
+#   sudo rm -f /var/lib/monarr/monarr.toml
 #   sudo install -m 0644 deploy/monarr.service /etc/systemd/system/monarr.service
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now monarr.service
 #
-# Optional environment overrides (e.g. RUST_LOG, MONARR_VAULT_KEY_FILE, MONARR_BIND):
+# Optional environment overrides (e.g. RUST_LOG, MONARR_VAULT_KEY_FILE, MONARR_CONFIG):
 #   /etc/monarr/monarr.env
 #
 # First-boot credentials & custody:
@@ -41,7 +43,6 @@ Group=monarr
 UMask=0077
 WorkingDirectory=/var/lib/monarr
 
-Environment="MONARR_DATA_DIR=/var/lib/monarr"
 Environment="MONARR_CONFIG=/etc/monarr/monarr.toml"
 Environment="MIMALLOC_PURGE_DELAY=0"
 Environment="MIMALLOC_PURGE_DECOMMITS=1"
@@ -85,8 +86,9 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 SystemCallArchitectures=native
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Prefix optional /data with '-' per systemd.exec(5) so hosts without /data do not fail with 226/NAMESPACE.
 # Extend ReadWritePaths via `systemctl edit monarr.service` if media/downloads live outside /data.
-ReadWritePaths=/var/lib/monarr /data
+ReadWritePaths=/var/lib/monarr -/data
 
 [Install]
 WantedBy=multi-user.target
