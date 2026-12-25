@@ -200,6 +200,10 @@ reannounce_grace_secs = 300
 # # unless `add_transfer` matches `allowed_write_categories`.
 # read_only = false
 # allowed_write_categories = ["tv-sonarr", "radarr"]
+# # Fail-closed VPN egress policy: when require_vpn_bound = true (or require_vpn_interface is set),
+# # Monarr blocks torrent adds and resumes unless qBittorrent is bound to an active VPN interface.
+# require_vpn_bound = false
+# # require_vpn_interface = "wg0"
 # # Bounded concurrency for per-torrent file/tracker hydration during exhaustive audits.
 # audit_concurrency = 4
 # # Optional remote-to-local path mappings (used for cross-seed, media import, SafeHardlink, and orphan checks):
@@ -217,6 +221,8 @@ reannounce_grace_secs = 300
 # # api_key = "${secret:clients.qbittorrent.seedbox-2.api_key}"
 # default_category = "monarr"
 # read_only = false
+# require_vpn_bound = false
+# # require_vpn_interface = "tun0"
 # audit_concurrency = 4
 # [[clients.qbittorrent_instances.path_mappings]]
 # remote_prefix = "/mnt/seedbox/downloads"
@@ -291,9 +297,11 @@ encrypted_zip = false
 # connections = 2
 # priority = 0
 
-[indexers_proxy]
 # Optional FlareSolverr proxy endpoint for public indexers (never used for BTN/PTP):
+# [indexers_proxy]
 # flaresolverr_url = "http://127.0.0.1:8191/v1"
+# flaresolverr_timeout_secs = 45
+[indexers_proxy]
 flaresolverr_timeout_secs = 45
 
 # [[indexers]]
@@ -362,6 +370,20 @@ inject_paused = false
 link_dir = "./monarr-data/cross-seeds"
 category = "cross-seed"
 max_size_diff_bytes = 5242880
+
+# Optional IRC announce listener (listen_only = true records release metrics without auto-grabbing):
+# [racer]
+# listen_only = true
+# # [[racer.irc_networks]]
+# # name = "example-irc"
+# # tracker_preset = "generic" # "btn" | "ptp" | "generic"
+# # server = "irc.tracker.example"
+# # port = 6697
+# # use_tls = true
+# # nick = "monarr_bot"
+# # nickserv_password = "${secret:racer.example-irc.nickserv_password}"
+# # channels = ["#announces"]
+# # join_on_invite_only = false
 
 [guardian]
 dry_run = true
@@ -494,8 +516,26 @@ dry_run = true
 
 [arr.policy_sync]
 dry_run = true
-source_repo = "TRaSH-Guides"
+source_repo = "TRaSH-Guides/Guides"
 auto_apply_drift = false
+
+# Optional post-process worker concurrency & retention limits:
+# [arr.postprocess]
+# max_concurrent_jobs = 3
+# max_heavy_subprocesses = 1
+# poll_interval_secs = 5
+# job_retention_days = 14
+
+# Optional automated subtitle acquisition & audio/reference sync policy:
+# [arr.subtitles]
+# enabled = true
+# live_enabled = false
+# scan_interval_minutes = 360
+# upgrade_interval_hours = 24
+# sync_mode = "auto"
+# allow_ffsubsync = false
+# sync_timeout_secs = 120
+# sync_max_offset_secs = 60
 
 [arr.requests]
 auto_approve_default = false
@@ -588,6 +628,20 @@ client_secret = ""
 # Keep false so synced YouTube subscriptions are opt-in/selectable per channel:
 default_download_enabled = false
 auto_poll_enabled = true
+
+# Optional outbound/inbound email notifications & MuddleMail / IMAP-SMTP integration:
+# [email]
+# enabled = false
+# mode = "muddlemail" # "muddlemail" | "imap_pop"
+# display_name = "Monarr"
+# notify_to = []
+# notify_on_events = true
+# incoming_protocol = "imap" # "imap" | "pop3"
+# imap_port = 993
+# imap_tls = true
+# smtp_port = 587
+# smtp_tls = true
+# # password = "${secret:email.password}"
 
 # ---- Horizon Multi-Source TV & Movie Schedule Radar + Bounded Curator ----
 

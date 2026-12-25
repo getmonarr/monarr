@@ -411,6 +411,7 @@ impl MonarrRuntime {
             #[cfg(unix)]
             for root in roots.into_iter().take(16) {
                 if let Ok(stat) = rustix::fs::statvfs(&root) {
+                    #[allow(clippy::unnecessary_cast)]
                     let free_bytes = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
                     free_entries.push(json!({
                         "root": root.display().to_string(),
@@ -680,6 +681,13 @@ impl MonarrRuntime {
                 Self::configured_transmissions(&candidate)?;
             }
             validate_assistant_backend_patch(&cfg.web, &candidate.web)?;
+            #[cfg(feature = "mediaserver")]
+            if patch.get("mediaserver").is_some()
+                || (patch.get("modules").is_some()
+                    && candidate.modules.is_enabled(ModuleId::MediaServer))
+            {
+                monarr_mediaserver::MediaServerEngine::validate_config(&candidate.mediaserver)?;
+            }
             if cfg.mcp.http_path != candidate.mcp.http_path
                 || cfg.mcp.auth_token != candidate.mcp.auth_token
             {
@@ -2600,6 +2608,8 @@ impl MonarrRuntime {
         let stored = self.db.list_vault_secrets_meta().await?;
         let mut by_key: std::collections::HashMap<String, monarr_db::VaultSecretMeta> =
             stored.into_iter().map(|m| (m.key.clone(), m)).collect();
+        // Internal runtime signing key sealed in secrets_vault; hidden from user custom slots.
+        by_key.remove("artwork.hmac_secret");
 
         let mut entries = Vec::new();
         for spec in KNOWN_SECRETS {
@@ -2700,6 +2710,12 @@ impl MonarrRuntime {
 
     pub(super) async fn cp_secrets_set(&self, key: &str, req: Value) -> Result<Value> {
         let key = validate_secret_key(key)?;
+        if key == "artwork.hmac_secret" {
+            return Err(MonarrError::Policy(
+                "reserved internal vault key 'artwork.hmac_secret' cannot be modified directly"
+                    .into(),
+            ));
+        }
         if req["action"] == "set_api_plan" {
             return self.set_opensubtitles_plan(&key, &req).await;
         }
@@ -2927,6 +2943,11 @@ impl MonarrRuntime {
 
     pub(super) async fn cp_secrets_delete(&self, key: &str) -> Result<Value> {
         let key = validate_secret_key(key)?;
+        if key == "artwork.hmac_secret" {
+            return Err(MonarrError::Policy(
+                "reserved internal vault key 'artwork.hmac_secret' cannot be deleted".into(),
+            ));
+        }
         if key == PRIMARY_TRANSMISSION_PASSWORD_SLOT {
             let (_, deleted) = Box::pin(self.apply_config_patch_with_primary_meta(
                 json!({"clients": {"transmission": {"password": Value::Null}}}),
@@ -3995,12 +4016,17 @@ impl MonarrRuntime {
         } else {
             None
         };
+        #[cfg(feature = "bt-external")]
+        let (pending_handoff, pending_detail) = match completed {
+            Some(done) => (Some("complete"), done),
+            None => (None, queue_detail),
+        };
         #[cfg(not(feature = "bt-external"))]
-        let completed = None::<String>;
+        let (pending_handoff, pending_detail) = (None::<&'static str>, queue_detail);
         checks.push(json!({
             "id":"pending_duties", "label":"Acquisition jobs and transfer ownership",
-            "status":queue_status, "current_handoff":completed.as_ref().map(|_| "complete"),
-            "detail":completed.unwrap_or(queue_detail)
+            "status":queue_status, "current_handoff":pending_handoff,
+            "detail":pending_detail
         }));
         checks.push(json!({
             "id": "shadow_lock",

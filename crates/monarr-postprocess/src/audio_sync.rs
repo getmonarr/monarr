@@ -9,7 +9,6 @@ use monarr_core::{MonarrError, Result};
 use std::path::Path;
 use std::process::Stdio;
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
-use tokio::process::Command;
 
 const FRAME_MS: i64 = 50;
 const FRAMES_PER_SECOND: usize = 1000 / FRAME_MS as usize;
@@ -90,7 +89,7 @@ async fn decode(bin: &str, video: &Path, seconds: i64, stream_index: u32) -> Res
     if !tokio::fs::metadata(video).await?.is_file() {
         return Err(MonarrError::Policy("expected a local media file".into()));
     }
-    let mut child = Command::new(bin)
+    let mut child = crate::postprocess::sanitized_command(bin)
         .args([
             "-v",
             "error",
@@ -311,6 +310,7 @@ mod tests {
     use crate::{SubtitleSyncEngine, SyncMode};
     use monarr_core::config::SubtitlesModuleConfig;
     use monarr_kernel::{ContainerMemoryBudget, SharedAdmissionController};
+    use tokio::process::Command;
 
     const SRT: &str = "1\n00:00:03,000 --> 00:00:04,000\nHello\n\n2\n00:00:06,000 --> 00:00:08,000\nHow are you?\n\n3\n00:00:10,000 --> 00:00:11,000\nGood.\n\n4\n00:00:15,000 --> 00:00:17,000\nAnd you?\n\n5\n00:00:19,000 --> 00:00:20,000\nFine.\n";
 

@@ -80,16 +80,76 @@ pub(crate) fn is_local_lan_ip(ip: IpAddr) -> bool {
 }
 
 pub(crate) fn has_proxy_forwarding_header(headers: &HeaderMap) -> bool {
-    const PROXY_HEADERS: &[&str; 7] = &[
+    const PROXY_HEADERS: [&str; 7] = [
+        "forwarded",
         "x-forwarded-for",
+        "x-real-ip",
+        "cf-connecting-ip",
+        "true-client-ip",
         "x-forwarded-host",
         "x-forwarded-proto",
-        "forwarded",
-        "cf-connecting-ip",
-        "x-real-ip",
-        "true-client-ip",
     ];
     PROXY_HEADERS.iter().any(|h| headers.contains_key(*h))
+}
+
+fn is_loopback_bind_addr(bind_addr: &str) -> bool {
+    let addr_trim = bind_addr.trim();
+    if let Ok(sa) = addr_trim.parse::<SocketAddr>() {
+        sa.ip().is_loopback()
+    } else {
+        let host = host_without_port(addr_trim);
+        matches!(host.as_str(), "127.0.0.1" | "::1" | "localhost")
+    }
+}
+
+/// True only when a zero-user / unconfigured-token request is explicitly opted into
+/// `allow_unauthenticated_non_loopback`, OR arrives directly from a loopback socket
+/// (or an in-memory loopback router `oneshot` test without `ConnectInfo`) with zero proxy
+/// forwarding headers and `trusted_proxy_hops == 0`.
+pub(crate) fn allows_zero_user_direct_loopback(
+    cfg: &WebConfig,
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+) -> bool {
+    if cfg.allow_unauthenticated_non_loopback {
+        return true;
+    }
+    if cfg.trusted_proxy_hops != 0 || has_proxy_forwarding_header(headers) {
+        return false;
+    }
+    match peer_ip {
+        Some(ip) => monarr_core::net::canonicalize_ip(ip).is_loopback(),
+        None => is_loopback_bind_addr(&cfg.bind_addr),
+    }
+}
+
+fn allows_zero_user_direct_loopback_with_peer(
+    cfg: &WebConfig,
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+) -> bool {
+    if cfg.allow_unauthenticated_non_loopback {
+        return true;
+    }
+    cfg.trusted_proxy_hops == 0
+        && !has_proxy_forwarding_header(headers)
+        && peer_ip.is_some_and(|ip| monarr_core::net::canonicalize_ip(ip).is_loopback())
+}
+
+fn is_private_or_local_host_ip(raw_ip: IpAddr) -> bool {
+    match monarr_core::net::canonicalize_ip(raw_ip) {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || is_cgnat
+        }
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            v6.is_loopback() || is_ula || is_link_local
+        }
+    }
 }
 
 fn host_without_port(host_hdr: &str) -> String {
@@ -385,12 +445,13 @@ fn is_allowed_host(cfg: &WebConfig, raw_host: &str) -> bool {
     if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
         return true;
     }
-    if host
+    if let Ok(ip) = host
         .trim_matches(|c| c == '[' || c == ']')
         .parse::<IpAddr>()
-        .is_ok()
     {
-        return true;
+        if is_private_or_local_host_ip(ip) {
+            return true;
+        }
     }
     let bind_host = host_without_port(&cfg.bind_addr);
     if !bind_host.is_empty() && bind_host != "0.0.0.0" && bind_host != "::" && host == bind_host {
@@ -398,7 +459,16 @@ fn is_allowed_host(cfg: &WebConfig, raw_host: &str) -> bool {
     }
     cfg.allowed_hosts.iter().any(|allowed| {
         let trimmed = allowed.trim();
-        trimmed == "*" || (!trimmed.is_empty() && host_without_port(trimmed) == host)
+        if trimmed == "*" {
+            return true;
+        }
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Ok(v6) = trimmed.parse::<std::net::Ipv6Addr>() {
+            return v6.to_string().to_ascii_lowercase() == host;
+        }
+        host_without_port(trimmed) == host
     })
 }
 
@@ -420,17 +490,25 @@ fn apply_security_headers(resp: &mut Response) {
 
 /// Fail closed if configured to bind non-loopback without `auth_token` (unless explicitly opted out).
 pub fn validate_web_bind_security(cfg: &WebConfig) -> Result<()> {
+    validate_web_bind_security_with_users(cfg, false)
+}
+
+/// Fail closed if configured to bind non-loopback when neither `auth_token` nor an enabled
+/// admin user exists (unless explicitly opted out via `allow_unauthenticated_non_loopback`).
+pub fn validate_web_bind_security_with_users(
+    cfg: &WebConfig,
+    has_enabled_admin_user: bool,
+) -> Result<()> {
     let addr_trim = cfg.bind_addr.trim();
-    let is_loopback = if let Ok(sa) = addr_trim.parse::<SocketAddr>() {
-        sa.ip().is_loopback()
-    } else {
-        let host = host_without_port(addr_trim);
-        matches!(host.as_str(), "127.0.0.1" | "::1" | "localhost")
-    };
+    let is_loopback = is_loopback_bind_addr(addr_trim);
     let has_token = cfg.auth_token.as_ref().is_some_and(|t| !t.is_empty());
-    if !is_loopback && !has_token && !cfg.allow_unauthenticated_non_loopback {
+    if !is_loopback
+        && !has_token
+        && !has_enabled_admin_user
+        && !cfg.allow_unauthenticated_non_loopback
+    {
         return Err(MonarrError::Policy(format!(
-            "refusing unauthenticated non-loopback web bind on '{addr_trim}': set web.auth_token (or explicitly set web.allow_unauthenticated_non_loopback = true)"
+            "refusing unauthenticated non-loopback web bind on '{addr_trim}': set web.auth_token, provision an enabled admin user, or explicitly set web.allow_unauthenticated_non_loopback = true"
         )));
     }
     Ok(())
@@ -505,14 +583,42 @@ pub(crate) async fn local_lan_auth_middleware(
         }
     }
 
-    // Strict full-origin (scheme + host + port) CSRF / CSWSH Origin check on browser
-    // state-mutating requests and WebSocket upgrades when an Origin header is sent.
+    // Strict full-origin (scheme + host + port) CSRF / CSWSH guard on browser
+    // state-mutating requests and WebSocket upgrades, including mandatory matching
+    // Origin and Sec-Fetch-Site validation whenever session cookie auth is used.
     let is_ws_upgrade = req
         .headers()
         .get(header::UPGRADE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
     if matches!(req.method().as_str(), "POST" | "PUT" | "PATCH" | "DELETE") || is_ws_upgrade {
+        let has_session_cookie = auth::extract_session_cookie(req.headers()).is_some();
+        let has_non_cookie_cred = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| !v.trim().is_empty())
+            || req
+                .headers()
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| !v.trim().is_empty());
+        let uses_cookie_auth = has_session_cookie && !has_non_cookie_cred;
+
+        if has_session_cookie {
+            let is_cross_site_fetch = req
+                .headers()
+                .get("sec-fetch-site")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"));
+            if is_cross_site_fetch {
+                let mut resp =
+                    json_err(StatusCode::FORBIDDEN, "cross-origin request blocked (CSRF)");
+                apply_security_headers(&mut resp);
+                return resp;
+            }
+        }
+
         if let Some(origin_hdr) = req.headers().get(header::ORIGIN) {
             let exp_scheme = expected_origin_scheme(&eff_cfg, req.headers(), peer_ip);
             let origin_ok = origin_hdr.to_str().ok().is_some_and(|origin_str| {
@@ -527,6 +633,19 @@ pub(crate) async fn local_lan_auth_middleware(
                 apply_security_headers(&mut resp);
                 return resp;
             }
+        } else if uses_cookie_auth
+            && (req.headers().contains_key(header::HOST)
+                || peer_ip.is_some()
+                || req.headers().contains_key("sec-fetch-site")
+                || req.headers().contains_key("sec-fetch-mode")
+                || req.headers().contains_key(header::REFERER))
+        {
+            let mut resp = json_err(
+                StatusCode::FORBIDDEN,
+                "cross-origin request blocked (CSRF): Origin header required for session cookie auth",
+            );
+            apply_security_headers(&mut resp);
+            return resp;
         }
     }
 
@@ -770,7 +889,24 @@ pub(crate) async fn prowlarr_gate_middleware(
             hdr_ok || q_valid == Some(true)
         }
     } else {
-        true
+        let peer_ip = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(sa)| sa.ip());
+        let has_verified_internal = (live_cfg.auth_bypass_local_lan
+            && req
+                .headers()
+                .get(INTERNAL_LAN_BYPASS_HEADER)
+                .and_then(|v| v.to_str().ok())
+                == Some(LAN_BYPASS_NONCE.as_str()))
+            || req
+                .headers()
+                .get(auth::INTERNAL_SESSION_AUTH_HEADER)
+                .and_then(|v| v.to_str().ok())
+                == Some(auth::SESSION_AUTH_NONCE.as_str());
+        has_verified_internal
+            || (allows_zero_user_direct_loopback(&live_cfg, req.headers(), peer_ip)
+                && !control_has_db_users(&gate.control).await)
     };
     if !authorized {
         return (
@@ -996,10 +1132,8 @@ pub(crate) async fn validate_torznab_api_key(
     if cfg.allow_unauthenticated_non_loopback {
         return Some(open);
     }
-    let peer_ip = connect_info.map(|sa| monarr_core::net::canonicalize_ip(sa.ip()));
-    let direct_loopback =
-        peer_ip.is_some_and(|ip| ip.is_loopback()) && !has_proxy_forwarding_header(headers);
-    if !direct_loopback {
+    let peer_ip = connect_info.map(|sa| sa.ip());
+    if !allows_zero_user_direct_loopback_with_peer(cfg, headers, peer_ip) {
         return None;
     }
     (!control_has_db_users(control).await).then_some(open)
@@ -1149,6 +1283,38 @@ pub(crate) async fn arr_compat_gate_middleware(
             .find(|(k, _)| k == "apikey")
             .map(|(_, v)| v.into_owned())
     });
+    let has_dedicated_arr_key = match domain {
+        arr_compat::ArrCompatDomain::Sonarr => {
+            non_empty_secret(&live_cfg.sonarr_compat_api_key).is_some()
+        }
+        arr_compat::ArrCompatDomain::Radarr => {
+            non_empty_secret(&live_cfg.radarr_compat_api_key).is_some()
+        }
+    };
+    let has_any_arr_key = has_dedicated_arr_key || non_empty_secret(&live_cfg.auth_token).is_some();
+    if !has_any_arr_key {
+        let peer_ip = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(sa)| sa.ip());
+        let has_verified_internal = (live_cfg.auth_bypass_local_lan
+            && req
+                .headers()
+                .get(INTERNAL_LAN_BYPASS_HEADER)
+                .and_then(|v| v.to_str().ok())
+                == Some(LAN_BYPASS_NONCE.as_str()))
+            || req
+                .headers()
+                .get(auth::INTERNAL_SESSION_AUTH_HEADER)
+                .and_then(|v| v.to_str().ok())
+                == Some(auth::SESSION_AUTH_NONCE.as_str());
+        if !has_verified_internal
+            && (!allows_zero_user_direct_loopback(&live_cfg, req.headers(), peer_ip)
+                || control_has_db_users(&gate.control).await)
+        {
+            return arr_compat::unauth_response();
+        }
+    }
     if !arr_compat::check_arr_auth(&live_cfg, domain, req.headers(), q_apikey.as_deref()) {
         return arr_compat::unauth_response();
     }
@@ -1261,6 +1427,19 @@ pub(crate) async fn seerr_compat_gate_middleware(
             .find(|(k, _)| k == "apikey")
             .map(|(_, v)| v.into_owned())
     });
+    let has_any_seerr_key = non_empty_secret(&live_cfg.seerr_compat_api_key).is_some()
+        || non_empty_secret(&live_cfg.auth_token).is_some();
+    if !has_any_seerr_key && principal.is_none() {
+        let peer_ip = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(sa)| sa.ip());
+        if !allows_zero_user_direct_loopback(&live_cfg, req.headers(), peer_ip)
+            || control_has_db_users(&gate.control).await
+        {
+            return seerr_compat::unauth_response();
+        }
+    }
     if !seerr_compat::check_seerr_auth(&live_cfg, req.headers(), q_apikey.as_deref()) {
         return seerr_compat::unauth_response();
     }

@@ -20,7 +20,6 @@
     'crossseed',
     'guardian',
     'racer',
-    'maker',
     'transcode',
     'integrity',
     'collections',
@@ -480,7 +479,7 @@
       });
 
       if (countBadge) {
-        countBadge.textContent = ordered.length + ' / ' + ALL_FEATURES.length + ' modules · ' + matchedPreset;
+        countBadge.textContent = ordered.length + ' / ' + ALL_FEATURES.length + ' runtime modules · ' + matchedPreset;
       }
 
       if (matchedPreset === 'full') {

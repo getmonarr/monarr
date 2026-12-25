@@ -119,7 +119,7 @@ fn unmatched_videos(
 ) -> Result<Vec<String>> {
     let rows = c
         .prepare_cached(
-            "SELECT a.path,n.index_number,n.secondary_index,n.title FROM media_files f
+            "SELECT a.path,n.index_number,n.secondary_index,n.title,f.catalog_item_id FROM media_files f
              JOIN media_file_details d ON d.media_file_id=f.id
              JOIN catalog_nodes n ON n.id=json_extract(d.node_ids_json,'$[0]')
              JOIN media_files a ON a.catalog_item_id=f.catalog_item_id
@@ -131,28 +131,67 @@ fn unmatched_videos(
         .and_then(|mut q| {
             q.query_map([old, new], |r| {
                 let place: [Option<i64>; 2] = [r.get(1)?, r.get(2)?];
-                Ok((r.get::<_, String>(0)?, place, r.get::<_, String>(3)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    place,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
             })?
             .collect::<monarr_db::rusqlite::Result<Vec<_>>>()
         })
         .map_err(|e| MonarrError::Database(e.to_string()))?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(path, [season, number], title)| {
-            let path = Path::new(&path);
-            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-            let title = format!(" {} ", episode::words(&title));
-            let titled = format!(" {} ", episode::words(&stem)).contains(&title);
-            let other = !titled
-                && monarr_scoring::stated_episodes(&stem).is_some_and(|(s, numbers)| {
-                    season != Some(s.into()) || !numbers.iter().any(|n| number == Some((*n).into()))
-                });
-            (!other).then(|| {
-                let name = path.file_name().unwrap_or(path.as_os_str());
-                name.to_string_lossy().into_owned()
-            })
-        })
-        .collect())
+    let mut exists_stmt = c
+        .prepare_cached(
+            "SELECT EXISTS(
+                SELECT 1 FROM catalog_nodes x
+                WHERE x.catalog_item_id=?1
+                  AND x.node_kind='episode'
+                  AND x.index_number=?2
+                  AND x.secondary_index=?3
+            )",
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    let mut out = Vec::new();
+    for (path, [season, number], title, item_id) in rows {
+        let path = Path::new(&path);
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let title = format!(" {} ", episode::words(&title));
+        let titled = format!(" {} ", episode::words(&stem)).contains(&title);
+        let other = if titled {
+            false
+        } else if let Some((s, numbers)) = monarr_scoring::stated_episodes(&stem) {
+            let differs =
+                season != Some(s.into()) || !numbers.iter().any(|n| number == Some((*n).into()));
+            if !differs {
+                false
+            } else if s == 0 && season != Some(0) {
+                true
+            } else {
+                let mut mapped_in_catalog = false;
+                for n in &numbers {
+                    let found: bool = exists_stmt
+                        .query_row(
+                            monarr_db::rusqlite::params![&item_id, i64::from(s), i64::from(*n)],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    if found {
+                        mapped_in_catalog = true;
+                        break;
+                    }
+                }
+                mapped_in_catalog
+            }
+        } else {
+            false
+        };
+        if !other {
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            out.push(name.to_string_lossy().into_owned());
+        }
+    }
+    Ok(out)
 }
 
 fn lookup_bound(
@@ -496,7 +535,7 @@ impl GuardianEngine {
             || !self.storage_recycling_allowed(policy)
             || StoragePolicy::load(&self.db).await? != *policy
             || self.playback_hold().is_none_or(|check| check())
-            || self.transfers.qbit_backends().await.is_empty()
+            || self.transfers.bt_backends().await.is_empty()
         {
             return Ok(false);
         }
@@ -574,7 +613,7 @@ impl GuardianEngine {
             self.check_storage_authority(&gate, p.kind, policy).await?;
         }
         self.db.ensure_catalog_acquisition_allowed(&p.item).await?;
-        if self.transfers.qbit_backends().await.is_empty()
+        if self.transfers.bt_backends().await.is_empty()
             || lookup(&self.db, old, new, mode).await?.as_ref() != Some(&p)
             || p.inspect_at(&p.original).as_ref() != Some(&files)
             || self.playback_hold().is_none_or(|check| check())
@@ -632,7 +671,7 @@ impl GuardianEngine {
                 .verify_unseeded_staged_payload(identity, &dest, &a.path)
                 .await?;
             self.db.ensure_catalog_acquisition_allowed(&p.item).await?;
-            if self.transfers.qbit_backends().await.is_empty()
+            if self.transfers.bt_backends().await.is_empty()
                 || lookup(&self.db, old, new, Original::Staged).await?.as_ref() != Some(&p)
                 || no_sidecars(&a.path) != Some(true)
             {
@@ -688,7 +727,7 @@ impl GuardianEngine {
         };
         if !permitted()
             || StoragePolicy::load(&self.db).await? != *policy
-            || self.transfers.qbit_backends().await.is_empty()
+            || self.transfers.bt_backends().await.is_empty()
         {
             return Ok(false);
         }
@@ -765,7 +804,7 @@ impl GuardianEngine {
         if self
             .scheduled_write_gate()
             .is_none_or(|g| !Arc::ptr_eq(&g, &gate))
-            || self.transfers.qbit_backends().await.is_empty()
+            || self.transfers.bt_backends().await.is_empty()
             || StoragePolicy::load(&self.db).await? != *policy
             || lookup(&self.db, old, new, Original::Replaced)
                 .await?

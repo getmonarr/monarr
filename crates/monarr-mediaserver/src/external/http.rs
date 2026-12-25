@@ -8,7 +8,7 @@ use monarr_kernel::{
 };
 use reqwest::header::{HeaderValue, AUTHORIZATION};
 use reqwest::{Client, RequestBuilder, StatusCode, Url};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -79,6 +79,22 @@ struct ExternalMediaSource {
     id: String,
 }
 
+/// Declarative sync specification for an external Jellyfin/Emby media server (`P1-18`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalServerSyncSpec {
+    pub scope: Scope,
+    pub origin: String,
+    #[serde(default)]
+    pub allow_refresh: bool,
+    #[serde(default)]
+    pub include_watch_state: bool,
+    /// When `true`, allows `http://` strictly for literal loopback, RFC1918, and IPv6 ULA
+    /// IP addresses. Public IPs, link-local/metadata IPs, and DNS hostnames always require
+    /// `https://`.
+    #[serde(default)]
+    pub allow_insecure_lan_http: bool,
+}
+
 impl LibraryClient {
     /// Construct a validated external library client pinned to `scope` and `origin`.
     pub fn new(
@@ -87,9 +103,32 @@ impl LibraryClient {
         token: SecretString,
         allow_refresh: bool,
     ) -> Result<Self> {
+        Self::new_with_lan_http_policy(scope, origin, token, allow_refresh, false)
+    }
+
+    /// Construct a validated external library client from a declarative [`ExternalServerSyncSpec`].
+    pub fn from_sync_spec(spec: &ExternalServerSyncSpec, token: SecretString) -> Result<Self> {
+        Ok(Self::new_with_lan_http_policy(
+            spec.scope.clone(),
+            &spec.origin,
+            token,
+            spec.allow_refresh,
+            spec.allow_insecure_lan_http,
+        )?
+        .with_watch_state(spec.include_watch_state))
+    }
+
+    /// Construct a validated external library client with explicit LAN plain-HTTP opt-in (`P1-18`).
+    pub fn new_with_lan_http_policy(
+        scope: Scope,
+        origin: &str,
+        token: SecretString,
+        allow_refresh: bool,
+        allow_insecure_lan_http: bool,
+    ) -> Result<Self> {
         validate_scope(&scope)?;
         validate_token(&token)?;
-        let (base_url, base_prefix) = validate_origin(origin)?;
+        let (base_url, base_prefix) = validate_origin_with_policy(origin, allow_insecure_lan_http)?;
         let client = HttpClientPool::try_shared()?.no_redirect_lan_safe().clone();
         Ok(Self {
             scope,
@@ -437,7 +476,20 @@ fn validate_token(token: &SecretString) -> Result<()> {
     Ok(())
 }
 
-fn validate_origin(origin: &str) -> Result<(Url, String)> {
+fn is_lan_http_eligible_ip(ip: IpAddr) -> bool {
+    match canonicalize_ip(ip) {
+        IpAddr::V4(v4) => v4.is_private(),
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            (seg0 & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+fn validate_origin_with_policy(
+    origin: &str,
+    allow_insecure_lan_http: bool,
+) -> Result<(Url, String)> {
     let trimmed = origin.trim();
     if trimmed.is_empty() || trimmed.contains(['\\', '\0', '\r', '\n']) {
         return Err(MonarrError::Policy(
@@ -489,14 +541,18 @@ fn validate_origin(origin: &str) -> Result<(Url, String)> {
         .host_str()
         .ok_or_else(|| MonarrError::Policy("external media server origin missing host".into()))?;
     let clean_host = host.trim_matches(['[', ']']);
-    let is_literal_loopback = clean_host
-        .parse::<IpAddr>()
-        .is_ok_and(|ip| canonicalize_ip(ip).is_loopback());
+    let parsed_ip = clean_host.parse::<IpAddr>().ok().map(canonicalize_ip);
+    let is_literal_loopback = parsed_ip.is_some_and(|ip| ip.is_loopback());
+    let is_literal_private_lan = parsed_ip.is_some_and(is_lan_http_eligible_ip);
 
-    if parsed.scheme() != "https" && !is_literal_loopback {
-        return Err(MonarrError::Policy(
-            "external media server origin requires https for non-literal-loopback hosts".into(),
-        ));
+    if parsed.scheme() != "https" {
+        let allowed_plain_http =
+            is_literal_loopback || (allow_insecure_lan_http && is_literal_private_lan);
+        if !allowed_plain_http {
+            return Err(MonarrError::Policy(
+                "external media server origin requires https (or explicit allow_insecure_lan_http on a literal RFC1918/ULA LAN IP)".into(),
+            ));
+        }
     }
 
     let prefix = parsed.path().trim_end_matches('/').to_string();
@@ -982,6 +1038,57 @@ mod tests {
             assert!(!msg.contains("ffffffff"));
             assert!(!msg.contains("not-a-timestamp"));
             assert!(!msg.contains(viewer_uuid));
+        }
+    }
+
+    #[test]
+    fn p1_18_allow_insecure_lan_http_permits_private_ip_only_when_opted_in_and_blocks_public_hosts()
+    {
+        let base_spec = ExternalServerSyncSpec {
+            scope: sample_scope(Provider::Jellyfin),
+            origin: "http://192.168.1.20:8096".into(),
+            allow_refresh: false,
+            include_watch_state: false,
+            allow_insecure_lan_http: false,
+        };
+        assert!(LibraryClient::from_sync_spec(&base_spec, SecretString::new("tok-1")).is_err());
+
+        let lan_spec = ExternalServerSyncSpec {
+            allow_insecure_lan_http: true,
+            ..base_spec.clone()
+        };
+        assert!(LibraryClient::from_sync_spec(&lan_spec, SecretString::new("tok-1")).is_ok());
+
+        for lan_origin in [
+            "http://10.0.0.5:8096",
+            "http://172.16.4.10:8096",
+            "http://[fd00::12]:8096",
+        ] {
+            let spec = ExternalServerSyncSpec {
+                origin: lan_origin.into(),
+                ..lan_spec.clone()
+            };
+            assert!(
+                LibraryClient::from_sync_spec(&spec, SecretString::new("tok-1")).is_ok(),
+                "expected LAN IP {lan_origin} to be accepted with allow_insecure_lan_http=true"
+            );
+        }
+
+        for rejected_origin in [
+            "http://example.com:8096",
+            "http://93.184.216.34:8096",
+            "http://169.254.169.254:80",
+            "http://169.254.10.20:8096",
+            "http://jellyfin.local:8096",
+        ] {
+            let spec = ExternalServerSyncSpec {
+                origin: rejected_origin.into(),
+                ..lan_spec.clone()
+            };
+            assert!(
+                LibraryClient::from_sync_spec(&spec, SecretString::new("tok-1")).is_err(),
+                "expected {rejected_origin} to be rejected even with allow_insecure_lan_http=true"
+            );
         }
     }
 }

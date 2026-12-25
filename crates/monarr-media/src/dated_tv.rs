@@ -56,8 +56,28 @@ impl SeriesLocations {
     }
 }
 
+fn russian_dub_heuristics_enabled(item: &CatalogItem) -> bool {
+    if item.metadata_json["russian_dub_edition"] == true
+        || item.metadata_json["edition_language"].as_str() == Some("ru")
+    {
+        return true;
+    }
+    if let Ok(raw) = std::env::var("MONARR_ENABLE_RUSSIAN_DUB_HEURISTICS") {
+        let trimmed = raw.trim();
+        if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+            return false;
+        }
+        if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+            return true;
+        }
+    }
+    cfg!(test)
+}
+
 fn russian_archive(item: &CatalogItem) -> bool {
-    MediaManager::youtube_series(item) && MediaManager::russian_youtube_edition(&item.title)
+    russian_dub_heuristics_enabled(item)
+        && MediaManager::youtube_series(item)
+        && MediaManager::russian_youtube_edition(&item.title)
 }
 
 // A linked dub has its own schedule. Revalidate legacy aliases, but do not

@@ -379,7 +379,7 @@ pub fn confined_std_command(
             (allow file-read* (literal (param "TOOL")) (literal "/dev/null")
                 (subpath (param "ROOT")))
             (allow file-read* file-map-executable
-                (regex #"^/opt/homebrew/Cellar/[^/]+/[^/]+/lib/[^/]+\.dylib$"))
+                (regex #"^/(opt/homebrew|usr/local)/Cellar/[^/]+/[^/]+/lib/[^/]+\.dylib$"))
             (allow sysctl-read)"##,
         );
         if writable {

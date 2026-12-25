@@ -8,13 +8,16 @@ services:
       args:
         MONARR_FEATURES: ${MONARR_FEATURES:-full}
         MONARR_USENET_TOOLS: ${MONARR_USENET_TOOLS:-false}
+        MONARR_GIT_SHA: ${MONARR_GIT_SHA:-}
+        MONARR_BUILD_UTC: ${MONARR_BUILD_UTC:-}
+        SOURCE_DATE_EPOCH: ${SOURCE_DATE_EPOCH:-}
     container_name: monarr
     restart: unless-stopped
     # Exceeds Monarr's 15s shutdown_timeout_secs so SQLite WAL truncates cleanly on stop
     stop_grace_period: 25s
     cap_drop:
       - ALL
-    # Minimal caps required for entrypoint volume ownership fixups and gosu privilege drop to PUID:PGID.
+    # Minimal caps required for entrypoint volume ownership fixups and setpriv privilege drop to PUID:PGID.
     # KILL lets root tini forward SIGTERM to Monarr after it drops to PUID; without it `docker stop`
     # ends in SIGKILL and the shutdown path (WAL truncation) never runs.
     cap_add:
@@ -80,8 +83,9 @@ services:
   # Mode B (Default Docker Sidecar): Unmodified qBittorrent-nox v5.3.1 (WebAPI 2.16.2)
   # Enable with: docker compose --profile qbit up -d
   #
-  # License boundary: base ghcr.io/getmonarr/monarr stays 100% pure Rust (MIT/Apache-2.0)
-  # with zero GPLv3+ binaries bundled. This profile pulls the official upstream image directly.
+  # License boundary: the Monarr binary is 100% MIT/Apache-2.0 pure Rust with zero GPLv3+
+  # binaries; the official container image aggregates unmodified Debian `ffmpeg` (and optional
+  # `par2`) out-of-process and omits `qbittorrent-nox`. This profile pulls upstream qBittorrent directly.
   #
   # Connect from Monarr via: http://qbittorrent:8080 (same Compose bridge network).
   # Pre-create & chown host dirs before first start when running non-root (`user:` below):

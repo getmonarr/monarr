@@ -68,6 +68,12 @@ async fn serve_fixture(listener: tokio::net::TcpListener, observed: Arc<StdMutex
             "[]".to_owned()
         } else if path.starts_with("/api/v2/sync/maindata?rid=") {
             json!({"full_update":true,"rid":1,"torrents":{}}).to_string()
+        } else if path == "/api/v2/app/preferences" {
+            json!({"current_network_interface":"","current_interface_address":"","anonymous_mode":false}).to_string()
+        } else if path == "/api/v2/app/networkInterfaceList" {
+            "[]".to_owned()
+        } else if path == "/api/v2/transfer/info" {
+            json!({"connection_status":"connected"}).to_string()
         } else if path == "/api/v2/app/buildInfo" {
             json!({"libtorrent":"2.0.11"}).to_string()
         } else if path == "/api/v2/app/webapiVersion" {

@@ -1698,7 +1698,7 @@ impl McpServer {
                     .unwrap_or_default();
                 Ok(rle_encode_piece_states(hash, &pieces))
             }
-            "monarr_bt_peers_ban" => {
+            "monarr_bt_peers_ban" | "monarr_qbit_peers_ban" => {
                 let peers: Vec<String> = args
                     .get("peers")
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -1709,9 +1709,9 @@ impl McpServer {
                     .filter(|p| !p.is_empty())
                     .collect();
                 if cleaned.is_empty() {
-                    return Err(MonarrError::Parse(
-                        "monarr_bt_peers_ban requires non-empty 'peers' string array".into(),
-                    ));
+                    return Err(MonarrError::Parse(format!(
+                        "{name} requires non-empty 'peers' string array"
+                    )));
                 }
                 let action_desc = format!("bt_peers_ban:{}", cleaned.join(","));
                 self.check_read_only(name, &action_desc).await?;
@@ -3690,7 +3690,7 @@ impl McpServer {
                     .await?;
                 Ok(self.fence_payload_live(res).await)
             }
-            "monarr_bt_categories_tags" => {
+            "monarr_bt_categories_tags" | "monarr_qbit_categories_tags" => {
                 let instance_id = opt_str(&args, "instance_id");
                 let categories = self.control.bt_list_categories(instance_id).await?;
                 let tags = self.control.bt_list_tags(instance_id).await?;
@@ -7068,13 +7068,22 @@ mod parity_tests {
         let dispatch_body = &src[fn_start..fn_end];
         let mut dispatched_names = HashSet::new();
         for line in dispatch_body.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("\"monarr_") {
-                if let Some(end_q) = rest.find('"') {
-                    let after_q = rest[end_q + 1..].trim_start();
-                    if after_q.starts_with("=>") || after_q.starts_with('|') {
-                        dispatched_names.insert(format!("monarr_{}", &rest[..end_q]));
+            let trimmed = line.trim().trim_start_matches('|').trim_start();
+            if trimmed.starts_with("\"monarr_")
+                && (trimmed.contains("=>") || trimmed.ends_with('|'))
+            {
+                let mut rest = trimmed;
+                while let Some(start) = rest.find("\"monarr_") {
+                    let after_open = &rest[start + 1..];
+                    let Some(end_q) = after_open.find('"') else {
+                        break;
+                    };
+                    let candidate = &after_open[..end_q];
+                    let tail = after_open[end_q + 1..].trim_start();
+                    if tail.starts_with("=>") || tail.starts_with('|') {
+                        dispatched_names.insert(candidate.to_string());
                     }
+                    rest = &after_open[end_q + 1..];
                 }
             }
         }

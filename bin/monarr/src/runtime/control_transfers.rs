@@ -753,19 +753,20 @@ impl MonarrRuntime {
                 let facts = {
                     let _ = &lib_paths;
                     let _ = &lib_inodes;
-                    let mut f = monarr_core::SafetyEvidenceFacts::default();
-                    f.instance_id = Some(tr.instance_id.clone());
-                    f.info_hash = tr.info_hash.clone();
-                    f.attempt_generation = attempts
-                        .get(&key)
-                        .and_then(|a| i64::try_from(a.generation).ok());
-                    f.delete_policy = Some(policy);
-                    f.legacy_hnr_protected = legacy_hnr_hashes.contains(&key);
-                    f.guardian_enabled = false;
-                    f.guardian_healthy = false;
-                    f.target_present = true;
-                    f.evidence_timestamp = Some(now);
-                    f
+                    monarr_core::SafetyEvidenceFacts {
+                        instance_id: Some(tr.instance_id.clone()),
+                        info_hash: tr.info_hash.clone(),
+                        attempt_generation: attempts
+                            .get(&key)
+                            .and_then(|a| i64::try_from(a.generation).ok()),
+                        delete_policy: Some(policy),
+                        legacy_hnr_protected: legacy_hnr_hashes.contains(&key),
+                        guardian_enabled: false,
+                        guardian_healthy: false,
+                        target_present: true,
+                        evidence_timestamp: Some(now),
+                        ..Default::default()
+                    }
                 };
                 target_facts.insert(key, facts);
             }
@@ -3828,7 +3829,13 @@ impl MonarrRuntime {
                 }
                 let fresh = qb.sync_freshness().await.state == monarr_core::QbitSyncStateKind::Fresh;
                 let srv = qb.cached_server_state().await;
-                let rss = Self::read_managed_rss_for_cfg(&cfg_snap, &qbit_cfg);
+                let rss = tokio::task::spawn_blocking({
+                    let cfg_c = cfg_snap.clone();
+                    let qb_c = qbit_cfg.clone();
+                    move || Self::read_managed_rss_for_cfg(&cfg_c, &qb_c)
+                })
+                .await
+                .unwrap_or(None);
                 let mut telem = QbitTunerTelemetry::from_server_state(&srv, rss);
                 telem.stale_or_paused |= !fresh;
                 let (proposal, evaluation, patch) = if active.is_some() {

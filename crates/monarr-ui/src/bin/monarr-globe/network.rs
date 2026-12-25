@@ -1,6 +1,4 @@
 use super::{geo::dot, Point, Reader, MAX_BYTES};
-use std::cmp::Ordering;
-use std::collections::{BTreeSet, BinaryHeap};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 
@@ -19,25 +17,22 @@ struct Link {
     line: Vec<Point>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 struct Candidate {
     node: usize,
     km: f64,
 }
 
-// All weights are finite, nonnegative distances. Pop the cheapest one first.
-impl Eq for Candidate {}
-impl Ord for Candidate {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .km
-            .total_cmp(&self.km)
-            .then_with(|| other.node.cmp(&self.node))
-    }
-}
-impl PartialOrd for Candidate {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+fn push_nearest(top: &mut Vec<Candidate>, cap: usize, node: usize, km: f64) {
+    let pos = top
+        .iter()
+        .position(|c| km.total_cmp(&c.km).then_with(|| node.cmp(&c.node)).is_lt())
+        .unwrap_or(top.len());
+    if pos < cap {
+        if top.len() == cap {
+            top.pop();
+        }
+        top.insert(pos, Candidate { node, km });
     }
 }
 
@@ -156,7 +151,7 @@ impl FiberGraph {
         let Some(home) = self.home else { return false };
         self.costs.fill(f64::INFINITY);
         self.parent.fill(None);
-        let mut queue = BinaryHeap::new();
+        let mut queue = Vec::new();
         for Candidate { node, km } in self.nearest(home) {
             self.costs[node] = km * 1.35;
             queue.push(Candidate {
@@ -164,7 +159,12 @@ impl FiberGraph {
                 km: self.costs[node],
             });
         }
-        while let Some(Candidate { node, km }) = queue.pop() {
+        while let Some((idx, &Candidate { node, km })) = queue
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.km.total_cmp(&b.km).then_with(|| a.node.cmp(&b.node)))
+        {
+            queue.swap_remove(idx);
             if km > self.costs[node] {
                 continue;
             }
@@ -209,8 +209,7 @@ impl FiberGraph {
                 start = from;
             }
             let mut overland = home.km(self.nodes[start].point) + self.nodes[end].point.km(peer);
-            let mut cables = BTreeSet::new();
-            let mut landings = BTreeSet::new();
+            let mut landings: Vec<(u64, u64)> = Vec::new();
             if steps.is_empty() {
                 route.push(self.nodes[start].point);
             }
@@ -231,12 +230,14 @@ impl FiberGraph {
                 }
                 route.subsea_km += link.km as u32;
                 let cable = &self.names[link.cable];
-                if !cable.is_empty() && cables.insert(cable) {
+                if !cable.is_empty() && !route.cables.iter().any(|c| c == cable) {
                     route.cables.push(cable.clone());
                 }
                 for node in [&self.nodes[from], &self.nodes[to]] {
                     let p = node.point;
-                    if node.landing && landings.insert((p.lat.to_bits(), p.lon.to_bits())) {
+                    let key = (p.lat.to_bits(), p.lon.to_bits());
+                    if node.landing && !landings.contains(&key) {
+                        landings.push(key);
                         if !node.name.is_empty() {
                             route.landings.push(node.name.clone());
                         }
@@ -257,29 +258,23 @@ impl FiberGraph {
 
 impl FiberGraph {
     fn nearest(&self, point: Point) -> Vec<Candidate> {
-        let candidates = |local: bool| {
-            self.nodes
-                .iter()
-                .enumerate()
-                .filter_map(|(i, n)| {
-                    if local && (n.point.lat - point.lat).abs() > 20. {
-                        return None;
-                    }
-                    let km = point.km(n.point);
-                    (!local || km <= 1800.).then_some(Candidate { node: i, km })
-                })
-                .collect::<Vec<_>>()
-        };
-        let mut list = candidates(true);
-        if list.is_empty() {
-            list = candidates(false);
-            list.sort_unstable_by(|a, b| b.cmp(a));
-            list.truncate(3);
-        } else {
-            list.sort_unstable_by(|a, b| b.cmp(a));
-            list.truncate(6);
+        let mut local = Vec::with_capacity(6);
+        for (i, n) in self.nodes.iter().enumerate() {
+            if (n.point.lat - point.lat).abs() <= 20. {
+                let km = point.km(n.point);
+                if km <= 1800. {
+                    push_nearest(&mut local, 6, i, km);
+                }
+            }
         }
-        list
+        if !local.is_empty() {
+            return local;
+        }
+        let mut global = Vec::with_capacity(3);
+        for (i, n) in self.nodes.iter().enumerate() {
+            push_nearest(&mut global, 3, i, point.km(n.point));
+        }
+        global
     }
 }
 

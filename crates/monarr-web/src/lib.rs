@@ -27,7 +27,8 @@ mod ws;
 pub use assistant_proxy::diagnostics::{local_assessment, scrub as scrub_diagnostic};
 pub use auth::{internal_plex_pin_sentinel, internal_session_auth_header};
 pub use middleware::{
-    internal_lan_bypass_header, validate_web_bind_security, INTERNAL_AUTH_FAILED_HEADER,
+    internal_lan_bypass_header, validate_web_bind_security, validate_web_bind_security_with_users,
+    INTERNAL_AUTH_FAILED_HEADER,
 };
 
 pub(crate) use cache::*;
@@ -1259,7 +1260,15 @@ impl Module for WebServerModule {
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
-        validate_web_bind_security(&self.state.cfg)?;
+        let has_enabled_admin = match self.state.control.seerr_auth_check().await {
+            Ok(v) => v
+                .get("enabled_admins_total")
+                .or_else(|| v.get("admins_total"))
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|n| n > 0),
+            Err(_) => false,
+        };
+        validate_web_bind_security_with_users(&self.state.cfg, has_enabled_admin)?;
         if let Some(mcp) = &self.state.mcp {
             validate_mcp_path(mcp.http_path())?;
         }

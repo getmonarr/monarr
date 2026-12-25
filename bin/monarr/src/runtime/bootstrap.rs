@@ -381,6 +381,11 @@ impl MonarrRuntime {
                 Some(&base_config.usenet.servers),
             )
             .await?;
+            #[cfg(feature = "nas-mediacenter")]
+            {
+                bridge_mediacenter_sidecar_defaults(&mut cfg.web);
+                bridge_mediacenter_sidecar_defaults(&mut base_config.web);
+            }
         } else {
             crate::transition::rehydrate_vault_secrets_with_keys_and_base(
                 &db,
@@ -399,7 +404,12 @@ impl MonarrRuntime {
         let web_listener = if serving && cfg.modules.is_enabled(ModuleId::Web) {
             let boot_data_dir = cfg.general.data_dir.clone();
             ensure_first_boot_auth_token(&db, &boot_data_dir, &mut cfg).await?;
-            monarr_web::validate_web_bind_security(&cfg.web)?;
+            let has_enabled_admin = if cfg!(feature = "requests") {
+                db.has_enabled_admin_user().await?
+            } else {
+                false
+            };
+            monarr_web::validate_web_bind_security_with_users(&cfg.web, has_enabled_admin)?;
             let addr = &cfg.web.bind_addr;
             let listener = tokio::net::TcpListener::bind(addr).await.map_err(|err| {
                 MonarrError::Config(format!("cannot bind web listener {addr}: {err}"))
@@ -758,15 +768,7 @@ impl MonarrRuntime {
             usenet
         };
 
-        let hmac_hex = db
-            .get_or_init_kv_string("artwork.hmac_secret", || {
-                format!(
-                    "{}{}",
-                    uuid::Uuid::new_v4().simple(),
-                    uuid::Uuid::new_v4().simple()
-                )
-            })
-            .await?;
+        let hmac_secret = db.ensure_vault_sealed_artwork_hmac_secret(&vault).await?;
         let art_max_mb = cfg
             .media
             .artwork_cache_max_mb
@@ -774,7 +776,7 @@ impl MonarrRuntime {
         let artwork_store = Arc::new(monarr_storage::ArtworkStore::new(
             cfg.general.data_dir.join("cache").join("artwork"),
             art_max_mb,
-            hmac_hex.as_bytes(),
+            hmac_secret.expose_secret().as_bytes(),
         )?);
 
         #[cfg(feature = "media-library")]
@@ -1097,6 +1099,9 @@ impl MonarrRuntime {
 
         #[cfg(feature = "mediaserver")]
         let mediaserver = {
+            if cfg.modules.is_enabled(ModuleId::MediaServer) {
+                MediaServerEngine::validate_config(&cfg.mediaserver)?;
+            }
             let mut eng = MediaServerEngine::new_with_admission(
                 cfg.mediaserver.clone(),
                 db.clone(),
@@ -2933,11 +2938,27 @@ pub(crate) fn init_persistent_vault(
     let vault = if std::fs::symlink_metadata(&hidden_path).is_err()
         && std::fs::symlink_metadata(&plain_path).is_ok()
     {
-        SecretVault::load_from_key_file(&plain_path)?
+        SecretVault::load_or_init_at_path(&plain_path)?
     } else {
         SecretVault::load_or_init_at_path(&hidden_path)?
     };
     Ok((vault, "data_dir"))
+}
+
+/// Compatibility bridge for `nas-mediacenter` builds running against a hash-locked TOML
+/// where `[web]` sets `assistant_allow_ui_merge = true` while omitting `assistant_url`,
+/// `assistant_auto_triage`, and `tv_gateway_url` for local `127.0.0.1:8788` / `:8765` sidecars.
+#[cfg_attr(not(any(feature = "nas-mediacenter", test)), allow(dead_code))]
+pub(super) fn bridge_mediacenter_sidecar_defaults(web: &mut monarr_core::config::WebConfig) {
+    if web.assistant_allow_ui_merge {
+        if web.assistant_url.is_none() {
+            web.assistant_url = Some("http://127.0.0.1:8788".to_string());
+            web.assistant_auto_triage = true;
+        }
+        if web.tv_gateway_url.is_none() {
+            web.tv_gateway_url = Some("http://127.0.0.1:8765".to_string());
+        }
+    }
 }
 
 pub(super) async fn resolve_config_vault_placeholders(
@@ -6300,5 +6321,48 @@ mod w06_tests {
         let _ = rt2.shutdown(std::time::Duration::from_secs(2)).await;
         drop(rt2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nas_mediacenter_sidecar_bridge_activates_only_when_ui_merge_enabled_and_urls_omitted() {
+        let mut public_default = monarr_core::config::WebConfig::default();
+        assert!(!public_default.assistant_allow_ui_merge);
+        super::bridge_mediacenter_sidecar_defaults(&mut public_default);
+        assert!(public_default.assistant_url.is_none());
+        assert!(!public_default.assistant_auto_triage);
+        assert!(public_default.tv_gateway_url.is_none());
+
+        let mut mediacenter_locked = monarr_core::config::WebConfig {
+            assistant_allow_ui_merge: true,
+            ..Default::default()
+        };
+        super::bridge_mediacenter_sidecar_defaults(&mut mediacenter_locked);
+        assert_eq!(
+            mediacenter_locked.assistant_url.as_deref(),
+            Some("http://127.0.0.1:8788")
+        );
+        assert!(mediacenter_locked.assistant_auto_triage);
+        assert_eq!(
+            mediacenter_locked.tv_gateway_url.as_deref(),
+            Some("http://127.0.0.1:8765")
+        );
+
+        let mut explicit_custom = monarr_core::config::WebConfig {
+            assistant_allow_ui_merge: true,
+            assistant_url: Some("http://127.0.0.1:18788".to_string()),
+            assistant_auto_triage: false,
+            tv_gateway_url: Some("http://127.0.0.1:18765".to_string()),
+            ..Default::default()
+        };
+        super::bridge_mediacenter_sidecar_defaults(&mut explicit_custom);
+        assert_eq!(
+            explicit_custom.assistant_url.as_deref(),
+            Some("http://127.0.0.1:18788")
+        );
+        assert!(!explicit_custom.assistant_auto_triage);
+        assert_eq!(
+            explicit_custom.tv_gateway_url.as_deref(),
+            Some("http://127.0.0.1:18765")
+        );
     }
 }

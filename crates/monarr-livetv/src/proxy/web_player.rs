@@ -37,7 +37,7 @@ use std::process::Stdio;
 use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::io::ReaderStream;
@@ -439,11 +439,11 @@ fn spawn_ffmpeg_fmp4_response(
         "spawning web fMP4 ffmpeg pipeline"
     );
 
-    let mut cmd = Command::new(ffmpeg_bin);
+    let mut cmd = crate::dvr::sanitized_ffmpeg_command(ffmpeg_bin);
     cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
 
     let mut child = match cmd.spawn() {
@@ -470,6 +470,27 @@ fn spawn_ffmpeg_fmp4_response(
     let Some(stdout) = child.stdout.take() else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "ffmpeg stdout missing").into_response();
     };
+    let mut stderr_pipe = child.stderr.take();
+    let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::with_capacity(4096)));
+    let tail_clone = std::sync::Arc::clone(&stderr_tail);
+    let stderr_handle = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        if let Some(ref mut err) = stderr_pipe {
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = err.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut g) = tail_clone.lock() {
+                    if g.len() + n > 4096 {
+                        let drop_n = (g.len() + n - 4096).min(g.len());
+                        g.drain(0..drop_n);
+                    }
+                    g.extend_from_slice(&buf[..n]);
+                }
+            }
+        }
+    });
 
     let feeder_handle = tokio::spawn(async move {
         match source {
@@ -513,16 +534,38 @@ fn spawn_ffmpeg_fmp4_response(
     };
 
     let stream: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, std::io::Error>> + Send>> =
-        Box::pin(futures::stream::unfold(state, |mut st| async move {
-            match st.reader.next().await {
-                Some(Ok(bytes)) => Some((Ok(bytes), st)),
-                Some(Err(e)) => {
-                    warn!(error = %e, "ffmpeg stdout read error");
-                    None
+        Box::pin(futures::stream::unfold(
+            (true, state, AbortOnDrop(stderr_handle), stderr_tail),
+            |(is_initial, mut st, err_guard, tail)| async move {
+                let timeout_dur = if is_initial {
+                    Duration::from_secs(10)
+                } else {
+                    Duration::from_secs(60)
+                };
+                match tokio::time::timeout(timeout_dur, st.reader.next()).await {
+                    Ok(Some(Ok(bytes))) => Some((Ok(bytes), (false, st, err_guard, tail))),
+                    Ok(Some(Err(e))) => {
+                        warn!(error = %e, "ffmpeg stdout read error");
+                        None
+                    }
+                    Ok(None) => None,
+                    Err(_) => {
+                        let raw = tail
+                            .lock()
+                            .map(|g| String::from_utf8_lossy(&g).into_owned())
+                            .unwrap_or_default();
+                        let snippet = monarr_core::redact_url_secrets(raw.trim());
+                        warn!(
+                            initial = is_initial,
+                            timeout_secs = timeout_dur.as_secs(),
+                            stderr = %snippet,
+                            "web fMP4 ffmpeg stream idle timeout"
+                        );
+                        None
+                    }
                 }
-                None => None,
-            }
-        }));
+            },
+        ));
 
     let mut resp = Response::new(Body::from_stream(stream));
     *resp.status_mut() = StatusCode::OK;

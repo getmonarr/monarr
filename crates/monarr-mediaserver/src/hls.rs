@@ -717,7 +717,7 @@ impl HlsSessionManager {
                 let native = if let Some(&cached) = self.inner.native_burst.get() {
                     cached
                 } else {
-                    let mut probe = Command::new(&self.inner.ffmpeg_bin);
+                    let mut probe = sanitized_command(&self.inner.ffmpeg_bin);
                     probe
                         .args(["-nostdin", "-readrate_initial_burst", "1", "-version"])
                         .stdin(Stdio::null())
@@ -736,7 +736,7 @@ impl HlsSessionManager {
                 pace_hls_start(&mut args, re, native);
             }
         }
-        let mut cmd = Command::new(&self.inner.ffmpeg_bin);
+        let mut cmd = sanitized_command(&self.inner.ffmpeg_bin);
         if !self.inner.ffmpeg_prefix_args.is_empty() {
             cmd.args(&self.inner.ffmpeg_prefix_args);
         }
@@ -1938,6 +1938,29 @@ fn parse_hls_dir_pid_and_seq(name: &str) -> Option<(u32, u64)> {
     Some((pid, seq))
 }
 
+pub(crate) fn sanitized_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env_clear();
+    cmd.env("LC_ALL", "C");
+    for key in [
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "LANG",
+        "TZ",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "LIBVA_DRIVER_NAME",
+        "LIBVA_DRIVERS_PATH",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd
+}
+
 fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -1947,7 +1970,13 @@ fn is_pid_alive(pid: u32) -> bool {
     }
     #[cfg(unix)]
     {
-        std::process::Command::new("kill")
+        let kill_bin = if Path::new("/bin/kill").is_file() {
+            "/bin/kill"
+        } else {
+            "/usr/bin/kill"
+        };
+        std::process::Command::new(kill_bin)
+            .env_clear()
             .args(["-0", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -3518,5 +3547,26 @@ mod tests {
         .unwrap();
         assert_eq!(mgr.inner.native_burst.get(), Some(&true));
         mgr.shutdown_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn p1_04a_sanitized_command_scrubs_vault_and_auth_env_vars() {
+        let out = sanitized_command("/usr/bin/env")
+            .output()
+            .await
+            .expect("spawn /usr/bin/env");
+        assert!(out.status.success());
+        let env_text = String::from_utf8_lossy(&out.stdout);
+        for line in env_text.lines() {
+            let key = line.split('=').next().unwrap_or("");
+            assert!(
+                !key.starts_with("MONARR_"),
+                "unexpected MONARR_* variable leaked to child: {key}"
+            );
+            assert_ne!(key, "MONARR_VAULT_KEY");
+            assert_ne!(key, "MONARR_AUTH_TOKEN");
+        }
+        assert!(env_text.lines().any(|l| l == "LC_ALL=C"));
     }
 }

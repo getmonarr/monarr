@@ -495,9 +495,13 @@ impl YouTubeEngine {
             .dns_resolver(Arc::new(
                 monarr_kernel::http::SsrfValidatingResolver::public_only(),
             ))
-            .user_agent("Monarr/0.1 (+https://github.com/monarr/monarr)")
+            .user_agent("Monarr/0.1 (+https://github.com/getmonarr/monarr)")
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .unwrap_or_else(|_| {
+                monarr_kernel::http::HttpClientPool::shared()
+                    .standard()
+                    .clone()
+            });
         Self {
             discovery: Arc::default(),
             cfg: Arc::new(RwLock::new(cfg)),
@@ -4119,7 +4123,8 @@ impl YouTubeEngine {
                     None => wanted::MonitoredSource::Manual { channel_id: owner },
                 });
                 let audio = wanted::required_audio(&item, source.as_ref())?;
-                let verify_speech = audio == Some("ru")
+                let verify_speech = spoken_russian_verification_enabled()
+                    && audio == Some("ru")
                     && require_monitoring
                     && matches!(source.as_ref(), Some(wanted::MonitoredSource::Manual{channel_id})
                     if target_node.as_ref().is_some_and(|n| {
@@ -6198,7 +6203,10 @@ impl YouTubeEngine {
             None,
         );
 
-        let mut child = Command::new(yt_dlp_bin)
+        let mut cmd = Command::new(yt_dlp_bin);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -6367,8 +6375,7 @@ impl YouTubeEngine {
                 res.map_err(|e| MonarrError::Network(format!("yt-dlp wait failed: {e}")))?
             }
             _ = timeout_fut => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                kill_child_process_group(&mut child).await;
                 stdout_task.abort();
                 stderr_task.abort();
                 return Err(MonarrError::Network(format!(
@@ -6376,8 +6383,7 @@ impl YouTubeEngine {
                 )));
             }
             _ = cancel.cancelled() => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                kill_child_process_group(&mut child).await;
                 stdout_task.abort();
                 stderr_task.abort();
                 return Err(MonarrError::Internal("yt-dlp cancelled by shutdown".into()));
@@ -7666,10 +7672,74 @@ async fn clean_staging_media_preserving_cookies(staging_dir: &Path, keep_file: O
     }
 }
 
+fn spoken_russian_verification_enabled() -> bool {
+    if let Ok(raw) = std::env::var("MONARR_YOUTUBE_VERIFY_RUSSIAN_SPEECH") {
+        let trimmed = raw.trim();
+        if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+            return false;
+        }
+        if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+            return true;
+        }
+    }
+    cfg!(test)
+}
+
+async fn kill_child_process_group(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        let kill_bin = if Path::new("/bin/kill").is_file() {
+            "/bin/kill"
+        } else {
+            "/usr/bin/kill"
+        };
+        let _ = std::process::Command::new(kill_bin)
+            .env_clear()
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
 async fn probe_one_binary(bin: &str, flag: &str) -> BinaryStatus {
-    match Command::new(bin).arg(flag).output().await {
-        Ok(out) if out.status.success() => {
-            let line = String::from_utf8_lossy(&out.stdout)
+    let mut cmd = Command::new(bin);
+    cmd.env_clear().env("LC_ALL", "C");
+    for key in ["PATH", "HOME", "TMPDIR", "LANG"] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.arg(flag)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let Ok(mut child) = cmd.spawn() else {
+        return BinaryStatus {
+            available: false,
+            version: None,
+            bin: bin.to_string(),
+            builtin: false,
+        };
+    };
+    let mut stdout_opt = child.stdout.take();
+    let res = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut buf = Vec::with_capacity(512);
+        if let Some(ref mut out) = stdout_opt {
+            use tokio::io::AsyncReadExt;
+            let _ = out.take(4096).read_to_end(&mut buf).await;
+        }
+        let status = child.wait().await.ok()?;
+        status.success().then_some(buf)
+    })
+    .await;
+    match res {
+        Ok(Some(buf)) => {
+            let line = String::from_utf8_lossy(&buf)
                 .lines()
                 .next()
                 .map(str::trim)
@@ -7682,12 +7752,16 @@ async fn probe_one_binary(bin: &str, flag: &str) -> BinaryStatus {
                 builtin: false,
             }
         }
-        _ => BinaryStatus {
-            available: false,
-            version: None,
-            bin: bin.to_string(),
-            builtin: false,
-        },
+        _ => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            BinaryStatus {
+                available: false,
+                version: None,
+                bin: bin.to_string(),
+                builtin: false,
+            }
+        }
     }
 }
 
@@ -9359,9 +9433,13 @@ fn youtube_helper_cause(diagnostic: &str) -> &'static str {
 }
 
 async fn run_bounded_yt_dlp_json(bin: &str, args: &[&str], timeout_secs: u64) -> Result<Vec<u8>> {
-    const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
-    let mut child = Command::new(bin)
+    const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
+    let mut cmd = Command::new(bin);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd
         .args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -9380,28 +9458,36 @@ async fn run_bounded_yt_dlp_json(bin: &str, args: &[&str], timeout_secs: u64) ->
     let out_task = tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
         let mut buf = Vec::new();
+        let mut exceeded = false;
         let mut chunk = [0u8; 8192];
         while let Ok(n) = stdout.read(&mut chunk).await {
             if n == 0 {
                 break;
             }
-            let remaining = MAX_JSON_BYTES.saturating_sub(buf.len());
-            if remaining == 0 {
+            if buf.len().saturating_add(n) > MAX_JSON_BYTES {
+                exceeded = true;
+                let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
                 break;
             }
-            buf.extend_from_slice(&chunk[..n.min(remaining)]);
+            buf.extend_from_slice(&chunk[..n]);
         }
-        buf
+        (buf, exceeded)
     });
     let err_task = tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         while let Ok(n) = stderr.read(&mut chunk).await {
-            if n == 0 || buf.len() >= 16 * 1024 {
+            if n == 0 {
                 break;
             }
-            buf.extend_from_slice(&chunk[..n.min(16 * 1024 - buf.len())]);
+            if buf.len() < 16 * 1024 {
+                let take_n = n.min(16 * 1024 - buf.len());
+                buf.extend_from_slice(&chunk[..take_n]);
+            } else {
+                let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+                break;
+            }
         }
         String::from_utf8_lossy(&buf).trim().to_string()
     });
@@ -9410,9 +9496,8 @@ async fn run_bounded_yt_dlp_json(bin: &str, args: &[&str], timeout_secs: u64) ->
         res = child.wait() => {
             res.map_err(|e| MonarrError::Network(format!("yt-dlp wait failed: {e}")))?
         }
-        _ = tokio::time::sleep(Duration::from_secs(timeout_secs.max(5))) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        _ = tokio::time::sleep(Duration::from_secs(timeout_secs.max(1))) => {
+            kill_child_process_group(&mut child).await;
             out_task.abort();
             err_task.abort();
             return Err(MonarrError::Network(format!(
@@ -9420,8 +9505,13 @@ async fn run_bounded_yt_dlp_json(bin: &str, args: &[&str], timeout_secs: u64) ->
             )));
         }
     };
-    let out_bytes = out_task.await.unwrap_or_default();
+    let (out_bytes, exceeded) = out_task.await.unwrap_or_default();
     let err_str = err_task.await.unwrap_or_default();
+    if exceeded {
+        return Err(MonarrError::Policy(format!(
+            "yt-dlp metadata JSON output exceeded {MAX_JSON_BYTES} byte cap"
+        )));
+    }
     if !status.success() {
         return Err(MonarrError::Network(format!(
             "yt-dlp: {}",
@@ -10123,7 +10213,7 @@ pub mod presets {
             }),
             "preset-kids-tv-720p-h264" => Some(YouTubePresetRow {
                 id: "preset-kids-tv-720p-h264".into(),
-                name: "Kids TV 720p H.264 MP4 (Direct Play)".into(),
+                name: "Direct Play TV 720p (H.264/MP4)".into(),
                 parent_preset_id: Some("preset-plex-tv-date".into()),
                 description: Some("720p AVC1/H.264 + M4A merged to MP4".into()),
                 output_root: None,
@@ -19586,6 +19676,55 @@ echo 'MONARR_META|{"title":"Foreign Video","id":"vidForCh001","duration":60.0,"u
         assert_eq!(
             evaluate_channel_filters(&FeedsDomainConfig::default(), &ch, &entry, false),
             Err("invalid_include_regex".to_string())
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn p1_16_timed_out_yt_dlp_kills_entire_process_group_and_preset_renamed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let preset =
+            presets::builtin_preset_row("preset-kids-tv-720p-h264").expect("builtin preset");
+        assert_eq!(preset.name, "Direct Play TV 720p (H.264/MP4)");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = dir.path().join("mock-ytdlp.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nwait\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let err = run_bounded_yt_dlp_json(script.to_str().unwrap(), &["-J"], 1)
+            .await
+            .expect_err("expected timeout");
+        assert!(err.to_string().contains("timed out"));
+
+        let grandchild_pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let kill_bin = if Path::new("/bin/kill").is_file() {
+            "/bin/kill"
+        } else {
+            "/usr/bin/kill"
+        };
+        let alive = std::process::Command::new(kill_bin)
+            .env_clear()
+            .args(["-0", &grandchild_pid.to_string()])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(
+            !alive,
+            "grandchild pid {grandchild_pid} must be terminated with its process group"
         );
     }
 }

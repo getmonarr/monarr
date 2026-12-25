@@ -466,7 +466,31 @@ impl SecretVault {
         if let Some(vault) = Self::load_from_env_overrides(vault_key_file, vault_key)? {
             return Ok(vault);
         }
-        Self::load_from_key_file(&Self::key_path_for(data_dir))
+        let key_path = Self::key_path_for(data_dir);
+        let link_meta = fs::symlink_metadata(&key_path).map_err(|e| {
+            MonarrError::Config(format!(
+                "failed inspecting vault master key '{}': {e}",
+                key_path.display()
+            ))
+        })?;
+        if link_meta.file_type().is_symlink() {
+            return Err(MonarrError::Config(format!(
+                "refusing symlink at vault master key '{}'",
+                key_path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = link_meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(MonarrError::Config(format!(
+                    "vault master key '{}' has permissive mode {mode:03o}; run `chmod 600` (or 0400) before starting Monarr",
+                    key_path.display()
+                )));
+            }
+        }
+        Self::load_from_key_file(&key_path)
     }
 
     fn load_from_env_overrides(
@@ -526,7 +550,7 @@ impl SecretVault {
                 .open(&resolved_path)
                 .map_err(|e| {
                     MonarrError::Config(format!(
-                        "failed opening vault key file '{}': {e}",
+                        "failed opening vault key file '{}': {e} (for Kubernetes Secret mounts, use subPath with defaultMode: 0400)",
                         key_path.display()
                     ))
                 })?;
@@ -553,7 +577,7 @@ impl SecretVault {
             let mode = opened_meta.permissions().mode() & 0o777;
             if mode & 0o027 != 0 {
                 return Err(MonarrError::Config(format!(
-                    "vault key file '{}' has permissive mode {mode:03o}; restrict permissions to 0400, 0440, or 0600 (no group-write or world access)",
+                    "vault key file '{}' has permissive mode {mode:03o}; restrict permissions to 0400, 0440, or 0600 (no group-write or world access; for Kubernetes Secret mounts, use defaultMode: 0400/0440 or subPath with defaultMode: 0400)",
                     key_path.display()
                 )));
             }
@@ -745,6 +769,130 @@ impl SecretVault {
 
     pub fn key_path_for(data_dir: &Path) -> PathBuf {
         data_dir.join(VAULT_KEY_FILENAME)
+    }
+
+    /// Generate a fresh 32-byte CSPRNG `SecretVault` along with its `0600`-ready
+    /// hex key encoding wrapped in `Zeroizing<String>`.
+    pub fn generate_random() -> Result<(Self, Zeroizing<String>)> {
+        let rng = SystemRandom::new();
+        let mut raw = Zeroizing::new([0u8; 32]);
+        rng.fill(raw.as_mut()).map_err(|_| {
+            MonarrError::Internal("system CSPRNG failure generating vault key".into())
+        })?;
+        let hex_key = Zeroizing::new(hex::encode(raw.as_ref()));
+        Ok((
+            Self {
+                master_key: raw,
+                rng,
+            },
+            hex_key,
+        ))
+    }
+
+    /// Load the existing master key at `key_path`, durably back up its exact key material to
+    /// `backup_path` (`0600`, `O_NOFOLLOW`, `sync_all()` + atomic rename), and stage a fresh
+    /// 32-byte CSPRNG key at `<key_path>.new.<uuid>` (`0600`, `O_NOFOLLOW`, `sync_all()`).
+    ///
+    /// Returns `(old_vault, new_vault, staged_new_key_path)`. Call [`Self::commit_staged_key`]
+    /// only after the SQLite re-seal transaction commits durably.
+    pub fn backup_and_stage_rotated_key(
+        key_path: &Path,
+        backup_path: &Path,
+    ) -> Result<(Self, Self, PathBuf)> {
+        if key_path == backup_path {
+            return Err(MonarrError::Config(
+                "vault key backup_path must differ from active key_path".into(),
+            ));
+        }
+        let active_meta = fs::symlink_metadata(key_path).map_err(|e| {
+            MonarrError::Config(format!(
+                "failed inspecting active vault key '{}': {e}",
+                key_path.display()
+            ))
+        })?;
+        if active_meta.file_type().is_symlink() {
+            return Err(MonarrError::Config(format!(
+                "refusing symlink at active vault key '{}'",
+                key_path.display()
+            )));
+        }
+        if let Ok(meta) = fs::symlink_metadata(backup_path) {
+            if meta.file_type().is_symlink() {
+                return Err(MonarrError::Config(format!(
+                    "refusing symlink at vault key backup '{}'",
+                    backup_path.display()
+                )));
+            }
+        }
+        let old_vault = Self::load_from_key_file(key_path)?;
+        let old_hex = Zeroizing::new(hex::encode(old_vault.master_key.as_ref()));
+
+        let parent = key_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Some(bak_parent) = backup_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(bak_parent)?;
+            set_dir_owner_only(bak_parent);
+        }
+
+        let stage_id = uuid::Uuid::new_v4().simple().to_string();
+        let staged_bak = backup_path.with_extension(format!("bak.tmp.{stage_id}"));
+        write_owner_only_file(&staged_bak, old_hex.as_bytes())?;
+        if let Err(e) = fs::rename(&staged_bak, backup_path) {
+            let _ = fs::remove_file(&staged_bak);
+            return Err(MonarrError::Io(e));
+        }
+        if let Some(bak_parent) = backup_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(dir) = fs::File::open(bak_parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        let verified_bak = Self::load_from_key_file(backup_path)?;
+        if verified_bak.master_key.as_ref() != old_vault.master_key.as_ref() {
+            return Err(MonarrError::Internal(
+                "vault key backup verification mismatch".into(),
+            ));
+        }
+
+        let (new_vault, new_hex) = Self::generate_random()?;
+        let key_name = key_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(VAULT_KEY_FILENAME);
+        let staged_new = parent.join(format!("{key_name}.new.{stage_id}"));
+        write_owner_only_file(&staged_new, new_hex.as_bytes())?;
+        let verified_new = Self::load_from_key_file(&staged_new)?;
+        if verified_new.master_key.as_ref() != new_vault.master_key.as_ref() {
+            let _ = fs::remove_file(&staged_new);
+            return Err(MonarrError::Internal(
+                "staged new vault key verification mismatch".into(),
+            ));
+        }
+        Ok((old_vault, new_vault, staged_new))
+    }
+
+    /// Atomically replace `key_path` with `staged_new_key_path` and fsync the parent directory.
+    pub fn commit_staged_key(staged_new_key_path: &Path, key_path: &Path) -> Result<()> {
+        let link_meta = fs::symlink_metadata(key_path).map_err(|e| {
+            MonarrError::Config(format!(
+                "failed inspecting vault key file '{}' before atomic commit: {e}",
+                key_path.display()
+            ))
+        })?;
+        if link_meta.file_type().is_symlink() {
+            return Err(MonarrError::Config(format!(
+                "refusing to overwrite symlink at vault key '{}'",
+                key_path.display()
+            )));
+        }
+        fs::rename(staged_new_key_path, key_path)?;
+        if let Some(parent) = key_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
     }
 
     /// Encrypt `plaintext` with AES-256-GCM binding AAD to `monarr-secret-v1:<key_name>`.
@@ -1091,8 +1239,10 @@ mod tests {
             fs::set_permissions(&real_key, fs::Permissions::from_mode(0o644)).unwrap();
             let err_perm = SecretVault::load_from_key_file(&real_key).unwrap_err();
             assert!(
-                err_perm.to_string().contains("permissive mode"),
-                "expected 0644 rejection from load_from_key_file, got: {err_perm}"
+                err_perm.to_string().contains("permissive mode")
+                    && err_perm.to_string().contains("subPath")
+                    && err_perm.to_string().contains("defaultMode: 0400"),
+                "expected 0644 rejection with K8s hint from load_from_key_file, got: {err_perm}"
             );
 
             fs::set_permissions(&real_key, fs::Permissions::from_mode(0o660)).unwrap();
@@ -1224,6 +1374,60 @@ mod tests {
             assert!(
                 lookup_known_secret(&slot).is_some(),
                 "passkey slot '{slot}' for '{domain}' missing from KNOWN_SECRETS"
+            );
+        }
+    }
+
+    #[test]
+    fn vault_backup_and_stage_rotated_key_preserves_backup_and_swaps_atomically() {
+        let dir = tempdir().unwrap();
+        let key_path = dir.path().join(".vault.key");
+        let bak_path = dir.path().join(".vault.key.bak");
+        let initial = SecretVault::load_or_init_at_path(&key_path).unwrap();
+        let (ct_old, nonce_old) = initial.seal("btn.api_key", "secret-v1").unwrap();
+
+        let (old_v, new_v, staged_path) =
+            SecretVault::backup_and_stage_rotated_key(&key_path, &bak_path).unwrap();
+        assert_eq!(
+            old_v
+                .open("btn.api_key", &ct_old, &nonce_old)
+                .unwrap()
+                .expose_secret(),
+            "secret-v1"
+        );
+        assert!(new_v.open("btn.api_key", &ct_old, &nonce_old).is_err());
+
+        let (ct_new, nonce_new) = new_v.seal("btn.api_key", "secret-v1").unwrap();
+        SecretVault::commit_staged_key(&staged_path, &key_path).unwrap();
+        assert!(!staged_path.exists());
+
+        let active = SecretVault::load_from_key_file(&key_path).unwrap();
+        let backup = SecretVault::load_from_key_file(&bak_path).unwrap();
+        assert_eq!(
+            active
+                .open("btn.api_key", &ct_new, &nonce_new)
+                .unwrap()
+                .expose_secret(),
+            "secret-v1"
+        );
+        assert!(active.open("btn.api_key", &ct_old, &nonce_old).is_err());
+        assert_eq!(
+            backup
+                .open("btn.api_key", &ct_old, &nonce_old)
+                .unwrap()
+                .expose_secret(),
+            "secret-v1"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&bak_path).unwrap().permissions().mode() & 0o777,
+                0o600
             );
         }
     }

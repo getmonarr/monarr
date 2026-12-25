@@ -956,6 +956,72 @@ async fn read_bounded_range_chunk(
     Ok(chunk_bytes)
 }
 
+const MAX_YOUTUBE_CDN_REDIRECT_HOPS: usize = 5;
+
+fn resolve_and_validate_youtube_cdn_redirect(
+    current: &reqwest::Url,
+    location_raw: &str,
+) -> Result<reqwest::Url> {
+    let trimmed = location_raw.trim();
+    if trimmed.is_empty() {
+        return Err(MonarrError::Network(
+            "YouTube CDN redirect missing Location header".into(),
+        ));
+    }
+    let next = current
+        .join(trimmed)
+        .map_err(|e| MonarrError::Policy(format!("invalid YouTube CDN redirect target: {e}")))?;
+    validate_youtube_cdn_url(next.as_str())
+}
+
+async fn send_youtube_cdn_get_with_redirects(
+    http: &reqwest::Client,
+    initial: &reqwest::Url,
+    user_agent: &str,
+    range_hdr: Option<&str>,
+    timeout: Duration,
+) -> Result<reqwest::Response> {
+    let mut current = initial.clone();
+    for hop in 0..=MAX_YOUTUBE_CDN_REDIRECT_HOPS {
+        let mut req = http
+            .get(current.as_str())
+            .header(reqwest::header::USER_AGENT, user_agent)
+            .timeout(timeout);
+        if let Some(r) = range_hdr {
+            req = req.header(reqwest::header::RANGE, r);
+        }
+        let resp = req.send().await.map_err(|e| {
+            MonarrError::Network(format!(
+                "YouTube CDN request failed: {}",
+                monarr_kernel::http::redact_error(&e)
+            ))
+        })?;
+        let code = resp.status().as_u16();
+        if matches!(code, 301 | 302 | 303 | 307 | 308) {
+            if hop == MAX_YOUTUBE_CDN_REDIRECT_HOPS {
+                return Err(MonarrError::Network(format!(
+                    "YouTube CDN exceeded {MAX_YOUTUBE_CDN_REDIRECT_HOPS} redirect hops"
+                )));
+            }
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    MonarrError::Network(format!(
+                        "YouTube CDN HTTP {code} missing valid UTF-8 Location header"
+                    ))
+                })?;
+            current = resolve_and_validate_youtube_cdn_redirect(&current, loc)?;
+            continue;
+        }
+        return Ok(resp);
+    }
+    Err(MonarrError::Network(
+        "YouTube CDN redirect loop aborted".into(),
+    ))
+}
+
 /// Download a DASH/progressive media URL in bounded 8 MiB HTTP Range chunks with retries.
 pub async fn download_stream_chunked<F>(
     ctx: StreamDownloadCtx<'_>,
@@ -974,7 +1040,6 @@ where
         cancel,
     } = ctx;
     let validated_url = validate_youtube_cdn_url(url)?;
-    let url = validated_url.as_str();
     let mut file = tokio::fs::File::create(dest).await.map_err(|e| {
         MonarrError::Storage(format!(
             "failed creating stream temp file '{}': {e}",
@@ -987,18 +1052,14 @@ where
     let res: Result<u64> = async {
         let Some(total) = content_length.filter(|&n| n > 0) else {
             // Single streamed GET when server omits contentLength, strictly capped.
-            let mut resp = http
-                .get(url)
-                .header(reqwest::header::USER_AGENT, user_agent)
-                .timeout(Duration::from_secs(timeout_secs.max(60)))
-                .send()
-                .await
-                .map_err(|e| {
-                    MonarrError::Network(format!(
-                        "stream GET failed: {}",
-                        monarr_kernel::http::redact_error(&e)
-                    ))
-                })?;
+            let mut resp = send_youtube_cdn_get_with_redirects(
+                http,
+                &validated_url,
+                user_agent,
+                None,
+                Duration::from_secs(timeout_secs.max(60)),
+            )
+            .await?;
             if !resp.status().is_success() {
                 return Err(MonarrError::Network(format!(
                     "stream GET returned HTTP {}",
@@ -1055,19 +1116,14 @@ where
                     return Err(MonarrError::Policy("download cancelled".into()));
                 }
                 let attempt_res = async {
-                    let resp = http
-                        .get(url)
-                        .header(reqwest::header::USER_AGENT, user_agent)
-                        .header(reqwest::header::RANGE, &range_hdr)
-                        .timeout(chunk_timeout)
-                        .send()
-                        .await
-                        .map_err(|e| {
-                            MonarrError::Network(format!(
-                                "range request failed: {}",
-                                monarr_kernel::http::redact_error(&e)
-                            ))
-                        })?;
+                    let resp = send_youtube_cdn_get_with_redirects(
+                        http,
+                        &validated_url,
+                        user_agent,
+                        Some(&range_hdr),
+                        chunk_timeout,
+                    )
+                    .await?;
                     read_bounded_range_chunk(resp, downloaded, total, expected_len, cancel).await
                 }
                 .await;
@@ -3459,5 +3515,30 @@ mod tests {
         .await;
         assert!(err.is_err());
         server.abort();
+    }
+
+    #[test]
+    fn p1_16_youtube_cdn_redirect_validator_allows_googlevideo_and_blocks_loopback() {
+        let origin = validate_youtube_cdn_url(
+            "https://rr1---sn-a5mekn6k.googlevideo.com/videoplayback?expire=1999999999",
+        )
+        .unwrap();
+        let next = resolve_and_validate_youtube_cdn_redirect(
+            &origin,
+            "https://rr2---sn-a5mekn6k.googlevideo.com/videoplayback?redirected=1",
+        )
+        .expect("302 to *.googlevideo.com must succeed");
+        assert_eq!(next.host_str(), Some("rr2---sn-a5mekn6k.googlevideo.com"));
+
+        assert!(
+            resolve_and_validate_youtube_cdn_redirect(&origin, "http://127.0.0.1:8080/admin")
+                .is_err(),
+            "302 to loopback must fail closed"
+        );
+        assert!(
+            resolve_and_validate_youtube_cdn_redirect(&origin, "https://evil.example/video.mp4")
+                .is_err(),
+            "302 to non-YouTube CDN host must fail closed"
+        );
     }
 }

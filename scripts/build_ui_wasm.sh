@@ -49,17 +49,13 @@ package_wasm_module() {
     "$WASM_TARGET_DIR/wasm32-unknown-unknown/release/$binary.wasm"
 
   echo "==> Running wasm-opt -Oz"
-  # Restructure the large UI's control flow before the final size pass.
-  # The separate globe is already smaller without this pass.
-  local -a flow=() symbols=(--strip-debug)
+  # Restructure control flow before the final size pass on both UI and globe modules.
+  local -a symbols=(--strip-debug) flow=(--flatten --rereloop -Oz
+    --merge-similar-functions --duplicate-function-elimination --dae-optimizing -Oz
+    --reorder-functions-by-name --optimize-stack-ir)
   if [[ "$binary" == "monarr-ui" ]]; then
     # Retain names until the admin-only view closures have been separated.
     symbols=(-g "--symbolmap=$DIST_DIR/symbols")
-    # Relooping exposes more duplicate functions and unused arguments.
-    # Fold those before grouping functions by name for gzip locality.
-    flow=(--flatten --rereloop -Oz
-      --merge-similar-functions --duplicate-function-elimination --dae-optimizing -Oz
-      --reorder-functions-by-name --optimize-stack-ir)
   fi
   wasm-opt -Oz \
     -tnh \
@@ -196,12 +192,14 @@ D.addEventListener('click', async e => {
       });
     const hit = (p, k, x) => p === x || (k === 'usenet' ? p.startsWith('/pipeline/usenet') : k === 'offline-import' ? p === '/transition' || p.startsWith(x + '/') : k === 'indexers' ? p === '/settings' || p.startsWith(x + '/') : p.startsWith(x + '/'));
     const sync = () => {
+      const host = Q('#monarr-workflows-slot') || Q('main.app-main') || Q('.app-shell');
+      if (host && nav.parentElement !== host) host.append(nav);
       const p = location.pathname || '', show = !Q('.auth-gate') && !!Q('.app-shell') && !p.startsWith('/globe') && !Q('#tab-globe,.mass-bar,.confirm-layer');
       nav.hidden = !show;
       nav.style.display = show ? '' : 'none';
       for (const [b, k, x] of pills) b.className = hit(p, k, x) ? C + ' primary' : C;
     };
-    D.body.append(nav);
+    (Q('#monarr-workflows-slot') || Q('#app') || D.body).append(nav);
     sync();
     window.addEventListener('popstate', sync);
     D.addEventListener('click', sync);

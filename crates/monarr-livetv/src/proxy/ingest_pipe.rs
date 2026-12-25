@@ -32,7 +32,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -282,10 +281,13 @@ async fn handle_proxy_client(
         if !leftover.is_empty() && upstream.write_all(&leftover).await.is_err() {
             return Ok(());
         }
-        tokio::select! {
-            _ = cancel.cancelled() => {}
-            _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
-        }
+        copy_bidirectional_with_idle_timeout(
+            &mut client,
+            &mut upstream,
+            Duration::from_secs(60),
+            &cancel,
+        )
+        .await;
         return Ok(());
     }
 
@@ -1282,7 +1284,7 @@ where
         "spawning live HLS ffmpeg transcode"
     );
 
-    let mut cmd = Command::new(&cfg.ffmpeg_bin);
+    let mut cmd = crate::dvr::sanitized_ffmpeg_command(&cfg.ffmpeg_bin);
     cmd.args(&args)
         .stdin(if pipe_source.is_some() {
             Stdio::piped()
@@ -1406,6 +1408,65 @@ where
     }
 }
 
+async fn copy_bidirectional_with_idle_timeout(
+    client: &mut TcpStream,
+    upstream: &mut TcpStream,
+    idle_timeout: Duration,
+    cancel: &CancellationToken,
+) {
+    let (mut cr, mut cw) = client.split();
+    let (mut ur, mut uw) = upstream.split();
+    let mut c_buf = [0u8; 8192];
+    let mut u_buf = [0u8; 8192];
+    let mut c_eof = false;
+    let mut u_eof = false;
+    let timer = tokio::time::sleep(idle_timeout);
+    tokio::pin!(timer);
+    while !(c_eof && u_eof) {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            _ = &mut timer => break,
+            res = cr.read(&mut c_buf), if !c_eof => {
+                match res {
+                    Ok(0) => {
+                        c_eof = true;
+                        let _ = uw.shutdown().await;
+                    }
+                    Ok(n) => {
+                        timer.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                        if !matches!(
+                            tokio::time::timeout(idle_timeout, uw.write_all(&c_buf[..n])).await,
+                            Ok(Ok(()))
+                        ) {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            res = ur.read(&mut u_buf), if !u_eof => {
+                match res {
+                    Ok(0) => {
+                        u_eof = true;
+                        let _ = cw.shutdown().await;
+                    }
+                    Ok(n) => {
+                        timer.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                        if !matches!(
+                            tokio::time::timeout(idle_timeout, cw.write_all(&u_buf[..n])).await,
+                            Ok(Ok(()))
+                        ) {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
 async fn feed_http_response_to_stdin(
     mut resp: Response,
     first_chunk: Bytes,
@@ -1455,7 +1516,7 @@ where
         "spawning live ffmpeg pipeline"
     );
 
-    let mut child = Command::new(ffmpeg_bin)
+    let mut child = crate::dvr::sanitized_ffmpeg_command(ffmpeg_bin)
         .args(args)
         .stdin(if pipe_source.is_some() {
             Stdio::piped()

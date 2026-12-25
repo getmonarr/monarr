@@ -2140,6 +2140,7 @@ async fn remux_and_publish_dvr(
         argv = ?redact_ffmpeg_argv(&args),
         "remuxing DVR TS recording"
     );
+    let mut staged_guard = StagedFileCleanupGuard(Some(staged_out.clone()));
     let _permit = tokio::select! {
         biased;
         _ = app_cancel.cancelled() => {
@@ -2147,7 +2148,7 @@ async fn remux_and_publish_dvr(
         }
         res = engine.admission().acquire_ffmpeg() => res?,
     };
-    let mut cmd = Command::new(&engine.config().ffmpeg_bin);
+    let mut cmd = sanitized_ffmpeg_command(&engine.config().ffmpeg_bin);
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2260,13 +2261,54 @@ async fn remux_and_publish_dvr(
     move_file_into_place_under_roots(&staged_out, &final_path, &roots)
         .await
         .map_err(|e| {
+            let _ = std::fs::remove_file(&staged_out);
             MonarrError::Storage(format!(
-                "DVR publication failed, check staged output '{}': {e}",
+                "DVR publication failed, staged output '{}' cleaned up: {e}",
                 staged_out.display()
             ))
         })?;
+    staged_guard.disarm();
 
     Ok((final_path, final_bytes))
+}
+
+pub(crate) fn sanitized_ffmpeg_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env_clear();
+    cmd.env("LC_ALL", "C");
+    for key in [
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "LANG",
+        "TZ",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "LIBVA_DRIVER_NAME",
+        "LIBVA_DRIVERS_PATH",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd
+}
+
+struct StagedFileCleanupGuard(Option<PathBuf>);
+
+impl StagedFileCleanupGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StagedFileCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 #[cfg(test)]
