@@ -29,6 +29,7 @@ pub enum LocalRequest {
     Drain { stop_intake: bool },
 }
 
+#[cfg_attr(not(feature = "media-library"), allow(unused_variables, unused_mut))]
 pub(crate) async fn enrich_status_json_with_probe(rt: &MonarrRuntime, mut status: Value) -> Value {
     #[cfg(feature = "media-library")]
     if let Some(obj) = status.as_object_mut() {

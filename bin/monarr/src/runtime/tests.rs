@@ -2491,6 +2491,7 @@ async fn toggle_off_rejects_api_compat_and_mcp_with_structured_503_and_toggle_on
     let mut cfg = test_monarr_config(&tmp.0);
     cfg.web.auth_token = Some(monarr_core::SecretString::new("p4a-secret-token"));
     cfg.web.enable_mcp_http = true;
+    cfg.mcp.enable_http = true;
     cfg.web.enable_sonarr_compat = true;
     cfg.web.enable_radarr_compat = true;
     cfg.web.enable_torznab_proxy = true;
@@ -6586,7 +6587,10 @@ async fn retention_and_prowlarr_runtime_respect_preview_and_write_lock() {
         .unwrap();
     #[cfg(feature = "mcp")]
     let live = {
-        let mcp = monarr_mcp::McpServer::new(rt.clone());
+        let mut cfg = rt.config.read().await.clone();
+        cfg.mcp.read_only = false;
+        rt.config.write().await.mcp.read_only = false;
+        let mcp = monarr_mcp::McpServer::with_config(rt.clone(), cfg.mcp);
         let queue = async |args: Value, error: bool| {
             let reply = mcp
                 .handle_jsonrpc(json!({
@@ -8586,6 +8590,8 @@ async fn w02_axum_router_enforces_scoped_receipts_w04_fence_and_reversible_resto
     cfg.guardian.cleanuperr.dry_run = false;
     cfg.modules.mcp = cfg!(feature = "mcp");
     cfg.web.enable_mcp_http = cfg!(feature = "mcp");
+    cfg.mcp.enable_http = cfg!(feature = "mcp");
+    cfg.mcp.read_only = false;
 
     let rt = MonarrRuntime::build(cfg.clone()).await.unwrap();
     let hash = "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1";
@@ -10648,6 +10654,8 @@ async fn w08_codex_full_stack_review_pins_controlplane_http_cache_and_restart() 
     cfg.web.bind_addr = format!("127.0.0.1:{free_port}");
     cfg.web.auth_token = Some(monarr_core::SecretString::new("codex-secret"));
     cfg.web.enable_mcp_http = true;
+    cfg.mcp.enable_http = true;
+    cfg.mcp.read_only = false;
     cfg.web.enable_radarr_compat = true;
     cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
 

@@ -969,10 +969,15 @@ impl OrphanManager {
 
         let id_filter: Option<HashSet<String>> =
             ids.map(|slice| slice.iter().map(|s| s.trim().to_string()).collect());
-        let recycle_root = cfg
-            .orphan_recycle_dir
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("/data/.RecycleBin/.monarr-orphans"));
+        let recycle_root = cfg.orphan_recycle_dir.clone().unwrap_or_else(|| {
+            if let Some(root) = self.download_roots.first() {
+                root.join(".RecycleBin/.monarr-orphans")
+            } else if Path::new("/data").is_dir() {
+                PathBuf::from("/data/.RecycleBin/.monarr-orphans")
+            } else {
+                PathBuf::from("./monarr-data/recycle/.monarr-orphans")
+            }
+        });
         let ttl_days = u64::from(cfg.orphan_recycle_ttl_days.max(1));
         let cap = cfg.max_orphans_per_pass.max(1);
         let policy_rev = format!(

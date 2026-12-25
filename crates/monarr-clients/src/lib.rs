@@ -1206,7 +1206,9 @@ impl QbittorrentBackend {
             .build()
             .map_err(|e| MonarrError::Network(e.to_string()))?;
         let backend_name = cfg.effective_instance_id();
-        Ok(Self {
+        let init_req_vpn = cfg.require_vpn_bound;
+        let init_exp_iface = cfg.require_vpn_interface.clone();
+        let backend = Self {
             backend_name,
             cfg: Arc::new(StdRwLock::new(cfg)),
             auth_epoch: Arc::new(AtomicU64::new(0)),
@@ -1240,7 +1242,9 @@ impl QbittorrentBackend {
             route_caps_tag: Arc::new(StdRwLock::new(None)),
             vpn_policy: Arc::new(StdRwLock::new((false, None))),
             egress_router: Arc::new(StdRwLock::new(None)),
-        })
+        };
+        backend.set_vpn_policy(init_req_vpn, init_exp_iface);
+        Ok(backend)
     }
 
     /// Configure mandatory VPN interface binding policy for this qBittorrent instance.
@@ -1399,7 +1403,11 @@ impl QbittorrentBackend {
             self.transfer_consecutive_failures
                 .store(0, AtomicOrdering::Relaxed);
         }
+        let next_req_vpn = next.require_vpn_bound;
+        let next_exp_iface = next.require_vpn_interface.clone();
         *g = next;
+        drop(g);
+        self.set_vpn_policy(next_req_vpn, next_exp_iface);
         Ok(())
     }
 
@@ -6177,13 +6185,22 @@ impl TransferRouter {
                 existing.try_update_config(cfg)?;
                 next_qbits.push(Arc::clone(existing));
             } else {
-                let created = Arc::new(QbittorrentBackend::new(cfg)?);
-                if let Some(prev) = existing_qbits
-                    .iter()
-                    .find(|b| b.instance_id().eq_ignore_ascii_case(&id))
-                {
-                    let (req_vpn, exp_iface) = prev.vpn_policy();
-                    created.set_vpn_policy(req_vpn, exp_iface);
+                let cfg_has_vpn_policy =
+                    cfg.require_vpn_bound || cfg.require_vpn_interface.is_some();
+                let created = Arc::new(
+                    QbittorrentBackend::new(cfg.clone())?
+                        .with_vpn_policy(cfg.require_vpn_bound, cfg.require_vpn_interface.clone()),
+                );
+                if !cfg_has_vpn_policy {
+                    if let Some(prev) = existing_qbits
+                        .iter()
+                        .find(|b| b.instance_id().eq_ignore_ascii_case(&id))
+                    {
+                        let (req_vpn, exp_iface) = prev.vpn_policy();
+                        if req_vpn || exp_iface.is_some() {
+                            created.set_vpn_policy(req_vpn, exp_iface);
+                        }
+                    }
                 }
                 self.attach_completion_events(&created);
                 next_qbits.push(created);

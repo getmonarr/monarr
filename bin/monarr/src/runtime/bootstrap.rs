@@ -701,7 +701,10 @@ impl MonarrRuntime {
                 }) {
                     qb_cfg.api_key = None;
                 }
-                let qb = Arc::new(QbittorrentBackend::new(qb_cfg)?);
+                let req_vpn = qb_cfg.require_vpn_bound;
+                let exp_iface = qb_cfg.require_vpn_interface.clone();
+                let qb =
+                    Arc::new(QbittorrentBackend::new(qb_cfg)?.with_vpn_policy(req_vpn, exp_iface));
                 qbit_backends.push(Arc::clone(&qb));
                 ext_backends.push(qb);
             }
@@ -2748,7 +2751,7 @@ pub(super) async fn validate_inbound_auth_vault_placeholders(
 
 /// Ensure first-boot native `monarr serve` generates or loads `<data_dir>/bootstrap.token` (`0600`)
 /// when `web.auth_token` is unset, `users_total == 0`, and LAN/unauthenticated bypasses are off.
-#[cfg_attr(test, allow(dead_code))]
+#[cfg_attr(any(test, not(feature = "web")), allow(dead_code))]
 pub(super) async fn ensure_first_boot_auth_token(
     db: &Database,
     data_dir: &std::path::Path,
@@ -4897,6 +4900,7 @@ mod w06_tests {
         delete_requests: AtomicUsize,
         drop_next_add_reply: AtomicBool,
         deliver_when_dropping: AtomicBool,
+        fail_next_info: AtomicBool,
         default_save_path: String,
     }
 
@@ -4908,6 +4912,7 @@ mod w06_tests {
             delete_requests: AtomicUsize::new(0),
             drop_next_add_reply: AtomicBool::new(false),
             deliver_when_dropping: AtomicBool::new(false),
+            fail_next_info: AtomicBool::new(false),
             default_save_path: save_path,
         });
         let st_srv = Arc::clone(&state);
@@ -4946,6 +4951,7 @@ mod w06_tests {
                                     },
                                 );
                             }
+                            st.fail_next_info.store(true, Ordering::SeqCst);
                             return (502, vec![], b"reply lost".to_vec());
                         }
                         if !hash.is_empty() {
@@ -4964,6 +4970,9 @@ mod w06_tests {
                         (200, vec![], b"Ok.".to_vec())
                     }
                     "/api/v2/torrents/info" => {
+                        if st.fail_next_info.swap(false, Ordering::SeqCst) {
+                            return (502, vec![], b"inventory unavailable".to_vec());
+                        }
                         let filter_hash =
                             query_param(&target, "hashes").map(|h| h.to_ascii_lowercase());
                         let guard = st.torrents.lock().unwrap();
@@ -4998,6 +5007,9 @@ mod w06_tests {
                         )
                     }
                     "/api/v2/sync/maindata" => {
+                        if st.fail_next_info.swap(false, Ordering::SeqCst) {
+                            return (502, vec![], b"inventory unavailable".to_vec());
+                        }
                         let guard = st.torrents.lock().unwrap();
                         let mut map = serde_json::Map::new();
                         for r in guard.values() {
@@ -6364,5 +6376,168 @@ mod w06_tests {
             explicit_custom.tv_gateway_url.as_deref(),
             Some("http://127.0.0.1:18765")
         );
+    }
+
+    #[cfg(feature = "bt-external")]
+    #[tokio::test]
+    async fn wave2_toml_require_vpn_bound_wires_into_runtime_qbit_submission_gate() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir =
+            std::env::temp_dir().join(format!("monarr-wave2-vpn-toml-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let current_iface = Arc::new(std::sync::Mutex::new(String::new()));
+        let add_hits = Arc::new(AtomicUsize::new(0));
+        let added = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let iface_prefs = Arc::clone(&current_iface);
+        let add_hits_srv = Arc::clone(&add_hits);
+        let added_srv = Arc::clone(&added);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let iface_c = Arc::clone(&iface_prefs);
+                let hits_c = Arc::clone(&add_hits_srv);
+                let added_c = Arc::clone(&added_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (ct, body) = if req.contains("/api/v2/auth/login") {
+                        ("text/plain", "Ok.".to_string())
+                    } else if req.contains("/api/v2/app/version") {
+                        ("text/plain", "v5.1.2".to_string())
+                    } else if req.contains("/api/v2/app/webapiVersion") {
+                        ("text/plain", "2.11.4".to_string())
+                    } else if req.contains("/api/v2/app/buildInfo") {
+                        (
+                            "application/json",
+                            r#"{"libtorrent":"2.0.11.0"}"#.to_string(),
+                        )
+                    } else if req.contains("/api/v2/app/preferences") {
+                        let iface = iface_c.lock().unwrap().clone();
+                        (
+                            "application/json",
+                            serde_json::json!({
+                                "current_network_interface": iface,
+                                "anonymous_mode": false,
+                                "dht": false,
+                                "pex": false,
+                                "lsd": false
+                            })
+                            .to_string(),
+                        )
+                    } else if req.contains("/api/v2/app/networkInterfaceList") {
+                        (
+                            "application/json",
+                            r#"[{"id":"eth0","name":"eth0"},{"id":"wg0","name":"wg0"}]"#
+                                .to_string(),
+                        )
+                    } else if req.contains("/api/v2/app/networkInterfaceAddressList") {
+                        ("application/json", r#"["10.64.0.2"]"#.to_string())
+                    } else if req.contains("/api/v2/transfer/info") {
+                        (
+                            "application/json",
+                            r#"{"connection_status":"connected"}"#.to_string(),
+                        )
+                    } else if req.contains("/api/v2/torrents/add") {
+                        hits_c.fetch_add(1, Ordering::SeqCst);
+                        added_c.store(true, Ordering::SeqCst);
+                        ("text/plain", "Ok.".to_string())
+                    } else if req.contains("/api/v2/torrents/info")
+                        && added_c.load(Ordering::SeqCst)
+                    {
+                        (
+                            "application/json",
+                            r#"[{"hash":"e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1","name":"Test.Torrent","state":"downloading","progress":0.0,"save_path":"/downloads"}]"#.to_string(),
+                        )
+                    } else {
+                        ("application/json", "[]".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let toml_raw = format!(
+            r#"
+[general]
+data_dir = "{data_dir}"
+lock_runtime_mutations = false
+
+[modules]
+bt_external = true
+web = false
+
+[clients.qbittorrent]
+id = "vpn-primary"
+url = "http://{addr}"
+require_vpn_bound = true
+require_vpn_interface = "wg0"
+"#,
+            data_dir = dir.display()
+        );
+        let cfg = MonarrConfig::from_toml_str(&toml_raw).expect("parse TOML with VPN policy");
+        assert!(cfg.clients.qbittorrent.as_ref().unwrap().require_vpn_bound);
+        assert_eq!(
+            cfg.clients
+                .qbittorrent
+                .as_ref()
+                .unwrap()
+                .require_vpn_interface
+                .as_deref(),
+            Some("wg0")
+        );
+
+        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
+        let req =
+            monarr_core::AddTransferRequest::from_source(monarr_core::TransferSource::Magnet(
+                "magnet:?xt=urn:btih:e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1".into(),
+            ));
+
+        // 1. Unbound qBittorrent fails closed under TOML `require_vpn_bound = true`.
+        let unbound_err = rt
+            .add_manual_torrent(req.clone(), monarr_core::QbitAddOptions::default())
+            .await
+            .expect_err("Unbound qBittorrent must be blocked when require_vpn_bound = true");
+        assert!(
+            matches!(unbound_err, MonarrError::Policy(_)),
+            "expected Policy error for Unbound qBit, got: {unbound_err:?}"
+        );
+        assert_eq!(add_hits.load(Ordering::SeqCst), 0);
+
+        // 2. Wrong interface (`eth0`) also fails closed under `require_vpn_interface = "wg0"`.
+        *current_iface.lock().unwrap() = "eth0".into();
+        let mismatch_err = rt
+            .add_manual_torrent(req.clone(), monarr_core::QbitAddOptions::default())
+            .await
+            .expect_err("Mismatched VPN interface must be blocked");
+        assert!(
+            matches!(mismatch_err, MonarrError::Policy(_)),
+            "expected Policy error for mismatched interface, got: {mismatch_err:?}"
+        );
+        assert_eq!(add_hits.load(Ordering::SeqCst), 0);
+
+        // 3. Bound to `wg0` and connected succeeds through TransferBackend::add_transfer.
+        *current_iface.lock().unwrap() = "wg0".into();
+        monarr_core::TransferBackend::add_transfer(&rt.transfers, req)
+            .await
+            .expect("wg0 bound connected submission should succeed");
+        assert_eq!(add_hits.load(Ordering::SeqCst), 1);
+
+        srv.abort();
+        let _ = rt.shutdown(std::time::Duration::from_secs(2)).await;
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

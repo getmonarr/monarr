@@ -1510,6 +1510,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                     source,
                     public,
                     format,
+                    protocol_version,
                     allow_bep52,
                     piece_length,
                     comment,

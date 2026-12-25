@@ -79,8 +79,10 @@ impl MonarrRuntime {
         } else {
             self.transfers.replace_qbit_instances(Vec::new()).await?;
             for qb_cfg in qbit_cfgs {
+                let req_vpn = qb_cfg.require_vpn_bound;
+                let exp_iface = qb_cfg.require_vpn_interface.clone();
                 if let Ok(qb) = QbittorrentBackend::new(qb_cfg) {
-                    next_ext.push(Arc::new(qb));
+                    next_ext.push(Arc::new(qb.with_vpn_policy(req_vpn, exp_iface)));
                 }
             }
             self.transfers.replace_transmission_instances(&[]).await;

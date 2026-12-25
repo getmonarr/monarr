@@ -5302,6 +5302,7 @@ async fn migration_0045_to_0060_real_offline_upgrade_preserves_tv_auth_and_trans
             assert!(migration_applied(conn, 72)?);
             assert!(migration_applied(conn, 73)?);
             assert!(migration_applied(conn, 74)?);
+            assert!(migration_applied(conn, 75)?);
             let max_ver: i64 = conn
                 .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                     r.get(0)
@@ -5317,7 +5318,7 @@ async fn migration_0045_to_0060_real_offline_upgrade_preserves_tv_auth_and_trans
                 .map_err(|e| MonarrError::Database(e.to_string()))?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
-            assert_eq!(ledger.len(), 73);
+            assert_eq!(ledger.len(), (LATEST_SCHEMA_VERSION - 1) as usize);
 
             // Auth/session & resolution hold preserved.
             let (username, role): (String, String) = conn
