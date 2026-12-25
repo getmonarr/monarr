@@ -483,24 +483,34 @@ impl SecretVault {
         Ok(None)
     }
 
-    /// Load an existing master key from a read-only regular file without modifying its
+    /// Load an existing master key from a read-only regular file (or orchestrator-mounted symlink
+    /// such as Kubernetes `Secret` `..data/key` or Docker `/run/secrets`) without modifying its
     /// filesystem permissions or creating missing parent directories.
-    /// Rejects symlinks (`O_NOFOLLOW`), non-regular files, and Unix group/other-accessible
-    /// modes (`mode & 0o077 != 0`) fail-closed.
+    ///
+    /// Resolves symlinks to a canonical regular file and enforces on Unix that the target file
+    /// is owned by `root` (`uid == 0`) or the current effective UID and has no group-write or
+    /// world-accessible permission bits (`mode & 0o027 == 0`, permitting `0400`/`0440`/`0600`).
+    /// `<data_dir>/.vault.key` continues to use [`Self::load_or_init_at_path`] with strict `O_NOFOLLOW`.
     pub fn load_from_key_file(key_path: &Path) -> Result<Self> {
-        let link_meta = fs::symlink_metadata(key_path).map_err(|e| {
+        let _link_meta = fs::symlink_metadata(key_path).map_err(|e| {
             MonarrError::Config(format!(
                 "failed inspecting vault key file '{}': {e}",
                 key_path.display()
             ))
         })?;
-        if link_meta.file_type().is_symlink() {
-            return Err(MonarrError::Config(format!(
-                "refusing symlink at vault key file '{}'",
+        let resolved_path = fs::canonicalize(key_path).map_err(|e| {
+            MonarrError::Config(format!(
+                "failed resolving vault key file '{}': {e}",
                 key_path.display()
-            )));
-        }
-        if !link_meta.file_type().is_file() {
+            ))
+        })?;
+        let resolved_meta = fs::symlink_metadata(&resolved_path).map_err(|e| {
+            MonarrError::Config(format!(
+                "failed inspecting resolved vault key file '{}': {e}",
+                resolved_path.display()
+            ))
+        })?;
+        if !resolved_meta.file_type().is_file() {
             return Err(MonarrError::Config(format!(
                 "vault key file '{}' is not a regular file",
                 key_path.display()
@@ -509,11 +519,11 @@ impl SecretVault {
         #[cfg(unix)]
         let raw_text = {
             use std::io::Read as _;
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
             let mut file = fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-                .open(key_path)
+                .open(&resolved_path)
                 .map_err(|e| {
                     MonarrError::Config(format!(
                         "failed opening vault key file '{}': {e}",
@@ -532,10 +542,18 @@ impl SecretVault {
                     key_path.display()
                 )));
             }
-            let mode = opened_meta.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
+            let euid = rustix::process::geteuid().as_raw();
+            let owner_uid = opened_meta.uid();
+            if owner_uid != 0 && owner_uid != euid {
                 return Err(MonarrError::Config(format!(
-                    "vault key file '{}' has permissive mode {mode:03o}; restrict permissions to 0400 or 0600",
+                    "vault key file '{}' is owned by untrusted uid {owner_uid} (expected root or current uid {euid})",
+                    key_path.display()
+                )));
+            }
+            let mode = opened_meta.permissions().mode() & 0o777;
+            if mode & 0o027 != 0 {
+                return Err(MonarrError::Config(format!(
+                    "vault key file '{}' has permissive mode {mode:03o}; restrict permissions to 0400, 0440, or 0600 (no group-write or world access)",
                     key_path.display()
                 )));
             }
@@ -1060,24 +1078,42 @@ mod tests {
                 "expected dangling symlink rejection, got: {err_dangling}"
             );
 
-            // load_from_key_file must fail closed on symlinks (O_NOFOLLOW) and on permissive
-            // group/other-readable modes (mode & 0o077 != 0).
-            let err_key_symlink = SecretVault::load_from_key_file(&vault_symlink).unwrap_err();
+            // Explicit load_from_key_file (MONARR_VAULT_KEY_FILE) supports Kubernetes ..data/key
+            // symlinks resolving to a canonical regular file with mode & 0o027 == 0 (0400/0440/0600),
+            // while rejecting dangling symlinks, group-writable (0660), and world-readable (0644) targets.
+            use std::os::unix::fs::PermissionsExt;
+            let err_dangling_key = SecretVault::load_from_key_file(&dangling_symlink).unwrap_err();
             assert!(
-                err_key_symlink.to_string().contains("symlink"),
-                "expected symlink rejection from load_from_key_file, got: {err_key_symlink}"
+                err_dangling_key.to_string().contains("resolving"),
+                "expected dangling symlink rejection from load_from_key_file, got: {err_dangling_key}"
             );
 
-            use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&real_key, fs::Permissions::from_mode(0o644)).unwrap();
             let err_perm = SecretVault::load_from_key_file(&real_key).unwrap_err();
             assert!(
                 err_perm.to_string().contains("permissive mode"),
-                "expected permissive mode rejection from load_from_key_file, got: {err_perm}"
+                "expected 0644 rejection from load_from_key_file, got: {err_perm}"
             );
 
-            fs::set_permissions(&real_key, fs::Permissions::from_mode(0o600)).unwrap();
-            let loaded = SecretVault::load_from_key_file(&real_key).unwrap();
+            fs::set_permissions(&real_key, fs::Permissions::from_mode(0o660)).unwrap();
+            let err_group_write = SecretVault::load_from_key_file(&vault_symlink).unwrap_err();
+            assert!(
+                err_group_write.to_string().contains("permissive mode"),
+                "expected 0660 group-write rejection from load_from_key_file, got: {err_group_write}"
+            );
+
+            // Simulate Kubernetes Secret volume projection: ..2026_12/key (0440) <- ..data <- key.
+            let k8s_dir = tempdir().unwrap();
+            let k8s_ver = k8s_dir.path().join("..2026_12");
+            fs::create_dir_all(&k8s_ver).unwrap();
+            let k8s_target = k8s_ver.join("vault_key");
+            fs::copy(&real_key, &k8s_target).unwrap();
+            fs::set_permissions(&k8s_target, fs::Permissions::from_mode(0o440)).unwrap();
+            symlink("..2026_12", k8s_dir.path().join("..data")).unwrap();
+            let k8s_mounted_key = k8s_dir.path().join("vault_key");
+            symlink("..data/vault_key", &k8s_mounted_key).unwrap();
+
+            let loaded = SecretVault::load_from_key_file(&k8s_mounted_key).unwrap();
             let (ct, nonce) = loaded.seal("k8s.secret", "mounted").unwrap();
             assert_eq!(
                 loaded
@@ -1086,6 +1122,7 @@ mod tests {
                     .expose_secret(),
                 "mounted"
             );
+            fs::set_permissions(&real_key, fs::Permissions::from_mode(0o600)).unwrap();
         }
 
         let eph = SecretVault::try_ephemeral().unwrap();

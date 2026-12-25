@@ -296,7 +296,7 @@ fn build_router_with_telemetry_live_config_and_livetv(
     }
     let mut app = Router::new()
         .route("/livez", get(|| async { "ok" }))
-        .route("/readyz", get(healthz))
+        .route("/readyz", get(handlers_core::readyz))
         .route("/healthz", get(healthz))
         .route("/favicon.ico", get(favicon_svg))
         .route("/manifest.webmanifest", get(manifest_webmanifest))
@@ -1087,6 +1087,7 @@ fn build_router_with_telemetry_live_config_and_livetv(
         app = app.merge(livetv_router);
     }
 
+    let drain_token = handlers_core::ReadinessDrainToken(reaper_cancel.clone());
     let read_cache = Arc::new(WebReadCache::new());
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         spawn_read_cache_lifecycle_task(&handle, &read_cache, &layer_state.events, reaper_cancel);
@@ -1103,7 +1104,8 @@ fn build_router_with_telemetry_live_config_and_livetv(
         layer_state.cfg.clone(),
         live_web_cfg.clone(),
     );
-    app.layer(Extension(read_cache))
+    app.layer(Extension(drain_token))
+        .layer(Extension(read_cache))
         .layer(Extension(Arc::clone(&web_tel)))
         .layer(axum::middleware::from_fn_with_state(
             layer_state.clone(),

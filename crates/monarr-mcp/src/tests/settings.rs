@@ -138,7 +138,9 @@ async fn settings_browse_unset_defaults_nested_lists_and_private_values() {
 
 #[tokio::test]
 async fn settings_reject_typos_before_confirmation_and_preserve_policy_and_binding() {
-    let control = Arc::new(DummyControl::new(MonarrConfig::default()).with_live_mcp());
+    let mut cfg = MonarrConfig::default();
+    cfg.mcp.read_only = false;
+    let control = Arc::new(DummyControl::new(cfg).with_live_mcp());
     let mcp = McpServer::new(control.clone());
     let patch = json!({"patch":{"general":{"instance_name":"disposable"},"media":{"tmdb_api_key":"private-first"}}});
     for bad in [

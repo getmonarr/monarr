@@ -290,6 +290,38 @@ impl HttpClientPool {
     pub fn no_redirect_lan_safe(&self) -> &Client {
         &self.no_redirect
     }
+
+    /// Build a non-redirecting [`RequestBuilder`] after validating `raw_url` (including IP literals,
+    /// which Hyper does not route through `reqwest::dns::Resolve`) against `policy`.
+    pub fn request(
+        &self,
+        method: Method,
+        raw_url: &str,
+        policy: IpScopePolicy,
+    ) -> Result<RequestBuilder> {
+        let url = validate_http_url_with_policy(raw_url, policy)?;
+        let client = match policy {
+            IpScopePolicy::PublicOnly => &self.no_redirect_ssrf,
+            IpScopePolicy::AllowPrivateButBlockMetadata => &self.no_redirect,
+        };
+        Ok(client.request(method, url))
+    }
+
+    /// Build a streaming, non-redirecting [`RequestBuilder`] after validating `raw_url`
+    /// (including IP literals) against `policy`.
+    pub fn request_streaming(
+        &self,
+        method: Method,
+        raw_url: &str,
+        policy: IpScopePolicy,
+    ) -> Result<RequestBuilder> {
+        let url = validate_http_url_with_policy(raw_url, policy)?;
+        let client = match policy {
+            IpScopePolicy::PublicOnly => &self.streaming,
+            IpScopePolicy::AllowPrivateButBlockMetadata => &self.streaming_private,
+        };
+        Ok(client.request(method, url))
+    }
 }
 
 impl Default for HttpClientPool {
@@ -630,6 +662,34 @@ mod tests {
             IpScopePolicy::PublicOnly
         )
         .is_ok());
+        assert!(pool
+            .request(
+                Method::GET,
+                "https://api.themoviedb.org/3/movie/1",
+                IpScopePolicy::PublicOnly,
+            )
+            .is_ok());
+        assert!(pool
+            .request(
+                Method::GET,
+                "http://169.254.169.254/latest/meta-data/",
+                IpScopePolicy::PublicOnly,
+            )
+            .is_err());
+        assert!(pool
+            .request(
+                Method::GET,
+                "http://169.254.169.254/latest/meta-data/",
+                IpScopePolicy::AllowPrivateButBlockMetadata,
+            )
+            .is_err());
+        assert!(pool
+            .request_streaming(
+                Method::GET,
+                "http://[fd00:ec2::254]/latest/meta-data/",
+                IpScopePolicy::AllowPrivateButBlockMetadata,
+            )
+            .is_err());
 
         for public_blocked in [
             "http://0.0.0.0/",

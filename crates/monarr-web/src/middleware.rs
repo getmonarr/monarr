@@ -80,11 +80,14 @@ pub(crate) fn is_local_lan_ip(ip: IpAddr) -> bool {
 }
 
 pub(crate) fn has_proxy_forwarding_header(headers: &HeaderMap) -> bool {
-    const PROXY_HEADERS: [&str; 4] = [
+    const PROXY_HEADERS: &[&str; 7] = &[
         "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
         "forwarded",
         "cf-connecting-ip",
         "x-real-ip",
+        "true-client-ip",
     ];
     PROXY_HEADERS.iter().any(|h| headers.contains_key(*h))
 }

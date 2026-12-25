@@ -4832,6 +4832,7 @@ async fn wave2_web_security_enforces_mcp_token_csrf_media_auth_bind_and_search_r
     let mut monarr_cfg = MonarrConfig::default();
     monarr_cfg.web.auth_token = Some(SecretString::new("web-secret"));
     monarr_cfg.web.enable_mcp_http = true;
+    monarr_cfg.mcp.enable_http = true;
     monarr_cfg.mcp.auth_token = Some(SecretString::new("dedicated-mcp-secret"));
     let control = Arc::new(TestControl::with_cfg(monarr_cfg.clone()));
     let mcp = McpServer::with_config(
@@ -12480,8 +12481,8 @@ async fn pwa_manifest_serves_without_auth_with_security_headers_and_html_link() 
         let manifest: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(manifest["name"], "Monarr");
         assert_eq!(manifest["short_name"], "Monarr");
-        assert_eq!(manifest["start_url"], "/requests");
-        assert_eq!(manifest["scope"], "/requests");
+        assert_eq!(manifest["start_url"], "/");
+        assert_eq!(manifest["scope"], "/");
         assert_eq!(manifest["display"], "standalone");
         assert_eq!(manifest["theme_color"], "#0c0c0c");
         assert_eq!(manifest["background_color"], "#0c0c0c");

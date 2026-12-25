@@ -1052,9 +1052,36 @@ impl MonarrRuntime {
         let hash = TransferRouter::extract_info_hash_from_request(&req).ok_or_else(|| {
             MonarrError::Policy("manual torrent requires a unique content hash".into())
         })?;
+        if let Some(ref sp) = req.save_path {
+            if !sp.as_os_str().is_empty() {
+                let raw_sp = sp
+                    .to_str()
+                    .ok_or_else(|| MonarrError::Policy("save_path must be valid UTF-8".into()))?;
+                let hint_inst = req
+                    .instance_id
+                    .as_deref()
+                    .or(req.preferred_backend_name.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let _ = self
+                    .validate_and_map_client_download_path(hint_inst, raw_sp)
+                    .await?;
+            }
+        }
         #[cfg(feature = "media-library")]
         let _publication = self.media.lock_transfer_publication().await;
         let owner = self.transfers.prepare_transfer(&req).await?;
+        if let Some(ref sp) = req.save_path {
+            if !sp.as_os_str().is_empty() {
+                let raw_sp = sp
+                    .to_str()
+                    .ok_or_else(|| MonarrError::Policy("save_path must be valid UTF-8".into()))?;
+                let remote_sp = self
+                    .validate_and_map_client_download_path(Some(owner.instance_id()), raw_sp)
+                    .await?;
+                req.save_path = Some(remote_sp);
+            }
+        }
         let custom = opts != monarr_core::QbitAddOptions::default();
         if owner.instance_id().trim().is_empty()
             || req
@@ -1141,6 +1168,67 @@ impl MonarrRuntime {
         }
         self.db.accept_torrent(&attempt.job_id, &added).await?;
         Ok(added)
+    }
+
+    #[cfg(any(
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
+    async fn validate_and_map_client_download_path(
+        &self,
+        instance_id: Option<&str>,
+        raw: &str,
+    ) -> Result<std::path::PathBuf> {
+        let trimmed = raw.trim();
+        let _ = lexical_normalize_location(std::path::Path::new(trimmed))?;
+        let (download_roots, mappings) = {
+            let cfg = self.config.read().await;
+            let roots = configured_download_roots_for_config(&cfg);
+            let mut maps = Vec::new();
+            for qb in cfg.clients.all_qbittorrent_configs() {
+                if instance_id.is_none_or(|id| qb.effective_instance_id().eq_ignore_ascii_case(id))
+                {
+                    maps.extend(qb.path_mappings);
+                }
+            }
+            for tr in cfg.clients.transmission_configs() {
+                if instance_id.is_none_or(|id| tr.0.eq_ignore_ascii_case(id)) {
+                    maps.extend(tr.1.path_mappings.clone());
+                }
+            }
+            (roots, maps)
+        };
+        if let Ok(resolved_local) = validate_and_resolve_transfer_location(trimmed, &download_roots)
+        {
+            return self
+                .transfers
+                .translate_local_to_remote_for_instance(instance_id, &resolved_local)
+                .await;
+        }
+        if !mappings.is_empty() {
+            let req_path = std::path::Path::new(trimmed);
+            let candidate_local = monarr_core::translate_remote_to_local(&mappings, req_path)?;
+            if candidate_local != req_path {
+                if let Some(local_str) = candidate_local.to_str() {
+                    let resolved_local =
+                        validate_and_resolve_transfer_location(local_str, &download_roots)?;
+                    return monarr_core::translate_local_to_remote(&mappings, &resolved_local);
+                }
+            }
+        }
+        validate_and_resolve_transfer_location(trimmed, &download_roots)
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn validate_and_map_qbit_download_path(
+        &self,
+        qb: &monarr_clients::QbittorrentBackend,
+        raw: &str,
+    ) -> Result<std::path::PathBuf> {
+        self.validate_and_map_client_download_path(Some(qb.instance_id()), raw)
+            .await
     }
 
     #[cfg(any(
@@ -1818,13 +1906,37 @@ impl MonarrRuntime {
         &self,
         instance_id: Option<&str>,
         name: &str,
-        opts: monarr_core::QbitCategoryOptions,
+        mut opts: monarr_core::QbitCategoryOptions,
     ) -> Result<Value> {
         self.gate(ModuleId::BtExternal)?;
         self.ensure_mutations_allowed("bt_upsert_category").await?;
+        if !opts.save_path.trim().is_empty() {
+            let _ = self
+                .validate_and_map_client_download_path(instance_id, &opts.save_path)
+                .await?;
+        }
+        if let Some(ref dp) = opts.download_path {
+            if !dp.trim().is_empty() {
+                let _ = self
+                    .validate_and_map_client_download_path(instance_id, dp)
+                    .await?;
+            }
+        }
         let qb = self.transfers.qbit_backend(instance_id).await?;
         self.ensure_qbit_backend_writable(&qb, "bt_upsert_category")
             .await?;
+        if !opts.save_path.trim().is_empty() {
+            let mapped = self
+                .validate_and_map_qbit_download_path(&qb, &opts.save_path)
+                .await?;
+            opts.save_path = mapped.display().to_string();
+        }
+        if let Some(ref dp) = opts.download_path {
+            if !dp.trim().is_empty() {
+                let mapped_dp = self.validate_and_map_qbit_download_path(&qb, dp).await?;
+                opts.download_path = Some(mapped_dp.display().to_string());
+            }
+        }
         qb.upsert_category_with_options(name, &opts).await?;
         Ok(json!({
             "ok": true,
@@ -2230,7 +2342,7 @@ impl MonarrRuntime {
             _ => return Err(MonarrError::Parse("'dry_run' must be a boolean".into())),
         };
         let expected = patch.get("expected_current").cloned();
-        let raw_patch = if let Some(inner) = patch.get("patch") {
+        let mut raw_patch = if let Some(inner) = patch.get("patch") {
             inner.clone()
         } else if let Some(obj) = patch.as_object() {
             let mut cloned = obj.clone();
@@ -2239,10 +2351,44 @@ impl MonarrRuntime {
         } else {
             patch
         };
-        let validated = monarr_core::validate_safe_qbit_preferences_json(&raw_patch)?;
+        let mut validated = monarr_core::validate_safe_qbit_preferences_json(&raw_patch)?;
+        if let Some(ref sp) = validated.save_path {
+            if !sp.trim().is_empty() {
+                let _ = self
+                    .validate_and_map_client_download_path(Some(instance_id), sp)
+                    .await?;
+            }
+        }
+        if let Some(ref tp) = validated.temp_path {
+            if !tp.trim().is_empty() {
+                let _ = self
+                    .validate_and_map_client_download_path(Some(instance_id), tp)
+                    .await?;
+            }
+        }
         let qb = self.transfers.qbit_backend(Some(instance_id)).await?;
         self.ensure_qbit_backend_writable(&qb, "qbit_instance_preferences_patch")
             .await?;
+        if let Some(ref sp) = validated.save_path {
+            if !sp.trim().is_empty() {
+                let mapped = self.validate_and_map_qbit_download_path(&qb, sp).await?;
+                let mapped_str = mapped.display().to_string();
+                validated.save_path = Some(mapped_str.clone());
+                if let Some(obj) = raw_patch.as_object_mut() {
+                    obj.insert("save_path".into(), Value::String(mapped_str));
+                }
+            }
+        }
+        if let Some(ref tp) = validated.temp_path {
+            if !tp.trim().is_empty() {
+                let mapped = self.validate_and_map_qbit_download_path(&qb, tp).await?;
+                let mapped_str = mapped.display().to_string();
+                validated.temp_path = Some(mapped_str.clone());
+                if let Some(obj) = raw_patch.as_object_mut() {
+                    obj.insert("temp_path".into(), Value::String(mapped_str));
+                }
+            }
+        }
         if !dry_run {
             self.ensure_mutations_allowed("qbit_instance_preferences_patch")
                 .await?;
@@ -6648,5 +6794,78 @@ mod tests {
         assert!(replay_err.to_string().contains("consumed"), "{replay_err}");
         assert_eq!(backend.removed.lock().await.len(), 1);
         let _ = rt.shutdown(std::time::Duration::from_secs(2)).await;
+    }
+
+    #[cfg(feature = "bt-external")]
+    #[tokio::test]
+    async fn wave1_download_root_containment_blocks_arbitrary_save_and_temp_paths() {
+        let dir =
+            std::env::temp_dir().join(format!("monarr-wave1-dlroot-{}", uuid::Uuid::new_v4()));
+        let dl_root = dir.join("downloads");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&dl_root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = dir.join("data");
+        cfg.general.lock_runtime_mutations = false;
+        cfg.modules.bt_external = true;
+        cfg.storage.download_roots = vec![dl_root.clone()];
+        let rt = MonarrRuntime::build(cfg).await.unwrap();
+
+        // 1. add_manual_torrent rejects save_path outside download_roots before touching backends.
+        let mut req = AddTransferRequest::from_source(monarr_core::TransferSource::Magnet(
+            "magnet:?xt=urn:btih:1111222233334444555566667777888899990000".into(),
+        ));
+        req.save_path = Some(outside.clone());
+        let add_err = rt
+            .add_manual_torrent(req, monarr_core::QbitAddOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(add_err, MonarrError::Policy(_)),
+            "expected Policy error on out-of-root add_manual_torrent save_path, got: {add_err:?}"
+        );
+
+        // 2. cp_bt_upsert_category_with_options rejects save_path outside download_roots.
+        let cat_err = rt
+            .cp_bt_upsert_category_with_options(
+                None,
+                "tv",
+                monarr_core::QbitCategoryOptions {
+                    save_path: outside.to_string_lossy().to_string(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(cat_err, MonarrError::Policy(_)),
+            "expected Policy error on out-of-root category save_path, got: {cat_err:?}"
+        );
+
+        // 3. cp_qbit_instance_preferences_patch rejects save_path and temp_path outside download_roots.
+        for key in ["save_path", "temp_path"] {
+            let mut patch = serde_json::Map::new();
+            patch.insert(
+                key.to_string(),
+                serde_json::json!(outside.to_string_lossy()),
+            );
+            let pref_err = rt
+                .cp_qbit_instance_preferences_patch(
+                    "default",
+                    serde_json::json!({ "patch": patch, "dry_run": true }),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(pref_err, MonarrError::Policy(_)),
+                "expected Policy error on out-of-root qBit preference '{key}', got: {pref_err:?}"
+            );
+        }
+
+        let _ = rt.shutdown(std::time::Duration::from_secs(2)).await;
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

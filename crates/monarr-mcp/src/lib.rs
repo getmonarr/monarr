@@ -135,11 +135,24 @@ pub trait RemoteApprovalGate: Send + Sync {
         true
     }
 
+    /// Whether local owner stdio sessions (`http_request == false`) also route through this gate.
+    fn applies_to_stdio(&self) -> bool {
+        true
+    }
+
+    /// Whether HTTP `/mcp` sessions authenticated with a dedicated `[mcp].auth_token`
+    /// operator credential satisfy this gate without withholding `confirm_token`.
+    fn allow_dedicated_http_operator(&self) -> bool {
+        false
+    }
+
     async fn request_or_verify_approval(
         &self,
         req: RemoteApprovalCheck,
     ) -> Result<RemoteApprovalVerdict>;
 }
+
+struct McpOperatorAuth;
 
 tokio::task_local! {
     static ACTIVE_CALLER_POLICY: Option<McpCallerPolicy>;
@@ -160,6 +173,7 @@ pub struct McpServer {
     remote_approval_gate: Option<Arc<dyn RemoteApprovalGate>>,
     session_principal: String,
     http_request: bool,
+    http_operator_authenticated: bool,
 }
 
 fn resolve_tool_module_gate(
@@ -237,11 +251,20 @@ impl McpServer {
             remote_approval_gate: None,
             session_principal: Self::new_session_principal(),
             http_request: false,
+            http_operator_authenticated: false,
         }
     }
 
     pub fn new(control: Arc<dyn ControlPlane>) -> Self {
-        Self::with_parts(control, McpConfig::default(), None)
+        Self::with_parts(
+            control,
+            McpConfig {
+                enable_http: true,
+                read_only: false,
+                ..McpConfig::default()
+            },
+            None,
+        )
     }
 
     pub fn with_config(control: Arc<dyn ControlPlane>, cfg: McpConfig) -> Self {
@@ -293,7 +316,11 @@ impl McpServer {
     /// explicit dedicated MCP administrator credential. A trusted LAN, web
     /// session or even a wildcard agent grant does not confer this authority.
     pub(crate) fn require_operator(&self) -> Result<()> {
-        if active_caller_policy().is_some() || (self.http_request && self.auth_token().is_none()) {
+        if active_caller_policy().is_some()
+            || (self.http_request
+                && !self.http_operator_authenticated
+                && self.auth_token().is_none())
+        {
             return Err(MonarrError::Policy(
                 "use local owner stdio or a dedicated MCP administrator token".into(),
             ));
@@ -441,6 +468,7 @@ impl McpServer {
                                 | "monarr_plex_settings"
                                 | "monarr_plex_history"
                                 | "monarr_plex_sync"
+                                | "monarr_qbit_preferences_patch"
                                 | "monarr_qbit_rotate_api_key"
                                 | "monarr_qbit_db_backup"
                                 | "monarr_qbit_db_compact"
@@ -974,7 +1002,15 @@ impl McpServer {
 
         let policy_requires_remote = policy.as_ref().is_some_and(|p| p.require_remote_hitl);
         if let Some(ref gate) = self.remote_approval_gate {
-            if policy_requires_remote || gate.requires_remote_approval_by_default() {
+            let gate_applies_to_transport = self.http_request || gate.applies_to_stdio();
+            let bypassed_by_http_operator = self.http_request
+                && (self.http_operator_authenticated || self.auth_token().is_some())
+                && policy.is_none()
+                && gate.allow_dedicated_http_operator();
+            if gate_applies_to_transport
+                && !bypassed_by_http_operator
+                && (policy_requires_remote || gate.requires_remote_approval_by_default())
+            {
                 let (token_id, actor_id) = match policy.as_ref() {
                     Some(p) => (p.token_id.clone(), p.actor_id.clone()),
                     None => (String::new(), String::new()),
@@ -1795,7 +1831,8 @@ fn sanitize_restricted_catalog_value(val: &mut Value) {
 #[async_trait]
 impl McpHttpBridge for McpServer {
     async fn requires_mcp_credentials(&self) -> bool {
-        !self.effective_cfg().await.agents.is_empty()
+        let cfg = self.effective_cfg().await;
+        !cfg.agents.is_empty() || cfg.auth_token.as_ref().is_some_and(|s| !s.is_empty())
     }
 
     async fn authorize_http_token(
@@ -1806,6 +1843,15 @@ impl McpHttpBridge for McpServer {
         monarr_kernel::McpHttpAuthError,
     > {
         let cfg = self.effective_cfg().await;
+        if let Some(expected) = cfg.auth_token.as_ref().filter(|s| !s.is_empty()) {
+            if !token.starts_with("cap1.")
+                && monarr_core::SecretString::new(token.to_string()) == *expected
+            {
+                return Ok(Some(monarr_kernel::McpHttpAuthContext::new(
+                    McpOperatorAuth,
+                )));
+            }
+        }
         Ok(McpCallerPolicy::observer(&cfg, token).map(monarr_kernel::McpHttpAuthContext::new))
     }
 
@@ -1835,21 +1881,27 @@ impl McpHttpBridge for McpServer {
     ) -> Option<Value> {
         // Web has already authenticated static administrators. A bridge carrying
         // a scoped context must never fall back to that unrestricted path.
+        let mut operator_authenticated = false;
         let policy = match &auth {
             None => None,
-            Some(ctx) => match ctx.downcast_ref::<McpCallerPolicy>() {
-                Some(policy) => Some(policy),
-                None => {
+            Some(ctx) => {
+                if ctx.downcast_ref::<McpOperatorAuth>().is_some() {
+                    operator_authenticated = true;
+                    None
+                } else if let Some(policy) = ctx.downcast_ref::<McpCallerPolicy>() {
+                    Some(policy)
+                } else {
                     return Some(Self::jsonrpc_error_response(
                         Value::Null,
                         -32001,
                         "unauthorized MCP caller context",
-                    ))
+                    ));
                 }
-            },
+            }
         };
         let mut request = self.clone();
         request.http_request = true;
+        request.http_operator_authenticated = operator_authenticated;
         request.handle_jsonrpc_bytes_with_policy(body, policy).await
     }
 }
@@ -3815,6 +3867,7 @@ mod tests {
         let scoped = McpServer::with_config_and_db(
             ctrl.clone(),
             McpConfig {
+                read_only: false,
                 toolsets: vec!["core".into(), "bt".into()],
                 ..Default::default()
             },
@@ -4568,7 +4621,7 @@ mod tests {
                 }))
                 .await
                 .unwrap();
-            assert_eq!(prev["result"]["isError"], false, "{tool} preview");
+            assert_eq!(prev["result"]["isError"], false, "{tool} preview: {prev}");
             assert_eq!(
                 prev["result"]["structuredContent"]["confirmation_required"], true,
                 "{tool} confirmation_required"
@@ -4718,7 +4771,13 @@ mod tests {
     #[tokio::test]
     async fn mcp_transfer_nzb_preserves_route_and_refuses_mixed_sources() {
         let ctrl = Arc::new(DummyControl::new(MonarrConfig::default()));
-        let mcp = McpServer::with_config(ctrl.clone(), McpConfig::default());
+        let mcp = McpServer::with_config(
+            ctrl.clone(),
+            McpConfig {
+                read_only: false,
+                ..McpConfig::default()
+            },
+        );
         let submit = |args: Value| {
             mcp.handle_jsonrpc(json!({
                 "jsonrpc":"2.0","id":1,"method":"tools/call",
@@ -4779,6 +4838,7 @@ mod tests {
         let mcp = McpServer::with_config(
             ctrl,
             McpConfig {
+                read_only: false,
                 fence_untrusted_data: true,
                 ..Default::default()
             },
@@ -4920,7 +4980,7 @@ mod tests {
             ),
             (
                 "monarr_qbit_preferences_patch",
-                json!({ "instance_id": "qbit-main", "patch": { "dht": false }, "dry_run": false }),
+                json!({ "instance_id": "qbit-main", "patch": { "max_active_downloads": 4 }, "dry_run": false }),
             ),
             (
                 "monarr_transfers_batch",
@@ -4977,7 +5037,7 @@ mod tests {
             ),
             (
                 "monarr_qbit_preferences_patch",
-                json!({ "instance_id": "qbit-main", "patch": { "dht": false }, "dry_run": false }),
+                json!({ "instance_id": "qbit-main", "patch": { "max_active_downloads": 4 }, "dry_run": false }),
             ),
             (
                 "monarr_transfers_batch",
@@ -5002,7 +5062,7 @@ mod tests {
                 }))
                 .await
                 .unwrap();
-            assert_eq!(prev["result"]["isError"], false, "{tool} preview");
+            assert_eq!(prev["result"]["isError"], false, "{tool} preview: {prev}");
             assert_eq!(
                 prev["result"]["structuredContent"]["confirmation_required"], true,
                 "{tool} must require confirm_token"
@@ -5046,13 +5106,26 @@ mod tests {
             }
         }
 
-        // monarr_qbit_preferences_patch(dry_run=true) previews without requiring confirm_token
+        // monarr_qbit_preferences_patch(dry_run=true) previews safe keys without requiring confirm_token,
+        // while VPN/privacy keys like dht remain forbidden even in read-write mode (REL-C2).
+        let pref_forbidden = rw_mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 399, "method": "tools/call",
+                "params": {
+                    "name": "monarr_qbit_preferences_patch",
+                    "arguments": { "instance_id": "qbit-main", "patch": { "dht": false }, "dry_run": true }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(pref_forbidden["result"]["isError"], true);
+
         let pref_dry = rw_mcp
             .handle_jsonrpc(json!({
                 "jsonrpc": "2.0", "id": 400, "method": "tools/call",
                 "params": {
                     "name": "monarr_qbit_preferences_patch",
-                    "arguments": { "instance_id": "qbit-main", "patch": { "dht": false }, "dry_run": true }
+                    "arguments": { "instance_id": "qbit-main", "patch": { "max_active_downloads": 4 }, "dry_run": true }
                 }
             }))
             .await
@@ -5256,6 +5329,7 @@ mod tests {
         let mcp = McpServer::with_config(
             ctrl,
             McpConfig {
+                read_only: false,
                 fence_untrusted_data: true,
                 ..Default::default()
             },
@@ -5881,7 +5955,7 @@ mod tests {
             ),
             (
                 "monarr_qbit_preferences_patch",
-                json!({ "instance_id": "qbit-main", "patch": { "dht": false }, "dry_run": false }),
+                json!({ "instance_id": "qbit-main", "patch": { "max_active_downloads": 4 }, "dry_run": false }),
             ),
             (
                 "monarr_qbit_categories",
@@ -7885,7 +7959,7 @@ mod tests {
             .to_string()
             .contains("0123456789abcdef0123456789abcdef"));
 
-        let cat_ok = rw
+        let cat_prev = rw
             .handle_jsonrpc(json!({
                 "jsonrpc": "2.0", "id": 54, "method": "tools/call",
                 "params": {
@@ -7897,6 +7971,33 @@ mod tests {
                         "ratio_limit": 2.5,
                         "share_limits_mode": "MatchAll",
                         "share_limit_action": "Stop"
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(cat_prev["result"]["isError"], false);
+        assert_eq!(
+            cat_prev["result"]["structuredContent"]["confirmation_required"],
+            true
+        );
+        let cat_tok = cat_prev["result"]["structuredContent"]["confirm_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let cat_ok = rw
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 540, "method": "tools/call",
+                "params": {
+                    "name": "monarr_qbit_categories",
+                    "arguments": {
+                        "action": "upsert",
+                        "name": "tv/4k",
+                        "save_path": "/dl/tv/4k",
+                        "ratio_limit": 2.5,
+                        "share_limits_mode": "MatchAll",
+                        "share_limit_action": "Stop",
+                        "confirm_token": cat_tok
                     }
                 }
             }))
@@ -7965,7 +8066,14 @@ mod tests {
         }
 
         // 2. Mutating monarr_indexers_sync and monarr_library_discover must report readOnlyHint = false.
-        let full = McpServer::with_config_and_db(ctrl, McpConfig::default(), db);
+        let full = McpServer::with_config_and_db(
+            ctrl,
+            McpConfig {
+                read_only: false,
+                ..McpConfig::default()
+            },
+            db,
+        );
         let listed = full
             .handle_jsonrpc(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
             .await
@@ -8513,7 +8621,10 @@ mod tests {
 
         let mcp_bt = McpServer::with_config(
             Arc::new(BtEnabledControl(ctrl.clone())),
-            McpConfig::default(),
+            McpConfig {
+                read_only: false,
+                ..McpConfig::default()
+            },
         );
         let prev = mcp_bt
             .handle_jsonrpc(json!({
@@ -8732,7 +8843,13 @@ mod tests {
             last_batch: tokio::sync::Mutex::new(None),
             last_gp: tokio::sync::Mutex::new(None),
         });
-        let mcp = McpServer::with_config(ctrl.clone(), McpConfig::default());
+        let mcp = McpServer::with_config(
+            ctrl.clone(),
+            McpConfig {
+                read_only: false,
+                ..McpConfig::default()
+            },
+        );
         let alice = McpCallerPolicy {
             actor_id: "alice".into(),
             token_id: "tok-a".into(),
@@ -10298,6 +10415,182 @@ mod tests {
         assert_eq!(parts.len(), 3);
         assert_eq!(parts[1].len(), 64);
         assert_eq!(parts[2].len(), 64);
+    }
+
+    #[tokio::test]
+    async fn wave1_mcp_fail_closed_defaults_operator_qbit_gate_and_http_hitl_approval() {
+        use monarr_kernel::{McpHttpAuthContext, McpHttpBridge};
+
+        // 1. REL-M2: McpConfig::default() fails closed (HTTP off, read_only on).
+        let def_cfg = McpConfig::default();
+        assert!(!def_cfg.enable_http);
+        assert!(def_cfg.read_only);
+
+        // 2. REL-C2: RemoteApprovalGate modeling HttpMcpOperatorApprovalGate withholds in-band
+        //    confirm_token on non-operator HTTP /mcp while preserving stdio and dedicated mcp.auth_token.
+        struct TestHttpOperatorGate;
+        #[async_trait]
+        impl RemoteApprovalGate for TestHttpOperatorGate {
+            fn applies_to_stdio(&self) -> bool {
+                false
+            }
+            fn allow_dedicated_http_operator(&self) -> bool {
+                true
+            }
+            async fn request_or_verify_approval(
+                &self,
+                _req: RemoteApprovalCheck,
+            ) -> Result<RemoteApprovalVerdict> {
+                Ok(RemoteApprovalVerdict::Pending {
+                    payload: json!({ "reason": "dedicated_operator_token_required" }),
+                })
+            }
+        }
+
+        let mut cfg = MonarrConfig::default();
+        cfg.mcp.enable_http = true;
+        cfg.mcp.read_only = false;
+        cfg.mcp.auth_token = None;
+        let ctrl = Arc::new(DummyControl::new(cfg.clone()).with_live_mcp());
+        let mcp = McpServer::with_config(ctrl.clone(), cfg.mcp.clone())
+            .with_remote_approval_gate(Arc::new(TestHttpOperatorGate));
+
+        // Stdio session still receives confirm_token directly.
+        let stdio_prev = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "monarr_transfer_add",
+                    "arguments": {
+                        "magnet": "magnet:?xt=urn:btih:1111222233334444555566667777888899990000",
+                        "save_path": "/downloads/tv"
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(stdio_prev["result"]["isError"], false);
+        assert_eq!(
+            stdio_prev["result"]["structuredContent"]["confirmation_required"],
+            true
+        );
+        assert!(stdio_prev["result"]["structuredContent"]["confirm_token"].is_string());
+        assert_eq!(
+            ctrl.control_calls.load(Ordering::SeqCst),
+            0,
+            "REL-H2: explicit save_path in monarr_transfer_add must require confirmation before backend call"
+        );
+
+        // Non-operator HTTP session (ambient web admin session fallback without dedicated mcp.auth_token):
+        // - destructive preview withholds confirm_token (Pending payload returned)
+        // - monarr_qbit_preferences_patch is hidden from tools/list and rejected by require_operator.
+        let add_raw = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "monarr_transfer_add",
+                "arguments": {
+                    "magnet": "magnet:?xt=urn:btih:1111222233334444555566667777888899990000",
+                    "save_path": "/downloads/tv"
+                }
+            }
+        }))
+        .unwrap();
+        let non_op_prev = mcp
+            .handle_jsonrpc_bytes_with_auth(&add_raw, None)
+            .await
+            .unwrap();
+        assert_eq!(non_op_prev["result"]["isError"], false);
+        assert_eq!(
+            non_op_prev["result"]["structuredContent"]["reason"],
+            "dedicated_operator_token_required"
+        );
+        assert!(non_op_prev["result"]["structuredContent"]["confirm_token"].is_null());
+
+        let list_raw =
+            serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
+                .unwrap();
+        let non_op_list = mcp
+            .handle_jsonrpc_bytes_with_auth(&list_raw, None)
+            .await
+            .unwrap();
+        assert!(!non_op_list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "monarr_qbit_preferences_patch"));
+
+        let qbit_safe_raw = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "monarr_qbit_preferences_patch",
+                "arguments": {
+                    "instance_id": "qbit-main",
+                    "patch": { "max_active_downloads": 4 },
+                    "dry_run": true
+                }
+            }
+        }))
+        .unwrap();
+        let non_op_qbit = mcp
+            .handle_jsonrpc_bytes_with_auth(&qbit_safe_raw, None)
+            .await
+            .unwrap();
+        assert_eq!(non_op_qbit["result"]["isError"], true);
+
+        // Live-wiring a dedicated operator mcp.auth_token via Vault/config authorizes HTTP sessions
+        // through authorize_http_token, unlocks confirm_token + safe qBit keys, and STILL blocks all 8 VPN/privacy keys.
+        ctrl.cfg.write().await.mcp.auth_token = Some(SecretString::new("dedicated-operator-tok"));
+        let op_ctx: McpHttpAuthContext = mcp
+            .authorize_http_token("dedicated-operator-tok")
+            .await
+            .unwrap()
+            .expect("operator auth context");
+        let op_prev = mcp
+            .handle_jsonrpc_bytes_with_auth(&add_raw, Some(op_ctx))
+            .await
+            .unwrap();
+        assert!(op_prev["result"]["structuredContent"]["confirm_token"].is_string());
+
+        let op_ctx_safe = mcp
+            .authorize_http_token("dedicated-operator-tok")
+            .await
+            .unwrap()
+            .unwrap();
+        let op_qbit_ok = mcp
+            .handle_jsonrpc_bytes_with_auth(&qbit_safe_raw, Some(op_ctx_safe))
+            .await
+            .unwrap();
+        assert_eq!(op_qbit_ok["result"]["isError"], false, "{op_qbit_ok}");
+
+        for forbidden_key in monarr_core::qbit::QBIT_MCP_FORBIDDEN_PREF_KEYS {
+            let mut patch_obj = serde_json::Map::new();
+            patch_obj.insert((*forbidden_key).to_string(), json!(false));
+            let op_ctx_k = mcp
+                .authorize_http_token("dedicated-operator-tok")
+                .await
+                .unwrap()
+                .unwrap();
+            let raw_k = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0", "id": 50, "method": "tools/call",
+                "params": {
+                    "name": "monarr_qbit_preferences_patch",
+                    "arguments": {
+                        "instance_id": "qbit-main",
+                        "patch": Value::Object(patch_obj),
+                        "dry_run": true
+                    }
+                }
+            }))
+            .unwrap();
+            let res_k = mcp
+                .handle_jsonrpc_bytes_with_auth(&raw_k, Some(op_ctx_k))
+                .await
+                .unwrap();
+            assert_eq!(
+                res_k["result"]["isError"], true,
+                "REL-C2: forbidden qBit preference key '{forbidden_key}' must be rejected even for operator"
+            );
+        }
     }
 }
 
