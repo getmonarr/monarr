@@ -32,19 +32,31 @@ When working across multiple branches or git worktrees, set a shared `CARGO_TARG
 
 ## Verification Gates
 
-Run the workspace checks locally before opening a pull request:
+Run the workspace checks locally before opening a pull request (unset proxy environment variables so loopback HTTP/qBittorrent fixtures connect directly, and bound `--test-threads` on `--bin monarr` to prevent SQLite `EXCLUSIVE` lock contention on high-core hosts):
 
 ```bash
-# 1. Formatting
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+export NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
+
+# 1. Formatting (workspace, monarr-ui, and tools/tear)
 cargo fmt --all -- --check
+cargo fmt --manifest-path crates/monarr-ui/Cargo.toml --all -- --check
+cargo fmt --manifest-path tools/tear/Cargo.toml --all -- --check
 
-# 2. Zero-warning Clippy across all workspace targets
+# 2. Zero-warning Clippy across workspace & WASM UI targets
 cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --manifest-path crates/monarr-ui/Cargo.toml --target wasm32-unknown-unknown --all-targets -- -D warnings
 
-# 3. Workspace library tests
-cargo test --locked --workspace --lib
+# 3. Workspace library, daemon binary, UI host, and non-skipping chaos/recovery tests
+cargo test --locked --workspace --lib -- --test-threads=4
+cargo test --locked -p monarr --bin monarr -- --test-threads=4
+cargo test --locked --manifest-path crates/monarr-ui/Cargo.toml -- --test-threads=2
+cargo run --locked -p xtask -- chaos --run
 
-# 4. Lean feature-profile compilation checks (matching bin/monarr/Cargo.toml)
+# 4. Change-scoped deterministic verification planner (scrubs *_PROXY automatically)
+cargo run --locked -p xtask -- verify --run <repo-relative-changed-files>
+
+# 5. Lean feature-profile compilation checks (matching bin/monarr/Cargo.toml)
 cargo check --locked -p monarr --no-default-features
 cargo check --locked -p monarr --no-default-features --features nas-mediacenter
 cargo check --locked -p monarr --no-default-features --features "bt-external,mcp"
@@ -54,10 +66,11 @@ Additional targeted checks when modifying specific subsystems:
 
 - **qBittorrent & external download clients (`crates/monarr-clients`, `crates/monarr-metainfo`, `crates/monarr-crossseed`, `crates/monarr-guardian`):**
   ```bash
-  cargo test --locked -p monarr-clients --all-targets
-  cargo test --locked -p monarr-crossseed --lib
-  cargo test --locked -p monarr-guardian --lib
+  cargo test --locked -p monarr-clients --all-targets -- --test-threads=2
+  cargo test --locked -p monarr-crossseed --lib -- --test-threads=2
+  cargo test --locked -p monarr-guardian --all-targets -- --test-threads=2
   cargo deny --locked check
+  cargo deny --locked --manifest-path crates/monarr-ui/Cargo.toml check --config deny.toml
   ```
 - **Embedded Leptos WASM UI (`crates/monarr-ui`, `crates/monarr-web/src/ui`):**
   ```bash
@@ -90,7 +103,8 @@ gitleaks detect --source . --no-git --no-banner --redact
 
 - **Conventional Commits:** Prefix commit titles with `<type>(<scope>): <summary>` (for example, `feat(qbit): ...`, `fix(web): ...`, `docs(community): ...`, `ci(repo): ...`).
 - **Keep Changes Focused:** Preserve unrelated comments and docstrings, add targeted unit/integration tests for behavioral changes, and avoid unrelated refactors.
-- **Pull Request Checklist:** Fill out every applicable item in [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md).
+- **Pull Request Checklist:** Fill out every applicable item in [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md). See [scripts/README.md](scripts/README.md) for an index of canonical build/CI scripts vs subsystem verification harnesses.
+- **No `[skip ci]` on `main`:** Never include `[skip ci]` or `[ci skip]` in commits or merge messages targeting `main`. Both [Workspace CI](.github/workflows/ci.yml) and [Privacy & Security Guard](.github/workflows/privacy-security-guard.yml) are mandatory, non-bypassable status checks (see [docs/OPERATIONS.md](docs/OPERATIONS.md#5-release-verification--repository-governance)).
 
 ## Licensing & DCO
 

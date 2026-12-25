@@ -1,0 +1,211 @@
+# Monarr Day-0 & Day-2 Operations Runbook
+
+This guide codifies production bootstrap, credential custody, health and metrics probing, online database backups under `EXCLUSIVE` SQLite locking, zero-disruption drain upgrades, rollback recovery, and repository branch governance for **Monarr** (`monarr`).
+
+---
+
+## 1. Day-0 Bootstrap & Credential Custody
+
+### First-Boot `bootstrap.token` & `SecretVault`
+Monarr fails closed on authentication boundaries:
+
+1. **Docker / Compose (`Dockerfile`, `docker-compose.yml`):**
+   - On first start without `MONARR_AUTH_TOKEN`, `docker-entrypoint.sh` generates a 256-bit CSPRNG hex token at `/config/bootstrap.token` (`0600`) and writes `/config/monarr.toml` (`0600`) plus `/config/vault.key` (`0600`).
+   - All pre-`gosu` entrypoint operations reject symlinks inside `/config` (`[ -L "$path" ]`), enforce `chown -h` and `set -C` (`noclobber`), and use unpredictable `mktemp -d /tmp/monarr-bootstrap.XXXXXX` directories when `/config` is mounted read-only.
+2. **Bare-Metal / `systemd` (`deploy/monarr.service`):**
+   - Generate `/etc/monarr/monarr.toml` via `monarr init-config --output /etc/monarr/monarr.toml`.
+   - When `monarr serve` starts without `[web].auth_token`, zero configured user accounts, and `auth_bypass_local_lan = false`, it auto-generates `<data_dir>/bootstrap.token` (`0600`) and logs its path.
+   - Remote HTTP `/mcp` (`[web].enable_mcp_http = false`, `[mcp].enable_http = false`) and MCP write mutations (`[mcp].read_only = true`) default to **off / read-only** across both bare-metal and Docker.
+
+### Vault Master Key & Kubernetes `Secret` Volume Mounts
+- **Default local key (`<data_dir>/.vault.key`):** Created automatically with `O_NOFOLLOW` and strict `0600` ownership.
+- **Explicit key path (`MONARR_VAULT_KEY_FILE` / `--key-file`):** Supports Kubernetes projected `Secret` mounts (e.g. `MONARR_VAULT_KEY_FILE=/run/secrets/monarr/vault.key` where `vault.key -> ..data/vault.key`), verifying that the canonical target is a regular file owned by `root` (`uid 0`) or the Monarr process UID with no group-write or world permissions (`mode & 0o027 == 0`, permitting `0400`, `0440`, and `0600`).
+- **Fail-closed `${secret:*}` resolution:** Any `${secret:*}` placeholder on an inbound authentication boundary (`web.auth_token`, `mcp.auth_token`, `web.*_compat_api_key`, `web.torznab_api_key`, `web.usenet_compat.api_key`, `crossseed.webhook_secret`) that cannot be decrypted aborts startup before binding TCP rather than degrading to unauthenticated mode.
+
+### Optional Container Media Helpers (`MONARR_MEDIA_TOOLS`)
+- The base `ghcr.io/getmonarr/monarr` image includes `ffmpeg` and `ffprobe` with zero Node.js or Python runtime dependencies.
+- Operators using `media_feeds` / YouTube TV channel acquisition can build the SHA-256-pinned media helper layer (`yt-dlp 2026.12.12` + `deno v2.7.4`) directly from `Dockerfile`:
+  ```bash
+  MONARR_MEDIA_TOOLS=true docker compose build monarr
+  ```
+- For local `whisper.cpp` subtitle generation (`media_subtitles`), mount a read-only `whisper-cli` binary and model directory (`MONARR_WHISPER_MODELS=/opt/monarr-models`).
+
+### Reverse-Proxy Hardening
+- Keep `docker-compose.yml` bound to `127.0.0.1:8787` on the host and terminate TLS at your reverse proxy (Caddy, Nginx, or Traefik).
+- Set `[web].allowed_hosts = ["monarr.example.com"]`, `[web].cookie_secure = true`, and `[web].trusted_proxy_hops = 1` in `monarr.toml`.
+- Forward WebSocket upgrades on `/ws/events` and disable response buffering on `/media/hls/*` and `/livetv/*` streaming routes.
+- Note: Monarr automatically blocks tokenless loopback bootstrap and `auth_bypass_local_lan` whenever proxy-forwarding headers (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `CF-Connecting-IP`) are present.
+
+---
+
+## 2. Health Probes, Structured Logs & Least-Privilege Metrics
+
+| Endpoint | Auth Required | Purpose & Semantics |
+|---|---|---|
+| `GET /livez` | None | Process listener liveness (`200 ok` whenever the HTTP server loop is alive). Use for Kubernetes `livenessProbe`. |
+| `GET /readyz` | None | Drain- and database-aware readiness (`200 {"status":"ok"}` when serving; `503 Service Unavailable` when draining/shutting down or when SQLite/control plane is unhealthy). Use for Docker `HEALTHCHECK`, Kubernetes `readinessProbe`, and load balancers. |
+| `GET /api/v1/status` | Admin or LAN policy | Detailed runtime telemetry (`git_sha`, `compiled_modules`, `running_modules`, `runtime_mutations_locked`, client reachability, writer fences). |
+| `GET /api/v1/metrics` | Scoped `dashboard_token_sha256` or Admin | OpenMetrics / Prometheus scrape endpoint (`monarr_runtime_up`, `monarr_db_up`, `monarr_client_reachable`, `monarr_client_vpn_healthy`, `monarr_guardian_holds_total`, `monarr_storage_free_bytes`, HTTP request/status counters, transfer/job gauges). |
+
+### Least-Privilege Prometheus Scraping (`dashboard_token_sha256`)
+Never give Prometheus or external dashboards the master admin `[web].auth_token`. Mint a dedicated read-only dashboard bearer token (`monarr_dash_<64_lowercase_hex>`) and store only its SHA-256 hex digest in `monarr.toml`:
+
+```bash
+# 1. Mint a read-only scrape token (give ONLY this bearer token to Prometheus)
+DASH_SECRET="monarr_dash_$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+printf 'Prometheus bearer_token: %s\n' "$DASH_SECRET"
+
+# 2. Compute SHA-256 for [web].dashboard_token_sha256 in monarr.toml
+printf '%s' "$DASH_SECRET" | shasum -a 256 | awk '{print "dashboard_token_sha256 = \"" $1 "\""}'
+```
+
+`Bearer monarr_dash_...` authorizes strictly `GET /api/v1/metrics` and `GET /api/v1/dashboard/health` (returning `403 Forbidden` on every other route).
+
+### Structured Logging
+Set `log_json = true` and `log_level = "info"` under `[general]` in `monarr.toml` (or override filter directives via `RUST_LOG=info,monarr_clients=debug`) to emit single-line structured JSON logs with automatic URL passkey/token redaction.
+
+---
+
+## 3. Online Database Backups & Sealed Snapshots
+
+Monarr opens `monarr.db` with `PRAGMA locking_mode = EXCLUSIVE` and `PRAGMA synchronous = FULL`. While `monarr serve` is running, direct third-party `sqlite3` opens will fail with `SQLITE_BUSY` by design.
+
+### Online Maintenance via `.cli.sock` (Zero Downtime)
+Same-UID `monarr` CLI commands automatically proxy over the `0600` Unix domain socket `<data_dir>/monarr.db.cli.sock` held by the running daemon:
+
+```bash
+# Docker online compacted VACUUM INTO backup (mode 0600, verified atomic write)
+docker exec monarr monarr db backup /config/backups/monarr-$(date -u +%Y%m%dT%H%M%SZ).db
+
+# Bare-metal / systemd online backup & integrity check
+sudo -u monarr monarr --config /etc/monarr/monarr.toml db check
+sudo -u monarr monarr --config /etc/monarr/monarr.toml db checkpoint
+sudo -u monarr monarr --config /etc/monarr/monarr.toml db backup /var/lib/monarr/backups/monarr.db
+```
+
+### Offline Full-State Sealed Snapshots (`monarr db snapshot`)
+When `monarr serve` is stopped (and `-wal` / `-shm` sidecars have truncated cleanly), `monarr db snapshot` captures `monarr.db`, `telemetry.db` (when present), and an AES-256-GCM-sealed `config.sealed.json` bound to `vault.key` and the database SHA-256 digest:
+
+```bash
+sudo systemctl stop monarr.service
+sudo -u monarr monarr --config /etc/monarr/monarr.toml db snapshot \
+  --output /var/lib/monarr/snapshots/pre-upgrade-$(date -u +%Y%m%d) \
+  --key-file /var/lib/monarr/.vault.key
+```
+
+---
+
+## 4. Zero-Disruption Upgrade & Rollback Runbook
+
+Because companion `qbittorrent-nox` runs out-of-process (`docker-compose.yml` `--profile qbit` or `deploy/monarr-qbit@.service`), upgrading Monarr never drops active BitTorrent announces or peer connections. Follow this sequence to ensure zero interrupted playback streams, library cleanups, or schema migrations:
+
+### Step 1 — Verify Idle / Drain State Before Stopping
+Wait for active HLS/LiveTV/Plex streams, `/api/v1/library/cleanup` file deletions, post-processing jobs, and feed downloads to finish:
+
+```bash
+# Docker
+docker exec monarr monarr drain --wait --timeout-secs 1200
+
+# Bare-metal / systemd
+sudo -u monarr monarr --config /etc/monarr/monarr.toml drain --wait --timeout-secs 1200
+```
+
+While draining, `GET /readyz` returns `503 Service Unavailable` (`{"status":"draining"}`) while `GET /livez` remains `200 ok`.
+
+### Step 2 — Take an Online Backup & Retain Previous Artifact
+```bash
+# Online compacted backup before stopping
+docker exec monarr monarr db backup /config/backups/pre-upgrade.db
+
+# Tag current running image as monarr:prev (or cp /usr/local/bin/monarr /usr/local/bin/monarr.prev)
+docker tag ghcr.io/getmonarr/monarr:latest monarr:prev
+```
+
+### Step 3 — Stop Cleanly, Verify Zero WAL Sidecars & Promote New Release
+- `docker compose stop monarr` (`stop_grace_period: 25s` exceeds Monarr's `<=16s` shutdown budget) flushes `telemetry.db` and runs `PRAGMA wal_checkpoint(TRUNCATE)` on `monarr.db`.
+- Confirm `/config/monarr.db-wal` and `/config/monarr.db-shm` are absent after stop.
+- On startup, if the new release includes pending SQLite schema migrations (`cur_version < LATEST_SCHEMA_VERSION`), Monarr automatically writes a `0600` pre-migration snapshot (`monarr.db.pre-migrate-v<cur>-to-v<target>.bak`) before executing any migration DDL.
+- Verify post-upgrade health:
+  ```bash
+  curl -fsS http://127.0.0.1:8787/readyz
+  docker exec monarr monarr status
+  ```
+
+### Step 4 — Rollback Procedure
+1. **Same-schema rollback** (no DB migration ran): stop the candidate container/service, restore `monarr:prev` (or `/usr/local/bin/monarr.prev`), and start `monarr`.
+2. **Cross-migration rollback**: Monarr refuses to open a database whose `MAX(schema_migrations.version)` exceeds the binary's `LATEST_SCHEMA_VERSION` (fail-closed against forward-schema corruption). To roll back across a schema migration:
+   ```bash
+   docker compose stop monarr
+   # Restore the automatic pre-migration backup (or restore via `monarr db restore-snapshot`)
+   cp -p /config/monarr.db.pre-migrate-v74-to-v75.bak /config/monarr.db
+   rm -f /config/monarr.db-wal /config/monarr.db-shm
+   MONARR_IMAGE=monarr:prev docker compose up -d monarr
+   ```
+
+---
+
+## 5. Release Verification & Repository Governance
+
+### Cryptographic Verification of Tagged Releases
+Every `v*` tag triggers `.github/workflows/release.yml`, publishing multi-arch archives, CycloneDX SBOMs, keyless Sigstore Cosign signatures, SLSA v1 build provenance attestations, and multi-arch (`linux/amd64`, `linux/arm64`) `ghcr.io/getmonarr/monarr` images:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+
+cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json \
+  --certificate-identity-regexp "^https://github.com/getmonarr/monarr/" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  SHA256SUMS.txt
+
+gh attestation verify monarr-v0.1.0-x86_64-unknown-linux-musl.tar.gz --owner getmonarr
+```
+
+### Enforcing Non-Bypassable `main` Branch Rulesets (`REL-C5`)
+GitHub Actions skips `push` workflows whenever the pushed `HEAD` commit message contains `[skip ci]`. To guarantee that neither `Privacy & Security Guard` (`privacy-security-guard.yml`) nor `Workspace CI` (`ci.yml`) can ever be bypassed on `main`, apply the repository ruleset below with admin credentials:
+
+```bash
+gh api --method POST repos/getmonarr/monarr/rulesets --input - <<'JSON'
+{
+  "name": "main-non-bypassable-release-gates",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": {
+    "ref_name": {
+      "include": ["~DEFAULT_BRANCH"],
+      "exclude": []
+    }
+  },
+  "rules": [
+    { "type": "deletion" },
+    { "type": "non_fast_forward" },
+    {
+      "type": "pull_request",
+      "parameters": {
+        "dismiss_stale_reviews_on_push": true,
+        "require_code_owner_review": false,
+        "require_last_push_approval": false,
+        "required_approving_review_count": 0,
+        "required_review_thread_resolution": true
+      }
+    },
+    {
+      "type": "required_status_checks",
+      "parameters": {
+        "strict_required_status_checks_policy": true,
+        "do_not_enforce_on_create": false,
+        "required_status_checks": [
+          { "context": "Gitleaks & Tracked Leak Guard" },
+          { "context": "Fmt, Clippy & Feature Profile Matrix" },
+          { "context": "Workspace, UI Host, Guardian & Chaos Tests" },
+          { "context": "Supply-Chain Policy (cargo-deny across all lockfiles)" },
+          { "context": "Embedded WASM UI Build & Bundle Budget Gate" },
+          { "context": "Clean-Context Docker Buildx & Entrypoint Verification" }
+        ]
+      }
+    }
+  ]
+}
+JSON
+```
+
+With required status checks active on `main`, any commit carrying `[skip ci]` leaves the required checks in `Expected` state and is mechanically blocked from merging.

@@ -1,0 +1,504 @@
+name: Release & Signed Multi-Arch Distribution
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Dry-run tag version label (e.g. v0.1.0-rc1; builds & verifies without publishing)"
+        required: false
+        default: "v0.1.0-dryrun"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  preflight-and-ui-dist:
+    name: Supply-Chain, Leak Guard & Deterministic WASM Bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      git_sha: ${{ steps.meta.outputs.git_sha }}
+      build_utc: ${{ steps.meta.outputs.build_utc }}
+      is_tag_release: ${{ steps.meta.outputs.is_tag_release }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Compute deterministic release metadata
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+            is_tag_release="true"
+          else
+            tag="${INPUT_TAG:-v0.1.0-dryrun}"
+            is_tag_release="false"
+          fi
+          version="${tag#v}"
+          git_sha="$(git rev-parse --short=12 HEAD)"
+          commit_epoch="$(git show -s --format=%ct HEAD)"
+          build_utc="$(date -u -d "@${commit_epoch}" +%Y-%m-%dT%H:%M:%SZ)"
+          if [[ "$version" == *-* ]]; then
+            is_prerelease="true"
+          else
+            is_prerelease="false"
+          fi
+          {
+            echo "tag=${tag}"
+            echo "version=${version}"
+            echo "git_sha=${git_sha}"
+            echo "build_utc=${build_utc}"
+            echo "is_tag_release=${is_tag_release}"
+            echo "is_prerelease=${is_prerelease}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Verify Cargo.toml version matches release tag
+        if: steps.meta.outputs.is_tag_release == 'true'
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, tomllib
+          expected = os.environ["EXPECTED_VERSION"]
+          with open("Cargo.toml", "rb") as fh:
+              root_ver = tomllib.load(fh)["workspace"]["package"]["version"]
+          with open("crates/monarr-ui/Cargo.toml", "rb") as fh:
+              ui_ver = tomllib.load(fh)["package"]["version"]
+          if root_ver != expected or ui_ver != expected:
+              raise SystemExit(
+                  f"Tag version '{expected}' does not match Cargo.toml ('{root_ver}') / monarr-ui ('{ui_ver}')"
+              )
+          PY
+
+      - name: Install & run pinned gitleaks (v8.30.1) + private-tracker leak check
+        shell: bash
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          archive="${tmp_dir}/gitleaks.tar.gz"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o "$archive"
+          echo "${GITLEAKS_SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "$archive" -C "$tmp_dir" gitleaks
+          chmod 0755 "${tmp_dir}/gitleaks"
+          "${tmp_dir}/gitleaks" detect --source . --no-git --no-banner --redact
+          if git ls-files | grep -Eq '^(docs/plans/|docs/private-trackers/)'; then
+            echo "ERROR: forbidden private planning/tracker docs tracked in release tree" >&2
+            exit 1
+          fi
+
+      - name: Setup Rust toolchain (1.99.1 + wasm32)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+          targets: wasm32-unknown-unknown
+
+      - name: Restore WASM Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            crates/monarr-ui -> target-wasm
+          key: release-wasm-ui
+
+      - name: Install cargo-deny & wasm-bindgen-cli (0.2.130)
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-deny,wasm-bindgen-cli@0.2.130
+
+      - name: Run cargo-deny check across root and monarr-ui lockfiles
+        run: |
+          cargo deny --locked check
+          cargo deny --locked --manifest-path crates/monarr-ui/Cargo.toml check --config deny.toml
+
+      - name: Install pinned Binaryen (version_134.a) & build verified WASM UI bundle
+        shell: bash
+        env:
+          BINARYEN_TAG: "version_134.a"
+          BINARYEN_SHA256: "1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd"
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          archive="${tmp_dir}/binaryen.tar.gz"
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_TAG}/binaryen-${BINARYEN_TAG}-x86_64-linux.tar.gz" -o "$archive"
+          echo "${BINARYEN_SHA256}  ${archive}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/binaryen-bin"
+          tar -xzf "$archive" -C "${RUNNER_TEMP}/binaryen-bin" --strip-components=2 \
+            "binaryen-${BINARYEN_TAG}/bin/wasm-opt" \
+            "binaryen-${BINARYEN_TAG}/bin/wasm-split"
+          chmod 0755 "${RUNNER_TEMP}/binaryen-bin/wasm-opt" "${RUNNER_TEMP}/binaryen-bin/wasm-split"
+          export PATH="${RUNNER_TEMP}/binaryen-bin:${PATH}"
+          bash scripts/build_ui_wasm.sh
+
+      - name: Upload verified WASM UI dist for deterministic multi-arch embedding
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verified-ui-dist
+          path: crates/monarr-web/src/ui/dist/*
+          if-no-files-found: error
+
+  build-archives:
+    name: Build Release Archive & SBOM (${{ matrix.target }})
+    needs: [preflight-and-ui-dist]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            use_musl: "true"
+            native_smoke: "true"
+            cc_env: CC_x86_64_unknown_linux_musl
+            linker_env: CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            use_musl: "true"
+            native_smoke: "true"
+            cc_env: CC_aarch64_unknown_linux_musl
+            linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER
+          - target: aarch64-apple-darwin
+            os: macos-15
+            use_musl: "false"
+            native_smoke: "true"
+            cc_env: ""
+            linker_env: ""
+          - target: x86_64-apple-darwin
+            os: macos-15
+            use_musl: "false"
+            native_smoke: "false"
+            cc_env: ""
+            linker_env: ""
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download verified WASM UI dist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: verified-ui-dist
+          path: crates/monarr-web/src/ui/dist
+
+      - name: Setup Rust toolchain (1.99.1 + ${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+          targets: ${{ matrix.target }}
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install musl-tools on Linux builders
+        if: matrix.use_musl == 'true'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Install cargo-cyclonedx SBOM generator
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-cyclonedx
+
+      - name: Build release binary, verify version, package tar.gz & CycloneDX SBOM
+        shell: bash
+        env:
+          TAG: ${{ needs.preflight-and-ui-dist.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          MONARR_GIT_SHA: ${{ needs.preflight-and-ui-dist.outputs.git_sha }}
+          MONARR_BUILD_UTC: ${{ needs.preflight-and-ui-dist.outputs.build_utc }}
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.use_musl }}" = "true" ]; then
+            export "${{ matrix.cc_env }}=musl-gcc"
+            export "${{ matrix.linker_env }}=musl-gcc"
+            export RUSTFLAGS="-C target-feature=+crt-static"
+          fi
+          cargo build --release --locked --target "${TARGET}" -p monarr --bin monarr
+          bin_path="target/${TARGET}/release/monarr"
+          if [ "${{ matrix.native_smoke }}" = "true" ]; then
+            "${bin_path}" --version
+          fi
+          mkdir -p dist-out
+          stage_dir="dist-out/monarr-${TAG}-${TARGET}"
+          mkdir -p "${stage_dir}"
+          install -m 0755 "${bin_path}" "${stage_dir}/monarr"
+          install -m 0644 LICENSE-MIT LICENSE-APACHE README.md CHANGELOG.md monarr.example.toml "${stage_dir}/"
+          COPYFILE_DISABLE=1 tar -C dist-out -czf "dist-out/monarr-${TAG}-${TARGET}.tar.gz" "monarr-${TAG}-${TARGET}"
+          rm -rf "${stage_dir}"
+
+          cargo cyclonedx --locked --format json --spec-version 1.5 --target "${TARGET}" --override-filename monarr-sbom
+          sbom_src="$(find . -maxdepth 3 -name 'monarr-sbom*.json' | head -n 1)"
+          if [ -z "${sbom_src}" ]; then
+            echo "ERROR: CycloneDX SBOM output not found" >&2
+            exit 1
+          fi
+          cp "${sbom_src}" "dist-out/monarr-${TAG}-${TARGET}.cdx.json"
+
+      - name: Upload target archive & SBOM
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist-out/monarr-*.tar.gz
+            dist-out/monarr-*.cdx.json
+          if-no-files-found: error
+
+  build-ghcr-arch:
+    name: Build GHCR Container Slice (${{ matrix.platform }})
+    needs: [preflight-and-ui-dist]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest_${{ matrix.arch }}: ${{ steps.export_digest.outputs.digest }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            os: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            os: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download verified WASM UI dist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: verified-ui-dist
+          path: crates/monarr-web/src/ui/dist
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GitHub Container Registry (tag releases only)
+        if: needs.preflight-and-ui-dist.outputs.is_tag_release == 'true'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build (and push by digest on tag) ${{ matrix.platform }} image
+        id: build_image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          target: runtime
+          push: ${{ needs.preflight-and-ui-dist.outputs.is_tag_release == 'true' }}
+          load: ${{ needs.preflight-and-ui-dist.outputs.is_tag_release != 'true' }}
+          tags: ${{ needs.preflight-and-ui-dist.outputs.is_tag_release != 'true' && format('ghcr.io/{0}:{1}-{2}', github.repository, needs.preflight-and-ui-dist.outputs.version, matrix.arch) || '' }}
+          outputs: ${{ needs.preflight-and-ui-dist.outputs.is_tag_release == 'true' && format('type=image,name=ghcr.io/{0},push-by-digest=true,name-canonical=true,push=true', github.repository) || '' }}
+          build-args: |
+            MONARR_FEATURES=full
+            MONARR_VERSION=${{ needs.preflight-and-ui-dist.outputs.version }}
+            MONARR_GIT_SHA=${{ needs.preflight-and-ui-dist.outputs.git_sha }}
+            MONARR_BUILD_UTC=${{ needs.preflight-and-ui-dist.outputs.build_utc }}
+          labels: |
+            org.opencontainers.image.title=Monarr
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.preflight-and-ui-dist.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=MIT OR Apache-2.0
+          cache-from: type=gha,scope=release-${{ matrix.arch }}
+          cache-to: type=gha,scope=release-${{ matrix.arch }},mode=max
+
+      - name: Record slice digest artifact
+        id: export_digest
+        if: needs.preflight-and-ui-dist.outputs.is_tag_release == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p digests
+          printf '%s' "${{ steps.build_image.outputs.digest }}" > "digests/${{ matrix.arch }}"
+          echo "digest=${{ steps.build_image.outputs.digest }}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload image slice digest
+        if: needs.preflight-and-ui-dist.outputs.is_tag_release == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ghcr-digest-${{ matrix.arch }}
+          path: digests/${{ matrix.arch }}
+          if-no-files-found: error
+
+  publish-signed-release:
+    name: Sign Artifacts, Attest SLSA Provenance & Publish Release + GHCR Manifest
+    needs: [preflight-and-ui-dist, build-archives, build-ghcr-arch]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download all release archives & SBOMs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS.txt
+        shell: bash
+        env:
+          TAG: ${{ needs.preflight-and-ui-dist.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          for target in \
+            x86_64-unknown-linux-musl \
+            aarch64-unknown-linux-musl \
+            x86_64-apple-darwin \
+            aarch64-apple-darwin; do
+            test -s "monarr-${TAG}-${target}.tar.gz"
+            test -s "monarr-${TAG}-${target}.cdx.json"
+          done
+          sha256sum monarr-"${TAG}"-*.tar.gz monarr-"${TAG}"-*.cdx.json | sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Install Cosign (v3.8.1)
+        if: needs.preflight-and-ui-dist.outputs.is_tag_release == 'true'
+        uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
+
+      - name: Keyless Sigstore Cosign sign & self-verify SHA256SUMS.txt
+        if: needs.preflight-and-ui-dist.outputs.is_tag_release == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          cosign sign-blob --yes \
+            --bundle SHA256SUMS.txt.sigstore.json \
+            SHA256SUMS.txt
+          cosign verify-blob \
+            --bundle SHA256SUMS.txt.sigstore.json \
+            --certificate-identity-regexp "^https://github.com/${GITHUB_REPOSITORY}/" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            SHA256SUMS.txt
+
+      - name: Attest SLSA v1 build provenance for release archives & SHA256SUMS.txt
+        if: needs.preflight-and-ui-dist.outputs.is_tag_release == 'true'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            release-assets/monarr-*.tar.gz
+            release-assets/monarr-*.cdx.json
+            release-assets/SHA256SUMS.txt
+
+      - name: Download GHCR per-arch digests
+        if: needs.preflight-and-ui-dist.outputs.is_tag_release == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: ghcr-digest-*
+          path: ghcr-digests
+          merge-multiple: true
+
+      - name: Set up Docker Buildx & log in to GHCR
+        if: needs.preflight-and-ui-dist.outputs.is_tag_release == 'true'
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Authenticate to GHCR for manifest publication
+        if: needs.preflight-and-ui-dist.outputs.is_tag_release == 'true'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish multi-arch GHCR manifest (linux/amd64 + linux/arm64)
+        id: ghcr_manifest
+        if: needs.preflight-and-ui-dist.outputs.is_tag_release == 'true'
+        shell: bash
+        env:
+          TAG: ${{ needs.preflight-and-ui-dist.outputs.tag }}
+          VERSION: ${{ needs.preflight-and-ui-dist.outputs.version }}
+          IS_PRERELEASE: ${{ needs.preflight-and-ui-dist.outputs.is_prerelease }}
+          IMAGE: ghcr.io/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          amd64_digest="$(cat ghcr-digests/amd64)"
+          arm64_digest="$(cat ghcr-digests/arm64)"
+          tags=("-t" "${IMAGE}:${VERSION}" "-t" "${IMAGE}:${TAG}")
+          if [ "${IS_PRERELEASE}" != "true" ]; then
+            tags+=("-t" "${IMAGE}:latest")
+          fi
+          docker buildx imagetools create "${tags[@]}" \
+            "${IMAGE}@${amd64_digest}" \
+            "${IMAGE}@${arm64_digest}"
+          manifest_digest="$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          echo "manifest_digest=${manifest_digest}" >> "${GITHUB_OUTPUT}"
+
+      - name: Attest SLSA build provenance for multi-arch GHCR container manifest
+        if: needs.preflight-and-ui-dist.outputs.is_tag_release == 'true'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.ghcr_manifest.outputs.manifest_digest }}
+          push-to-registry: true
+
+      - name: Create or update GitHub Release with signed assets
+        if: needs.preflight-and-ui-dist.outputs.is_tag_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.preflight-and-ui-dist.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.preflight-and-ui-dist.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          prerelease_flag=()
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            prerelease_flag+=(--prerelease)
+          fi
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              release-assets/monarr-"${TAG}"-*.tar.gz \
+              release-assets/monarr-"${TAG}"-*.cdx.json \
+              release-assets/SHA256SUMS.txt \
+              release-assets/SHA256SUMS.txt.sigstore.json \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              release-assets/monarr-"${TAG}"-*.tar.gz \
+              release-assets/monarr-"${TAG}"-*.cdx.json \
+              release-assets/SHA256SUMS.txt \
+              release-assets/SHA256SUMS.txt.sigstore.json \
+              --title "Monarr ${TAG}" \
+              --generate-notes \
+              "${prerelease_flag[@]}"
+          fi

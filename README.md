@@ -22,7 +22,7 @@
 
 Self-hosted media automation typically spreads across a dozen `.NET`, Python, and Go containers—each maintaining its own SQLite database, polling loop, API key bridge, and fragile filesystem path mapping. **Monarr** collapses that stack into a single pure-Rust binary (`#![forbid(unsafe_code)]`, pure-Rust `rustls` + `ring`, zero Node.js runtime) built on a shared `PRAGMA locking_mode = EXCLUSIVE` (`PRAGMA synchronous = FULL`) SQLite WAL substrate, a write-only AES-256-GCM `SecretVault`, and an in-process `EventBus`:
 
-- **Deep qBittorrent 4.x & 5.x Fleet Integration:** Monarr speaks the full qBittorrent WebUI API v2 natively—incremental `sync/maindata` (`rid` delta state machine) and per-hash `sync/torrentPeers`, automatic 4.x/5.x capability negotiation (`torrents/stop`+`start` vs `pause`+`resume`, zero 404 round-trips), multi-instance fleet control, native batch `h1|h2` mutations, categories/tags/pieces/rename/queue/webseeds/logs, VPN kill-switch interface monitoring, strict safe-allowlist preferences control, and verified `remote_prefix <-> local_prefix` hardlink path mappings.
+- **Deep qBittorrent 4.x & 5.x Fleet Integration:** Monarr speaks the full qBittorrent WebUI API v2 natively—incremental `sync/maindata` (`rid` delta state machine) and per-hash `sync/torrentPeers`, automatic 4.x/5.x capability negotiation (`torrents/stop`+`start` vs `pause`+`resume`, zero 404 round-trips), multi-instance fleet control, native batch `h1|h2` mutations, categories/tags/pieces/rename/queue/webseeds/logs, VPN interface watchdog & submission gate, strict safe-allowlist preferences control, and verified `remote_prefix <-> local_prefix` hardlink path mappings.
 - **Unified `monarr` (`0.1.0`) control plane:** Modular single-binary automation for the `*arr` ecosystem (`default = ["full"]` or lean `nas-mediacenter` / `arr-ecosystem` Cargo profiles), toggleable cleanly via `[modules]` in `monarr.toml`, the Web UI, or MCP.
 - **Hardlink & HnR safety by construction:** Every import, deletion, prune, and transcode plan verifies POSIX `(dev, ino, nlink)` link counts, Copy-on-Write breaks, `O_NOFOLLOW` symlink-escape guards, and Guardian hit-and-run locks before modifying disk state.
 - **Agent-native & browser-native:** Operate headlessly via native **Model Context Protocol (MCP)** (`stdio` or Bearer HTTP `POST /mcp`) and authenticated `/api/v1/*`, or via the embedded **Leptos CSR WebAssembly UI** (`<= 1 MiB` gzipped).
@@ -33,7 +33,7 @@ Self-hosted media automation typically spreads across a dozen `.NET`, Python, an
 flowchart LR
   Monarr["monarr (0.1.0)<br/>Unified *arr + Web UI + MCP"] --> Sub["Shared Rust Substrate<br/>SQLite WAL (EXCLUSIVE) · AES-256-GCM Vault<br/>EventBus · StorageEngine (dev, ino, nlink)"]
   Sub --> Caps["26 Runtime Modules (6 Archetypes)<br/>indexers · bt-external (qBit 4.x/5.x, Transmission) · usenet<br/>media-tv / media-movies / media-music / media-books / media-illustrated<br/>media-feeds · crossseed · guardian · racer · horizon · web · mcp"]
-  Sub --> Qbit["Deep qBittorrent Fleet Engine<br/>sync/maindata (rid) · 4.x/5.x Capabilities<br/>VPN Kill-Switch · RemotePathMapping · SafeHardlink"]
+  Sub --> Qbit["Deep qBittorrent Fleet Engine<br/>sync/maindata (rid) · 4.x/5.x Capabilities<br/>VPN Watchdog & Submission Gate · RemotePathMapping · SafeHardlink"]
   Sub --> UI["Embedded Leptos/WASM UI<br/>(<= 1 MiB gz · WebGL2 Globe · /requests PWA)"]
 ```
 
@@ -43,7 +43,7 @@ flowchart LR
 
 - **Single-Source-of-Truth Delta Sync (`sync/maindata` + `sync/torrentPeers`):** One authoritative incremental `rid` store per qBittorrent instance with adaptive active/idle polling, explicit `Fresh | Stale | Degraded | Offline` freshness telemetry, automatic full resync on `full_update: true` / session expiry / config hot-reload, and live `/ws/events` delta push to the Web UI.
 - **Automatic qBit 4.x / 5.x Version Negotiation:** Probes `app/version`, `app/webapiVersion`, and `app/buildInfo` once per session—automatically selecting `torrents/stop` & `torrents/start` (`WebAPI >= 2.11.0`, qBit 5.x) vs `torrents/pause` & `torrents/resume` (qBit 4.x), plus `stopped`/`paused`, `setTags`, `shareLimitAction`, `popularity`, `has_metadata`, `root_path`, and `private`.
-- **Full Power-Console & Automation Surface:** Categories CRUD (`savePath` + `downloadPath`), Tags CRUD, Piece States map, File & Folder Rename, Tracker CRUD (with BEP-27 private-torrent guards), Queue Priority (`top`/`up`/`down`/`bottom`), Export `.torrent`, WebSeeds, multi-hash batch mutations, live redacted `log/main` + `log/peers`, VPN interface binding watchdog (`networkInterfaceList` vs `current_network_interface`), and strict safe-allowlist preferences editor (hard-blocking `web_ui_*` and `autorun_*`).
+- **Full Power-Console & Automation Surface:** Categories CRUD (`savePath` + `downloadPath`), Tags CRUD, Piece States map, File & Folder Rename, Tracker CRUD (with BEP-27 private-torrent guards), Queue Priority (`top`/`up`/`down`/`bottom`), Export `.torrent`, WebSeeds, multi-hash batch mutations, live redacted `log/main` + `log/peers`, VPN interface watchdog & submission gate (`networkInterfaceList` vs `current_network_interface`, blocking `add_transfer`/resume fail-closed when a bound VPN interface disconnects or disappears), and strict safe-allowlist preferences editor (hard-blocking `web_ui_*` and `autorun_*`).
 - **Verified Path Mapping & `SafeHardlink`:** Multi-instance `RemotePathMapping` (`remote_prefix <-> local_prefix`) with live hardlink/`EXDEV` verification (`POST /api/v1/qbit/instances/{id}/verify-paths`), unified `SafeHardlink` unshared-file cleanup on removal, and fail-closed BTN external client version whitelist enforcement.
 
 ---
@@ -96,9 +96,9 @@ cargo run --locked -p monarr -- make-torrent /path/to/release \
   --source MYTAG
 ```
 
-Read the [implementation plan and acceptance checks](./docs/IMPLEMENTATION_PLAN.md) for transfer recovery, request provisioning, playback and service operation. On Unix, the same user can run `status`, `modules`, `transfers`, `guardian-audit` and `mcp` against a running daemon using its configuration. The CLI connects to a private socket next to the database, with a per-user directory under `/tmp` for long paths. Keep offline database maintenance separate from the running service.
+Read the [implementation plan and acceptance checks](./docs/IMPLEMENTATION_PLAN.md) and the [Day-0 & Day-2 Operations Runbook](./docs/OPERATIONS.md) for bootstrap tokens, online database backups, zero-disruption drain upgrades, rollback recovery, and systemd deployment ([`deploy/monarr.service`](./deploy/monarr.service)). On Unix, the same user can run `status`, `modules`, `transfers`, `guardian-audit`, `db {check,checkpoint,backup}`, `drain`, and `mcp` online against a running daemon via its `0600` `.cli.sock` control socket.
 
-Use `GET /livez` to check that the listener responds and `GET /readyz` for the database-backed health check. Configure `[mcp].http_path` to change the default `/mcp` endpoint. HTTP requires both `[web].enable_mcp_http` and `[mcp].enable_http`.
+Use `GET /livez` to check that the HTTP listener responds and `GET /readyz` for the drain- and database-aware readiness check (`503` while draining or when SQLite is unavailable). Configure `[mcp].http_path` to change the default `/mcp` endpoint. Remote HTTP `/mcp` is disabled by default and requires both `[web].enable_mcp_http = true` and `[mcp].enable_http = true`.
 
 > **Lean builds:** Compile a smaller profile with `cargo build --release --locked -p monarr --no-default-features --features nas-mediacenter`. Additional CLI workflows include `status`, `transfers`, `guardian-audit`, `modules`, `import-arr`, `bt-route`, `bt-migrate`, `secrets`, `db`, `transition`, `horizon`, `plex`, `metadata`, `feeds`, `collections`, `policy`, `cross-seed`, and `guardian`.
 
@@ -134,17 +134,17 @@ Monarr separates compile-time Cargo features (`compiled`) from runtime activatio
 | **Discovery & Signal** | `indexers` | `monarr-indexers` | Multi-indexer hub, token buckets, hourly quota budgets, Torznab/Newznab & native tracker APIs (`qualified`) |
 | | `racer` | `monarr-racer` | Sub-second IRC / RSS release racing and filter evaluation (`qualified`) |
 | | `horizon` | `monarr-horizon` | Multi-source TV & movie release schedule radar and bounded LLM curator (`qualified`) |
-| **Transport & Seeding** | `bt-external` | `monarr-clients` | Deep qBittorrent 4.x/5.x fleet engine (`sync/maindata`, VPN watchdog, path mappings), Transmission adapter, and per-tracker routing (`qualified`; required by `crossseed` and `guardian`) |
-| | `usenet` | `monarr-archive`, `monarr-usenet`, `monarr-clients` | NNTP/yEnc with opt-in PAR2 repair and archive extraction; accepts SABnzbd and NZBGet API requests when enabled (`experimental`, `modules.usenet = false` default). See [setup, tested formats and limits](docs/USENET_AND_RUNTIME_PLAN.md#implementation-and-validation). |
+| **Transport & Seeding** | `bt-external` | `monarr-clients` | Deep qBittorrent 4.x/5.x fleet engine (`sync/maindata`, VPN interface watchdog & submission gate, path mappings), Transmission adapter, per-tracker routing (`qualified`; required by `crossseed` and `guardian`), plus **Tier 3 `Preview / Read-Only`** `transfer-check` inspection for Deluge, rTorrent, aria2, and slskd |
+| | `usenet` | `monarr-archive`, `monarr-usenet`, `monarr-clients` | **Tier 4 `Experimental`** (`modules.usenet = false` default) — NNTP/yEnc with opt-in PAR2 repair and isolated `usenet-worker` archive extraction (`docker-compose.usenet.yml` required on Linux containers without unprivileged `CLONE_NEWUSER`); accepts SABnzbd and NZBGet API requests when enabled. See [setup, tested formats and limits](docs/USENET_AND_RUNTIME_PLAN.md#implementation-and-validation). |
 | | `crossseed` | `monarr-crossseed`, `monarr-clients` | In-process cross-seed search and v1/v2 Merkle hash matching (`qualified`; depends on `bt-external`) |
 | | `guardian` | `monarr-guardian`, `monarr-clients` | HnR, share-limit, orphan staging, and Cleanuperr safety audits (`qualified`; depends on `bt-external`) |
-| | `maker` *(CLI helper)* | `monarr-maker` | Deterministic BEP-27 `.torrent` creation (`make-torrent`, Cargo feature only) |
+| | `maker` *(CLI helper)* | `monarr-maker` | Deterministic BEP-27 v1 & BEP-52 v2/hybrid `.torrent` creation (`make-torrent`, Cargo feature only) |
 | **Catalog Acquisition** | `media-tv` | `monarr-media/tv`, `monarr-arr/sonarr` | TV series tracking, quality scoring, and Sonarr v3 compat (`qualified`; uses `media-library`) |
 | | `media-movies` | `monarr-media/movies`, `monarr-arr/radarr` | Movie tracking, quality scoring, and Radarr v3 compat (`qualified`; uses `media-library`) |
-| | `media-feeds` | `monarr-arr/feeds`, `monarr-postprocess` | YouTube / `ytdl-sub` preset import and non-tracker RSS ingestion (`preview_timers`) |
-| | `media-music` | `monarr-arr/media-music` | Music catalog indexing and read-only shadow coverage (`shadow_preview`) |
-| | `media-books` | `monarr-arr/media-books`, `reader-check` | Native book/audiobook catalog indexing and validation (`preview_only`) |
-| | `media-illustrated` | `monarr-arr/media-illustrated`, `reader-check` | Native comic/manga catalog indexing and validation (`preview_only`) |
+| | `media-feeds` | `monarr-arr/feeds`, `monarr-postprocess` | **Tier 3 `Preview / Read-Only`** (`preview_timers`) — YouTube / `ytdl-sub` preset import and non-tracker RSS ingestion (container builds support opt-in `--build-arg MONARR_MEDIA_TOOLS=true` for pinned `yt-dlp` + `deno`) |
+| | `media-music` | `monarr-arr/media-music` | **Tier 3 `Preview / Read-Only`** (`shadow_preview`) — Music catalog indexing and read-only shadow coverage |
+| | `media-books` | `monarr-arr/media-books`, `reader-check` | **Tier 3 `Preview / Read-Only`** (`preview_only`) — Native book/audiobook catalog indexing and validation |
+| | `media-illustrated` | `monarr-arr/media-illustrated`, `reader-check` | **Tier 3 `Preview / Read-Only`** (`preview_only`, `.cbr`/`.pdf` held) — Native comic/manga catalog indexing and validation |
 | | `reader-check` *(helper)* | `monarr-arr`, `monarr-archive` | Archive preflight validation shared by `media-books` and `media-illustrated` (Cargo feature only) |
 | **Post-Import Ops & Policy** | `media-subtitles` | `monarr-postprocess/subtitles` | Sidecar subtitle language detection and post-processing (`qualified`) |
 | | `transcode` | `monarr-arr/tdarr`, `monarr-postprocess` | Hardlink-safe copy-on-write media transcode planning (`qualified`) |
@@ -152,10 +152,10 @@ Monarr separates compile-time Cargo features (`compiled`) from runtime activatio
 | | `collections` | `monarr-arr/kometa`, `monarr-postprocess` | Smart collections, YAML import, Plex sync, and poster overlays (`qualified`) |
 | | `policy-sync` | `monarr-arr/recyclarr` | Quality profile and custom-format YAML policy synchronization (`qualified`) |
 | **Requests & Serving** | `requests` | `monarr-arr/seerr`, `monarr-plex` | Media request workflows, `/requests` portal, and `/seerr` compat (`qualified`) |
-| | `retention` | `monarr-arr/maintainerr` | Hardlink- and HnR-guarded retention evaluation and reversible staging (`guarded_preview`) |
+| | `retention` | `monarr-arr/maintainerr` | **Tier 3 `Preview / Read-Only`** (`guarded_preview`, permanent purge disabled) — Hardlink- and HnR-guarded retention evaluation and reversible staging |
 | | `notifications` | `monarr-arr/notifiarr` | Deduplicated notification routing and alerts (`qualified`) |
 | | `live-tv` | `monarr-livetv` | Live TV channels, M3U/XMLTV EPG, and streaming routes (`qualified`) |
-| | `mediaserver` | `monarr-mediaserver`, `monarr-postprocess` | Built-in self-hosted `/media` streaming server (`qualified`) |
+| | `mediaserver` | `monarr-mediaserver`, `monarr-postprocess` | Built-in self-hosted `/media` streaming server (`qualified`; note: HLS seeking `> 0s` performs software video transcoding in static `musl` container builds without host GPU driver libraries) |
 | | `plex` | `monarr-plex` | Plex status, 3-way drift audit, and path-scoped library scans (`qualified`) |
 | **Interfaces** | `web` | `monarr-web` | Axum REST API (`/api/v1/*`), WebSockets, `*arr` compat shims, and embedded WASM UI (disabling requires daemon shutdown) |
 | | `mcp` | `monarr-mcp` | Native Model Context Protocol server (`stdio` and `POST /mcp`; route/token/security-weakening changes require restart) |
@@ -193,6 +193,8 @@ Monarr separates compile-time Cargo features (`compiled`) from runtime activatio
 
 | Document | Audience & Topics |
 |---|---|
+| [`docs/OPERATIONS.md`](./docs/OPERATIONS.md) | Day-0 `bootstrap.token` & K8s Vault mounts, `/livez` vs `/readyz`, least-privilege Prometheus scraping, online `.cli.sock` DB backups, zero-disruption drain upgrades, rollback, and `main` rulesets |
+| [`deploy/monarr.service`](./deploy/monarr.service) | Hardened bare-metal `systemd` service unit for `monarr` (paired with [`deploy/monarr-qbit@.service`](./deploy/monarr-qbit@.service)) |
 | [Review duplicates and free disk space](./docs/DUPLICATE_REVIEW.md) | Compare episode and movie copies, restore files, or permanently delete reviewed copies from recovery |
 | [`docs/QBITTORRENT_INTEGRATION.md`](./docs/QBITTORRENT_INTEGRATION.md) | Unmodified qBittorrent v5.3.1 Modes A/B/C, pinned release manifest, `MigrationVersion=12`, Bearer/Cookie sync split, BTN/PTP compliance, single-`SIGTERM` shutdown, and `torrents.db` backups |
 | [`docs/MCP_AND_API_AGENT_GUIDE.md`](./docs/MCP_AND_API_AGENT_GUIDE.md) | MCP toolsets, qBittorrent fleet tools, resources, prompts, REST security guards, and agent constitution |
@@ -203,6 +205,7 @@ Monarr separates compile-time Cargo features (`compiled`) from runtime activatio
 | [Media engine plan](./docs/MEDIA_ENGINE_PLAN.md) | Staged plan to replace FFmpeg with a Rust engine: current FFmpeg jobs, design, comparison rules and exit checks |
 | [Rebuild status by phase](./docs/arr-rebuild/README.md#delivery-sequence) | Results for 92 tasks across 19 phases, [dependencies](./docs/arr-rebuild/delivery.csv), [delivery plan](./docs/arr-rebuild/DELIVERY.md) and [verification history](./docs/arr-rebuild/EXECUTION.md) |
 | [`monarr.example.toml`](./monarr.example.toml) | Full `monarr` configuration reference (including multi-instance qBittorrent & `path_mappings`) |
+| [`scripts/README.md`](./scripts/README.md) | Index of canonical build/CI release-gate scripts vs fixture and subsystem qualification harnesses |
 | [`CHANGELOG.md`](./CHANGELOG.md) | Release history for `monarr` |
 | [`CONTRIBUTING.md`](./CONTRIBUTING.md) | Toolchain setup, verification gates, privacy hygiene, and contribution guide |
 | [`SECURITY.md`](./SECURITY.md) | Supported versions, private vulnerability reporting, and security boundaries |

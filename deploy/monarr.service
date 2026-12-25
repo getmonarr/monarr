@@ -1,0 +1,92 @@
+# Hardened systemd unit for Monarr Mode A (bare-metal / NAS) control plane daemon.
+#
+# Install:
+#   sudo useradd --system --home-dir /var/lib/monarr --shell /usr/sbin/nologin monarr
+#   sudo install -d -m 0750 -o root -g monarr /etc/monarr
+#   sudo install -d -m 0700 -o monarr -g monarr /var/lib/monarr
+#   sudo -u monarr /usr/local/bin/monarr init-config --output /var/lib/monarr/monarr.toml
+#   sudo install -m 0640 -o root -g monarr /var/lib/monarr/monarr.toml /etc/monarr/monarr.toml
+#   sudo install -m 0644 deploy/monarr.service /etc/systemd/system/monarr.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now monarr.service
+#
+# Optional environment overrides (e.g. RUST_LOG, MONARR_VAULT_KEY_FILE, MONARR_BIND):
+#   /etc/monarr/monarr.env
+#
+# First-boot credentials & custody:
+#   - On first boot without [web].auth_token, Monarr generates a 0600 CSPRNG bearer token at
+#     /var/lib/monarr/bootstrap.token and initializes /var/lib/monarr/.vault.key (mode 0600).
+#   - SQLite opens /var/lib/monarr/monarr.db under PRAGMA locking_mode = EXCLUSIVE and exposes
+#     a 0600 local control socket (/var/lib/monarr/monarr.db.cli.sock) so same-user CLI commands
+#     (`sudo -u monarr monarr --config /etc/monarr/monarr.toml db backup ...`, `status`, `drain`)
+#     execute online without interrupting active swarms.
+#
+# Companion qBittorrent seeding survival:
+#   Intentionally decoupled from deploy/monarr-qbit@.service (no PartOf=/BindsTo=) so torrent
+#   seeding continues 100% uninterrupted across `monarr` binary upgrades and service restarts.
+#   Before planned upgrades, run:
+#     sudo -u monarr /usr/local/bin/monarr --config /etc/monarr/monarr.toml drain --wait
+#   See docs/OPERATIONS.md for zero-disruption drain, online backup, and rollback runbooks.
+
+[Unit]
+Description=Monarr Unified Control Plane, Web UI & MCP Server
+Documentation=https://github.com/getmonarr/monarr/blob/main/docs/OPERATIONS.md
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=monarr
+Group=monarr
+UMask=0077
+WorkingDirectory=/var/lib/monarr
+
+Environment="MONARR_DATA_DIR=/var/lib/monarr"
+Environment="MONARR_CONFIG=/etc/monarr/monarr.toml"
+Environment="MIMALLOC_PURGE_DELAY=0"
+Environment="MIMALLOC_PURGE_DECOMMITS=1"
+Environment="MIMALLOC_ARENA_EAGER_COMMIT=0"
+EnvironmentFile=-/etc/monarr/monarr.env
+
+# Ensure state dir (monarr.db, telemetry.db, .vault.key, bootstrap.token, .cli.sock) stays 0700.
+StateDirectory=monarr
+StateDirectoryMode=0700
+ConfigurationDirectory=monarr
+ConfigurationDirectoryMode=0750
+
+# Preflight config + SQLite WAL health before binding TCP.
+ExecStartPre=/usr/local/bin/monarr --config ${MONARR_CONFIG} check
+ExecStart=/usr/local/bin/monarr --config ${MONARR_CONFIG} serve
+
+# Exceeds Monarr's <=16s bounded graceful shutdown so SQLite WAL truncates cleanly before stop.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65536
+
+# Filesystem & privilege sandboxing
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Extend ReadWritePaths via `systemctl edit monarr.service` if media/downloads live outside /data.
+ReadWritePaths=/var/lib/monarr /data
+
+[Install]
+WantedBy=multi-user.target

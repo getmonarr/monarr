@@ -8,6 +8,7 @@ services:
       args:
         MONARR_FEATURES: ${MONARR_FEATURES:-full}
         MONARR_USENET_TOOLS: ${MONARR_USENET_TOOLS:-false}
+        MONARR_MEDIA_TOOLS: ${MONARR_MEDIA_TOOLS:-false}
     container_name: monarr
     restart: unless-stopped
     # Exceeds Monarr's 15s shutdown_timeout_secs so SQLite WAL truncates cleanly on stop
@@ -70,7 +71,7 @@ services:
       # Only uncomment temporarily for Transition Studio discovery or route through a read-only socket proxy:
       # - /var/run/docker.sock:/var/run/docker.sock:ro
     healthcheck:
-      test: ["CMD-SHELL", "PORT=\"$${MONARR_BIND##*:}\"; curl -fsS \"http://127.0.0.1:$${PORT:-8787}/api/v1/health\" >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "PORT=\"$${MONARR_BIND##*:}\"; curl -fsS \"http://127.0.0.1:$${PORT:-8787}/readyz\" >/dev/null || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
