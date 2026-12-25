@@ -2546,6 +2546,8 @@ impl MonarrRuntime {
         let stored = self.db.list_vault_secrets_meta().await?;
         let mut by_key: std::collections::HashMap<String, monarr_db::VaultSecretMeta> =
             stored.into_iter().map(|m| (m.key.clone(), m)).collect();
+        // Internal runtime signing key sealed in secrets_vault; hidden from user custom slots.
+        by_key.remove("artwork.hmac_secret");
 
         let mut entries = Vec::new();
         for spec in KNOWN_SECRETS {
@@ -2646,6 +2648,12 @@ impl MonarrRuntime {
 
     pub(super) async fn cp_secrets_set(&self, key: &str, req: Value) -> Result<Value> {
         let key = validate_secret_key(key)?;
+        if key == "artwork.hmac_secret" {
+            return Err(MonarrError::Policy(
+                "reserved internal vault key 'artwork.hmac_secret' cannot be modified directly"
+                    .into(),
+            ));
+        }
         if req["action"] == "set_api_plan" {
             return self.set_opensubtitles_plan(&key, &req).await;
         }
@@ -2869,6 +2877,11 @@ impl MonarrRuntime {
 
     pub(super) async fn cp_secrets_delete(&self, key: &str) -> Result<Value> {
         let key = validate_secret_key(key)?;
+        if key == "artwork.hmac_secret" {
+            return Err(MonarrError::Policy(
+                "reserved internal vault key 'artwork.hmac_secret' cannot be deleted".into(),
+            ));
+        }
         if key == PRIMARY_TRANSMISSION_PASSWORD_SLOT {
             let (_, deleted) = Box::pin(self.apply_config_patch_with_primary_meta(
                 json!({"clients": {"transmission": {"password": Value::Null}}}),

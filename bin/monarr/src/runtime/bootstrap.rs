@@ -372,7 +372,12 @@ impl MonarrRuntime {
         }
         #[cfg(feature = "web")]
         let web_listener = if serving && cfg.modules.is_enabled(ModuleId::Web) {
-            monarr_web::validate_web_bind_security(&cfg.web)?;
+            let has_enabled_admin = if cfg!(feature = "requests") {
+                db.has_enabled_admin_user().await?
+            } else {
+                false
+            };
+            monarr_web::validate_web_bind_security_with_users(&cfg.web, has_enabled_admin)?;
             let addr = &cfg.web.bind_addr;
             let listener = tokio::net::TcpListener::bind(addr).await.map_err(|err| {
                 MonarrError::Config(format!("cannot bind web listener {addr}: {err}"))
@@ -725,15 +730,7 @@ impl MonarrRuntime {
             usenet
         };
 
-        let hmac_hex = db
-            .get_or_init_kv_string("artwork.hmac_secret", || {
-                format!(
-                    "{}{}",
-                    uuid::Uuid::new_v4().simple(),
-                    uuid::Uuid::new_v4().simple()
-                )
-            })
-            .await?;
+        let hmac_secret = db.ensure_vault_sealed_artwork_hmac_secret(&vault).await?;
         let art_max_mb = cfg
             .media
             .artwork_cache_max_mb
@@ -741,7 +738,7 @@ impl MonarrRuntime {
         let artwork_store = Arc::new(monarr_storage::ArtworkStore::new(
             cfg.general.data_dir.join("cache").join("artwork"),
             art_max_mb,
-            hmac_hex.as_bytes(),
+            hmac_secret.expose_secret().as_bytes(),
         )?);
 
         #[cfg(feature = "media-library")]
