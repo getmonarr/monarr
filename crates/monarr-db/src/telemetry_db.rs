@@ -44,11 +44,12 @@ enum TelemetryCtrlMsg {
 struct TelemetryManagedConn {
     conn: Connection,
     is_file_backed: bool,
+    skip_drop_checkpoint: bool,
 }
 
 impl Drop for TelemetryManagedConn {
     fn drop(&mut self) {
-        if self.is_file_backed {
+        if self.is_file_backed && !self.skip_drop_checkpoint {
             let _ = self
                 .conn
                 .execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);");
@@ -113,17 +114,170 @@ impl TelemetryDb {
         Self::configure(conn, false)
     }
 
+    /// Open an existing `telemetry.db` for non-mutating check/backup or explicit checkpoint
+    /// without altering `monarr.db` or creating a new file when absent.
+    pub fn open_for_maintenance(
+        path: &Path,
+        read_only: bool,
+        allow_corrupt_readonly: bool,
+    ) -> Result<Self> {
+        if allow_corrupt_readonly && !read_only {
+            return Err(MonarrError::Database(
+                "allow_corrupt_readonly requires read_only = true".into(),
+            ));
+        }
+        let meta = std::fs::metadata(path).map_err(|e| {
+            MonarrError::Database(format!(
+                "telemetry database '{}' unavailable: {e}",
+                path.display()
+            ))
+        })?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(MonarrError::Database(format!(
+                "telemetry database '{}' is empty or not a regular file",
+                path.display()
+            )));
+        }
+        let conn = if read_only {
+            if allow_corrupt_readonly && crate::Database::has_live_cli_socket_or_writer(path)? {
+                return Err(MonarrError::Database(format!(
+                    "refusing immutable corrupt-recovery open on '{}' while a live Monarr daemon or active writer owns the database",
+                    path.display()
+                )));
+            }
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            Connection::open_with_flags(path, flags)
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+        } else {
+            Connection::open(path).map_err(|e| MonarrError::Database(e.to_string()))?
+        };
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")
+            .map_err(|e| MonarrError::Database(format!("telemetry busy_timeout failed: {e}")))?;
+        if !read_only {
+            conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE;")
+                .map_err(|e| {
+                    MonarrError::Database(format!("telemetry exclusive lock failed: {e}"))
+                })?;
+        }
+        conn.execute_batch("PRAGMA query_only = ON;")
+            .map_err(|e| MonarrError::Database(format!("telemetry query_only failed: {e}")))?;
+        if !allow_corrupt_readonly {
+            let _ = Self::validate_telemetry_db_identity(&conn, true)?;
+        } else if let Ok(app_id) =
+            conn.query_row("PRAGMA application_id;", [], |r| r.get::<_, i32>(0))
+        {
+            if app_id == crate::MONARR_DB_APPLICATION_ID {
+                return Err(MonarrError::Database(
+                    "wrong database kind: target is monarr.db (application_id MNRD / 0x4D4E5244), not telemetry.db"
+                        .into(),
+                ));
+            }
+        }
+        if !read_only {
+            conn.execute_batch(
+                "PRAGMA query_only = OFF;
+                 PRAGMA temp_store = MEMORY;
+                 PRAGMA cache_size = -1000;
+                 PRAGMA mmap_size = 0;",
+            )
+            .map_err(|e| {
+                MonarrError::Database(format!("telemetry maintenance pragma failed: {e}"))
+            })?;
+        }
+        let actor = TelemetryActor::spawn(TelemetryManagedConn {
+            conn,
+            is_file_backed: true,
+            skip_drop_checkpoint: true,
+        })?;
+        Ok(Self {
+            actor: std::sync::Arc::new(actor),
+        })
+    }
+
+    pub(crate) fn validate_telemetry_db_identity(
+        conn: &Connection,
+        require_existing_schema: bool,
+    ) -> Result<i32> {
+        let app_id: i32 = conn
+            .query_row("PRAGMA application_id;", [], |r| r.get(0))
+            .map_err(|e| {
+                MonarrError::Database(format!("failed reading telemetry application_id: {e}"))
+            })?;
+        if app_id == crate::MONARR_DB_APPLICATION_ID {
+            return Err(MonarrError::Database(
+                "wrong database kind: target is monarr.db (application_id MNRD / 0x4D4E5244), not telemetry.db; omit `--telemetry`"
+                    .into(),
+            ));
+        }
+        if app_id != 0 && app_id != crate::TELEMETRY_DB_APPLICATION_ID {
+            return Err(MonarrError::Database(format!(
+                "unrecognized SQLite application_id 0x{app_id:08X}; expected telemetry.db (0x{:08X})",
+                crate::TELEMETRY_DB_APPLICATION_ID
+            )));
+        }
+        let has_monarr_schema: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM sqlite_master
+                    WHERE type = 'table' AND name IN ('schema_migrations', 'catalog_items')
+                 )",
+                [],
+                |r| r.get::<_, i64>(0).map(|v| v != 0),
+            )
+            .map_err(|e| MonarrError::Database(format!("failed inspecting sqlite_master: {e}")))?;
+        if has_monarr_schema {
+            return Err(MonarrError::Database(
+                "wrong database kind: target contains monarr.db schema_migrations/catalog_items, not telemetry.db; omit `--telemetry`"
+                    .into(),
+            ));
+        }
+        if require_existing_schema {
+            let has_tel_tables: bool = conn
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM sqlite_master
+                        WHERE type = 'table'
+                          AND name IN (
+                              'globe_flow_hourly',
+                              'globe_flow_daily',
+                              'indexer_telemetry_samples',
+                              'release_timing_events'
+                          )
+                     )",
+                    [],
+                    |r| r.get::<_, i64>(0).map(|v| v != 0),
+                )
+                .map_err(|e| {
+                    MonarrError::Database(format!("failed inspecting sqlite_master: {e}"))
+                })?;
+            if !has_tel_tables && app_id != crate::TELEMETRY_DB_APPLICATION_ID {
+                return Err(MonarrError::Database(
+                    "target SQLite file does not contain an initialized telemetry.db schema".into(),
+                ));
+            }
+        }
+        Ok(app_id)
+    }
+
     fn configure(conn: Connection, is_file_backed: bool) -> Result<Self> {
         conn.execute_batch("PRAGMA busy_timeout = 5000;")
             .map_err(|e| MonarrError::Database(format!("telemetry busy_timeout failed: {e}")))?;
         if is_file_backed {
-            // Acquire EXCLUSIVE locking BEFORE entering WAL so QNAP's host sqlite3
+            // Acquire EXCLUSIVE locking BEFORE reading or entering WAL so QNAP's host sqlite3
             // never touches an exposed `-shm` file.
             conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE;")
                 .map_err(|e| {
                     MonarrError::Database(format!("telemetry exclusive lock failed: {e}"))
                 })?;
         }
+        conn.execute_batch("PRAGMA query_only = ON;")
+            .map_err(|e| MonarrError::Database(format!("telemetry query_only failed: {e}")))?;
+        let app_id = Self::validate_telemetry_db_identity(&conn, false)?;
+        conn.execute_batch("PRAGMA query_only = OFF;")
+            .map_err(|e| {
+                MonarrError::Database(format!("telemetry query_only reset failed: {e}"))
+            })?;
         conn.execute_batch(
             "PRAGMA auto_vacuum = INCREMENTAL;
              PRAGMA journal_mode = WAL;
@@ -196,14 +350,193 @@ impl TelemetryDb {
                 ON release_timing_events(observed_at);",
         )
         .map_err(|e| MonarrError::Database(format!("telemetry schema init failed: {e}")))?;
+        if app_id != crate::TELEMETRY_DB_APPLICATION_ID {
+            conn.execute_batch(&format!(
+                "PRAGMA application_id = {};",
+                crate::TELEMETRY_DB_APPLICATION_ID
+            ))
+            .map_err(|e| {
+                MonarrError::Database(format!("telemetry application_id stamp failed: {e}"))
+            })?;
+        }
 
         let actor = TelemetryActor::spawn(TelemetryManagedConn {
             conn,
             is_file_backed,
+            skip_drop_checkpoint: false,
         })?;
         Ok(Self {
             actor: std::sync::Arc::new(actor),
         })
+    }
+
+    pub async fn quick_check(&self) -> Result<Vec<String>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("PRAGMA quick_check;")
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn integrity_check(&self) -> Result<Vec<String>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("PRAGMA integrity_check;")
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn checkpoint_truncate(&self) -> Result<(i64, i64, i64)> {
+        self.flush().await?;
+        self.with_conn(|conn| {
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    pub async fn backup_into(&self, dest: &Path) -> Result<()> {
+        self.flush().await?;
+        match tokio::fs::symlink_metadata(dest).await {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(MonarrError::Database(format!(
+                        "refusing symlink telemetry backup destination '{}'",
+                        dest.display()
+                    )));
+                }
+                if meta.is_dir() {
+                    return Err(MonarrError::Database(format!(
+                        "telemetry backup destination '{}' is a directory",
+                        dest.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        if dest.file_name().is_none() {
+            return Err(MonarrError::Database(format!(
+                "telemetry backup destination '{}' must include a file name",
+                dest.display()
+            )));
+        }
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !tokio::fs::try_exists(parent).await.unwrap_or(false) {
+            let mut builder = tokio::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                builder.mode(0o700);
+            }
+            builder.create(parent).await?;
+        }
+        let staging_dir = parent.join(format!(
+            ".monarr-tel-bak-stage-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        struct StageGuard(std::sync::Mutex<Option<PathBuf>>);
+        impl StageGuard {
+            fn disarm(&self) -> Option<PathBuf> {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+            }
+        }
+        impl Drop for StageGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.disarm() {
+                    let _ = std::fs::remove_dir_all(p);
+                }
+            }
+        }
+        {
+            let mut builder = tokio::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                builder.mode(0o700);
+            }
+            builder.create(&staging_dir).await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                tokio::fs::set_permissions(&staging_dir, std::fs::Permissions::from_mode(0o700))
+                    .await?;
+            }
+        }
+        let guard =
+            std::sync::Arc::new(StageGuard(std::sync::Mutex::new(Some(staging_dir.clone()))));
+        let tmp_path = staging_dir.join("telemetry-snapshot.db");
+        let tmp_str = tmp_path
+            .to_str()
+            .ok_or_else(|| {
+                MonarrError::Database(format!(
+                    "telemetry backup staging path '{}' is not valid UTF-8",
+                    tmp_path.display()
+                ))
+            })?
+            .to_owned();
+        let actor_guard = std::sync::Arc::clone(&guard);
+        self.with_conn(move |conn| {
+            let _keep = actor_guard;
+            conn.execute("VACUUM INTO ?1", params![tmp_str])
+                .map(|_| ())
+                .map_err(|e| MonarrError::Database(format!("telemetry VACUUM INTO failed: {e}")))
+        })
+        .await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut opts = tokio::fs::OpenOptions::new();
+            opts.read(true)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+            let file = opts.open(&tmp_path).await?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .await?;
+            file.sync_all().await?;
+        }
+        #[cfg(not(unix))]
+        {
+            let file = tokio::fs::OpenOptions::new()
+                .read(true)
+                .open(&tmp_path)
+                .await?;
+            file.sync_all().await?;
+        }
+        tokio::fs::rename(&tmp_path, dest).await?;
+        #[cfg(unix)]
+        if let Ok(dir) = tokio::fs::File::open(parent).await {
+            let _ = dir.sync_all().await;
+        }
+        if let Some(p) = guard.disarm() {
+            let _ = tokio::fs::remove_dir_all(p).await;
+        }
+        Ok(())
     }
 
     pub fn enqueue(&self, op: TelemetryWriteOp) {

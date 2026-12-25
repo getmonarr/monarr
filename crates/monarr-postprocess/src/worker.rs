@@ -1856,6 +1856,7 @@ pub struct PostProcessWorker {
     events: Option<EventBus>,
     registry: Option<ModuleRegistry>,
     test_rss_override_bytes: Arc<AtomicI64>,
+    intake_stopped: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Clone, Copy)]
@@ -1895,6 +1896,7 @@ impl PostProcessWorker {
             events: None,
             registry: None,
             test_rss_override_bytes: Arc::new(AtomicI64::new(-1)),
+            intake_stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -1966,6 +1968,18 @@ impl PostProcessWorker {
 
     pub fn notify_wakeup(&self) {
         self.notify.notify_one();
+    }
+
+    /// Stop claiming new jobs and enter the graceful in-flight drain loop immediately
+    /// (called at the start of `MonarrRuntime::shutdown` Phase 1 so active postprocess
+    /// jobs drain concurrently with module shutdown rather than truncating to Phase 2's tail).
+    pub fn stop_intake(&self) {
+        self.intake_stopped.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_intake_stopped(&self) -> bool {
+        self.intake_stopped.load(Ordering::Acquire)
     }
 
     pub async fn enqueue(&self, spec: &EnqueuePostprocessJob) -> Result<PostProcessJobRecord> {
@@ -2822,6 +2836,10 @@ impl PostProcessWorker {
                 if let Err(e) = res {
                     warn!(error = %e, "postprocess worker task panicked");
                 }
+            }
+
+            if self.is_intake_stopped() || cancel.is_cancelled() {
+                break;
             }
 
             // Park with zero SQLite polls when no registered handler's module is enabled.

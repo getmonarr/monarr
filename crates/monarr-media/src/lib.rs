@@ -50,6 +50,66 @@ pub use torrent_archive::{
     inspect_archive_manifest, ArchiveManifestSelection, TorrentArchiveProcessor,
 };
 
+fn resolve_executable_in_path(bin: &str) -> Option<PathBuf> {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let is_exec_file = |cand: &Path| -> bool {
+        let Ok(meta) = std::fs::metadata(cand) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            (meta.permissions().mode() & 0o111) != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    };
+    let direct = Path::new(trimmed);
+    if trimmed.contains(std::path::MAIN_SEPARATOR) || trimmed.contains('/') {
+        return is_exec_file(direct).then(|| direct.to_path_buf());
+    }
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        let cand = dir.join(trimmed);
+        if is_exec_file(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Inspect whether `ffprobe_bin` resolves to an executable binary or whether Monarr
+/// is operating in pure-Rust container-header fallback mode (`MEDIUM-SYS-5`).
+pub fn probe_capability_status_for_bin(ffprobe_bin: &str) -> Value {
+    if let Some(resolved) = resolve_executable_in_path(ffprobe_bin) {
+        serde_json::json!({
+            "ffprobe_bin": ffprobe_bin,
+            "resolved_path": resolved,
+            "available": true,
+            "degraded": false,
+            "mode": "ffprobe",
+            "detail": "ffprobe available (full stream, resolution & dynamic-range probing active)"
+        })
+    } else {
+        serde_json::json!({
+            "ffprobe_bin": ffprobe_bin,
+            "resolved_path": Value::Null,
+            "available": false,
+            "degraded": true,
+            "mode": "header-only fallback",
+            "detail": "ffprobe: missing (header-only fallback; resolution cleanup & embedded subtitle sync inactive)"
+        })
+    }
+}
+
 /// Verify audio container/frame integrity around the file's midpoint in bounded O(1) memory/I/O
 /// via `monarr_probe::verify_audio_middle_frame`.
 pub fn verify_audio_middle_frame_path(path: &Path) -> Result<Value> {
@@ -779,6 +839,13 @@ impl MediaManager {
         let admission = self.admission_controller();
         crate::tv_automation::probe_mediainfo_file(source_path, &ffprobe_bin, admission.as_ref())
             .await
+    }
+
+    /// Report whether `ffprobe` is available or Monarr is operating in pure-Rust
+    /// container-header fallback mode (`MEDIUM-SYS-5`).
+    pub fn probe_capability_status(&self) -> serde_json::Value {
+        let ffprobe_bin = self.media_cfg().ffprobe_bin;
+        probe_capability_status_for_bin(&ffprobe_bin)
     }
 
     /// Execute an atomic storage import, strictly confining source and destination paths

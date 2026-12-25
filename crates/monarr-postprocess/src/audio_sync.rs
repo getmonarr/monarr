@@ -9,7 +9,6 @@ use monarr_core::{MonarrError, Result};
 use std::path::Path;
 use std::process::Stdio;
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
-use tokio::process::Command;
 
 const FRAME_MS: i64 = 50;
 const FRAMES_PER_SECOND: usize = 1000 / FRAME_MS as usize;
@@ -87,10 +86,9 @@ async fn frame_energies(input: impl AsyncRead + Unpin, max_frames: usize) -> Res
 }
 
 async fn decode(bin: &str, video: &Path, seconds: i64, stream_index: u32) -> Result<Vec<u32>> {
-    if !tokio::fs::metadata(video).await?.is_file() {
-        return Err(MonarrError::Policy("expected a local media file".into()));
-    }
-    let mut child = Command::new(bin)
+    crate::subprocess::ensure_regular_file_nofollow(video)?;
+    let mut cmd = crate::subprocess::sanitized_command(bin);
+    let mut child = cmd
         .args([
             "-v",
             "error",
@@ -102,6 +100,8 @@ async fn decode(bin: &str, video: &Path, seconds: i64, stream_index: u32) -> Res
             "1",
             "-protocol_whitelist",
             "file",
+            "-format_whitelist",
+            crate::subprocess::SAFE_FFPROBE_FORMAT_WHITELIST,
             "-i",
         ])
         .arg(std::path::absolute(video)?)
@@ -124,8 +124,8 @@ async fn decode(bin: &str, video: &Path, seconds: i64, stream_index: u32) -> Res
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
         .spawn()?;
+    let mut pg_guard = crate::subprocess::ProcessGroupGuard::new(&child);
     let pcm = child
         .stdout
         .take()
@@ -133,9 +133,25 @@ async fn decode(bin: &str, video: &Path, seconds: i64, stream_index: u32) -> Res
     let target_frames = seconds as usize * FRAMES_PER_SECOND;
     // Allow brief FFmpeg aresample buffering slack past `-t <seconds>` before clamping.
     let mut energies =
-        frame_energies(pcm, target_frames.saturating_add(2 * FRAMES_PER_SECOND)).await?;
+        match frame_energies(pcm, target_frames.saturating_add(2 * FRAMES_PER_SECOND)).await {
+            Ok(e) => e,
+            Err(err) => {
+                crate::subprocess::kill_and_reap_process_group(&mut child, &mut pg_guard).await;
+                return Err(err);
+            }
+        };
     energies.truncate(target_frames);
-    if !child.wait().await?.success() {
+    let status = match child.wait().await {
+        Ok(s) => {
+            pg_guard.disarm();
+            s
+        }
+        Err(err) => {
+            crate::subprocess::kill_and_reap_process_group(&mut child, &mut pg_guard).await;
+            return Err(err.into());
+        }
+    };
+    if !status.success() {
         return Err(MonarrError::Parse("FFmpeg audio extraction failed".into()));
     }
     Ok(energies)
@@ -311,6 +327,7 @@ mod tests {
     use crate::{SubtitleSyncEngine, SyncMode};
     use monarr_core::config::SubtitlesModuleConfig;
     use monarr_kernel::{ContainerMemoryBudget, SharedAdmissionController};
+    use tokio::process::Command;
 
     const SRT: &str = "1\n00:00:03,000 --> 00:00:04,000\nHello\n\n2\n00:00:06,000 --> 00:00:08,000\nHow are you?\n\n3\n00:00:10,000 --> 00:00:11,000\nGood.\n\n4\n00:00:15,000 --> 00:00:17,000\nAnd you?\n\n5\n00:00:19,000 --> 00:00:20,000\nFine.\n";
 

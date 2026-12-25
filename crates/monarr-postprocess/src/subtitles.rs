@@ -2071,6 +2071,7 @@ pub(crate) fn write_sidecar_checked(
             check_sidecar_snapshot(&safe_target, original)?;
         }
         std::fs::rename(&tmp_path, &safe_target)?;
+        sync_sidecar_parent_dir(parent)?;
         Ok(())
     })();
     if let Err(e) = staged {
@@ -2078,6 +2079,32 @@ pub(crate) fn write_sidecar_checked(
         return Err(e);
     }
     Ok(safe_target)
+}
+
+fn sync_sidecar_parent_dir(parent: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(fd) = std::fs::File::open(dir) {
+            if let Err(err) = fd.sync_all() {
+                if !matches!(
+                    err.kind(),
+                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::PermissionDenied
+                ) {
+                    return Err(MonarrError::Io(err));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+    }
+    Ok(())
 }
 
 fn ensure_sidecar_dest_not_symlink(dest: &Path) -> Result<()> {
@@ -2140,6 +2167,7 @@ fn copy_sidecar_atomic_exdev(src: &Path, safe_dest: &Path, video_stem: &str) -> 
         let _guard = sidecar_commit_lock();
         ensure_sidecar_dest_not_symlink(safe_dest)?;
         std::fs::rename(&tmp_path, safe_dest)?;
+        sync_sidecar_parent_dir(parent)?;
         Ok(())
     })();
     if let Err(e) = staged {

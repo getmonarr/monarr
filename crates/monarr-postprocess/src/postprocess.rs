@@ -2466,7 +2466,8 @@ impl SubtitleSyncEngine {
         let abs_input = std::path::absolute(&input)?;
         let abs_output = std::path::absolute(&tmp_out)?;
 
-        let mut cmd = Command::new(bin);
+        crate::subprocess::ensure_regular_file_nofollow(&abs_video)?;
+        let mut cmd = crate::subprocess::sanitized_command(bin);
         if is_alass {
             // Keep positional ordering (`video`, `in`, `out`) for alass & mocks; all paths are absolute (`/...`).
             cmd.arg(&abs_video)
@@ -2484,24 +2485,35 @@ impl SubtitleSyncEngine {
         }
         // Only the bounded SRT output is a result. Neither unbounded helper
         // logs nor excerpts of the user's dialogue belong in an API reply.
-        cmd.kill_on_drop(true)
-            .stdin(Stdio::null())
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        match tokio::time::timeout(self.timeout, cmd.status()).await {
-            Ok(Ok(status)) if status.success() => {}
-            Ok(Ok(status)) => {
-                return Err(MonarrError::Internal(format!(
-                    "sync tool '{bin}' exited with {status}"
-                )));
-            }
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(MonarrError::NotFound(format!(
                     "sync binary '{bin}' not found"
                 )));
             }
-            Ok(Err(e)) => return Err(MonarrError::Io(e)),
+            Err(e) => return Err(MonarrError::Io(e)),
+        };
+        let mut pg_guard = crate::subprocess::ProcessGroupGuard::new(&child);
+        match tokio::time::timeout(self.timeout, child.wait()).await {
+            Ok(Ok(status)) if status.success() => {
+                pg_guard.disarm();
+            }
+            Ok(Ok(status)) => {
+                crate::subprocess::kill_and_reap_process_group(&mut child, &mut pg_guard).await;
+                return Err(MonarrError::Internal(format!(
+                    "sync tool '{bin}' exited with {status}"
+                )));
+            }
+            Ok(Err(e)) => {
+                crate::subprocess::kill_and_reap_process_group(&mut child, &mut pg_guard).await;
+                return Err(MonarrError::Io(e));
+            }
             Err(_) => {
+                crate::subprocess::kill_and_reap_process_group(&mut child, &mut pg_guard).await;
                 return Err(MonarrError::Io(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!(

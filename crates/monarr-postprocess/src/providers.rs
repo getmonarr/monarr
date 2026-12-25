@@ -24,7 +24,6 @@ use std::process::Stdio;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 use zip::ZipArchive;
 
 const DEFAULT_OPENSUBTITLES_BASE: &str = "https://api.opensubtitles.com/api/v1";
@@ -4407,11 +4406,10 @@ impl EmbeddedTrackExtractor {
         stream_index: u32,
         language: &str,
     ) -> Result<DownloadedSubtitle> {
-        if !tokio::fs::metadata(video_path).await?.is_file() {
-            return Err(MonarrError::Policy("expected a local media file".into()));
-        }
+        crate::subprocess::ensure_regular_file_nofollow(video_path)?;
         let map_arg = format!("0:{stream_index}");
-        let mut child = Command::new(&self.ffmpeg_bin)
+        let mut cmd = crate::subprocess::sanitized_command(&self.ffmpeg_bin);
+        let mut child = cmd
             .args([
                 "-v",
                 "error",
@@ -4421,6 +4419,8 @@ impl EmbeddedTrackExtractor {
                 "1",
                 "-protocol_whitelist",
                 "file",
+                "-format_whitelist",
+                crate::subprocess::SAFE_FFPROBE_FORMAT_WHITELIST,
                 "-i",
             ])
             .arg(std::path::absolute(video_path)?)
@@ -4428,8 +4428,8 @@ impl EmbeddedTrackExtractor {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
             .spawn()?;
+        let mut pg_guard = crate::subprocess::ProcessGroupGuard::new(&child);
 
         let mut stdout = child
             .stdout
@@ -4441,48 +4441,42 @@ impl EmbeddedTrackExtractor {
             .ok_or_else(|| MonarrError::Internal("ffmpeg stderr pipe missing".into()))?;
 
         const MAX_FFMPEG_STDERR_BYTES: usize = 16 * 1024;
-        let run_fut = async move {
-            let stdout_fut = async move {
-                let mut buf = Vec::with_capacity(8192);
-                let mut chunk = [0u8; 8192];
-                loop {
-                    let n = stdout.read(&mut chunk).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    if buf.len().saturating_add(n) > MAX_SUBTITLE_BYTES {
-                        return Err(MonarrError::Policy(format!(
-                            "extracted embedded subtitle exceeds {MAX_SUBTITLE_BYTES} byte cap"
-                        )));
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
+        let stdout_fut = async move {
+            let mut buf = Vec::with_capacity(8192);
+            let mut chunk = [0u8; 8192];
+            loop {
+                let n = stdout.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
                 }
-                Ok::<Vec<u8>, MonarrError>(buf)
-            };
-            let stderr_fut = async move {
-                let mut buf = Vec::with_capacity(512);
-                let mut chunk = [0u8; 2048];
-                loop {
-                    let n = stderr.read(&mut chunk).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    let remaining = MAX_FFMPEG_STDERR_BYTES.saturating_sub(buf.len());
-                    if remaining > 0 {
-                        buf.extend_from_slice(&chunk[..n.min(remaining)]);
-                    }
+                if buf.len().saturating_add(n) > MAX_SUBTITLE_BYTES {
+                    return Err(MonarrError::Policy(format!(
+                        "extracted embedded subtitle exceeds {MAX_SUBTITLE_BYTES} byte cap"
+                    )));
                 }
-                Ok::<Vec<u8>, std::io::Error>(buf)
-            };
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Ok::<Vec<u8>, MonarrError>(buf)
+        };
+        let stderr_fut = async move {
+            let mut buf = Vec::with_capacity(512);
+            let mut chunk = [0u8; 2048];
+            loop {
+                let n = stderr.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                let remaining = MAX_FFMPEG_STDERR_BYTES.saturating_sub(buf.len());
+                if remaining > 0 {
+                    buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                }
+            }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+
+        let timed = tokio::time::timeout(Duration::from_secs(20), async {
             let (out_res, err_res) = tokio::join!(stdout_fut, stderr_fut);
-            let stdout_bytes = match out_res {
-                Ok(b) => b,
-                Err(e) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    return Err(e);
-                }
-            };
+            let stdout_bytes = out_res?;
             let status = child.wait().await?;
             let stderr_bytes = err_res.unwrap_or_default();
             if !status.success() {
@@ -4493,16 +4487,26 @@ impl EmbeddedTrackExtractor {
                 )));
             }
             Ok::<Vec<u8>, MonarrError>(stdout_bytes)
-        };
+        })
+        .await;
 
-        let stdout_bytes = tokio::time::timeout(Duration::from_secs(20), run_fut)
-            .await
-            .map_err(|_| {
-                MonarrError::Io(std::io::Error::new(
+        let stdout_bytes = match timed {
+            Ok(Ok(bytes)) => {
+                pg_guard.disarm();
+                bytes
+            }
+            Ok(Err(e)) => {
+                crate::subprocess::kill_and_reap_process_group(&mut child, &mut pg_guard).await;
+                return Err(e);
+            }
+            Err(_) => {
+                crate::subprocess::kill_and_reap_process_group(&mut child, &mut pg_guard).await;
+                return Err(MonarrError::Io(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "embedded subtitle extraction timed out",
-                ))
-            })??;
+                )));
+            }
+        };
         let decoded = decode_subtitle_bytes_to_utf8(&stdout_bytes, Some(language))?;
         validate_subtitle_content(&decoded.content, SidecarSubtitleFormat::Srt)?;
         Ok(DownloadedSubtitle {

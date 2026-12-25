@@ -13,6 +13,9 @@ mod subtitle_languages;
 pub use subtitle_languages::{subtitle_language_catalog, subtitle_language_name};
 
 #[cfg(feature = "subtitles")]
+pub(crate) mod subprocess;
+
+#[cfg(feature = "subtitles")]
 mod audio_sync;
 
 #[cfg(feature = "subtitles")]

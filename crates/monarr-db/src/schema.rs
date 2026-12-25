@@ -86,9 +86,45 @@ const MIGRATION_0071: &str = include_str!("../migrations/0071_queue_lookup_index
 const MIGRATION_0073: &str = include_str!("../migrations/0073_actor_speedup_indexes.sql");
 
 const MIGRATION_0074: &str = include_str!("../migrations/0074_tv_series_locations.sql");
+const MIGRATION_0075: &str = include_str!("../migrations/0075_user_invites_code_hash.sql");
 
 /// Latest schema migration version applied by [`Database::open`].
-pub const LATEST_SCHEMA_VERSION: i64 = 74;
+pub const LATEST_SCHEMA_VERSION: i64 = 75;
+
+/// SQLite `PRAGMA application_id` stamped on `monarr.db` (`"MNRD"`).
+pub const MONARR_DB_APPLICATION_ID: i32 = 0x4D4E_5244;
+
+/// SQLite `PRAGMA application_id` stamped on `telemetry.db` (`"MNRT"`).
+pub const TELEMETRY_DB_APPLICATION_ID: i32 = 0x4D4E_5254;
+
+/// Extended open options supporting non-mutating maintenance (`check` / `backup`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DatabaseMaintenanceOptions {
+    pub read_only: bool,
+    pub allow_corrupt_readonly: bool,
+    pub migrate: bool,
+}
+
+impl Default for DatabaseMaintenanceOptions {
+    fn default() -> Self {
+        Self {
+            read_only: false,
+            allow_corrupt_readonly: false,
+            migrate: true,
+        }
+    }
+}
+
+pub(crate) fn sha256_hex_str(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = ring::digest::digest(&ring::digest::SHA256, raw.as_bytes());
+    let mut out = String::with_capacity(64);
+    for &b in digest.as_ref() {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
 
 fn validate_sqlite_table_ident(table: &str) -> Result<()> {
     if table.is_empty()
@@ -220,7 +256,161 @@ impl Database {
         Self::open_with_options(path, DatabaseOpenOptions::default())
     }
 
+    /// Open an existing `monarr.db` for inspection or `VACUUM INTO` backup without
+    /// executing pending DDL migrations, mutating `kv_settings`, or altering foreign DBs.
+    pub fn open_without_migrations(path: &Path) -> Result<Self> {
+        Self::open_with_maintenance_options(
+            path,
+            DatabaseMaintenanceOptions {
+                read_only: false,
+                allow_corrupt_readonly: false,
+                migrate: false,
+            },
+        )
+    }
+
     pub fn open_with_options(path: &Path, opts: DatabaseOpenOptions) -> Result<Self> {
+        Self::open_with_maintenance_options(
+            path,
+            DatabaseMaintenanceOptions {
+                read_only: opts.read_only,
+                allow_corrupt_readonly: opts.allow_corrupt_readonly,
+                migrate: !opts.read_only,
+            },
+        )
+    }
+
+    /// Return `true` when a live `monarr serve` `.cli.sock` listener or an active
+    /// SQLite `EXCLUSIVE`/writer lock currently owns `path`.
+    pub fn has_live_cli_socket_or_writer(path: &Path) -> Result<bool> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::net::UnixStream;
+
+            let mut candidates = Vec::with_capacity(2);
+            let mut adjacent = path
+                .canonicalize()
+                .unwrap_or_else(|_| path.to_path_buf())
+                .into_os_string();
+            adjacent.push(".cli.sock");
+            candidates.push(std::path::PathBuf::from(adjacent));
+
+            if let Ok(meta) = std::fs::metadata(path) {
+                let uid = rustix::process::geteuid().as_raw();
+                candidates.push(std::path::PathBuf::from(format!(
+                    "/tmp/monarr-cli-{uid}/{:x}-{:x}.sock",
+                    meta.dev(),
+                    meta.ino()
+                )));
+            }
+            for sock in candidates {
+                if UnixStream::connect(&sock).is_ok() {
+                    return Ok(true);
+                }
+            }
+        }
+
+        if path.exists() {
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            match Connection::open_with_flags(path, flags) {
+                Ok(probe) => {
+                    let _ = probe.execute_batch("PRAGMA busy_timeout = 0;");
+                    if let Err(rusqlite::Error::SqliteFailure(err, _)) =
+                        probe.query_row("PRAGMA schema_version;", [], |r| r.get::<_, i64>(0))
+                    {
+                        if matches!(
+                            err.code,
+                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                        ) {
+                            return Ok(true);
+                        }
+                    }
+                }
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if matches!(
+                        err.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    ) =>
+                {
+                    return Ok(true);
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn validate_monarr_db_identity(
+        conn: &Connection,
+        require_existing_schema: bool,
+    ) -> Result<i32> {
+        let app_id: i32 = conn
+            .query_row("PRAGMA application_id;", [], |r| r.get(0))
+            .map_err(|e| MonarrError::Database(format!("failed reading application_id: {e}")))?;
+
+        if app_id == TELEMETRY_DB_APPLICATION_ID {
+            return Err(MonarrError::Database(
+                "wrong database kind: target is telemetry.db (application_id MNRT / 0x4D4E5254), not monarr.db; pass `--telemetry` for telemetry DB maintenance"
+                    .into(),
+            ));
+        }
+        if app_id != 0 && app_id != MONARR_DB_APPLICATION_ID {
+            return Err(MonarrError::Database(format!(
+                "unrecognized SQLite application_id 0x{app_id:08X}; expected monarr.db (0x{MONARR_DB_APPLICATION_ID:08X})"
+            )));
+        }
+
+        let has_monarr_schema: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM sqlite_master
+                    WHERE type = 'table' AND name IN ('schema_migrations', 'catalog_items')
+                 )",
+                [],
+                |r| r.get::<_, i64>(0).map(|v| v != 0),
+            )
+            .map_err(|e| MonarrError::Database(format!("failed inspecting sqlite_master: {e}")))?;
+
+        let has_telemetry_tables: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM sqlite_master
+                    WHERE type = 'table'
+                      AND name IN (
+                          'globe_flow_hourly',
+                          'globe_flow_daily',
+                          'indexer_telemetry_samples',
+                          'release_timing_events'
+                      )
+                 )",
+                [],
+                |r| r.get::<_, i64>(0).map(|v| v != 0),
+            )
+            .map_err(|e| MonarrError::Database(format!("failed inspecting sqlite_master: {e}")))?;
+
+        if !has_monarr_schema && has_telemetry_tables {
+            return Err(MonarrError::Database(
+                "wrong database kind: target has telemetry.db tables without Monarr schema_migrations; pass `--telemetry` for telemetry DB maintenance"
+                    .into(),
+            ));
+        }
+
+        if require_existing_schema && !has_monarr_schema && app_id != MONARR_DB_APPLICATION_ID {
+            return Err(MonarrError::Database(
+                "target SQLite file does not contain an initialized monarr.db schema; run `monarr db migrate` or `monarr serve` first"
+                    .into(),
+            ));
+        }
+
+        Ok(app_id)
+    }
+
+    pub fn open_with_maintenance_options(
+        path: &Path,
+        opts: DatabaseMaintenanceOptions,
+    ) -> Result<Self> {
         if opts.allow_corrupt_readonly && !opts.read_only {
             return Err(MonarrError::Database(
                 "allow_corrupt_readonly requires read_only = true".into(),
@@ -229,32 +419,72 @@ impl Database {
         if opts.read_only {
             let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
                 | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            let mut wal_os = path.as_os_str().to_os_string();
-            wal_os.push("-wal");
-            let has_nonempty_wal = std::fs::metadata(Path::new(&wal_os))
-                .map(|m| m.len() > 0)
-                .unwrap_or(false);
-            let conn = if !has_nonempty_wal {
-                if let Some(uri) = sqlite_immutable_readonly_uri(path) {
-                    Connection::open_with_flags(&uri, flags | rusqlite::OpenFlags::SQLITE_OPEN_URI)
+            let conn = if opts.allow_corrupt_readonly {
+                if Self::has_live_cli_socket_or_writer(path)? {
+                    return Err(MonarrError::Database(format!(
+                        "refusing immutable corrupt-recovery open on '{}' while a live Monarr daemon or active writer owns the database; omit `--allow-corrupt-readonly` to query via `.cli.sock`, or stop `monarr serve` first",
+                        path.display()
+                    )));
+                }
+                let mut wal_os = path.as_os_str().to_os_string();
+                wal_os.push("-wal");
+                let has_nonempty_wal = std::fs::metadata(Path::new(&wal_os))
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false);
+                if !has_nonempty_wal {
+                    if let Some(uri) = sqlite_immutable_readonly_uri(path) {
+                        Connection::open_with_flags(
+                            &uri,
+                            flags | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+                        )
                         .map_err(|e| MonarrError::Database(e.to_string()))?
+                    } else {
+                        Connection::open_with_flags(path, flags)
+                            .map_err(|e| MonarrError::Database(e.to_string()))?
+                    }
                 } else {
-                    Connection::open_with_flags(path, flags)
-                        .map_err(|e| MonarrError::Database(e.to_string()))?
+                    match Connection::open_with_flags(path, flags) {
+                        Ok(c) => c,
+                        Err(_) => {
+                            if let Some(uri) = sqlite_immutable_readonly_uri(path) {
+                                Connection::open_with_flags(
+                                    &uri,
+                                    flags | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+                                )
+                                .map_err(|e| MonarrError::Database(e.to_string()))?
+                            } else {
+                                return Err(MonarrError::Database(
+                                    "failed opening corrupt read-only database".into(),
+                                ));
+                            }
+                        }
+                    }
                 }
             } else {
+                // HIGH-SYS-2: Never set `immutable=1` on non-recovery read-only opens.
                 Connection::open_with_flags(path, flags)
                     .map_err(|e| MonarrError::Database(e.to_string()))?
             };
-            return Self::configure_and_migrate(conn, true, opts);
+            return Self::configure_and_migrate(conn, Some(path), true, opts);
         }
-        if let Some(parent) = path.parent() {
+
+        if !opts.migrate {
+            let meta = std::fs::metadata(path).map_err(|e| {
+                MonarrError::Database(format!("database '{}' unavailable: {e}", path.display()))
+            })?;
+            if !meta.is_file() || meta.len() == 0 {
+                return Err(MonarrError::Database(format!(
+                    "database '{}' is empty or not a regular file",
+                    path.display()
+                )));
+            }
+        } else if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
         }
         let conn = Connection::open(path).map_err(|e| MonarrError::Database(e.to_string()))?;
-        Self::configure_and_migrate(conn, true, opts)
+        Self::configure_and_migrate(conn, Some(path), true, opts)
     }
 
     pub fn open_readonly_for_recovery(path: &Path) -> Result<Self> {
@@ -270,7 +500,7 @@ impl Database {
     pub fn open_in_memory() -> Result<Self> {
         let conn =
             Connection::open_in_memory().map_err(|e| MonarrError::Database(e.to_string()))?;
-        Self::configure_and_migrate(conn, false, DatabaseOpenOptions::default())
+        Self::configure_and_migrate(conn, None, false, DatabaseMaintenanceOptions::default())
     }
 
     fn verify_startup_quick_check(conn: &Connection) -> Result<()> {
@@ -310,7 +540,27 @@ impl Database {
         Ok(())
     }
 
+    /// Register Monarr's deterministic SQLite scalar functions on a connection.
+    pub fn register_sqlite_functions(conn: &Connection) -> Result<()> {
+        Self::register_policy_functions(conn)
+    }
+
     fn register_policy_functions(conn: &Connection) -> Result<()> {
+        conn.create_scalar_function(
+            "monarr_sha256_hex",
+            1,
+            FunctionFlags::SQLITE_UTF8
+                | FunctionFlags::SQLITE_DETERMINISTIC
+                | FunctionFlags::SQLITE_INNOCUOUS,
+            |ctx| {
+                let Some(raw) = ctx.get::<Option<String>>(0)? else {
+                    return Ok(None::<String>);
+                };
+                Ok(Some(sha256_hex_str(&raw)))
+            },
+        )
+        .map_err(|e| MonarrError::Database(format!("failed to register monarr_sha256_hex: {e}")))?;
+
         conn.create_scalar_function(
             "monarr_restricted_kind",
             1,
@@ -354,10 +604,129 @@ impl Database {
         })
     }
 
+    fn create_premigrate_backup_0600(
+        conn: &Connection,
+        db_path: &Path,
+        from_version: i64,
+        to_version: i64,
+    ) -> Result<std::path::PathBuf> {
+        let mut bak_os = db_path.as_os_str().to_os_string();
+        bak_os.push(format!(".pre-migrate-v{from_version}-to-v{to_version}.bak"));
+        let bak_path = std::path::PathBuf::from(bak_os);
+
+        if let Ok(meta) = std::fs::symlink_metadata(&bak_path) {
+            if meta.file_type().is_symlink() {
+                return Err(MonarrError::Database(format!(
+                    "refusing symlink pre-migration backup path '{}'",
+                    bak_path.display()
+                )));
+            }
+            if meta.is_file() && meta.len() > 0 {
+                return Ok(bak_path);
+            }
+        }
+
+        let parent = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let stage_dir = parent.join(format!(
+            ".monarr-premigrate-stage-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        struct StageCleanup(Option<std::path::PathBuf>);
+        impl Drop for StageCleanup {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_dir_all(p);
+                }
+            }
+        }
+
+        {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&stage_dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        let mut cleanup = StageCleanup(Some(stage_dir.clone()));
+        let tmp_db = stage_dir.join("premigrate.db");
+        let tmp_str = tmp_db.to_str().ok_or_else(|| {
+            MonarrError::Database(format!(
+                "pre-migration staging path '{}' is not valid UTF-8",
+                tmp_db.display()
+            ))
+        })?;
+        conn.execute("VACUUM INTO ?1", params![tmp_str])
+            .map_err(|e| {
+                MonarrError::Database(format!("pre-migration VACUUM INTO backup failed: {e}"))
+            })?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .open(&tmp_db)?;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            f.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            let f = std::fs::File::open(&tmp_db)?;
+            f.sync_all()?;
+        }
+
+        std::fs::rename(&tmp_db, &bak_path)?;
+        #[cfg(unix)]
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        if let Some(p) = cleanup.0.take() {
+            let _ = std::fs::remove_dir_all(p);
+        }
+        tracing::info!(
+            backup = %bak_path.display(),
+            from_version,
+            to_version,
+            "created automatic 0600 pre-migration SQLite backup"
+        );
+        Ok(bak_path)
+    }
+
+    fn current_applied_schema_version(conn: &Connection) -> Result<i64> {
+        let has_table: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
+                [],
+                |r| r.get::<_, i64>(0).map(|v| v != 0),
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        if !has_table {
+            return Ok(0);
+        }
+        conn.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))
+    }
+
     fn configure_and_migrate(
         mut conn: Connection,
+        db_path: Option<&Path>,
         is_file_backed: bool,
-        opts: DatabaseOpenOptions,
+        opts: DatabaseMaintenanceOptions,
     ) -> Result<Self> {
         conn.set_prepared_statement_cache_capacity(128);
         Self::register_policy_functions(&conn)?;
@@ -372,65 +741,125 @@ impl Database {
             )
             .map_err(|e| MonarrError::Database(format!("read-only pragma setup failed: {e}")))?;
 
-            if is_file_backed && !opts.allow_corrupt_readonly {
-                Self::verify_startup_quick_check(&conn)?;
+            if !opts.allow_corrupt_readonly {
+                let _ = Self::validate_monarr_db_identity(&conn, true)?;
+                if is_file_backed {
+                    Self::verify_startup_quick_check(&conn)?;
+                }
+            } else if let Ok(app_id) =
+                conn.query_row("PRAGMA application_id;", [], |r| r.get::<_, i32>(0))
+            {
+                if app_id == TELEMETRY_DB_APPLICATION_ID {
+                    return Err(MonarrError::Database(
+                        "wrong database kind: target is telemetry.db (application_id MNRT / 0x4D4E5254), not monarr.db; pass `--telemetry` for telemetry DB maintenance"
+                            .into(),
+                    ));
+                }
             }
         } else {
-            // Configure busy_timeout BEFORE entering EXCLUSIVE + WAL so transient lock
-            // overlap during open waits up to 5s instead of failing immediately with SQLITE_BUSY.
+            // Configure busy_timeout, enter EXCLUSIVE locking BEFORE touching any WAL DB
+            // (preventing SQLite from ever creating a shared `-shm` wal-index file), and
+            // validate schema provenance under `query_only = ON` so foreign DBs (such as
+            // `telemetry.db`) are rejected with zero byte changes and zero `-shm` sidecars!
             conn.execute_batch("PRAGMA busy_timeout = 5000;")
                 .map_err(|e| MonarrError::Database(format!("busy_timeout setup failed: {e}")))?;
-
             if is_file_backed {
-                // Acquire EXCLUSIVE locking before entering WAL so SQLite never exposes a
-                // shared `-shm` file to incompatible external tools on the host.
                 conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE;")
                     .map_err(|e| {
                         MonarrError::Database(format!("exclusive lock setup failed: {e}"))
                     })?;
             }
+            conn.execute_batch("PRAGMA query_only = ON;")
+                .map_err(|e| MonarrError::Database(format!("query_only setup failed: {e}")))?;
+            let app_id = Self::validate_monarr_db_identity(&conn, !opts.migrate)?;
+            conn.execute_batch("PRAGMA query_only = OFF;")
+                .map_err(|e| MonarrError::Database(format!("query_only reset failed: {e}")))?;
 
-            // Size the long-lived writer's page cache to 32 MiB (-32768 KiB) and defer
-            // inline WAL autocheckpoints to 16 MiB (4096 pages, bounded by a 32 MiB journal cap).
-            conn.execute_batch(
-                "PRAGMA journal_mode = WAL;
-                 PRAGMA synchronous = FULL;
-                 PRAGMA foreign_keys = ON;
-                 PRAGMA temp_store = MEMORY;
-                 PRAGMA cache_size = -32768;
-                 PRAGMA mmap_size = 0;
-                 PRAGMA wal_autocheckpoint = 4096;
-                 PRAGMA journal_size_limit = 33554432;",
-            )
-            .map_err(|e| MonarrError::Database(format!("pragma setup failed: {e}")))?;
+            if !opts.migrate {
+                // Non-mutating maintenance open (`monarr db check` / `monarr db backup`):
+                // do not alter journal_mode, application_id, schema_migrations, kv_settings, or stat tables.
+                conn.execute_batch(
+                    "PRAGMA foreign_keys = ON;
+                     PRAGMA temp_store = MEMORY;
+                     PRAGMA cache_size = -12000;
+                     PRAGMA mmap_size = 0;",
+                )
+                .map_err(|e| {
+                    MonarrError::Database(format!("maintenance pragma setup failed: {e}"))
+                })?;
+                if is_file_backed {
+                    Self::verify_startup_quick_check(&conn)?;
+                }
+            } else {
+                // Size the long-lived writer's page cache to 32 MiB (-32768 KiB) and defer
+                // inline WAL autocheckpoints to 16 MiB (4096 pages, bounded by a 32 MiB journal cap).
+                conn.execute_batch(
+                    "PRAGMA journal_mode = WAL;
+                     PRAGMA synchronous = FULL;
+                     PRAGMA foreign_keys = ON;
+                     PRAGMA temp_store = MEMORY;
+                     PRAGMA cache_size = -32768;
+                     PRAGMA mmap_size = 0;
+                     PRAGMA wal_autocheckpoint = 4096;
+                     PRAGMA journal_size_limit = 33554432;",
+                )
+                .map_err(|e| MonarrError::Database(format!("pragma setup failed: {e}")))?;
 
-            if is_file_backed {
-                Self::verify_startup_quick_check(&conn)?;
-            }
+                if is_file_backed {
+                    Self::verify_startup_quick_check(&conn)?;
+                }
 
-            Self::run_migrations_on_conn(&mut conn)?;
-            conn.execute_batch(
-                "INSERT INTO kv_settings (key, value_json, updated_at)
-                 VALUES (
-                     'claim_revision_clock:v1',
-                     CAST(MAX(
-                         COALESCE((SELECT MAX(claim_revision) FROM torrent_attempts), 0),
-                         COALESCE((SELECT MAX(claim_revision) FROM release_reservations), 0),
-                         COALESCE((SELECT MAX(claim_revision) FROM release_blocklist), 0)
-                     ) AS TEXT),
-                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-                 )
-                 ON CONFLICT(key) DO UPDATE SET
-                     value_json = CAST(MAX(CAST(kv_settings.value_json AS INTEGER), CAST(excluded.value_json AS INTEGER)) AS TEXT),
-                     updated_at = excluded.updated_at;",
-            )
-            .map_err(|e| MonarrError::Database(format!("claim_revision_clock sync failed: {e}")))?;
-            let _ = conn.execute_batch(
-                "PRAGMA analysis_limit = 0; PRAGMA optimize(0x10002); ANALYZE postprocess_jobs;",
-            );
-            setup_inode_stats_cache_triggers(&conn)?;
-            if is_file_backed {
-                Self::reconcile_orphaned_arr_backup_commands(&conn)?;
+                let cur_ver = Self::current_applied_schema_version(&conn)?;
+                if cur_ver > LATEST_SCHEMA_VERSION {
+                    return Err(MonarrError::Database(format!(
+                        "database schema version v{cur_ver} is newer than this Monarr binary supports (max v{LATEST_SCHEMA_VERSION}); upgrade Monarr or restore a pre-upgrade snapshot via `monarr db restore-snapshot`"
+                    )));
+                }
+                if is_file_backed && cur_ver > 0 && cur_ver < LATEST_SCHEMA_VERSION {
+                    if let Some(p) = db_path {
+                        Self::create_premigrate_backup_0600(
+                            &conn,
+                            p,
+                            cur_ver,
+                            LATEST_SCHEMA_VERSION,
+                        )?;
+                    }
+                }
+
+                Self::run_migrations_on_conn(&mut conn)?;
+                if app_id != MONARR_DB_APPLICATION_ID {
+                    conn.execute_batch(&format!(
+                        "PRAGMA application_id = {MONARR_DB_APPLICATION_ID};"
+                    ))
+                    .map_err(|e| {
+                        MonarrError::Database(format!("application_id stamp failed: {e}"))
+                    })?;
+                }
+                conn.execute_batch(
+                    "INSERT INTO kv_settings (key, value_json, updated_at)
+                     VALUES (
+                         'claim_revision_clock:v1',
+                         CAST(MAX(
+                             COALESCE((SELECT MAX(claim_revision) FROM torrent_attempts), 0),
+                             COALESCE((SELECT MAX(claim_revision) FROM release_reservations), 0),
+                             COALESCE((SELECT MAX(claim_revision) FROM release_blocklist), 0)
+                         ) AS TEXT),
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                     )
+                     ON CONFLICT(key) DO UPDATE SET
+                         value_json = CAST(MAX(CAST(kv_settings.value_json AS INTEGER), CAST(excluded.value_json AS INTEGER)) AS TEXT),
+                         updated_at = excluded.updated_at;",
+                )
+                .map_err(|e| {
+                    MonarrError::Database(format!("claim_revision_clock sync failed: {e}"))
+                })?;
+                let _ = conn.execute_batch(
+                    "PRAGMA analysis_limit = 0; PRAGMA optimize(0x10002); ANALYZE postprocess_jobs;",
+                );
+                setup_inode_stats_cache_triggers(&conn)?;
+                if is_file_backed {
+                    Self::reconcile_orphaned_arr_backup_commands(&conn)?;
+                }
             }
         }
 
@@ -438,6 +867,7 @@ impl Database {
             conn,
             is_file_backed,
             read_only: opts.read_only,
+            skip_drop_optimize: !opts.migrate,
             last_hold_ms: 0,
             last_caller: None,
             cached_inode_stats: None,
@@ -456,14 +886,31 @@ impl Database {
     }
 
     fn run_migrations_on_conn(conn: &mut Connection) -> Result<()> {
-        Self::run_migrations_up_to(conn, i64::MAX)
+        Self::run_migrations_up_to(conn, LATEST_SCHEMA_VERSION)
     }
 
     pub(crate) fn run_migrations_up_to(conn: &mut Connection, max_version: i64) -> Result<()> {
+        let _ = Self::validate_monarr_db_identity(conn, false)?;
+        let _ = Self::register_policy_functions(conn);
+
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
         )
         .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        let ceiling = max_version.min(LATEST_SCHEMA_VERSION);
+        let max_applied: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        if max_applied > ceiling {
+            return Err(MonarrError::Database(format!(
+                "database schema version v{max_applied} is newer than supported schema ceiling v{ceiling} (binary max v{LATEST_SCHEMA_VERSION}); upgrade Monarr or restore a matching snapshot via `monarr db restore-snapshot`"
+            )));
+        }
 
         for (version, label, sql) in [
             (1, "migration 0001", MIGRATION_0001),
@@ -1410,6 +1857,9 @@ impl Database {
         if max_version >= 74 {
             apply_sql_migration_tx(conn, 74, "migration 0074", MIGRATION_0074)?;
         }
+        if max_version >= 75 {
+            apply_sql_migration_tx(conn, 75, "migration 0075", MIGRATION_0075)?;
+        }
         Ok(())
     }
 }
@@ -2127,6 +2577,195 @@ mod tests {
                 && block_plan.contains("idx_grab_history_lower_hash_blocklisted")
                 && block_plan.contains("idx_release_blocklist_lower_hash_active"),
             "unexpected blocklist plan: {block_plan}"
+        );
+    }
+
+    #[tokio::test]
+    async fn telemetry_db_and_monarr_db_enforce_application_id_with_zero_byte_mutation() {
+        let dir = tempdir().unwrap();
+        let tel_path = dir.path().join("telemetry.db");
+        {
+            let tdb = crate::TelemetryDb::open(&tel_path).unwrap();
+            tdb.flush().await.unwrap();
+        }
+        let tel_bytes_before = std::fs::read(&tel_path).unwrap();
+        assert!(!tel_bytes_before.is_empty());
+
+        assert!(Database::open(&tel_path).is_err());
+        assert_eq!(std::fs::read(&tel_path).unwrap(), tel_bytes_before);
+
+        assert!(Database::open_without_migrations(&tel_path).is_err());
+        assert_eq!(std::fs::read(&tel_path).unwrap(), tel_bytes_before);
+
+        // Legacy un-stamped telemetry.db (`application_id = 0`, `globe_flow_hourly` with `backend`)
+        // must also be rejected before creating `schema_migrations` or mutating any bytes.
+        let legacy_tel = dir.path().join("legacy-telemetry.db");
+        {
+            let conn = Connection::open(&legacy_tel).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE globe_flow_hourly (
+                    bucket_hour TEXT NOT NULL,
+                    info_hash TEXT NOT NULL,
+                    backend TEXT NOT NULL DEFAULT '',
+                    geo_key TEXT NOT NULL,
+                    PRIMARY KEY (bucket_hour, info_hash, geo_key)
+                 );",
+            )
+            .unwrap();
+        }
+        let legacy_bytes_before = std::fs::read(&legacy_tel).unwrap();
+        assert!(Database::open(&legacy_tel).is_err());
+        assert_eq!(std::fs::read(&legacy_tel).unwrap(), legacy_bytes_before);
+        assert!(Database::open_without_migrations(&legacy_tel).is_err());
+        assert_eq!(std::fs::read(&legacy_tel).unwrap(), legacy_bytes_before);
+
+        // Conversely, TelemetryDb must refuse opening monarr.db.
+        let main_path = dir.path().join("monarr.db");
+        {
+            let db = Database::open(&main_path).unwrap();
+            let app_id: i32 = db
+                .with_conn(|c| {
+                    c.query_row("PRAGMA application_id;", [], |r| r.get(0))
+                        .map_err(db_err)
+                })
+                .await
+                .unwrap();
+            assert_eq!(app_id, MONARR_DB_APPLICATION_ID);
+        }
+        let main_bytes_before = std::fs::read(&main_path).unwrap();
+        assert!(crate::TelemetryDb::open(&main_path).is_err());
+        assert!(crate::TelemetryDb::open_for_maintenance(&main_path, true, false).is_err());
+        assert_eq!(std::fs::read(&main_path).unwrap(), main_bytes_before);
+    }
+
+    #[tokio::test]
+    async fn open_without_migrations_preserves_older_version_and_open_creates_0600_premigrate_backup(
+    ) {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("upgrade.db");
+        {
+            let mut conn = Connection::open(&db_path).unwrap();
+            Database::run_migrations_up_to(&mut conn, 74).unwrap();
+            conn.execute(
+                "INSERT INTO user_invites (id, code, created_by_label, created_at)
+                 VALUES ('inv-legacy', '  MNR-LEGACY-74  ', 'admin', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Inspection and backup via `open_without_migrations` must NOT advance schema from 74 to 75.
+        let manual_bak = dir.path().join("pre-upgrade-manual.db");
+        {
+            let maint = Database::open_without_migrations(&db_path).unwrap();
+            assert_eq!(maint.quick_check().await.unwrap(), vec!["ok".to_string()]);
+            maint.backup_into(&manual_bak).await.unwrap();
+        }
+        for p in [&db_path, &manual_bak] {
+            let c = Connection::open(p).unwrap();
+            let max_v: i64 = c
+                .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(max_v, 74);
+        }
+
+        // Full `Database::open` must auto-create `0600` `.pre-migrate-v74-to-v75.bak` and migrate to 75.
+        {
+            let db = Database::open(&db_path).unwrap();
+            db.with_conn(|conn| {
+                let max_v: i64 = conn
+                    .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                        r.get(0)
+                    })
+                    .map_err(db_err)?;
+                assert_eq!(max_v, LATEST_SCHEMA_VERSION);
+                let (code, code_hash): (String, String) = conn
+                    .query_row(
+                        "SELECT code, code_hash FROM user_invites WHERE id = 'inv-legacy'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(db_err)?;
+                assert_eq!(code, "  MNR-LEGACY-74  ");
+                assert_eq!(code_hash, sha256_hex_str("mnr-legacy-74"));
+
+                // Triggers on INSERT and UPDATE must also compute `code_hash` cleanly.
+                conn.execute(
+                    "INSERT INTO user_invites (id, code, created_by_label, created_at)
+                     VALUES ('inv-new', '  MNR-LIVE-75 ', 'admin', '2026-06-01T00:00:00Z')",
+                    [],
+                )
+                .map_err(db_err)?;
+                let new_hash: String = conn
+                    .query_row(
+                        "SELECT code_hash FROM user_invites WHERE id = 'inv-new'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_err)?;
+                assert_eq!(new_hash, sha256_hex_str("mnr-live-75"));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+
+        let mut auto_bak_os = db_path.as_os_str().to_os_string();
+        auto_bak_os.push(format!(".pre-migrate-v74-to-v{LATEST_SCHEMA_VERSION}.bak"));
+        let auto_bak = std::path::PathBuf::from(auto_bak_os);
+        assert!(auto_bak.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&auto_bak).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let bak_conn = Connection::open(&auto_bak).unwrap();
+        let bak_v: i64 = bak_conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(bak_v, 74);
+    }
+
+    #[tokio::test]
+    async fn forward_schema_version_gate_and_live_writer_immutable_guard_fail_closed() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("future.db");
+        {
+            let db = Database::open(&db_path).unwrap();
+            // While `db` holds EXCLUSIVE lock, `open_readonly_for_recovery` (`immutable=1`) must refuse!
+            let live_err = match Database::open_readonly_for_recovery(&db_path) {
+                Ok(_) => panic!("expected live writer guard to reject immutable recovery open"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                live_err.contains("refusing immutable corrupt-recovery open"),
+                "unexpected live writer error: {live_err}"
+            );
+
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, '2027-01-01T00:00:00Z')",
+                    params![LATEST_SCHEMA_VERSION + 1],
+                )
+                .map_err(db_err)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+
+        let downgrade_err = match Database::open(&db_path) {
+            Ok(_) => panic!("expected forward schema gate to reject future schema version"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            downgrade_err.contains("newer than") && downgrade_err.contains("restore-snapshot"),
+            "unexpected downgrade error: {downgrade_err}"
         );
     }
 }

@@ -30,7 +30,10 @@ mod request_job_recovery;
 mod request_job_tests;
 mod request_jobs;
 mod schema;
-pub use schema::LATEST_SCHEMA_VERSION;
+pub use schema::{
+    DatabaseMaintenanceOptions, LATEST_SCHEMA_VERSION, MONARR_DB_APPLICATION_ID,
+    TELEMETRY_DB_APPLICATION_ID,
+};
 mod transfer_recovery;
 mod transfers;
 pub use transfer_recovery::{RecoveryOutcome, RecoveryWork, RECOVERY_BATCH};
@@ -515,6 +518,18 @@ pub struct ReleaseTimingMetric {
 pub struct DatabaseOpenOptions {
     pub read_only: bool,
     pub allow_corrupt_readonly: bool,
+}
+
+/// Send `SIGKILL` to an entire Unix process group (`-<pgid>`) spawned with `.process_group(0)`.
+#[cfg(unix)]
+pub fn kill_unix_process_group(pgid: u32) {
+    if let Ok(raw) = i32::try_from(pgid) {
+        if raw > 1 {
+            if let Some(pid) = rustix::process::Pid::from_raw(raw) {
+                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+            }
+        }
+    }
 }
 
 /// Thread-safe embedded SQLite database handle configured in exclusive WAL mode.

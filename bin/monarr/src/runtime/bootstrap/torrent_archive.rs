@@ -195,8 +195,20 @@ impl RuntimeTorrentArchiveProcessor {
                 media_roots.push(p.clone());
             }
         }
+        let mut usenet_cfg = cfg.usenet.clone();
+        // MEDIUM-SYS-1: Decouple BitTorrent owned archive extraction from disabled Usenet
+        // defaults (`usenet.processing.enabled = false`, `archive_bin = "bsdtar"`). When
+        // `media.torrent_archive_root` is configured, enable native `monarr-archive`
+        // extraction by default unless a non-default external binary was explicitly requested.
+        if cfg.media.torrent_archive_root.is_some() {
+            usenet_cfg.processing.enabled = true;
+            let trimmed_bin = usenet_cfg.processing.archive_bin.trim();
+            if trimmed_bin.is_empty() || trimmed_bin == "bsdtar" {
+                usenet_cfg.processing.archive_bin = "monarr-archive".to_string();
+            }
+        }
         Self {
-            usenet_cfg: cfg.usenet.clone(),
+            usenet_cfg,
             scratch_root: cfg.media.torrent_archive_root.clone(),
             download_roots: cfg.storage.download_roots.clone(),
             media_roots,

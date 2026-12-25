@@ -22,16 +22,26 @@ mod imp {
 
     const ENVELOPE_VERSION: u32 = 1;
     const ENVELOPE_DOMAIN: &str = "monarr-db-config-snapshot-v1";
+    const INVITE_ENVELOPE_DOMAIN: &str = "monarr-db-snapshot-invites-v1";
     const SNAPSHOT_DB_FILE: &str = "monarr.db";
+    const SNAPSHOT_TELEMETRY_FILE: &str = "telemetry.db";
     const SNAPSHOT_CONFIG_FILE: &str = "config.sealed.json";
     const RECOVERED_CONFIG_FILE: &str = "monarr.toml.recovered";
 
     const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_INVITES_BYTES: usize = 2 * 1024 * 1024;
     const MAX_ENVELOPE_BYTES: usize = 8 * 1024 * 1024;
     const MAX_CREATED_AT_BYTES: usize = 64;
     const NONCE_BYTES: usize = 12;
     const GCM_TAG_BYTES: usize = 16;
     const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct SealedInviteEnvelope {
+        nonce_b64: String,
+        ciphertext_b64: String,
+        count: usize,
+    }
 
     #[derive(Debug, Serialize, Deserialize)]
     struct SealedConfigEnvelope {
@@ -43,6 +53,12 @@ mod imp {
         created_at: String,
         nonce_b64: String,
         ciphertext_b64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        telemetry_sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        telemetry_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sealed_invites: Option<SealedInviteEnvelope>,
     }
 
     struct ScratchDirGuard {
@@ -155,16 +171,51 @@ mod imp {
         let src_db_id_before = validate_regular_file_nofollow(&db_path, "database")?;
         ensure_no_sqlite_sidecars(&db_path)?;
 
+        let telemetry_src = monarr_db::TelemetryDb::sibling_path(&db_path);
+        let src_telemetry_id_before = match fs::symlink_metadata(&telemetry_src) {
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Ok(_) => {
+                let id = validate_regular_file_nofollow(&telemetry_src, "telemetry database")?;
+                ensure_no_sqlite_sidecars(&telemetry_src)?;
+                Some(id)
+            }
+            Err(_) => bail!("failed inspecting sibling telemetry database"),
+        };
+
         let (mut guard, parent_fd, scratch_name, dest_name) =
             ScratchDirGuard::create_beside(output)?;
         let scratch_dir = guard.path()?.to_path_buf();
         let scratch_db = scratch_dir.join(SNAPSHOT_DB_FILE);
         let scratch_envelope = scratch_dir.join(SNAPSHOT_CONFIG_FILE);
 
-        let (db_sha256, db_bytes) = copy_regular_file_0600_hashed(&db_path, &scratch_db)?;
-        if db_bytes == 0 {
+        let (raw_db_sha256, raw_db_bytes) = copy_regular_file_0600_hashed(&db_path, &scratch_db)?;
+        if raw_db_bytes == 0 {
             bail!("database snapshot is empty");
         }
+
+        let captured_telemetry = if let Some(tel_id_before) = src_telemetry_id_before {
+            let scratch_tel = scratch_dir.join(SNAPSHOT_TELEMETRY_FILE);
+            let (tel_sha256, tel_bytes) =
+                copy_regular_file_0600_hashed(&telemetry_src, &scratch_tel)?;
+            if tel_bytes == 0 {
+                bail!("telemetry database snapshot is empty");
+            }
+            ensure_no_sqlite_sidecars(&telemetry_src)?;
+            let tel_id_after =
+                validate_regular_file_nofollow(&telemetry_src, "telemetry database")?;
+            let (tel_sha_after, tel_bytes_after) = hash_file_sha256_nofollow(&telemetry_src)?;
+            if tel_id_before != tel_id_after
+                || tel_bytes_after != tel_bytes
+                || tel_sha_after != tel_sha256
+            {
+                bail!("source telemetry database changed during offline snapshot");
+            }
+            verify_telemetry_database(&scratch_tel)?;
+            ensure_no_sqlite_sidecars(&scratch_tel)?;
+            Some((tel_sha256, tel_bytes))
+        } else {
+            None
+        };
 
         ensure_source_unchanged_after_capture(
             config,
@@ -172,17 +223,30 @@ mod imp {
             &raw_config,
             &db_path,
             src_db_id_before,
-            &db_sha256,
-            db_bytes,
+            &raw_db_sha256,
+            raw_db_bytes,
         )?;
-
-        verify_database_and_vault(&scratch_db, &vault)?;
-        ensure_no_sqlite_sidecars(&scratch_db)?;
 
         let created_at = Utc::now().to_rfc3339();
         if created_at.len() > MAX_CREATED_AT_BYTES {
             bail!("timestamp exceeds metadata bound");
         }
+
+        let (db_sha256, db_bytes, sealed_invites) = scrub_and_seal_snapshot_invites(
+            &scratch_db,
+            &vault,
+            &created_at,
+            raw_db_sha256,
+            raw_db_bytes,
+        )?;
+
+        verify_database_and_vault(&scratch_db, &vault)?;
+        ensure_no_sqlite_sidecars(&scratch_db)?;
+
+        let (telemetry_sha256, telemetry_bytes) = match captured_telemetry {
+            Some((sha, bytes)) => (Some(sha), Some(bytes)),
+            None => (None, None),
+        };
         let config_bytes = raw_config.len() as u64;
         let aad = build_aad(
             ENVELOPE_VERSION,
@@ -191,6 +255,9 @@ mod imp {
             db_bytes,
             config_bytes,
             &created_at,
+            telemetry_sha256.as_deref(),
+            telemetry_bytes,
+            sealed_invites.as_ref(),
         );
 
         let (ciphertext, nonce) = vault
@@ -206,6 +273,9 @@ mod imp {
             created_at,
             nonce_b64: base64::engine::general_purpose::STANDARD.encode(nonce),
             ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(ciphertext),
+            telemetry_sha256,
+            telemetry_bytes,
+            sealed_invites,
         };
         let envelope_json = serde_json::to_vec_pretty(&envelope)
             .map_err(|_| anyhow!("failed serializing sealed envelope"))?;
@@ -230,11 +300,14 @@ mod imp {
         let vault = SecretVault::load_from_key_file(key_file)
             .map_err(|_| anyhow!("failed to load vault key file"))?;
 
-        validate_snapshot_input_dir(input)?;
+        let has_telemetry = validate_snapshot_input_dir(input)?;
         let input_db = input.join(SNAPSHOT_DB_FILE);
         let input_envelope = input.join(SNAPSHOT_CONFIG_FILE);
 
         let envelope = read_and_validate_envelope(&input_envelope)?;
+        if has_telemetry != envelope.telemetry_sha256.is_some() {
+            bail!("telemetry database presence mismatches sealed envelope");
+        }
 
         let (mut guard, parent_fd, scratch_name, dest_name) =
             ScratchDirGuard::create_beside(output)?;
@@ -247,7 +320,31 @@ mod imp {
             bail!("database integrity mismatch against sealed envelope");
         }
 
+        if let (Some(expected_tel_sha), Some(expected_tel_bytes)) = (
+            envelope.telemetry_sha256.as_deref(),
+            envelope.telemetry_bytes,
+        ) {
+            let input_tel = input.join(SNAPSHOT_TELEMETRY_FILE);
+            let scratch_tel = scratch_dir.join(SNAPSHOT_TELEMETRY_FILE);
+            let (tel_sha, tel_bytes) = copy_regular_file_0600_hashed(&input_tel, &scratch_tel)?;
+            if tel_bytes != expected_tel_bytes || tel_sha != expected_tel_sha {
+                bail!("telemetry database integrity mismatch against sealed envelope");
+            }
+            verify_telemetry_database(&scratch_tel)?;
+            ensure_no_sqlite_sidecars(&scratch_tel)?;
+        }
+
         let recovered_config = decrypt_envelope_config(&vault, &envelope)?;
+        if let Some(ref sealed_inv) = envelope.sealed_invites {
+            unseal_snapshot_invites(
+                &scratch_db,
+                &vault,
+                sealed_inv,
+                &envelope.db_sha256,
+                envelope.db_bytes,
+                &envelope.created_at,
+            )?;
+        }
 
         verify_database_and_vault(&scratch_db, &vault)?;
         ensure_no_sqlite_sidecars(&scratch_db)?;
@@ -650,10 +747,193 @@ mod imp {
         Ok(())
     }
 
-    fn validate_snapshot_input_dir(input: &Path) -> Result<()> {
+    fn verify_telemetry_database(tel_path: &Path) -> Result<()> {
+        validate_regular_file_nofollow(tel_path, "telemetry database")?;
+        let uri = sqlite_immutable_ro_uri(tel_path)?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&uri, flags)
+            .map_err(|_| anyhow!("failed opening telemetry database for verification"))?;
+        conn.execute_batch("PRAGMA query_only = ON;").map_err(|_| {
+            anyhow!("failed enforcing read-only mode during telemetry verification")
+        })?;
+        verify_integrity_check(&conn)?;
+        Ok(())
+    }
+
+    fn build_invite_aad(db_sha256: &str, db_bytes: u64, created_at: &str, count: usize) -> Vec<u8> {
+        let mut aad = Vec::with_capacity(96 + db_sha256.len() + created_at.len());
+        aad.extend_from_slice(INVITE_ENVELOPE_DOMAIN.as_bytes());
+        aad.push(0);
+        aad.extend_from_slice(db_sha256.as_bytes());
+        aad.push(0);
+        aad.extend_from_slice(&db_bytes.to_be_bytes());
+        aad.push(0);
+        aad.extend_from_slice(&(count as u64).to_be_bytes());
+        aad.push(0);
+        aad.extend_from_slice(created_at.as_bytes());
+        aad
+    }
+
+    fn scrub_and_seal_snapshot_invites(
+        scratch_db: &Path,
+        vault: &SecretVault,
+        created_at: &str,
+        initial_sha256: String,
+        initial_bytes: u64,
+    ) -> Result<(String, u64, Option<SealedInviteEnvelope>)> {
+        let invites: Vec<(String, String)> = {
+            let conn = Connection::open(scratch_db)
+                .map_err(|_| anyhow!("failed opening staged snapshot database"))?;
+            monarr_db::Database::register_sqlite_functions(&conn)
+                .map_err(|_| anyhow!("failed registering SQLite functions on staged snapshot"))?;
+            if !table_exists(&conn, "user_invites")? {
+                return Ok((initial_sha256, initial_bytes, None));
+            }
+            let mut stmt = conn
+                .prepare("SELECT id, code FROM user_invites ORDER BY id ASC")
+                .map_err(|_| anyhow!("failed querying user_invites in staged snapshot"))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|_| anyhow!("failed reading user_invites in staged snapshot"))?;
+            let mut list = Vec::new();
+            for row in rows {
+                list.push(row.map_err(|_| anyhow!("failed decoding user_invites row"))?);
+            }
+            if list.is_empty() {
+                return Ok((initial_sha256, initial_bytes, None));
+            }
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS trg_user_invites_code_hash_upd;
+                 PRAGMA journal_mode = DELETE;",
+            )
+            .map_err(|_| anyhow!("failed preparing user_invites scrub"))?;
+            for (id, _) in &list {
+                let placeholder = format!("sealed-snapshot:{id}");
+                conn.execute(
+                    "UPDATE user_invites SET code = ?1 WHERE id = ?2",
+                    params![placeholder, id],
+                )
+                .map_err(|_| anyhow!("failed scrubbing user_invites.code in staged snapshot"))?;
+            }
+            conn.execute_batch(
+                "CREATE TRIGGER IF NOT EXISTS trg_user_invites_code_hash_upd
+                 AFTER UPDATE OF code ON user_invites
+                 BEGIN
+                     UPDATE user_invites
+                     SET code_hash = monarr_sha256_hex(lower(trim(NEW.code)))
+                     WHERE id = NEW.id;
+                 END;
+                 VACUUM;",
+            )
+            .map_err(|_| anyhow!("failed vacuuming scrubbed snapshot database"))?;
+            list
+        };
+
+        ensure_no_sqlite_sidecars(scratch_db)?;
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+            .open(scratch_db)
+            .map_err(|_| anyhow!("failed opening scrubbed snapshot database"))?;
+        f.set_permissions(Permissions::from_mode(0o600))
+            .map_err(|_| anyhow!("failed setting 0600 on scrubbed snapshot database"))?;
+        f.sync_all()
+            .map_err(|_| anyhow!("failed syncing scrubbed snapshot database"))?;
+        drop(f);
+
+        let (scrubbed_sha256, scrubbed_bytes) = hash_file_sha256_nofollow(scratch_db)?;
+        let raw_json = Zeroizing::new(
+            serde_json::to_string(&invites)
+                .map_err(|_| anyhow!("failed serializing snapshot invites"))?,
+        );
+        if raw_json.len() > MAX_INVITES_BYTES {
+            bail!("user_invites snapshot payload exceeds size bound");
+        }
+        let inv_aad = build_invite_aad(&scrubbed_sha256, scrubbed_bytes, created_at, invites.len());
+        let (ct, nonce) = vault
+            .seal_with_aad(&inv_aad, raw_json.as_str())
+            .map_err(|_| anyhow!("failed sealing user_invites bearer codes"))?;
+        Ok((
+            scrubbed_sha256,
+            scrubbed_bytes,
+            Some(SealedInviteEnvelope {
+                nonce_b64: base64::engine::general_purpose::STANDARD.encode(nonce),
+                ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(ct),
+                count: invites.len(),
+            }),
+        ))
+    }
+
+    fn unseal_snapshot_invites(
+        scratch_db: &Path,
+        vault: &SecretVault,
+        sealed: &SealedInviteEnvelope,
+        db_sha256: &str,
+        db_bytes: u64,
+        created_at: &str,
+    ) -> Result<()> {
+        let nonce = base64::engine::general_purpose::STANDARD
+            .decode(&sealed.nonce_b64)
+            .map_err(|_| anyhow!("invalid sealed invites nonce"))?;
+        if nonce.len() != NONCE_BYTES {
+            bail!("invalid sealed invites nonce length");
+        }
+        let ct = base64::engine::general_purpose::STANDARD
+            .decode(&sealed.ciphertext_b64)
+            .map_err(|_| anyhow!("invalid sealed invites ciphertext"))?;
+        if ct.len() > MAX_INVITES_BYTES + GCM_TAG_BYTES {
+            bail!("sealed invites ciphertext exceeds size bound");
+        }
+        let inv_aad = build_invite_aad(db_sha256, db_bytes, created_at, sealed.count);
+        let secret = vault
+            .open_with_aad(&inv_aad, &ct, &nonce)
+            .map_err(|_| anyhow!("failed decrypting sealed user_invites"))?;
+        let invites: Vec<(String, String)> = serde_json::from_str(secret.expose_secret())
+            .map_err(|_| anyhow!("failed decoding sealed user_invites payload"))?;
+        if invites.len() != sealed.count {
+            bail!("sealed user_invites count mismatch");
+        }
+        {
+            let conn = Connection::open(scratch_db)
+                .map_err(|_| anyhow!("failed opening restored database for invite unseal"))?;
+            monarr_db::Database::register_sqlite_functions(&conn)
+                .map_err(|_| anyhow!("failed registering SQLite functions on restored database"))?;
+            conn.execute_batch("PRAGMA journal_mode = DELETE;")
+                .map_err(|_| anyhow!("failed preparing restored database journal mode"))?;
+            for (id, code) in &invites {
+                let updated = conn
+                    .execute(
+                        "UPDATE user_invites SET code = ?1 WHERE id = ?2",
+                        params![code, id],
+                    )
+                    .map_err(|_| anyhow!("failed restoring user_invites.code"))?;
+                if updated != 1 {
+                    bail!("sealed user_invites id mismatch against restored database");
+                }
+            }
+            conn.execute_batch("VACUUM;")
+                .map_err(|_| anyhow!("failed vacuuming restored database"))?;
+        }
+        ensure_no_sqlite_sidecars(scratch_db)?;
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+            .open(scratch_db)
+            .map_err(|_| anyhow!("failed opening restored database"))?;
+        f.set_permissions(Permissions::from_mode(0o600))
+            .map_err(|_| anyhow!("failed setting 0600 on restored database"))?;
+        f.sync_all()
+            .map_err(|_| anyhow!("failed syncing restored database"))?;
+        Ok(())
+    }
+
+    fn validate_snapshot_input_dir(input: &Path) -> Result<bool> {
         let _dir_fd = open_dir_nofollow(input)?;
         let mut saw_db = false;
         let mut saw_config = false;
+        let mut saw_telemetry = false;
 
         let entries =
             fs::read_dir(input).map_err(|_| anyhow!("failed reading snapshot input directory"))?;
@@ -669,6 +949,7 @@ mod imp {
             match name_str {
                 SNAPSHOT_DB_FILE if !saw_db => saw_db = true,
                 SNAPSHOT_CONFIG_FILE if !saw_config => saw_config = true,
+                SNAPSHOT_TELEMETRY_FILE if !saw_telemetry => saw_telemetry = true,
                 _ => bail!("unexpected or duplicate file in snapshot directory"),
             }
         }
@@ -676,7 +957,7 @@ mod imp {
         if !saw_db || !saw_config {
             bail!("snapshot directory is missing required files");
         }
-        Ok(())
+        Ok(saw_telemetry)
     }
 
     fn read_and_validate_envelope(path: &Path) -> Result<SealedConfigEnvelope> {
@@ -697,6 +978,18 @@ mod imp {
         }
         if env.db_bytes == 0 {
             bail!("invalid sealed envelope database size");
+        }
+        match (&env.telemetry_sha256, env.telemetry_bytes) {
+            (None, None) => {}
+            (Some(sha), Some(bytes)) => {
+                if bytes == 0
+                    || sha.len() != 64
+                    || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                {
+                    bail!("invalid sealed envelope telemetry digest or size");
+                }
+            }
+            _ => bail!("incomplete sealed envelope telemetry metadata"),
         }
         if env.config_bytes > MAX_CONFIG_BYTES as u64 {
             bail!("sealed configuration exceeds maximum size");
@@ -734,6 +1027,9 @@ mod imp {
             env.db_bytes,
             env.config_bytes,
             &env.created_at,
+            env.telemetry_sha256.as_deref(),
+            env.telemetry_bytes,
+            env.sealed_invites.as_ref(),
         );
 
         let secret = vault
@@ -746,6 +1042,7 @@ mod imp {
         Ok(plaintext)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_aad(
         version: u32,
         domain: &str,
@@ -753,8 +1050,11 @@ mod imp {
         db_bytes: u64,
         config_bytes: u64,
         created_at: &str,
+        telemetry_sha256: Option<&str>,
+        telemetry_bytes: Option<u64>,
+        sealed_invites: Option<&SealedInviteEnvelope>,
     ) -> Vec<u8> {
-        let mut aad = Vec::with_capacity(128 + domain.len() + db_sha256.len() + created_at.len());
+        let mut aad = Vec::with_capacity(192 + domain.len() + db_sha256.len() + created_at.len());
         aad.extend_from_slice(domain.as_bytes());
         aad.push(0);
         aad.extend_from_slice(&version.to_be_bytes());
@@ -766,6 +1066,22 @@ mod imp {
         aad.extend_from_slice(&config_bytes.to_be_bytes());
         aad.push(0);
         aad.extend_from_slice(created_at.as_bytes());
+        if let (Some(t_sha), Some(t_bytes)) = (telemetry_sha256, telemetry_bytes) {
+            aad.push(0);
+            aad.extend_from_slice(b"telemetry:");
+            aad.extend_from_slice(t_sha.as_bytes());
+            aad.push(0);
+            aad.extend_from_slice(&t_bytes.to_be_bytes());
+        }
+        if let Some(inv) = sealed_invites {
+            aad.push(0);
+            aad.extend_from_slice(b"invites:");
+            aad.extend_from_slice(&(inv.count as u64).to_be_bytes());
+            aad.push(0);
+            aad.extend_from_slice(inv.nonce_b64.as_bytes());
+            aad.push(0);
+            aad.extend_from_slice(inv.ciphertext_b64.as_bytes());
+        }
         aad
     }
 }
@@ -1272,5 +1588,108 @@ mod tests {
             &snap_parent.join("snap-followup"),
             &root.0.join("restored"),
         );
+    }
+
+    #[test]
+    fn snapshot_seals_user_invites_with_zero_plaintext_on_disk_and_bundles_telemetry_db() {
+        let root = TestDir::new();
+        let fixture = setup_snapshot_fixture(&root.0);
+        let secret_invite = "MNR-SUPER-SECRET-ADMIN-INVITE-998877";
+
+        {
+            let conn = Connection::open(&fixture.db_path).unwrap();
+            monarr_db::Database::register_sqlite_functions(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO user_invites (id, code, created_by_label, assigned_role, created_at)
+                 VALUES ('inv-sec-1', ?1, 'admin', 'admin', '2026-06-01T00:00:00Z')",
+                params![secret_invite],
+            )
+            .unwrap();
+        }
+        {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let tdb = monarr_db::TelemetryDb::open_sibling(&fixture.db_path).unwrap();
+                tdb.enqueue(monarr_db::TelemetryWriteOp::IndexerSample {
+                    indexer_id: "btn".into(),
+                    ok: true,
+                    latency_ms: 42,
+                    result_count: 7,
+                    observed_at: chrono::Utc::now(),
+                });
+                tdb.flush().await.unwrap();
+            });
+        }
+
+        let snap_dir = root.0.join("snap-sealed");
+        create(&fixture.config_path, &snap_dir, &fixture.key_path).unwrap();
+        assert_eq!(
+            sorted_dir_entry_names(&snap_dir),
+            vec!["config.sealed.json", "monarr.db", "telemetry.db"]
+        );
+
+        // Falsifiable REL-M3 invariant: ZERO plaintext invite code bytes may appear anywhere
+        // inside the exported snapshot directory (`monarr.db`, `config.sealed.json`, `telemetry.db`).
+        let needle_upper = secret_invite.as_bytes();
+        let needle_lower = secret_invite.to_ascii_lowercase().into_bytes();
+        for name in sorted_dir_entry_names(&snap_dir) {
+            let raw = fs::read(snap_dir.join(&name)).unwrap();
+            assert!(
+                !raw.windows(needle_upper.len()).any(|w| w == needle_upper)
+                    && !raw.windows(needle_lower.len()).any(|w| w == needle_lower),
+                "plaintext user_invites.code leaked inside snapshot artifact {name}"
+            );
+        }
+
+        // Source live DB remains untouched with redeemable invite code.
+        {
+            let src_conn = Connection::open(&fixture.db_path).unwrap();
+            let live_code: String = src_conn
+                .query_row(
+                    "SELECT code FROM user_invites WHERE id = 'inv-sec-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(live_code, secret_invite);
+        }
+
+        // Wrong vault key fails closed before creating restored directory.
+        let wrong_key = root.0.join("wrong.key");
+        write_key_file(
+            &wrong_key,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        );
+        let bad_restore = root.0.join("restored-bad");
+        assert!(restore(&snap_dir, &bad_restore, &wrong_key).is_err());
+        assert!(!bad_restore.exists());
+
+        // Correct vault key restores `monarr.db`, `telemetry.db`, and unseals `user_invites.code`.
+        let restored_dir = root.0.join("restored-ok");
+        restore(&snap_dir, &restored_dir, &fixture.key_path).unwrap();
+        assert_eq!(
+            sorted_dir_entry_names(&restored_dir),
+            vec!["monarr.db", "monarr.toml.recovered", "telemetry.db"]
+        );
+        let restored_conn = Connection::open(restored_dir.join("monarr.db")).unwrap();
+        let restored_code: String = restored_conn
+            .query_row(
+                "SELECT code FROM user_invites WHERE id = 'inv-sec-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(restored_code, secret_invite);
+
+        let tel_conn = Connection::open(restored_dir.join("telemetry.db")).unwrap();
+        let sample_count: i64 = tel_conn
+            .query_row("SELECT COUNT(*) FROM indexer_telemetry_samples", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(sample_count, 1);
     }
 }

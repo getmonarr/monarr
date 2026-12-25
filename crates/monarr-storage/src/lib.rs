@@ -1700,23 +1700,46 @@ impl StorageEngine {
         Ok(())
     }
 
-    fn reflink_to_new_temp_and_sync(
+    pub(crate) fn reflink_or_copy_to_new_temp_and_sync_with_source_digest(
         src: &Path,
         dst: &Path,
         tmp_dest: &Path,
         nofollow_src: bool,
-    ) -> Result<TempFileGuard> {
+    ) -> Result<(TempFileGuard, Option<String>)> {
         let src_file = Self::open_source_for_read(src, nofollow_src)?;
-        reflink_copy::reflink_file_to_path(&src_file, tmp_dest).map_err(|e| {
-            MonarrError::Storage(format!(
-                "reflink '{}' -> '{}' failed: {e}",
-                src.display(),
-                dst.display()
-            ))
-        })?;
-        let guard = TempFileGuard::new(tmp_dest.to_path_buf());
-        Self::sync_existing_temp_file(tmp_dest)?;
-        Ok(guard)
+        match reflink_copy::reflink_file_to_path(&src_file, tmp_dest) {
+            Ok(()) => {
+                let guard = TempFileGuard::new(tmp_dest.to_path_buf());
+                Self::sync_existing_temp_file(tmp_dest)?;
+                Ok((guard, None))
+            }
+            Err(e) => {
+                let _ = fs::remove_file(tmp_dest);
+                let errno = rustix::io::Errno::from_io_error(&e);
+                let fallback_allowed = matches!(
+                    e.kind(),
+                    ErrorKind::Unsupported | ErrorKind::CrossesDevices | ErrorKind::InvalidInput
+                ) || matches!(
+                    errno,
+                    Some(
+                        rustix::io::Errno::OPNOTSUPP
+                            | rustix::io::Errno::XDEV
+                            | rustix::io::Errno::INVAL
+                            | rustix::io::Errno::NOSYS
+                            | rustix::io::Errno::PERM
+                    )
+                );
+                if fallback_allowed {
+                    Self::copy_to_new_temp_and_sync_with_source_digest(src, tmp_dest, nofollow_src)
+                } else {
+                    Err(MonarrError::Storage(format!(
+                        "reflink '{}' -> '{}' failed: {e}",
+                        src.display(),
+                        dst.display()
+                    )))
+                }
+            }
+        }
     }
 
     fn sync_parent_dir(parent: &Path) -> Result<()> {
@@ -2186,11 +2209,13 @@ impl StorageEngine {
                             hardlinked = true;
                         }
                         Err(_) => {
-                            let guard = Self::copy_to_new_temp_and_sync(
-                                &src_owned,
-                                &tmp_dest,
-                                strict_roots,
-                            )?;
+                            let (guard, _) =
+                                Self::reflink_or_copy_to_new_temp_and_sync_with_source_digest(
+                                    &src_owned,
+                                    &dst_owned,
+                                    &tmp_dest,
+                                    strict_roots,
+                                )?;
                             publish(guard)?;
                             copied = true;
                         }
@@ -2264,12 +2289,13 @@ impl StorageEngine {
                         Err(e) => return Err(e.into()),
                     },
                     ImportMode::Reflink => {
-                        let guard = Self::reflink_to_new_temp_and_sync(
-                            &src_owned,
-                            &dst_owned,
-                            &tmp_dest,
-                            strict_roots,
-                        )?;
+                        let (guard, _) =
+                            Self::reflink_or_copy_to_new_temp_and_sync_with_source_digest(
+                                &src_owned,
+                                &dst_owned,
+                                &tmp_dest,
+                                strict_roots,
+                            )?;
                         publish(guard)?;
                         copied = true;
                     }

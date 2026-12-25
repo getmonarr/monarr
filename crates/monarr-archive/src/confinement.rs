@@ -339,16 +339,80 @@ pub fn executable_path(tool: &str, test_worker_bin: Option<&Path>) -> Option<Pat
     }
 }
 
-/// Return true if both the platform sandbox launcher and `tool` binary are executable.
+/// Return a cached smoke-probe verdict for native host process sandboxing (`sandbox-exec` on macOS,
+/// `bwrap --unshare-all` on Linux). Detects unprivileged container `CLONE_NEWUSER` / `EPERM`
+/// failures up front so callers report actionable `usenet-worker` guidance instead of failing mid-job.
+pub fn probe_native_sandbox_capability() -> std::result::Result<(), String> {
+    static CACHED: std::sync::OnceLock<std::result::Result<(), String>> =
+        std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            {
+                if executable_path("/usr/bin/sandbox-exec", None).is_some() {
+                    Ok(())
+                } else {
+                    Err("macOS /usr/bin/sandbox-exec is not available".to_string())
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let Some(bwrap) = executable_path("/usr/bin/bwrap", None) else {
+                    return Err(
+                        "Linux /usr/bin/bwrap is not installed; install bubblewrap or configure `usenet-worker` (`docker-compose.usenet.yml`)"
+                            .to_string(),
+                    );
+                };
+                let mut cmd = std::process::Command::new(&bwrap);
+                cmd.args([
+                    "--unshare-all",
+                    "--die-with-parent",
+                    "--new-session",
+                    "--cap-drop",
+                    "ALL",
+                ]);
+                for lib in [
+                    "/lib",
+                    "/lib64",
+                    "/usr/lib",
+                    "/usr/lib64",
+                    "/etc/ld.so.cache",
+                ] {
+                    if Path::new(lib).exists() {
+                        cmd.args(["--ro-bind", lib, lib]);
+                    }
+                }
+                cmd.arg("--ro-bind")
+                    .arg(&bwrap)
+                    .arg("/helper")
+                    .args(["--dev", "/dev", "--", "/helper", "--version"]);
+                helper_environment(&mut cmd);
+                match cmd.output() {
+                    Ok(out) if out.status.success() => Ok(()),
+                    Ok(out) => {
+                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        Err(format!(
+                            "Linux `bwrap --unshare-all` sandbox probe failed ({status}: {stderr}); unprivileged Docker blocks CLONE_NEWUSER (EPERM) — run the `usenet-worker` sidecar (`docker-compose.usenet.yml` / `worker_dir`) or enable user namespaces",
+                            status = out.status
+                        ))
+                    }
+                    Err(err) => Err(format!(
+                        "failed spawning `/usr/bin/bwrap` sandbox smoke probe: {err}"
+                    )),
+                }
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            {
+                Err("no native process sandbox available on this platform".to_string())
+            }
+        })
+        .clone()
+}
+
+/// Return true if both the platform sandbox launcher (including a live `bwrap --unshare-all`
+/// userns capability check on Linux) and `tool` binary are usable.
 pub fn sandbox_installed(tool: &str, test_worker_bin: Option<&Path>) -> bool {
-    let launcher = if cfg!(target_os = "macos") {
-        "/usr/bin/sandbox-exec"
-    } else if cfg!(target_os = "linux") {
-        "/usr/bin/bwrap"
-    } else {
-        return false;
-    };
-    executable_path(launcher, None).is_some() && executable_path(tool, test_worker_bin).is_some()
+    probe_native_sandbox_capability().is_ok() && executable_path(tool, test_worker_bin).is_some()
 }
 
 /// Strip inherited environment and force single-threaded deterministic worker allocation.
@@ -371,6 +435,9 @@ pub fn confined_std_command(
     let dir = dir.canonicalize()?;
     ensure!(program.is_file(), "sandbox helper must be a regular file");
     ensure!(dir.is_dir(), "sandbox directory must be a directory");
+    if let Err(reason) = probe_native_sandbox_capability() {
+        bail!("{reason}");
+    }
     #[cfg(target_os = "macos")]
     {
         let mut profile = String::from(
@@ -379,7 +446,10 @@ pub fn confined_std_command(
             (allow file-read* (literal (param "TOOL")) (literal "/dev/null")
                 (subpath (param "ROOT")))
             (allow file-read* file-map-executable
-                (regex #"^/opt/homebrew/Cellar/[^/]+/[^/]+/lib/[^/]+\.dylib$"))
+                (regex #"^/opt/homebrew/Cellar/[^/]+/[^/]+/lib/[^/]+\.dylib$")
+                (regex #"^/opt/homebrew/opt/[^/]+/lib/[^/]+\.dylib$")
+                (regex #"^/usr/local/Cellar/[^/]+/[^/]+/lib/[^/]+\.dylib$")
+                (regex #"^/usr/local/opt/[^/]+/lib/[^/]+\.dylib$"))
             (allow sysctl-read)"##,
         );
         if writable {
@@ -825,6 +895,15 @@ mod tests {
                 .all(|a| !a.contains("link_dir") && !a.contains("link_tool")),
             "{args:?}"
         );
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                args.iter()
+                    .any(|a| a.contains("/opt/homebrew/Cellar") && a.contains("/usr/local/Cellar")),
+                "macOS Seatbelt profile must allow both Apple Silicon and Intel Homebrew dylib paths: {args:?}"
+            );
+        }
+        assert!(probe_native_sandbox_capability().is_ok());
         Ok(())
     }
 }

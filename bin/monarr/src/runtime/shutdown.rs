@@ -68,6 +68,19 @@ impl MonarrRuntime {
         let modules_budget = total_budget.mul_f64(11.0 / 16.0);
         let core_budget = total_budget.mul_f64(3.0 / 16.0);
 
+        // LOW-SYS-1: Stop postprocess job intake at the start of Phase 1 so active
+        // jobs drain concurrently with module shutdown (~13.1s total window at 15s)
+        // instead of starting their 10s drain inside Phase 2's 2.8s tail.
+        #[cfg(any(
+            feature = "mediaserver",
+            feature = "media-subtitles",
+            feature = "media-feeds",
+            feature = "collections",
+            feature = "transcode",
+            feature = "integrity"
+        ))]
+        self.postprocess_worker.stop_intake();
+
         // Phase 1: Stop all registered modules cleanly.
         self.registry.shutdown_all(modules_budget).await;
 

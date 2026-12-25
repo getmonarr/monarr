@@ -362,14 +362,26 @@ impl PreparedFile {
                 match fs::hard_link(source, &temporary) {
                     Ok(()) => (TempFileGuard::new(temporary.clone()), None),
                     Err(e) if mode == ImportMode::Hardlink => return Err(e.into()),
+                    Err(_) if mode == ImportMode::HardlinkOrCopy => {
+                        StorageEngine::reflink_or_copy_to_new_temp_and_sync_with_source_digest(
+                            source,
+                            destination,
+                            &temporary,
+                            true,
+                        )?
+                    }
                     Err(_) => copy()?,
                 }
             }
             ImportMode::Copy => copy()?,
-            ImportMode::Reflink => (
-                StorageEngine::reflink_to_new_temp_and_sync(source, destination, &temporary, true)?,
-                None,
-            ),
+            ImportMode::Reflink => {
+                StorageEngine::reflink_or_copy_to_new_temp_and_sync_with_source_digest(
+                    source,
+                    destination,
+                    &temporary,
+                    true,
+                )?
+            }
             ImportMode::Symlink => {
                 return Err(MonarrError::Policy(
                     "catalog publication requires an independent regular file or hardlink".into(),
@@ -1242,6 +1254,30 @@ mod tests {
             .await?;
         assert_eq!(rev_cp.sha256(), staged_cp.sha256);
         assert_eq!(read_test_hooks::measure(&staged_cp.temporary), 0);
+
+        // 3. Reflink mode: succeeds via CoW reflink (APFS/Btrfs/XFS) or verified copy fallback.
+        let src_rf = dir.path().join("download_rf.mkv");
+        let dst_rf = dir.path().join("library/movie_rf.mkv");
+        fs::write(&src_rf, &payload)?;
+        let id_rf = StorageEngine::inspect_file(&src_rf)?;
+        let (staged_rf, proof_rf) = PreparedFile::prepare_with_digest(
+            &src_rf,
+            &dst_rf,
+            &id_rf,
+            ImportMode::Reflink,
+            &[],
+            &[],
+        )?;
+        let file_rf = monarr_db::MediaFileEntry::discovered(
+            "movie-rf",
+            dst_rf.clone(),
+            &staged_rf.temporary.metadata()?,
+        );
+        let rev_rf = staged_rf
+            .publish_video_checked(&[], &[], proof_rf, || Ok(()), &db, &file_rf)
+            .await?;
+        assert_eq!(rev_rf.sha256(), rev_cp.sha256());
+        assert_eq!(fs::read(&dst_rf)?, payload);
         Ok(())
     }
 }

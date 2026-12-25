@@ -183,6 +183,9 @@ enum Commands {
         public: bool,
         #[arg(long, default_value = "v1")]
         format: String,
+        /// Explicit BitTorrent protocol version (`v1`, `v2`, or `hybrid`); enables BEP-52 when `v2` or `hybrid` is selected
+        #[arg(long, value_parser = ["v1", "v2", "hybrid"])]
+        protocol_version: Option<String>,
         #[arg(long)]
         allow_bep52: bool,
         #[arg(long)]
@@ -300,10 +303,19 @@ enum Commands {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
-    /// Inspect, checkpoint, or compactly back up the SQLite database using bundled SQLite
+    /// Inspect, checkpoint, migrate, or compactly back up the SQLite database using bundled SQLite
     Db {
         #[command(subcommand)]
         action: DbCommands,
+    },
+    /// Stop postprocess intake and verify the running daemon is idle for safe upgrade cutover
+    Drain {
+        /// Wait until in-flight postprocess jobs, probes, and byte verifications finish
+        #[arg(long)]
+        wait: bool,
+        /// Maximum seconds to wait for idle drain before failing (default: 120)
+        #[arg(long, default_value_t = 120)]
+        timeout_secs: u64,
     },
     /// Zero-config *arr stack transition service (discover, shadow sync, parity, cutover, rollback)
     Transition {
@@ -816,22 +828,34 @@ enum QbitCommands {
 
 #[derive(Subcommand)]
 enum DbCommands {
-    /// Run PRAGMA quick_check (or full PRAGMA integrity_check with --full)
+    /// Run PRAGMA quick_check (or full PRAGMA integrity_check with --full) without mutating schema
     Check {
         /// Run full B-tree / index PRAGMA integrity_check instead of quick_check
         #[arg(long)]
         full: bool,
-        /// Open strictly read-only without startup quick_check (for inspecting a damaged DB)
+        /// Open strictly read-only without startup quick_check (for inspecting a damaged offline DB)
         #[arg(long)]
         allow_corrupt_readonly: bool,
+        /// Target sibling telemetry.db instead of monarr.db
+        #[arg(long)]
+        telemetry: bool,
     },
     /// Flush WAL frames cleanly into the main database file (PRAGMA wal_checkpoint(TRUNCATE))
-    Checkpoint,
-    /// Create a compacted, zero-WAL consistent snapshot using VACUUM INTO
+    Checkpoint {
+        /// Target sibling telemetry.db instead of monarr.db
+        #[arg(long)]
+        telemetry: bool,
+    },
+    /// Create a compacted, zero-WAL consistent snapshot using VACUUM INTO without running pending migrations
     Backup {
         /// Destination file path for the snapshot DB
         output: PathBuf,
+        /// Target sibling telemetry.db instead of monarr.db
+        #[arg(long)]
+        telemetry: bool,
     },
+    /// Explicitly run pending offline schema migrations (creating an automatic 0600 pre-migration backup)
+    Migrate,
     /// Salvage a damaged SQLite database read-only into a fresh compacted recovery copy
     Recover {
         /// Destination file path for the recovered DB (defaults to <db_path>.recovered.db)
@@ -1365,6 +1389,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             source,
             public,
             format,
+            protocol_version,
             allow_bep52,
             piece_length,
             comment,
@@ -1421,8 +1446,32 @@ async fn async_main(cli: Cli) -> Result<()> {
                 if randomize_entropy {
                     opts.randomize_entropy = true;
                 }
-                let built =
-                    monarr_maker::build_torrent_with_format(opts, &format, allow_bep52, true)?;
+                let built = if let Some(ref pv) = protocol_version {
+                    match pv.as_str() {
+                        "v1" => {
+                            monarr_maker::build_torrent_with_format(opts, "v1", allow_bep52, true)?
+                        }
+                        "v2" => {
+                            monarr_maker::build_torrent_v2(&monarr_maker::MakeTorrentV2Options {
+                                base: opts,
+                                protocol_version: monarr_maker::TorrentVersion::V2,
+                                allow_bep52_experimental: true,
+                                verify_after_build: true,
+                            })?
+                        }
+                        "hybrid" => {
+                            monarr_maker::build_torrent_v2(&monarr_maker::MakeTorrentV2Options {
+                                base: opts,
+                                protocol_version: monarr_maker::TorrentVersion::Hybrid,
+                                allow_bep52_experimental: true,
+                                verify_after_build: true,
+                            })?
+                        }
+                        other => anyhow::bail!("unsupported --protocol-version '{other}'"),
+                    }
+                } else {
+                    monarr_maker::build_torrent_with_format(opts, &format, allow_bep52, true)?
+                };
                 let out_path = output.unwrap_or_else(|| {
                     let name = input
                         .file_name()
@@ -1554,34 +1603,24 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
         Commands::Check => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            if let Some(status) =
+                local_status::request(&cfg, local_status::LocalRequest::Check).await?
+            {
+                let db_healthy = status["db_healthy"].as_bool().unwrap_or(false);
+                println!("{}", serde_json::to_string_pretty(&status)?);
+                if !db_healthy {
+                    anyhow::bail!("database health check failed: {}", status["quick_check"]);
+                }
+                return Ok(());
+            }
             let dl_roots = cfg.storage.download_roots.clone();
             let media_roots = cfg.storage.media_roots.clone();
             let rt = MonarrRuntime::build_for_inspection(cfg).await?;
             let quick_check = rt.db.quick_check().await?;
             let db_healthy = quick_check.len() == 1 && quick_check[0].eq_ignore_ascii_case("ok");
-            let mut status = rt.status_json().await?;
-            let mut preflight = Vec::new();
-            if !dl_roots.is_empty() && !media_roots.is_empty() {
-                for dl in &dl_roots {
-                    for media in &media_roots {
-                        let (same, warning) =
-                            match monarr_storage::StorageEngine::same_filesystem(dl, media) {
-                                Ok(true) => (true, None),
-                                Ok(false) => (
-                                    false,
-                                    Some("download_root and media_root are on different filesystems; hardlinks will fall back to copies".to_string()),
-                                ),
-                                Err(e) => (false, Some(format!("stat failed: {e}"))),
-                            };
-                        preflight.push(serde_json::json!({
-                            "download_root": dl,
-                            "media_root": media,
-                            "same_filesystem": same,
-                            "warning": warning,
-                        }));
-                    }
-                }
-            }
+            let mut status =
+                local_status::enrich_status_json_with_probe(&rt, rt.status_json().await?).await;
+            let preflight = local_status::compute_hardlink_preflight(&dl_roots, &media_roots);
             if let Some(obj) = status.as_object_mut() {
                 obj.insert(
                     "hardlink_preflight".into(),
@@ -1604,7 +1643,8 @@ async fn async_main(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             let rt = MonarrRuntime::build_for_inspection(cfg).await?;
-            let status = rt.status_json().await?;
+            let status =
+                local_status::enrich_status_json_with_probe(&rt, rt.status_json().await?).await;
             let modules = rt.list_modules().await;
             println!(
                 "{}",
@@ -2277,6 +2317,60 @@ async fn async_main(cli: Cli) -> Result<()> {
                 return Err(retired_prowlarr_btn_import_error());
             }
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            match &action {
+                SecretsCommands::List => {
+                    if let Some(res) =
+                        local_status::request(&cfg, local_status::LocalRequest::SecretsList).await?
+                    {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                        return Ok(());
+                    }
+                }
+                SecretsCommands::Set {
+                    key,
+                    label,
+                    from_stdin,
+                    verify,
+                } => {
+                    let validated_key = monarr_core::validate_secret_key(key)?;
+                    let secret_val = read_secret_input(&validated_key, *from_stdin)?;
+                    let payload = serde_json::json!({
+                        "value": secret_val.as_str(),
+                        "label": label,
+                        "verify": verify,
+                    });
+                    if let Some(res) = local_status::request(
+                        &cfg,
+                        local_status::LocalRequest::SecretsSet {
+                            key: validated_key.clone(),
+                            payload: payload.clone(),
+                        },
+                    )
+                    .await?
+                    {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                        return Ok(());
+                    }
+                    let rt = MonarrRuntime::build_for_local_secrets(cfg).await?;
+                    let res = rt.secrets_set(&validated_key, payload).await;
+                    let _ = rt.shutdown(Duration::from_secs(5)).await;
+                    let res = res?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                    return Ok(());
+                }
+                SecretsCommands::Delete { key } => {
+                    if let Some(res) = local_status::request(
+                        &cfg,
+                        local_status::LocalRequest::SecretsDelete { key: key.clone() },
+                    )
+                    .await?
+                    {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
             let rt = if secrets_action_uses_local_runtime(&action) {
                 MonarrRuntime::build_for_local_secrets(cfg).await?
             } else {
@@ -2413,29 +2507,126 @@ async fn async_main(cli: Cli) -> Result<()> {
                 anyhow::bail!("'crossseed' Cargo feature is not compiled in this binary");
             }
         }
+        Commands::Drain { wait, timeout_secs } => {
+            let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            let started = std::time::Instant::now();
+            let timeout = Duration::from_secs(timeout_secs.max(1));
+            loop {
+                match local_status::request(
+                    &cfg,
+                    local_status::LocalRequest::Drain { stop_intake: true },
+                )
+                .await?
+                {
+                    None => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "daemon_running": false,
+                                "idle": true,
+                                "ready_for_cutover": true,
+                                "elapsed_ms": started.elapsed().as_millis() as u64,
+                            }))?
+                        );
+                        return Ok(());
+                    }
+                    Some(mut report) => {
+                        let ready = report["ready_for_cutover"].as_bool().unwrap_or(false);
+                        if let Some(obj) = report.as_object_mut() {
+                            obj.insert(
+                                "elapsed_ms".into(),
+                                serde_json::json!(started.elapsed().as_millis() as u64),
+                            );
+                        }
+                        if ready || !wait {
+                            println!("{}", serde_json::to_string_pretty(&report)?);
+                            if !ready {
+                                anyhow::bail!(
+                                    "runtime has in-flight work; re-run with `--wait` or wait for active work to drain"
+                                );
+                            }
+                            return Ok(());
+                        }
+                        if started.elapsed() >= timeout {
+                            println!("{}", serde_json::to_string_pretty(&report)?);
+                            anyhow::bail!(
+                                "runtime did not become idle within {}s drain timeout",
+                                timeout.as_secs()
+                            );
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
+            }
+        }
         Commands::Db { action } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
-            let db_path = cfg.resolved_db_path();
+            let main_db_path = cfg.resolved_db_path();
+            let resolve_target_db = |telemetry: bool| -> PathBuf {
+                if telemetry {
+                    if main_db_path
+                        .file_name()
+                        .is_some_and(|n| n == "telemetry.db")
+                    {
+                        main_db_path.clone()
+                    } else {
+                        monarr_db::TelemetryDb::sibling_path(&main_db_path)
+                    }
+                } else {
+                    main_db_path.clone()
+                }
+            };
             match action {
                 DbCommands::Check {
                     full,
                     allow_corrupt_readonly,
+                    telemetry,
                 } => {
-                    let db = if allow_corrupt_readonly {
-                        monarr_db::Database::open_readonly_for_recovery(&db_path)?
+                    if !allow_corrupt_readonly {
+                        if let Some(res) = local_status::request(
+                            &cfg,
+                            local_status::LocalRequest::DbCheck { full, telemetry },
+                        )
+                        .await?
+                        {
+                            let ok = res["ok"].as_bool().unwrap_or(false);
+                            println!("{}", serde_json::to_string_pretty(&res)?);
+                            if !ok {
+                                anyhow::bail!("SQLite check reported issues");
+                            }
+                            return Ok(());
+                        }
+                    }
+                    let target_path = resolve_target_db(telemetry);
+                    let rows = if telemetry {
+                        let tdb = monarr_db::TelemetryDb::open_for_maintenance(
+                            &target_path,
+                            true,
+                            allow_corrupt_readonly,
+                        )?;
+                        if full {
+                            tdb.integrity_check().await?
+                        } else {
+                            tdb.quick_check().await?
+                        }
                     } else {
-                        monarr_db::Database::open(&db_path)?
-                    };
-                    let rows = if full {
-                        db.integrity_check().await?
-                    } else {
-                        db.quick_check().await?
+                        let db = if allow_corrupt_readonly {
+                            monarr_db::Database::open_readonly_for_recovery(&target_path)?
+                        } else {
+                            monarr_db::Database::open_without_migrations(&target_path)?
+                        };
+                        if full {
+                            db.integrity_check().await?
+                        } else {
+                            db.quick_check().await?
+                        }
                     };
                     let ok = rows.len() == 1 && rows[0].eq_ignore_ascii_case("ok");
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
-                            "db_path": db_path,
+                            "db_path": target_path,
+                            "database": if telemetry { "telemetry" } else { "main" },
                             "mode": if full { "integrity_check" } else { "quick_check" },
                             "read_only_recovery": allow_corrupt_readonly,
                             "ok": ok,
@@ -2446,30 +2637,91 @@ async fn async_main(cli: Cli) -> Result<()> {
                         anyhow::bail!("SQLite check reported issues");
                     }
                 }
-                DbCommands::Checkpoint => {
-                    let db = monarr_db::Database::open(&db_path)?;
-                    let (busy, log, checkpointed) = db.checkpoint_truncate().await?;
+                DbCommands::Checkpoint { telemetry } => {
+                    if let Some(res) = local_status::request(
+                        &cfg,
+                        local_status::LocalRequest::DbCheckpoint { telemetry },
+                    )
+                    .await?
+                    {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                        return Ok(());
+                    }
+                    let target_path = resolve_target_db(telemetry);
+                    let (busy, log, checkpointed) = if telemetry {
+                        let tdb = monarr_db::TelemetryDb::open_for_maintenance(
+                            &target_path,
+                            false,
+                            false,
+                        )?;
+                        tdb.checkpoint_truncate().await?
+                    } else {
+                        let db = monarr_db::Database::open_without_migrations(&target_path)?;
+                        db.checkpoint_truncate().await?
+                    };
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
-                            "db_path": db_path,
+                            "db_path": target_path,
+                            "database": if telemetry { "telemetry" } else { "main" },
                             "busy": busy,
                             "log_frames": log,
                             "checkpointed_frames": checkpointed,
                         }))?
                     );
                 }
-                DbCommands::Backup { output } => {
-                    let db = monarr_db::Database::open(&db_path)?;
-                    db.backup_into(&output).await?;
+                DbCommands::Backup { output, telemetry } => {
+                    let abs_output = std::path::absolute(&output)?;
+                    if let Some(res) = local_status::request(
+                        &cfg,
+                        local_status::LocalRequest::DbBackup {
+                            output: abs_output.clone(),
+                            telemetry,
+                        },
+                    )
+                    .await?
+                    {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                        return Ok(());
+                    }
+                    let target_path = resolve_target_db(telemetry);
+                    if telemetry {
+                        let tdb = monarr_db::TelemetryDb::open_for_maintenance(
+                            &target_path,
+                            false,
+                            false,
+                        )?;
+                        tdb.backup_into(&abs_output).await?;
+                    } else {
+                        let db = monarr_db::Database::open_without_migrations(&target_path)?;
+                        db.backup_into(&abs_output).await?;
+                    }
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
-                            "db_path": db_path,
-                            "backup_path": output,
+                            "db_path": target_path,
+                            "database": if telemetry { "telemetry" } else { "main" },
+                            "backup_path": abs_output,
                             "ok": true,
                         }))?
                     );
+                }
+                DbCommands::Migrate => {
+                    let db = monarr_db::Database::open(&main_db_path)?;
+                    let rows = db.quick_check().await?;
+                    let ok = rows.len() == 1 && rows[0].eq_ignore_ascii_case("ok");
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "db_path": main_db_path,
+                            "schema_version": monarr_db::LATEST_SCHEMA_VERSION,
+                            "application_id": format!("0x{:08X}", monarr_db::MONARR_DB_APPLICATION_ID),
+                            "ok": ok,
+                        }))?
+                    );
+                    if !ok {
+                        anyhow::bail!("post-migration SQLite quick_check reported issues");
+                    }
                 }
                 DbCommands::Recover {
                     output,
@@ -2478,8 +2730,8 @@ async fn async_main(cli: Cli) -> Result<()> {
                 } => {
                     let dest = output
                         .or(output_flag)
-                        .unwrap_or_else(|| default_recovered_db_path(&db_path));
-                    let report = recover_sqlite_database(&db_path, &dest, force).await?;
+                        .unwrap_or_else(|| default_recovered_db_path(&main_db_path));
+                    let report = recover_sqlite_database(&main_db_path, &dest, force).await?;
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 }
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -4547,10 +4799,12 @@ mod tests {
                     DbCommands::Check {
                         full,
                         allow_corrupt_readonly,
+                        telemetry,
                     },
             } => {
                 assert!(full);
                 assert!(allow_corrupt_readonly);
+                assert!(!telemetry);
             }
             _ => panic!("expected DbCommands::Check"),
         }
@@ -6013,6 +6267,150 @@ mod tests {
             .unwrap();
         assert_eq!(opened.expose_secret(), raw_btn_key);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_parses_protocol_version_drain_and_db_migrate_and_telemetry_flags() {
+        let pv = Cli::try_parse_from([
+            "monarr",
+            "make-torrent",
+            "/tmp/media",
+            "--protocol-version",
+            "v2",
+        ])
+        .expect("make-torrent --protocol-version v2");
+        assert!(matches!(
+            pv.command,
+            Commands::MakeTorrent {
+                protocol_version: Some(ref v),
+                ..
+            } if v == "v2"
+        ));
+
+        let drain = Cli::try_parse_from(["monarr", "drain", "--wait", "--timeout-secs", "45"])
+            .expect("drain --wait");
+        assert!(matches!(
+            drain.command,
+            Commands::Drain {
+                wait: true,
+                timeout_secs: 45
+            }
+        ));
+
+        let mig = Cli::try_parse_from(["monarr", "db", "migrate"]).expect("db migrate");
+        assert!(matches!(
+            mig.command,
+            Commands::Db {
+                action: DbCommands::Migrate
+            }
+        ));
+
+        let bak_tel =
+            Cli::try_parse_from(["monarr", "db", "backup", "/tmp/tel.bak", "--telemetry"])
+                .expect("db backup --telemetry");
+        assert!(matches!(
+            bak_tel.command,
+            Commands::Db {
+                action: DbCommands::Backup {
+                    telemetry: true,
+                    ..
+                }
+            }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_cli_socket_proxies_db_backup_check_secrets_drain_and_ffprobe_fallback_status() {
+        let dir =
+            std::env::temp_dir().join(format!("monarr-live-clisock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = super::MonarrConfig::default();
+        cfg.general.data_dir = dir.clone();
+        cfg.general.db_path = Some(dir.join("monarr.db"));
+        cfg.modules.web = false;
+        cfg.media.ffprobe_bin = "/nonexistent/monarr-missing-ffprobe".into();
+
+        let rt = std::sync::Arc::new(super::MonarrRuntime::build(cfg.clone()).await.unwrap());
+        super::local_status::start(&rt).await.unwrap();
+
+        // Status & Check proxy over `.cli.sock` while EXCLUSIVE locks are held and report degraded ffprobe fallback.
+        let check_res =
+            super::local_status::request(&cfg, super::local_status::LocalRequest::Check)
+                .await
+                .unwrap()
+                .expect("proxied check");
+        assert_eq!(check_res["proxied_via_cli_socket"], true);
+        assert_eq!(check_res["db_healthy"], true);
+        #[cfg(feature = "media-library")]
+        {
+            assert_eq!(check_res["media_probe"]["available"], false);
+            assert_eq!(check_res["media_probe"]["degraded"], true);
+            assert_eq!(check_res["media_probe"]["mode"], "header-only fallback");
+        }
+
+        // Live hot backups of both `monarr.db` and `telemetry.db` succeed over `.cli.sock` without SQLITE_BUSY.
+        let main_bak = dir.join("hot-main.db");
+        let bak_res = super::local_status::request(
+            &cfg,
+            super::local_status::LocalRequest::DbBackup {
+                output: main_bak.clone(),
+                telemetry: false,
+            },
+        )
+        .await
+        .unwrap()
+        .expect("proxied main db backup");
+        assert_eq!(bak_res["ok"], true);
+        assert!(main_bak.is_file());
+
+        let tel_bak = dir.join("hot-telemetry.db");
+        let tel_bak_res = super::local_status::request(
+            &cfg,
+            super::local_status::LocalRequest::DbBackup {
+                output: tel_bak.clone(),
+                telemetry: true,
+            },
+        )
+        .await
+        .unwrap()
+        .expect("proxied telemetry db backup");
+        assert_eq!(tel_bak_res["ok"], true);
+        assert!(tel_bak.is_file());
+
+        // Live secrets set/list/delete succeed over `.cli.sock`.
+        let set_res = super::local_status::request(
+            &cfg,
+            super::local_status::LocalRequest::SecretsSet {
+                key: "btn.api_key".into(),
+                payload: serde_json::json!({ "value": "live-sock-secret-1234", "label": "BTN" }),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("proxied secrets set");
+        assert_eq!(set_res["key"], "btn.api_key");
+
+        let list_res =
+            super::local_status::request(&cfg, super::local_status::LocalRequest::SecretsList)
+                .await
+                .unwrap()
+                .expect("proxied secrets list");
+        assert!(list_res.to_string().contains("btn.api_key"));
+
+        // Live drain check stops intake and reports ready_for_cutover.
+        let drain_res = super::local_status::request(
+            &cfg,
+            super::local_status::LocalRequest::Drain { stop_intake: true },
+        )
+        .await
+        .unwrap()
+        .expect("proxied drain");
+        assert_eq!(drain_res["daemon_running"], true);
+        assert_eq!(drain_res["ready_for_cutover"], true);
+
+        let _ = rt.shutdown(std::time::Duration::from_secs(3)).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

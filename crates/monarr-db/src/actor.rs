@@ -145,6 +145,7 @@ pub(crate) struct ManagedConn {
     pub(crate) conn: Connection,
     pub(crate) is_file_backed: bool,
     pub(crate) read_only: bool,
+    pub(crate) skip_drop_optimize: bool,
     pub(crate) last_hold_ms: u128,
     pub(crate) last_caller: Option<&'static std::panic::Location<'static>>,
     pub(crate) cached_inode_stats: Option<CachedInodeStats>,
@@ -152,7 +153,7 @@ pub(crate) struct ManagedConn {
 
 impl Drop for ManagedConn {
     fn drop(&mut self) {
-        if self.is_file_backed && !self.read_only {
+        if self.is_file_backed && !self.read_only && !self.skip_drop_optimize {
             let _ = self
                 .conn
                 .execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);");
