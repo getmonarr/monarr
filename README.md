@@ -70,7 +70,7 @@ docker compose up -d --build
 
 ### Path B: Build Unified `monarr` from Source (`cargo`)
 
-Requires **Rust 1.99+** and, if rebuilding the WASM UI via [`scripts/build_ui_wasm.sh`](./scripts/build_ui_wasm.sh), `wasm32-unknown-unknown`, `wasm-bindgen-cli`, and `binaryen` (`wasm-opt`).
+Requires **Rust 1.99+** (pinned via [`rust-toolchain.toml`](./rust-toolchain.toml)) and, if rebuilding the WASM UI via [`scripts/build_ui_wasm.sh`](./scripts/build_ui_wasm.sh), `wasm32-unknown-unknown`, `wasm-bindgen-cli` (`0.2.130`), **Binaryen** (`wasm-opt` + `wasm-split`), and `node` (build-time syntax & WebAssembly module preflight only).
 
 ```bash
 # 1. Generate a documented, safe-by-default monarr.toml
@@ -209,6 +209,7 @@ Monarr separates compile-time Cargo features (`compiled`) from runtime activatio
 | [`CHANGELOG.md`](./CHANGELOG.md) | Release history for `monarr` |
 | [`CONTRIBUTING.md`](./CONTRIBUTING.md) | Toolchain setup, verification gates, privacy hygiene, and contribution guide |
 | [`SECURITY.md`](./SECURITY.md) | Supported versions, private vulnerability reporting, and security boundaries |
+| [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md) | Provenance and licenses for embedded cartography/topology assets and optional container packages |
 | [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md) | Contributor Covenant v2.1 community standards |
 | [getmonarr/monarr-bt](https://github.com/getmonarr/monarr-bt) | Standalone Rust BitTorrent engine (`monarr-bt`, moved to its own repository) |
 

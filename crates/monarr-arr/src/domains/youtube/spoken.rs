@@ -574,7 +574,8 @@ async fn verify(
         _ => return Err(uncertain()),
     };
     let temp = PartialRemux(dir.join(format!(".speech-{}.part", Uuid::new_v4())));
-    let status = decoder(ffmpeg)
+    let mut remux_cmd = decoder(ffmpeg);
+    remux_cmd
         .args(["-n", "-i"])
         .arg(path)
         .args([
@@ -588,8 +589,10 @@ async fn verify(
             format,
         ])
         .arg(&temp.0)
-        .status()
-        .await?;
+        .kill_on_drop(true);
+    let status = tokio::time::timeout(Duration::from_secs(120), remux_cmd.status())
+        .await
+        .map_err(|_| uncertain())??;
     if !status.success() {
         return Err(uncertain());
     }

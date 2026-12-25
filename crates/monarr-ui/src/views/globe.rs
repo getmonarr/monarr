@@ -8,7 +8,7 @@ fn globe_backend_btn(key: String, lbl: String) -> AnyView {
     let kc = key.clone();
     view! {
         <button class="globe-seg-btn" type="button" role="tab" aria-selected="false" data-gbackend=key>
-            <span class="globe-dot"></span><span>{lbl}</span><span class="globe-seg-count" data-gcount=kc>"0"</span>
+            <span class="globe-dot"></span><span class="sensitive-text">{lbl}</span><span class="globe-seg-count" data-gcount=kc>"0"</span>
         </button>
     }
     .into_any()
@@ -127,7 +127,7 @@ pub fn globe_view() -> AnyView {
                                 </div>
                                 <div class="globe-actions">
                                     <button id="globe-proj-btn" class="globe-act-btn" type="button" data-gaction="toggleProjection" title="Switch 3D Globe / 2D Equal Earth Map (M)">"2D Map"</button>
-                                    <button id="globe-table-btn" class="globe-act-btn" type="button" data-gaction="toggleTable" title="Toggle Synchronized Peer List">"Peers"</button>
+                                    <button id="globe-table-btn" aria-controls="globe-table-drawer" aria-expanded="false" class="globe-act-btn" type="button" data-gaction="toggleTable" title="Toggle Synchronized Peer List">"Peers"</button>
                                     <button id="globe-settings-btn" aria-controls="globe-settings-popover" aria-expanded="false" class="globe-act-btn primary" type="button" data-gaction="toggleSettings" title="City Atlas, Location & Map Layers">
                                         <span>"Setup"</span>
                                         <span id="globe-setup-dot" class="globe-setup-dot hidden"></span>
@@ -202,9 +202,9 @@ pub fn globe_view() -> AnyView {
                             </div>
                             <details><summary>"Popular cities"</summary><div id="globe-home-presets" class="flex wrap g-4"></div></details>
                             <div class="globe-coordinates">
-                                <label>"Pin name"<input id="globe-home-label" maxlength="64" type="text" /></label>
-                                <label>"Latitude"<input id="globe-home-lat" type="number" step="0.01" min="-90" max="90" /></label>
-                                <label>"Longitude"<input id="globe-home-lon" type="number" step="0.01" min="-180" max="180" /></label>
+                                <label>"Pin name"<input id="globe-home-label" class="sensitive-text" maxlength="64" type="text" /></label>
+                                <label>"Latitude"<input id="globe-home-lat" class="sensitive-text" type="number" step="0.01" min="-90" max="90" /></label>
+                                <label>"Longitude"<input id="globe-home-lon" class="sensitive-text" type="number" step="0.01" min="-180" max="180" /></label>
                             </div>
                             <div id="globe-home-feedback" class="field-hint" role="status">"Choose a location, then save to move your home pin."</div>
                             <button class="btn primary" type="button" data-gaction="saveHome">"Save location"</button>

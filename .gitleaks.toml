@@ -34,13 +34,20 @@ description = "NAS container-private path"
 regex = '''[.]container-private/'''
 
 [[allowlists]]
-description = "Exclude gitignored local build, cache, and vault directories from --no-git scans"
+description = "Exclude gitignored local build, cache, soak, and vault directories from --no-git scans"
 paths = [
   '''(?:^|/)target(?:-[A-Za-z0-9._-]+)?/''',
   '''(?:^|/)__pycache__/''',
   '''\.pyc$''',
   '''^\.turbocalm_vault/''',
   '''^\.claude/''',
+  '''^soak-run/''',
+  '''^docs/private-trackers/''',
+  '''^docs/plans/''',
+  '''^monarr-data/''',
+  '''^deploy/website/(?:dist|\.cloudflare)/''',
+  '''^usenet-work/''',
+  '''^tests/browser/node_modules/''',
 ]
 
 [[rules]]

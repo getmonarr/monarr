@@ -1238,7 +1238,7 @@ impl Default for WebConfig {
             auth_bypass_local_lan: false,
             allow_unauthenticated_non_loopback: false,
             enable_ui: true,
-            enable_mcp_http: true,
+            enable_mcp_http: false,
             enable_sonarr_compat: false,
             sonarr_compat_api_key: None,
             enable_radarr_compat: false,
@@ -3105,6 +3105,29 @@ impl Default for PolicySyncModuleConfig {
             sync_interval_secs: 21600,
         }
     }
+}
+
+/// Validate a strict `<owner>/<repo>` GitHub repository slug (rejecting bare owners,
+/// multi-slash paths, `.`/`..` traversal segments, and unexpected characters).
+pub fn is_valid_github_repo_slug(repo: &str) -> bool {
+    let mut parts = repo.split('/');
+    let Some(owner) = parts.next() else {
+        return false;
+    };
+    let Some(name) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    let valid_part = |p: &str| {
+        !p.is_empty()
+            && p != "."
+            && p != ".."
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    valid_part(owner) && valid_part(name)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6193,5 +6216,82 @@ movie_root = "/mnt/fast/movies"
         assert!(!redacted.contains("IX_KEY"));
         assert!(redacted.contains("socks5h://[REDACTED]@proxy.internal:1080"));
         assert!(redacted.contains("REDACTED_KEY"));
+    }
+
+    #[test]
+    fn example_toml_parses_with_valid_repo_slug_and_defaults_parity() {
+        let raw = include_str!("../../../monarr.example.toml");
+        let parsed: MonarrConfig =
+            toml::from_str(raw).expect("monarr.example.toml must parse cleanly");
+        let defaults = MonarrConfig::default();
+
+        assert!(
+            is_valid_github_repo_slug(&parsed.arr.policy_sync.source_repo),
+            "monarr.example.toml source_repo '{}' must be a valid <owner>/<repo> slug",
+            parsed.arr.policy_sync.source_repo
+        );
+        assert!(!is_valid_github_repo_slug("TRaSH-Guides"));
+        assert_eq!(
+            parsed.arr.policy_sync.source_repo,
+            defaults.arr.policy_sync.source_repo
+        );
+        assert!(!defaults.web.enable_mcp_http);
+        assert_eq!(parsed.web.enable_mcp_http, defaults.web.enable_mcp_http);
+        assert_eq!(parsed.web.bind_addr, defaults.web.bind_addr);
+        assert_eq!(
+            parsed.web.auth_bypass_local_lan,
+            defaults.web.auth_bypass_local_lan
+        );
+        assert_eq!(parsed.mcp.enable_stdio, defaults.mcp.enable_stdio);
+        assert_eq!(parsed.mcp.enable_http, defaults.mcp.enable_http);
+        assert_eq!(parsed.mcp.read_only, defaults.mcp.read_only);
+        assert_eq!(
+            parsed.mcp.require_explicit_confirm_for_destructive,
+            defaults.mcp.require_explicit_confirm_for_destructive
+        );
+        assert_eq!(
+            parsed.mcp.fence_untrusted_data,
+            defaults.mcp.fence_untrusted_data
+        );
+
+        for &id in ModuleId::ALL {
+            assert_eq!(
+                parsed.modules.is_enabled(id),
+                defaults.modules.is_enabled(id),
+                "monarr.example.toml [modules] mismatch for {:?}",
+                id
+            );
+        }
+
+        let toml_val: toml::Value = toml::from_str(raw).expect("valid TOML value");
+        let modules_tbl = toml_val
+            .get("modules")
+            .and_then(toml::Value::as_table)
+            .expect("[modules] table must exist in monarr.example.toml");
+        for required_key in ["music_catalog", "book_catalog", "illustrated_catalog"] {
+            assert_eq!(
+                modules_tbl.get(required_key).and_then(toml::Value::as_bool),
+                Some(false),
+                "monarr.example.toml [modules] must declare {required_key} = false"
+            );
+        }
+        for forbidden_legacy in ["media_music", "media_books", "media_illustrated"] {
+            assert!(
+                !modules_tbl.contains_key(forbidden_legacy),
+                "monarr.example.toml must not use legacy module key {forbidden_legacy}"
+            );
+        }
+        for documented_block in [
+            "# [racer]",
+            "# [email]",
+            "# [indexers_proxy]",
+            "# [arr.postprocess]",
+            "# [arr.subtitles]",
+        ] {
+            assert!(
+                raw.contains(documented_block),
+                "monarr.example.toml must include commented block {documented_block}"
+            );
+        }
     }
 }

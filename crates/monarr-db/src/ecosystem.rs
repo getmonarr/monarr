@@ -10,7 +10,16 @@ use monarr_core::{
     WatchTelemetryEvent,
 };
 use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultRotationReport {
+    pub rotated_secrets: usize,
+    pub rotated_livetv_streams: usize,
+    pub rotated_kv_blobs: usize,
+    pub migrated_artwork_hmac: bool,
+}
 
 // Playback telemetry can carry a remote service's opaque file ID. Reject
 // known inaccessible local rows without dropping independent remote history.
@@ -1606,6 +1615,323 @@ impl Database {
                 .execute("DELETE FROM secrets_vault WHERE key = ?1", params![k])
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             Ok(affected > 0)
+        })
+        .await
+    }
+
+    pub async fn count_enabled_admin_users(&self) -> Result<u64> {
+        self.with_conn(|conn| {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM users WHERE enabled != 0 AND lower(trim(role)) = 'admin'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(u64::try_from(n).unwrap_or(0))
+        })
+        .await
+    }
+
+    pub async fn has_enabled_admin_user(&self) -> Result<bool> {
+        Ok(self.count_enabled_admin_users().await? > 0)
+    }
+
+    /// Ensure `artwork.hmac_secret` is stored sealed in `secrets_vault`, transparently migrating
+    /// any legacy plaintext `kv_settings` row and deleting the plaintext `kv_settings` entry.
+    pub async fn ensure_vault_sealed_artwork_hmac_secret(
+        &self,
+        vault: &monarr_core::SecretVault,
+    ) -> Result<monarr_core::SecretString> {
+        const SLOT: &str = "artwork.hmac_secret";
+        let vault = vault.clone();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+            let existing_blob: Option<(Vec<u8>, Vec<u8>)> = tx
+                .query_row(
+                    "SELECT ciphertext, nonce FROM secrets_vault WHERE key = ?1",
+                    params![SLOT],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+            if let Some((ct, nonce)) = existing_blob {
+                let opened = vault.open(SLOT, &ct, &nonce)?;
+                tx.execute("DELETE FROM kv_settings WHERE key = ?1", params![SLOT])
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                return Ok(opened);
+            }
+
+            let legacy_kv: Option<String> = tx
+                .query_row(
+                    "SELECT value_json FROM kv_settings WHERE key = ?1",
+                    params![SLOT],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+            let secret_val = monarr_core::Zeroizing::new(
+                legacy_kv
+                    .and_then(|raw| {
+                        serde_json::from_str::<String>(&raw)
+                            .ok()
+                            .or_else(|| {
+                                let trimmed = raw.trim();
+                                (!trimmed.is_empty()).then(|| trimmed.to_string())
+                            })
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(Ok)
+                    .unwrap_or_else(|| {
+                        monarr_core::SecretVault::generate_random().map(|(_, hex)| hex.to_string())
+                    })?,
+            );
+
+            let (ct, nonce) = vault.seal(SLOT, &secret_val)?;
+            let verified = vault.open(SLOT, &ct, &nonce)?;
+            let now = Utc::now().to_rfc3339();
+            tx.execute(
+                "INSERT INTO secrets_vault (key, ciphertext, nonce, label, hint, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(key) DO UPDATE SET
+                    ciphertext = excluded.ciphertext,
+                    nonce = excluded.nonce,
+                    label = excluded.label,
+                    hint = excluded.hint,
+                    updated_at = excluded.updated_at",
+                params![
+                    SLOT,
+                    ct,
+                    nonce.as_slice(),
+                    "Artwork Proxy HMAC Secret",
+                    "••••",
+                    now
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            tx.execute("DELETE FROM kv_settings WHERE key = ?1", params![SLOT])
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(verified)
+        })
+        .await
+    }
+
+    /// Re-seal every Vault-encrypted record in `monarr.db` (`secrets_vault`, sealed `livetv_streams`
+    /// URLs, and Vault-sealed `kv_settings` tuples, migrating any legacy plaintext
+    /// `artwork.hmac_secret`) atomically inside a single `EXCLUSIVE` SQLite transaction with
+    /// round-trip AAD decryption verification under `new_vault`.
+    pub async fn rotate_all_vault_records(
+        &self,
+        old_vault: &monarr_core::SecretVault,
+        new_vault: &monarr_core::SecretVault,
+    ) -> Result<VaultRotationReport> {
+        let old_vault = old_vault.clone();
+        let new_vault = new_vault.clone();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)
+                .map_err(|e| MonarrError::Database(format!("begin exclusive rotation tx failed: {e}")))?;
+
+            let now = Utc::now().to_rfc3339();
+            let mut migrated_artwork_hmac = false;
+
+            // 1. If legacy plaintext artwork.hmac_secret exists in kv_settings without a secrets_vault row,
+            //    migrate it into secrets_vault under new_vault and delete the plaintext kv_settings row.
+            let has_artwork_vault: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM secrets_vault WHERE key = 'artwork.hmac_secret'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let legacy_artwork_kv: Option<String> = tx
+                .query_row(
+                    "SELECT value_json FROM kv_settings WHERE key = 'artwork.hmac_secret'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+            // 2. Decrypt, re-seal, and AAD-verify all existing secrets_vault rows.
+            let existing_rows: Vec<(String, Vec<u8>, Vec<u8>)> = {
+                let mut stmt = tx
+                    .prepare("SELECT key, ciphertext, nonce FROM secrets_vault ORDER BY key ASC")
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+                out
+            };
+
+            let mut rotated_secrets = 0usize;
+            for (key, old_ct, old_nonce) in existing_rows {
+                let plain = old_vault.open(&key, &old_ct, &old_nonce)?;
+                let (new_ct, new_nonce) = new_vault.seal(&key, plain.expose_secret())?;
+                let verified = new_vault.open(&key, &new_ct, &new_nonce)?;
+                if verified != plain {
+                    return Err(MonarrError::Internal(format!(
+                        "AAD round-trip verification mismatch for secret '{key}'"
+                    )));
+                }
+                tx.execute(
+                    "UPDATE secrets_vault SET ciphertext = ?1, nonce = ?2, updated_at = ?3 WHERE key = ?4",
+                    params![new_ct, new_nonce.as_slice(), &now, &key],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                rotated_secrets += 1;
+            }
+
+            if has_artwork_vault.is_none() {
+                if let Some(raw_kv) = legacy_artwork_kv {
+                    let parsed = monarr_core::Zeroizing::new(
+                        serde_json::from_str::<String>(&raw_kv)
+                            .unwrap_or_else(|_| raw_kv.trim().to_string()),
+                    );
+                    if !parsed.is_empty() {
+                        let (ct, nonce) = new_vault.seal("artwork.hmac_secret", &parsed)?;
+                        let verified = new_vault.open("artwork.hmac_secret", &ct, &nonce)?;
+                        if verified.expose_secret() != parsed.as_str() {
+                            return Err(MonarrError::Internal(
+                                "AAD round-trip verification mismatch for artwork.hmac_secret".into(),
+                            ));
+                        }
+                        tx.execute(
+                            "INSERT INTO secrets_vault (key, ciphertext, nonce, label, hint, updated_at)
+                             VALUES ('artwork.hmac_secret', ?1, ?2, 'Artwork Proxy HMAC Secret', '••••', ?3)",
+                            params![ct, nonce.as_slice(), &now],
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        rotated_secrets += 1;
+                        migrated_artwork_hmac = true;
+                    }
+                }
+            }
+            tx.execute(
+                "DELETE FROM kv_settings WHERE key = 'artwork.hmac_secret'",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+            // 3. Re-seal LiveTV stream URLs (`livetv_streams.url_ciphertext` / `url_nonce`) if present.
+            let has_livetv_streams: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'livetv_streams')",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|v| v != 0)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut rotated_livetv_streams = 0usize;
+            if has_livetv_streams {
+                let stream_rows: Vec<(String, Vec<u8>, Vec<u8>)> = {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT id, url_ciphertext, url_nonce FROM livetv_streams
+                             WHERE url_ciphertext IS NOT NULL AND url_nonce IS NOT NULL
+                             ORDER BY id ASC",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rows = stmt
+                        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let mut out = Vec::new();
+                    for r in rows {
+                        out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                    }
+                    out
+                };
+                for (stream_id, old_ct, old_nonce) in stream_rows {
+                    let plain = crate::livetv::decrypt_livetv_stream_url(
+                        &old_vault, &stream_id, &old_ct, &old_nonce,
+                    )?;
+                    let (new_ct, new_nonce, _hint) = crate::livetv::encrypt_livetv_stream_url(
+                        &new_vault,
+                        &stream_id,
+                        plain.expose_secret(),
+                    )?;
+                    let verified = crate::livetv::decrypt_livetv_stream_url(
+                        &new_vault, &stream_id, &new_ct, &new_nonce,
+                    )?;
+                    if verified != plain {
+                        return Err(MonarrError::Internal(format!(
+                            "AAD round-trip verification mismatch for livetv stream '{stream_id}'"
+                        )));
+                    }
+                    tx.execute(
+                        "UPDATE livetv_streams SET url_ciphertext = ?1, url_nonce = ?2 WHERE id = ?3",
+                        params![new_ct, new_nonce, &stream_id],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    rotated_livetv_streams += 1;
+                }
+            }
+
+            // 4. Re-seal any Vault-sealed `(ciphertext, nonce)` JSON tuples stored in `kv_settings`
+            //    (such as `indexer.resources.v1`, `indexer.delivery.v1.*`, and `pending_releases`).
+            let kv_rows: Vec<(String, String)> = {
+                let mut stmt = tx
+                    .prepare("SELECT key, value_json FROM kv_settings WHERE value_json LIKE '[[%' ORDER BY key ASC")
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+                out
+            };
+            let mut rotated_kv_blobs = 0usize;
+            for (kv_key, raw_json) in kv_rows {
+                if let Ok((old_ct, old_nonce)) =
+                    serde_json::from_str::<(Vec<u8>, Vec<u8>)>(&raw_json)
+                {
+                    if old_nonce.len() == 12 {
+                        let plain = old_vault.open(&kv_key, &old_ct, &old_nonce)?;
+                        let encrypted = new_vault.seal(&kv_key, plain.expose_secret())?;
+                        let verified = new_vault.open(&kv_key, &encrypted.0, &encrypted.1)?;
+                        if verified != plain {
+                            return Err(MonarrError::Internal(format!(
+                                "AAD round-trip verification mismatch for kv_settings '{kv_key}'"
+                            )));
+                        }
+                        let encoded = serde_json::to_string(&encrypted)
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        tx.execute(
+                            "UPDATE kv_settings SET value_json = ?1, updated_at = ?2 WHERE key = ?3",
+                            params![encoded, &now, &kv_key],
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        rotated_kv_blobs += 1;
+                    }
+                }
+            }
+
+            tx.commit()
+                .map_err(|e| MonarrError::Database(format!("commit rotation tx failed: {e}")))?;
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+
+            Ok(VaultRotationReport {
+                rotated_secrets,
+                rotated_livetv_streams,
+                rotated_kv_blobs,
+                migrated_artwork_hmac,
+            })
         })
         .await
     }

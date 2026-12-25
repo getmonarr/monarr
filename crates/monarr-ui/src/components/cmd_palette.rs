@@ -69,39 +69,62 @@ enum CmdAction {
     SetUiScale(&'static str),
 }
 
-fn pause_all_confirm_req(
+fn transfer_batch_confirm_req(
+    action: &'static str,
     hashes: Vec<String>,
     private_count: usize,
     dry_count: Option<usize>,
 ) -> DangerConfirmReq {
     let cnt = dry_count.unwrap_or(hashes.len());
-    let subtitle = if private_count > 0 {
-        crate::api::sbuf!(
-            cnt,
-            " active transfer(s) · ",
-            private_count,
-            " private tracker"
-        )
+    let is_resume = action == "resume";
+    let state_word = if is_resume {
+        " paused transfer(s)"
     } else {
-        crate::api::fmt_suf(&cnt, " active transfer(s)")
+        " active transfer(s)"
     };
-    DangerConfirmReq {
-        title: "Pause All Transfers?".to_string(),
-        subtitle,
-        blast_summary: "Pausing active transfers stops uploads and downloads across all client backends. Pausing private-tracker torrents early may violate Hit-and-Run or seeding obligations."
-            .to_string(),
-        confirm_label: "Pause All Transfers".to_string(),
-        ack_label: Some(
-            "I reviewed the transfer count and want to pause all active transfers.".to_string(),
-        ),
-        endpoint: "/api/v1/transfers/batch".to_string(),
-        method: "POST".to_string(),
-        payload: json!({
-            "hashes": hashes,
-            "action": { "action": "pause" },
-            "dry_run": false
-        }),
-        on_done_msg: crate::api::sbuf!("Paused ", cnt, " transfer(s)"),
+    let subtitle = if private_count > 0 {
+        crate::api::sbuf!(cnt, state_word, " · ", private_count, " private tracker")
+    } else {
+        crate::api::fmt_suf(&cnt, state_word)
+    };
+    if is_resume {
+        DangerConfirmReq {
+            title: "Resume All Transfers?".to_string(),
+            subtitle,
+            blast_summary: "Resuming paused transfers restarts network traffic and tracker announces across all client backends, including torrents that may have been paused intentionally."
+                .to_string(),
+            confirm_label: "Resume All Transfers".to_string(),
+            ack_label: Some(
+                "I reviewed the transfer count and want to resume all paused transfers.".to_string(),
+            ),
+            endpoint: "/api/v1/transfers/batch".to_string(),
+            method: "POST".to_string(),
+            payload: json!({
+                "hashes": hashes,
+                "action": { "action": "resume" },
+                "dry_run": false
+            }),
+            on_done_msg: crate::api::sbuf!("Resumed ", cnt, " transfer(s)"),
+        }
+    } else {
+        DangerConfirmReq {
+            title: "Pause All Transfers?".to_string(),
+            subtitle,
+            blast_summary: "Pausing active transfers stops uploads and downloads across all client backends. Pausing private-tracker torrents early may violate Hit-and-Run or seeding obligations."
+                .to_string(),
+            confirm_label: "Pause All Transfers".to_string(),
+            ack_label: Some(
+                "I reviewed the transfer count and want to pause all active transfers.".to_string(),
+            ),
+            endpoint: "/api/v1/transfers/batch".to_string(),
+            method: "POST".to_string(),
+            payload: json!({
+                "hashes": hashes,
+                "action": { "action": "pause" },
+                "dry_run": false
+            }),
+            on_done_msg: crate::api::sbuf!("Paused ", cnt, " transfer(s)"),
+        }
     }
 }
 
@@ -109,7 +132,7 @@ fn pause_all_confirm_req(
 fn spawn_control_all_transfers(
     app: AppState,
     action: &'static str,
-    ok_verb: &'static str,
+    _ok_verb: &'static str,
     err_verb: &'static str,
 ) {
     spawn_req_cb(
@@ -145,49 +168,30 @@ fn spawn_control_all_transfers(
                 app.toast("info", crate::api::fmt_pre("No transfers to ", &(action)));
                 return;
             }
-            if action == "pause" {
-                let dry_hashes = hashes.clone();
-                spawn_req_cb(
-                    app,
-                    "POST",
-                    "/api/v1/transfers/batch".to_string(),
-                    Some(json!({
-                        "hashes": dry_hashes,
-                        "action": { "action": "pause" },
-                        "dry_run": true
-                    })),
-                    None,
-                    err_verb,
-                    Box::new(move |dry| {
-                        let dry_cnt = dry
-                            .get("affected_count")
-                            .or_else(|| dry.get("count"))
-                            .and_then(Value::as_u64)
-                            .map(|n| n as usize);
-                        app.danger_confirm.set(Some(pause_all_confirm_req(
-                            hashes,
-                            private_count,
-                            dry_cnt,
-                        )));
-                    }),
-                );
-                return;
-            }
-            let cnt = hashes.len();
+            let dry_hashes = hashes.clone();
             spawn_req_cb(
                 app,
                 "POST",
                 "/api/v1/transfers/batch".to_string(),
                 Some(json!({
-                    "hashes": hashes,
+                    "hashes": dry_hashes,
                     "action": { "action": action },
-                    "dry_run": false
+                    "dry_run": true
                 })),
                 None,
                 err_verb,
-                Box::new(move |_| {
-                    app.toast("ok", crate::api::sbuf!(ok_verb, " ", cnt, " transfer(s)"));
-                    app.trigger_refresh();
+                Box::new(move |dry| {
+                    let dry_cnt = dry
+                        .get("affected_count")
+                        .or_else(|| dry.get("count"))
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize);
+                    app.danger_confirm.set(Some(transfer_batch_confirm_req(
+                        action,
+                        hashes,
+                        private_count,
+                        dry_cnt,
+                    )));
                 }),
             );
         }),
@@ -916,5 +920,24 @@ mod tests {
         assert_eq!(ranked[0].title, "Manage · Vault");
         assert_eq!(ranked[1].title, "Manage · Secrets Vault");
         assert_eq!(ranked[2].title, "Item 0");
+    }
+
+    #[test]
+    fn transfer_batch_confirm_req_covers_pause_and_resume_with_dry_run_count() {
+        let hashes = vec!["abc".to_string(), "def".to_string()];
+        let resume = transfer_batch_confirm_req("resume", hashes.clone(), 1, Some(2));
+        assert_eq!(resume.title, "Resume All Transfers?");
+        assert_eq!(resume.subtitle, "2 paused transfer(s) · 1 private tracker");
+        assert!(resume.ack_label.is_some());
+        assert_eq!(resume.endpoint, "/api/v1/transfers/batch");
+        assert_eq!(resume.payload["action"]["action"], json!("resume"));
+        assert_eq!(resume.payload["dry_run"], json!(false));
+
+        let pause = transfer_batch_confirm_req("pause", hashes, 0, None);
+        assert_eq!(pause.title, "Pause All Transfers?");
+        assert_eq!(pause.subtitle, "2 active transfer(s)");
+        assert!(pause.ack_label.is_some());
+        assert_eq!(pause.payload["action"]["action"], json!("pause"));
+        assert_eq!(pause.payload["dry_run"], json!(false));
     }
 }

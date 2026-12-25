@@ -11,7 +11,7 @@ Monarr fails closed on authentication boundaries:
 
 1. **Docker / Compose (`Dockerfile`, `docker-compose.yml`):**
    - On first start without `MONARR_AUTH_TOKEN`, `docker-entrypoint.sh` generates a 256-bit CSPRNG hex token at `/config/bootstrap.token` (`0600`) and writes `/config/monarr.toml` (`0600`) plus `/config/vault.key` (`0600`).
-   - All pre-`gosu` entrypoint operations reject symlinks inside `/config` (`[ -L "$path" ]`), enforce `chown -h` and `set -C` (`noclobber`), and use unpredictable `mktemp -d /tmp/monarr-bootstrap.XXXXXX` directories when `/config` is mounted read-only.
+   - All pre-`setpriv` entrypoint operations reject symlinks inside `/config` (`[ -L "$path" ]`), enforce `chown -h` and `set -C` (`noclobber`), and use unpredictable `mktemp -d /tmp/monarr-bootstrap.XXXXXX` directories when `/config` is mounted read-only.
 2. **Bare-Metal / `systemd` (`deploy/monarr.service`):**
    - Generate `/etc/monarr/monarr.toml` and anchor `./monarr-data` to an absolute `/var/lib/monarr` `data_dir` so CLI maintenance commands (`db backup`, `drain`) locate `/var/lib/monarr/monarr.db.cli.sock` regardless of the operator's shell `cwd`:
      ```bash
@@ -103,7 +103,7 @@ sudo -u monarr monarr --config /etc/monarr/monarr.toml db snapshot \
 
 ## 4. Zero-Disruption Upgrade & Rollback Runbook
 
-Because companion `qbittorrent-nox` runs out-of-process (`docker-compose.yml` `--profile qbit` or `deploy/monarr-qbit@.service`), upgrading Monarr never drops active BitTorrent announces or peer connections. Follow this sequence to ensure zero interrupted playback streams, library cleanups, or schema migrations:
+Because companion `qbittorrent-nox` runs out-of-process (`docker-compose.yml` `--profile qbit` or `deploy/monarr-qbit@.service`), upgrading Monarr never drops active BitTorrent announces or peer connections. For automated remote container/NAS cutovers (fast 2-layer runtime builds, SHA-256 `docker save | zstd` staging, idle verification, airgapped read-only DB backup checks, and instant rollback), see [`scripts/release/README.md`](../scripts/release/README.md). Follow this sequence manually or via `scripts/release/*` to ensure zero interrupted playback streams, library cleanups, or schema migrations:
 
 ### Step 1 — Verify Idle / Drain State Before Stopping
 Wait for active HLS/LiveTV/Plex streams, `/api/v1/library/cleanup` file deletions, post-processing jobs, and feed downloads to finish:
@@ -153,7 +153,7 @@ docker tag ghcr.io/getmonarr/monarr:latest monarr:prev
 ## 5. Release Verification & Repository Governance
 
 ### Cryptographic Verification of Tagged Releases
-Every `v*` tag triggers `.github/workflows/release.yml`, publishing multi-arch archives, CycloneDX SBOMs, keyless Sigstore Cosign signatures, SLSA v1 build provenance attestations, and multi-arch (`linux/amd64`, `linux/arm64`) `ghcr.io/getmonarr/monarr` images:
+Every `v*` tag triggers `.github/workflows/release.yml`, publishing multi-arch archives, CycloneDX and SPDX SBOMs, keyless Sigstore Cosign signatures, SLSA v1 build provenance attestations, and multi-arch (`linux/amd64`, `linux/arm64`) `ghcr.io/getmonarr/monarr` images:
 
 ```bash
 sha256sum -c SHA256SUMS.txt
@@ -205,6 +205,7 @@ gh api --method POST repos/getmonarr/monarr/rulesets --input - <<'JSON'
           { "context": "Workspace, UI Host, Guardian & Chaos Tests" },
           { "context": "Supply-Chain Policy (cargo-deny across all lockfiles)" },
           { "context": "Embedded WASM UI Build & Bundle Budget Gate" },
+          { "context": "Headless Browser CSP & Viewport Smoke" },
           { "context": "Clean-Context Docker Buildx & Entrypoint Verification" }
         ]
       }

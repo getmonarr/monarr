@@ -1729,7 +1729,13 @@ pub(crate) async fn session_rbac_middleware(
                     .and_then(Value::as_u64)
                     .is_some_and(|n| n > 0)
                     || v.get("setup_required").and_then(Value::as_bool) == Some(false);
-                if !has_users {
+                if !has_users
+                    && crate::middleware::allows_zero_user_direct_loopback(
+                        eff_cfg,
+                        req.headers(),
+                        peer_ip,
+                    )
+                {
                     principal = Some(AuthPrincipal::admin_token());
                     if st.cfg.auth_token.as_ref().is_some_and(|t| !t.is_empty()) {
                         if let Ok(hv) = HeaderValue::from_str(&SESSION_AUTH_NONCE) {
@@ -1743,6 +1749,7 @@ pub(crate) async fn session_rbac_middleware(
                     }
                 } else if !(is_public
                     || is_self_authed
+                    || is_compat_key
                     || is_media_path
                     || is_livetv_watch_ticket
                     || (eff_cfg.enable_seerr_compat
@@ -3886,11 +3893,10 @@ fn redact_requests_feed_for_principal(val: &mut Value, principal: Option<&AuthPr
     match val {
         Value::Array(arr) => scrub_slice(arr),
         Value::Object(map) => {
-            if let Some(Value::Array(arr)) = map.get_mut("requests") {
-                scrub_slice(arr);
-            }
-            if let Some(Value::Array(arr)) = map.get_mut("items") {
-                scrub_slice(arr);
+            for key in ["requests", "items", "results"] {
+                if let Some(Value::Array(arr)) = map.get_mut(key) {
+                    scrub_slice(arr);
+                }
             }
         }
         _ => {}

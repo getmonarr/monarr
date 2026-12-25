@@ -312,16 +312,31 @@ pub async fn authenticate_xc_credentials(
 
 /// Normalize the advertised base URL (`http://host:port`), stripping IPv4-mapped IPv6
 /// brackets `[::ffff:192.168.1.5]:8787` -> `192.168.1.5:8787` for Plex/Emby HDHR compatibility.
+/// Untrusted `X-Forwarded-Proto` headers are ignored by default (`P2-05`).
 pub fn normalize_base_url(configured: Option<&str>, headers: &HeaderMap) -> String {
+    normalize_base_url_with_proxy(configured, headers, false)
+}
+
+/// Normalize the advertised base URL, honoring `X-Forwarded-Proto` strictly when the caller
+/// has verified a trusted reverse-proxy peer (`trust_forwarded_proto == true`).
+pub fn normalize_base_url_with_proxy(
+    configured: Option<&str>,
+    headers: &HeaderMap,
+    trust_forwarded_proto: bool,
+) -> String {
     if let Some(cfg_url) = configured.map(str::trim).filter(|s| !s.is_empty()) {
         return strip_ipv4_mapped_in_url(cfg_url.trim_end_matches('/'));
     }
-    let scheme = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| matches!(*s, "http" | "https"))
-        .unwrap_or("http");
+    let scheme = if trust_forwarded_proto {
+        headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| matches!(*s, "http" | "https"))
+            .unwrap_or("http")
+    } else {
+        "http"
+    };
     let raw_host = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
@@ -666,6 +681,19 @@ mod tests {
             HeaderValue::from_static("[::ffff:192.168.1.5]:8787"),
         );
         assert_eq!(normalize_base_url(None, &ok_h), "http://192.168.1.5:8787");
+
+        let mut spoofed = ok_h.clone();
+        spoofed.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert_eq!(
+            normalize_base_url(None, &spoofed),
+            "http://192.168.1.5:8787",
+            "untrusted X-Forwarded-Proto must not poison advertised scheme"
+        );
+        assert_eq!(
+            normalize_base_url_with_proxy(None, &spoofed, true),
+            "https://192.168.1.5:8787",
+            "verified trusted proxy may advertise https"
+        );
     }
 
     #[test]

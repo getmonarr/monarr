@@ -52,5 +52,7 @@ deny = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+required-git-spec = "rev"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+# Permit commit-SHA-pinned Tear model/property test harness strictly for isolated tools/tear.
+allow-git = ["https://github.com/anomalyco/tear"]

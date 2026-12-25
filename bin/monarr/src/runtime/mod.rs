@@ -49,8 +49,10 @@ use monarr_arr::ops::maintainerr::RetentionEngine;
 use monarr_arr::ops::notifiarr::{
     EmailDeliveryAdapter, EmailNotificationRequest, NotificationsEngine,
 };
+#[cfg(all(feature = "requests", feature = "media-library"))]
+use monarr_arr::ops::seerr::RequestCatalogProvisioner;
 #[cfg(feature = "requests")]
-use monarr_arr::ops::seerr::{auth::AuthService, RequestCatalogProvisioner, RequestsEngine};
+use monarr_arr::ops::seerr::{auth::AuthService, RequestsEngine};
 #[cfg(feature = "policy-sync")]
 use monarr_arr::policy::recyclarr::PolicySyncEngine;
 #[cfg(feature = "integrity")]

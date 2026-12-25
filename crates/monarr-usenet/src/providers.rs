@@ -802,6 +802,12 @@ pub(super) async fn download_and_decode_segment_with_quotas(
     let mut transport_err = None;
     let mut unauthorized = false;
     let mut any_quota_skipped = false;
+    let initial_now = now_override.unwrap_or_else(Utc::now);
+    let any_warm_eligible_server = servers.iter().any(|s| {
+        !s.history().auth_rejected
+            && !quotas.is_exhausted_without_pending(&s.cfg.name, initial_now)
+            && !s.is_in_transport_cooldown()
+    });
 
     for group in servers.chunk_by(|a, b| a.cfg.priority == b.cfg.priority) {
         let mut peers: Vec<_> = group.iter().map(Arc::as_ref).collect();
@@ -817,6 +823,9 @@ pub(super) async fn download_and_decode_segment_with_quotas(
                 }
                 if quotas.is_exhausted_without_pending(&peer.cfg.name, now) {
                     any_quota_skipped = true;
+                    return false;
+                }
+                if any_warm_eligible_server && peer.is_in_transport_cooldown() {
                     return false;
                 }
                 true
@@ -1126,5 +1135,116 @@ mod quota_tests {
         let cancel = CancellationToken::new();
         let _res = ledger.reserve("Primary-EU", &cancel).await.unwrap();
         assert!(ledger.load(&db).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn p1_15_transport_cooldown_skips_dead_primary_for_fast_failover() {
+        use tokio::io::AsyncWriteExt;
+
+        // Dead priority-0 server closes TCP connections immediately on accept; track hit count.
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        let dead_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dead_hits_task = Arc::clone(&dead_hits);
+        let dead_srv = tokio::spawn(async move {
+            while let Ok((sock, _)) = dead_listener.accept().await {
+                dead_hits_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(sock);
+            }
+        });
+
+        // Healthy priority-1 fill server serves valid yEnc bodies for 8 segments.
+        let payload = b"hello-fast-failover-segment";
+        let crc = crc32fast::hash(payload);
+        let mut yenc_body = format!(
+            "222 0 <seg@test>\r\n=ybegin line=128 size={} name=f.bin\r\n",
+            payload.len()
+        )
+        .into_bytes();
+        for &b in payload {
+            let shifted = b.wrapping_add(42);
+            if matches!(shifted, 0 | b'\n' | b'\r' | b'=' | b'.') {
+                yenc_body.push(b'=');
+                yenc_body.push(shifted.wrapping_add(64));
+            } else {
+                yenc_body.push(shifted);
+            }
+        }
+        yenc_body.extend_from_slice(
+            format!("\r\n=yend size={} crc32={crc:08x}\r\n.\r\n", payload.len()).as_bytes(),
+        );
+        let fill_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fill_port = fill_listener.local_addr().unwrap().port();
+        let fill_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = fill_listener.accept().await {
+                let body = yenc_body.clone();
+                tokio::spawn(async move {
+                    let _ = sock.write_all(b"200 Ready\r\n").await;
+                    let mut buf = [0u8; 512];
+                    while let Ok(n) = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.contains("BODY") {
+                            let _ = sock.write_all(&body).await;
+                        } else if req.contains("QUIT") {
+                            let _ = sock.write_all(b"205 Bye\r\n").await;
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let dead_pool = Arc::new(ServerPool::new(monarr_core::config::NntpServerConfig {
+            name: "dead-p0".into(),
+            host: "127.0.0.1".into(),
+            port: dead_port,
+            use_tls: false,
+            username: None,
+            password: None,
+            connections: 2,
+            priority: 0,
+        }));
+        let fill_pool = Arc::new(ServerPool::new(monarr_core::config::NntpServerConfig {
+            name: "fill-p1".into(),
+            host: "127.0.0.1".into(),
+            port: fill_port,
+            use_tls: false,
+            username: None,
+            password: None,
+            connections: 2,
+            priority: 1,
+        }));
+        let servers = vec![Arc::clone(&dead_pool), Arc::clone(&fill_pool)];
+        let quotas = ProviderQuotaLedger::new(Vec::new()).unwrap();
+        let cancel = CancellationToken::new();
+
+        let started = std::time::Instant::now();
+        for seg_idx in 0..8 {
+            let got = download_and_decode_segment_with_quotas(
+                &servers,
+                &quotas,
+                0,
+                seg_idx,
+                "<seg@test>",
+                None,
+                &cancel,
+            )
+            .await
+            .unwrap()
+            .expect("segment decoded from fill server");
+            assert_eq!(got.decoded.data, payload);
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(dead_pool.is_in_transport_cooldown());
+        assert!(
+            dead_hits.load(std::sync::atomic::Ordering::SeqCst) <= 2,
+            "dead primary must enter transport cooldown after initial failure instead of retrying every segment"
+        );
+
+        dead_srv.abort();
+        fill_srv.abort();
     }
 }

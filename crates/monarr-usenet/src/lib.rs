@@ -384,14 +384,25 @@ pub struct NntpServerStatus {
     pub corrupt_articles: u64,
 }
 
+const NNTP_IDLE_SOCKET_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const NNTP_BACKOFF_MIN_SECS: u64 = 2;
+const NNTP_BACKOFF_MAX_SECS: u64 = 60;
+
+#[derive(Default)]
+struct ServerBackoffState {
+    consecutive_transport_failures: u32,
+    cooldown_until: Option<std::time::Instant>,
+}
+
 struct ServerPool {
     cfg: NntpServerConfig,
     semaphore: Arc<Semaphore>,
     quota: Option<Arc<DailyQuota>>,
     provider_quotas: Option<Arc<providers::ProviderQuotaLedger>>,
     pacer: Option<Arc<scheduler::BodyPacer>>,
-    idle: Mutex<Vec<NntpClient>>,
+    idle: Mutex<Vec<(NntpClient, std::time::Instant)>>,
     observed: std::sync::Mutex<NntpServerStatus>,
+    backoff: std::sync::Mutex<ServerBackoffState>,
 }
 
 impl ServerPool {
@@ -410,7 +421,34 @@ impl ServerPool {
             provider_quotas: None,
             pacer: None,
             idle: Mutex::new(Vec::new()),
+            backoff: std::sync::Mutex::new(ServerBackoffState::default()),
         }
+    }
+
+    pub(crate) fn is_in_transport_cooldown(&self) -> bool {
+        let guard = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .cooldown_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+    }
+
+    fn clear_transport_cooldown(&self) {
+        let mut guard = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+        guard.consecutive_transport_failures = 0;
+        guard.cooldown_until = None;
+    }
+
+    fn record_transport_cooldown(&self) {
+        let mut guard = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+        guard.consecutive_transport_failures =
+            guard.consecutive_transport_failures.saturating_add(1);
+        let exp = guard
+            .consecutive_transport_failures
+            .saturating_sub(1)
+            .min(5);
+        let delay_secs = (NNTP_BACKOFF_MIN_SECS << exp).min(NNTP_BACKOFF_MAX_SECS);
+        guard.cooldown_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(delay_secs));
     }
 
     fn history(&self) -> std::sync::MutexGuard<'_, NntpServerStatus> {
@@ -449,6 +487,17 @@ impl ServerPool {
         );
         history.last_failure_at = Some(Utc::now());
         history.last_failure_class = Some(class.into());
+        drop(history);
+        let triggers_cooldown = match error {
+            NntpError::Io(_) | NntpError::Tls => true,
+            NntpError::Protocol(msg) => {
+                msg.contains("(400)") || msg.contains("(502)") || msg.contains("(503)")
+            }
+            _ => false,
+        };
+        if triggers_cooldown {
+            self.record_transport_cooldown();
+        }
     }
 
     async fn connect(&self) -> std::result::Result<NntpClient, NntpError> {
@@ -457,7 +506,10 @@ impl ServerPool {
         }
         let result = NntpClient::connect(&self.cfg).await;
         match &result {
-            Ok(_) => self.history().last_success_at = Some(Utc::now()),
+            Ok(_) => {
+                self.history().last_success_at = Some(Utc::now());
+                self.clear_transport_cooldown();
+            }
             Err(err) => self.record_failure(err),
         }
         result
@@ -583,10 +635,20 @@ impl ServerPool {
                 "credentials rejected, reload configuration".into(),
             ));
         }
+        let mut expired = Vec::new();
         let mut client = {
             let mut guard = self.idle.lock().await;
-            guard.pop()
+            let mut picked = None;
+            while let Some((cand, parked_at)) = guard.pop() {
+                if parked_at.elapsed() <= NNTP_IDLE_SOCKET_TTL {
+                    picked = Some(cand);
+                    break;
+                }
+                expired.push(cand);
+            }
+            picked
         };
+        drop(expired);
         let used_pooled = client.is_some();
 
         let mut conn = match client.take() {
@@ -618,6 +680,7 @@ impl ServerPool {
                 .await;
         }
         if matches!(result, Ok(Some(_)) | Err(NntpError::ArticleNotFound(_))) {
+            self.clear_transport_cooldown();
             self.return_idle(conn).await;
         }
         result
@@ -625,11 +688,24 @@ impl ServerPool {
 
     async fn return_idle(&self, client: NntpClient) {
         let max_idle = self.cfg.connections.max(1);
+        let now = std::time::Instant::now();
+        let mut expired = Vec::new();
         let mut guard = self.idle.lock().await;
+        let mut idx = 0usize;
+        while idx < guard.len() {
+            if now.saturating_duration_since(guard[idx].1) > NNTP_IDLE_SOCKET_TTL {
+                expired.push(guard.swap_remove(idx).0);
+            } else {
+                idx += 1;
+            }
+        }
         if guard.len() < max_idle {
-            guard.push(client);
+            guard.push((client, now));
+            drop(guard);
+            drop(expired);
         } else {
             drop(guard);
+            drop(expired);
             client.quit().await;
         }
     }

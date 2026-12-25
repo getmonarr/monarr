@@ -247,13 +247,15 @@ impl SupervisedNetworkSpec {
     }
 }
 
+pub const IRC_OUTBOUND_QUEUE_CAPACITY: usize = 64;
+
 /// Host callbacks connecting `irc.rs` session loops to `RacerEngine`.
 pub trait IrcHost: Send + Sync + 'static {
     fn is_kill_switched(&self) -> bool;
     fn is_network_kill_switched(&self, network: &str) -> bool;
     fn network_kill_switch_reason(&self, network: &str) -> Option<String>;
     fn disconnect_notify(&self) -> &Arc<Notify>;
-    fn register_outbound_tx(&self, network: &str, tx: mpsc::UnboundedSender<AuthorizedIrcOutbound>);
+    fn register_outbound_tx(&self, network: &str, tx: mpsc::Sender<AuthorizedIrcOutbound>);
     fn unregister_outbound_tx(&self, network: &str);
     fn was_recently_authorized(&self, network: &str, target: &str, text: &str) -> bool;
     fn record_authorized_send(&self, network: &str, out: &AuthorizedIrcOutbound);
@@ -1182,7 +1184,7 @@ pub async fn handle_irc_io<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (tx_out, mut rx_out) = mpsc::unbounded_channel::<AuthorizedIrcOutbound>();
+    let (tx_out, mut rx_out) = mpsc::channel::<AuthorizedIrcOutbound>(IRC_OUTBOUND_QUEUE_CAPACITY);
     host.register_outbound_tx(&spec.config.name, tx_out);
     let result = handle_irc_io_inner(stream, spec, host, cancel, &mut rx_out).await;
     host.unregister_outbound_tx(&spec.config.name);
@@ -1304,7 +1306,7 @@ async fn handle_irc_io_inner<S>(
     spec: &SupervisedNetworkSpec,
     host: &Arc<dyn IrcHost>,
     cancel: &CancellationToken,
-    rx_out: &mut mpsc::UnboundedReceiver<AuthorizedIrcOutbound>,
+    rx_out: &mut mpsc::Receiver<AuthorizedIrcOutbound>,
 ) -> std::result::Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -2070,7 +2072,7 @@ mod tests {
 
     struct TestIrcHost {
         disconnects: Mutex<Vec<String>>,
-        outbound: Mutex<Option<mpsc::UnboundedSender<AuthorizedIrcOutbound>>>,
+        outbound: Mutex<Option<mpsc::Sender<AuthorizedIrcOutbound>>>,
         notify: Arc<Notify>,
     }
 
@@ -2097,11 +2099,7 @@ mod tests {
         fn disconnect_notify(&self) -> &Arc<Notify> {
             &self.notify
         }
-        fn register_outbound_tx(
-            &self,
-            _network: &str,
-            tx: mpsc::UnboundedSender<AuthorizedIrcOutbound>,
-        ) {
+        fn register_outbound_tx(&self, _network: &str, tx: mpsc::Sender<AuthorizedIrcOutbound>) {
             *self.outbound.lock().unwrap() = Some(tx);
         }
         fn unregister_outbound_tx(&self, _network: &str) {
@@ -2237,7 +2235,7 @@ mod tests {
             .unwrap()
             .as_ref()
             .unwrap()
-            .send(AuthorizedIrcOutbound {
+            .try_send(AuthorizedIrcOutbound {
                 target: "#safe,#BTN-Announce".into(),
                 line: "hello".into(),
                 proof: EmailBridgeReplyProof {
@@ -2267,7 +2265,7 @@ mod tests {
                 .unwrap()
                 .as_ref()
                 .unwrap()
-                .send(AuthorizedIrcOutbound {
+                .try_send(AuthorizedIrcOutbound {
                     target: bad_target.into(),
                     line: bad_line.into(),
                     proof: EmailBridgeReplyProof {

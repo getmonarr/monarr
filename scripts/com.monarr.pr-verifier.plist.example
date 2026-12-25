@@ -16,7 +16,9 @@
     <string>--nas-host</string>
     <string>nas-host</string>
     <string>--auto-merge</string>
-    <string>--auto-deploy</string>
+    <!-- SAFETY: Production auto-deploy is disabled by default (MONARR_AUTO_DEPLOY=0).
+         Add the auto-deploy flag ONLY when explicitly delegating to scripts/release/ with full
+         container config/mount and compiled_modules==26 parity verification. -->
     <string>--interval</string>
     <string>45</string>
   </array>
@@ -26,6 +28,8 @@
     <string>/path/to/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     <key>PYTHONUNBUFFERED</key>
     <string>1</string>
+    <key>MONARR_AUTO_DEPLOY</key>
+    <string>0</string>
     <!-- Set strong tokens; chmod 0600 on your installed LaunchAgent plist. -->
     <key>MONARR_API_KEY</key>
     <string>SET_YOUR_MONARR_WEB_AUTH_TOKEN</string>

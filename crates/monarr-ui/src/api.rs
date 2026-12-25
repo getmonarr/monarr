@@ -543,7 +543,14 @@ struct WsController {
     defer_reason: WsDeferReason,
     ws: Option<WebSocket>,
     retry_timer: Option<i32>,
+    countdown_timer: Option<i32>,
     stable_timer: Option<i32>,
+    retry_cb: Option<Closure<dyn FnMut()>>,
+    countdown_cb: Option<Closure<dyn FnMut()>>,
+    stable_cb: Option<Closure<dyn FnMut()>>,
+    ws_onopen: Option<Closure<dyn FnMut()>>,
+    ws_onmsg: Option<Closure<dyn FnMut(MessageEvent)>>,
+    ws_onclose: Option<Closure<dyn FnMut(CloseEvent)>>,
     listeners_bound: bool,
     app: Option<AppState>,
     on_event: Option<Rc<dyn Fn(Value)>>,
@@ -555,9 +562,15 @@ impl WsController {
         if let Some(id) = self.retry_timer.take() {
             w.clear_timeout_with_handle(id);
         }
+        if let Some(id) = self.countdown_timer.take() {
+            w.clear_interval_with_handle(id);
+        }
         if let Some(id) = self.stable_timer.take() {
             w.clear_timeout_with_handle(id);
         }
+        self.retry_cb = None;
+        self.countdown_cb = None;
+        self.stable_cb = None;
     }
 
     fn close_socket(&mut self) {
@@ -568,6 +581,9 @@ impl WsController {
             ws.set_onclose(None);
             let _ = ws.close();
         }
+        self.ws_onopen = None;
+        self.ws_onmsg = None;
+        self.ws_onclose = None;
         let _ = js_sys::Reflect::set(&window(), &JsValue::from_str("__monarrWs"), &JsValue::NULL);
     }
 }
@@ -696,6 +712,18 @@ fn bind_ws_global_listeners() {
 
     let on_vis = Closure::<dyn FnMut()>::new(move || {
         if !document_is_visible() {
+            let app = WS_CTRL.with(|c| {
+                let mut c = c.borrow_mut();
+                if !c.active || c.ws.is_some() || c.retry_timer.is_none() {
+                    return None;
+                }
+                c.clear_timers();
+                c.defer_reason = WsDeferReason::Hidden;
+                c.app
+            });
+            if let Some(app) = app {
+                app.ws_state.set(WsConnState::Stopped);
+            }
             return;
         }
         let should_resume = WS_CTRL.with(|c| {
@@ -837,33 +865,69 @@ async fn probe_ws_auth_me() -> WsAuthMeProbe {
     }
 }
 
-fn start_ws_countdown_tick(my_gen: u64, attempt_opt: Option<u32>, remaining: u32) {
-    if remaining <= 1 || !is_ws_gen_live(my_gen) {
+fn start_ws_countdown_tick(my_gen: u64, attempt_opt: Option<u32>, retry_secs: u32) {
+    if retry_secs <= 1 || !is_ws_gen_live(my_gen) {
         return;
     }
-    let cb = Closure::once(move || {
+    let mut remaining = retry_secs;
+    let tick_cb = Closure::<dyn FnMut()>::new(move || {
         if !is_ws_gen_live(my_gen) {
             return;
         }
-        let next = remaining - 1;
-        let app = WS_CTRL.with(|c| c.borrow().app);
-        if let Some(app) = app {
-            if let Some(attempt) = attempt_opt {
-                app.ws_state.set(WsConnState::Reconnecting {
-                    attempt,
-                    retry_secs: next,
-                });
-            } else {
-                app.ws_state.set(WsConnState::RateLimited {
-                    retry_after_secs: next,
-                });
+        if !document_is_visible() {
+            let app = WS_CTRL.with(|c| {
+                let mut c = c.borrow_mut();
+                if !c.active || c.gen != my_gen {
+                    return None;
+                }
+                c.clear_timers();
+                c.defer_reason = WsDeferReason::Hidden;
+                c.app
+            });
+            if let Some(app) = app {
+                app.ws_state.set(WsConnState::Stopped);
+            }
+            return;
+        }
+        remaining = remaining.saturating_sub(1);
+        let app = WS_CTRL.with(|c| {
+            let mut c = c.borrow_mut();
+            if remaining <= 1 {
+                if let Some(id) = c.countdown_timer.take() {
+                    window().clear_interval_with_handle(id);
+                }
+            }
+            c.app
+        });
+        if remaining >= 1 {
+            if let Some(app) = app {
+                if let Some(attempt) = attempt_opt {
+                    app.ws_state.set(WsConnState::Reconnecting {
+                        attempt,
+                        retry_secs: remaining,
+                    });
+                } else {
+                    app.ws_state.set(WsConnState::RateLimited {
+                        retry_after_secs: remaining,
+                    });
+                }
             }
         }
-        start_ws_countdown_tick(my_gen, attempt_opt, next);
     });
-    let _ = window()
-        .set_timeout_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), 1000);
-    cb.forget();
+    if let Ok(id) = window().set_interval_with_callback_and_timeout_and_arguments_0(
+        tick_cb.as_ref().unchecked_ref(),
+        1000,
+    ) {
+        WS_CTRL.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.active && c.gen == my_gen {
+                c.countdown_timer = Some(id);
+                c.countdown_cb = Some(tick_cb);
+            } else {
+                window().clear_interval_with_handle(id);
+            }
+        });
+    }
 }
 
 fn schedule_ws_delay(my_gen: u64, delay_ms: u32, attempt_opt: Option<u32>) {
@@ -888,6 +952,16 @@ fn schedule_ws_delay(my_gen: u64, delay_ms: u32, attempt_opt: Option<u32>) {
         mark_ws_offline(my_gen);
         return;
     }
+    if !document_is_visible() {
+        WS_CTRL.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.active && c.gen == my_gen {
+                c.defer_reason = WsDeferReason::Hidden;
+            }
+        });
+        app.ws_state.set(WsConnState::Stopped);
+        return;
+    }
 
     let retry_secs = delay_ms.div_ceil(1000).max(1);
     if let Some(attempt) = attempt_opt {
@@ -902,14 +976,20 @@ fn schedule_ws_delay(my_gen: u64, delay_ms: u32, attempt_opt: Option<u32>) {
     }
     start_ws_countdown_tick(my_gen, attempt_opt, retry_secs);
 
-    let cb = Closure::once(move || {
+    let cb = Closure::<dyn FnMut()>::new(move || {
         if !is_ws_gen_live(my_gen) {
             return;
         }
         if !document_is_visible() {
-            WS_CTRL.with(|c| {
-                c.borrow_mut().defer_reason = WsDeferReason::Hidden;
+            let app = WS_CTRL.with(|c| {
+                let mut c = c.borrow_mut();
+                c.clear_timers();
+                c.defer_reason = WsDeferReason::Hidden;
+                c.app
             });
+            if let Some(app) = app {
+                app.ws_state.set(WsConnState::Stopped);
+            }
             return;
         }
         trigger_events_ws_connect();
@@ -922,12 +1002,12 @@ fn schedule_ws_delay(my_gen: u64, delay_ms: u32, attempt_opt: Option<u32>) {
             let mut c = c.borrow_mut();
             if c.active && c.gen == my_gen {
                 c.retry_timer = Some(id);
+                c.retry_cb = Some(cb);
             } else {
                 window().clear_timeout_with_handle(id);
             }
         });
     }
-    cb.forget();
 }
 
 fn schedule_ws_backoff(my_gen: u64) {
@@ -1000,7 +1080,7 @@ fn open_events_socket(my_gen: u64, url: &str, used_ticket: bool) {
         app.ws_last_live_ms.set(Some(js_sys::Date::now()));
         app.ws_state.set(WsConnState::Live);
 
-        let stable_cb = Closure::once(move || {
+        let stable_cb = Closure::<dyn FnMut()>::new(move || {
             WS_CTRL.with(|c| {
                 let mut c = c.borrow_mut();
                 if c.active && c.gen == my_gen && c.opened {
@@ -1017,15 +1097,14 @@ fn open_events_socket(my_gen: u64, url: &str, used_ticket: bool) {
                 let mut c = c.borrow_mut();
                 if c.active && c.gen == my_gen {
                     c.stable_timer = Some(id);
+                    c.stable_cb = Some(stable_cb);
                 } else {
                     window().clear_timeout_with_handle(id);
                 }
             });
         }
-        stable_cb.forget();
     });
     ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
-    onopen.forget();
 
     let onmsg = Closure::<dyn FnMut(MessageEvent)>::new(move |ev: MessageEvent| {
         if !is_ws_gen_live(my_gen) {
@@ -1038,7 +1117,6 @@ fn open_events_socket(my_gen: u64, url: &str, used_ticket: bool) {
         }
     });
     ws.set_onmessage(Some(onmsg.as_ref().unchecked_ref()));
-    onmsg.forget();
 
     let onclose = Closure::<dyn FnMut(CloseEvent)>::new(move |ev: CloseEvent| {
         let was_opened = WS_CTRL.with(|c| {
@@ -1096,7 +1174,19 @@ fn open_events_socket(my_gen: u64, url: &str, used_ticket: bool) {
         schedule_ws_backoff(my_gen);
     });
     ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
-    onclose.forget();
+    WS_CTRL.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.active && c.gen == my_gen {
+            c.ws_onopen = Some(onopen);
+            c.ws_onmsg = Some(onmsg);
+            c.ws_onclose = Some(onclose);
+        } else {
+            ws.set_onopen(None);
+            ws.set_onmessage(None);
+            ws.set_onclose(None);
+            let _ = ws.close();
+        }
+    });
 
     let _ = js_sys::Reflect::set(&window(), &JsValue::from_str("__monarrWs"), &ws);
 }
@@ -1140,6 +1230,7 @@ fn trigger_events_ws_connect() {
                 c.defer_reason = WsDeferReason::Hidden;
             }
         });
+        app.ws_state.set(WsConnState::Stopped);
         return;
     }
 

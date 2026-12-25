@@ -1382,7 +1382,12 @@ impl GuardianEngine {
             }
         }
 
-        let ip_audit = self.transfers.audit_fleet_egress_ips().await;
+        let prefetched_transfers: Vec<TransferInfo> =
+            decisions.iter().map(|(t, _)| t.clone()).collect();
+        let ip_audit = self
+            .transfers
+            .audit_fleet_egress_ips_with_transfers(Some(&prefetched_transfers))
+            .await;
         let fleet_ip_limit_exceeded = ip_audit.exceeded;
         let mut fleet_ip_warnings = ip_audit.warnings;
         if fleet_ip_limit_exceeded {

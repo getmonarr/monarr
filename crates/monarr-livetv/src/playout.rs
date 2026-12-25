@@ -26,7 +26,7 @@ use std::fs::File;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use tokio::process::{Child, ChildStdout, Command};
+use tokio::process::{Child, ChildStdout};
 use tokio_util::io::ReaderStream;
 
 pub const PLAYOUT_KV_PREFIX: &str = "livetv.playout.v1.";
@@ -1591,7 +1591,7 @@ pub(crate) async fn try_open_playout_stream_response(
             offset_secs = handoff.tune.offset_secs,
             "spawning virtual playout ffmpeg pipeline"
         );
-        let mut cmd = Command::new(&engine.config().ffmpeg_bin);
+        let mut cmd = crate::dvr::sanitized_ffmpeg_command(&engine.config().ffmpeg_bin);
         cmd.args(&args)
             .stdin(Stdio::from(fd))
             .stdout(Stdio::piped())
@@ -1682,9 +1682,11 @@ pub(crate) async fn try_open_playout_stream_response(
                     if let Some(chunk) = first {
                         return Some((Ok(chunk), (None, st, err_h)));
                     }
-                    match st.reader.next().await {
-                        Some(Ok(bytes)) => Some((Ok(bytes), (None, st, err_h))),
-                        Some(Err(_)) | None => {
+                    match tokio::time::timeout(std::time::Duration::from_secs(60), st.reader.next())
+                        .await
+                    {
+                        Ok(Some(Ok(bytes))) => Some((Ok(bytes), (None, st, err_h))),
+                        Ok(Some(Err(_))) | Ok(None) | Err(_) => {
                             err_h.abort();
                             None
                         }

@@ -2,8 +2,10 @@
 """Unit tests for scripts/monarr_pr_verifier.py."""
 
 import gzip
+import inspect
 import json
 import os
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -112,6 +114,10 @@ class TestDetermineChecks(unittest.TestCase):
             ["cargo", "deny", "--offline", "--manifest-path", "crates/monarr-ui/Cargo.toml", "check"],
             cmds_deny,
         )
+        self.assertIn(
+            ["cargo", "deny", "--offline", "--manifest-path", "tools/tear/Cargo.toml", "check"],
+            cmds_deny,
+        )
 
         cmds_xtask = self._cmds(["bin/xtask/src/bundle.rs"])
         self.assertIn(["cargo", "test", "-p", "xtask"], cmds_xtask)
@@ -121,6 +127,13 @@ class TestDetermineChecks(unittest.TestCase):
             ["cargo", "fmt", "--manifest-path", "tools/tear/Cargo.toml", "--", "--check"],
             cmds_tear,
         )
+        self.assertIn(
+            ["cargo", "deny", "--offline", "--manifest-path", "tools/tear/Cargo.toml", "check"],
+            cmds_tear,
+        )
+
+        cmds_docs = self._cmds(["SECURITY.md"])
+        self.assertIn([sys.executable, "scripts/ci/check_docs_parity.py"], cmds_docs)
 
 
 class TestWasmGzipCapWithGlobeJs(unittest.TestCase):
@@ -174,7 +187,6 @@ class TestWasmGzipCapWithGlobeJs(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "On-demand globe gzipped bundle 25 B exceeds 24"):
                     verifier.check_wasm_dist_gzip_cap(dist, 40, globe_limit_bytes=24)
 
-            # Inline script accepts actual xtask schema and rejects oversized startup/globe.
             for startup_lim, globe_lim, expected_rc in ((40, 25, 0), (39, 25, 1), (40, 24, 1)):
                 script = verifier._WASM_CAP_CHECK_PY.replace(
                     f"limit = {verifier.WASM_UI_GZ_CAP_BYTES}", f"limit = {startup_lim}"
@@ -197,14 +209,12 @@ class TestWasmGzipCapWithGlobeJs(unittest.TestCase):
                     self.assertEqual(proc.returncode, expected_rc, proc.stderr + proc.stdout)
                     self.assertIn("GLOBE_GZ_TOTAL", proc.stdout)
 
-            # Missing globe_on_demand section must fail closed as incomplete.
             legacy_report = json.dumps({"gzip_bytes": startup_sizes})
             with mock.patch.object(subprocess, "check_output", return_value=legacy_report):
                 with self.assertRaisesRegex(RuntimeError, "Incomplete WASM bundle report"):
                     verifier.check_wasm_dist_gzip_cap(dist, 40, globe_limit_bytes=25)
 
     def test_includes_globe_js_and_rejects_when_combined_exceeds_limit(self):
-        # Deterministic incompressible-ish pseudo-random bytes so gzip size is predictable.
         small_assets = {name: f"asset-{name}".encode("utf-8") for name in verifier.WASM_DIST_ASSET_NAMES}
         globe_bytes = bytes((i * 73 + 19) % 256 for i in range(4096))
 
@@ -216,13 +226,11 @@ class TestWasmGzipCapWithGlobeJs(unittest.TestCase):
             globe_gz = len(gzip.compress(globe_bytes, compresslevel=9))
             combined_total = dist_only_total + globe_gz
 
-            # Passing at exact combined total
             total, breakdown = verifier.check_wasm_dist_gzip_cap(dist_dir, limit_bytes=combined_total)
             self.assertEqual(total, combined_total)
             self.assertIn(verifier.WASM_GLOBE_ASSET_NAME, breakdown)
             self.assertEqual(breakdown[verifier.WASM_GLOBE_ASSET_NAME], globe_gz)
 
-            # Rejecting when 4 assets alone fit under the limit, but 4 assets + globe.min.js exceed it
             tight_limit = dist_only_total + globe_gz - 1
             self.assertGreater(tight_limit, dist_only_total)
             with self.assertRaises(RuntimeError) as ctx:
@@ -251,7 +259,6 @@ class TestWasmGzipCapWithGlobeJs(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn(verifier.WASM_GLOBE_ASSET_NAME, proc.stdout)
 
-        # Verify inline script fails closed when globe.min.js is absent
         with tempfile.TemporaryDirectory() as tmp:
             self._write_assets(tmp, small_assets, globe_payload=None)
             proc = subprocess.run(
@@ -281,17 +288,181 @@ class TestSubprocessEnvProxyStripping(unittest.TestCase):
                 repo_dir="/tmp/repo",
                 preserve_target_dir=True,
                 strip_proxies=True,
+                is_cargo_test=True,
             )
             for var in verifier.PROXY_ENV_VARS:
                 self.assertNotIn(var, env)
             self.assertIn("127.0.0.1", env["NO_PROXY"])
             self.assertIn("localhost", env["NO_PROXY"])
             self.assertEqual(env["CARGO_TARGET_DIR"], "/tmp/shared-target")
+            self.assertEqual(env["RUST_TEST_THREADS"], "2")
+            self.assertEqual(env["CARGO_PROFILE_DEV_DEBUG"], "0")
+            self.assertEqual(env["CARGO_PROFILE_TEST_DEBUG"], "0")
             self.assertFalse(hasattr(verifier, "_is_chaos_cmd"))
             self.assertFalse(hasattr(verifier, "QBIT_CLIENT_DEFAULT_SEED"))
 
             env_default = verifier.build_subprocess_env(repo_dir="/tmp/repo", strip_proxies=False)
             self.assertEqual(env_default["HTTP_PROXY"], "http://127.0.0.1:9999")
+
+
+class TestSafeDeployDefaultsAndReleaseDelegation(unittest.TestCase):
+    def test_auto_deploy_defaults_false_in_cli_and_launchagent_plist(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MONARR_AUTO_DEPLOY", None)
+            args = verifier.parse_cli_args([])
+            self.assertFalse(args.auto_deploy)
+
+        with mock.patch.dict(os.environ, {"MONARR_AUTO_DEPLOY": "0"}, clear=False):
+            self.assertFalse(verifier.parse_cli_args([]).auto_deploy)
+
+        with mock.patch.dict(os.environ, {"MONARR_AUTO_DEPLOY": "1"}, clear=False):
+            self.assertTrue(verifier.parse_cli_args([]).auto_deploy)
+            self.assertFalse(verifier.parse_cli_args(["--no-auto-deploy"]).auto_deploy)
+
+        self.assertTrue(verifier.parse_cli_args(["--auto-deploy"]).auto_deploy)
+
+        plist_path = os.path.join(SCRIPTS_DIR, "com.monarr.pr-verifier.plist.example")
+        with open(plist_path, "rb") as fh:
+            plist_data = plistlib.load(fh)
+        self.assertNotIn("--auto-deploy", plist_data.get("ProgramArguments", []))
+        self.assertEqual(
+            plist_data.get("EnvironmentVariables", {}).get("MONARR_AUTO_DEPLOY"),
+            "0",
+        )
+
+    def test_destructive_docker_rm_and_256m_run_removed_from_monarr_deploy(self):
+        deploy_src = inspect.getsource(verifier.deploy_monarr_to_nas)
+        self.assertNotIn("docker rm monarr", deploy_src)
+        self.assertNotIn("docker run", deploy_src)
+        self.assertNotIn("256m", deploy_src)
+
+    def test_parity_preflight_fails_closed_on_module_regression_or_mount_loss(self):
+        # 1. compiled_modules != 26 must fail closed before touching SSH or build
+        with mock.patch.object(
+            verifier,
+            "api_request",
+            return_value=(200, {"git_sha": "0a1220705a72", "compiled_modules": 24, "running_modules": 24}),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "compiled_modules=24"):
+                verifier.verify_live_container_parity("http://127.0.0.1:8787", "tok", "nas-host")
+
+        # 2. 256 MiB memory cap or missing /config mount must fail closed
+        bad_inspect_256m = json.dumps(
+            [
+                {
+                    "State": {"Running": True},
+                    "Config": {"Env": ["MONARR_DATA_DIR=/var/lib/monarr"]},
+                    "HostConfig": {"Memory": 268435456},
+                    "Mounts": [
+                        {"Destination": "/var/lib/monarr", "Source": "/host/data"},
+                        {"Destination": "/config", "Source": "/host/config"},
+                    ],
+                }
+            ]
+        )
+        with mock.patch.object(
+            verifier,
+            "api_request",
+            return_value=(200, {"git_sha": "0a1220705a72", "compiled_modules": 26, "running_modules": 26}),
+        ), mock.patch.object(verifier, "run_cmd", return_value=(0, bad_inspect_256m, "")):
+            with self.assertRaisesRegex(RuntimeError, "unsafe memory limit"):
+                verifier.verify_live_container_parity("http://127.0.0.1:8787", "tok", "nas-host")
+
+        missing_mount_inspect = json.dumps(
+            [
+                {
+                    "State": {"Running": True},
+                    "Config": {"Env": ["MONARR_DATA_DIR=/var/lib/monarr"]},
+                    "HostConfig": {"Memory": 0},
+                    "Mounts": [{"Destination": "/var/lib/monarr", "Source": "/host/data"}],
+                }
+            ]
+        )
+        with mock.patch.object(
+            verifier,
+            "api_request",
+            return_value=(200, {"git_sha": "0a1220705a72", "compiled_modules": 26, "running_modules": 26}),
+        ), mock.patch.object(verifier, "run_cmd", return_value=(0, missing_mount_inspect, "")):
+            with self.assertRaisesRegex(RuntimeError, "missing /config mount"):
+                verifier.verify_live_container_parity("http://127.0.0.1:8787", "tok", "nas-host")
+
+    def test_deploy_monarr_delegates_strictly_to_scripts_release_pipeline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            release_dir = os.path.join(tmp, "scripts", "release")
+            os.makedirs(release_dir, exist_ok=True)
+            for script_name in verifier.RELEASE_REQUIRED_SCRIPTS:
+                with open(os.path.join(release_dir, script_name), "w", encoding="utf-8") as fh:
+                    fh.write("#!/usr/bin/env bash\nexit 0\n")
+
+            good_inspect = json.dumps(
+                [
+                    {
+                        "State": {"Running": True},
+                        "Config": {"Env": ["MONARR_DATA_DIR=/var/lib/monarr"]},
+                        "HostConfig": {"Memory": 0, "NetworkMode": "host"},
+                        "Mounts": [
+                            {"Destination": "/var/lib/monarr", "Source": "/host/monarr/data"},
+                            {"Destination": "/config", "Source": "/host/monarr/config"},
+                            {"Destination": "/data", "Source": "/data"},
+                        ],
+                    }
+                ]
+            )
+
+            executed = []
+
+            def fake_run(cmd, cwd=None, timeout=600, env=None, input_text=None):
+                executed.append((cmd, env))
+                if cmd[0] == "/usr/bin/ssh" and input_text and "docker inspect monarr" in input_text:
+                    return 0, good_inspect, ""
+                if len(cmd) >= 2 and cmd[0] == "bash" and cmd[1].endswith("scripts/release/build.sh"):
+                    out_idx = cmd.index("--out-dir") + 1
+                    b_dir = cmd[out_idx]
+                    os.makedirs(b_dir, exist_ok=True)
+                    with open(os.path.join(b_dir, "manifest.json"), "w", encoding="utf-8") as fh:
+                        json.dump(
+                            {
+                                "git_sha": "deadbeef1234",
+                                "expected_compiled_modules": 26,
+                                "binary_name": "monarr-x86_64-unknown-linux-musl",
+                                "binary_sha256": "a" * 64,
+                            },
+                            fh,
+                        )
+                    return 0, "BUILD_OK", ""
+                return 0, "OK", ""
+
+            with mock.patch.object(
+                verifier,
+                "api_request",
+                return_value=(200, {"git_sha": "0a1220705a72", "compiled_modules": 26, "running_modules": 26}),
+            ), mock.patch.object(verifier, "run_cmd", side_effect=fake_run), mock.patch.object(
+                verifier, "verify_live_health", return_value=(True, "")
+            ):
+                verifier.deploy_monarr_to_nas(
+                    tmp,
+                    tmp,
+                    "deadbeef12345678",
+                    "nas-host",
+                    "http://127.0.0.1:8787",
+                    "secret-api-tok",
+                    deploy_root="/host/monarr",
+                    runtime_base="monarr:runtime-20261223",
+                )
+
+            bash_steps = [cmd for cmd, _ in executed if cmd[0] == "bash"]
+            self.assertEqual(len(bash_steps), 4)
+            self.assertTrue(bash_steps[0][1].endswith("scripts/release/build.sh"))
+            self.assertIn("--require-ancestor", bash_steps[0])
+            self.assertIn("0a1220705a72", bash_steps[0])
+            self.assertTrue(bash_steps[1][1].endswith("scripts/release/stage-image.sh"))
+            self.assertTrue(bash_steps[2][1].endswith("scripts/release/verify-idle.sh"))
+            self.assertTrue(bash_steps[3][1].endswith("scripts/release/activate.sh"))
+            # API key must never appear on CLI argv
+            for cmd, env in executed:
+                self.assertNotIn("secret-api-tok", " ".join(cmd))
+                if cmd[0] == "bash":
+                    self.assertEqual(env.get("MONARR_API_KEY"), "secret-api-tok")
 
 
 class TestVerifierHardening(unittest.TestCase):
@@ -327,55 +498,8 @@ class TestVerifierHardening(unittest.TestCase):
         with mock.patch.object(verifier, "run_cmd", return_value=(0, "ok", "")) as mock_run:
             verifier.call_assistant_over_ssh("nas-host", ["/v1/reconcile"], assistant_token="tok-abc-123")
         cmd_arg = mock_run.call_args[0][0]
-        # Token must be sent over stdin (`sh -s`), not in local ssh argv
         self.assertNotIn("tok-abc-123", " ".join(cmd_arg))
         self.assertIn("tok-abc-123", mock_run.call_args[1]["input_text"])
-
-    def test_deploy_monarr_uses_locked_and_guards_rollback_prev_and_health(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            support_dir = os.path.join(tmp, "build-support")
-            os.makedirs(support_dir, exist_ok=True)
-            for name in ("zig-cc-x86_64-musl", "zig-ar-x86_64-musl"):
-                with open(os.path.join(support_dir, name), "w", encoding="utf-8") as fh:
-                    fh.write("#!/bin/sh\n")
-            bin_dir = os.path.join(tmp, "target", "x86_64-unknown-linux-musl", "release")
-            os.makedirs(bin_dir, exist_ok=True)
-            with open(os.path.join(bin_dir, "monarr"), "wb") as fh:
-                fh.write(b"ELF")
-            sysroot = os.path.join(tmp, "sysroot")
-            lld_dir = os.path.join(sysroot, "lib", "rustlib", "aarch64-apple-darwin", "bin")
-            os.makedirs(lld_dir, exist_ok=True)
-            with open(os.path.join(lld_dir, "rust-lld"), "wb") as fh:
-                fh.write(b"LLD")
-
-            cargo_cmds = []
-            ssh_scripts = []
-
-            def fake_run(cmd, cwd=None, timeout=600, env=None, input_text=None):
-                if cmd == ["rustc", "--print", "sysroot"]:
-                    return 0, sysroot, ""
-                if cmd == ["rustc", "-vV"]:
-                    return 0, "host: aarch64-apple-darwin\n", ""
-                if cmd[0] == "cargo":
-                    cargo_cmds.append(cmd)
-                    return 0, "", ""
-                if cmd[0] == "/usr/bin/scp":
-                    return 0, "", ""
-                if cmd[0] == "/usr/bin/ssh":
-                    ssh_scripts.append(cmd[-1])
-                    return 0, "", ""
-                return 0, "", ""
-
-            with mock.patch.object(verifier, "run_cmd", side_effect=fake_run), \
-                 mock.patch.object(verifier, "verify_live_health", return_value=(False, "timeout")), \
-                 mock.patch.object(verifier, "verify_rollback_health", return_value=False):
-                with self.assertRaises(RuntimeError) as ctx:
-                    verifier.deploy_monarr_to_nas(
-                        tmp, tmp, "deadbeef123456", "nas-host", "http://127.0.0.1:8787", "tok"
-                    )
-            self.assertIn("failed health probe", str(ctx.exception))
-            self.assertTrue(cargo_cmds and "--locked" in cargo_cmds[0])
-            self.assertTrue(any('if [ ! -f "$CDIR/monarr.prev" ]' in s for s in ssh_scripts))
 
 
 if __name__ == "__main__":

@@ -86,6 +86,30 @@ type FeedAccessPolicy = Arc<dyn Fn() -> Option<Vec<PathBuf>> + Send + Sync>;
 const KV_JELLYFIN_SERVER_ID: &str = "mediaserver.jellyfin.server_id.v1";
 const DEFAULT_JELLYFIN_ITEMS_LIMIT: usize = 100;
 const MAX_JELLYFIN_ITEMS_LIMIT: usize = 500;
+const PROGRESSIVE_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const VISIBILITY_CACHE_TTL: Duration = Duration::from_secs(15);
+const MAX_VISIBILITY_CACHE_ENTRIES: usize = 65_536;
+pub const JELLYFIN_COMPAT_SHIM_SCOPE: &str = "minimal_9_route_progress_item_shim";
+pub const DLNA_UNSUPPORTED_NOTE: &str =
+    "DLNA SSDP/SOAP discovery is unsupported in Monarr; disable enable_dlna or use HTTP/Jellyfin shim";
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct VisibilityCacheKey {
+    is_feed: bool,
+    dev: u64,
+    ino: u64,
+    size_bytes: u64,
+    path: PathBuf,
+}
+
+#[derive(Default)]
+struct VisibilityCacheState {
+    policy_epoch: u64,
+    raw_roots: Vec<PathBuf>,
+    raw_feed_roots: Option<Option<Vec<PathBuf>>>,
+    roots_cached_at: Option<(std::time::Instant, Vec<PathBuf>, Option<Vec<PathBuf>>)>,
+    entries: HashMap<VisibilityCacheKey, (std::time::Instant, bool)>,
+}
 
 struct LiveMediaState {
     cfg: MediaServerConfig,
@@ -96,6 +120,7 @@ struct LiveMediaState {
 pub struct MediaServerEngine {
     live: Arc<RwLock<LiveMediaState>>,
     policy_epoch: Arc<AtomicU64>,
+    visibility_cache: Arc<std::sync::Mutex<VisibilityCacheState>>,
     jellyfin_server_id: Arc<tokio::sync::OnceCell<String>>,
     db: Database,
     http: reqwest::Client,
@@ -117,8 +142,11 @@ pub struct MediaServerStatus {
     pub server_name: String,
     pub web_player_enabled: bool,
     pub jellyfin_compat_enabled: bool,
+    pub jellyfin_compat_scope: &'static str,
     pub dlna_enabled: bool,
     pub dlna_supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dlna_status_note: Option<&'static str>,
     pub hw_accel: HwAccelMode,
     pub indexed_media_files: usize,
 }
@@ -344,6 +372,7 @@ impl MediaServerEngine {
                 allowed_media_roots: Arc::new(Vec::new()),
             })),
             policy_epoch: Arc::new(AtomicU64::new(0)),
+            visibility_cache: Arc::new(std::sync::Mutex::new(VisibilityCacheState::default())),
             jellyfin_server_id: Arc::new(tokio::sync::OnceCell::new()),
             db,
             http,
@@ -639,6 +668,15 @@ impl MediaServerEngine {
         PlaybackLease(self.playback_readers.clone())
     }
 
+    /// Validate `MediaServerConfig` for general-release capability honesty (`P1-18`),
+    /// failing closed when unsupported DLNA SSDP/SOAP discovery is enabled.
+    pub fn validate_config(cfg: &MediaServerConfig) -> Result<()> {
+        if cfg.enable_dlna {
+            return Err(MonarrError::Config(DLNA_UNSUPPORTED_NOTE.into()));
+        }
+        Ok(())
+    }
+
     pub async fn status(&self) -> Result<MediaServerStatus> {
         let cfg = self.current_config();
         let files = self.db.list_media_files(None).await?;
@@ -646,8 +684,10 @@ impl MediaServerEngine {
             server_name: cfg.server_name,
             web_player_enabled: cfg.enable_web_player,
             jellyfin_compat_enabled: cfg.enable_jellyfin_compat,
+            jellyfin_compat_scope: JELLYFIN_COMPAT_SHIM_SCOPE,
             dlna_enabled: cfg.enable_dlna,
             dlna_supported: false,
+            dlna_status_note: cfg.enable_dlna.then_some(DLNA_UNSUPPORTED_NOTE),
             hw_accel: cfg.hw_accel,
             indexed_media_files: files.len(),
         })
@@ -2324,30 +2364,109 @@ async fn jellyfin_list_items(
         })
         .collect();
     candidates.sort_by(|a, b| a.0.id.cmp(&b.0.id));
+    let epoch = srv.policy_epoch();
+    let vis_cache = Arc::clone(&srv.visibility_cache);
     let visible = match tokio::task::spawn_blocking(move || {
-        let canon_roots: Vec<PathBuf> = roots
-            .iter()
-            .filter_map(|r| std::fs::canonicalize(r).ok())
-            .collect();
-        let canon_feed_roots: Option<Vec<PathBuf>> = feed_roots_policy.map(|opt| {
-            opt.map(|raw| {
-                raw.iter()
-                    .filter_map(|r| canonicalize_narrow_feed_root(r))
-                    .collect()
-            })
-            .unwrap_or_default()
-        });
-        candidates
-            .into_iter()
-            .filter_map(|(f, is_feed)| {
-                let effective_roots = if is_feed {
-                    canon_feed_roots.as_deref().unwrap_or(&canon_roots)
+        let now = std::time::Instant::now();
+        let raw_roots_vec = (*roots).clone();
+        let (canon_roots, canon_feed_roots) = {
+            let mut guard = vis_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.policy_epoch != epoch
+                || guard.raw_roots != raw_roots_vec
+                || guard.raw_feed_roots != feed_roots_policy
+            {
+                guard.policy_epoch = epoch;
+                guard.raw_roots = raw_roots_vec.clone();
+                guard.raw_feed_roots = feed_roots_policy.clone();
+                guard.roots_cached_at = None;
+                guard.entries.clear();
+            }
+            if let Some((at, ref cr, ref cfr)) = guard.roots_cached_at {
+                if now.saturating_duration_since(at) < VISIBILITY_CACHE_TTL {
+                    (Some(cr.clone()), Some(cfr.clone()))
                 } else {
-                    &canon_roots
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            }
+        };
+        let (canon_roots, canon_feed_roots) = match (canon_roots, canon_feed_roots) {
+            (Some(cr), Some(cfr)) => (cr, cfr),
+            _ => {
+                let cr: Vec<PathBuf> = roots
+                    .iter()
+                    .filter_map(|r| std::fs::canonicalize(r).ok())
+                    .collect();
+                let cfr: Option<Vec<PathBuf>> = feed_roots_policy.as_ref().map(|opt| {
+                    opt.as_ref()
+                        .map(|raw| {
+                            raw.iter()
+                                .filter_map(|r| canonicalize_narrow_feed_root(r))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                });
+                let mut guard = vis_cache.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.policy_epoch == epoch {
+                    guard.roots_cached_at = Some((now, cr.clone(), cfr.clone()));
+                }
+                (cr, cfr)
+            }
+        };
+
+        let mut updates: Vec<(VisibilityCacheKey, bool)> = Vec::new();
+        let mut out = Vec::with_capacity(candidates.len());
+        {
+            let guard = vis_cache.lock().unwrap_or_else(|e| e.into_inner());
+            for (f, is_feed) in candidates {
+                let key = VisibilityCacheKey {
+                    is_feed,
+                    dev: f.dev,
+                    ino: f.ino,
+                    size_bytes: f.size_bytes,
+                    path: f.path.clone(),
                 };
-                media_file_visible_on_disk(&f, effective_roots).then_some(f)
-            })
-            .collect::<Vec<MediaFileEntry>>()
+                let cached = guard.entries.get(&key).and_then(|(at, vis)| {
+                    (now.saturating_duration_since(*at) < VISIBILITY_CACHE_TTL).then_some(*vis)
+                });
+                let is_vis = if let Some(vis) = cached {
+                    vis
+                } else {
+                    let effective_roots = if is_feed {
+                        canon_feed_roots.as_deref().unwrap_or(&canon_roots)
+                    } else {
+                        &canon_roots
+                    };
+                    let vis = media_file_visible_on_disk(&f, effective_roots);
+                    updates.push((key, vis));
+                    vis
+                };
+                if is_vis {
+                    out.push(f);
+                }
+            }
+        }
+        if !updates.is_empty() {
+            let mut guard = vis_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.policy_epoch == epoch {
+                if guard.entries.len().saturating_add(updates.len()) > MAX_VISIBILITY_CACHE_ENTRIES
+                {
+                    guard.entries.retain(|_, (at, _)| {
+                        now.saturating_duration_since(*at) < VISIBILITY_CACHE_TTL
+                    });
+                    if guard.entries.len().saturating_add(updates.len())
+                        > MAX_VISIBILITY_CACHE_ENTRIES
+                    {
+                        guard.entries.clear();
+                    }
+                }
+                for (k, v) in updates {
+                    guard.entries.insert(k, (now, v));
+                }
+            }
+        }
+        out
     })
     .await
     {
@@ -3876,7 +3995,7 @@ async fn serve_progressive_transcode(
             negotiated.delivery,
             negotiated.audio_ordinal,
         );
-        let mut cmd = tokio::process::Command::new(bin);
+        let mut cmd = hls::sanitized_command(bin);
         if !prefix.is_empty() {
             cmd.args(prefix);
         }
@@ -3952,8 +4071,12 @@ async fn serve_progressive_transcode(
         ));
     };
 
+    let timed_inner = IdleTimeoutReader::new(
+        tokio::io::AsyncReadExt::chain(std::io::Cursor::new(head_buf), stdout),
+        PROGRESSIVE_CHUNK_IDLE_TIMEOUT,
+    );
     let reader = PlaybackReader {
-        inner: tokio::io::AsyncReadExt::chain(std::io::Cursor::new(head_buf), stdout),
+        inner: timed_inner,
         _lease: None,
         _progressive: Some(guard),
         authority: Some(PlaybackAuthority {
@@ -4336,6 +4459,55 @@ async fn verify_playback_revision(
     })
 }
 
+struct IdleTimeoutReader<R> {
+    inner: R,
+    idle_timeout: Duration,
+    deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<R> IdleTimeoutReader<R> {
+    fn new(inner: R, idle_timeout: Duration) -> Self {
+        Self {
+            inner,
+            idle_timeout,
+            deadline: None,
+        }
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for IdleTimeoutReader<R> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        match tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut this.inner), cx, buf) {
+            std::task::Poll::Ready(Ok(())) => {
+                this.deadline = None;
+                std::task::Poll::Ready(Ok(()))
+            }
+            std::task::Poll::Ready(Err(err)) => {
+                this.deadline = None;
+                std::task::Poll::Ready(Err(err))
+            }
+            std::task::Poll::Pending => {
+                let timer = this
+                    .deadline
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(this.idle_timeout)));
+                if std::future::Future::poll(timer.as_mut(), cx).is_ready() {
+                    this.deadline = None;
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "progressive transcode stream idle timeout",
+                    )));
+                }
+                std::task::Poll::Pending
+            }
+        }
+    }
+}
+
 // Keep the lease with the open reader through EOF, cancellation or a dropped
 // HTTP response. Returning response headers alone does not end direct play.
 struct PlaybackReader<R> {
@@ -4521,7 +4693,7 @@ impl Module for MediaServerEngine {
     }
 
     fn description(&self) -> &'static str {
-        "Zero-rescan HTTP Range direct-play streamer, Jellyfin-compat API, Web Player, optional ffmpeg HW transcode, and Plex refresh hooks"
+        "Zero-rescan HTTP Range direct-play streamer, minimal 9-route Jellyfin progress/item shim, Web Player, optional ffmpeg HW transcode, and Plex refresh hooks (DLNA unsupported)"
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
@@ -12237,6 +12409,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dup_resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn p1_13_and_p1_18_idle_timeout_reader_and_dlna_jellyfin_honesty() {
+        let (_writer, reader_half) = tokio::io::duplex(1024);
+        let mut timed = IdleTimeoutReader::new(reader_half, Duration::from_millis(40));
+        let mut buf = [0u8; 32];
+        let err = timed
+            .read(&mut buf)
+            .await
+            .expect_err("stalled progressive reader must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        let dlna_cfg = MediaServerConfig {
+            enable_dlna: true,
+            ..Default::default()
+        };
+        assert!(MediaServerEngine::validate_config(&dlna_cfg).is_err());
+        assert!(MediaServerEngine::validate_config(&MediaServerConfig::default()).is_ok());
+
+        let db = Database::open_in_memory().unwrap();
+        let srv = MediaServerEngine::new(dlna_cfg, db);
+        let st = srv.status().await.unwrap();
+        assert_eq!(st.jellyfin_compat_scope, JELLYFIN_COMPAT_SHIM_SCOPE);
+        assert!(!st.dlna_supported);
+        assert_eq!(st.dlna_status_note, Some(DLNA_UNSUPPORTED_NOTE));
+        assert!(srv.description().contains("minimal 9-route Jellyfin"));
     }
 }
 

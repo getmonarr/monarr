@@ -432,7 +432,9 @@ impl Published {
             && (!self.protected || (t.is_private && self.satisfied_domain.as_ref().is_some_and(|d|
                 !d.is_empty() && t.tracker_domain.as_ref().is_some_and(|h| crate::tracker_domains_equivalent(h, d)))))
             && self.instance == t.instance_id
-            && self.hash == t.id
+            && (self.hash == t.id
+                || (t.backend == TransferBackendKind::Transmission
+                    && self.hash.eq_ignore_ascii_case(&t.info_hash)))
             && self
                 .v2
                 .as_ref()
@@ -780,10 +782,13 @@ async fn inspect(
     let [f] = t.files.as_slice() else {
         return Ok(None);
     };
-    if t.backend != TransferBackendKind::Qbittorrent
-        || t.state != TransferState::Seeding
+    if !matches!(
+        t.backend,
+        TransferBackendKind::Qbittorrent | TransferBackendKind::Transmission
+    ) || t.state != TransferState::Seeding
         || !valid_hash(&t.info_hash)
-        || t.id != t.info_hash
+        || (t.backend == TransferBackendKind::Qbittorrent && t.id != t.info_hash)
+        || t.id.trim().is_empty()
         || t.instance_id.trim().is_empty()
         || t.progress != 1.0
         || t.has_metadata == Some(false)

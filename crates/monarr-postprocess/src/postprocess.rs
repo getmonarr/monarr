@@ -39,6 +39,27 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
 
+pub(crate) fn sanitized_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env_clear();
+    cmd.env("LC_ALL", "C");
+    for key in [
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "LANG",
+        "TZ",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd
+}
+
 fn sync_temp_file(sidecar_path: &Path) -> Result<tempfile::NamedTempFile> {
     let parent = sidecar_path
         .parent()
@@ -2466,7 +2487,7 @@ impl SubtitleSyncEngine {
         let abs_input = std::path::absolute(&input)?;
         let abs_output = std::path::absolute(&tmp_out)?;
 
-        let mut cmd = Command::new(bin);
+        let mut cmd = sanitized_command(bin);
         if is_alass {
             // Keep positional ordering (`video`, `in`, `out`) for alass & mocks; all paths are absolute (`/...`).
             cmd.arg(&abs_video)
