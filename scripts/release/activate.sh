@@ -732,27 +732,25 @@ cp -p "$run/backup/monarr.db" "$run/db-verify/monarr.db"
 if [ -f "$run/backup/telemetry.db" ]; then
   cp -p "$run/backup/telemetry.db" "$run/db-verify/telemetry.db"
 fi
+cat > "$run/db-verify/verify.toml" <<'\''TOML'\''
+[general]
+data_dir = "/verify"
+TOML
 chmod 0755 "$run/db-verify"
-chmod 0644 "$run/db-verify"/*.db
+chmod 0644 "$run/db-verify/verify.toml" "$run/db-verify"/*.db
 
-# Run read-only `monarr db check` and `monarr db check --telemetry` against the temporary
-# disposable copies in an airgapped container, then prove original backups & live DBs are untouched.
-if docker run --rm --network none --pull=never --read-only --cap-drop ALL --entrypoint /monarr "$image" db check --help >/dev/null 2>&1; then
-  docker run --rm --network none --pull=never --cap-drop ALL \
+# Run read-only `monarr --config /verify/verify.toml db check` (and `--telemetry` when supported)
+# against the temporary disposable copies mounted strictly `:ro` in an airgapped container, then
+# prove original backups & live DBs remain byte-identical.
+db_check_help="$(docker run --rm --network none --pull=never --read-only --cap-drop ALL --entrypoint /monarr "$image" db check --help 2>&1 || true)"
+if printf '\''%s\n'\'' "$db_check_help" | grep -qi "check"; then
+  docker run --rm --network none --pull=never --read-only --cap-drop ALL \
     -v "$run/db-verify:/verify:ro" \
-    --entrypoint /monarr "$image" db check --db /verify/monarr.db >/dev/null 2>&1 \
-  || docker run --rm --network none --pull=never --cap-drop ALL \
-    -e MONARR_DATA_DIR=/verify \
-    -v "$run/db-verify:/verify" \
-    --entrypoint /monarr "$image" db check >/dev/null
-  if [ -f "$run/db-verify/telemetry.db" ]; then
-    docker run --rm --network none --pull=never --cap-drop ALL \
+    --entrypoint /monarr "$image" --config /verify/verify.toml db check >/dev/null
+  if [ -f "$run/db-verify/telemetry.db" ] && printf '\''%s\n'\'' "$db_check_help" | grep -q -- "--telemetry"; then
+    docker run --rm --network none --pull=never --read-only --cap-drop ALL \
       -v "$run/db-verify:/verify:ro" \
-      --entrypoint /monarr "$image" db check --telemetry --db /verify/telemetry.db >/dev/null 2>&1 \
-    || docker run --rm --network none --pull=never --cap-drop ALL \
-      -e MONARR_DATA_DIR=/verify \
-      -v "$run/db-verify:/verify" \
-      --entrypoint /monarr "$image" db check --telemetry >/dev/null
+      --entrypoint /monarr "$image" --config /verify/verify.toml db check --telemetry >/dev/null
   fi
 fi
 rm -rf "$run/db-verify"

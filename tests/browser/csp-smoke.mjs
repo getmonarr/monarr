@@ -31,7 +31,7 @@ import { fileURLToPath } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const REPO_ROOT = path.resolve(__dirname, "..", "..");
+const REPO_ROOT = path.resolve(process.env.MONARR_REPO_ROOT || path.join(__dirname, "..", ".."));
 
 const VIEWPORT_MATRIX = [
   { label: "desktop-1440x900-dark", width: 1440, height: 900, colorScheme: "dark", isMobile: false },
@@ -86,7 +86,7 @@ async function loadChromium() {
   }
   if (!executablePath) {
     throw new Error(
-      "No Chromium executable found. Run `npx playwright install chromium` in tests/browser/ or set PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH."
+      "No Chromium executable found. Run `npx --no-install playwright-core install chromium` in tests/browser/ or set PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH."
     );
   }
   return { chromium, executablePath };
@@ -156,6 +156,20 @@ async function startEphemeralMonarrDaemon(monarrBin) {
   const vaultKeyPath = path.join(tmpDir, "vault.key");
   fs.writeFileSync(vaultKeyPath, crypto.randomBytes(32).toString("hex") + "\n", { mode: 0o400 });
 
+  // Stub loopback sidecar responder for optional `assistant_url` and `tv_gateway_url`
+  // defaults so overview/ops views do not log 502 Bad Gateway console errors in headless smoke.
+  const stubServer = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: true, status: "ok", incidents: [], alerts: [] }));
+  });
+  await new Promise((resolve, reject) => {
+    stubServer.once("error", reject);
+    stubServer.listen(0, "127.0.0.1", resolve);
+  });
+  const stubAddr = stubServer.address();
+  const stubPort = typeof stubAddr === "object" && stubAddr ? stubAddr.port : 0;
+  const stubUrl = `http://127.0.0.1:${stubPort}`;
+
   const cfgPath = path.join(tmpDir, "monarr.toml");
   const toml = [
     "[general]",
@@ -168,6 +182,9 @@ async function startEphemeralMonarrDaemon(monarrBin) {
     "enable_mcp_http = false",
     "auth_bypass_local_lan = false",
     `auth_token = ${JSON.stringify(authToken)}`,
+    `assistant_url = ${JSON.stringify(stubUrl)}`,
+    `tv_gateway_url = ${JSON.stringify(stubUrl)}`,
+    "assistant_auto_triage = false",
     "",
     "[storage]",
     `download_roots = [${JSON.stringify(path.join(mediaDir, "downloads"))}]`,
@@ -201,14 +218,17 @@ async function startEphemeralMonarrDaemon(monarrBin) {
 
   const baseUrl = `http://127.0.0.1:${port}`;
   const stderrChunks = [];
+  const childEnv = { ...process.env };
+  for (const proxyKey of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) {
+    delete childEnv[proxyKey];
+  }
+  childEnv.MONARR_VAULT_KEY_FILE = vaultKeyPath;
+  childEnv.NO_PROXY = "127.0.0.1,localhost";
+  childEnv.no_proxy = "127.0.0.1,localhost";
+
   const child = spawn(monarrBin, ["--config", cfgPath, "serve"], {
     cwd: tmpDir,
-    env: {
-      ...process.env,
-      MONARR_VAULT_KEY_FILE: vaultKeyPath,
-      NO_PROXY: "127.0.0.1,localhost",
-      no_proxy: "127.0.0.1,localhost",
-    },
+    env: childEnv,
     stdio: ["ignore", "pipe", "pipe"],
   });
   child.stderr.on("data", (chunk) => {
@@ -220,6 +240,7 @@ async function startEphemeralMonarrDaemon(monarrBin) {
     await waitForHealth(baseUrl, authToken, 30_000);
   } catch (err) {
     child.kill("SIGTERM");
+    await new Promise((resolve) => stubServer.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });
     throw new Error(
       `Failed to boot monarr serve (${err instanceof Error ? err.message : err})\nstderr:\n${stderrChunks.join("")}`
@@ -237,6 +258,7 @@ async function startEphemeralMonarrDaemon(monarrBin) {
         child.kill("SIGKILL");
       }
     }
+    await new Promise((resolve) => stubServer.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   };
 
@@ -277,6 +299,8 @@ async function inspectPageUnderCell(browser, targetUrl, cell, authToken = "") {
         window.localStorage.setItem("monarr_theme", theme);
         window.localStorage.setItem("theme", theme);
         if (token) {
+          window.localStorage.setItem("monarr_token", token);
+          window.localStorage.setItem("monarr_bearer", token);
           window.localStorage.setItem("monarr_api_key", token);
           window.localStorage.setItem("monarr_auth_token", token);
         }

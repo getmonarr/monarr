@@ -56,17 +56,20 @@ FROM --platform=$BUILDPLATFORM ui-toolchain AS ui-builder
 
 WORKDIR /src
 
+COPY Cargo.toml Cargo.lock monarr.example.toml ./
+COPY docs/MCP_AND_API_AGENT_GUIDE.md docs/MCP_AND_API_AGENT_GUIDE.md
 COPY scripts/build_ui_wasm.sh scripts/monarr_css.rs scripts/monarr_js.rs scripts/monarr_wasm.rs scripts/
-COPY crates/monarr-ui crates/monarr-ui
-COPY crates/monarr-web/src/ui/globe.js crates/monarr-web/src/ui/player.js crates/monarr-web/src/ui/reader.js crates/monarr-web/src/ui/backlog.js crates/monarr-web/src/ui/workflows.js crates/monarr-web/src/ui/
+COPY crates crates
+COPY bin bin
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=monarr-sccache,target=/sccache,sharing=locked \
     --mount=type=cache,id=monarr-target-wasm,target=/target-wasm,sharing=locked \
+    --mount=type=cache,id=monarr-target-xtask,target=/target-xtask,sharing=locked \
     chmod +x scripts/build_ui_wasm.sh \
     && export RUSTC_WRAPPER=sccache SCCACHE_DIR=/sccache SCCACHE_CACHE_SIZE=4G CARGO_INCREMENTAL=0 \
-    && CARGO_TARGET_DIR=/target-wasm ./scripts/build_ui_wasm.sh \
+    && MONARR_HOST_TARGET_DIR=/target-xtask CARGO_TARGET_DIR=/target-wasm ./scripts/build_ui_wasm.sh \
     && sccache --show-stats \
     && (sccache --stop-server >/dev/null 2>&1 || true)
 

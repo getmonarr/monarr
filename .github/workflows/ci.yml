@@ -246,7 +246,7 @@ jobs:
           MONARR_BIN: ${{ github.workspace }}/target/debug/monarr
         run: |
           npm ci
-          npx playwright install --with-deps chromium
+          npx --no-install playwright-core install --with-deps chromium
           node csp-smoke.mjs --self-test
           node csp-smoke.mjs
 

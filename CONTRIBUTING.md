@@ -74,7 +74,7 @@ Additional targeted checks when modifying specific subsystems:
 - **Embedded Leptos WASM UI & Headless Browser CSP Smoke (`crates/monarr-ui`, `crates/monarr-web/src/ui`, `tests/browser/`):**
   ```bash
   ./scripts/build_ui_wasm.sh
-  (cd tests/browser && npm ci && MONARR_BIN=../../target/debug/monarr node csp-smoke.mjs)
+  (cd tests/browser && npm ci && npx --no-install playwright-core install chromium && MONARR_BIN=../../target/debug/monarr node csp-smoke.mjs)
   ```
   Both `wasm-opt` and `wasm-split` are mandatory (`scripts/build_ui_wasm.sh` fails closed without them; there is no unoptimized WASM bypass flag). The startup gzipped bundle (`monarr_ui_bg.wasm` + `monarr_ui.js` + `monarr_ui.css` + `monarr_boot.js`) must stay **<= 1 MiB (`1048576` bytes)** (warning above `921600` bytes / `900 KiB`), and the on-demand globe split (`globe.min.js` + `monarr_globe.js` + `monarr_globe_bg.wasm`) must stay **<= 64 KiB (`65536` bytes)**.
 - **Python assistant, docs parity & verifier tooling (`docker/assistant/`, `scripts/`):**
