@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Architecture &amp; Invariants — Monarr</title>
-  <meta name="description" content="Technical architecture of Monarr: 6-archetype capability consolidation across 29 selectable Cargo features, SQLite WAL EXCLUSIVE/FULL substrate, priority quota lanes, deep qBittorrent 4.x/5.x delta sync, POSIX inode provenance, and fail-closed security.">
+  <meta name="description" content="Technical architecture of Monarr: 6-archetype capability consolidation across 26 runtime modules (28 full Cargo flags), SQLite WAL EXCLUSIVE/FULL substrate, priority quota lanes, deep qBittorrent 4.x/5.x delta sync, POSIX inode provenance, and fail-closed security.">
   <meta name="theme-color" content="#070a0f">
   <link rel="canonical" href="https://getmonarr.com/architecture.html">
   <meta property="og:type" content="website">
@@ -15,7 +15,7 @@
   <meta property="og:image" content="https://getmonarr.com/assets/brand/og-image.png">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Monarr Architecture &amp; Systems Invariants">
-  <meta name="twitter:description" content="6 archetypes, 29 selectable Cargo features, SQLite WAL EXCLUSIVE/FULL, BEP-27 private-tracker isolation, and MCP two-phase confirm_token security.">
+  <meta name="twitter:description" content="6 archetypes, 26 runtime modules (28 Cargo flags), SQLite WAL EXCLUSIVE/FULL, BEP-27 private-tracker isolation, and MCP two-phase confirm_token security.">
   <meta name="twitter:image" content="https://getmonarr.com/assets/brand/og-image.png">
   <link rel="icon" href="assets/brand/favicon.ico" sizes="any">
   <link rel="icon" type="image/png" sizes="32x32" href="assets/brand/favicon-32.png">
@@ -97,8 +97,8 @@
             <div class="kpi-label">Structural Archetypes (A–F)</div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-value">29</div>
-            <div class="kpi-label">Compile-Time Cargo Features</div>
+            <div class="kpi-value">26 / 28</div>
+            <div class="kpi-label">Runtime Modules / Full Cargo Flags</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-value">0 -shm</div>
@@ -115,7 +115,7 @@
           <a class="jump-pill" href="#archetypes">6-Archetype Matrix</a>
           <a class="jump-pill" href="#sqlite-substrate">SQLite WAL Substrate</a>
           <a class="jump-pill" href="#quota-lanes">Priority Quota Lanes</a>
-          <a class="jump-pill" href="#bt-storage">Dual-Mode BT &amp; Storage</a>
+          <a class="jump-pill" href="#bt-storage">qBittorrent Fleet &amp; Storage</a>
           <a class="jump-pill" href="#security-model">Security &amp; Threat Model</a>
           <a class="jump-pill" href="#traits">Trait Contracts</a>
         </nav>
@@ -147,9 +147,9 @@
       <div class="container">
         <div class="section-header-stack">
           <span class="section-eyebrow">02 // First-Principles Consolidation</span>
-          <h2 class="section-title">6 Archetypes Mapping All 29 Selectable Cargo Features</h2>
+          <h2 class="section-title">6 Archetypes Mapping All 26 Runtime Modules (28 Cargo Flags)</h2>
           <p class="section-lead">
-            Every feature flag declared in <code class="mono-inline">bin/monarr/Cargo.toml</code> belongs to an explicit architectural archetype. Compile everything via <code class="mono-inline">default = ["full"]</code> or ship lean binaries such as <code class="mono-inline">nas-mediacenter</code> with runtime hot-toggling per module.
+            Every runtime module declared in <code class="mono-inline">crates/monarr-core/src/types.rs</code> belongs to an explicit architectural archetype. Compile everything via <code class="mono-inline">default = ["full"]</code> (26 runtime modules + <code class="mono-inline">maker</code> and <code class="mono-inline">reader-check</code> = 28 flags) or ship lean binaries such as <code class="mono-inline">nas-mediacenter</code> (21 modules, 23 flags including <code class="mono-inline">archive</code> and <code class="mono-inline">reader-check</code>) with runtime hot-toggling per module.
           </p>
         </div>
 
@@ -159,7 +159,7 @@
               <tr>
                 <th scope="col">Archetype</th>
                 <th scope="col">Shared Foundation</th>
-                <th scope="col">Cargo Features (29 Total)</th>
+                <th scope="col">Runtime Modules (26 Total)</th>
                 <th scope="col">Upstream *arr Equivalents</th>
                 <th scope="col">Isolated Dissimilar Domain Axes</th>
               </tr>
@@ -181,7 +181,6 @@
                     <code class="feature-tag feature-tag-accent">media-music</code>
                     <code class="feature-tag feature-tag-accent">media-books</code>
                     <code class="feature-tag feature-tag-accent">media-illustrated</code>
-                    <code class="feature-tag feature-tag-accent">reader-check</code>
                   </div>
                 </td>
                 <td>
@@ -225,14 +224,12 @@
                   <div class="feature-tags">
                     <code class="feature-tag feature-tag-accent">bt-external</code>
                     <code class="feature-tag feature-tag-accent">usenet</code>
-                    <code class="feature-tag feature-tag-accent">archive</code>
                     <code class="feature-tag feature-tag-accent">crossseed</code>
                     <code class="feature-tag feature-tag-accent">guardian</code>
-                    <code class="feature-tag feature-tag-accent">maker</code>
                   </div>
                 </td>
                 <td>
-                  qBittorrent 4.x/5.x (deep fleet engine), Transmission, Cleanuperr, Decluttarr, Swaparr, SABnzbd, NZBGet, cross-seed, qbit_manage, Unpackerr, mkbrr
+                  qBittorrent 4.x/5.x (deep fleet engine), Transmission, Cleanuperr, Decluttarr, Swaparr, SABnzbd, NZBGet, cross-seed, qbit_manage, Unpackerr (plus <code class="mono-inline">maker</code> CLI/API flag for mkbrr)
                 </td>
                 <td>
                   Strict BEP-27 <code class="mono-inline">private=1</code> enforcement, strict tracker whitelist routing, BEP-3 piece SHA-1 cross-seeding, HnR/ratio/bonus pruning, Zip-Slip safe unpack, deterministic <code class="mono-inline">.torrent</code> building
@@ -316,20 +313,20 @@
           <article class="panel-card">
             <div class="panel-card-header">
               <h3 class="panel-card-title">Profile: <code class="mono-inline">full</code> (Default)</h3>
-              <span class="badge badge-accent">29 / 29 features</span>
+              <span class="badge badge-accent">27 / 27 features</span>
             </div>
             <p class="panel-card-copy">
-              Ships the entire unified control plane: all media catalogs + reader checks, deep qBittorrent 4.x/5.x + Transmission clients, Usenet, archive unpack, cross-seeding, Guardian, transcode, integrity, Live TV, MediaServer, Plex, Web UI, and MCP.
+              Ships the entire unified control plane: all media catalogs, deep qBittorrent 4.x/5.x + Transmission clients, Usenet, cross-seeding, Guardian, transcode, integrity, Live TV, MediaServer, Plex, Web UI, and MCP.
             </p>
           </article>
 
           <article class="panel-card">
             <div class="panel-card-header">
               <h3 class="panel-card-title">Profile: <code class="mono-inline">nas-mediacenter</code></h3>
-              <span class="badge badge-ok">23 features · musl static</span>
+              <span class="badge badge-ok">21 features · musl static</span>
             </div>
             <p class="panel-card-copy">
-              Purpose-built static musl NAS profile: <code class="mono-inline">archive</code>, <code class="mono-inline">indexers</code>, <code class="mono-inline">bt-external</code>, <code class="mono-inline">media-tv</code>, <code class="mono-inline">media-movies</code>, <code class="mono-inline">media-subtitles</code>, <code class="mono-inline">media-feeds</code>, <code class="mono-inline">media-music</code>, <code class="mono-inline">media-books</code>, <code class="mono-inline">media-illustrated</code>, <code class="mono-inline">reader-check</code>, <code class="mono-inline">live-tv</code>, <code class="mono-inline">crossseed</code>, <code class="mono-inline">guardian</code>, <code class="mono-inline">racer</code>, <code class="mono-inline">collections</code>, <code class="mono-inline">policy-sync</code>, <code class="mono-inline">requests</code>, <code class="mono-inline">retention</code>, <code class="mono-inline">plex</code>, <code class="mono-inline">horizon</code>, <code class="mono-inline">web</code>, <code class="mono-inline">mcp</code>.
+              Purpose-built static musl NAS profile: <code class="mono-inline">indexers</code>, <code class="mono-inline">bt-external</code>, <code class="mono-inline">media-tv</code>, <code class="mono-inline">media-movies</code>, <code class="mono-inline">media-subtitles</code>, <code class="mono-inline">media-feeds</code>, <code class="mono-inline">media-music</code>, <code class="mono-inline">media-books</code>, <code class="mono-inline">media-illustrated</code>, <code class="mono-inline">live-tv</code>, <code class="mono-inline">crossseed</code>, <code class="mono-inline">guardian</code>, <code class="mono-inline">racer</code>, <code class="mono-inline">collections</code>, <code class="mono-inline">policy-sync</code>, <code class="mono-inline">requests</code>, <code class="mono-inline">retention</code>, <code class="mono-inline">plex</code>, <code class="mono-inline">horizon</code>, <code class="mono-inline">web</code>, <code class="mono-inline">mcp</code>.
             </p>
           </article>
 
@@ -530,17 +527,17 @@ PRAGMA quick_check(1);</pre>
               <span class="badge badge-ok">Hard-Disabled Leak Paths</span>
             </div>
             <p class="panel-card-copy">
-              <code class="mono-inline">SwarmPolicy::derive</code> hard-disables DHT, PEX, LSD, BEP-10 metadata exchange, WebSeeds, and fallback trackers whenever <code class="mono-inline">private=1</code> or a strict domain is present; deprecated override flags are ignored.
+              <code class="mono-inline">monarr-metainfo</code> and <code class="mono-inline">monarr-clients</code> enforce BEP-27 <code class="mono-inline">private=1</code> isolation, block public tracker edits on private torrents, and hard-reject unsafe <code class="mono-inline">web_ui_*</code> / <code class="mono-inline">autorun_*</code> preference writes.
             </p>
           </article>
 
           <article class="panel-card">
             <div class="panel-card-header">
-              <h3 class="panel-card-title">Strict Whitelist Verification</h3>
+              <h3 class="panel-card-title">Strict Whitelist &amp; 3-IP Egress Guard</h3>
               <span class="badge badge-warn">Fail-Closed</span>
             </div>
             <p class="panel-card-copy">
-              <code class="mono-inline">STRICT_WHITELIST_TRACKER_DOMAINS</code> (<code class="mono-inline">broadcasthe.net</code>, <code class="mono-inline">landof.tv</code>, <code class="mono-inline">passthepopcorn.me</code>) verify external qBittorrent/Transmission versions fail-closed before every admission.
+              <code class="mono-inline">STRICT_WHITELIST_TRACKER_DOMAINS</code> (<code class="mono-inline">broadcasthe.net</code>, <code class="mono-inline">landof.tv</code>, <code class="mono-inline">passthepopcorn.me</code>) verify external qBittorrent/Transmission versions, VPN interface health, and the <code class="mono-inline">&lt;= 3</code> egress-IP ceiling fail-closed before admission.
             </p>
           </article>
 
@@ -556,21 +553,21 @@ PRAGMA quick_check(1);</pre>
 
           <article class="panel-card">
             <div class="panel-card-header">
-              <h3 class="panel-card-title"><code class="mono-inline">ensure_no_symlink_escape</code></h3>
+              <h3 class="panel-card-title">Descriptor-Pinned <code class="mono-inline">openat(O_NOFOLLOW)</code></h3>
               <span class="badge badge-danger">Path Containment</span>
             </div>
             <p class="panel-card-copy">
-              Enforced on every preallocate, read, write, bitfield verify, move, and <code class="mono-inline">sync_data</code> call. Rejects <code class="mono-inline">..</code> traversal and any symlink inside <code class="mono-inline">save_root</code> while preserving valid parent ancestor mounts.
+              <code class="mono-inline">monarr-storage</code> pins directory descriptors via <code class="mono-inline">openat(O_NOFOLLOW)</code>, <code class="mono-inline">statat</code>, and <code class="mono-inline">unlinkat</code>, rejecting <code class="mono-inline">..</code> traversal and symlink escapes while verifying <code class="mono-inline">SafeHardlink</code> (<code class="mono-inline">nlink == 1</code>) before unlinking.
             </p>
           </article>
 
           <article class="panel-card">
             <div class="panel-card-header">
-              <h3 class="panel-card-title"><code class="mono-inline">min_free_disk_gib</code> &amp; <code class="mono-inline">fsync_on_complete</code></h3>
-              <span class="badge badge-info">Durability Reserve</span>
+              <h3 class="panel-card-title">2-Phase <code class="mono-inline">review_digest</code> Receipts</h3>
+              <span class="badge badge-info">Verified Cleanup</span>
             </div>
             <p class="panel-card-copy">
-              Polls free space every 15s (default <code class="mono-inline">1.0</code> GiB reserve), auto-pausing with a <code class="mono-inline">stopped</code> announce and <code class="mono-inline">low_disk_space_auto_pause</code> event if exhausted; flushes via <code class="mono-inline">sync_data()</code> before <code class="mono-inline">event=completed</code>.
+              Library storage, seeding cleanup, and duplicate deletions require a server-computed dry-run preview and cryptographic <code class="mono-inline">review_digest</code> receipt, aborting with HTTP <code class="mono-inline">409</code> if on-disk inodes change between review and execution.
             </p>
           </article>
         </div>

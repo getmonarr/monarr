@@ -217,22 +217,22 @@
 }
 
 /* Global Incognito / Screenshot Privacy Mask */
-:root[data-incognito="true"] :is(.sensitive-text,pre,.modal-head :is(h2,h3,.card-sub),.drawer-head :is(h2,h3,.card-sub),.toast-stack .toast:not(:has(>.flex)),.toast-stack .toast>.flex) {
+:root[data-incognito="true"] :is(.sensitive-text,textarea.sensitive-text,pre,.modal-head :is(h2,h3,.card-sub),.drawer-head :is(h2,h3,.card-sub),.toast-stack .toast:not(:has(>.flex)),.toast-stack .toast>.flex) {
   filter: blur(7px);
   user-select: none;
   transition: filter 0.15s ease;
 }
-:root[data-incognito="true"] :is(.sensitive-text,pre,.modal-head :is(h2,h3,.card-sub),.drawer-head :is(h2,h3,.card-sub),.toast-stack .toast:not(:has(>.flex)),.toast-stack .toast>.flex):hover {
+:root[data-incognito="true"] :is(.sensitive-text,textarea.sensitive-text,pre,.modal-head :is(h2,h3,.card-sub),.drawer-head :is(h2,h3,.card-sub),.toast-stack .toast:not(:has(>.flex)),.toast-stack .toast>.flex):hover {
   filter: blur(0px);
   transition: filter 0.15s ease 0.2s;
 }
 
 /* Poster art and media previews can spell out the title even while captions are masked. */
-:root[data-incognito="true"] :is(.poster-card :is(.poster-art img,.poster-fallback,.poster-title),.req-detail-hero img,.req-detail-poster,.radar-card-poster,.cal-insp-thumb,.item-thumb,.thumb-sm,.thumb-sm-ph,.yt-search-thumb,.yt-channel-banner,.yt-channel-avatar,.pipeline-video-thumb,.overlay-thumb,.artwork-preview img,.cal-premiere-poster) {
+:root[data-incognito="true"] :is(.poster-card :is(.poster-art img,.poster-fallback,.poster-title),.req-detail-hero img,.req-detail-poster,.radar-card-poster,.cal-insp-thumb,.item-thumb,.thumb-sm,.thumb-sm-ph,.yt-search-thumb,.yt-channel-banner,.yt-channel-avatar,.pipeline-video-thumb,.overlay-thumb,.artwork-preview img,.cal-premiere-poster,.reader-dialog img,.player-dialog video) {
   filter:blur(14px);
   transition:filter .15s ease;
 }
-:root[data-incognito="true"] :is(.poster-card :is(.poster-art img,.poster-fallback,.poster-title),.req-detail-hero img,.req-detail-poster,.radar-card-poster,.cal-insp-thumb,.item-thumb,.thumb-sm,.thumb-sm-ph,.yt-search-thumb,.yt-channel-banner,.yt-channel-avatar,.pipeline-video-thumb,.overlay-thumb,.artwork-preview img,.cal-premiere-poster):hover {
+:root[data-incognito="true"] :is(.poster-card :is(.poster-art img,.poster-fallback,.poster-title),.req-detail-hero img,.req-detail-poster,.radar-card-poster,.cal-insp-thumb,.item-thumb,.thumb-sm,.thumb-sm-ph,.yt-search-thumb,.yt-channel-banner,.yt-channel-avatar,.pipeline-video-thumb,.overlay-thumb,.artwork-preview img,.cal-premiere-poster,.reader-dialog img,.player-dialog video):hover {
   filter:none;
   transition-delay:.2s;
 }

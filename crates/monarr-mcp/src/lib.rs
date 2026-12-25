@@ -32,7 +32,7 @@ mod usenet;
 pub use tools::{is_destructive_tool, is_unconditionally_destructive_tool};
 
 #[cfg(test)]
-const EXPECTED_TOOL_COUNT: usize = 192;
+const EXPECTED_TOOL_COUNT: usize = 194;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_MCP_MESSAGE_BYTES: usize = 24 * 1024 * 1024;
@@ -7945,6 +7945,14 @@ mod tests {
             assert!(
                 tool_names.contains(&"monarr_bt_categories_tags"),
                 "toolset '{set_key}' must expose monarr_bt_categories_tags"
+            );
+            assert!(
+                tool_names.contains(&"monarr_qbit_categories_tags"),
+                "toolset '{set_key}' must expose monarr_qbit_categories_tags"
+            );
+            assert!(
+                tool_names.contains(&"monarr_qbit_peers_ban"),
+                "toolset '{set_key}' must expose monarr_qbit_peers_ban"
             );
             assert!(!tool_names.contains(&"monarr_status"));
 

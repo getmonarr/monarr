@@ -185,6 +185,7 @@ function expertJsonDetails(initialObj, buttonLabel, onSubmit) {
   const editor = inputField('Raw JSON Payload', {
     textarea: true,
     rows: 5,
+    cls: 'input-sm sensitive-text',
     value: JSON.stringify(initialObj, null, 2),
   });
   const submitBtn = btn('btn sm', buttonLabel, () => onSubmit(editor.inp));
@@ -473,7 +474,7 @@ function renderRequestsWorkflow(container, setStatus, dataset = {}) {
         const form = el('div', 'row wrap g-8');
         const tmdb = inputField('TMDB ID', {name: 'watchlist_tmdb', type: 'number', min: 1, placeholder: '603'});
         const kind = inputField('Kind', {name: 'watchlist_kind', select: true, options: [['movie', 'Movie'], ['tv', 'TV']], value: 'movie'});
-        const title = inputField('Title', {name: 'watchlist_title', placeholder: 'The Matrix'});
+        const title = inputField('Title', {name: 'watchlist_title', cls: 'input-sm sensitive-text', placeholder: 'The Matrix'});
         const autoReq = checkboxField('Auto-request if account sync is on', true, 'watchlist_auto_request');
         const addBtn = btn('btn sm primary', 'Add to Watchlist', async () => {
           const id = Number(tmdb.inp.value);
@@ -571,9 +572,9 @@ function renderRequestsWorkflow(container, setStatus, dataset = {}) {
         reqSelect.inp.classList.toggle('sensitive-text', true);
         const revHint = el('div', 'field-hint mono', 'Select a request to edit.');
         const quality = inputField('Quality Profile', {name: 'quality_profile', list: profileListId, placeholder: 'HD-1080p'});
-        const rootPath = inputField('Root Folder', {name: 'root_path', list: rootListId, placeholder: '/media/movies'});
+        const rootPath = inputField('Root Folder', {name: 'root_path', cls: 'input-sm sensitive-text', list: rootListId, placeholder: '/media/movies'});
         const seasons = inputField('Seasons (CSV)', {name: 'seasons', placeholder: '1, 2'});
-        const note = inputField('Note', {name: 'note', placeholder: 'Optional note'});
+        const note = inputField('Note', {name: 'note', cls: 'input-sm sensitive-text', placeholder: 'Optional note'});
         const is4k = checkboxField('4K', false, 'is_4k');
 
         let baseline = null;
@@ -705,12 +706,12 @@ function renderRequestsWorkflow(container, setStatus, dataset = {}) {
         const rootOptions = [['', 'Default root folder']];
         for (const r of roots) rootOptions.push([r, r]);
 
-        const usersInp = inputField('Users (CSV)', {name: 'rule_users', placeholder: 'alice, bob'});
+        const usersInp = inputField('Users (CSV)', {name: 'rule_users', cls: 'input-sm sensitive-text', placeholder: 'alice, bob'});
         const langInp = inputField('Language', {name: 'rule_language', placeholder: 'en'});
         const genreInp = inputField('Genre', {name: 'rule_genre', placeholder: 'Animation'});
         const keywordsInp = inputField('Keywords', {name: 'rule_keywords', placeholder: 'anime'});
         const profileSel = inputField('Quality Profile', {name: 'rule_profile_id', select: true, options: profileOptions});
-        const rootSel = inputField('Root Folder', {name: 'rule_root_folder', select: true, options: rootOptions});
+        const rootSel = inputField('Root Folder', {name: 'rule_root_folder', cls: 'input-sm sensitive-text', select: true, options: rootOptions});
         const tagsInp = inputField('Tag IDs (CSV)', {name: 'rule_tags', placeholder: '1, 2'});
 
         let editingRule;
@@ -1111,7 +1112,7 @@ function renderUsenetWorkflow(container, setStatus, dataset = {}) {
           const usage = (p.used_bytes ?? 0) + ' / ' + (p.limit_bytes ?? 'unlimited') + ' B';
           const badge = el('span', p.exhausted ? 'badge danger' : 'badge ok', usage);
           countdown(badge, usage + ' · reset in ', p.next_reset_at_utc, p.reset_countdown_secs);
-          row.append(el('span', 'fs-sm', label), badge);
+          row.append(el('span', 'fs-sm sensitive-text', label), badge);
           list.append(row);
         }
         statusWrap.append(list);
@@ -1199,8 +1200,8 @@ function renderUsenetWorkflow(container, setStatus, dataset = {}) {
 
         const providerOpts = Array.from(knownProviders).map(n => [n, n]);
         providerOpts.push(['__custom__', 'Custom provider…']);
-        const provSel = inputField('Provider', {name: 'quota_provider', select: true, options: providerOpts});
-        const customProv = inputField('Custom Provider Name', {name: 'quota_custom_provider', placeholder: 'eweka-primary'});
+        const provSel = inputField('Provider', {name: 'quota_provider', cls: 'input-sm sensitive-text', select: true, options: providerOpts});
+        const customProv = inputField('Custom Provider Name', {name: 'quota_custom_provider', cls: 'input-sm sensitive-text', placeholder: 'eweka-primary'});
         customProv.wrap.hidden = provSel.inp.value !== '__custom__';
         provSel.inp.addEventListener('change', () => {
           customProv.wrap.hidden = provSel.inp.value !== '__custom__';
@@ -1231,7 +1232,7 @@ function renderUsenetWorkflow(container, setStatus, dataset = {}) {
           }
           policies.forEach((p, idx) => {
             const r = el('div', 'row spread g-8');
-            r.append(el('span', 'fs-sm mono', p.provider_name + ' · ' + p.window + ' · ' + p.limit_bytes + ' B'));
+            r.append(el('span', 'fs-sm mono sensitive-text', p.provider_name + ' · ' + p.window + ' · ' + p.limit_bytes + ' B'));
             const acts = el('div', 'flex g-6');
             acts.append(
               btn('btn xs', 'Edit', () => {
@@ -1569,7 +1570,7 @@ function renderUsenetWorkflow(container, setStatus, dataset = {}) {
         const maxMib = inputField('Max Size (MiB)', {name: 'rss_max_mib', type: 'number', min: 0, placeholder: 'optional'});
         const cats = inputField('Categories (CSV)', {name: 'rss_categories', placeholder: 'tv, movies'});
 
-        const sampleTitle = inputField('Sample Item Title', {name: 'rss_item_title', value: 'Example.Show.S01E01.2160p.WEB-DL.mkv'});
+        const sampleTitle = inputField('Sample Item Title', {name: 'rss_item_title', cls: 'input-sm sensitive-text', value: 'Example.Show.S01E01.2160p.WEB-DL.mkv'});
         const sampleSize = inputField('Sample Size (MiB)', {name: 'rss_item_size_mib', type: 'number', min: 0, value: '2048'});
         const sampleCat = inputField('Sample Category', {name: 'rss_item_category', value: 'tv'});
 
@@ -1639,11 +1640,12 @@ function renderUsenetWorkflow(container, setStatus, dataset = {}) {
         });
         const rootInp = inputField('Approved Root', {
           name: 'sort_root',
+          cls: 'input-sm sensitive-text',
           list: rootDlId,
           value: roots[0] || '/media/movies',
         });
         const tplInp = inputField('Template', {name: 'sort_template', value: '{title} ({year})/{title}.{ext}'});
-        const titleInp = inputField('Title', {name: 'sort_title', value: 'The Matrix'});
+        const titleInp = inputField('Title', {name: 'sort_title', cls: 'input-sm sensitive-text', value: 'The Matrix'});
         const yearInp = inputField('Year', {name: 'sort_year', type: 'number', value: '1999'});
         const seasonInp = inputField('Season', {name: 'sort_season', type: 'number', placeholder: 'optional'});
         const episodeInp = inputField('Episode', {name: 'sort_episode', type: 'number', placeholder: 'optional'});
@@ -1735,9 +1737,9 @@ function renderMediaWorkflow(container, setStatus, dataset = {}) {
 
       const qualityInp = inputField('Quality (optional)', {name: 'file_quality', list: qDlId, placeholder: 'WEBDL-2160p'});
       const langInp = inputField('Languages (CSV)', {name: 'file_languages', placeholder: 'English'});
-      const groupInp = inputField('Release Group', {name: 'file_release_group', placeholder: 'NTb'});
+      const groupInp = inputField('Release Group', {name: 'file_release_group', cls: 'input-sm sensitive-text', placeholder: 'NTb'});
       const editionInp = inputField('Edition', {name: 'file_edition', placeholder: 'Extended'});
-      const sceneInp = inputField('Scene Name', {name: 'file_scene_name', placeholder: 'optional'});
+      const sceneInp = inputField('Scene Name', {name: 'file_scene_name', cls: 'input-sm sensitive-text', placeholder: 'optional'});
 
       let filesVersion = 0;
       const selectedFileIds = new Set();
@@ -1914,6 +1916,7 @@ function renderMediaWorkflow(container, setStatus, dataset = {}) {
       const row = el('div', 'row wrap g-8');
       const title = inputField('Release Title', {
         name: 'parse_title',
+        cls: 'input-sm sensitive-text',
         placeholder: 'Severance.S02E01.2160p.WEB-DL.DDP5.1.Atmos.DV.H.265-NTb',
       });
       const out = el('div', 'stack g-6');
@@ -2179,7 +2182,48 @@ function renderOfflineImportWorkflow(container, setStatus) {
   const sourceInst = inputField('Source Instance Label', {name: 'offline_source_instance', placeholder: 'readarr-main'});
   sourceInst.inp.classList.toggle('sensitive-text', true);
   const stageCheck = checkboxField('Stage into shadow catalog (files_moved: 0; unchecked = read-only dry-run preview)', false, 'offline_stage');
+  const stageWarn = el('div', 'banner warn', 'Live shadow-catalog staging armed: run Preview Dry-Run first to inspect parsed counts before writing to monarr.db.');
+  stageWarn.hidden = true;
+  stageCheck.inp.addEventListener('change', () => {
+    stageWarn.hidden = !stageCheck.inp.checked;
+  });
   const out = el('div', 'stack g-6');
+
+  async function runOfflineImport(forcePreview = false) {
+    const path = snapPath.inp.value.trim();
+    if (!path) {
+      setStatus('danger', 'Enter an absolute detached SQLite snapshot path.');
+      return;
+    }
+    const doStage = !forcePreview && stageCheck.inp.checked;
+    const controls = [mode, appSel, snapPath, sourceInst, stageCheck];
+    for (const {inp} of controls) inp.disabled = true;
+    out.replaceChildren();
+    try {
+      const endpoint = mode.inp.value === 'books'
+        ? '/api/v1/transition/import/books'
+        : '/api/v1/transition/import/comics';
+      setStatus('info', (doStage ? 'Staging' : 'Previewing') + ' offline snapshot…');
+      const body = {
+        app: appSel.inp.value,
+        snapshot_path: path,
+        source_instance: sourceInst.inp.value.trim() || appSel.inp.value,
+        stage_shadow: doStage,
+        stage: doStage,
+      };
+      const res = await api(endpoint, {method: 'POST', body});
+      if (typeof res.staged !== 'boolean') throw new Error('The server did not confirm the import mode. Check the staging records.');
+      out.replaceChildren(
+        el('div', 'banner ok', 'Snapshot processed (files_moved: ' + (res.files_moved ?? 0) + ', mode: ' + (res.staged ? 'staged' : 'dry-run preview') + ').'),
+        preJson(res),
+      );
+      setStatus('ok', 'Offline snapshot ' + (res.staged ? 'staged.' : 'preview ready.'));
+    } catch (err) {
+      setStatus('danger', err.message);
+    } finally {
+      for (const {inp} of controls) inp.disabled = false;
+    }
+  }
 
   const runRow = el('div', 'row wrap g-8');
   runRow.append(
@@ -2188,40 +2232,8 @@ function renderOfflineImportWorkflow(container, setStatus) {
     snapPath.wrap,
     sourceInst.wrap,
     stageCheck.wrap,
-    btn('btn sm primary', 'Run Offline Snapshot Import', async () => {
-      const path = snapPath.inp.value.trim();
-      if (!path) {
-        setStatus('danger', 'Enter an absolute detached SQLite snapshot path.');
-        return;
-      }
-      const controls = [mode, appSel, snapPath, sourceInst, stageCheck];
-      for (const {inp} of controls) inp.disabled = true;
-      out.replaceChildren();
-      try {
-        const endpoint = mode.inp.value === 'books'
-          ? '/api/v1/transition/import/books'
-          : '/api/v1/transition/import/comics';
-        setStatus('info', (stageCheck.inp.checked ? 'Staging' : 'Previewing') + ' offline snapshot…');
-        const body = {
-          app: appSel.inp.value,
-          snapshot_path: path,
-          source_instance: sourceInst.inp.value.trim() || appSel.inp.value,
-          stage_shadow: stageCheck.inp.checked,
-          stage: stageCheck.inp.checked,
-        };
-        const res = await api(endpoint, {method: 'POST', body});
-        if (typeof res.staged !== 'boolean') throw new Error('The server did not confirm the import mode. Check the staging records.');
-        out.replaceChildren(
-          el('div', 'banner ok', 'Snapshot processed (files_moved: ' + (res.files_moved ?? 0) + ', mode: ' + (res.staged ? 'staged' : 'dry-run preview') + ').'),
-          preJson(res),
-        );
-        setStatus('ok', 'Offline snapshot ' + (res.staged ? 'staged.' : 'preview ready.'));
-      } catch (err) {
-        setStatus('danger', err.message);
-      } finally {
-        for (const {inp} of controls) inp.disabled = false;
-      }
-    }),
+    btn('btn sm', 'Preview Dry-Run', () => runOfflineImport(true)),
+    btn('btn sm primary', 'Run Offline Snapshot Import', () => runOfflineImport(false)),
   );
 
   // Structured Books Variant Evaluator (ReadingVariantTarget vs ReadingVariantCandidate)
@@ -2313,7 +2325,7 @@ function renderOfflineImportWorkflow(container, setStatus) {
   );
 
   variantBox.append(targetRow, candRow, variantOut, expert.details);
-  container.append(runRow, out, variantBox);
+  container.append(runRow, stageWarn, out, variantBox);
   setStatus('info', 'Select a detached offline Books or Comics SQLite snapshot for read-only preview.');
 }
 
@@ -2358,7 +2370,7 @@ function renderIndexersWorkflow(container, setStatus) {
       const row = el('div', 'row spread g-8');
       const ok = Boolean(r.ok ?? r.passed);
       row.append(
-        el('span', 'fs-sm', (r.name || r.id || 'Indexer') + (r.error ? ' — ' + r.error : '')),
+        el('span', 'fs-sm sensitive-text', (r.name || r.id || 'Indexer') + (r.error ? ' — ' + r.error : '')),
         el('span', ok ? 'badge ok' : 'badge danger', ok ? 'OK' : 'Failed'),
       );
       list.append(row);
@@ -2412,19 +2424,31 @@ export async function openWorkflow(dataset = {}) {
   statusBanner.setAttribute('role', 'status');
   statusBanner.setAttribute('aria-live', 'polite');
 
+  const refreshedStamp = el('span', 'field-hint mono', '');
+  refreshedStamp.dataset.wfRefreshed = '';
+  function touchRefreshed() {
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, '0');
+    const mm = String(now.getMinutes()).padStart(2, '0');
+    const ss = String(now.getSeconds()).padStart(2, '0');
+    refreshedStamp.textContent = 'Last refreshed ' + hh + ':' + mm + ':' + ss;
+  }
+  touchRefreshed();
+
   function setStatus(tone, msg) {
     if (!dialog.isConnected) return;
     statusBanner.className = 'banner sensitive-text ' + tone;
     statusBanner.textContent = String(msg);
+    if (tone === 'ok') touchRefreshed();
   }
 
   const content = el('div', 'stack g-8');
   body.append(statusBanner, content);
 
-  const foot = el('div', 'modal-foot');
+  const foot = el('div', 'modal-foot spread');
   const closeFootBtn = el('button', 'btn sm ghost', 'Close');
   closeFootBtn.type = 'button';
-  foot.append(closeFootBtn);
+  foot.append(refreshedStamp, closeFootBtn);
 
   dialog.append(head, body, foot);
   document.body.append(dialog);

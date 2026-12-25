@@ -59,13 +59,22 @@ pub(crate) async fn kill_and_reap(child: &mut tokio::process::Child) {
 }
 
 fn regular_file(path: &Path) -> io::Result<File> {
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "symlinks and non-regular files are rejected",
+        ));
+    }
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // A FIFO at a supposed media path must not pin a blocking worker.
-        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        // A FIFO at a supposed media path must not pin a blocking worker,
+        // and symlinks must fail closed atomically via O_NOFOLLOW (`P2-05`).
+        options.custom_flags(
+            (rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW).bits() as i32,
+        );
     }
     let file = options.open(path)?;
     if !file.metadata()?.is_file() {

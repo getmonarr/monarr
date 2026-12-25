@@ -31,7 +31,7 @@
     <rect x="0" y="0" width="28" height="28" rx="7" fill="#101c30" stroke="#32c5f4" stroke-opacity="0.55" />
     <path d="M 7.5 20.5 V 7.5 H 10.2 L 14 13 L 17.8 7.5 H 20.5 V 20.5 H 17.8 V 12.2 L 14 17.6 L 10.2 12.2 V 20.5 Z" fill="#f8fafc" />
     <text x="40" y="13" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="13.5" font-weight="700" letter-spacing="0.4" fill="#f1f5f9">MONARR UNIFIED CONTROL PLANE</text>
-    <text x="40" y="28" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#8ea4bf">6 Archetypes -&gt; Shared SQLite WAL + EventBus + POSIX Inode Substrate -&gt; Dual-Mode BT, Vault, WASM UI &amp; MCP</text>
+    <text x="40" y="28" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#8ea4bf">6 Archetypes -&gt; Shared SQLite WAL + EventBus + POSIX Inode Substrate -&gt; qBit Fleet, Vault, WASM UI &amp; MCP</text>
 
     <rect x="760" y="1" width="304" height="26" rx="13" fill="#0d1e33" stroke="#32c5f4" stroke-opacity="0.4" />
     <text x="912" y="18" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" fill="#7ee2ff">Static Rust · #![forbid(unsafe_code)] · 0 Node.js</text>
@@ -65,7 +65,7 @@
     <rect x="0" y="10" width="4" height="42" rx="2" fill="#32c5f4" />
     <text x="16" y="25" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="13" font-weight="700" fill="#f1f5f9">A · Catalog Acquisition</text>
     <rect x="242" y="11" width="74" height="19" rx="9.5" fill="#0c263b" stroke="#32c5f4" stroke-opacity="0.4" />
-    <text x="279" y="24" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#7ee2ff">8 DOMAINS</text>
+    <text x="279" y="24" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#7ee2ff">6 DOMAINS</text>
     <text x="16" y="45" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#9fb0c7">Sonarr · Radarr · Lidarr · Books · Comics · Feeds</text>
 
     <!-- B -->
@@ -75,7 +75,7 @@
       <text x="16" y="25" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="13" font-weight="700" fill="#f1f5f9">B · Discovery &amp; Signal</text>
       <rect x="242" y="11" width="74" height="19" rx="9.5" fill="#102542" stroke="#4ba3f7" stroke-opacity="0.4" />
       <text x="279" y="24" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#93c5fd">4 LANES</text>
-      <text x="16" y="45" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#9fb0c7">Prowlarr · Autobrr Racer · Huntarr · Quota Reserve</text>
+      <text x="16" y="45" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#9fb0c7">Prowlarr · Autobrr Racer · Horizon · Quota Reserve</text>
     </g>
 
     <!-- C -->
@@ -115,7 +115,7 @@
       <text x="16" y="25" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="13" font-weight="700" fill="#f1f5f9">F · Requests, Retention &amp; Ops</text>
       <rect x="242" y="11" width="74" height="19" rx="9.5" fill="#0c263b" stroke="#32c5f4" stroke-opacity="0.4" />
       <text x="279" y="24" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#7ee2ff">OPS + UI</text>
-      <text x="16" y="45" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#9fb0c7">Seerr · Maintainerr · Notifiarr · Live TV · Horizon</text>
+      <text x="16" y="45" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#9fb0c7">Seerr · Maintainerr · Notifiarr · Live TV · Plex · MCP</text>
     </g>
   </g>
 
@@ -155,8 +155,8 @@
       <text x="227" y="23.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#6ee7b7">FAIL-CLOSED</text>
       <text x="14" y="50" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#cbd5e1">POSIX (dev, ino, nlink) physical graph</text>
       <text x="14" y="70" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#cbd5e1">SafetyVerdict: HnR lock &amp; nlink &gt; 1 guard</text>
-      <text x="14" y="90" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#8ea4bf">ensure_no_symlink_escape inside root</text>
-      <text x="14" y="108" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#8ea4bf">min_free_disk_gib reserve + fsync flush</text>
+      <text x="14" y="90" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#8ea4bf">openat(O_NOFOLLOW) + SafeHardlink (nlink == 1)</text>
+      <text x="14" y="108" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#8ea4bf">2-phase review_digest + RemotePathMapping</text>
     </g>
   </g>
 
@@ -215,6 +215,6 @@
 
   <!-- Footer Strip -->
   <line x1="28" y1="526" x2="1092" y2="526" stroke="#1b2b43" stroke-width="1" />
-  <text x="28" y="544" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#7c93af">INVARIANTS: Zero Circular Crates · 25 Compile-Time Cargo Features · Runtime Module Hot-Toggle · Additive *arr API Compat</text>
+  <text x="28" y="544" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#7c93af">INVARIANTS: Zero Circular Crates · 26 Runtime Modules (28 Cargo Flags) · Runtime Module Hot-Toggle · Additive *arr API Compat</text>
   <text x="1092" y="544" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#32c5f4">getmonarr.com</text>
 </svg>

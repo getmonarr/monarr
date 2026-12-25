@@ -22,7 +22,7 @@ Use this four-layer ladder across landing hero copy, release notes, and document
 1. **L1 — Core Promise (What it replaces):**
    *Consolidate the fragmented `*arr` stack into one static Rust binary.*
 2. **L2 — Architectural Proof (Why it is structurally sound):**
-   *24 compile-time Cargo capabilities across 6 archetypes sharing one SQLite WAL (`EXCLUSIVE` / `FULL`), one in-process `EventBus`, an incremental qBittorrent `sync/maindata` engine, and physical `(dev, ino, nlink)` file provenance.*
+   *26 runtime modules (28 compile-time Cargo feature flags in `full`, 21 modules / 23 flags in `nas-mediacenter`) across 6 archetypes sharing one SQLite WAL (`EXCLUSIVE` / `FULL`), one in-process `EventBus`, an incremental qBittorrent `sync/maindata` engine, and physical `(dev, ino, nlink)` file provenance.*
 3. **L3 — Safety & Trust Guarantees (Why it will not break your NAS or tracker account):**
    *`#![forbid(unsafe_code)]`, fail-closed BTN qBittorrent version whitelisting, BEP-27 private-torrent guards, AES-256-GCM write-only vault, canonical path-mapping + `SafeHardlink` guards, and dry-run-first destructive confirms.*
 4. **L4 — Concrete Action (How to run or inspect it right now):**
@@ -77,7 +77,7 @@ Never use the following clichés in `brand/`, `site/`, release notes, or UI copy
 | Forbidden Word / Phrase | Why It Fails | Verified Replacement |
 |---|---|---|
 | `blazingly fast` / `blazing fast` | Empty Rust cliché | `compiled native Rust`, `sub-second IRC announce matching`, `60fps WebGL2 canvas` |
-| `revolutionary` / `game-changing` | Unfalsifiable hype | `consolidates 24 modular capabilities across 6 archetypes onto one SQLite WAL` |
+| `revolutionary` / `game-changing` | Unfalsifiable hype | `consolidates 26 runtime modules (28 Cargo flags) across 6 archetypes onto one SQLite WAL` |
 | `AI-powered` / `magical` | Obscures actual protocol | `native JSON-RPC 2.0 MCP server with 9 toolsets and 2-phase confirm tokens` |
 | `military-grade` / `unhackable` | False security claim | `AES-256-GCM write-only vault`, `#![forbid(unsafe_code)]`, `fail-closed bind & Host guards` |
 | `zero-config` / `effortless` | Misleads ops expectations | `documented safe-by-default config via monarr init-config`, `dry_run = true by default` |
@@ -95,7 +95,7 @@ Never use the following clichés in `brand/`, `site/`, release notes, or UI copy
 > Monarr unifies TV, movie, feed, subtitle, indexer, racing, cross-seed, retention, request, and media server workflows on top of deep qBittorrent 4.x/5.x integration in a single `#![forbid(unsafe_code)]` Rust binary backed by SQLite WAL (`EXCLUSIVE`/`FULL`), an AES-256-GCM vault, a `<= 1 MiB` gzipped Leptos WASM console, and a guarded MCP server.
 
 ### Standard Technical Boilerplate (~120 words)
-> **Monarr** (`getmonarr.com`) replaces fragmented multi-runtime `*arr` container stacks with one modular Rust monorepo licensed under `MIT OR Apache-2.0`. Across 6 architectural archetypes and 24 compile-time Cargo feature flags, all modules share one `monarr.db` SQLite WAL database (`PRAGMA locking_mode=EXCLUSIVE`, `PRAGMA synchronous=FULL`), one in-process `EventBus`, and physical POSIX `(dev, ino, nlink)` file provenance.
+> **Monarr** (`getmonarr.com`) replaces fragmented multi-runtime `*arr` container stacks with one modular Rust monorepo licensed under `MIT OR Apache-2.0`. Across 6 architectural archetypes and 26 runtime modules (28 `full` Cargo feature flags, or 21 modules / 23 flags in `nas-mediacenter`), all modules share one `monarr.db` SQLite WAL database (`PRAGMA locking_mode=EXCLUSIVE`, `PRAGMA synchronous=FULL`), one in-process `EventBus`, and physical POSIX `(dev, ino, nlink)` file provenance.
 >
 > Designed for strict private tracker compliance and headless AI automation alike, Monarr pairs deep qBittorrent 4.x/5.x incremental `sync/maindata` fleet control with fail-closed tracker whitelist verification, VPN kill-switch monitoring, priority indexer quota lanes, an embedded zero-Node.js Web UI (`<= 1 MiB` gz), and a native MCP server protected by untrusted data fencing and 2-phase single-use confirmation tokens.
 
@@ -103,7 +103,7 @@ Never use the following clichés in `brand/`, `site/`, release notes, or UI copy
 
 ```markdown
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-0070a8)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.85%2B_%23!%5Bforbid(unsafe_code)%5D-0b1120)](#verification-gates)
+[![Rust](https://img.shields.io/badge/rust-1.99%2B_%23!%5Bforbid(unsafe_code)%5D-0b1120)](#verification-gates)
 ```
 
 ```bash

@@ -201,10 +201,11 @@ async fn jf_livetv_info(
     }
     let sources = engine.db().list_livetv_sources().await.unwrap_or_default();
     let enabled_sources = sources.iter().filter(|s| s.enabled).count();
+    let home_page_url = normalize_base_url(engine.config().hdhr_base_url.as_deref(), &headers);
     Json(json!({
         "Services": [{
             "Name": "Monarr LiveTV",
-            "HomePageUrl": "https://monarr.local",
+            "HomePageUrl": home_page_url,
             "Status": "Ok",
             "Version": env!("CARGO_PKG_VERSION"),
             "HasUpdateAvailable": false,

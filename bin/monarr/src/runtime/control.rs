@@ -6324,9 +6324,11 @@ impl ControlPlane for MonarrRuntime {
     async fn seerr_auth_check(&self) -> Result<Value> {
         let user_count = self.auth_service.count_users().await?;
         let admin_count = self.auth_service.count_admins().await?;
+        let enabled_admin_count = self.db.count_enabled_admin_users().await?;
         Ok(json!({
             "users_total": user_count,
             "admins_total": admin_count,
+            "enabled_admins_total": enabled_admin_count,
             "setup_required": user_count == 0,
         }))
     }

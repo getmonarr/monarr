@@ -105,31 +105,72 @@ async fn run(
 }
 
 async fn cli() -> Result<()> {
-    let args: Vec<_> = std::env::args().collect();
-    let mode = match args.as_slice() {
-        [_, mode]
-            if matches!(
-                mode.as_str(),
-                "--check" | "--check-trusted" | "--apply" | "--apply-trusted"
-            ) =>
-        {
-            mode
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let mut mode: Option<String> = None;
+    let mut queue_db = std::env::var("MONARR_REFRESH_QUEUE_DB")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "/queue/monarr.db".to_string());
+    let mut library_root = std::env::var("MONARR_REFRESH_LIBRARY_ROOT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "/data/Library".to_string());
+    let mut policy_file = std::env::var("MONARR_REFRESH_POLICY_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "/policy/subtitles.json".to_string());
+    let mut ffprobe_bin = std::env::var("MONARR_REFRESH_FFPROBE_BIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "/usr/bin/ffprobe".to_string());
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            m @ ("--check" | "--check-trusted" | "--apply" | "--apply-trusted") => {
+                if mode.replace(m.to_string()).is_some() {
+                    return Err("specify exactly one mode flag".into());
+                }
+                idx += 1;
+            }
+            "--queue-db" if idx + 1 < args.len() => {
+                queue_db.clone_from(&args[idx + 1]);
+                idx += 2;
+            }
+            "--library-root" if idx + 1 < args.len() => {
+                library_root.clone_from(&args[idx + 1]);
+                idx += 2;
+            }
+            "--policy-file" if idx + 1 < args.len() => {
+                policy_file.clone_from(&args[idx + 1]);
+                idx += 2;
+            }
+            "--ffprobe-bin" if idx + 1 < args.len() => {
+                ffprobe_bin.clone_from(&args[idx + 1]);
+                idx += 2;
+            }
+            _ => {
+                return Err(
+                    "explicit --check, --check-trusted, --apply, or --apply-trusted required"
+                        .into(),
+                );
+            }
         }
-        _ => {
-            return Err(
-                "explicit --check, --check-trusted, --apply, or --apply-trusted required".into(),
-            )
-        }
+    }
+    let Some(mode) = mode else {
+        return Err(
+            "explicit --check, --check-trusted, --apply, or --apply-trusted required".into(),
+        );
     };
-    let policy = serde_json::from_reader(File::open("/policy/subtitles.json")?.take(16_384))?;
+    let policy = serde_json::from_reader(File::open(&policy_file)?.take(16_384))?;
     let batch: Vec<Selection> = serde_json::from_reader(std::io::stdin().lock().take(256 * 1024))?;
     let report = run(
-        Path::new("/queue/monarr.db"),
-        Path::new("/data/Library"),
-        Path::new("/usr/bin/ffprobe"),
+        Path::new(&queue_db),
+        Path::new(&library_root),
+        Path::new(&ffprobe_bin),
         &policy,
         &batch,
-        mode,
+        &mode,
     )
     .await?;
     println!("{}", serde_json::to_string(&report)?);

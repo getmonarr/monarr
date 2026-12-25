@@ -205,9 +205,9 @@ D.addEventListener('click', async e => {
     const app = Q('#app');
     const hit = (p, k, x) => p === x || (k === 'usenet' ? p.startsWith('/pipeline/usenet') : k === 'offline-import' ? p === '/transition' || p.startsWith(x + '/') : k === 'indexers' ? p === '/settings' || p.startsWith(x + '/') : p.startsWith(x + '/'));
     const sync = () => {
-      const p = location.pathname || '', sh = Q('.app-shell'), show = !Q('.auth-gate') && !!sh && !p.startsWith('/globe') && !Q('#tab-globe,.mass-bar,.confirm-layer');
-      const host = Q('main.app-main') || sh || app || D.body;
-      if (nav.parentElement !== host) host.append(nav);
+      const sh = Q('.app-shell'), host = Q('#monarr-workflows-slot') || Q('main.app-main') || sh || app || D.body;
+      if (host && nav.parentElement !== host) host.append(nav);
+      const p = location.pathname || '', show = !Q('.auth-gate') && !!sh && !p.startsWith('/globe') && !Q('#tab-globe,.mass-bar,.confirm-layer');
       nav.hidden = !show;
       nav.style.display = show ? '' : 'none';
       for (const [b, k, x] of pills) b.className = hit(p, k, x) ? C + ' primary' : C;

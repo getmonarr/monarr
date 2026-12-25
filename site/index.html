@@ -4,14 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Monarr — Single-Binary Rust *arr Stack, qBittorrent Control Plane &amp; MCP Server</title>
-  <meta name="description" content="Monarr consolidates 29 modular *arr capabilities, deep qBittorrent 4.x/5.x fleet orchestration, Usenet, cross-seeding, media serving, and a 2-phase MCP server into one static Rust binary backed by SQLite WAL and a <= 1 MiB Leptos WASM UI.">
+  <meta name="description" content="Monarr consolidates 26 runtime *arr modules (28 compile-time Cargo flags), deep qBittorrent 4.x/5.x fleet orchestration, Usenet, cross-seeding, media serving, and a 2-phase MCP server into one static Rust binary backed by SQLite WAL and a <= 1 MiB Leptos WASM UI.">
   <meta name="theme-color" content="#070a0f">
   <link rel="canonical" href="https://getmonarr.com/">
 
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Monarr">
   <meta property="og:title" content="Monarr — One Static Rust Binary for Your Entire *arr Stack">
-  <meta property="og:description" content="29 compile-time Cargo modules across 6 archetypes on one exclusive SQLite WAL substrate, with BEP-27 strict compliance, POSIX inode provenance, and 2-phase MCP governance.">
+  <meta property="og:description" content="26 runtime modules (28 full Cargo flags) across 6 archetypes on one exclusive SQLite WAL substrate, with BEP-27 strict compliance, POSIX inode provenance, and 2-phase MCP governance.">
   <meta property="og:url" content="https://getmonarr.com/">
   <meta property="og:image" content="https://getmonarr.com/assets/brand/og-image.png">
 
@@ -130,8 +130,8 @@
 
           <div class="hero-metrics" aria-label="Verified architecture metrics">
             <div class="hero-metric">
-              <span class="hero-metric-val">6 / 29</span>
-              <span class="hero-metric-lbl">Archetypes / Cargo features</span>
+              <span class="hero-metric-val">6 / 26</span>
+              <span class="hero-metric-lbl">Archetypes / Runtime modules (28 flags)</span>
             </div>
             <div class="hero-metric">
               <span class="hero-metric-val">EXCLUSIVE</span>
@@ -175,25 +175,25 @@
       </div>
     </section>
 
-    <!-- 2. Interactive 6-Archetype / 29-Feature Stack Consolidation & Build Profile Builder -->
+    <!-- 2. Interactive 6-Archetype / 26-Module Stack Consolidation & Build Profile Builder -->
     <section id="feature-builder" class="section-band" aria-labelledby="builder-heading">
       <div class="container">
         <div class="section-head">
           <span class="section-eyebrow">Modular Cargo Architecture</span>
-          <h2 id="builder-heading" class="section-title">Six Archetypes. Twenty-Nine Compile-Time Features.</h2>
+          <h2 id="builder-heading" class="section-title">Six Archetypes. Twenty-Six Runtime Modules (28 Cargo Flags).</h2>
           <p class="section-lead">
-            Ship the full media automation platform in one binary, select the <code>nas-mediacenter</code> profile for lean NAS / Plex deployments, or strip down to headless <code>bt-external,mcp</code> for qBittorrent agent control. Any compiled module can also be toggled cleanly at runtime.
+            Ship the full media automation platform in one binary (<code>full</code>: 26 runtime modules, 28 Cargo flags including <code>maker</code> and <code>reader-check</code>), select <code>nas-mediacenter</code> (21 modules, 23 flags) for lean NAS / Plex deployments, or strip down to headless <code>bt-external,mcp</code>. Any compiled module can also be toggled cleanly at runtime.
           </p>
         </div>
 
         <div class="builder-toolbar" role="region" aria-label="Cargo build profile presets">
           <div class="preset-group">
-            <button type="button" class="preset-btn active" data-profile-preset="full" aria-pressed="true">Full Stack (29)</button>
-            <button type="button" class="preset-btn" data-profile-preset="nas-mediacenter" aria-pressed="false">NAS MediaCenter (23)</button>
+            <button type="button" class="preset-btn active" data-profile-preset="full" aria-pressed="true">Full Stack (26 modules · 28 flags)</button>
+            <button type="button" class="preset-btn" data-profile-preset="nas-mediacenter" aria-pressed="false">NAS MediaCenter (21 modules · 23 flags)</button>
             <button type="button" class="preset-btn" data-profile-preset="qbit-mcp" aria-pressed="false">Headless qBit + MCP (2)</button>
             <button type="button" class="preset-btn" data-profile-preset="custom" aria-pressed="false">Custom</button>
           </div>
-          <span id="feature-count-badge" class="badge badge-accent">29 / 29 modules · full</span>
+          <span id="feature-count-badge" class="badge badge-accent">26 / 26 runtime modules · full</span>
         </div>
 
         <div class="archetype-grid">
@@ -203,9 +203,9 @@
                 <div class="archetype-code">Archetype A</div>
                 <h3 class="archetype-title">Catalog Acquisition</h3>
               </div>
-              <span class="badge badge-accent" data-archetype-count>7/7</span>
+              <span class="badge badge-accent" data-archetype-count>6/6</span>
             </div>
-            <p class="archetype-desc">Shared <code>CatalogItem</code>, <code>ExternalIdRef</code>, quality profiles, reader verification, and atomic hardlink imports across TV, Movies, Feeds, Music, Books, and Comics.</p>
+            <p class="archetype-desc">Shared <code>CatalogItem</code>, <code>ExternalIdRef</code>, quality profiles, and atomic hardlink imports across TV, Movies, Feeds, Music, Books, and Comics.</p>
             <div class="chip-list">
               <button type="button" class="feature-chip active" data-feature-chip="media-tv" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-tv <span class="feature-chip-eq">Sonarr</span></button>
               <button type="button" class="feature-chip active" data-feature-chip="media-movies" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-movies <span class="feature-chip-eq">Radarr</span></button>
@@ -213,7 +213,6 @@
               <button type="button" class="feature-chip active" data-feature-chip="media-music" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-music <span class="feature-chip-eq">Music</span></button>
               <button type="button" class="feature-chip active" data-feature-chip="media-books" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-books <span class="feature-chip-eq">Books</span></button>
               <button type="button" class="feature-chip active" data-feature-chip="media-illustrated" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-illustrated <span class="feature-chip-eq">Comics</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="reader-check" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>reader-check <span class="feature-chip-eq">EPUB/CBZ</span></button>
             </div>
           </article>
 
@@ -225,7 +224,7 @@
               </div>
               <span class="badge badge-accent" data-archetype-count>3/3</span>
             </div>
-            <p class="archetype-desc">Priority quota lanes (<code>Interactive &gt; RacerAnnounce &gt; RssSync &gt; BacklogHunt</code>) with <code>interactive_reserve</code>, IRC announce racing, and Horizon radar.</p>
+            <p class="archetype-desc">Priority quota lanes (<code>Interactive &gt; RacerAnnounce &gt; RssSync &gt; BacklogHunt</code>) with <code>interactive_reserve</code> and Horizon release intelligence.</p>
             <div class="chip-list">
               <button type="button" class="feature-chip active" data-feature-chip="indexers" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>indexers <span class="feature-chip-eq">Prowlarr</span></button>
               <button type="button" class="feature-chip active" data-feature-chip="racer" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>racer <span class="feature-chip-eq">autobrr</span></button>
@@ -239,16 +238,14 @@
                 <div class="archetype-code">Archetype C</div>
                 <h3 class="archetype-title">Transport &amp; Seed Lifecycle</h3>
               </div>
-              <span class="badge badge-accent" data-archetype-count>6/6</span>
+              <span class="badge badge-accent" data-archetype-count>4/4</span>
             </div>
-            <p class="archetype-desc">Deep qBittorrent 4.x/5.x incremental fleet engine (+ Transmission), Usenet, Zip-Slip safe archive unpack, BEP-3/BEP-52 piece cross-seeding, Guardian HnR locks, and torrent maker.</p>
+            <p class="archetype-desc">Deep qBittorrent 4.x/5.x incremental fleet engine (+ Transmission), Usenet, BEP-3/BEP-52 piece cross-seeding, and Guardian HnR locks (plus <code>maker</code> CLI/API flag).</p>
             <div class="chip-list">
               <button type="button" class="feature-chip active" data-feature-chip="bt-external" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>bt-external <span class="feature-chip-eq">qBit/TR</span></button>
               <button type="button" class="feature-chip active" data-feature-chip="usenet" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>usenet <span class="feature-chip-eq">SAB/NZB</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="archive" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>archive <span class="feature-chip-eq">Unpackerr</span></button>
               <button type="button" class="feature-chip active" data-feature-chip="crossseed" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>crossseed <span class="feature-chip-eq">BEP-3</span></button>
               <button type="button" class="feature-chip active" data-feature-chip="guardian" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>guardian <span class="feature-chip-eq">qbit_manage</span></button>
-              <button type="button" class="feature-chip active" data-feature-chip="maker" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>maker <span class="feature-chip-eq">mkbrr</span></button>
             </div>
           </article>
 
@@ -260,7 +257,7 @@
               </div>
               <span class="badge badge-accent" data-archetype-count>4/4</span>
             </div>
-            <p class="archetype-desc">Inode-guarded post-processing: sidecar subtitles, copy-on-write transcoding when <code>nlink &gt; 1</code> or HnR-locked, magic-byte integrity checks, and smart collections.</p>
+            <p class="archetype-desc">Inode-guarded post-processing: sidecar subtitle sync, copy-on-write transcoding when <code>nlink &gt; 1</code> or HnR-locked, container integrity checks, and smart collections.</p>
             <div class="chip-list">
               <button type="button" class="feature-chip active" data-feature-chip="media-subtitles" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-subtitles <span class="feature-chip-eq">Bazarr</span></button>
               <button type="button" class="feature-chip active" data-feature-chip="transcode" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>transcode <span class="feature-chip-eq">Tdarr</span></button>
@@ -337,7 +334,7 @@
 
         <div class="preview-tabs-bar" role="tablist" aria-label="Control Plane Preview Tabs">
           <button type="button" id="preview-tab-provenance" class="tab-btn active" role="tab" aria-selected="true" aria-controls="preview-panel-provenance" data-preview-tab="provenance" tabindex="0">Unified Inode Provenance Graph</button>
-          <button type="button" id="preview-tab-bep27" class="tab-btn" role="tab" aria-selected="false" aria-controls="preview-panel-bep27" data-preview-tab="bep27" tabindex="-1">BEP-27 &amp; Dual-Mode BT</button>
+          <button type="button" id="preview-tab-bep27" class="tab-btn" role="tab" aria-selected="false" aria-controls="preview-panel-bep27" data-preview-tab="bep27" tabindex="-1">BEP-27 &amp; qBittorrent Fleet</button>
           <button type="button" id="preview-tab-mcp" class="tab-btn" role="tab" aria-selected="false" aria-controls="preview-panel-mcp" data-preview-tab="mcp" tabindex="-1">MCP Cryptographic confirm_token</button>
         </div>
 

@@ -816,7 +816,7 @@ enum QbitCommands {
 
 #[derive(Subcommand)]
 enum DbCommands {
-    /// Run PRAGMA quick_check (or full PRAGMA integrity_check with --full)
+    /// Run PRAGMA quick_check (or full PRAGMA integrity_check with --full) strictly read-only
     Check {
         /// Run full B-tree / index PRAGMA integrity_check instead of quick_check
         #[arg(long)]
@@ -824,6 +824,9 @@ enum DbCommands {
         /// Open strictly read-only without startup quick_check (for inspecting a damaged DB)
         #[arg(long)]
         allow_corrupt_readonly: bool,
+        /// Inspect sibling telemetry.db read-only instead of monarr.db
+        #[arg(long)]
+        telemetry: bool,
     },
     /// Flush WAL frames cleanly into the main database file (PRAGMA wal_checkpoint(TRUNCATE))
     Checkpoint,
@@ -926,6 +929,12 @@ enum SecretsCommands {
         /// Overwrite existing stored passkey if a different passkey is extracted
         #[arg(long)]
         overwrite: bool,
+    },
+    /// Atomically rotate the offline Vault master key (.vault.key), backing up the previous key and re-sealing all Vault-encrypted DB records with AAD verification
+    RotateKey {
+        /// Optional backup path for the previous vault key (defaults to <key_path>.bak)
+        #[arg(long)]
+        backup_path: Option<PathBuf>,
     },
 }
 
@@ -1591,7 +1600,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 obj.insert("quick_check".into(), serde_json::json!(quick_check));
             }
             println!("{}", serde_json::to_string_pretty(&status)?);
-            let _ = rt.shutdown(Duration::from_secs(3)).await;
+            let _ = rt.shutdown(std::time::Duration::from_secs(3)).await;
             if !db_healthy {
                 anyhow::bail!("database health check failed: {quick_check:?}");
             }
@@ -2270,6 +2279,12 @@ async fn async_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Secrets { action } => {
+            if let SecretsCommands::RotateKey { backup_path } = action {
+                let cfg = MonarrConfig::load_or_default(&cli.config)?;
+                let report = rotate_vault_master_key_offline(&cfg, backup_path.as_deref()).await?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
             if let SecretsCommands::ImportBtnFromProwlarr {
                 from_file: None, ..
             } = &action
@@ -2376,6 +2391,9 @@ async fn async_main(cli: Cli) -> Result<()> {
                     let res = rt.secrets_extract_passkey(payload).await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
+                SecretsCommands::RotateKey { .. } => {
+                    unreachable!("RotateKey is dispatched offline before MonarrRuntime startup");
+                }
                 }
                 Ok(())
             }
@@ -2420,34 +2438,17 @@ async fn async_main(cli: Cli) -> Result<()> {
                 DbCommands::Check {
                     full,
                     allow_corrupt_readonly,
+                    telemetry,
                 } => {
-                    let db = if allow_corrupt_readonly {
-                        monarr_db::Database::open_readonly_for_recovery(&db_path)?
-                    } else {
-                        monarr_db::Database::open(&db_path)?
-                    };
-                    let rows = if full {
-                        db.integrity_check().await?
-                    } else {
-                        db.quick_check().await?
-                    };
-                    let ok = rows.len() == 1 && rows[0].eq_ignore_ascii_case("ok");
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "db_path": db_path,
-                            "mode": if full { "integrity_check" } else { "quick_check" },
-                            "read_only_recovery": allow_corrupt_readonly,
-                            "ok": ok,
-                            "results": rows,
-                        }))?
-                    );
+                    let (report, ok) =
+                        run_db_check(&cfg, full, allow_corrupt_readonly, telemetry).await?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
                     if !ok {
                         anyhow::bail!("SQLite check reported issues");
                     }
                 }
                 DbCommands::Checkpoint => {
-                    let db = monarr_db::Database::open(&db_path)?;
+                    let db = monarr_db::Database::open_existing_for_maintenance(&db_path)?;
                     let (busy, log, checkpointed) = db.checkpoint_truncate().await?;
                     println!(
                         "{}",
@@ -2460,7 +2461,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                     );
                 }
                 DbCommands::Backup { output } => {
-                    let db = monarr_db::Database::open(&db_path)?;
+                    let db = monarr_db::Database::open_existing_for_maintenance(&db_path)?;
                     db.backup_into(&output).await?;
                     println!(
                         "{}",
@@ -2921,15 +2922,133 @@ async fn async_main(cli: Cli) -> Result<()> {
     }
 }
 
+async fn run_db_check(
+    cfg: &MonarrConfig,
+    full: bool,
+    allow_corrupt_readonly: bool,
+    telemetry: bool,
+) -> Result<(serde_json::Value, bool)> {
+    let db_path = cfg.resolved_db_path();
+    let target_path = if telemetry {
+        let sibling = monarr_db::TelemetryDb::sibling_path(&db_path);
+        let explicit_telemetry_path = db_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().starts_with("telemetry.db"))
+            || (cfg.general.db_path.is_some() && !sibling.exists() && db_path.exists());
+        if explicit_telemetry_path {
+            db_path
+        } else {
+            sibling
+        }
+    } else {
+        db_path
+    };
+    let rows = if telemetry {
+        monarr_db::TelemetryDb::check_readonly(&target_path, full, allow_corrupt_readonly)?
+    } else {
+        let db = if allow_corrupt_readonly {
+            monarr_db::Database::open_readonly_for_recovery(&target_path)?
+        } else {
+            monarr_db::Database::open_readonly(&target_path)?
+        };
+        if full {
+            db.integrity_check().await?
+        } else {
+            db.quick_check().await?
+        }
+    };
+    let ok = rows.len() == 1 && rows[0].eq_ignore_ascii_case("ok");
+    Ok((
+        serde_json::json!({
+            "db_path": target_path,
+            "database_kind": if telemetry { "telemetry" } else { "monarr" },
+            "mode": if full { "integrity_check" } else { "quick_check" },
+            "read_only": true,
+            "read_only_recovery": allow_corrupt_readonly,
+            "ok": ok,
+            "results": rows,
+        }),
+        ok,
+    ))
+}
+
 fn secrets_action_uses_local_runtime(action: &SecretsCommands) -> bool {
     match action {
-        SecretsCommands::List | SecretsCommands::Delete { .. } => true,
+        SecretsCommands::List
+        | SecretsCommands::Delete { .. }
+        | SecretsCommands::RotateKey { .. } => true,
         SecretsCommands::Set { verify, .. } => !*verify,
         SecretsCommands::ImportBtnFromProwlarr {
             from_file, verify, ..
         } => from_file.is_some() && !*verify,
         SecretsCommands::ExtractPasskey { from_transfers, .. } => !*from_transfers,
     }
+}
+
+async fn rotate_vault_master_key_offline(
+    cfg: &MonarrConfig,
+    backup_override: Option<&std::path::Path>,
+) -> Result<serde_json::Value> {
+    if std::env::var("MONARR_VAULT_KEY")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        anyhow::bail!(
+            "refusing `monarr secrets rotate-key` while MONARR_VAULT_KEY environment override is set; unset MONARR_VAULT_KEY to rotate file-backed vault key"
+        );
+    }
+    if local_status::query(cfg, local_status::Query::Status)
+        .await?
+        .is_some()
+    {
+        anyhow::bail!(
+            "refusing vault key rotation while a live monarr daemon is running; stop monarr before rotating .vault.key"
+        );
+    }
+
+    let key_path = match std::env::var("MONARR_VAULT_KEY_FILE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(p) => PathBuf::from(p),
+        None => monarr_core::SecretVault::key_path_for(&cfg.general.data_dir),
+    };
+    let backup_path = match backup_override {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let mut os = key_path.as_os_str().to_os_string();
+            os.push(".bak");
+            PathBuf::from(os)
+        }
+    };
+
+    let db_path = cfg.resolved_db_path();
+    let db = monarr_db::Database::open_existing_for_maintenance(&db_path)?;
+    let (old_vault, new_vault, staged_new_key_path) =
+        monarr_core::SecretVault::backup_and_stage_rotated_key(&key_path, &backup_path)?;
+
+    let report = match db.rotate_all_vault_records(&old_vault, &new_vault).await {
+        Ok(rep) => rep,
+        Err(err) => {
+            let _ = std::fs::remove_file(&staged_new_key_path);
+            return Err(err.into());
+        }
+    };
+
+    monarr_core::SecretVault::commit_staged_key(&staged_new_key_path, &key_path)?;
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "db_path": db_path,
+        "key_path": key_path,
+        "backup_path": backup_path,
+        "rotated_secrets": report.rotated_secrets,
+        "rotated_livetv_streams": report.rotated_livetv_streams,
+        "rotated_kv_blobs": report.rotated_kv_blobs,
+        "migrated_artwork_hmac": report.migrated_artwork_hmac,
+    }))
 }
 
 fn build_extract_passkey_payload(
@@ -4547,13 +4666,28 @@ mod tests {
                     DbCommands::Check {
                         full,
                         allow_corrupt_readonly,
+                        telemetry,
                     },
             } => {
                 assert!(full);
                 assert!(allow_corrupt_readonly);
+                assert!(!telemetry);
             }
             _ => panic!("expected DbCommands::Check"),
         }
+
+        let chk_tel = Cli::try_parse_from(["monarr", "db", "check", "--telemetry"])
+            .expect("parse `monarr db check --telemetry`");
+        assert!(matches!(
+            chk_tel.command,
+            Commands::Db {
+                action: DbCommands::Check {
+                    full: false,
+                    allow_corrupt_readonly: false,
+                    telemetry: true,
+                }
+            }
+        ));
 
         let rec_default =
             Cli::try_parse_from(["monarr", "db", "recover"]).expect("parse `monarr db recover`");
@@ -6012,6 +6146,181 @@ mod tests {
             .open("btn.api_key", &blob.ciphertext, &blob.nonce)
             .unwrap();
         assert_eq!(opened.expose_secret(), raw_btn_key);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn offline_vault_key_rotation_artwork_hmac_migration_and_local_status_dir_0700_work() {
+        use monarr_kernel::ControlPlane as _;
+        let dir = std::env::temp_dir().join(format!("monarr-rot-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut cfg = crate::MonarrConfig::default();
+        cfg.general.data_dir = dir.clone();
+        cfg.storage.download_roots = vec![dir.join("dl")];
+        cfg.storage.media_roots = vec![dir.join("media")];
+        cfg.storage.staging_dir = dir.join("stage");
+        cfg.crossseed.link_dir = dir.join("links");
+        cfg.usenet.download_dir = dir.join("usenet");
+
+        // Pre-seed a legacy plaintext `artwork.hmac_secret` in kv_settings + a LiveTV stream URL + a secret.
+        let legacy_hmac = "legacy-artwork-hmac-secret-value-0123456789abcdef";
+        {
+            let db = monarr_db::Database::open(&cfg.resolved_db_path()).unwrap();
+            db.set_kv("artwork.hmac_secret", &serde_json::json!(legacy_hmac))
+                .await
+                .unwrap();
+        }
+
+        {
+            let rt = crate::MonarrRuntime::build_for_local_secrets(cfg.clone())
+                .await
+                .unwrap();
+            // Plaintext kv_settings entry must be deleted and migrated into secrets_vault!
+            assert!(rt.db.get_kv("artwork.hmac_secret").await.unwrap().is_none());
+            let hmac_blob = rt
+                .db
+                .get_vault_secret_blob("artwork.hmac_secret")
+                .await
+                .unwrap()
+                .expect("artwork.hmac_secret must be sealed in secrets_vault");
+            assert_eq!(
+                rt.vault
+                    .open(
+                        "artwork.hmac_secret",
+                        &hmac_blob.ciphertext,
+                        &hmac_blob.nonce
+                    )
+                    .unwrap()
+                    .expose_secret(),
+                legacy_hmac
+            );
+            // User-facing secrets list hides internal artwork.hmac_secret, and delete is blocked.
+            let listed = rt.secrets_list().await.unwrap();
+            assert!(!listed["secrets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["key"] == "artwork.hmac_secret"));
+            assert!(rt.secrets_delete("artwork.hmac_secret").await.is_err());
+
+            // Store a user secret and start local_status to verify 0700 parent dir tightening.
+            rt.secrets_set(
+                "btn.api_key",
+                serde_json::json!({ "value": "btn-secret-before-rotate", "verify": false }),
+            )
+            .await
+            .unwrap();
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                crate::local_status::start(&rt).await.unwrap();
+                let parent_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+                assert_eq!(
+                    parent_mode, 0o700,
+                    "local_status::start must enforce 0700 on socket parent directory before bind"
+                );
+            }
+
+            let _ = rt.shutdown(std::time::Duration::from_secs(3)).await;
+        }
+
+        // Run offline Vault key rotation and verify backup + re-sealing + AAD verification.
+        let report = super::rotate_vault_master_key_offline(&cfg, None)
+            .await
+            .unwrap();
+        assert_eq!(report["ok"], true);
+        assert!(report["rotated_secrets"].as_u64().unwrap() >= 2);
+
+        let key_path = monarr_core::SecretVault::key_path_for(&dir);
+        let bak_path = dir.join(".vault.key.bak");
+        let new_vault = monarr_core::SecretVault::load_from_key_file(&key_path).unwrap();
+        let old_vault = monarr_core::SecretVault::load_from_key_file(&bak_path).unwrap();
+
+        let db = monarr_db::Database::open_readonly(&cfg.resolved_db_path()).unwrap();
+        for (slot, expected_plain) in [
+            ("artwork.hmac_secret", legacy_hmac),
+            ("btn.api_key", "btn-secret-before-rotate"),
+        ] {
+            let blob = db
+                .get_vault_secret_blob(slot)
+                .await
+                .unwrap()
+                .expect("rotated slot must exist");
+            assert!(
+                old_vault.open(slot, &blob.ciphertext, &blob.nonce).is_err(),
+                "old vault key must no longer decrypt rotated ciphertext for {slot}"
+            );
+            assert_eq!(
+                new_vault
+                    .open(slot, &blob.ciphertext, &blob.nonce)
+                    .unwrap()
+                    .expose_secret(),
+                expected_plain
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn db_check_on_telemetry_preserves_sha256_and_db_check_telemetry_flag_passes() {
+        let sha256_file = |p: &std::path::Path| -> Vec<u8> {
+            let bytes = std::fs::read(p).expect("read db file for sha256");
+            ring::digest::digest(&ring::digest::SHA256, &bytes)
+                .as_ref()
+                .to_vec()
+        };
+
+        let dir = std::env::temp_dir().join(format!("monarr-dbchk-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let main_path = dir.join("monarr.db");
+        let tel_path = dir.join("telemetry.db");
+        {
+            let _db = monarr_db::Database::open(&main_path).unwrap();
+            let tdb = monarr_db::TelemetryDb::open(&tel_path).unwrap();
+            tdb.flush().await.unwrap();
+        }
+        let main_sha = sha256_file(&main_path);
+        let tel_sha = sha256_file(&tel_path);
+
+        // 1. Pointing general.db_path at telemetry.db and running `monarr db check` (without --telemetry)
+        //    must fail closed AND leave telemetry.db's SHA-256 unchanged!
+        let mut wrong_cfg = crate::MonarrConfig::default();
+        wrong_cfg.general.data_dir = dir.clone();
+        wrong_cfg.general.db_path = Some(tel_path.clone());
+        assert!(super::run_db_check(&wrong_cfg, false, false, false)
+            .await
+            .is_err());
+        assert_eq!(sha256_file(&tel_path), tel_sha);
+
+        // 2. Running `monarr db check --telemetry` passes and leaves telemetry.db's SHA-256 unchanged!
+        let mut std_cfg = crate::MonarrConfig::default();
+        std_cfg.general.data_dir = dir.clone();
+        let (tel_report, tel_ok) = super::run_db_check(&std_cfg, true, false, true)
+            .await
+            .unwrap();
+        assert!(tel_ok);
+        assert_eq!(tel_report["database_kind"], "telemetry");
+        assert_eq!(tel_report["read_only"], true);
+        assert_eq!(sha256_file(&tel_path), tel_sha);
+
+        // 3. Running `monarr db check` on monarr.db passes read-only and leaves monarr.db's SHA-256 unchanged!
+        let (main_report, main_ok) = super::run_db_check(&std_cfg, true, false, false)
+            .await
+            .unwrap();
+        assert!(main_ok);
+        assert_eq!(main_report["database_kind"], "monarr");
+        assert_eq!(main_report["read_only"], true);
+        assert_eq!(sha256_file(&main_path), main_sha);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -169,7 +169,11 @@ body {
   }
   .tab-link:hover { text-decoration: none; }
   .tab-link:is([aria-current], [aria-expanded="true"]) { color: var(--accent-fg); }
-  .app-main { padding-bottom: calc(60px + env(safe-area-inset-bottom)); }
+  .app-main { padding-bottom: calc(68px + env(safe-area-inset-bottom)); }
+  body > #monarr-workflows-bar,
+  .app-shell > #monarr-workflows-bar {
+    margin-bottom: calc(70px + env(safe-area-inset-bottom));
+  }
 }
 
 .live-rate-pill {
@@ -205,6 +209,15 @@ body {
   min-width: 0;
   display: flex;
   flex-direction: column;
+}
+
+.workflows-slot {
+  margin-top: auto;
+  padding: 0 var(--pad-page) var(--pad-page);
+}
+.workflows-slot:empty,
+.workflows-slot:has(> [hidden]) {
+  display: none;
 }
 
 .page-wrap {

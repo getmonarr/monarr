@@ -7,6 +7,7 @@ use super::{
 };
 use crate::seeding::{validate_rules, SeedRule};
 use chrono::Utc;
+#[cfg(test)]
 use monarr_clients::QbittorrentBackend;
 use monarr_core::{
     DeletePolicy, GuardianClassification, MonarrError, MonarrEvent, Result, SafetyDecision,
@@ -186,11 +187,30 @@ impl DetachGuard {
 pub(super) struct Guard {
     gate: Arc<dyn monarr_core::ScheduledWriteGate>,
     engine: GuardianEngine,
-    client: Arc<QbittorrentBackend>,
+    client: Arc<dyn TransferBackend>,
+    raw_original: TransferInfo,
     original: TransferInfo,
     evidence: WithdrawalProof,
     decision: SafetyDecision,
     storage: Option<StoragePolicy>,
+}
+
+pub(super) fn localize_transfer(
+    client: &dyn TransferBackend,
+    t: &TransferInfo,
+) -> Result<TransferInfo> {
+    let mut out = t.clone();
+    out.save_path = client.translate_remote_to_local(&out.save_path)?;
+    if let Some(ref cp) = out.content_path {
+        out.content_path = Some(client.translate_remote_to_local(cp)?);
+    }
+    if let Some(ref dp) = out.download_path {
+        out.download_path = Some(client.translate_remote_to_local(dp)?);
+    }
+    for f in &mut out.files {
+        f.path = client.translate_remote_to_local(&f.path)?;
+    }
+    Ok(out)
 }
 
 impl Guard {
@@ -209,10 +229,10 @@ impl Guard {
             recheck_writer(engine, &self.gate).await?;
         }
         let config = engine.config();
-        let clients = engine.transfers.qbit_backends().await;
+        let clients = engine.transfers.bt_backends().await;
         if (self.storage.is_none() && !config.effective_withdrawal_repair())
             || engine.mutation_policy().lock_runtime_mutations
-            || !matches!(clients.as_slice(),[qb] if Arc::ptr_eq(qb,&self.client))
+            || !clients.iter().any(|c| Arc::ptr_eq(c, &self.client))
             || engine.active_reader_check().is_none_or(|check| check(t))
             || engine.db.transfer_hash_is_restricted(&t.info_hash).await?
             || engine
@@ -227,10 +247,12 @@ impl Guard {
         {
             return Err(held());
         }
-        self.client.validate_removal(t)?;
-        if self.client.translate_remote_to_local(&t.files[0].path)? != t.files[0].path {
-            return Err(held());
+        for other in clients.iter().filter(|c| !Arc::ptr_eq(c, &self.client)) {
+            if other.get_transfer(&t.info_hash).await?.is_some() {
+                return Err(held());
+            }
         }
+        self.client.validate_removal(&self.raw_original)?;
         let decision = if let Some(policy) = &self.storage {
             engine.storage_decision(t, policy)?
         } else {
@@ -255,15 +277,19 @@ impl Guard {
 
     // Called inside the normal router's final authority check.
     pub(super) async fn before_detach(&self, current: &TransferInfo) -> Result<()> {
-        tagging::same_observation(&self.original, current)?;
-        let fresh = if let Some(policy) = &self.storage {
+        tagging::same_observation(&self.raw_original, current)?;
+        let fresh_raw = if let Some(policy) = &self.storage {
             self.engine
-                .inspect_storage_seed(&self.client, &self.original.info_hash, policy)
+                .inspect_storage_seed(self.client.as_ref(), &self.raw_original.info_hash, policy)
                 .await?
         } else {
-            inspect(&self.client, &self.original).await?
+            inspect(self.client.as_ref(), &self.raw_original).await?
         };
-        if !same_seed(&self.original, &fresh) {
+        if !same_seed(&self.raw_original, &fresh_raw) {
+            return Err(held());
+        }
+        let fresh_local = localize_transfer(self.client.as_ref(), &fresh_raw)?;
+        if !same_seed(&self.original, &fresh_local) {
             return Err(held());
         }
         self.current().await
@@ -273,6 +299,7 @@ impl Guard {
         let e = &self.engine;
         let p = &self.evidence;
         let t = &self.original;
+        let raw_t = &self.raw_original;
         let file = &t.files[0].path;
         let key = format!("guardian.withdrawal.v1.{}.{}", p.binding_id, p.generation);
         if e.db.get_kv(&key).await?.is_some() {
@@ -321,7 +348,7 @@ impl Guard {
         let (deleted, owner) = Box::pin(tagging::detach_with_final_check(
             &e.transfers,
             &e.db,
-            t,
+            raw_t,
             DeletePolicy::TorrentOnly,
             false,
             e.active_reader_check(),
@@ -337,7 +364,7 @@ impl Guard {
         let after = async {
             e.db.set_kv(&key, &journal("detached")).await?;
             e.transfers
-                .verify_detached_payload(t, &p.old_identity)
+                .verify_detached_payload(raw_t, &p.old_identity)
                 .await?;
             self.current().await?;
             if recycle(true)? != RecycleLocation::Staged {
@@ -351,24 +378,40 @@ impl Guard {
             }
             if let Some(policy) = deletion {
                 e.db.set_kv(&key, &journal("delete_pending")).await?;
-                e.transfers.verify_detached_payload(t, &p.old_identity).await?;
+                e.transfers
+                    .verify_detached_payload(raw_t, &p.old_identity)
+                    .await?;
                 if !p.staged_catalog_matches(&e.db).await?
                     || e.db.transfer_hash_is_restricted(&t.info_hash).await?
-                    || !matches!(e.transfers.qbit_backends().await.as_slice(), [qb] if Arc::ptr_eq(qb, &self.client))
+                    || !e
+                        .transfers
+                        .bt_backends()
+                        .await
+                        .iter()
+                        .any(|c| Arc::ptr_eq(c, &self.client))
                 {
                     return Err(held());
                 }
                 let _commit = e.lock_storage_policy().await;
-                e.check_storage_authority(&self.gate, p.kind(), policy).await?;
-                if e.active_reader_check().is_none_or(|check| check(t)) || !p.replacement_unchanged() {
+                e.check_storage_authority(&self.gate, p.kind(), policy)
+                    .await?;
+                if e.active_reader_check().is_none_or(|check| check(t))
+                    || !p.replacement_unchanged()
+                {
                     return Err(held());
                 }
                 match (&p.old_library, &library_bin) {
                     (Some(lib), Some(bin)) => StorageEngine::purge_staged_original(
-                        lib, bin, Some((file, &download_bin)), &p.old_identity,
+                        lib,
+                        bin,
+                        Some((file, &download_bin)),
+                        &p.old_identity,
                     )?,
                     (None, None) => StorageEngine::purge_staged_original(
-                        file, &download_bin, None, &p.old_identity,
+                        file,
+                        &download_bin,
+                        None,
+                        &p.old_identity,
                     )?,
                     _ => return Err(held()),
                 }
@@ -409,12 +452,15 @@ fn same_seed(a: &TransferInfo, b: &TransferInfo) -> bool {
             && x.size_bytes==y.size_bytes && x.priority==y.priority && y.progress==1.0)
 }
 
-async fn inspect(client: &QbittorrentBackend, t: &TransferInfo) -> Result<TransferInfo> {
+async fn inspect(client: &dyn TransferBackend, t: &TransferInfo) -> Result<TransferInfo> {
     let d = client.inspect_transfer(&t.info_hash).await?;
     let domain = t.tracker_domain.as_deref().ok_or_else(held)?;
     tagging::same_observation(t, &d.info)?;
-    if !matches!(d.info.files.as_slice(), [file] if client.translate_remote_to_local(&file.path)? == file.path)
-        || !confirmed(domain, &d.trackers)
+    let [file] = d.info.files.as_slice() else {
+        return Err(held());
+    };
+    let _ = client.translate_remote_to_local(&file.path)?;
+    if !confirmed(domain, &d.trackers)
         || d.info.instance_id != client.instance_id()
         || d.info
             .tracker_domain
@@ -502,20 +548,42 @@ impl GuardianEngine {
         super::withdrawal_proof::storage_pair(&self.db, hash, old, replacement, target).await
     }
 
+    pub(super) async fn resolve_unique_bt_owner(
+        &self,
+        hash: &str,
+    ) -> Result<Arc<dyn TransferBackend>> {
+        let clients = self.transfers.bt_backends().await;
+        if clients.is_empty() {
+            return Err(held());
+        }
+        let mut owners = Vec::new();
+        for c in clients {
+            if c.get_transfer(hash).await?.is_some() {
+                owners.push(c);
+            }
+        }
+        let [only] = owners.as_slice() else {
+            return Err(held());
+        };
+        Ok(Arc::clone(only))
+    }
+
     async fn inspect_storage_seed(
         &self,
-        client: &QbittorrentBackend,
+        client: &dyn TransferBackend,
         hash: &str,
         policy: &StoragePolicy,
     ) -> Result<TransferInfo> {
         let info = self
             .inspect_cleared_seed(client, hash, policy, policy.permanent_delete)
             .await?;
+        let [file] = info.files.as_slice() else {
+            return Err(held());
+        };
+        let _ = client.translate_remote_to_local(&file.path)?;
         // Standalone cleanup preserves active seeds even when the separately
         // reviewed resolution policy would otherwise permit retirement.
-        if (policy.cleanup_replaced && info.state == monarr_core::TransferState::Seeding)
-            || !matches!(info.files.as_slice(), [file] if client.translate_remote_to_local(&file.path)? == file.path)
-        {
+        if policy.cleanup_replaced && info.state == monarr_core::TransferState::Seeding {
             return Err(held());
         }
         Ok(info)
@@ -525,7 +593,7 @@ impl GuardianEngine {
     /// which payloads and which kind of approval it accepts.
     async fn inspect_cleared_seed(
         &self,
-        client: &QbittorrentBackend,
+        client: &dyn TransferBackend,
         hash: &str,
         policy: &StoragePolicy,
         permanent: bool,
@@ -633,8 +701,7 @@ impl GuardianEngine {
         {
             return Ok(false);
         }
-        let clients = self.transfers.qbit_backends().await;
-        let [client] = clients.as_slice() else {
+        let Ok(client) = self.resolve_unique_bt_owner(hash).await else {
             return Ok(false);
         };
         let gate = self.scheduled_write_gate().ok_or_else(held)?;
@@ -651,8 +718,11 @@ impl GuardianEngine {
         {
             return Ok(false);
         }
-        let fresh = self.inspect_storage_seed(client, hash, policy).await?;
-        client.validate_removal(&fresh)?;
+        let fresh_raw = self
+            .inspect_storage_seed(client.as_ref(), hash, policy)
+            .await?;
+        client.validate_removal(&fresh_raw)?;
+        let fresh = localize_transfer(client.as_ref(), &fresh_raw)?;
         let decision = self.storage_decision(&fresh, policy)?;
         let Some(evidence) =
             super::withdrawal_proof::storage_proof(&self.db, &fresh, bin, policy.target_resolution)
@@ -667,7 +737,8 @@ impl GuardianEngine {
         Guard {
             gate,
             engine: self.clone(),
-            client: client.clone(),
+            client,
+            raw_original: fresh_raw,
             original: fresh,
             evidence,
             decision,
@@ -821,20 +892,27 @@ impl GuardianEngine {
             return Err(held());
         }
         let ambiguous = duplicate_hashes(audit.entries.iter().map(|r| r.info_hash.as_str()));
-        let clients = self.transfers.qbit_backends().await;
-        let [client] = clients.as_slice() else {
+        let clients = self.transfers.bt_backends().await;
+        if clients.is_empty() {
             return Err(held());
-        };
+        }
         let mut remaining = cfg.max_unregistered_per_pass.min(4);
         for (entry, (t, policy)) in audit.entries.iter().zip(rows) {
             if remaining == 0 {
                 break;
             }
+            let matching_clients: Vec<_> = clients
+                .iter()
+                .filter(|c| c.kind() == t.backend && c.instance_id() == t.instance_id)
+                .cloned()
+                .collect();
+            let [client] = matching_clients.as_slice() else {
+                continue;
+            };
             if (entry.classification != GuardianClassification::Unregistered
                 && !search_only.contains(&entry.info_hash))
                 || policy != DeletePolicy::SafeHardlink
                 || ambiguous.contains(&t.info_hash.to_ascii_lowercase())
-                || t.instance_id != client.instance_id()
                 || self.db.transfer_hash_is_restricted(&t.info_hash).await?
             {
                 continue;
@@ -849,13 +927,16 @@ impl GuardianEngine {
             if self.db.get_kv(&key).await?.is_some() {
                 continue;
             }
-            let Ok(fresh) = inspect(client, &t).await else {
+            let Ok(fresh_raw) = inspect(client.as_ref(), &t).await else {
+                continue;
+            };
+            let Ok(fresh) = localize_transfer(client.as_ref(), &fresh_raw) else {
                 continue;
             };
             let Ok(decision) = self.withdrawal_decision(&fresh) else {
                 continue;
             };
-            if client.validate_removal(&fresh).is_err() {
+            if client.validate_removal(&fresh_raw).is_err() {
                 continue;
             }
             let gate = self.scheduled_write_gate().ok_or_else(held)?;
@@ -898,6 +979,7 @@ impl GuardianEngine {
                     gate,
                     engine: self.clone(),
                     client: client.clone(),
+                    raw_original: fresh_raw,
                     original: fresh,
                     evidence,
                     decision,

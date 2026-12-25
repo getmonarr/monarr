@@ -1040,6 +1040,7 @@
         atlas: null, backends: [], torrents: [], stats: {}, _livePeers: new Map(), _replayRing: [], _livePaused: false, _replayIdx: -1,
         timelapse: null, _tlIndex: 0, _tlPlaying: false, _tlSpeed: 1, _tlLastStep: 0, cumulative: null, ripples: [],
         _selectedKey: null, _hoverKey: null, _tableOpen: false, _settingsOpen: false, _renderedItems: [],
+        _settingsTrigger: null, _tableTrigger: null, _inspTrigger: null,
         _glRenderer: null, _c2dRenderer: null, _use2DFallback: false, _glCtxCanvas: null, _onGlContextLost: null, _onGlContextRestored: null,
         _lifecycleGen: 0, _boundSection: null, _boundStage: null, _globalListenersBound: false, _mountPromise: null,
         _stageRect: null, _overlayRect: null, _stageObserver: null, _hoverRaf: 0, _pendingHover: null, _labelWidthCache: new Map(),
@@ -1174,6 +1175,9 @@
       this._settingsOpen = false;
       this._tableOpen = false;
       this._dropPinMode = false;
+      this._settingsTrigger = null;
+      this._tableTrigger = null;
+      this._inspTrigger = null;
       this._hoverKey = null;
       this._selectedKey = null;
       clearTimeout(this._armedBanTimer);
@@ -1443,7 +1447,7 @@
           togglePrivacy: () => this.togglePrivacy(),
           toggleTable: () => this.toggleTable(),
           toggleSettings: () => this.toggleSettings(),
-          clearSelection: () => this._selectItem(null),
+          clearSelection: () => this._closeInspector(),
           downloadAtlas: () => this.downloadFreeAtlas('city'),
           downloadAsnAtlas: () => this.downloadFreeAtlas('asn'),
           startDropPin: () => this.startDropPin(),
@@ -1607,7 +1611,35 @@
         const actMap = { h: () => this.flyHome(), m: () => this.toggleProjection(), f: () => this.setRouteMode(this._routeMode === 'fiber' ? 'arc' : 'fiber'), p: () => this.togglePrivacy() };
         document.addEventListener('keydown', (e) => {
           if (!this.running || !this.mounted || !$id('tab-globe')?.isConnected) return;
-          if (e.key !== 'Escape' && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement?.tagName || '')) return;
+          if (e.key === 'Escape') {
+            const cmdPal = $id('cmd-palette');
+            if (e.defaultPrevented || document.querySelector('dialog[open],.confirm-layer,.backdrop,.drawer-backdrop') || (cmdPal && !cmdPal.classList.contains('hidden'))) return;
+            if (this._dropPinMode) {
+              this._dropPinMode = false;
+              this._syncControls();
+              this._restoreTrigger(this._settingsTrigger, '#globe-settings-btn');
+              this._settingsTrigger = null;
+            } else if (this._selectedKey) {
+              this._closeInspector();
+            } else if (this._settingsOpen) {
+              this.toggleSettings();
+            } else if (this._tableOpen) {
+              this.toggleTable();
+            } else if (window.leaveGlobe) {
+              window.leaveGlobe();
+            }
+            return;
+          }
+          if (e.altKey || e.ctrlKey || e.metaKey) return;
+          const ae = document.activeElement;
+          // Text entry owns every key. Activation controls own Space/Enter (WCAG 2.1.1)
+          // and tabs/radios own arrows; letter shortcuts stay available on buttons.
+          if (ae && (ae.isContentEditable || ae.matches?.('input,select,textarea,[contenteditable="true"]'))) return;
+          const control = ae?.closest?.('button,summary,a[href],[role="button"],[role="tab"],[role="radio"],[tabindex]');
+          if (control && control !== document.body) {
+            if (e.key === ' ' || e.key === 'Enter') return;
+            if (e.key.startsWith('Arrow') && control.matches('[role="tab"],[role="radio"],tr[tabindex]')) return;
+          }
           const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
           if (k === '1') return this.setBackendFilter('all');
           if (k >= '2' && k <= '9') {
@@ -1625,16 +1657,6 @@
             else if (this.mode === 'timelapse') this.toggleTimelapsePlay();
           } else if (actMap[k]) {
             actMap[k]();
-          } else if (k === 'Escape') {
-            const cmdPal = $id('cmd-palette');
-            if (e.defaultPrevented || (cmdPal && !cmdPal.classList.contains('hidden'))) return;
-            if (this._dropPinMode || this._settingsOpen || this._tableOpen || this._selectedKey) {
-              this._homeDraft = this._dropPinMode = this._settingsOpen = this._tableOpen = false;
-              this._clearSearch();
-              $id('globe-settings-btn')?.focus();
-              this._selectItem(null);
-              this._syncControls();
-            } else if (window.leaveGlobe) window.leaveGlobe();
           }
         });
       }
@@ -1800,18 +1822,53 @@
       this._syncControls();
     }
 
+    _captureTrigger(overlayEl, fallbackSel) {
+      const ae = document.activeElement;
+      const inGlobe = ae && ae !== document.body && $id('tab-globe')?.contains(ae) && (!overlayEl || !overlayEl.contains(ae));
+      const el = inGlobe ? ae : (fallbackSel ? document.querySelector(fallbackSel) : null);
+      return el ? { el, peerKey: el.dataset?.peerKey || null } : null;
+    }
+
+    _restoreTrigger(trig, fallbackSel) {
+      let target = trig?.el?.isConnected ? trig.el : null;
+      if (!target && trig?.peerKey) {
+        for (const node of document.querySelectorAll('[data-peer-key]')) {
+          if (node.dataset.peerKey === trig.peerKey) { target = node; break; }
+        }
+      }
+      if (!target && fallbackSel) target = document.querySelector(fallbackSel);
+      target?.focus?.({ preventScroll: true });
+    }
+
     toggleTable() {
-      this._tableOpen = !this._tableOpen;
-      if (this._tableOpen) { this._settingsOpen = this._dropPinMode = false; this._syncControls(); $tog('globe-settings-popover', 'hidden', true); }
+      const opening = !this._tableOpen;
+      if (opening) {
+        this._tableTrigger = this._captureTrigger($id('globe-table-drawer'), '#globe-table-btn');
+        this._settingsOpen = this._dropPinMode = false;
+        $tog('globe-settings-popover', 'hidden', true);
+      }
+      this._tableOpen = opening;
+      this._syncControls();
       $tog('globe-table-drawer', 'hidden', !this._tableOpen);
       $tog('globe-table-btn', 'active', this._tableOpen);
       this._renderTable();
+      if (opening) {
+        document.querySelector('#globe-table-drawer button[data-gaction="toggleTable"]')?.focus({ preventScroll: true });
+      } else {
+        this._restoreTrigger(this._tableTrigger, '#globe-table-btn');
+        this._tableTrigger = null;
+      }
     }
 
     toggleSettings() {
+      const wasDropPin = this._dropPinMode;
       this._dropPinMode = false;
-      this._settingsOpen = !this._settingsOpen;
-      if (this._settingsOpen) this._tableOpen = false;
+      const opening = !wasDropPin && !this._settingsOpen;
+      if (opening) {
+        this._settingsTrigger = this._captureTrigger($id('globe-settings-popover'), '#globe-settings-btn');
+        this._tableOpen = false;
+      }
+      this._settingsOpen = opening;
       this._homeDraft = false;
       this._clearSearch();
       $txt('globe-home-feedback', 'Review your selection and save to move the pin.');
@@ -1822,7 +1879,10 @@
         $id('globe-settings-popover').scrollTop = 0;
         this._refreshStatus();
         $id('globe-home-search')?.focus();
-      } else $id('globe-settings-btn')?.focus();
+      } else {
+        this._restoreTrigger(this._settingsTrigger, '#globe-settings-btn');
+        this._settingsTrigger = null;
+      }
     }
 
     startDropPin() {
@@ -2941,6 +3001,11 @@
     }
 
     _selectItem(key) {
+      if (key && (!this._selectedKey || !$id('globe-inspector')?.contains(document.activeElement))) {
+        this._inspTrigger = this._captureTrigger($id('globe-inspector'), null);
+      } else if (!key) {
+        this._inspTrigger = null;
+      }
       if (this._selectedKey !== key) {
         clearTimeout(this._armedBanTimer);
         this._armedBanTimer = 0;
@@ -2950,6 +3015,13 @@
       this._markDirty();
       this._renderInspector();
       this._renderTable();
+    }
+
+    _closeInspector() {
+      const trig = this._inspTrigger;
+      this._selectItem(null);
+      this._syncControls();
+      this._restoreTrigger(trig, this._tableOpen ? '#globe-table-btn' : '#globe-exit-btn');
     }
 
     _renderInspector(fromLiveSync = false) {
@@ -3075,14 +3147,16 @@
       const srcEl = $id('globe-top-sources');
       const dstEl = $id('globe-top-dests');
       const mkList = (rows, isSrc) => (rows || []).slice(0, 5).map((r) => {
+        const peerKey = (this._hashFilter || 'all') + ':' + r.geo_key;
         const btn = $el('button', 'globe-rank-row');
         btn.type = 'button';
+        btn.dataset.peerKey = peerKey;
         const val = $el('span', 'mono small', fmtBytes(isSrc ? r.bytes_in : r.bytes_out));
         val.style.color = isSrc ? 'var(--info-fg)' : 'var(--warn-fg)';
         btn.append($el('span', 'trunc', this._privacyMask ? (r.country_code || 'Region') : r.area_label), val);
         btn.onclick = () => {
           this._flyToLatLon(r.lat, r.lon, 2.05);
-          this._selectItem((this._hashFilter || 'all') + ':' + r.geo_key);
+          this._selectItem(peerKey);
         };
         return btn;
       });
@@ -3125,10 +3199,19 @@
       const prevScrollTop = wrap ? wrap.scrollTop : 0;
       const rows = this._renderedItems.slice(0, 120).map((it) => {
         const tr = $el('tr', this._selectedKey === it.key ? 'active-row' : '');
+        tr.tabIndex = 0;
+        tr.dataset.peerKey = it.key;
         tr.style.cursor = 'pointer';
-        tr.onclick = () => {
+        const pick = () => {
           this._flyToLatLon(it.lat, it.lon, 2.05);
           this._selectItem(it.key);
+        };
+        tr.onclick = pick;
+        tr.onkeydown = (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            pick();
+          }
         };
         tr.append(
           $el('td', '', this._privacyMask ? (it.peer?.country_code || 'Masked') : it.area_label),
@@ -3160,7 +3243,7 @@
             btn.dataset.gbackend = key; btn.dataset.gdyn = '1';
             btn.setAttribute('role', 'tab'); btn.setAttribute('aria-selected', 'false');
             const cnt = $el('span', 'globe-seg-count', '0'); cnt.dataset.gcount = key;
-            btn.append($el('span', 'globe-dot idle'), $el('span', '', inst.label || inst.instance_id), cnt);
+            btn.append($el('span', 'globe-dot idle'), $el('span', 'sensitive-text', inst.label || inst.instance_id), cnt);
             seg.appendChild(btn);
             existingKeys.add(key);
           }
@@ -3201,7 +3284,8 @@
             (b.instance_id && b.instance_id.toLowerCase() === this.backendFilter) ||
             (b.backend && b.backend.toLowerCase() === this.backendFilter)
           );
-          const activeName = this.backendFilter === 'all' ? 'All clients' : activeEntry?.label || backendNiceName(this.backendFilter);
+          const maskClient = (n) => this._privacyMask ? 'Client' : n;
+          const activeName = this.backendFilter === 'all' ? 'All clients' : maskClient(activeEntry?.label || backendNiceName(this.backendFilter));
           const hidden = (this.stats.private_peers || 0) + (this.stats.unmapped_peers || 0);
           const backendKey = (b) => ((b.instance_id && b.instance_id.trim()) || b.backend || '').toLowerCase();
           const otherWithPeers = this.backends.find((b) => backendKey(b) !== this.backendFilter && (b.mapped_peers || 0) > 0);
@@ -3211,8 +3295,9 @@
             [title, desc] = ['No peers match "' + this._dirFilter.replace('_', ' ') + '" filter', `${this.stats.mapped_peers} mapped peers are connected under ${activeName}.`];
             addAct('Show All Directions', () => this.setDirFilter('all'));
           } else if (this.backendFilter !== 'all' && otherWithPeers) {
-            [title, desc] = [`${activeName} has 0 connected peers right now`, `${otherWithPeers.label} has ${otherWithPeers.mapped_peers} active peers on ${otherWithPeers.active_torrents} torrent(s).`];
-            addAct(`Switch to ${otherWithPeers.label} (${otherWithPeers.mapped_peers})`, () => this.setBackendFilter(backendKey(otherWithPeers)));
+            const otherLabel = maskClient(otherWithPeers.label);
+            [title, desc] = [`${activeName} has 0 connected peers right now`, `${otherLabel} has ${otherWithPeers.mapped_peers} active peers on ${otherWithPeers.active_torrents} torrent(s).`];
+            addAct(`Switch to ${otherLabel} (${otherWithPeers.mapped_peers})`, () => this.setBackendFilter(backendKey(otherWithPeers)));
             addAct('Show All Clients', () => this.setBackendFilter('all'), false);
           } else if (hidden > 0) {
             [title, desc] = [`${hidden} peer(s) hidden or unmapped`, 'Private/LAN IPs are excluded by Zero-IP privacy, or lacked GeoIP location.'];
@@ -3293,6 +3378,7 @@
       $txt('globe-priv-btn', this._privacyMask ? 'Masked' : 'Zero-IP');
       $tog('globe-priv-btn', 'active', this._privacyMask);
       $id('globe-settings-btn')?.setAttribute('aria-expanded', String(this._settingsOpen));
+      $id('globe-table-btn')?.setAttribute('aria-expanded', String(this._tableOpen));
       $tog('globe-location', 'hidden', this._privacyMask);
       $tog('globe-privacy-note', 'hidden', !this._privacyMask);
       $tog('globe-live-bar', 'hidden', this.mode !== 'live');

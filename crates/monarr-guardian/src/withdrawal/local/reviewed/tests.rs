@@ -592,6 +592,19 @@ async fn subtitles_go_with_the_original_only_when_the_kept_copy_has_them() -> Re
 async fn an_unmatched_video_holds_only_the_episodes_it_could_be() -> Result<()> {
     let f = Fixture::new().await?;
     f.client.present.store(false, Ordering::SeqCst);
+    // Season 2 exists in the show's catalog, whereas Season 3 does not (split-cour / unmapped season).
+    f.db.with_conn(|c| {
+        for ep in [1i64, 2i64] {
+            c.execute(
+                "INSERT INTO catalog_nodes(id,catalog_item_id,node_kind,index_number,secondary_index,title,status,domain_meta_json,created_at,updated_at)
+                 VALUES('s2ep'||?1,'series','episode',2,?1,'S2 Title '||?1,'missing','{}','1','1')",
+                params![ep],
+            )
+            .unwrap();
+        }
+        Ok(())
+    })
+    .await?;
     let name = |id: &'static str, name: &'static str| {
         f.db.with_conn(move |c| {
             c.execute(
@@ -613,6 +626,8 @@ async fn an_unmatched_video_holds_only_the_episodes_it_could_be() -> Result<()> 
         ("Example.S01E02-E04.720p.mkv", false, true),
         ("Example.S00E04.Extra.720p.mkv", false, false),
         ("Example.S02E01.720p.mkv", false, false),
+        // Split-cour / unmapped season absent from catalog_nodes MUST hold fail-closed.
+        ("Example.S03E01.720p.mkv", true, true),
         // Another order of the same stories.
         ("Example.S01E03.Title.1.720p.mkv", true, false),
         // Nothing here says for certain which episode it is.
@@ -661,6 +676,153 @@ async fn an_unmatched_video_holds_only_the_episodes_it_could_be() -> Result<()> 
     name("xx", "Example.S02E02.720p.mkv").await?;
     assert_eq!(f.delete(4, &review).await?, 10);
     assert!(!f.lib.old(4).exists() && f.lib.kept(4).exists());
+    f.server.abort();
+    Ok(())
+}
+
+struct DenyMoviePermit;
+impl ScheduledWriteGate for DenyMoviePermit {
+    fn check_write_authority<'a>(
+        &'a self,
+        _: &'a str,
+        kind: Option<MediaKind>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            if kind == Some(MediaKind::Movie) {
+                Err(MonarrError::Policy("movie write gate busy".into()))
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn p1_02_two_qbits_with_path_mappings_and_movie_write_gate_enforced() -> Result<()> {
+    let f = Fixture::new().await?;
+    f.client.seeders.store(7, Ordering::SeqCst);
+    // Remap the seeding client's remote `/remote/dl` prefix to `f.lib.base.join("downloads")`
+    // AND register a 2nd idle qBittorrent instance to prove multi-instance + path_mappings work.
+    let remote_save = PathBuf::from("/remote/dl");
+    let mut mapped_client = f.client.clone();
+    mapped_client.row["save_path"] = json!(remote_save);
+    mapped_client.row["content_path"] = json!(remote_save.join("Pack"));
+    let (mapped_url, mapped_srv) = mapped_client.serve().await?;
+
+    let mut idle_client = f.client.clone();
+    idle_client.present = Arc::new(AtomicBool::new(false));
+    let (idle_url, idle_srv) = idle_client.serve().await?;
+
+    f.g.transfers
+        .replace_qbit_instances(vec![
+            QbittorrentConfig {
+                id: Some("home-mapped".into()),
+                url: mapped_url,
+                path_mappings: vec![monarr_core::RemotePathMapping {
+                    remote_prefix: "/remote/dl".into(),
+                    local_prefix: f.lib.base.join("downloads").to_string_lossy().into_owned(),
+                }],
+                ..Default::default()
+            },
+            QbittorrentConfig {
+                id: Some("secondary-qbit".into()),
+                url: idle_url,
+                ..Default::default()
+            },
+        ])
+        .await?;
+
+    let hash = "a".repeat(40);
+    assert!(f.g.release_allowed(&f.policy, &hash).await);
+    let r1 = f.review(1).await?.unwrap();
+    let r2 = f.review(2).await?.unwrap();
+    f.g.release_reviewed(
+        &f.policy,
+        &hash,
+        &[
+            ("sonarr:ef:1".into(), "new1".into(), r1.fingerprint),
+            ("sonarr:ef:2".into(), "new2".into(), r2.fingerprint),
+        ],
+    )
+    .await?;
+    let r1_after = f.review(1).await?.unwrap();
+    assert!(r1_after.released);
+    assert_eq!(f.delete(1, &r1_after.fingerprint).await?, 10);
+    assert!(!f.lib.old(1).exists() && f.lib.kept(1).exists());
+
+    // Movie write-gate check: when Movie writes are blocked while TV writes are open,
+    // Guardian recycling on a movie pair MUST fail closed on `MediaKind::Movie`.
+    let movie_root = f.lib.base.canonicalize()?.join("movies");
+    fs::create_dir_all(&movie_root)?;
+    let m_old = movie_root.join("Heat.1995.1080p.mkv");
+    let m_new = movie_root.join("Heat.1995.720p.mkv");
+    fs::write(&m_old, b"movie-orig")?;
+    fs::write(&m_new, b"movie-kept")?;
+    let m_root_str = movie_root.to_string_lossy().into_owned();
+    f.db.with_conn(move |c| {
+        c.execute(
+            "INSERT INTO catalog_items(id,kind,title,root_path,monitored,status,metadata_json,created_at,updated_at)
+             VALUES('mov1','movie','Heat',?1,1,'available','{}','1','1')",
+            [&m_root_str],
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await?;
+    for (id, path, label) in [("m_old", &m_old, "1080p"), ("m_new", &m_new, "720p")] {
+        let st = StorageEngine::inspect_file(path)?;
+        let entry = monarr_db::MediaFileEntry {
+            id: id.into(),
+            catalog_item_id: "mov1".into(),
+            quality_label: label.into(),
+            imported_at: Utc::now(),
+            score: 0,
+            path: path.clone(),
+            size_bytes: st.size_bytes,
+            dev: st.dev,
+            ino: st.ino,
+            source_info_hash: None,
+        };
+        f.db.insert_media_file(&entry).await?;
+        f.db.capture_file_revision(&entry).await?;
+        let id_s = id.to_string();
+        f.db.with_conn(move |c| {
+            c.execute(
+                "INSERT INTO media_file_details(media_file_id,node_ids_json,languages_json,updated_at)
+                 VALUES(?1,'[]','[\"English\"]','1')",
+                [&id_s],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO import_effects(media_file_id,catalog_item_id,kind,revision,imported_at,hardlinked,is_upgrade,state)
+                 SELECT m.id,m.catalog_item_id,'movie',r.sha256,m.imported_at,0,1,'done'
+                 FROM media_files m JOIN media_file_revisions r ON r.media_file_id=m.id WHERE m.id=?1",
+                [&id_s],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .await?;
+    }
+    let mov_fp =
+        f.g.local_duplicate_review("m_old", "m_new")
+            .await?
+            .expect("movie pair eligible for manual review");
+    let g_movie_denied =
+        f.g.clone()
+            .with_scheduled_write_gate(Some(Arc::new(DenyMoviePermit)));
+    let err = g_movie_denied
+        .recycle_duplicate(&f.policy, "m_old", "m_new", &f.lib.probe, &mov_fp)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("movie write gate busy"),
+        "expected Movie write gate rejection, got: {err}"
+    );
+    assert!(m_old.exists());
+
+    mapped_srv.abort();
+    idle_srv.abort();
     f.server.abort();
     Ok(())
 }

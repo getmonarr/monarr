@@ -1,0 +1,14 @@
+{
+  "name": "monarr-browser-csp-smoke",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Headless Chromium Playwright CSP, console.error, pageerror, and responsive viewport gate for Monarr",
+  "scripts": {
+    "smoke": "node csp-smoke.mjs",
+    "self-test": "node csp-smoke.mjs --self-test"
+  },
+  "devDependencies": {
+    "playwright-core": "1.66.1"
+  }
+}

@@ -207,7 +207,7 @@ fn confined(program: &Path, dir: &Path, writable: bool) -> Command {
         (allow file-read* (literal (param "TOOL")) (literal "/dev/null")
             (subpath (param "ROOT")))
         (allow file-read* file-map-executable
-            (regex #"^/opt/homebrew/Cellar/[^/]+/[^/]+/lib/[^/]+\.dylib$"))
+            (regex #"^/(opt/homebrew|usr/local)/Cellar/[^/]+/[^/]+/lib/[^/]+\.dylib$"))
         (allow sysctl-read)"##,
     );
     if writable {
@@ -343,6 +343,8 @@ async fn run_local<W: AsyncWrite + Unpin>(
     if let Some(subcommand) = native_subcommand(tool) {
         cmd.arg(subcommand);
     }
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = helper_environment(&mut cmd)
         .args(args)
         .current_dir(dir)
@@ -376,6 +378,21 @@ async fn run_local<W: AsyncWrite + Unpin>(
         } => r,
     };
     if res.is_err() {
+        #[cfg(unix)]
+        if let Some(pid) = child.id() {
+            let kill_bin = if Path::new("/bin/kill").is_file() {
+                "/bin/kill"
+            } else {
+                "/usr/bin/kill"
+            };
+            let _ = std::process::Command::new(kill_bin)
+                .env_clear()
+                .args(["-KILL", "--", &format!("-{pid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         let _ = child.kill().await;
         let _ = child.wait().await;
     }

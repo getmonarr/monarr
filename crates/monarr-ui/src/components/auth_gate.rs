@@ -582,7 +582,7 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
 }
 
 const ADMIN_TOKEN_PLACEHOLDER: &str = "Token from /config/bootstrap.token or monarr.toml...";
-const ADMIN_AUTH_HINT: &str = "Admins: paste your first-boot token from /config/bootstrap.token (Docker), <data_dir>/bootstrap.token, or monarr.toml (web.auth_token). Household members: sign in with Plex, local account, or an invite link.";
+const ADMIN_AUTH_HINT: &str = "Admins: paste your first-boot token from /config/bootstrap.token (Docker), <data_dir>/bootstrap.token, MONARR_AUTH_TOKEN, or monarr.toml (web.auth_token). Household members: sign in with Plex, local account, or an invite link.";
 
 async fn gloo_wait_ms(ms: i32) {
     let p = js_sys::Promise::new(&mut |resolve, _| {
@@ -659,6 +659,7 @@ mod tests {
         assert!(ADMIN_TOKEN_PLACEHOLDER.contains("monarr.toml"));
         assert!(ADMIN_AUTH_HINT.contains("/config/bootstrap.token"));
         assert!(ADMIN_AUTH_HINT.contains("<data_dir>/bootstrap.token"));
+        assert!(ADMIN_AUTH_HINT.contains("MONARR_AUTH_TOKEN"));
         assert!(ADMIN_AUTH_HINT.contains("monarr.toml (web.auth_token)"));
     }
 }

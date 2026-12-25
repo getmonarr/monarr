@@ -19051,3 +19051,337 @@ async fn wave_b_core_web_security_csp_pwa_and_scoring_explain_regressions() {
     assert_eq!(ej["simulation"]["format"], "flac");
     assert_eq!(ej["decision"]["approved"], true);
 }
+
+#[tokio::test]
+async fn slice1_release_hardening_proxy_guard_host_ip_csrf_bind_results_scrub_and_502_sanitization()
+{
+    use crate::validate_web_bind_security_with_users;
+
+    // 1. Default WebConfig disables HTTP /mcp by default; user-backed 0.0.0.0 bind is permitted only with enabled admin user.
+    assert!(!WebConfig::default().enable_mcp_http);
+    let non_loop_no_tok = WebConfig {
+        bind_addr: "0.0.0.0:8787".into(),
+        auth_token: None,
+        allow_unauthenticated_non_loopback: false,
+        ..Default::default()
+    };
+    assert!(validate_web_bind_security_with_users(&non_loop_no_tok, false).is_err());
+    assert!(validate_web_bind_security_with_users(&non_loop_no_tok, true).is_ok());
+
+    // 2. Zero-user loopback admin & compat/MCP gates fail closed on all 7 proxy headers, non-loopback peers, and trusted_proxy_hops > 0.
+    let mut base_cfg = MonarrConfig::default();
+    base_cfg.modules.requests = true;
+    base_cfg.web.auth_token = None;
+    base_cfg.web.enable_mcp_http = true;
+    base_cfg.web.enable_sonarr_compat = true;
+    base_cfg.web.enable_seerr_compat = true;
+    let ctrl = Arc::new(TestControl::with_cfg(base_cfg.clone()));
+    let mcp: Arc<dyn McpHttpBridge> = Arc::new(McpServer::with_config(
+        Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+        base_cfg.mcp.clone(),
+    ));
+    let app = build_router(
+        WebAppState {
+            cfg: base_cfg.web.clone(),
+            control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+            mcp: Some(Arc::clone(&mcp)),
+            events: EventBus::default(),
+        },
+        None,
+    );
+
+    // Direct loopback without proxy headers -> 200 OK on /api/v1/config and /mcp.
+    let mut direct_cfg_req = Request::builder()
+        .uri("/api/v1/config")
+        .header(header::HOST, "127.0.0.1:8787")
+        .body(Body::empty())
+        .unwrap();
+    direct_cfg_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41000))));
+    assert_eq!(
+        app.clone().oneshot(direct_cfg_req).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    let mut direct_mcp_req = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::HOST, "127.0.0.1:8787")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        ))
+        .unwrap();
+    direct_mcp_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41001))));
+    assert_eq!(
+        app.clone().oneshot(direct_mcp_req).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    for (proxy_hdr, proxy_val) in [
+        ("forwarded", "for=203.0.113.9;proto=https"),
+        ("x-forwarded-for", "203.0.113.9"),
+        ("x-real-ip", "203.0.113.9"),
+        ("cf-connecting-ip", "203.0.113.9"),
+        ("true-client-ip", "203.0.113.9"),
+        ("x-forwarded-host", "monarr.example.com"),
+        ("x-forwarded-proto", "https"),
+    ] {
+        for (method, uri, body_str) in [
+            ("GET", "/api/v1/config", ""),
+            ("GET", "/prowlarr/api/v1/indexer", ""),
+            ("GET", "/sonarr/api/v3/system/status", ""),
+            ("GET", "/seerr/api/v1/request", ""),
+            (
+                "POST",
+                "/mcp",
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            ),
+        ] {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:8787")
+                .header(proxy_hdr, proxy_val)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body_str))
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41002))));
+            let status = app.clone().oneshot(req).await.unwrap().status();
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "proxied zero-user request ({proxy_hdr}) to {method} {uri} must fail closed 401"
+            );
+        }
+    }
+
+    // Non-loopback peer IP also fails closed across /api/v1/config, compat shims, and /mcp.
+    for (method, uri, body_str) in [
+        ("GET", "/api/v1/config", ""),
+        ("GET", "/prowlarr/api/v1/indexer", ""),
+        ("GET", "/sonarr/api/v3/system/status", ""),
+        ("GET", "/seerr/api/v1/request", ""),
+        (
+            "POST",
+            "/mcp",
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        ),
+    ] {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:8787")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body_str))
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 99], 41009))));
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED,
+            "non-loopback zero-user request to {method} {uri} must fail closed 401"
+        );
+    }
+
+    // trusted_proxy_hops > 0 without proxy headers must also disable zero-user implicit loopback admin.
+    let mut hops_cfg = base_cfg.web.clone();
+    hops_cfg.trusted_proxy_hops = 1;
+    let app_hops = build_router(
+        WebAppState {
+            cfg: hops_cfg,
+            control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+            mcp: Some(Arc::clone(&mcp)),
+            events: EventBus::default(),
+        },
+        None,
+    );
+    let mut hops_req = Request::builder()
+        .uri("/api/v1/config")
+        .header(header::HOST, "127.0.0.1:8787")
+        .body(Body::empty())
+        .unwrap();
+    hops_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41003))));
+    assert_eq!(
+        app_hops.oneshot(hops_req).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 3. IP-literal Host allowlisting permits loopback/RFC1918/link-local/CGNAT/ULA and blocks unlisted public IPs.
+    for allowed_ip_host in [
+        "127.0.0.1:8787",
+        "[::1]:8787",
+        "192.168.1.50:8787",
+        "10.0.0.8:8787",
+        "169.254.10.20:8787",
+        "100.64.10.20:8787",
+        "100.127.255.254:8787",
+        "[fd12:3456:789a::1]:8787",
+        "[fe80::1]:8787",
+    ] {
+        let mut req = Request::builder()
+            .uri("/healthz")
+            .header(header::HOST, allowed_ip_host)
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41004))));
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK,
+            "private/local/CGNAT/ULA IP Host '{allowed_ip_host}' should be permitted"
+        );
+    }
+
+    for public_ip_host in [
+        "203.0.113.10:8787",
+        "100.128.0.1:8787",
+        "[2001:db8::1]:8787",
+    ] {
+        let mut req = Request::builder()
+            .uri("/healthz")
+            .header(header::HOST, public_ip_host)
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41005))));
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::FORBIDDEN,
+            "unlisted public IP Host '{public_ip_host}' must be blocked by DNS-rebinding guard"
+        );
+    }
+
+    let mut allowlisted_pub_cfg = base_cfg.web.clone();
+    allowlisted_pub_cfg.allowed_hosts = vec!["203.0.113.10".into(), "2001:db8::1".into()];
+    let app_pub_ok = build_router(
+        WebAppState {
+            cfg: allowlisted_pub_cfg,
+            control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+            mcp: None,
+            events: EventBus::default(),
+        },
+        None,
+    );
+    for explicit_pub in ["203.0.113.10:8787", "[2001:db8::1]:8787"] {
+        let resp = app_pub_ok
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .header(header::HOST, explicit_pub)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // 4. Cookie-authenticated state-mutating requests & WS upgrades reject Sec-Fetch-Site: cross-site and missing/mismatched Origin.
+    for bad_req in [
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/logout")
+            .header(header::HOST, "127.0.0.1:8787")
+            .header(header::COOKIE, "monarr_session=sess-1")
+            .header("sec-fetch-site", "cross-site")
+            .header(header::ORIGIN, "http://127.0.0.1:8787")
+            .body(Body::empty())
+            .unwrap(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/logout")
+            .header(header::HOST, "127.0.0.1:8787")
+            .header(header::COOKIE, "monarr_session=sess-1")
+            .body(Body::empty())
+            .unwrap(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/logout")
+            .header(header::HOST, "127.0.0.1:8787")
+            .header(header::COOKIE, "monarr_session=sess-1")
+            .header(header::ORIGIN, "http://127.0.0.1:9090")
+            .body(Body::empty())
+            .unwrap(),
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/ws")
+            .header(header::HOST, "127.0.0.1:8787")
+            .header(header::UPGRADE, "websocket")
+            .header(header::COOKIE, "monarr_session=sess-1")
+            .body(Body::empty())
+            .unwrap(),
+    ] {
+        assert_eq!(
+            app.clone().oneshot(bad_req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    // 5. scope_requests_feed_for_principal scrubs "results" wrapper arrays symmetrically with "requests" and "items".
+    let requester = auth::AuthPrincipal {
+        kind: "session".into(),
+        user_id: Some("u-alice".into()),
+        username: "alice".into(),
+        role: "requester".into(),
+        is_admin: false,
+        movie_quota_limit: None,
+        tv_quota_limit: None,
+        raw_user: None,
+    };
+    let mut feed = json!({
+        "results": [
+            {
+                "id": "r-bob",
+                "user_id": "u-bob",
+                "email": "bob@example.com",
+                "requested_by": "bob@example.com",
+                "user": { "id": "u-bob", "email": "bob@example.com", "plex_id": "99" }
+            },
+            {
+                "id": "r-alice",
+                "user_id": "u-alice",
+                "email": "alice@example.com",
+                "requested_by": "alice"
+            }
+        ]
+    });
+    let st_scrub = WebAppState {
+        cfg: base_cfg.web.clone(),
+        control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+        mcp: None,
+        events: EventBus::default(),
+    };
+    auth::scope_requests_feed_for_principal(&st_scrub, &mut feed, Some(&requester)).await;
+    assert!(feed["results"][0].get("user_id").is_none());
+    assert!(feed["results"][0].get("email").is_none());
+    assert_eq!(feed["results"][0]["requested_by"], "member");
+    assert!(feed["results"][0]["user"].get("email").is_none());
+    assert_eq!(feed["results"][1]["user_id"], "u-alice");
+
+    // 6. Sidecar proxy 502 responses never interpolate raw reqwest URL/IP/port errors.
+    let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+    let target_url = format!("http://127.0.0.1:{closed_port}/v1/chat");
+    let (post_status, post_body) =
+        proxy_json_post_with_auth(target_url, json!({"q": "ping"}), 2, None).await;
+    assert_eq!(post_status, StatusCode::BAD_GATEWAY);
+    let post_text = post_body.to_string();
+    assert!(
+        !post_text.contains("127.0.0.1"),
+        "leaked IP in 502: {post_text}"
+    );
+    assert!(
+        !post_text.contains(&closed_port.to_string()),
+        "leaked port in 502: {post_text}"
+    );
+    assert_eq!(post_body["error"], "upstream sidecar unreachable");
+}
