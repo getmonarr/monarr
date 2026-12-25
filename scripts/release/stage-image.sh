@@ -136,7 +136,7 @@ if [ "$BUILD_RUNTIME_BASE" -eq 1 ]; then
 set -eu
 umask 077
 if command -v getcfg >/dev/null 2>&1; then
-  cs_dir="$(getcfg container-station Install_Path 2>/dev/null || true)"
+  cs_dir="$(getcfg container-station Install_Path -f /etc/config/qpkg.conf 2>/dev/null || getcfg container-station Install_Path 2>/dev/null || true)"
   if [ -n "$cs_dir" ] && [ -d "$cs_dir/bin" ]; then
     export PATH="$cs_dir/bin:$PATH"
   fi
@@ -240,7 +240,7 @@ REMOTE_STAGE_SCRIPT='
 set -eu
 umask 077
 if command -v getcfg >/dev/null 2>&1; then
-  cs_dir="$(getcfg container-station Install_Path 2>/dev/null || true)"
+  cs_dir="$(getcfg container-station Install_Path -f /etc/config/qpkg.conf 2>/dev/null || getcfg container-station Install_Path 2>/dev/null || true)"
   if [ -n "$cs_dir" ] && [ -d "$cs_dir/bin" ]; then
     export PATH="$cs_dir/bin:$PATH"
   fi
