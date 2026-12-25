@@ -298,10 +298,18 @@ jobs:
           retention-days: 14
 
   build-binaries-macos:
-    name: Release Archives (macOS arm64 + x86_64)
+    name: Release Archive (${{ matrix.target }})
     needs: [release-gates]
-    runs-on: macos-15
-    timeout-minutes: 60
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+            can_exec_natively: true
+          - target: aarch64-apple-darwin
+            can_exec_natively: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -312,20 +320,22 @@ jobs:
           name: release-wasm-ui-dist
           path: crates/monarr-web/src/ui/dist/
 
-      - name: Setup Rust toolchain (1.99.1 + both Darwin targets)
+      - name: Setup Rust toolchain (1.99.1 + ${{ matrix.target }})
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.99.1"
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: ${{ matrix.target }}
 
       - name: Restore target Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: release-bin-macos-universal
+          key: release-bin-${{ matrix.target }}
 
-      - name: Compile & package macOS release archives (sequential)
+      - name: Compile & package macOS release archive
         shell: bash
         env:
+          TARGET: ${{ matrix.target }}
+          CAN_EXEC: ${{ matrix.can_exec_natively }}
           VERSION: ${{ needs.release-gates.outputs.version }}
           MONARR_GIT_SHA: ${{ needs.release-gates.outputs.git_sha }}
           MONARR_BUILD_UTC: ${{ needs.release-gates.outputs.build_utc }}
@@ -333,27 +343,31 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p archive-out
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            cargo build --release --locked --target "$target" -p monarr --no-default-features --features full --bin monarr
-            bin_path="target/${target}/release/monarr"
-            test -f "$bin_path"
-            file "$bin_path"
-            if [ "$target" = "aarch64-apple-darwin" ]; then
-              "$bin_path" --version
-            fi
-            pkg_dir="monarr-${VERSION}-${target}"
-            mkdir -p "archive-out/${pkg_dir}"
-            install -m 0755 "$bin_path" "archive-out/${pkg_dir}/monarr"
-            install -m 0644 LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md README.md SECURITY.md monarr.example.toml "archive-out/${pkg_dir}/"
-            COPYFILE_DISABLE=1 tar -czf "archive-out/${pkg_dir}.tar.gz" -C archive-out "${pkg_dir}"
-            rm -rf "archive-out/${pkg_dir}"
-          done
-          ls -lh archive-out/*.tar.gz
+          cargo build --release --locked --target "$TARGET" -p monarr --no-default-features --features full --bin monarr
+          bin_path="target/${TARGET}/release/monarr"
+          test -f "$bin_path"
+          file_desc="$(file "$bin_path")"
+          echo "Built binary: ${file_desc}"
+          if [ "$TARGET" = "x86_64-apple-darwin" ]; then
+            echo "$file_desc" | grep -q "Mach-O.*x86_64"
+          else
+            echo "$file_desc" | grep -q "Mach-O.*arm64"
+          fi
+          if [ "$CAN_EXEC" = "true" ]; then
+            "$bin_path" --version
+          fi
+          pkg_dir="monarr-${VERSION}-${TARGET}"
+          mkdir -p "archive-out/${pkg_dir}"
+          install -m 0755 "$bin_path" "archive-out/${pkg_dir}/monarr"
+          install -m 0644 LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md README.md SECURITY.md monarr.example.toml "archive-out/${pkg_dir}/"
+          COPYFILE_DISABLE=1 tar -czf "archive-out/${pkg_dir}.tar.gz" -C archive-out "${pkg_dir}"
+          rm -rf "archive-out/${pkg_dir}"
+          ls -lh "archive-out/${pkg_dir}.tar.gz"
 
-      - name: Upload macOS release archives
+      - name: Upload macOS release archive
         uses: actions/upload-artifact@v4
         with:
-          name: release-archive-macos
+          name: release-archive-${{ matrix.target }}
           path: archive-out/*.tar.gz
           if-no-files-found: error
           retention-days: 14
