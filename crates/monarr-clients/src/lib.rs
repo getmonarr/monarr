@@ -887,7 +887,7 @@ pub struct QbittorrentBackend {
     sync_reset_pending: Arc<AtomicBool>,
     login_backoff: Arc<RwLock<Option<(Instant, u32)>>>,
     route_caps_tag: Arc<StdRwLock<Option<String>>>,
-    egress_router: Arc<StdRwLock<Option<TransferRouter>>>,
+    egress_router: Arc<StdRwLock<Option<WeakTransferRouter>>>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -2896,7 +2896,8 @@ impl QbittorrentBackend {
                 .egress_router
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
-                .clone();
+                .as_ref()
+                .and_then(WeakTransferRouter::upgrade);
             if let Some(router) = router_opt {
                 router
                     .ensure_strict_tracker_egress_budget(
@@ -4216,7 +4217,7 @@ pub struct TransmissionBackend {
     capabilities_cache: Arc<RwLock<Option<(Instant, TransmissionCapabilities)>>>,
     route_caps_tag: Arc<StdRwLock<Option<String>>>,
     sync_ctrl: transmission_sync::TransmissionSyncController,
-    egress_router: Arc<StdRwLock<Option<TransferRouter>>>,
+    egress_router: Arc<StdRwLock<Option<WeakTransferRouter>>>,
 }
 
 impl TransmissionBackend {
@@ -4650,7 +4651,8 @@ impl TransmissionBackend {
                 .egress_router
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
-                .clone();
+                .as_ref()
+                .and_then(WeakTransferRouter::upgrade);
             if let Some(router) = router_opt {
                 router
                     .ensure_strict_tracker_egress_budget(
@@ -5351,6 +5353,37 @@ impl InstanceMatchMode {
     }
 }
 
+type WeakBackendList = std::sync::Weak<RwLock<Vec<Arc<dyn TransferBackend>>>>;
+type WeakQbitBackendList = std::sync::Weak<RwLock<Vec<Arc<QbittorrentBackend>>>>;
+type WeakEnabledPredicate = std::sync::Weak<StdRwLock<Option<BackendEnabledPredicate>>>;
+type WeakRouterVersionCache = std::sync::Weak<RwLock<Option<(Instant, Vec<ClientVersionInfo>)>>>;
+
+#[derive(Clone)]
+struct WeakTransferRouter {
+    cfg: std::sync::Weak<StdRwLock<ExternalClientsConfig>>,
+    usenet_default: std::sync::Weak<StdRwLock<Option<String>>>,
+    backends: WeakBackendList,
+    qbit_backends: WeakQbitBackendList,
+    completion_events: std::sync::Weak<StdRwLock<Option<EventBus>>>,
+    backend_enabled_predicate: WeakEnabledPredicate,
+    version_cache: WeakRouterVersionCache,
+}
+
+impl WeakTransferRouter {
+    fn upgrade(&self) -> Option<TransferRouter> {
+        Some(TransferRouter {
+            cfg: self.cfg.upgrade()?,
+            usenet_default: self.usenet_default.upgrade()?,
+            backends: self.backends.upgrade()?,
+            qbit_backends: self.qbit_backends.upgrade()?,
+            completion_events: self.completion_events.upgrade()?,
+            backend_enabled_predicate: self.backend_enabled_predicate.upgrade()?,
+            version_cache: self.version_cache.upgrade()?,
+            review_store: Default::default(),
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct TransferRouter {
     cfg: Arc<StdRwLock<ExternalClientsConfig>>,
@@ -5539,6 +5572,18 @@ impl TransferRouter {
         cfg.default_backend = kind;
     }
 
+    fn downgrade(&self) -> WeakTransferRouter {
+        WeakTransferRouter {
+            cfg: Arc::downgrade(&self.cfg),
+            usenet_default: Arc::downgrade(&self.usenet_default),
+            backends: Arc::downgrade(&self.backends),
+            qbit_backends: Arc::downgrade(&self.qbit_backends),
+            completion_events: Arc::downgrade(&self.completion_events),
+            backend_enabled_predicate: Arc::downgrade(&self.backend_enabled_predicate),
+            version_cache: Arc::downgrade(&self.version_cache),
+        }
+    }
+
     fn attach_completion_events(&self, backend: &QbittorrentBackend) {
         let events = self
             .completion_events
@@ -5551,7 +5596,7 @@ impl TransferRouter {
         *backend
             .egress_router
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(self.clone());
+            .unwrap_or_else(|e| e.into_inner()) = Some(self.downgrade());
     }
 
     fn attach_transmission_completion_events(&self, backend: &TransmissionBackend) {
@@ -5566,7 +5611,7 @@ impl TransferRouter {
         *backend
             .egress_router
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(self.clone());
+            .unwrap_or_else(|e| e.into_inner()) = Some(self.downgrade());
     }
 
     pub async fn register_qbit_backend(&self, backend: Arc<QbittorrentBackend>) {

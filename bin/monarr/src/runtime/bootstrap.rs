@@ -1061,6 +1061,9 @@ impl MonarrRuntime {
 
         #[cfg(feature = "mediaserver")]
         let mediaserver = {
+            if cfg.modules.is_enabled(ModuleId::MediaServer) {
+                MediaServerEngine::validate_config(&cfg.mediaserver)?;
+            }
             let mut eng = MediaServerEngine::new_with_admission(
                 cfg.mediaserver.clone(),
                 db.clone(),

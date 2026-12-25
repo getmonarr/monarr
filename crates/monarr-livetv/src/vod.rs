@@ -681,7 +681,10 @@ async fn execute_vod_download(
                 .await;
         }
         Err(VodDownloadOutcome::Failed(msg, bytes, total_bytes)) => {
-            let _ = tokio::fs::remove_file(&part_path).await;
+            // Incomplete or aborted transfers unlink `part_path` via `PartFileCleanupGuard`;
+            // verified complete downloads whose destination publication failed retain `part_path`
+            // for `livetv_vod_recover_download`, and pre-existing files rejected by `create_new`
+            // are left untouched.
             warn!(download_id = %row.id, title = %row.title, error = %msg, "IPTV VOD download failed");
             let _ = engine
                 .db()
@@ -955,6 +958,9 @@ async fn run_vod_download_transfer_with_limits(
             total_bytes,
         ));
     }
+    // Disarm cleanup once byte completeness is verified so destination-only publication
+    // failures retain the complete staged `.part` file for `livetv_vod_recover_download`.
+    part_guard.disarm();
     let final_path = resolve_vod_destination_path(
         engine,
         row,
@@ -966,17 +972,15 @@ async fn run_vod_download_transfer_with_limits(
     move_file_into_place_under_roots(part_path, &final_path, &roots)
         .await
         .map_err(|e| {
-            let _ = std::fs::remove_file(part_path);
             VodDownloadOutcome::Failed(
                 format!(
-                    "VOD publication failed, staged part '{}' cleaned up: {e}",
+                    "VOD publication failed, check staged output '{}': {e}",
                     part_path.display()
                 ),
                 bytes_downloaded,
                 total_bytes,
             )
         })?;
-    part_guard.disarm();
 
     Ok((final_path, bytes_downloaded, total_bytes))
 }
