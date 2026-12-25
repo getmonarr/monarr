@@ -102,8 +102,10 @@ jobs:
         with:
           key: workspace-tests
 
-      - name: Run workspace tests (all targets, 2 threads)
-        run: cargo test --locked --workspace --all-targets -- --test-threads=2
+      - name: Run workspace crate tests (2 threads) & daemon binary tests (serial)
+        run: |
+          cargo test --locked --workspace --exclude monarr --all-targets -- --test-threads=2
+          cargo test --locked -p monarr --all-targets -- --test-threads=1
 
       - name: Run monarr-ui host unit tests & tools/tear tests
         run: |

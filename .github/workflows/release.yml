@@ -203,31 +203,19 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  build-binaries:
+  build-binaries-linux:
     name: Release Archive (${{ matrix.target }})
     needs: [release-gates]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: true
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
-            os: ubuntu-24.04
-            use_cross_toolchain: true
             can_exec_natively: true
           - target: aarch64-unknown-linux-musl
-            os: ubuntu-24.04
-            use_cross_toolchain: true
             can_exec_natively: false
-          - target: x86_64-apple-darwin
-            os: macos-15
-            use_cross_toolchain: false
-            can_exec_natively: false
-          - target: aarch64-apple-darwin
-            os: macos-15
-            use_cross_toolchain: false
-            can_exec_natively: true
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -245,7 +233,6 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Setup static musl cross-toolchain (${{ matrix.target }})
-        if: matrix.use_cross_toolchain
         uses: taiki-e/setup-cross-toolchain-action@v1
         with:
           target: ${{ matrix.target }}
@@ -264,9 +251,7 @@ jobs:
           SOURCE_DATE_EPOCH: ${{ needs.release-gates.outputs.source_date_epoch }}
         run: |
           set -euo pipefail
-          if [[ "$TARGET" == *-linux-musl ]]; then
-            export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-feature=+crt-static"
-          fi
+          export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-feature=+crt-static"
           cargo build --release --locked --target "$TARGET" -p monarr --no-default-features --features full --bin monarr
 
       - name: Verify binary & package deterministic tar.gz archive
@@ -282,12 +267,10 @@ jobs:
           test -f "$bin_path"
           file_desc="$(file "$bin_path")"
           echo "Built binary: ${file_desc}"
-          if [[ "$TARGET" == *-linux-musl ]]; then
-            case "$file_desc" in
-              *ELF*statically\ linked*|*ELF*static-pie\ linked*) ;;
-              *) echo "ERROR: expected static musl ELF binary, got: ${file_desc}" >&2; exit 1 ;;
-            esac
-          fi
+          case "$file_desc" in
+            *ELF*statically\ linked*|*ELF*static-pie\ linked*) ;;
+            *) echo "ERROR: expected static musl ELF binary, got: ${file_desc}" >&2; exit 1 ;;
+          esac
           if [ "$CAN_EXEC" = "true" ]; then
             "$bin_path" --version
           fi
@@ -298,15 +281,11 @@ jobs:
           install -m 0644 LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md README.md SECURITY.md monarr.example.toml "archive-out/${pkg_dir}/"
 
           archive_name="${pkg_dir}.tar.gz"
-          if tar --version 2>/dev/null | grep -q "GNU tar"; then
-            tar --sort=name \
-              --mtime="@${SOURCE_DATE_EPOCH}" \
-              --owner=0 --group=0 --numeric-owner \
-              -czf "archive-out/${archive_name}" \
-              -C archive-out "${pkg_dir}"
-          else
-            COPYFILE_DISABLE=1 tar -czf "archive-out/${archive_name}" -C archive-out "${pkg_dir}"
-          fi
+          tar --sort=name \
+            --mtime="@${SOURCE_DATE_EPOCH}" \
+            --owner=0 --group=0 --numeric-owner \
+            -czf "archive-out/${archive_name}" \
+            -C archive-out "${pkg_dir}"
           rm -rf "archive-out/${pkg_dir}"
           ls -lh "archive-out/${archive_name}"
 
@@ -318,9 +297,71 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  build-binaries-macos:
+    name: Release Archives (macOS arm64 + x86_64)
+    needs: [release-gates]
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download verified WASM UI dist
+        uses: actions/download-artifact@v4
+        with:
+          name: release-wasm-ui-dist
+          path: crates/monarr-web/src/ui/dist/
+
+      - name: Setup Rust toolchain (1.99.1 + both Darwin targets)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Restore target Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-bin-macos-universal
+
+      - name: Compile & package macOS release archives (sequential)
+        shell: bash
+        env:
+          VERSION: ${{ needs.release-gates.outputs.version }}
+          MONARR_GIT_SHA: ${{ needs.release-gates.outputs.git_sha }}
+          MONARR_BUILD_UTC: ${{ needs.release-gates.outputs.build_utc }}
+          SOURCE_DATE_EPOCH: ${{ needs.release-gates.outputs.source_date_epoch }}
+        run: |
+          set -euo pipefail
+          mkdir -p archive-out
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$target" -p monarr --no-default-features --features full --bin monarr
+            bin_path="target/${target}/release/monarr"
+            test -f "$bin_path"
+            file "$bin_path"
+            if [ "$target" = "aarch64-apple-darwin" ]; then
+              "$bin_path" --version
+            fi
+            pkg_dir="monarr-${VERSION}-${target}"
+            mkdir -p "archive-out/${pkg_dir}"
+            install -m 0755 "$bin_path" "archive-out/${pkg_dir}/monarr"
+            install -m 0644 LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md README.md SECURITY.md monarr.example.toml "archive-out/${pkg_dir}/"
+            COPYFILE_DISABLE=1 tar -czf "archive-out/${pkg_dir}.tar.gz" -C archive-out "${pkg_dir}"
+            rm -rf "archive-out/${pkg_dir}"
+          done
+          ls -lh archive-out/*.tar.gz
+
+      - name: Upload macOS release archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-archive-macos
+          path: archive-out/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
   publish-and-attest:
     name: Checksums, Multi-Arch OCI Image, SLSA Provenance & GitHub Release
-    needs: [release-gates, build-binaries]
+    needs: [release-gates, build-binaries-linux, build-binaries-macos]
+    if: always() && needs.release-gates.result == 'success' && needs.build-binaries-linux.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -346,12 +387,16 @@ jobs:
 
       - name: Consolidate release bundle & generate SHA256SUMS
         shell: bash
+        env:
+          VERSION: ${{ needs.release-gates.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p dist-release
           find raw-artifacts \( -name '*.tar.gz' -o -name '*.cdx.json' -o -name '*.spdx.json' \) -exec cp -p {} dist-release/ \;
           cd dist-release
-          test "$(ls -1 *.tar.gz | wc -l | tr -d ' ')" -eq 4
+          test -s "monarr-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          test -s "monarr-${VERSION}-aarch64-unknown-linux-musl.tar.gz"
+          test "$(ls -1 *.tar.gz | wc -l | tr -d ' ')" -ge 2
           test "$(ls -1 *.cdx.json | wc -l | tr -d ' ')" -eq 1
           test "$(ls -1 *.spdx.json | wc -l | tr -d ' ')" -eq 1
           sha256sum *.tar.gz *.cdx.json *.spdx.json > SHA256SUMS
