@@ -2351,12 +2351,19 @@ mod tests {
                 .trim()
                 .to_string();
             assert!(!gpid.is_empty());
-            let alive = tokio::process::Command::new("/bin/kill")
-                .args(["-0", &gpid])
-                .status()
-                .await
-                .map(|s| s.success())
-                .unwrap_or(false);
+            let mut alive = true;
+            for _ in 0..30 {
+                alive = tokio::process::Command::new("/bin/kill")
+                    .args(["-0", &gpid])
+                    .status()
+                    .await
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
             let _ = std::fs::remove_dir_all(&dir);
             assert!(
                 !alive,

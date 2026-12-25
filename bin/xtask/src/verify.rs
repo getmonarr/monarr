@@ -313,8 +313,7 @@ fn execute_check(root: &Path, argv: &[&str], stdout: Stdio) -> Result<()> {
             // cannot have been reused by an unrelated command.
             #[cfg(unix)]
             let _ = Command::new("/bin/kill")
-                .arg("-KILL")
-                .arg(format!("-{}", child.id()))
+                .args(["-KILL", "--", &format!("-{}", child.id())])
                 .status();
             let _ = child.kill();
             child.wait()?;

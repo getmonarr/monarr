@@ -76,8 +76,10 @@ FROM rust:${RUST_VERSION}-bookworm AS toolchain
 ARG TARGETARCH
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    binutils \
     ca-certificates \
     curl \
+    file \
     musl-tools \
     && rm -rf /var/lib/apt/lists/*
 
@@ -147,7 +149,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
           ;; \
         *) echo "ERROR: unsupported TARGETARCH" >&2; exit 1 ;; \
       esac; \
-      export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-feature=+crt-static"; \
+      export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-feature=+crt-static -C relocation-model=static"; \
       if [ -n "${MONARR_GIT_SHA}" ]; then export MONARR_GIT_SHA; else unset MONARR_GIT_SHA; fi; \
       if [ -n "${MONARR_BUILD_UTC}" ]; then \
         export MONARR_BUILD_UTC; \
@@ -168,6 +170,16 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
       (sccache --stop-server >/dev/null 2>&1 || true); \
       cp "/target/${MUSL_TARGET}/release/monarr" /out/monarr; \
       chmod 0755 /out/monarr; \
+      file_desc="$(file /out/monarr)"; \
+      echo "Built container binary: ${file_desc}"; \
+      case "${file_desc}" in \
+        *ELF*statically\ linked*) ;; \
+        *) echo "ERROR: expected pure static musl ELF without PT_INTERP, got: ${file_desc}" >&2; exit 1 ;; \
+      esac; \
+      if readelf -l /out/monarr | grep -q INTERP; then \
+        echo "ERROR: /out/monarr unexpectedly carries a dynamic ELF PT_INTERP segment" >&2; \
+        exit 1; \
+      fi; \
       sha256sum /out/monarr | cut -c1-64 > /out/monarr.sha256 \
     '
 
@@ -582,7 +594,7 @@ CMD ["serve"]
 
 FROM runtime-base AS runtime-prebuilt
 ARG TARGETARCH
-ARG MONARR_VERSION=0.1.2
+ARG MONARR_VERSION=0.1.3
 ARG MONARR_GIT_SHA=""
 LABEL org.opencontainers.image.title="Monarr" \
       org.opencontainers.image.description="Single-binary modular Rust *arr, deep qBittorrent fleet, media server, and MCP control plane" \
@@ -595,7 +607,7 @@ RUN sha256sum /usr/local/bin/monarr | awk '{print $1}' > /usr/local/share/monarr
     && chmod 0444 /usr/local/share/monarr.sha256
 
 FROM runtime-base AS runtime
-ARG MONARR_VERSION=0.1.2
+ARG MONARR_VERSION=0.1.3
 ARG MONARR_GIT_SHA=""
 ARG MONARR_BINARY_SHA256=""
 LABEL org.opencontainers.image.title="Monarr" \

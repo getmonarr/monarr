@@ -326,7 +326,7 @@ jobs:
           key: musl-build-${{ matrix.target }}
 
       - name: Install musl-tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends file musl-tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends binutils file musl-tools
 
       - name: Build & link static musl monarr binary (nas-mediacenter & full)
         shell: bash
@@ -334,9 +334,13 @@ jobs:
           set -euo pipefail
           export "${{ matrix.cc_env }}=musl-gcc"
           export "${{ matrix.linker_env }}=musl-gcc"
-          export RUSTFLAGS="-C target-feature=+crt-static"
+          export RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=static"
           cargo build --locked --target "${{ matrix.target }}" -p monarr --no-default-features --features nas-mediacenter --bin monarr
           cargo build --locked --target "${{ matrix.target }}" -p monarr --bin monarr
+          if readelf -l "target/${{ matrix.target }}/debug/monarr" | grep -q INTERP; then
+            echo "ERROR: musl binary unexpectedly carries dynamic ELF PT_INTERP segment" >&2
+            exit 1
+          fi
           "target/${{ matrix.target }}/debug/monarr" --version
 
   docker-clean-build:

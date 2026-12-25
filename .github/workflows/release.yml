@@ -12,7 +12,7 @@ on:
         default: true
         type: boolean
       release_version:
-        description: "Optional version tag label override for workflow_dispatch dry runs (e.g. v0.1.2-rc.1)"
+        description: "Optional version tag label override for workflow_dispatch dry runs (e.g. v0.1.3-rc.1)"
         required: false
         default: ""
         type: string
@@ -79,7 +79,7 @@ jobs:
             elif [[ "$REF_NAME" == v* ]]; then
               tag="${REF_NAME}"
             else
-              tag="v0.1.2-dryrun.${git_sha}"
+              tag="v0.1.3-dryrun.${git_sha}"
             fi
           fi
           if [[ "$tag" != v* ]]; then

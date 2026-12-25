@@ -10,6 +10,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.1.3] - 2026-12-25
+
+Linux process-group termination parity, pure static Debian `musl-gcc` container linking, and `main` ruleset alignment patch release.
+
+### Fixed
+
+- **Linux `procps-ng` process-group `SIGKILL` option termination (`monarr-arr`, `monarr-horizon`, `xtask`):** Passed explicit `"--"` before `-{pgid}` (`/bin/kill -KILL -- -{pgid}`) in Tdarr FFmpeg cancellation, Horizon CLI curator timeouts, and `xtask verify` timeout reaping so Linux `procps-ng` `/bin/kill` never misinterprets negative PGIDs as CLI option flags.
+- **Pure static `musl` ELF linking under Debian `musl-gcc` (`Dockerfile`, `ci.yml`):** Added `-C relocation-model=static` alongside `-C target-feature=+crt-static` and verified zero ELF `PT_INTERP` segments via `readelf -l` so clean-context `Dockerfile` builds execute inside `debian:bookworm-slim` without `/lib/ld-musl-*.so.1`.
+- **Operations ruleset parity (`docs/OPERATIONS.md`):** Aligned `main-non-bypassable-release-gates` `required_status_checks` contexts with all 9 live GitHub Actions check-run names across `Privacy & Security Guard` and `Workspace CI`.
+
+---
+
 ## [0.1.2] - 2026-12-25
 
 Read-only volume/snapshot SQLite verification and multi-arch CI/Docker parity patch release.
@@ -143,7 +155,8 @@ Initial public release of the **Monarr** unified modular Rust control plane.
 
 - **Historical standalone `monarr-bt` releases (`monarr-bt-v0.1.0` – `monarr-bt-v0.2.0`):** Previously developed in this monorepo and subsequently extracted into the dedicated repository [getmonarr/monarr-bt](https://github.com/getmonarr/monarr-bt).
 
-[Unreleased]: https://github.com/getmonarr/monarr/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/getmonarr/monarr/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/getmonarr/monarr/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/getmonarr/monarr/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/getmonarr/monarr/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/getmonarr/monarr/releases/tag/v0.1.0

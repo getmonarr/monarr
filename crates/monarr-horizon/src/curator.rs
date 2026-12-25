@@ -513,7 +513,7 @@ async fn kill_and_reap_curator_group(child: &mut tokio::process::Child) {
             if std::path::Path::new(kill_bin).exists() {
                 let _ = Command::new(kill_bin)
                     .env_clear()
-                    .args(["-KILL", &pgid_arg])
+                    .args(["-KILL", "--", &pgid_arg])
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())

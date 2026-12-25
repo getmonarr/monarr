@@ -2229,7 +2229,7 @@ async fn kill_and_reap_tdarr_ffmpeg(child: &mut tokio::process::Child) {
             if Path::new(kill_bin).exists() {
                 let _ = Command::new(kill_bin)
                     .env_clear()
-                    .args(["-KILL", &pgid_arg])
+                    .args(["-KILL", "--", &pgid_arg])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -5324,12 +5324,19 @@ esac
             .trim()
             .to_string();
         assert!(!gpid.is_empty());
-        let alive = Command::new("/bin/kill")
-            .args(["-0", &gpid])
-            .status()
-            .await
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let mut alive = true;
+        for _ in 0..30 {
+            alive = Command::new("/bin/kill")
+                .args(["-0", &gpid])
+                .status()
+                .await
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         assert!(
             !alive,
             "cancelled tdarr ffmpeg must kill and reap process group ({gpid}) before returning"

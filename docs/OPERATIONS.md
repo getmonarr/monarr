@@ -163,7 +163,7 @@ cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
   SHA256SUMS.txt
 
-gh attestation verify monarr-v0.1.2-x86_64-unknown-linux-musl.tar.gz --owner getmonarr
+gh attestation verify monarr-v0.1.3-x86_64-unknown-linux-musl.tar.gz --owner getmonarr
 ```
 
 ### Enforcing Non-Bypassable `main` Branch Rulesets (`REL-C5`)
@@ -201,11 +201,13 @@ gh api --method POST repos/getmonarr/monarr/rulesets --input - <<'JSON'
         "do_not_enforce_on_create": false,
         "required_status_checks": [
           { "context": "Gitleaks & Tracked Leak Guard" },
-          { "context": "Fmt, Clippy & Feature Profile Matrix" },
+          { "context": "Fmt, Clippy, Docs Parity & Lean Feature Matrix" },
           { "context": "Workspace, UI Host, Guardian & Chaos Tests" },
           { "context": "Supply-Chain Policy (cargo-deny across all lockfiles)" },
           { "context": "Embedded WASM UI Build & Bundle Budget Gate" },
           { "context": "Headless Browser CSP & Viewport Smoke" },
+          { "context": "Static Musl Build & Link (x86_64-unknown-linux-musl)" },
+          { "context": "Static Musl Build & Link (aarch64-unknown-linux-musl)" },
           { "context": "Clean-Context Docker Buildx & Entrypoint Verification" }
         ]
       }
