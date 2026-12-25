@@ -486,7 +486,7 @@ fn collect_files_with_ext(
     Ok(())
 }
 
-fn verify_csp_and_dom_sinks(root: &Path) -> Result<()> {
+fn verify_csp_and_dom_sinks(root: &Path, require_site_html: bool) -> Result<()> {
     let mut rs_files = Vec::new();
     collect_files_with_ext(
         &root.join("crates/monarr-ui/src"),
@@ -529,17 +529,19 @@ fn verify_csp_and_dom_sinks(root: &Path) -> Result<()> {
         scan_js_csp_source(&rel, &src)?;
     }
 
-    let mut html_files = Vec::new();
-    collect_files_with_ext(&root.join("site"), "html", true, &mut html_files)?;
-    ensure!(!html_files.is_empty(), "no HTML files found under site/");
-    for path in html_files {
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .display()
-            .to_string();
-        let src = fs::read_to_string(&path).with_context(|| format!("reading {rel}"))?;
-        scan_html_csp_source(&rel, &src)?;
+    if require_site_html {
+        let mut html_files = Vec::new();
+        collect_files_with_ext(&root.join("site"), "html", true, &mut html_files)?;
+        ensure!(!html_files.is_empty(), "no HTML files found under site/");
+        for path in html_files {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            let src = fs::read_to_string(&path).with_context(|| format!("reading {rel}"))?;
+            scan_html_csp_source(&rel, &src)?;
+        }
     }
     Ok(())
 }
@@ -680,15 +682,26 @@ fn verify_site_and_brand_parity(root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn run(staged_dist: Option<&Path>) -> Result<()> {
-    let root = Path::new(".");
-    verify_csp_and_dom_sinks(root)?;
-    verify_site_and_brand_parity(root)?;
+fn run_at(root: &Path, staged_dist: Option<&Path>) -> Result<()> {
+    // `.dockerignore` excludes `site/` and `brand/` from container build contexts,
+    // where `scripts/build_ui_wasm.sh` invokes `xtask bundle --staged-dist <dir>`.
+    // Keep `site/` + `brand/` mandatory on normal `xtask bundle` runs and whenever
+    // either directory is present on disk.
+    let skip_public_site_brand =
+        staged_dist.is_some() && !root.join("site").exists() && !root.join("brand").exists();
+    verify_csp_and_dom_sinks(root, !skip_public_site_brand)?;
+    if !skip_public_site_brand {
+        verify_site_and_brand_parity(root)?;
+    }
     let ui = root.join("crates/monarr-web/src/ui");
     let dist = ui.join("dist");
     let metrics = sizes(&ui, staged_dist.unwrap_or(&dist))?;
     check_budgets(&metrics)?;
     Ok(())
+}
+
+pub fn run(staged_dist: Option<&Path>) -> Result<()> {
+    run_at(Path::new("."), staged_dist)
 }
 
 #[cfg(test)]
@@ -937,7 +950,59 @@ mod tests {
     #[test]
     fn repository_sources_pass_csp_and_site_brand_parity_gates() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        verify_csp_and_dom_sinks(&root).expect("repository CSP/DOM sink scan must pass");
+        verify_csp_and_dom_sinks(&root, true).expect("repository CSP/DOM sink scan must pass");
         verify_site_and_brand_parity(&root).expect("site/ and brand/ parity check must pass");
+    }
+
+    #[test]
+    fn docker_staged_dist_without_site_or_brand_still_enforces_ui_csp_and_budgets() {
+        let root = temp_ui_dir("docker-context");
+        let rust_src = root.join("crates/monarr-ui/src");
+        let ui = root.join("crates/monarr-web/src/ui");
+        fs::create_dir_all(&rust_src).unwrap();
+        fs::create_dir_all(ui.join("dist")).unwrap();
+        seed_valid_ui(&ui);
+        fs::write(
+            rust_src.join("lib.rs"),
+            r#"pub fn ok() { let _ = "style:top"; }"#,
+        )
+        .unwrap();
+        let staged_dist = ui.join("dist");
+
+        // Docker `ui-builder` excludes `site/` and `brand/` via `.dockerignore` and passes `--staged-dist`.
+        run_at(&root, Some(&staged_dist))
+            .expect("staged_dist build without site/ and brand/ must pass");
+
+        // Without `--staged-dist`, missing `site/` and `brand/` must still fail closed.
+        let err = run_at(&root, None).expect_err("normal bundle check must require site/ & brand/");
+        assert!(
+            err.to_string().contains("no HTML files found under site/"),
+            "unexpected error: {err}"
+        );
+
+        // Partial presence (`site/` without `brand/`) must still fail closed even with `--staged-dist`.
+        fs::create_dir_all(root.join("site")).unwrap();
+        let err = run_at(&root, Some(&staged_dist))
+            .expect_err("partial site/ directory must not bypass parity check");
+        assert!(
+            err.to_string().contains("no HTML files found under site/"),
+            "unexpected error: {err}"
+        );
+        fs::remove_dir_all(root.join("site")).unwrap();
+
+        // Rust/JS CSP violations in `ui-builder` must still fail closed when `site/` & `brand/` are absent.
+        fs::write(
+            rust_src.join("lib.rs"),
+            r#"pub fn bad() { view! { <div style="top:1px"></div> }; }"#,
+        )
+        .unwrap();
+        let err = run_at(&root, Some(&staged_dist))
+            .expect_err("CSP violation in monarr-ui must fail closed in Docker context");
+        assert!(
+            err.to_string().contains("whole-attribute `style=`"),
+            "unexpected error: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
