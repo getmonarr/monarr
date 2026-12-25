@@ -88,9 +88,9 @@ pub struct ExternalServerSyncSpec {
     pub allow_refresh: bool,
     #[serde(default)]
     pub include_watch_state: bool,
-    /// When `true`, allows `http://` strictly for literal loopback, RFC1918, link-local
-    /// (excluding `169.254.169.254`), and IPv6 ULA IP addresses. Public IPs and DNS hostnames
-    /// always require `https://`.
+    /// When `true`, allows `http://` strictly for literal loopback, RFC1918, and IPv6 ULA
+    /// IP addresses. Public IPs, link-local/metadata IPs, and DNS hostnames always require
+    /// `https://`.
     #[serde(default)]
     pub allow_insecure_lan_http: bool,
 }
@@ -550,7 +550,7 @@ fn validate_origin_with_policy(
             is_literal_loopback || (allow_insecure_lan_http && is_literal_private_lan);
         if !allowed_plain_http {
             return Err(MonarrError::Policy(
-                "external media server origin requires https (or explicit allow_insecure_lan_http on a literal RFC1918/ULA/link-local LAN IP)".into(),
+                "external media server origin requires https (or explicit allow_insecure_lan_http on a literal RFC1918/ULA LAN IP)".into(),
             ));
         }
     }

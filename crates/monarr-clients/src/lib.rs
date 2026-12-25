@@ -2910,23 +2910,6 @@ impl QbittorrentBackend {
         }
         let caps = self.ensure_capabilities().await.ok();
 
-        if !strict_domains_verified.is_empty() {
-            let router_opt = self
-                .egress_router
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            if let Some(router) = router_opt {
-                router
-                    .ensure_strict_tracker_egress_budget(
-                        &req,
-                        TransferBackendKind::Transmission,
-                        self.instance_id(),
-                    )
-                    .await
-                    .map_err(Rejected)?;
-            }
-        }
         if req.sequential_download == Some(true) && is_private {
             return Err(Rejected(MonarrError::Policy(
                 "refusing to add private torrent with sequential_download=true".into(),
@@ -5658,6 +5641,16 @@ impl TransferRouter {
     /// - Dual-stack hosts reporting both IPv4 and IPv6 count as a single egress host so
     ///   2–3 dual-stack seedboxes do not trigger false `4 > 3` IP ban alerts.
     pub async fn audit_fleet_egress_ips(&self) -> QbitFleetIpAudit {
+        self.audit_fleet_egress_ips_with_transfers(None).await
+    }
+
+    /// Audit distinct external egress IPs across all registered qBittorrent and Transmission
+    /// instances against BTN/PTP's simultaneous 3-IP seeding ceiling, optionally reusing a
+    /// pre-fetched `TransferInfo` snapshot so Guardian audits incur zero duplicate RPCs.
+    pub async fn audit_fleet_egress_ips_with_transfers(
+        &self,
+        prefetched_transfers: Option<&[TransferInfo]>,
+    ) -> QbitFleetIpAudit {
         const MAX_ALLOWED_IPS: usize = 3;
         let backends = self.qbit_backends.read().await.clone();
         let mut distinct: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -5736,32 +5729,46 @@ impl TransferRouter {
             });
         }
 
-        // Also include non-qBittorrent BT backends (Transmission) seeding strict trackers.
-        let qbit_ids: std::collections::HashSet<String> = per_instance
-            .iter()
-            .map(|e| e.instance_id.to_ascii_lowercase())
-            .collect();
+        // Also include non-qBittorrent BT backends (strictly Transmission) seeding strict trackers.
         let other_bt: Vec<Arc<dyn TransferBackend>> = self
             .backends
             .read()
             .await
             .iter()
             .filter(|b| {
-                b.kind() != TransferBackendKind::Usenet
-                    && self.is_backend_enabled(b.kind())
-                    && !(b.kind() == TransferBackendKind::Qbittorrent
-                        && qbit_ids.contains(&b.instance_id().to_ascii_lowercase()))
+                b.kind() == TransferBackendKind::Transmission && self.is_backend_enabled(b.kind())
             })
             .cloned()
             .collect();
         for bt in other_bt {
-            if let Ok(transfers) = bt.list_transfers().await {
+            let fetched_storage;
+            let transfers_opt: Option<Vec<&TransferInfo>> =
+                if let Some(prefetched) = prefetched_transfers {
+                    Some(
+                        prefetched
+                            .iter()
+                            .filter(|t| {
+                                t.backend == TransferBackendKind::Transmission
+                                    && t.instance_id.eq_ignore_ascii_case(bt.instance_id())
+                            })
+                            .collect(),
+                    )
+                } else {
+                    match bt.list_transfers().await {
+                        Ok(list) => {
+                            fetched_storage = list;
+                            Some(fetched_storage.iter().collect())
+                        }
+                        Err(_) => None,
+                    }
+                };
+            if let Some(transfers) = transfers_opt {
                 let mut count = 0usize;
                 let mut has_btn = false;
                 let mut has_ptp = false;
                 let mut domains: std::collections::BTreeSet<String> =
                     std::collections::BTreeSet::new();
-                for t in &transfers {
+                for t in transfers {
                     if let Some(host) = t.tracker_domain.as_deref().and_then(extract_tracker_host) {
                         if is_immutable_btn_tracker_domain(&host) {
                             has_btn = true;
@@ -6455,12 +6462,10 @@ impl TransferRouter {
         let mut btn_endpoints: Vec<(Option<String>, Option<String>)> = Vec::new();
         let mut ptp_endpoints: Vec<(Option<String>, Option<String>)> = Vec::new();
         let mut target_accounted = false;
-        let mut qbit_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         let qbits = self.qbit_backends().await;
         for qb in &qbits {
             let id = qb.instance_id();
-            qbit_ids.insert(id.to_ascii_lowercase());
             let is_target = target_kind == TransferBackendKind::Qbittorrent
                 && id.eq_ignore_ascii_case(target_instance_id);
             if is_target {
@@ -6548,11 +6553,9 @@ impl TransferRouter {
             .await
             .iter()
             .filter(|b| {
-                b.kind() != TransferBackendKind::Usenet
+                b.kind() == TransferBackendKind::Transmission
                     && self.is_backend_enabled(b.kind())
-                    && !(b.kind() == TransferBackendKind::Qbittorrent
-                        && qbit_ids.contains(&b.instance_id().to_ascii_lowercase()))
-                    && !(b.kind() == target_kind
+                    && !(target_kind == TransferBackendKind::Transmission
                         && b.instance_id().eq_ignore_ascii_case(target_instance_id))
             })
             .cloned()
@@ -14391,7 +14394,8 @@ mod tests {
             .replace_transmission_instances(std::slice::from_ref(&tr))
             .await;
 
-        let mut req_tr = AddTransferRequest::from_source(TransferSource::TorrentBytes(btn_torrent));
+        let mut req_tr =
+            AddTransferRequest::from_source(TransferSource::TorrentBytes(btn_torrent.clone()));
         req_tr.instance_id = Some("tr-4".into());
         req_tr.preferred_backend = Some(TransferBackendKind::Transmission);
         let err_tr = match router.prepare_transfer(&req_tr).await {
@@ -14405,6 +14409,114 @@ mod tests {
         assert_eq!(rpc_hits.load(AtomicOrdering::SeqCst), 0);
 
         srv.abort();
+
+        // 3) Valid 3-instance BTN qBittorrent fleet MUST accept end-to-end `add_transfer` on one of its 3 instances.
+        let ok_adds = Arc::new(AtomicUsize::new(0));
+        let ok_adds_c = Arc::clone(&ok_adds);
+        let ok_app = axum::Router::new()
+            .route(
+                "/api/v2/auth/login",
+                axum::routing::post(|| async { "Ok." }),
+            )
+            .route(
+                "/api/v2/app/version",
+                axum::routing::get(|| async { "v5.0.4" }),
+            )
+            .route(
+                "/api/v2/app/webapiVersion",
+                axum::routing::get(|| async { "2.11.2" }),
+            )
+            .route(
+                "/api/v2/app/buildInfo",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({ "libtorrent": "2.0.10.0" }))
+                }),
+            )
+            .route(
+                "/api/v2/app/preferences",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "current_network_interface": "",
+                        "current_interface_address": "",
+                        "anonymous_mode": false,
+                        "dht": false,
+                        "pex": false,
+                        "lsd": false,
+                        "listen_port": 51413
+                    }))
+                }),
+            )
+            .route(
+                "/api/v2/app/networkInterfaceList",
+                axum::routing::get(|| async { axum::Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/api/v2/app/networkInterfaceAddressList",
+                axum::routing::get(|| async { axum::Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/api/v2/transfer/info",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({ "connection_status": "connected" }))
+                }),
+            )
+            .route(
+                "/api/v2/torrents/info",
+                axum::routing::get(|| async { axum::Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/api/v2/torrents/add",
+                axum::routing::post(move || {
+                    let hits = Arc::clone(&ok_adds_c);
+                    async move {
+                        hits.fetch_add(1, AtomicOrdering::SeqCst);
+                        "Ok."
+                    }
+                }),
+            );
+        let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        let ok_srv = tokio::spawn(async move {
+            let _ = axum::serve(ok_listener, ok_app).await;
+        });
+
+        let ok_router = TransferRouter::new(ExternalClientsConfig::default());
+        for i in 1..=3 {
+            let qb = Arc::new(
+                QbittorrentBackend::new(QbittorrentConfig {
+                    id: Some(format!("valid-btn-{i}")),
+                    url: format!("http://{ok_addr}"),
+                    ..Default::default()
+                })
+                .unwrap(),
+            );
+            {
+                let mut st = qb.sync_state.write().await;
+                st.rid = 1;
+                st.last_sync = Some(Instant::now());
+                st.full_server_state.last_external_address_v4 = Some(format!("198.51.100.{i}"));
+                st.torrents.insert(
+                    format!("cd0{i}000000000000000000000000000000000000"),
+                    QbitTorrentJson {
+                        hash: format!("cd0{i}000000000000000000000000000000000000"),
+                        name: format!("Existing.Show.S01E0{i}"),
+                        tracker: "https://landof.tv/passkey/announce".into(),
+                        ..Default::default()
+                    },
+                );
+            }
+            ok_router.register_qbit_backend(qb).await;
+        }
+        let mut req_valid_3 =
+            AddTransferRequest::from_source(TransferSource::TorrentBytes(btn_torrent));
+        req_valid_3.instance_id = Some("valid-btn-2".into());
+        let added = ok_router.add_transfer(req_valid_3).await.expect(
+            "3-instance BTN qBit fleet must accept add_transfer on an existing BTN instance",
+        );
+        assert_eq!(added.instance_id, "valid-btn-2");
+        assert_eq!(ok_adds.load(AtomicOrdering::SeqCst), 1);
+
+        ok_srv.abort();
     }
 
     #[tokio::test]
