@@ -17,10 +17,15 @@ const MODELS: &[(&str, u64)] = &[
 pub(super) static ONE_TRANSCRIPT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn binary(key: &str, name: &str) -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    const SEARCH_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
+    #[cfg(not(target_os = "macos"))]
+    const SEARCH_DIRS: &[&str] = &["/usr/local/bin", "/usr/bin", "/bin"];
+
     let located = if let Some(path) = std::env::var_os(key) {
         Some(PathBuf::from(path))
     } else {
-        ["/usr/local/bin", "/usr/bin", "/bin"]
+        SEARCH_DIRS
             .iter()
             .map(|root| Path::new(root).join(name))
             .find(|p| p.is_file())
@@ -290,9 +295,14 @@ fn check_headroom(required_mib: u64) -> Result<()> {
 }
 
 fn configure(cmd: &mut Command, dir: &Path) {
+    #[cfg(target_os = "macos")]
+    const SAFE_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
+    #[cfg(not(target_os = "macos"))]
+    const SAFE_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+
     cmd.current_dir(dir)
         .env_clear()
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("PATH", SAFE_PATH)
         .env("HOME", dir)
         .stdin(Stdio::null())
         .stderr(Stdio::null())

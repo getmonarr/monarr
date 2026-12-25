@@ -867,6 +867,7 @@ pub fn is_pid_matching_process(pid: u32, marker: &str) -> bool {
     {
         if let Some(ps_bin) = find_system_binary(&["/bin/ps", "/usr/bin/ps"]) {
             if let Ok(out) = Command::new(ps_bin)
+                .env_clear()
                 .args(["-p", &pid.to_string(), "-o", "command="])
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
@@ -915,6 +916,7 @@ fn find_pid_by_cmdline_marker(marker: &str) -> Option<u32> {
     {
         if let Some(ps_bin) = find_system_binary(&["/bin/ps", "/usr/bin/ps"]) {
             if let Ok(out) = Command::new(ps_bin)
+                .env_clear()
                 .args(["-ax", "-o", "pid=,command="])
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
@@ -1277,6 +1279,7 @@ impl SingleSigtermTracker {
                 ));
             };
             let status = Command::new(kill_bin)
+                .env_clear()
                 .args(["-TERM", &pid.to_string()])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

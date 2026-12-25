@@ -274,7 +274,7 @@ impl GuardianEngine {
             || !self.storage_recycling_allowed(policy)
             || self.playback_hold().is_none_or(|check| check())
             || StoragePolicy::load(&self.db).await? != *policy
-            || self.transfers.qbit_backends().await.is_empty()
+            || self.transfers.bt_backends().await.is_empty()
         {
             return Ok(false);
         }
@@ -301,7 +301,7 @@ impl GuardianEngine {
             let _commit = self.lock_storage_policy().await;
             self.check_recycle_authority(&gate, entry.kind, policy)
                 .await?;
-            if self.transfers.qbit_backends().await.is_empty()
+            if self.transfers.bt_backends().await.is_empty()
                 || self.restore_duplicate_review(old).await?.as_deref() != Some(expected)
                 || self.playback_hold().is_none_or(|check| check())
             {

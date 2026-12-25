@@ -118,7 +118,7 @@ pub struct RacerEngine {
     dedup_restored: Arc<tokio::sync::Mutex<bool>>,
     invite_history: Arc<Mutex<HashMap<String, VecDeque<DateTime<Utc>>>>>,
     mention_history: Arc<Mutex<HashMap<String, VecDeque<DateTime<Utc>>>>>,
-    outbound_txs: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<AuthorizedIrcOutbound>>>>,
+    outbound_txs: Arc<Mutex<HashMap<String, mpsc::Sender<AuthorizedIrcOutbound>>>>,
     telemetry: Arc<Mutex<HashMap<String, NetworkTelemetry>>>,
     recent_announces: Arc<Mutex<VecDeque<ObservedAnnounce>>>,
     kill_switched: Arc<AtomicBool>,
@@ -805,12 +805,19 @@ impl RacerEngine {
 
         let mut queued = 0usize;
         for line in sanitized {
-            tx.send(AuthorizedIrcOutbound {
+            tx.try_send(AuthorizedIrcOutbound {
                 target: clean_target.to_string(),
                 line,
                 proof: proof.clone(),
             })
-            .map_err(|_| format!("IRC outbound queue closed for '{network}'"))?;
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => {
+                    format!("IRC outbound queue full for '{network}' (64 pending messages)")
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    format!("IRC outbound queue closed for '{network}'")
+                }
+            })?;
             queued += 1;
         }
         Ok(queued)
@@ -1615,11 +1622,7 @@ impl IrcHost for RacerEngine {
         &self.disconnect_notify
     }
 
-    fn register_outbound_tx(
-        &self,
-        network: &str,
-        tx: mpsc::UnboundedSender<AuthorizedIrcOutbound>,
-    ) {
+    fn register_outbound_tx(&self, network: &str, tx: mpsc::Sender<AuthorizedIrcOutbound>) {
         let mut guard = self.outbound_txs.lock().unwrap_or_else(|e| e.into_inner());
         guard.insert(network.to_string(), tx);
     }

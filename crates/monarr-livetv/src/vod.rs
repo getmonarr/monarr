@@ -681,11 +681,7 @@ async fn execute_vod_download(
                 .await;
         }
         Err(VodDownloadOutcome::Failed(msg, bytes, total_bytes)) => {
-            if bytes == 0 {
-                let _ = tokio::fs::remove_file(&part_path).await;
-            }
-            // This might be a completed download whose publication failed,
-            // or a pre-existing file that prevented exclusive creation.
+            let _ = tokio::fs::remove_file(&part_path).await;
             warn!(download_id = %row.id, title = %row.title, error = %msg, "IPTV VOD download failed");
             let _ = engine
                 .db()
@@ -702,6 +698,43 @@ async fn execute_vod_download(
     }
 }
 
+pub const DEFAULT_MAX_VOD_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+pub const MIN_VOD_FREE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
+const VOD_DISK_CHECK_STRIDE_BYTES: u64 = 64 * 1024 * 1024;
+
+struct PartFileCleanupGuard(Option<PathBuf>);
+
+impl PartFileCleanupGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PartFileCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn ensure_vod_free_disk_reserve(
+    dir: &Path,
+    min_free_bytes: u64,
+) -> std::result::Result<(), String> {
+    if min_free_bytes == 0 {
+        return Ok(());
+    }
+    let info = monarr_storage::StorageEngine::disk_space(dir);
+    if info.free_space_bytes < min_free_bytes {
+        return Err(format!(
+            "insufficient free disk space for VOD download ({} B free < {} B required reserve)",
+            info.free_space_bytes, min_free_bytes
+        ));
+    }
+    Ok(())
+}
+
 enum VodDownloadOutcome {
     Cancelled(i64),
     Failed(String, i64, Option<i64>),
@@ -713,6 +746,27 @@ async fn run_vod_download_transfer(
     part_path: &Path,
     user_cancel: &CancellationToken,
     app_cancel: &CancellationToken,
+) -> std::result::Result<(PathBuf, i64, Option<i64>), VodDownloadOutcome> {
+    run_vod_download_transfer_with_limits(
+        engine,
+        row,
+        part_path,
+        user_cancel,
+        app_cancel,
+        DEFAULT_MAX_VOD_BYTES,
+        MIN_VOD_FREE_DISK_BYTES,
+    )
+    .await
+}
+
+async fn run_vod_download_transfer_with_limits(
+    engine: &LiveTvEngine,
+    row: &LiveTvVodDownloadRow,
+    part_path: &Path,
+    user_cancel: &CancellationToken,
+    app_cancel: &CancellationToken,
+    max_vod_bytes: u64,
+    min_free_bytes: u64,
 ) -> std::result::Result<(PathBuf, i64, Option<i64>), VodDownloadOutcome> {
     let ep_opt = if row.vod_kind.eq_ignore_ascii_case("series") {
         Some(row.external_id.as_str())
@@ -780,17 +834,33 @@ async fn run_vod_download_transfer(
         .and_then(|s| s.parse::<i64>().ok())
         .filter(|n| *n > 0);
 
+    if let Some(expected) = total_bytes {
+        if u64::try_from(expected).unwrap_or(u64::MAX) > max_vod_bytes {
+            return Err(VodDownloadOutcome::Failed(
+                format!(
+                    "VOD Content-Length {expected} B exceeds max_vod_bytes ({max_vod_bytes} B)"
+                ),
+                0,
+                total_bytes,
+            ));
+        }
+    }
+
     if let Some(parent) = part_path.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(|e| {
             VodDownloadOutcome::Failed(format!("create staging vod dir: {e}"), 0, total_bytes)
         })?;
+        ensure_vod_free_disk_reserve(parent, min_free_bytes)
+            .map_err(|msg| VodDownloadOutcome::Failed(msg, 0, total_bytes))?;
     }
     let mut file = tokio::fs::File::create_new(part_path).await.map_err(|e| {
         VodDownloadOutcome::Failed(format!("create staging part file: {e}"), 0, total_bytes)
     })?;
+    let mut part_guard = PartFileCleanupGuard(Some(part_path.to_path_buf()));
 
     let kick = guard.kick_token();
     let mut bytes_downloaded: i64 = 0;
+    let mut since_last_disk_check: u64 = 0;
     let mut last_sync = Instant::now();
 
     loop {
@@ -808,10 +878,29 @@ async fn run_vod_download_transfer(
             chunk = tokio::time::timeout(Duration::from_secs(30), resp.chunk()) => {
                 match chunk {
                     Ok(Ok(Some(bytes))) => {
+                        let len = bytes.len() as u64;
+                        let next_total = u64::try_from(bytes_downloaded)
+                            .unwrap_or(0)
+                            .saturating_add(len);
+                        if next_total > max_vod_bytes {
+                            return Err(VodDownloadOutcome::Failed(
+                                format!("VOD stream exceeded max_vod_bytes ({max_vod_bytes} B)"),
+                                bytes_downloaded,
+                                total_bytes,
+                            ));
+                        }
+                        since_last_disk_check = since_last_disk_check.saturating_add(len);
+                        if since_last_disk_check >= VOD_DISK_CHECK_STRIDE_BYTES {
+                            since_last_disk_check = 0;
+                            if let Some(parent) = part_path.parent() {
+                                ensure_vod_free_disk_reserve(parent, min_free_bytes).map_err(|msg| {
+                                    VodDownloadOutcome::Failed(msg, bytes_downloaded, total_bytes)
+                                })?;
+                            }
+                        }
                         file.write_all(&bytes).await.map_err(|e| {
                             VodDownloadOutcome::Failed(format!("write part file: {e}"), bytes_downloaded, total_bytes)
                         })?;
-                        let len = bytes.len() as u64;
                         guard.record_bytes(len);
                         bytes_downloaded = bytes_downloaded.saturating_add(i64::try_from(len).unwrap_or(0));
                         if last_sync.elapsed() >= Duration::from_secs(2) {
@@ -877,15 +966,17 @@ async fn run_vod_download_transfer(
     move_file_into_place_under_roots(part_path, &final_path, &roots)
         .await
         .map_err(|e| {
+            let _ = std::fs::remove_file(part_path);
             VodDownloadOutcome::Failed(
                 format!(
-                    "VOD publication failed, check staged output '{}': {e}",
+                    "VOD publication failed, staged part '{}' cleaned up: {e}",
                     part_path.display()
                 ),
                 bytes_downloaded,
                 total_bytes,
             )
         })?;
+    part_guard.disarm();
 
     Ok((final_path, bytes_downloaded, total_bytes))
 }
@@ -1331,5 +1422,25 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[test]
+    fn p1_14_part_file_cleanup_guard_and_free_disk_reserve_enforced() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("vod-cap-test.part");
+        std::fs::write(&part, b"partial-vod-bytes").unwrap();
+        assert!(part.exists());
+        {
+            let _guard = PartFileCleanupGuard(Some(part.clone()));
+        }
+        assert!(
+            !part.exists(),
+            "RAII PartFileCleanupGuard must unlink leftover .part file on error/abort"
+        );
+
+        let err = ensure_vod_free_disk_reserve(dir.path(), u64::MAX)
+            .expect_err("impossible reserve must fail closed");
+        assert!(err.contains("insufficient free disk space"));
+        assert!(ensure_vod_free_disk_reserve(dir.path(), 1024).is_ok());
     }
 }

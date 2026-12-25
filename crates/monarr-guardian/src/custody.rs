@@ -80,16 +80,25 @@ impl GuardianEngine {
             return Ok(());
         }
         let clients = self.transfers.qbit_backends().await;
-        let [client] = clients.as_slice() else {
+        if clients.is_empty() {
             return Ok(());
-        };
+        }
         let mut live = Vec::new();
         for hash in hashes {
-            let row = client.inspect_transfer(&hash).await?.info;
-            if row.info_hash != hash || row.instance_id != client.instance_id() {
-                return Ok(());
+            let mut matched_rows = Vec::new();
+            for client in &clients {
+                if let Ok(detail) = client.inspect_transfer(&hash).await {
+                    let row = detail.info;
+                    if row.info_hash != hash || row.instance_id != client.instance_id() {
+                        return Ok(());
+                    }
+                    matched_rows.push(row);
+                }
             }
-            live.push(row);
+            let [row] = matched_rows.as_slice() else {
+                return Ok(());
+            };
+            live.push(row.clone());
         }
         let pairs = alternate_custody::review_alternates(&self.db, &live).await?;
         if pairs.is_empty() || self.mutation_policy().lock_runtime_mutations {
@@ -98,7 +107,8 @@ impl GuardianEngine {
         let _permit =
             ScheduledWritePermit::acquire(gate.as_deref(), "guardian_seed_review", None).await?;
         let now = self.transfers.qbit_backends().await;
-        if !matches!(now.as_slice(),[qb] if Arc::ptr_eq(qb,client))
+        if now.len() != clients.len()
+            || now.iter().zip(&clients).any(|(a, b)| !Arc::ptr_eq(a, b))
             || !matched(self.transfers.retained_status().await?)
         {
             return Ok(());
