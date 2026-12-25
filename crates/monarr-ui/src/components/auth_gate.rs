@@ -526,7 +526,7 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
                         enter_input(
                             Box::new(move || if reveal_tok.get() { "text" } else { "password" }),
                             "f-1",
-                            "Access token from monarr.toml...",
+                            ADMIN_TOKEN_PLACEHOLDER,
                             token_in,
                             Box::new(submit_token.clone()),
                         ),
@@ -575,14 +575,14 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
                         dom::div_t("banner danger", e)
                     }
                 }),
-                dom::div_t(
-                    "subbox field-hint",
-                    "Admins: use your token from monarr.toml (web.auth_token). Household members: sign in with Plex, local account, or an invite link.".to_string(),
-                ),
+                dom::div_t("subbox field-hint", ADMIN_AUTH_HINT.to_string()),
             ],
         )],
     )
 }
+
+const ADMIN_TOKEN_PLACEHOLDER: &str = "Token from /config/bootstrap.token or monarr.toml...";
+const ADMIN_AUTH_HINT: &str = "Admins: paste your first-boot token from /config/bootstrap.token (Docker), <data_dir>/bootstrap.token, or monarr.toml (web.auth_token). Household members: sign in with Plex, local account, or an invite link.";
 
 async fn gloo_wait_ms(ms: i32) {
     let p = js_sys::Promise::new(&mut |resolve, _| {
@@ -650,5 +650,15 @@ mod tests {
         assert_eq!(plex_poll_delay_ms(0), 3000);
         assert_eq!(plex_poll_delay_ms(2), 4000);
         assert_eq!(plex_poll_delay_ms(20), 5000);
+    }
+
+    #[test]
+    fn admin_auth_copy_cites_bootstrap_token_and_monarr_toml() {
+        use super::{ADMIN_AUTH_HINT, ADMIN_TOKEN_PLACEHOLDER};
+        assert!(ADMIN_TOKEN_PLACEHOLDER.contains("/config/bootstrap.token"));
+        assert!(ADMIN_TOKEN_PLACEHOLDER.contains("monarr.toml"));
+        assert!(ADMIN_AUTH_HINT.contains("/config/bootstrap.token"));
+        assert!(ADMIN_AUTH_HINT.contains("<data_dir>/bootstrap.token"));
+        assert!(ADMIN_AUTH_HINT.contains("monarr.toml (web.auth_token)"));
     }
 }

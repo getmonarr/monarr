@@ -7,6 +7,7 @@
   const THEME_STORAGE_KEY = 'monarr_site_theme';
 
   const ALL_FEATURES = [
+    'archive',
     'indexers',
     'bt-external',
     'usenet',
@@ -17,6 +18,7 @@
     'media-music',
     'media-books',
     'media-illustrated',
+    'reader-check',
     'crossseed',
     'guardian',
     'racer',
@@ -39,6 +41,7 @@
   const PRESETS = {
     full: ALL_FEATURES.slice(),
     'nas-mediacenter': [
+      'archive',
       'indexers',
       'bt-external',
       'media-tv',
@@ -48,6 +51,7 @@
       'media-music',
       'media-books',
       'media-illustrated',
+      'reader-check',
       'crossseed',
       'guardian',
       'racer',

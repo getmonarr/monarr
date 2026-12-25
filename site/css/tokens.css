@@ -1,6 +1,7 @@
 /* ==========================================================================
    Monarr Marketing & Docs Design Tokens (getmonarr.com)
-   Synced 1:1 with crates/monarr-ui/styles/00-tokens.css (OKLCH Dark/Light)
+   Editorial & brand OKLCH palette synced 1:1 with brand/tokens/monarr-tokens.css
+   (Embedded app console neutral-slate ramp lives in crates/monarr-ui/styles/00-tokens.css)
    Zero external font/CDN imports · Zero CSS zoom · WCAG AA/AAA verified
    ========================================================================== */
 

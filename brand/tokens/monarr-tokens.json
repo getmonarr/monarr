@@ -1,10 +1,10 @@
 {
   "$schema": "https://tr.designtokens.org/format/",
-  "$description": "Monarr W3C Design Tokens (DTCG) \u2014 synchronized with crates/monarr-ui/styles/00-tokens.css and site/css/tokens.css",
+  "$description": "Monarr W3C Design Tokens (DTCG) \u2014 editorial & brand OKLCH palette synchronized with site/css/tokens.css and brand/tokens/monarr-tokens.css (app console neutral ramp lives in crates/monarr-ui/styles/00-tokens.css)",
   "$extensions": {
     "org.getmonarr": {
       "version": "0.1.0",
-      "sourceOfTruth": "crates/monarr-ui/styles/00-tokens.css",
+      "sourceOfTruth": "site/css/tokens.css",
       "gamutMapping": "CSS Color Level 4 OKLCH chroma reduction into sRGB (clampedHex also recorded where out-of-sRGB-gamut)",
       "canonicalIdentityAnchors": {
         "obsidianDarkCanvasHex": "#080c14",
@@ -415,25 +415,25 @@
           "$value": {
             "colorSpace": "oklch",
             "components": [
-              0.655,
-              0.014,
+              0.72,
+              0.016,
               250.0
             ],
-            "hex": "#8a9299"
+            "hex": "#9da6ae"
           },
           "$description": "Tertiary metadata, timestamps, muted captions",
           "$extensions": {
             "org.getmonarr": {
-              "oklch": "oklch(0.655 0.014 250)",
-              "srgbHex": "#8a9299",
-              "srgbCss": "#8a9299",
+              "oklch": "oklch(0.72 0.016 250)",
+              "srgbHex": "#9da6ae",
+              "srgbCss": "#9da6ae",
               "inSrgbGamut": true,
               "role": "muted-ink",
               "contrastAgainst": {
-                "bg-canvas": 6.28,
-                "bg-surface": 5.81,
-                "bg-elevated": 5.38,
-                "bg-inset": 6.4
+                "bg-canvas": 8.0,
+                "bg-surface": 7.4,
+                "bg-elevated": 6.85,
+                "bg-inset": 8.15
               }
             }
           }
@@ -1549,25 +1549,25 @@
           "$value": {
             "colorSpace": "oklch",
             "components": [
-              0.51,
+              0.42,
               0.016,
               252.0
             ],
-            "hex": "#60676f"
+            "hex": "#474e56"
           },
           "$description": "Tertiary metadata, timestamps, muted captions",
           "$extensions": {
             "org.getmonarr": {
-              "oklch": "oklch(0.51 0.016 252)",
-              "srgbHex": "#60676f",
-              "srgbCss": "#60676f",
+              "oklch": "oklch(0.42 0.016 252)",
+              "srgbHex": "#474e56",
+              "srgbCss": "#474e56",
               "inSrgbGamut": true,
               "role": "muted-ink",
               "contrastAgainst": {
-                "bg-canvas": 5.23,
-                "bg-surface": 5.73,
-                "bg-elevated": 5.04,
-                "bg-inset": 4.77
+                "bg-canvas": 7.71,
+                "bg-surface": 8.45,
+                "bg-elevated": 7.43,
+                "bg-inset": 7.03
               }
             }
           }
@@ -2958,47 +2958,47 @@
       },
       {
         "pair": "ink-3 on bg-canvas",
-        "foreground": "oklch(0.655 0.014 250)",
-        "foregroundHex": "#8a9299",
+        "foreground": "oklch(0.72 0.016 250)",
+        "foregroundHex": "#9da6ae",
         "background": "oklch(0.145 0.012 252)",
         "backgroundHex": "#070a0f",
-        "contrastRatio": 6.28,
-        "wcagLevel": "AA",
+        "contrastRatio": 8.0,
+        "wcagLevel": "AAA",
         "passesAA": true,
-        "passesAAA": false
+        "passesAAA": true
       },
       {
         "pair": "ink-3 on bg-surface",
-        "foreground": "oklch(0.655 0.014 250)",
-        "foregroundHex": "#8a9299",
+        "foreground": "oklch(0.72 0.016 250)",
+        "foregroundHex": "#9da6ae",
         "background": "oklch(0.195 0.014 252)",
         "backgroundHex": "#10151b",
-        "contrastRatio": 5.81,
-        "wcagLevel": "AA",
+        "contrastRatio": 7.4,
+        "wcagLevel": "AAA",
         "passesAA": true,
-        "passesAAA": false
+        "passesAAA": true
       },
       {
         "pair": "ink-3 on bg-elevated",
-        "foreground": "oklch(0.655 0.014 250)",
-        "foregroundHex": "#8a9299",
+        "foreground": "oklch(0.72 0.016 250)",
+        "foregroundHex": "#9da6ae",
         "background": "oklch(0.228 0.015 252)",
         "backgroundHex": "#171d23",
-        "contrastRatio": 5.38,
+        "contrastRatio": 6.85,
         "wcagLevel": "AA",
         "passesAA": true,
         "passesAAA": false
       },
       {
         "pair": "ink-3 on bg-inset",
-        "foreground": "oklch(0.655 0.014 250)",
-        "foregroundHex": "#8a9299",
+        "foreground": "oklch(0.72 0.016 250)",
+        "foregroundHex": "#9da6ae",
         "background": "oklch(0.125 0.011 252)",
         "backgroundHex": "#04070a",
-        "contrastRatio": 6.4,
-        "wcagLevel": "AA",
+        "contrastRatio": 8.15,
+        "wcagLevel": "AAA",
         "passesAA": true,
-        "passesAAA": false
+        "passesAAA": true
       },
       {
         "pair": "ink-on-accent on accent",
@@ -3498,47 +3498,47 @@
       },
       {
         "pair": "ink-3 on bg-canvas",
-        "foreground": "oklch(0.51 0.016 252)",
-        "foregroundHex": "#60676f",
+        "foreground": "oklch(0.42 0.016 252)",
+        "foregroundHex": "#474e56",
         "background": "oklch(0.968 0.005 248)",
         "backgroundHex": "#f2f5f8",
-        "contrastRatio": 5.23,
-        "wcagLevel": "AA",
+        "contrastRatio": 7.71,
+        "wcagLevel": "AAA",
         "passesAA": true,
-        "passesAAA": false
+        "passesAAA": true
       },
       {
         "pair": "ink-3 on bg-surface",
-        "foreground": "oklch(0.51 0.016 252)",
-        "foregroundHex": "#60676f",
+        "foreground": "oklch(0.42 0.016 252)",
+        "foregroundHex": "#474e56",
         "background": "oklch(1 0 0)",
         "backgroundHex": "#ffffff",
-        "contrastRatio": 5.73,
-        "wcagLevel": "AA",
+        "contrastRatio": 8.45,
+        "wcagLevel": "AAA",
         "passesAA": true,
-        "passesAAA": false
+        "passesAAA": true
       },
       {
         "pair": "ink-3 on bg-elevated",
-        "foreground": "oklch(0.51 0.016 252)",
-        "foregroundHex": "#60676f",
+        "foreground": "oklch(0.42 0.016 252)",
+        "foregroundHex": "#474e56",
         "background": "oklch(0.955 0.006 248)",
         "backgroundHex": "#edf1f4",
-        "contrastRatio": 5.04,
-        "wcagLevel": "AA",
+        "contrastRatio": 7.43,
+        "wcagLevel": "AAA",
         "passesAA": true,
-        "passesAAA": false
+        "passesAAA": true
       },
       {
         "pair": "ink-3 on bg-inset",
-        "foreground": "oklch(0.51 0.016 252)",
-        "foregroundHex": "#60676f",
+        "foreground": "oklch(0.42 0.016 252)",
+        "foregroundHex": "#474e56",
         "background": "oklch(0.938 0.008 248)",
         "backgroundHex": "#e6ebf0",
-        "contrastRatio": 4.77,
-        "wcagLevel": "AA",
+        "contrastRatio": 7.03,
+        "wcagLevel": "AAA",
         "passesAA": true,
-        "passesAAA": false
+        "passesAAA": true
       },
       {
         "pair": "ink-on-accent on accent",

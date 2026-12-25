@@ -5,6 +5,14 @@ use crate::state::FetchSeq;
 
 const ENDPOINT: &str = "/api/v1/library/duplicates";
 
+fn delete_pick_aria_label(incognito: bool, item_label: &str) -> String {
+    if incognito {
+        "Select duplicate file for deletion".to_string()
+    } else {
+        format!("Select {item_label} for deletion")
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Step {
     Loading,
@@ -288,15 +296,16 @@ impl Review {
             return el("dup-group", content);
         };
         let heading = if confirm {
-            strong_t(label(row))
+            strong_cls("sensitive-text", label(row))
         } else {
+            let item_lbl = label(row);
             view!{
                 <label class="dup-pick">
                     <input type="checkbox" disabled=move||!self.deleting.with(BTreeSet::is_empty) prop:checked=move||self.selected.with(|s|s.contains(&index))
                         on:change=move |ev|self.selected.update(|s|{
                             if event_target_checked(&ev){s.insert(index);}else{s.remove(&index);}
                         })/>
-                    {label(row)}
+                    <span class="sensitive-text">{item_lbl}</span>
                 </label>
             }.into_any()
         };
@@ -326,17 +335,20 @@ impl Review {
         let mut line = vec![];
         let deletable = can_delete(row);
         if confirm || !deletable {
-            line.push(strong_t(label(row)));
+            line.push(strong_cls("sensitive-text", label(row)));
         } else {
+            let item_lbl = label(row);
+            let aria_lbl = item_lbl.clone();
+            let app = self.app;
             line.push(view!{
                 <label class="dup-pick">
-                    <input type="checkbox" aria-label=format!("Select {} for deletion",label(row))
+                    <input type="checkbox" aria-label=move||delete_pick_aria_label(app.incognito.get(), &aria_lbl)
                         disabled=move||!self.selected.with(BTreeSet::is_empty)
                         prop:checked=move||self.deleting.with(|s|s.contains(&index))
                         on:change=move|ev|self.deleting.update(|s|{
                             if event_target_checked(&ev){s.insert(index);}else{s.remove(&index);}
                         })/>
-                    {label(row)}
+                    <span class="sensitive-text">{item_lbl}</span>
                 </label>
             }.into_any());
         }
@@ -747,5 +759,17 @@ mod tests {
             assert!(pair(&row).is_none());
             row[key] = before;
         }
+    }
+
+    #[test]
+    fn incognito_redacts_duplicate_checkbox_aria_label() {
+        assert_eq!(
+            delete_pick_aria_label(false, "Severance.S02E01.2160p"),
+            "Select Severance.S02E01.2160p for deletion"
+        );
+        assert_eq!(
+            delete_pick_aria_label(true, "Severance.S02E01.2160p"),
+            "Select duplicate file for deletion"
+        );
     }
 }

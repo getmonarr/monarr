@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Architecture &amp; Invariants — Monarr</title>
-  <meta name="description" content="Technical architecture of Monarr: 6-archetype capability consolidation across 27 selectable Cargo features, SQLite WAL EXCLUSIVE/FULL substrate, priority quota lanes, deep qBittorrent 4.x/5.x delta sync, POSIX inode provenance, and fail-closed security.">
+  <meta name="description" content="Technical architecture of Monarr: 6-archetype capability consolidation across 29 selectable Cargo features, SQLite WAL EXCLUSIVE/FULL substrate, priority quota lanes, deep qBittorrent 4.x/5.x delta sync, POSIX inode provenance, and fail-closed security.">
   <meta name="theme-color" content="#070a0f">
   <link rel="canonical" href="https://getmonarr.com/architecture.html">
   <meta property="og:type" content="website">
@@ -15,7 +15,7 @@
   <meta property="og:image" content="https://getmonarr.com/assets/brand/og-image.png">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Monarr Architecture &amp; Systems Invariants">
-  <meta name="twitter:description" content="6 archetypes, 27 selectable Cargo features, SQLite WAL EXCLUSIVE/FULL, BEP-27 private-tracker isolation, and MCP two-phase confirm_token security.">
+  <meta name="twitter:description" content="6 archetypes, 29 selectable Cargo features, SQLite WAL EXCLUSIVE/FULL, BEP-27 private-tracker isolation, and MCP two-phase confirm_token security.">
   <meta name="twitter:image" content="https://getmonarr.com/assets/brand/og-image.png">
   <link rel="icon" href="assets/brand/favicon.ico" sizes="any">
   <link rel="icon" type="image/png" sizes="32x32" href="assets/brand/favicon-32.png">
@@ -97,7 +97,7 @@
             <div class="kpi-label">Structural Archetypes (A–F)</div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-value">27</div>
+            <div class="kpi-value">29</div>
             <div class="kpi-label">Compile-Time Cargo Features</div>
           </div>
           <div class="kpi-card">
@@ -147,7 +147,7 @@
       <div class="container">
         <div class="section-header-stack">
           <span class="section-eyebrow">02 // First-Principles Consolidation</span>
-          <h2 class="section-title">6 Archetypes Mapping All 27 Selectable Cargo Features</h2>
+          <h2 class="section-title">6 Archetypes Mapping All 29 Selectable Cargo Features</h2>
           <p class="section-lead">
             Every feature flag declared in <code class="mono-inline">bin/monarr/Cargo.toml</code> belongs to an explicit architectural archetype. Compile everything via <code class="mono-inline">default = ["full"]</code> or ship lean binaries such as <code class="mono-inline">nas-mediacenter</code> with runtime hot-toggling per module.
           </p>
@@ -159,7 +159,7 @@
               <tr>
                 <th scope="col">Archetype</th>
                 <th scope="col">Shared Foundation</th>
-                <th scope="col">Cargo Features (27 Total)</th>
+                <th scope="col">Cargo Features (29 Total)</th>
                 <th scope="col">Upstream *arr Equivalents</th>
                 <th scope="col">Isolated Dissimilar Domain Axes</th>
               </tr>
@@ -181,6 +181,7 @@
                     <code class="feature-tag feature-tag-accent">media-music</code>
                     <code class="feature-tag feature-tag-accent">media-books</code>
                     <code class="feature-tag feature-tag-accent">media-illustrated</code>
+                    <code class="feature-tag feature-tag-accent">reader-check</code>
                   </div>
                 </td>
                 <td>
@@ -224,6 +225,7 @@
                   <div class="feature-tags">
                     <code class="feature-tag feature-tag-accent">bt-external</code>
                     <code class="feature-tag feature-tag-accent">usenet</code>
+                    <code class="feature-tag feature-tag-accent">archive</code>
                     <code class="feature-tag feature-tag-accent">crossseed</code>
                     <code class="feature-tag feature-tag-accent">guardian</code>
                     <code class="feature-tag feature-tag-accent">maker</code>
@@ -314,20 +316,20 @@
           <article class="panel-card">
             <div class="panel-card-header">
               <h3 class="panel-card-title">Profile: <code class="mono-inline">full</code> (Default)</h3>
-              <span class="badge badge-accent">27 / 27 features</span>
+              <span class="badge badge-accent">29 / 29 features</span>
             </div>
             <p class="panel-card-copy">
-              Ships the entire unified control plane: all media catalogs, deep qBittorrent 4.x/5.x + Transmission clients, Usenet, cross-seeding, Guardian, transcode, integrity, Live TV, MediaServer, Plex, Web UI, and MCP.
+              Ships the entire unified control plane: all media catalogs + reader checks, deep qBittorrent 4.x/5.x + Transmission clients, Usenet, archive unpack, cross-seeding, Guardian, transcode, integrity, Live TV, MediaServer, Plex, Web UI, and MCP.
             </p>
           </article>
 
           <article class="panel-card">
             <div class="panel-card-header">
               <h3 class="panel-card-title">Profile: <code class="mono-inline">nas-mediacenter</code></h3>
-              <span class="badge badge-ok">21 features · musl static</span>
+              <span class="badge badge-ok">23 features · musl static</span>
             </div>
             <p class="panel-card-copy">
-              Purpose-built static musl NAS profile: <code class="mono-inline">indexers</code>, <code class="mono-inline">bt-external</code>, <code class="mono-inline">media-tv</code>, <code class="mono-inline">media-movies</code>, <code class="mono-inline">media-subtitles</code>, <code class="mono-inline">media-feeds</code>, <code class="mono-inline">media-music</code>, <code class="mono-inline">media-books</code>, <code class="mono-inline">media-illustrated</code>, <code class="mono-inline">live-tv</code>, <code class="mono-inline">crossseed</code>, <code class="mono-inline">guardian</code>, <code class="mono-inline">racer</code>, <code class="mono-inline">collections</code>, <code class="mono-inline">policy-sync</code>, <code class="mono-inline">requests</code>, <code class="mono-inline">retention</code>, <code class="mono-inline">plex</code>, <code class="mono-inline">horizon</code>, <code class="mono-inline">web</code>, <code class="mono-inline">mcp</code>.
+              Purpose-built static musl NAS profile: <code class="mono-inline">archive</code>, <code class="mono-inline">indexers</code>, <code class="mono-inline">bt-external</code>, <code class="mono-inline">media-tv</code>, <code class="mono-inline">media-movies</code>, <code class="mono-inline">media-subtitles</code>, <code class="mono-inline">media-feeds</code>, <code class="mono-inline">media-music</code>, <code class="mono-inline">media-books</code>, <code class="mono-inline">media-illustrated</code>, <code class="mono-inline">reader-check</code>, <code class="mono-inline">live-tv</code>, <code class="mono-inline">crossseed</code>, <code class="mono-inline">guardian</code>, <code class="mono-inline">racer</code>, <code class="mono-inline">collections</code>, <code class="mono-inline">policy-sync</code>, <code class="mono-inline">requests</code>, <code class="mono-inline">retention</code>, <code class="mono-inline">plex</code>, <code class="mono-inline">horizon</code>, <code class="mono-inline">web</code>, <code class="mono-inline">mcp</code>.
             </p>
           </article>
 
@@ -628,8 +630,8 @@ PRAGMA quick_check(1);</pre>
               </tr>
               <tr>
                 <td class="archetype-cell">Memory Corruption &amp; Browser XSS</td>
-                <td>Crate-wide <code class="mono-inline">#![forbid(unsafe_code)]</code>, Leptos CSR WASM (<code class="mono-inline">&lt;= 1 MiB</code> gz), strict CSP, zero Node.js runtime.</td>
-                <td>Zero unsafe blocks in workspace; strict CSP forbids inline scripts and external origins; marketing docs enforce <code class="mono-inline">connect-src 'none'</code> and zero <code class="mono-inline">innerHTML</code>.</td>
+                <td>Crate-wide <code class="mono-inline">#![forbid(unsafe_code)]</code>, Leptos CSR WASM (<code class="mono-inline">&lt;= 1 MiB</code> gz startup shell + <code class="mono-inline">&lt;= 64 KiB</code> gz lazy Globe + <code class="mono-inline">&lt;= 512 KiB</code> gz split admin), strict <code class="mono-inline">style-src 'self'</code> CSP, zero Node.js runtime.</td>
+                <td>Zero unsafe blocks in workspace; strict CSP forbids inline scripts, inline style attributes, and external origins; marketing docs enforce <code class="mono-inline">connect-src 'none'</code> and zero <code class="mono-inline">innerHTML</code>.</td>
                 <td>Workspace + <code class="mono-inline">crates/monarr-web</code></td>
               </tr>
             </tbody>
