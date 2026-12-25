@@ -217,12 +217,12 @@
 }
 
 /* Global Incognito / Screenshot Privacy Mask */
-:root[data-incognito="true"] :is(.sensitive-text,textarea.sensitive-text,pre,.drawer-head :is(h2,h3,.card-sub),.toast-stack .toast>.flex) {
+:root[data-incognito="true"] :is(.sensitive-text,textarea.sensitive-text,pre,.modal-head :is(h2,h3,.card-sub),.drawer-head :is(h2,h3,.card-sub),.toast-stack .toast:not(:has(>.flex)),.toast-stack .toast>.flex) {
   filter: blur(7px);
   user-select: none;
   transition: filter 0.15s ease;
 }
-:root[data-incognito="true"] :is(.sensitive-text,textarea.sensitive-text,pre,.drawer-head :is(h2,h3,.card-sub),.toast-stack .toast>.flex):hover {
+:root[data-incognito="true"] :is(.sensitive-text,textarea.sensitive-text,pre,.modal-head :is(h2,h3,.card-sub),.drawer-head :is(h2,h3,.card-sub),.toast-stack .toast:not(:has(>.flex)),.toast-stack .toast>.flex):hover {
   filter: blur(0px);
   transition: filter 0.15s ease 0.2s;
 }

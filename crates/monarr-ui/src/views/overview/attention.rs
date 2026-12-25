@@ -214,7 +214,7 @@ pub(super) fn vpn_card(app: AppState, fault: &VpnFault) -> AnyView {
         btn_aria(
             "btn sm",
             "Check VPN".into(),
-            format!("Check VPN for {}", fault.name),
+            vpn_check_aria_label(app.incognito.get(), &fault.name),
             String::new(),
             false,
             move || {
@@ -224,6 +224,14 @@ pub(super) fn vpn_card(app: AppState, fault: &VpnFault) -> AnyView {
             },
         ),
     )
+}
+
+fn vpn_check_aria_label(incognito: bool, client_name: &str) -> String {
+    if incognito {
+        "Check VPN for masked client".to_string()
+    } else {
+        format!("Check VPN for {client_name}")
+    }
 }
 
 fn peer_actions(
@@ -416,5 +424,17 @@ mod tests {
         assert!(!guidance(&row).ask_tracker);
         assert!(!guidance(&json!({"state":"Stalled"})).ask_tracker);
         assert!(!guidance(&json!({"state":"Error","backend":"qbittorrent"})).ask_tracker);
+    }
+
+    #[test]
+    fn incognito_redacts_vpn_check_aria_label() {
+        assert_eq!(
+            vpn_check_aria_label(false, "seedbox-nl-01"),
+            "Check VPN for seedbox-nl-01"
+        );
+        assert_eq!(
+            vpn_check_aria_label(true, "seedbox-nl-01"),
+            "Check VPN for masked client"
+        );
     }
 }

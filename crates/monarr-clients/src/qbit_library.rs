@@ -371,24 +371,40 @@ impl TransferRouter {
     /// Do not silently lose an offline sibling or mix client mount namespaces.
     pub async fn list_seed_details(&self) -> monarr_core::Result<Vec<TransferDetailView>> {
         let clients = self.qbit_backends().await;
+        let transmissions = self.transmission_backends().await;
         let mut inventory = Vec::new();
         for backend in self.active_backends().await {
-            let mut rows = if let Some(qb) = clients
-                .iter()
-                .find(|qb| backend.kind() == qb.kind() && backend.instance_id() == qb.instance_id())
-            {
-                qb.seed_listing(true).await?
-            } else {
-                backend
-                    .removal_inventory(false)
-                    .await?
-                    .into_iter()
-                    .map(|info| TransferDetailView {
-                        info,
-                        ..Default::default()
-                    })
-                    .collect()
-            };
+            let mut rows =
+                if let Some(qb) = clients.iter().find(|qb| {
+                    backend.kind() == qb.kind() && backend.instance_id() == qb.instance_id()
+                }) {
+                    qb.seed_listing(true).await?
+                } else if let Some(tr) = transmissions.iter().find(|tr| {
+                    backend.kind() == tr.kind() && backend.instance_id() == tr.instance_id()
+                }) {
+                    tr.seed_listing(true).await?
+                } else {
+                    let infos = backend.removal_inventory(true).await?;
+                    let mut details = Vec::with_capacity(infos.len());
+                    for info in infos {
+                        let trackers =
+                            if backend.kind() == monarr_core::TransferBackendKind::Transmission {
+                                backend
+                                    .inspect_transfer(&info.info_hash)
+                                    .await
+                                    .map(|d| d.trackers)
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                        details.push(TransferDetailView {
+                            info,
+                            trackers,
+                            ..Default::default()
+                        });
+                    }
+                    details
+                };
             for row in &mut rows {
                 row.info.instance_id = backend.instance_id().to_owned();
                 for file in &mut row.info.files {

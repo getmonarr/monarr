@@ -119,7 +119,8 @@ fn unmatched_videos(
 ) -> Result<Vec<String>> {
     let rows = c
         .prepare_cached(
-            "SELECT a.path,n.index_number,n.secondary_index,n.title,f.catalog_item_id FROM media_files f
+            "SELECT a.path,n.index_number,n.secondary_index,n.title,c.title,f.catalog_item_id FROM media_files f
+             JOIN catalog_items c ON c.id=f.catalog_item_id
              JOIN media_file_details d ON d.media_file_id=f.id
              JOIN catalog_nodes n ON n.id=json_extract(d.node_ids_json,'$[0]')
              JOIN media_files a ON a.catalog_item_id=f.catalog_item_id
@@ -136,6 +137,7 @@ fn unmatched_videos(
                     place,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
                 ))
             })?
             .collect::<monarr_db::rusqlite::Result<Vec<_>>>()
@@ -153,11 +155,26 @@ fn unmatched_videos(
         )
         .map_err(|e| MonarrError::Database(e.to_string()))?;
     let mut out = Vec::new();
-    for (path, [season, number], title, item_id) in rows {
+    for (path, [season, number], title, series_title, item_id) in rows {
         let path = Path::new(&path);
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        let title = format!(" {} ", episode::words(&title));
-        let titled = format!(" {} ", episode::words(&stem)).contains(&title);
+        let title_words = episode::words(&title);
+        let series_words = episode::words(&series_title);
+        let usable_title = !title_words.is_empty()
+            && !(!title_words.contains(' ') && title_words.bytes().all(|b| b.is_ascii_digit()));
+        let needle = format!(" {title_words} ");
+        let parsed = monarr_scoring::parse_episode_title(&stem);
+        let titled = if !usable_title {
+            false
+        } else if let Some(suffix) = parsed
+            .single_episode_suffix()
+            .or_else(|| parsed.multi_episode_suffix())
+        {
+            format!(" {} ", episode::words(suffix)).contains(&needle)
+        } else {
+            !format!(" {series_words} ").contains(&needle)
+                && format!(" {} ", episode::words(&stem)).contains(&needle)
+        };
         let other = if titled {
             false
         } else if let Some((s, numbers)) = monarr_scoring::stated_episodes(&stem) {

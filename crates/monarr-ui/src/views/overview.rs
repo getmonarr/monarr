@@ -240,8 +240,8 @@ pub fn overview_view() -> AnyView {
                 span_kids(
                     "",
                     vec![
-                        strong_t("Set up your library".to_string()),
-                        text(" · Start a fresh setup or import existing *arr services."),
+                        strong_t("Set up your stack".to_string()),
+                        text(" · Configure storage roots, download clients & indexers, or migrate an existing *arr stack."),
                     ],
                 )
             } else {
@@ -260,10 +260,10 @@ pub fn overview_view() -> AnyView {
             };
             let mut actions = if tx_first_boot {
                 vec![
-                    btn("btn sm primary", "Fresh setup", move || {
+                    btn("btn sm primary", "Set up new stack", move || {
                         app.navigate(Route::Settings(SettingsTab::Setup))
                     }),
-                    btn("btn sm", "Import from *arr", move || {
+                    btn("btn sm", "Migrate *arr stack", move || {
                         app.navigate(Route::Settings(SettingsTab::Transition))
                     }),
                 ]

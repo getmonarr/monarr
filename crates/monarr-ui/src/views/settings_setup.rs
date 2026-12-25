@@ -707,8 +707,112 @@ fn render_arr_app_card(a: Value, online: bool) -> AnyView {
     )
 }
 
-fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
-    let rd = ob.get("readiness").cloned().unwrap_or(Value::Null);
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RootFoldersSummary {
+    media_roots: Vec<String>,
+    download_roots: Vec<String>,
+    import_mode: String,
+}
+
+impl RootFoldersSummary {
+    fn ready(&self) -> bool {
+        !self.media_roots.is_empty() && !self.download_roots.is_empty()
+    }
+}
+
+fn summarize_root_folders(cfg: &Value) -> RootFoldersSummary {
+    let Some(storage) = cfg.get("storage") else {
+        return RootFoldersSummary::default();
+    };
+    let import_mode = {
+        let raw = s_field(storage, &["import_mode"]).trim();
+        if raw.is_empty() {
+            "hardlink_or_copy".to_string()
+        } else {
+            raw.to_string()
+        }
+    };
+    RootFoldersSummary {
+        media_roots: str_list(storage, "media_roots"),
+        download_roots: str_list(storage, "download_roots"),
+        import_mode,
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DownloadClientsSummary {
+    qbit_configured: usize,
+    qbit_reachable: usize,
+    transmission_configured: usize,
+    usenet_servers: usize,
+}
+
+impl DownloadClientsSummary {
+    fn total_configured(&self) -> usize {
+        self.qbit_configured + self.transmission_configured + self.usenet_servers
+    }
+
+    fn ready(&self, has_qbit_snaps: bool) -> bool {
+        self.qbit_reachable > 0
+            || self.transmission_configured > 0
+            || self.usenet_servers > 0
+            || (!has_qbit_snaps && self.qbit_configured > 0)
+    }
+}
+
+fn summarize_download_clients(cfg: &Value, qbit_snaps: &[Value]) -> DownloadClientsSummary {
+    let qbit_configured = collect_cfg_qbit_instances(cfg).len().max(qbit_snaps.len());
+    let qbit_reachable = qbit_snaps
+        .iter()
+        .filter(|s| b_field(s, &["reachable"]))
+        .count();
+    let mut transmission_configured = 0usize;
+    if let Some(clients) = cfg.get("clients") {
+        if clients
+            .get("transmission")
+            .is_some_and(|t| t.is_object() && !s_field(t, &["url"]).trim().is_empty())
+        {
+            transmission_configured += 1;
+        }
+        transmission_configured += arr_field(clients, &["transmission_instances"])
+            .iter()
+            .filter(|t| t.is_object() && !s_field(t, &["url"]).trim().is_empty())
+            .count();
+    }
+    let usenet_servers = cfg
+        .get("usenet")
+        .map(|u| {
+            arr_field(u, &["servers"])
+                .iter()
+                .filter(|s| !s_field(s, &["host"]).trim().is_empty())
+                .count()
+        })
+        .unwrap_or(0);
+    DownloadClientsSummary {
+        qbit_configured,
+        qbit_reachable,
+        transmission_configured,
+        usenet_servers,
+    }
+}
+
+fn compute_readiness_counts(core_flags: [bool; 5], opt_flags: [bool; 4]) -> (i64, i64, i64, i64) {
+    let core_done = core_flags.into_iter().filter(|ok| *ok).count() as i64;
+    let opt_done = opt_flags.into_iter().filter(|ok| *ok).count() as i64;
+    (
+        core_done,
+        core_flags.len() as i64,
+        opt_done,
+        opt_flags.len() as i64,
+    )
+}
+
+fn render_readiness_section(
+    app: AppState,
+    ob: Value,
+    cfg: &Value,
+    qbit_snaps: &[Value],
+) -> AnyView {
     let safety = ob.get("safety").cloned().unwrap_or(Value::Null);
     let vault = ob.get("vault").cloned().unwrap_or(Value::Null);
     let indexers = ob.get("indexers").cloned().unwrap_or(Value::Null);
@@ -719,14 +823,9 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
     let irc_bridge = ob.get("irc_bridge").cloned().unwrap_or(Value::Null);
     let assistant = ob.get("assistant").cloned().unwrap_or(Value::Null);
 
-    let core_done = i_field(&rd, &["core_done_count"]);
-    let core_total = i_field(&rd, &["core_total_count"]).max(5);
-    let core_pct = pct_of(core_done, core_total);
-    let core_ok = b_field(&rd, &["core_ready"]) || (core_done >= core_total && core_total > 0);
-
-    let opt_done = i_field(&rd, &["optional_done_count"]);
-    let opt_total = i_field(&rd, &["optional_total_count"]).max(3);
-    let opt_pct = pct_of(opt_done, opt_total);
+    let cfg_ready = cfg.is_object();
+    let roots = summarize_root_folders(cfg);
+    let clients = summarize_download_clients(cfg, qbit_snaps);
 
     let lock_mut = b_field(&safety, &["lock_runtime_mutations"]);
     let guardian_dry = b_field(&safety, &["guardian_dry_run"]);
@@ -790,6 +889,22 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
     let ai_url = s_field(&assistant, &["url"]).to_string();
     let ai_err = ptr_str(&assistant, "/health/error");
 
+    let vault_ok = configured > 0 && attention.is_empty();
+    let roots_ok = roots.ready();
+    let clients_ok = clients.ready(!qbit_snaps.is_empty());
+    let (core_done, core_total, opt_done, opt_total) = compute_readiness_counts(
+        [vault_ok, roots_ok, clients_ok, idx_ready, meta_ready],
+        [
+            plex_conn,
+            email_ready,
+            irc_conn || bridge_ready || irc_mod,
+            ai_ready,
+        ],
+    );
+    let core_pct = pct_of(core_done, core_total);
+    let core_ok = core_done >= core_total && core_total > 0;
+    let opt_pct = pct_of(opt_done, opt_total);
+
     let meters = d::el(
         "two-col",
         vec![
@@ -801,7 +916,7 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
                 bar_tone: if core_ok { "ok" } else { "accent" },
                 now: core_done,
                 max: core_total,
-                hint: "Vault, Indexers, Metadata, Plex & Email Alerts",
+                hint: "Vault, Storage & Media Roots, Download Clients, Indexers & Metadata",
             }),
             readiness_meter_tile(ReadinessMeter {
                 title: "Optional Capabilities",
@@ -811,7 +926,7 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
                 bar_tone: if opt_done == opt_total { "ok" } else { "info" },
                 now: opt_done,
                 max: opt_total,
-                hint: "IRC Racer, IRC Email Bridge & AI Assistant",
+                hint: "Plex Media Server, Email & Alerts, IRC Racer & AI Assistant",
             }),
         ],
     );
@@ -950,6 +1065,129 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
         ),
     );
 
+    let mut root_preview: Vec<AnyView> = roots
+        .media_roots
+        .iter()
+        .take(2)
+        .map(|p| {
+            d::span_t(
+                "badge mono trunc sensitive-text",
+                crate::api::fmt_pre("media: ", p),
+            )
+        })
+        .collect();
+    root_preview.extend(roots.download_roots.iter().take(2).map(|p| {
+        d::span_t(
+            "badge mono trunc sensitive-text",
+            crate::api::fmt_pre("dl: ", p),
+        )
+    }));
+    let roots_tile = readiness_tile(
+        "Storage & Media Roots",
+        d::status_badge(
+            if roots_ok {
+                "ok"
+            } else if !cfg_ready {
+                "info"
+            } else {
+                "warn"
+            },
+            if roots_ok {
+                crate::api::sbuf!(
+                    roots.media_roots.len(),
+                    " media · ",
+                    roots.download_roots.len(),
+                    " download"
+                )
+            } else if !cfg_ready {
+                "Loading".to_string()
+            } else {
+                "Needs Roots".to_string()
+            },
+        ),
+        vec![
+            d::div_t(
+                "field-hint",
+                if !cfg_ready {
+                    "Loading storage.media_roots & storage.download_roots...".to_string()
+                } else if roots_ok {
+                    crate::api::fmt_pre("Import mode: ", &(roots.import_mode))
+                } else {
+                    "Configure storage.media_roots & storage.download_roots in monarr.toml."
+                        .to_string()
+                },
+            ),
+            d::el("flex wrap", root_preview),
+        ],
+        nav_footer(
+            "btn xs",
+            "Open Storage",
+            app,
+            Route::Library(LibraryTab::Storage),
+        ),
+    );
+
+    let total_dl = clients.total_configured();
+    let clients_tile = readiness_tile(
+        "Download Clients",
+        d::status_badge(
+            if clients_ok {
+                "ok"
+            } else if !cfg_ready && total_dl == 0 {
+                "info"
+            } else {
+                "warn"
+            },
+            if clients_ok {
+                crate::api::fmt_wrap("", &(total_dl), " configured")
+            } else if !cfg_ready && total_dl == 0 {
+                "Loading".to_string()
+            } else if total_dl > 0 {
+                "Unreachable".to_string()
+            } else {
+                "None Configured".to_string()
+            },
+        ),
+        vec![
+            d::el(
+                "flex wrap",
+                vec![
+                    d::span_t(
+                        "badge mono",
+                        crate::api::sbuf!(
+                            "qBit: ",
+                            clients.qbit_reachable,
+                            "/",
+                            clients.qbit_configured
+                        ),
+                    ),
+                    d::span_t(
+                        "badge mono",
+                        crate::api::fmt_pre("Usenet: ", &(clients.usenet_servers)),
+                    ),
+                    d::span_t(
+                        "badge mono",
+                        crate::api::fmt_pre("Transmission: ", &(clients.transmission_configured)),
+                    ),
+                ],
+            ),
+            d::div_t(
+                "field-hint",
+                if total_dl == 0 && cfg_ready {
+                    "Add a qBittorrent instance below or configure Usenet/Transmission.".to_string()
+                } else {
+                    "BitTorrent & Usenet acquisition transports".to_string()
+                },
+            ),
+        ],
+        nav_footer(
+            "btn xs",
+            "Open Transfers",
+            app,
+            Route::Pipeline(PipelineTab::Transfers),
+        ),
+    );
+
     let mut idx_body = vec![d::el(
         "flex wrap",
         vec![
@@ -1066,7 +1304,7 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
             } else if plex_cfg {
                 "Offline"
             } else {
-                "Not Configured"
+                "Optional"
             }
             .to_string(),
         ),
@@ -1098,7 +1336,7 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
     );
     let email_tile = readiness_tile(
         "Email & Alerts",
-        bool_badge(email_ready, "ok", "info", "Configured", "Not Configured"),
+        bool_badge(email_ready, "ok", "info", "Configured", "Optional"),
         vec![d::el("flex wrap", email_badges), email_addr_v],
         nav_footer(
             "btn xs",
@@ -1168,7 +1406,15 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
             d::el(
                 "auto-grid",
                 vec![
-                    vault_tile, idx_tile, meta_tile, plex_tile, email_tile, irc_tile, ai_tile,
+                    vault_tile,
+                    roots_tile,
+                    clients_tile,
+                    idx_tile,
+                    meta_tile,
+                    plex_tile,
+                    email_tile,
+                    irc_tile,
+                    ai_tile,
                 ],
             ),
             d::raw_json(ob, "Inspect raw onboarding JSON"),
@@ -1527,8 +1773,7 @@ fn open_qbit_prefs(app: AppState, id: String) {
 }
 
 #[inline(never)]
-fn render_qbit_fleet_card(app: AppState) -> AnyView {
-    let live_cfg = d::sig_null();
+fn render_qbit_fleet_card(app: AppState, live_cfg: RwSignal<Value>) -> AnyView {
     let cfg_loaded = d::sig_bool(false);
     let cfg_err = d::sig_opt_str();
     let cfg_seq = RwSignal::new(0u64);
@@ -2288,6 +2533,7 @@ fn render_qbit_fleet_card(app: AppState) -> AnyView {
 
 pub fn setup_workspace() -> AnyView {
     let app = expect_context::<AppState>();
+    let live_cfg = d::sig_null();
     let onboarding = d::sig_null();
     let onboarding_err = d::sig_opt_str();
     let eco = d::sig_null();
@@ -2368,7 +2614,7 @@ pub fn setup_workspace() -> AnyView {
         vec![
             d::card_head(
                 "Stack Onboarding & Readiness",
-                "Actionable readiness across Vault, Indexers, Metadata, Plex, Alerts & Safety Locks",
+                "Actionable readiness across Vault, Storage Roots, Download Clients, Indexers, Metadata & Optional Integrations",
                 vec![d::btn_icon(
                     "btn sm",
                     IconKind::Refresh,
@@ -2379,6 +2625,8 @@ pub fn setup_workspace() -> AnyView {
             ),
             d::dyn_v_boxed(Box::new(move || {
                 let ob = onboarding.get();
+                let cfg = live_cfg.get();
+                let qbit_snaps = app.qbit_instances.get();
                 if ob.is_null() {
                     if let Some(err) = onboarding_err.get() {
                         return d::el(
@@ -2402,7 +2650,7 @@ pub fn setup_workspace() -> AnyView {
                         ],
                     );
                 }
-                render_readiness_section(app, ob)
+                render_readiness_section(app, ob, &cfg, &qbit_snaps)
             })),
         ],
     );
@@ -2662,7 +2910,7 @@ pub fn setup_workspace() -> AnyView {
         ],
     );
 
-    let qbit_fleet_card = render_qbit_fleet_card(app);
+    let qbit_fleet_card = render_qbit_fleet_card(app, live_cfg);
 
     d::el(
         "page-wrap",
@@ -2782,5 +3030,56 @@ mod tests {
 
         let missing = build_ecosystem_groups(&eco, &[], "nonexistent-mod");
         assert_eq!(missing.iter().map(|g| g.modules.len()).sum::<usize>(), 0);
+    }
+
+    #[test]
+    fn root_folders_and_download_clients_drive_greenfield_core_readiness() {
+        let cfg = json!({
+            "storage": {
+                "media_roots": ["/media/tv", "/media/movies"],
+                "download_roots": ["/downloads/torrents"],
+                "import_mode": "hardlink_only"
+            },
+            "clients": {
+                "qbittorrent": { "url": "http://127.0.0.1:8080" },
+                "transmission": { "url": "http://127.0.0.1:9091/transmission/rpc" }
+            },
+            "usenet": {
+                "servers": [{ "host": "news.example.com" }]
+            }
+        });
+        let roots = summarize_root_folders(&cfg);
+        assert!(roots.ready());
+        assert_eq!(roots.media_roots.len(), 2);
+        assert_eq!(roots.download_roots.len(), 1);
+        assert_eq!(roots.import_mode, "hardlink_only");
+
+        let snaps = vec![json!({ "instance_id": "primary", "reachable": true })];
+        let clients = summarize_download_clients(&cfg, &snaps);
+        assert_eq!(clients.qbit_configured, 1);
+        assert_eq!(clients.qbit_reachable, 1);
+        assert_eq!(clients.transmission_configured, 1);
+        assert_eq!(clients.usenet_servers, 1);
+        assert_eq!(clients.total_configured(), 3);
+        assert!(clients.ready(true));
+
+        // Greenfield user without Plex or Email still reaches 5/5 core readiness.
+        let (core_done, core_total, opt_done, opt_total) = compute_readiness_counts(
+            [true, roots.ready(), clients.ready(true), true, true],
+            [false, false, false, false],
+        );
+        assert_eq!((core_done, core_total), (5, 5));
+        assert_eq!((opt_done, opt_total), (0, 4));
+
+        // Missing media_roots or unreachable sole qBit client blocks core readiness.
+        let incomplete_roots = summarize_root_folders(&json!({
+            "storage": { "media_roots": [], "download_roots": ["/downloads"] }
+        }));
+        assert!(!incomplete_roots.ready());
+        let unreachable_qbit = summarize_download_clients(
+            &json!({ "clients": { "qbittorrent": { "url": "http://127.0.0.1:8080" } } }),
+            &[json!({ "instance_id": "primary", "reachable": false })],
+        );
+        assert!(!unreachable_qbit.ready(true));
     }
 }

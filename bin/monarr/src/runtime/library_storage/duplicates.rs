@@ -278,9 +278,9 @@ impl MonarrRuntime {
         {
             Some("Guardian has locked cleanup. Check withdrawal and tracker protections.")
         } else if !self.registry.is_enabled_sync(ModuleId::BtExternal)
-            || self.transfers.qbit_backends().await.is_empty()
+            || self.transfers.bt_backends().await.is_empty()
         {
-            Some("No connected qBittorrent client. Monarr cannot rule out active transfers.")
+            Some("No connected BitTorrent client. Monarr cannot rule out active transfers.")
         } else {
             None
         }

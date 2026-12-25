@@ -369,6 +369,61 @@ impl MonarrRuntime {
                 .unwrap_or_else(|_| Value::Array(Vec::new()));
         }
 
+        #[cfg(feature = "guardian")]
+        {
+            let holds_total = self
+                .guardian
+                .last_report()
+                .await
+                .map(|rep| {
+                    rep.entries
+                        .iter()
+                        .filter(|e| {
+                            !matches!(
+                                e.classification,
+                                monarr_core::GuardianClassification::EligibleForPrune
+                                    | monarr_core::GuardianClassification::ActiveDownloading
+                            )
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            status["guardian_holds_total"] = json!(holds_total);
+        }
+
+        {
+            let roots = {
+                let cfg = self.config.read().await;
+                let mut list = Vec::new();
+                for p in cfg
+                    .storage
+                    .media_roots
+                    .iter()
+                    .chain(cfg.storage.download_roots.iter())
+                {
+                    if !p.as_os_str().is_empty() && !list.contains(p) {
+                        list.push(p.clone());
+                    }
+                }
+                list
+            };
+            let mut free_entries = Vec::new();
+            #[cfg(unix)]
+            for root in roots.into_iter().take(16) {
+                if let Ok(stat) = rustix::fs::statvfs(&root) {
+                    #[allow(clippy::unnecessary_cast)]
+                    let free_bytes = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
+                    free_entries.push(json!({
+                        "root": root.display().to_string(),
+                        "free_bytes": free_bytes,
+                    }));
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = roots;
+            status["storage_roots_free_bytes"] = Value::Array(free_entries);
+        }
+
         #[cfg(feature = "usenet")]
         if self.registry.is_enabled_sync(ModuleId::Usenet) {
             status["usenet"] = self.usenet.status().await;
@@ -2862,6 +2917,10 @@ impl MonarrRuntime {
             };
             *self.live_web_cfg.write().await = next_web;
             true
+        } else if key == "mcp.auth_token" {
+            let mut cfg = self.config.write().await;
+            cfg.mcp.auth_token = Some(monarr_core::SecretString::new(raw_value.to_string()));
+            true
         } else {
             false
         };
@@ -3022,6 +3081,9 @@ impl MonarrRuntime {
                 cfg.web.clone()
             };
             *self.live_web_cfg.write().await = next_web;
+        } else if key == "mcp.auth_token" {
+            let mut cfg = self.config.write().await;
+            cfg.mcp.auth_token = None;
         }
         Ok(json!({
             "status": if deleted { "deleted" } else { "not_found" },

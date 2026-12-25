@@ -63,11 +63,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Production release, packaging, CI & Day-2 operations hardening:**
+  - Added tag-driven multi-arch release workflow ([`.github/workflows/release.yml`](./.github/workflows/release.yml)) publishing static `x86_64`/`aarch64` Linux `musl` and macOS archives, CycloneDX and SPDX SBOMs, keyless Sigstore Cosign signatures (`SHA256SUMS.txt.sigstore.json`), SLSA v1 provenance attestations, and multi-arch (`linux/amd64`, `linux/arm64`) `ghcr.io/getmonarr/monarr` container images with OCI revision and binary SHA-256 metadata.
+  - Added hardened bare-metal `systemd` service template ([`deploy/monarr.service`](./deploy/monarr.service)), Day-0/Day-2 operator runbook ([`docs/OPERATIONS.md`](./docs/OPERATIONS.md)), codified production container cutover scripts ([`scripts/release/README.md`](./scripts/release/README.md)), `scripts/` release-gate inventory ([`scripts/README.md`](./scripts/README.md)), and opt-in SHA-256-pinned container media helper build arg (`--build-arg MONARR_MEDIA_TOOLS=true` for `yt-dlp` and `deno`).
+  - Expanded [`Workspace CI`](./.github/workflows/ci.yml) to verify docs/CSP/MSRV parity ([`scripts/ci/check_docs_parity.py`](./scripts/ci/check_docs_parity.py)), headless Chromium CSP & viewport smoke ([`tests/browser/csp-smoke.mjs`](./tests/browser/csp-smoke.mjs)), clean-archive `docker buildx` builds, `crates/monarr-ui` and `tools/tear` `cargo-deny` lockfile audits, `monarr-ui` host unit tests, `xtask chaos --run`, proxy-scrubbed and `--test-threads`-bounded daemon/Guardian tests, and static `x86_64`/`aarch64` `musl` binary linking.
 - **Delete replaced files:** Library → Storage & seeding now opens with every larger file that has a verified copy at your target resolution. Search and sort the list, select files, review the exact result and delete them in one run. Season packs can be cleared once their seeding goals are met. Subtitle files that Monarr saved for the larger file go with it when the copy has the same languages. Files that must stay show the reason. A video that Monarr could not match to an episode holds only the episode its name states, not the whole show, and the reason names it. See [Delete replaced files across the library](./docs/DUPLICATE_REVIEW.md#delete-replaced-files-across-the-library).
 - Flagship repository documentation (`README.md`, `CHANGELOG.md`) and minimalist vector brand mark ([`docs/assets/monarr-icon.svg`](./docs/assets/monarr-icon.svg)).
 - Dual MIT / Apache-2.0 license texts ([`LICENSE-MIT`](./LICENSE-MIT), [`LICENSE-APACHE`](./LICENSE-APACHE)), vulnerability disclosure policy ([`SECURITY.md`](./SECURITY.md)), contributor guide ([`CONTRIBUTING.md`](./CONTRIBUTING.md)), code of conduct ([`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md)), and GitHub issue/PR templates.
 - Workspace CI workflow, Dependabot configuration, Cargo workspace metadata, and `getmonarr/monarr` deployment URL alignment.
 - Public-safe repository anti-leak guardrails (`.gitignore`, `.gitleaks.toml`, and Privacy & Security Guard CI workflow).
+
+### Security
+
+- Hardened `docker-entrypoint.sh` in [`Dockerfile`](./Dockerfile) to drop privileges via `util-linux` `setpriv` (removing `gosu`), reject symlinks across `/config` and `/data` before `chown`/`chmod`/secret writes, use `chown -h` and `set -C` (`noclobber`), and allocate unpredictable `mktemp -d` fallback directories when `/config` is read-only; hardened [`docker/assistant/Dockerfile`](./docker/assistant/Dockerfile) to require SHA-256 verification (`AGY_INSTALL_SHA256`) or pre-staged binaries instead of unverified `curl | bash`.
 
 ---
 
@@ -101,5 +109,5 @@ Initial public release of the **Monarr** unified modular Rust control plane.
 
 - **Historical standalone `monarr-bt` releases (`monarr-bt-v0.1.0` – `monarr-bt-v0.2.0`):** Previously developed in this monorepo and subsequently extracted into the dedicated repository [getmonarr/monarr-bt](https://github.com/getmonarr/monarr-bt).
 
-[Unreleased]: https://github.com/getmonarr/monarr/commits/main
-[0.1.0]: https://github.com/getmonarr/monarr/commits/main
+[Unreleased]: https://github.com/getmonarr/monarr/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/getmonarr/monarr/releases/tag/v0.1.0

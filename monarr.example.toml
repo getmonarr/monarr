@@ -37,6 +37,7 @@ media_movies = true
 # creates a new language-specific file beside the video and keeps existing files.
 media_subtitles = false
 media_feeds = false
+# Preview / read-only secondary catalog modules (Music, Books, Comics/Manga):
 music_catalog = false
 book_catalog = false
 illustrated_catalog = false
@@ -60,23 +61,47 @@ mcp = true
 [web]
 bind_addr = "127.0.0.1:8787"
 enable_ui = true
-# Enable HTTP /mcp endpoint (kept synchronized with [mcp].enable_http at runtime).
+# Enable HTTP /mcp endpoint (disabled by default; kept synchronized with [mcp].enable_http at runtime).
 enable_mcp_http = false
-# Opt-in Sonarr v3 & Radarr v3 compatibility REST shims:
+# Opt-in Sonarr v3, Radarr v3, Lidarr v1, Seerr v1, and Torznab compatibility REST shims:
 enable_sonarr_compat = false
+# sonarr_compat_api_key = "${secret:web.sonarr_compat_api_key}"
 enable_radarr_compat = false
-# Disable auth_token prompt for direct RFC1918/loopback LAN clients (Sonarr/Radarr style):
+# radarr_compat_api_key = "${secret:web.radarr_compat_api_key}"
+enable_lidarr_compat = false
+enable_lidarr_rescan = false
+# lidarr_compat_api_key = "${secret:web.lidarr_compat_api_key}"
+enable_torznab_proxy = false
+# torznab_api_key = "${secret:web.torznab_api_key}"
+enable_requests_portal = true
+enable_seerr_compat = true
+# seerr_compat_api_key = "${secret:web.seerr_compat_api_key}"
+seerr_compat_numeric_ids = false
+# Disable auth_token prompt for direct RFC1918/loopback LAN clients (refused when proxy headers are present):
 auth_bypass_local_lan = false
+allow_unauthenticated_non_loopback = false
+# Additional HTTP Host allowlist entries beyond loopback, .local, and literal IPs:
+allowed_hosts = []
+auth_max_failures = 10
+auth_ban_secs = 900
+session_ttl_days = 30
+cookie_secure = false
 # Number of trusted loopback reverse-proxy hops for X-Forwarded-For (0 = ignore proxy headers):
-# trusted_proxy_hops = 0
-# auth_token = "set-a-long-random-token-if-binding-lan"
+trusted_proxy_hops = 0
+# On first native boot without auth_token or local users, Monarr writes <data_dir>/bootstrap.token (0600).
+# auth_token = "${secret:web.auth_token}"
+# Optional SHA-256 hex digest of a read-only `monarr_dash_<64hex>` Bearer token for /api/v1/metrics & /api/v1/dashboard/health:
+# dashboard_token_sha256 = "<64-char-lowercase-sha256-hex>"
+# Optional sidecar / TV alert endpoints (opt-in; disabled by default):
+# assistant_url = "http://127.0.0.1:8788"
+# tv_gateway_url = "http://127.0.0.1:8765"
 # Assistant diagnostics and local repair are separate options. Repair also needs sidecar opt-in.
 # Optional direct, read-only diagnostics through an installed local Ollama model.
 # assistant_ollama = { address = "127.0.0.1:11434", model = "your-local-model" }
 # Restart for assistant URL, model, address or incident mode changes.
 # Local incidents require assistant_ollama and assistant_auto_repair = false.
 # assistant_native_incidents = true
-assistant_auto_triage = true
+assistant_auto_triage = false
 assistant_auto_repair = false
 assistant_triage_cooldown_secs = 1800
 assistant_triage_max_per_hour = 6
@@ -99,15 +124,26 @@ categories = []
 
 [mcp]
 enable_stdio = true
-# Kept synchronized with [web].enable_mcp_http at runtime.
-enable_http = true
+# Kept synchronized with [web].enable_mcp_http at runtime (disabled by default).
+enable_http = false
 # Use a literal path outside built-in routes. Path changes take effect on restart.
 http_path = "/mcp"
-# When true, all mutating MCP tools fail closed with a policy error.
-read_only = false
+# Dedicated MCP operator credential (required for operator tools and destructive HTTP /mcp confirmations):
+# auth_token = "${secret:mcp.auth_token}"
+# Safe fail-closed default: when true, all mutating MCP tools refuse execution with a policy error.
+read_only = true
 require_explicit_confirm_for_destructive = true
 # Fence/sanitize untrusted external strings (torrent names, tracker messages, indexer titles).
 fence_untrusted_data = true
+# Optional subset of toolsets to expose (empty exposes all enabled modules):
+toolsets = []
+
+# Offline-only scoped read-only MCP observer grants (`Bearer cap1.<64hex>`).
+# Must be edited in monarr.toml while offline (runtime REST/MCP patches cannot modify grants):
+# [[mcp.agents]]
+# actor_id = "readonly-observer"
+# token_sha256 = "<64-char-lowercase-sha256-hex>"
+# allowed_tools = ["monarr_status", "monarr_transfers_list"]
 
 [storage]
 download_roots = ["./monarr-data/downloads"]
@@ -164,6 +200,10 @@ reannounce_grace_secs = 300
 # # unless `add_transfer` matches `allowed_write_categories`.
 # read_only = false
 # allowed_write_categories = ["tv-sonarr", "radarr"]
+# # Fail-closed VPN egress policy: when require_vpn_bound = true (or require_vpn_interface is set),
+# # Monarr blocks torrent adds and resumes unless qBittorrent is bound to an active VPN interface.
+# require_vpn_bound = false
+# # require_vpn_interface = "wg0"
 # # Bounded concurrency for per-torrent file/tracker hydration during exhaustive audits.
 # audit_concurrency = 4
 # # Optional remote-to-local path mappings (used for cross-seed, media import, SafeHardlink, and orphan checks):
@@ -181,6 +221,8 @@ reannounce_grace_secs = 300
 # # api_key = "${secret:clients.qbittorrent.seedbox-2.api_key}"
 # default_category = "monarr"
 # read_only = false
+# require_vpn_bound = false
+# # require_vpn_interface = "tun0"
 # audit_concurrency = 4
 # [[clients.qbittorrent_instances.path_mappings]]
 # remote_prefix = "/mnt/seedbox/downloads"
@@ -255,10 +297,12 @@ encrypted_zip = false
 # connections = 2
 # priority = 0
 
-# Optional FlareSolverr proxy for Cloudflare-challenged indexers:
+# Optional FlareSolverr proxy endpoint for public indexers (never used for BTN/PTP):
 # [indexers_proxy]
-# flaresolverr_url = "http://127.0.0.1:8191"
+# flaresolverr_url = "http://127.0.0.1:8191/v1"
 # flaresolverr_timeout_secs = 45
+[indexers_proxy]
+flaresolverr_timeout_secs = 45
 
 # [[indexers]]
 # id = "example-torznab"
@@ -381,6 +425,21 @@ allowed_categories = ["tv-sonarr", "radarr"]
 enabled = false
 dry_run = true
 
+[racer]
+# Strict safety guard: when true, IRC listener only records announces & release-time metrics.
+listen_only = true
+
+# [[racer.irc_networks]]
+# name = "example-irc"
+# tracker_preset = "generic"
+# server = "irc.tracker.example"
+# port = 6697
+# use_tls = true
+# nick = "monarr_bot"
+# sasl_username = "monarr_bot"
+# sasl_password = "${secret:racer.example-irc.sasl_password}"
+# channels = ["#announces"]
+
 [maker]
 default_private = true
 created_by = "Monarr/0.1.0"
@@ -413,7 +472,33 @@ log_player_ips = false
 # monarr_prefix = "/data/tv"
 # plex_prefix = "/share/Media/TV"
 
+# Offline-only Plex watch-history identity grants (redacted in API views; must be edited in monarr.toml):
+# [[plex.history_links]]
+# machine_id = "plex-machine-id"
+# section_key = "1"
+# section_uuid = "section-uuid"
+# account_id = "1"
+# local_profile = "default"
+# principal_id = "admin"
+
 # ---- Full *arr Ecosystem Module Configuration ----
+
+[arr.postprocess]
+max_concurrent_jobs = 3
+max_heavy_subprocesses = 1
+poll_interval_secs = 5
+job_retention_days = 14
+
+[arr.subtitles]
+enabled = true
+live_enabled = false
+scan_interval_minutes = 360
+upgrade_interval_hours = 24
+sync_mode = "auto"
+# alass_bin = "/usr/local/bin/alass"
+allow_ffsubsync = false
+sync_timeout_secs = 120
+sync_max_offset_secs = 60
 
 [arr.transcode]
 dry_run = true
@@ -596,6 +681,22 @@ timeout_secs = 45
 #   backend = "ollama"
 #   http_url = "http://127.0.0.1:11434/api/chat"
 #   model = "qwen2.5:7b"
+
+# ---- Outbound Notification & MuddleMail / IMAP-SMTP Email Integration ----
+
+[email]
+enabled = false
+mode = "muddlemail"
+display_name = "Monarr"
+notify_to = []
+notify_on_events = true
+incoming_protocol = "imap"
+imap_port = 993
+imap_tls = true
+pop3_port = 995
+pop3_tls = true
+smtp_port = 587
+smtp_tls = true
 
 # ---- Swarm Globe (Zero-IP Privacy + Live & Time-Lapse Geography) ----
 

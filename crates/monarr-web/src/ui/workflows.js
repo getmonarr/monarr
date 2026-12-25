@@ -868,7 +868,7 @@ function renderRequestsWorkflow(container, setStatus, dataset = {}) {
           const mediaType = it.mediaType || it.media_type || it.kind;
           row.append(el('span', 'fs-sm sensitive-text', 'TMDB #' + id + ' · ' + (mediaType || 'media') + (it.title ? ' · ' + it.title : '') + (it.reason ? ' — ' + it.reason : '')));
           if (id) {
-            row.append(btn('btn xs danger', 'Unblock', async () => {
+            row.append(armBtn('btn xs danger', 'Unblock', 'Confirm Unblock', async () => {
               try {
                 await api('/api/v1/requests/blocklist/' + enc(id) + '?mediaType=' + enc(mediaType), {method: 'DELETE'});
                 setStatus('ok', 'Removed TMDB #' + id + ' from blocklist.');
@@ -2420,7 +2420,7 @@ export async function openWorkflow(dataset = {}) {
   head.append(titleWrap, closeTopBtn);
 
   const body = el('div', 'modal-body');
-  const statusBanner = el('div', 'banner info', 'Loading…');
+  const statusBanner = el('div', 'banner info sensitive-text', 'Loading…');
   statusBanner.setAttribute('role', 'status');
   statusBanner.setAttribute('aria-live', 'polite');
 
@@ -2437,7 +2437,7 @@ export async function openWorkflow(dataset = {}) {
 
   function setStatus(tone, msg) {
     if (!dialog.isConnected) return;
-    statusBanner.className = 'banner ' + tone;
+    statusBanner.className = 'banner sensitive-text ' + tone;
     statusBanner.textContent = String(msg);
     if (tone === 'ok') touchRefreshed();
   }

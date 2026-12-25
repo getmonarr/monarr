@@ -96,7 +96,7 @@ impl MonarrRuntime {
             let originals = self
                 .video_inventory(super::Inventory::Full, policy.target_resolution)
                 .await?;
-            let clients = self.transfers.qbit_backends().await.len();
+            let clients = self.transfers.bt_backends().await.len();
             let inventory = self.guardian.storage_seed_inventory(&policy).await?;
             let cfg = self.config.read().await;
             for f in originals.iter().filter(|f| {

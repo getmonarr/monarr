@@ -301,6 +301,9 @@ impl MonarrRuntime {
             key_env.as_deref(),
         )?;
         let original_usenet_servers = cfg.usenet.servers.clone();
+        if serving {
+            validate_inbound_auth_vault_placeholders(&db, &vault, &cfg).await?;
+        }
         resolve_config_vault_placeholders(&db, &vault, &mut cfg).await;
         let mut base_config = cfg.clone();
         base_config.usenet.servers = original_usenet_servers;
@@ -356,6 +359,10 @@ impl MonarrRuntime {
             if let Err(e) = cfg.apply_json_patch(&prepared) {
                 apply_overlay_field_level_fail_closed(&mut cfg, &prepared, &e)?;
             }
+            if serving {
+                validate_inbound_auth_vault_placeholders(&db, &vault, &cfg).await?;
+            }
+            resolve_config_vault_placeholders(&db, &vault, &mut cfg).await;
         }
         if !local_secrets && cfg.modules.is_enabled(ModuleId::Usenet) {
             cfg.usenet.validate_native_only()?;
@@ -366,12 +373,37 @@ impl MonarrRuntime {
                 cfg.web.bind_addr = trimmed.to_string();
             }
         }
+        if serving {
+            crate::transition::rehydrate_vault_secrets_for_serve(
+                &db,
+                &vault,
+                &mut cfg,
+                Some(&base_config.usenet.servers),
+            )
+            .await?;
+            #[cfg(feature = "nas-mediacenter")]
+            {
+                bridge_mediacenter_sidecar_defaults(&mut cfg.web);
+                bridge_mediacenter_sidecar_defaults(&mut base_config.web);
+            }
+        } else {
+            crate::transition::rehydrate_vault_secrets_with_keys_and_base(
+                &db,
+                &vault,
+                &mut cfg,
+                None,
+                Some(&base_config.usenet.servers),
+            )
+            .await;
+        }
         #[cfg(feature = "web")]
         if cfg.modules.is_enabled(ModuleId::Web) {
             monarr_web::validate_mcp_path(&cfg.mcp.http_path)?;
         }
         #[cfg(feature = "web")]
         let web_listener = if serving && cfg.modules.is_enabled(ModuleId::Web) {
+            let boot_data_dir = cfg.general.data_dir.clone();
+            ensure_first_boot_auth_token(&db, &boot_data_dir, &mut cfg).await?;
             let has_enabled_admin = if cfg!(feature = "requests") {
                 db.has_enabled_admin_user().await?
             } else {
@@ -386,14 +418,20 @@ impl MonarrRuntime {
         } else {
             None
         };
-        crate::transition::rehydrate_vault_secrets_with_keys_and_base(
-            &db,
-            &vault,
-            &mut cfg,
-            None,
-            Some(&base_config.usenet.servers),
-        )
-        .await;
+        if serving {
+            let fence_journal = db
+                .get_kv(monarr_transition::WRITER_FENCE_JOURNAL_KV_KEY)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|v| serde_json::from_value(v).ok());
+            for warning in crate::transition::compute_unfenced_dual_writer_warnings(
+                &cfg,
+                fence_journal.as_ref(),
+            ) {
+                warn!(warning = %warning, "unfenced dual-writer media root overlap detected");
+            }
+        }
         if cfg.media.opensubtitles_api_key.is_none() {
             if let Ok(Some(blob)) = db
                 .get_vault_secret_blob("media.opensubtitles_api_key")
@@ -1836,7 +1874,8 @@ impl MonarrRuntime {
             Arc::clone(&runtime) as Arc<dyn ControlPlane>,
             cfg.mcp.clone(),
             runtime.db.clone(),
-        );
+        )
+        .with_remote_approval_gate(Arc::new(HttpMcpOperatorApprovalGate));
         #[cfg(feature = "mcp")]
         registry
             .register_with_policy(
@@ -2642,6 +2681,208 @@ pub(super) async fn resolve_opt_secret_placeholder(
     }
 }
 
+/// Fail closed in `Serve` mode whenever an inbound authentication field carries a `${secret:*}`
+/// placeholder whose Vault slot is invalid, absent, or unreadable under the active Vault key.
+pub(super) async fn validate_inbound_auth_vault_placeholders(
+    db: &Database,
+    vault: &SecretVault,
+    cfg: &MonarrConfig,
+) -> Result<()> {
+    let inbound_fields: &[(&str, &Option<SecretString>)] = &[
+        ("web.auth_token", &cfg.web.auth_token),
+        ("mcp.auth_token", &cfg.mcp.auth_token),
+        ("web.sonarr_compat_api_key", &cfg.web.sonarr_compat_api_key),
+        ("web.radarr_compat_api_key", &cfg.web.radarr_compat_api_key),
+        ("web.lidarr_compat_api_key", &cfg.web.lidarr_compat_api_key),
+        ("web.usenet_compat.api_key", &cfg.web.usenet_compat.api_key),
+        ("web.seerr_compat_api_key", &cfg.web.seerr_compat_api_key),
+        ("web.torznab_api_key", &cfg.web.torznab_api_key),
+        ("crossseed.webhook_secret", &cfg.crossseed.webhook_secret),
+    ];
+    for &(field_name, opt) in inbound_fields {
+        let Some(secret) = opt.as_ref() else {
+            continue;
+        };
+        let raw = secret.expose_secret().trim();
+        let Some(after_prefix) = raw.strip_prefix("${secret:") else {
+            continue;
+        };
+        let Some(key_raw) = after_prefix.strip_suffix('}') else {
+            return Err(MonarrError::Config(format!(
+                "malformed vault secret placeholder on inbound auth field '{field_name}'"
+            )));
+        };
+        let key = validate_secret_key(key_raw).map_err(|e| {
+            MonarrError::Config(format!(
+                "invalid vault secret key '{key_raw}' on inbound auth field '{field_name}': {e}"
+            ))
+        })?;
+        let blob = db
+            .get_vault_secret_blob(&key)
+            .await
+            .map_err(|e| {
+                MonarrError::Config(format!(
+                    "failed reading vault secret '{key}' for inbound auth field '{field_name}': {e}"
+                ))
+            })?
+            .ok_or_else(|| {
+                MonarrError::Config(format!(
+                    "inbound auth field '{field_name}' references missing vault secret '{key}'"
+                ))
+            })?;
+        let opened = vault
+            .open(&key, &blob.ciphertext, &blob.nonce)
+            .map_err(|e| {
+                MonarrError::Config(format!(
+                    "failed decrypting vault secret '{key}' for inbound auth field '{field_name}': {e}"
+                ))
+            })?;
+        if opened.expose_secret().trim().is_empty() {
+            return Err(MonarrError::Config(format!(
+                "vault secret '{key}' for inbound auth field '{field_name}' decrypted to an empty credential"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Ensure first-boot native `monarr serve` generates or loads `<data_dir>/bootstrap.token` (`0600`)
+/// when `web.auth_token` is unset, `users_total == 0`, and LAN/unauthenticated bypasses are off.
+#[cfg_attr(test, allow(dead_code))]
+pub(super) async fn ensure_first_boot_auth_token(
+    db: &Database,
+    data_dir: &std::path::Path,
+    cfg: &mut MonarrConfig,
+) -> Result<Option<std::path::PathBuf>> {
+    if cfg.web.auth_token.as_ref().is_some_and(|t| !t.is_empty())
+        || cfg.web.auth_bypass_local_lan
+        || cfg.web.allow_unauthenticated_non_loopback
+    {
+        return Ok(None);
+    }
+    let users_total: i64 = db
+        .with_conn(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await?;
+    if users_total > 0 {
+        return Ok(None);
+    }
+
+    std::fs::create_dir_all(data_dir)?;
+    let token_path = data_dir.join("bootstrap.token");
+    if let Ok(meta) = std::fs::symlink_metadata(&token_path) {
+        if meta.file_type().is_symlink() {
+            return Err(MonarrError::Config(format!(
+                "refusing symlink at bootstrap token path '{}'",
+                token_path.display()
+            )));
+        }
+    }
+
+    let existing = if token_path.is_file() {
+        #[cfg(unix)]
+        {
+            use std::io::Read as _;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .open(&token_path)?;
+            let mode = f.metadata()?.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(MonarrError::Config(format!(
+                    "bootstrap token '{}' has permissive mode {mode:03o}; restrict to 0600",
+                    token_path.display()
+                )));
+            }
+            let mut raw = String::new();
+            f.read_to_string(&mut raw)?;
+            Some(raw.trim().to_string()).filter(|s| !s.is_empty())
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::read_to_string(&token_path)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        }
+    } else {
+        None
+    };
+
+    let token = if let Some(tok) = existing {
+        tracing::info!(
+            token_file = %token_path.display(),
+            "loaded first-boot web auth token from bootstrap.token"
+        );
+        tok
+    } else {
+        let mut raw_bytes = [0u8; 32];
+        let u1 = uuid::Uuid::new_v4();
+        let u2 = uuid::Uuid::new_v4();
+        raw_bytes[..16].copy_from_slice(u1.as_bytes());
+        raw_bytes[16..].copy_from_slice(u2.as_bytes());
+        let generated = hex::encode(raw_bytes);
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .open(&token_path)?;
+            writeln!(f, "{generated}")?;
+            f.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&token_path, format!("{generated}\n"))?;
+        }
+        tracing::info!(
+            token_file = %token_path.display(),
+            "NOTICE: generated first-boot Monarr auth token (mode 0600); use it to sign in or set web.auth_token"
+        );
+        generated
+    };
+    cfg.web.auth_token = Some(SecretString::new(token));
+    Ok(Some(token_path))
+}
+
+#[cfg(feature = "mcp")]
+struct HttpMcpOperatorApprovalGate;
+
+#[cfg(feature = "mcp")]
+#[async_trait::async_trait]
+impl monarr_mcp::RemoteApprovalGate for HttpMcpOperatorApprovalGate {
+    fn applies_to_stdio(&self) -> bool {
+        false
+    }
+
+    fn allow_dedicated_http_operator(&self) -> bool {
+        true
+    }
+
+    async fn request_or_verify_approval(
+        &self,
+        req: monarr_mcp::RemoteApprovalCheck,
+    ) -> Result<monarr_mcp::RemoteApprovalVerdict> {
+        Ok(monarr_mcp::RemoteApprovalVerdict::Pending {
+            payload: json!({
+                "remote_approval_required": true,
+                "confirmation_required": true,
+                "dry_run": true,
+                "tool": req.tool,
+                "planned_action": req.action_desc,
+                "message": "Destructive MCP mutations over HTTP require a dedicated [mcp].auth_token operator credential or local owner stdio session."
+            }),
+        })
+    }
+}
+
 pub(super) fn decode_vault_key_env(raw: &str) -> Result<monarr_core::Zeroizing<[u8; 32]>> {
     use base64::Engine as _;
     if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -2697,11 +2938,27 @@ pub(crate) fn init_persistent_vault(
     let vault = if std::fs::symlink_metadata(&hidden_path).is_err()
         && std::fs::symlink_metadata(&plain_path).is_ok()
     {
-        SecretVault::load_from_key_file(&plain_path)?
+        SecretVault::load_or_init_at_path(&plain_path)?
     } else {
         SecretVault::load_or_init_at_path(&hidden_path)?
     };
     Ok((vault, "data_dir"))
+}
+
+/// Compatibility bridge for `nas-mediacenter` builds running against a hash-locked TOML
+/// where `[web]` sets `assistant_allow_ui_merge = true` while omitting `assistant_url`,
+/// `assistant_auto_triage`, and `tv_gateway_url` for local `127.0.0.1:8788` / `:8765` sidecars.
+#[cfg_attr(not(any(feature = "nas-mediacenter", test)), allow(dead_code))]
+pub(super) fn bridge_mediacenter_sidecar_defaults(web: &mut monarr_core::config::WebConfig) {
+    if web.assistant_allow_ui_merge {
+        if web.assistant_url.is_none() {
+            web.assistant_url = Some("http://127.0.0.1:8788".to_string());
+            web.assistant_auto_triage = true;
+        }
+        if web.tv_gateway_url.is_none() {
+            web.tv_gateway_url = Some("http://127.0.0.1:8765".to_string());
+        }
+    }
 }
 
 pub(super) async fn resolve_config_vault_placeholders(
@@ -5822,10 +6079,10 @@ mod w06_tests {
         drop(rt);
 
         let rt_serve =
-            MonarrRuntime::build_for_serve_with_bind(cfg, Some("127.0.0.1:9999".to_string()))
+            MonarrRuntime::build_for_serve_with_bind(cfg, Some("127.0.0.1:0".to_string()))
                 .await
                 .expect("serve build with bind override");
-        assert_eq!(rt_serve.config.read().await.web.bind_addr, "127.0.0.1:9999");
+        assert_eq!(rt_serve.config.read().await.web.bind_addr, "127.0.0.1:0");
         rt_serve.shutdown(std::time::Duration::from_secs(2)).await;
     }
 
@@ -5947,6 +6204,165 @@ mod w06_tests {
                 .as_ref()
                 .map(SecretString::expose_secret),
             Some("resolved-val")
+        );
+    }
+
+    #[tokio::test]
+    async fn wave1_serve_fails_closed_on_missing_auth_secret_rehydrates_vault_and_writes_bootstrap_token(
+    ) {
+        let dir = std::env::temp_dir().join(format!("monarr-wave1-boot-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. REL-C1: Serve mode MUST fail closed when an inbound auth `${secret:*}` placeholder
+        //    is missing in secrets_vault (never silently downgrading to None / unauthenticated).
+        let mut bad_cfg = MonarrConfig::default();
+        bad_cfg.general.data_dir = dir.join("missing-slot");
+        bad_cfg.web.bind_addr = "127.0.0.1:0".into();
+        bad_cfg.web.auth_token = Some(SecretString::new("${secret:web.auth_token}"));
+        let err = match MonarrRuntime::build_for_serve(bad_cfg).await {
+            Ok(_) => panic!("Serve mode must fail closed on missing inbound auth secret slot"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, MonarrError::Config(ref m) if m.contains("web.auth_token")),
+            "expected Config error citing web.auth_token, got: {err:?}"
+        );
+
+        // 2. REL-M1: Fresh native `monarr serve` with no auth_token and 0 users generates 0600
+        //    `<data_dir>/bootstrap.token` and reloads it idempotently on restart.
+        let fresh_dir = dir.join("fresh-serve");
+        let mut fresh_cfg = MonarrConfig::default();
+        fresh_cfg.general.data_dir = fresh_dir.clone();
+        fresh_cfg.web.bind_addr = "0.0.0.0:0".into();
+        fresh_cfg.web.auth_token = None;
+        let rt1 = MonarrRuntime::build_for_serve(fresh_cfg.clone())
+            .await
+            .expect("first-boot serve with bootstrap.token should pass non-loopback bind check");
+        let tok_path = fresh_dir.join("bootstrap.token");
+        assert!(tok_path.is_file(), "bootstrap.token must be created");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&tok_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "bootstrap.token must be 0600");
+        }
+        let disk_tok = std::fs::read_to_string(&tok_path)
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(disk_tok.len(), 64);
+        assert_eq!(
+            rt1.config
+                .read()
+                .await
+                .web
+                .auth_token
+                .as_ref()
+                .map(SecretString::expose_secret),
+            Some(disk_tok.as_str())
+        );
+
+        // 3. REL-H1 & Seam 2: Storing web.auth_token, mcp.auth_token, web.lidarr_compat_api_key,
+        //    and horizon.curator.api_key via secrets_set persists to Vault and rehydrates BEFORE
+        //    validate_web_bind_security on restart (even after bootstrap.token is removed).
+        for (slot, fixture_val) in [
+            ("web.auth_token", "fixture-web"),
+            ("mcp.auth_token", "fixture-mcp"),
+            ("web.lidarr_compat_api_key", "fixture-lidarr"),
+            ("horizon.curator.api_key", "fixture-curator"),
+        ] {
+            let res = rt1
+                .cp_secrets_set(slot, serde_json::json!({ "value": fixture_val }))
+                .await
+                .unwrap_or_else(|e| panic!("secrets_set({slot}) failed: {e}"));
+            assert_eq!(res["wired"], true, "slot {slot} must wire live");
+        }
+        let _ = rt1.shutdown(std::time::Duration::from_secs(2)).await;
+        drop(rt1);
+        std::fs::remove_file(&tok_path).unwrap();
+
+        let rt2 = MonarrRuntime::build_for_serve(fresh_cfg).await.expect(
+            "rehydrated vault web.auth_token must satisfy non-loopback validate_web_bind_security",
+        );
+        {
+            let c2 = rt2.config.read().await;
+            assert_eq!(
+                c2.web.auth_token.as_ref().map(SecretString::expose_secret),
+                Some("fixture-web")
+            );
+            assert_eq!(
+                c2.mcp.auth_token.as_ref().map(SecretString::expose_secret),
+                Some("fixture-mcp")
+            );
+            assert_eq!(
+                c2.web
+                    .lidarr_compat_api_key
+                    .as_ref()
+                    .map(SecretString::expose_secret),
+                Some("fixture-lidarr")
+            );
+            assert_eq!(
+                c2.horizon
+                    .curator
+                    .api_key
+                    .as_ref()
+                    .map(SecretString::expose_secret),
+                Some("fixture-curator")
+            );
+        }
+        assert!(
+            !tok_path.exists(),
+            "bootstrap.token must not be regenerated when Vault web.auth_token rehydrated"
+        );
+        let _ = rt2.shutdown(std::time::Duration::from_secs(2)).await;
+        drop(rt2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nas_mediacenter_sidecar_bridge_activates_only_when_ui_merge_enabled_and_urls_omitted() {
+        let mut public_default = monarr_core::config::WebConfig::default();
+        assert!(!public_default.assistant_allow_ui_merge);
+        super::bridge_mediacenter_sidecar_defaults(&mut public_default);
+        assert!(public_default.assistant_url.is_none());
+        assert!(!public_default.assistant_auto_triage);
+        assert!(public_default.tv_gateway_url.is_none());
+
+        let mut mediacenter_locked = monarr_core::config::WebConfig {
+            assistant_allow_ui_merge: true,
+            ..Default::default()
+        };
+        super::bridge_mediacenter_sidecar_defaults(&mut mediacenter_locked);
+        assert_eq!(
+            mediacenter_locked.assistant_url.as_deref(),
+            Some("http://127.0.0.1:8788")
+        );
+        assert!(mediacenter_locked.assistant_auto_triage);
+        assert_eq!(
+            mediacenter_locked.tv_gateway_url.as_deref(),
+            Some("http://127.0.0.1:8765")
+        );
+
+        let mut explicit_custom = monarr_core::config::WebConfig {
+            assistant_allow_ui_merge: true,
+            assistant_url: Some("http://127.0.0.1:18788".to_string()),
+            assistant_auto_triage: false,
+            tv_gateway_url: Some("http://127.0.0.1:18765".to_string()),
+            ..Default::default()
+        };
+        super::bridge_mediacenter_sidecar_defaults(&mut explicit_custom);
+        assert_eq!(
+            explicit_custom.assistant_url.as_deref(),
+            Some("http://127.0.0.1:18788")
+        );
+        assert!(!explicit_custom.assistant_auto_triage);
+        assert_eq!(
+            explicit_custom.tv_gateway_url.as_deref(),
+            Some("http://127.0.0.1:18765")
         );
     }
 }

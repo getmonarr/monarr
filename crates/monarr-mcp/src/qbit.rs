@@ -6,7 +6,8 @@ use crate::{
     McpServer,
 };
 use monarr_core::{
-    validate_safe_qbit_preferences_json, MonarrError, Result, QBIT_SAFE_PREF_ALLOWLIST,
+    validate_mcp_qbit_preferences_json, MonarrError, Result, QBIT_MCP_WRITABLE_PREF_ALLOWLIST,
+    QBIT_SAFE_PREF_ALLOWLIST,
 };
 use serde_json::{json, Value};
 
@@ -114,11 +115,11 @@ pub(super) fn definitions() -> Vec<Value> {
     ]
 }
 
-/// Describe the canonical keys accepted by the *same* server-side validator
-/// as REST. Availability still depends on the connected qBittorrent version.
+/// Describe the canonical keys writable via MCP (`QBIT_MCP_WRITABLE_PREF_ALLOWLIST`),
+/// excluding VPN interface, DHT/PeX/LSD, UPnP, and IP-filter settings.
 pub(super) fn patch_schema() -> Value {
     let mut fields = serde_json::Map::new();
-    for &key in QBIT_SAFE_PREF_ALLOWLIST {
+    for &key in QBIT_MCP_WRITABLE_PREF_ALLOWLIST {
         let shape = match key {
             "listen_port" => json!({"type":"integer","minimum":0,"maximum":65535}),
             "ssrf_mitigation" | "validate_https_tracker_certificate" => {
@@ -252,7 +253,7 @@ impl McpServer {
         require_unrestricted_roots()?;
         check_fields(args, &["instance_id", "patch", "dry_run", "confirm_token"])?;
         let id = req_str(args, "instance_id")?;
-        let validated = validate_safe_qbit_preferences_json(&args["patch"])?;
+        let validated = validate_mcp_qbit_preferences_json(&args["patch"])?;
         let patch = json!(validated);
         let preview = self
             .control

@@ -536,6 +536,45 @@ pub(crate) async fn rehydrate_vault_secrets_with_keys_and_base(
     rehydrate_from_vault_slots(&mut vs, cfg, force_keys, base_usenet).await;
 }
 
+/// Strict startup rehydration for `RuntimeBuildMode::Serve`: rehydrates all Vault slots
+/// and fails closed if any stored inbound authentication credential (`web.auth_token`,
+/// `mcp.auth_token`, compat API keys) exists in `secrets_vault` but cannot be decrypted.
+pub(crate) async fn rehydrate_vault_secrets_for_serve(
+    db: &Database,
+    vault: &SecretVault,
+    cfg: &mut MonarrConfig,
+    base_usenet: Option<&[monarr_core::config::NntpServerConfig]>,
+) -> Result<()> {
+    let mut vs = VaultSlotReader::new(db, vault);
+    rehydrate_from_vault_slots(&mut vs, cfg, None, base_usenet).await;
+    let mut unreadable_auth: Vec<String> = vs
+        .unreadable
+        .into_iter()
+        .filter(|key| {
+            matches!(
+                key.as_str(),
+                "web.auth_token"
+                    | "mcp.auth_token"
+                    | "web.sonarr_compat_api_key"
+                    | "web.radarr_compat_api_key"
+                    | "web.lidarr_compat_api_key"
+                    | "web.seerr_compat_api_key"
+                    | "web.torznab_api_key"
+                    | "web.usenet_compat.api_key"
+            )
+        })
+        .collect();
+    if !unreadable_auth.is_empty() {
+        unreadable_auth.sort();
+        unreadable_auth.dedup();
+        return Err(MonarrError::Config(format!(
+            "refusing to start with unreadable vault authentication secret(s): {}",
+            unreadable_auth.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 /// Rollback hydration. Every slot the restored configuration resolves from
 /// the vault must be readable when a row is stored for it. Otherwise the
 /// rollback would silently restore a configuration without that credential.
@@ -666,6 +705,32 @@ async fn rehydrate_from_vault_slots(
     force_keys: Option<&HashSet<String>>,
     base_usenet: Option<&[monarr_core::config::NntpServerConfig]>,
 ) {
+    if is_empty_opt_secret(&cfg.web.auth_token) || should_force_key(force_keys, &["web.auth_token"])
+    {
+        if let Some(s) = vs.open("web.auth_token").await {
+            cfg.web.auth_token = Some(s);
+        }
+    }
+    if is_empty_opt_secret(&cfg.mcp.auth_token) || should_force_key(force_keys, &["mcp.auth_token"])
+    {
+        if let Some(s) = vs.open("mcp.auth_token").await {
+            cfg.mcp.auth_token = Some(s);
+        }
+    }
+    if is_empty_opt_secret(&cfg.web.lidarr_compat_api_key)
+        || should_force_key(force_keys, &["web.lidarr_compat_api_key"])
+    {
+        if let Some(s) = vs.open("web.lidarr_compat_api_key").await {
+            cfg.web.lidarr_compat_api_key = Some(s);
+        }
+    }
+    if is_empty_opt_secret(&cfg.horizon.curator.api_key)
+        || should_force_key(force_keys, &["horizon.curator.api_key"])
+    {
+        if let Some(s) = vs.open("horizon.curator.api_key").await {
+            cfg.horizon.curator.api_key = Some(s);
+        }
+    }
     if is_empty_opt_secret(&cfg.web.sonarr_compat_api_key)
         || should_force_key(force_keys, &["web.sonarr_compat_api_key"])
     {
@@ -847,6 +912,41 @@ fn normalize_cutover_domain_list(domains: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+pub(crate) fn compute_unfenced_dual_writer_warnings(
+    cfg: &MonarrConfig,
+    journal: Option<&WriterFenceJournal>,
+) -> Vec<String> {
+    let live_tv_writes =
+        cfg.modules.media_tv && cfg.media.tv_automation_enabled && !cfg.media.tv_automation_dry_run;
+    let live_movie_writes = cfg.modules.media_movies
+        && cfg.media.movie_automation_enabled
+        && !cfg.media.movie_automation_dry_run;
+    let live_auto_import =
+        cfg.media.auto_import_on_complete && (cfg.modules.media_tv || cfg.modules.media_movies);
+    let enabled_arr_sources: Vec<&monarr_core::config::ArrSourceConfig> =
+        cfg.arr_sync.iter().filter(|s| s.enabled).collect();
+    if enabled_arr_sources.is_empty()
+        || !(live_tv_writes || live_movie_writes || live_auto_import)
+        || cfg.storage.media_roots.is_empty()
+    {
+        return Vec::new();
+    }
+    let fence_active = journal.is_some_and(|j| {
+        matches!(
+            j.ownership_state,
+            WriterOwnershipState::SuccessorActive | WriterOwnershipState::FencedVerified
+        )
+    });
+    if fence_active {
+        return Vec::new();
+    }
+    let source_ids: Vec<&str> = enabled_arr_sources.iter().map(|s| s.id.as_str()).collect();
+    vec![format!(
+        "active *arr source(s) [{}] configured alongside writable Monarr media roots without an active transition:writer_fence_journal; fence or stop legacy *arr writers before enabling live imports/automation to prevent dual-writer races",
+        source_ids.join(", ")
+    )]
 }
 
 // One journal authorizes the entire session. Replacing it with proofs for only
@@ -2826,6 +2926,9 @@ impl MonarrRuntime {
                 )
             };
 
+        let unfenced_warnings =
+            compute_unfenced_dual_writer_warnings(&*self.config.read().await, journal.as_ref());
+
         Ok(json!({
             "session_id": session_id,
             "app_kinds": UpstreamAppKind::ALL.iter().map(UpstreamAppKind::as_str).collect::<Vec<_>>(),
@@ -2845,6 +2948,7 @@ impl MonarrRuntime {
             "protected_resources": protected_graph.claims,
             "resource_conflicts": protected_graph.conflicts,
             "writer_fence": journal,
+            "warnings": unfenced_warnings,
             "updated_at": updated_at,
         }))
     }
@@ -13216,5 +13320,48 @@ root_path = "/data/media/feeds"
                 .shutdown(std::time::Duration::from_secs(5))
                 .await;
         }
+    }
+
+    #[test]
+    fn wave1_unfenced_dual_writer_warnings_flag_active_arr_without_fence() {
+        let mut cfg = MonarrConfig::default();
+        cfg.modules.media_tv = true;
+        cfg.media.tv_automation_enabled = true;
+        cfg.media.tv_automation_dry_run = false;
+        cfg.storage.media_roots = vec![PathBuf::from("/data/media")];
+        cfg.arr_sync.push(monarr_core::config::ArrSourceConfig {
+            id: "sonarr-legacy".into(),
+            name: "Legacy Sonarr".into(),
+            kind: monarr_core::config::ArrAppKind::Sonarr,
+            url: "http://127.0.0.1:8989".into(),
+            api_key: SecretString::new("legacy-key"),
+            enabled: true,
+            sync_indexers: true,
+            sync_library: true,
+        });
+
+        let warnings = compute_unfenced_dual_writer_warnings(&cfg, None);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("sonarr-legacy"));
+        assert!(warnings[0].contains("transition:writer_fence_journal"));
+
+        let fenced = WriterFenceJournal {
+            session_id: "sess-1".into(),
+            generation: 1,
+            ownership_state: WriterOwnershipState::SuccessorActive,
+            intended_owner: "monarr:tv".into(),
+            actor: "test".into(),
+            plan_digest: "digest".into(),
+            expected_prior_values: Default::default(),
+            observed_fence: None,
+            external_high_water_mark: None,
+            invalidation_fingerprints: Default::default(),
+            protected_resources: Vec::new(),
+            step_outcomes: Vec::new(),
+            last_readback: None,
+            invalidation_reason: None,
+            updated_at: Utc::now(),
+        };
+        assert!(compute_unfenced_dual_writer_warnings(&cfg, Some(&fenced)).is_empty());
     }
 }

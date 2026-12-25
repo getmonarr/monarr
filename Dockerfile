@@ -56,11 +56,9 @@ FROM --platform=$BUILDPLATFORM ui-toolchain AS ui-builder
 
 WORKDIR /src
 
-COPY Cargo.toml Cargo.lock monarr.example.toml ./
-COPY docs/MCP_AND_API_AGENT_GUIDE.md docs/MCP_AND_API_AGENT_GUIDE.md
 COPY scripts/build_ui_wasm.sh scripts/monarr_css.rs scripts/monarr_js.rs scripts/monarr_wasm.rs scripts/
-COPY crates crates
-COPY bin bin
+COPY crates/monarr-ui crates/monarr-ui
+COPY crates/monarr-web/src/ui/shell.js crates/monarr-web/src/ui/globe.js crates/monarr-web/src/ui/player.js crates/monarr-web/src/ui/reader.js crates/monarr-web/src/ui/backlog.js crates/monarr-web/src/ui/workflows.js crates/monarr-web/src/ui/
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
@@ -69,7 +67,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=monarr-target-xtask,target=/target-xtask,sharing=locked \
     chmod +x scripts/build_ui_wasm.sh \
     && export RUSTC_WRAPPER=sccache SCCACHE_DIR=/sccache SCCACHE_CACHE_SIZE=4G CARGO_INCREMENTAL=0 \
-    && MONARR_HOST_TARGET_DIR=/target-xtask CARGO_TARGET_DIR=/target-wasm ./scripts/build_ui_wasm.sh \
+    && MONARR_HOST_TARGET_DIR=/target-xtask CARGO_TARGET_DIR=/target-wasm ./scripts/build_ui_wasm.sh --skip-xtask-bundle \
     && sccache --show-stats \
     && (sccache --stop-server >/dev/null 2>&1 || true)
 
@@ -121,6 +119,8 @@ WORKDIR /src
 
 COPY Cargo.toml Cargo.lock monarr.example.toml ./
 COPY docs/MCP_AND_API_AGENT_GUIDE.md docs/MCP_AND_API_AGENT_GUIDE.md
+COPY brand/svg brand/svg
+COPY site/assets/brand site/assets/brand
 COPY crates crates
 COPY bin bin
 COPY --from=ui-builder /src/crates/monarr-web/src/ui/dist crates/monarr-web/src/ui/dist
@@ -133,6 +133,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
       mkdir -p /out; \
       export CARGO_TARGET_DIR=/target; \
       export RUSTC_WRAPPER=sccache SCCACHE_DIR=/sccache SCCACHE_CACHE_SIZE=4G CARGO_INCREMENTAL=0; \
+      cargo run --locked --quiet -p xtask -- bundle; \
       case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
         amd64) \
           MUSL_TARGET="x86_64-unknown-linux-musl"; \
@@ -166,7 +167,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
       sccache --show-stats; \
       (sccache --stop-server >/dev/null 2>&1 || true); \
       cp "/target/${MUSL_TARGET}/release/monarr" /out/monarr; \
-      chmod 0755 /out/monarr \
+      chmod 0755 /out/monarr; \
+      sha256sum /out/monarr | cut -c1-64 > /out/monarr.sha256 \
     '
 
 # The networkless NAS worker reuses the exact same binary as the daemon.
@@ -185,17 +187,54 @@ FROM debian:bookworm-slim AS runtime-base
 # Optional native post-processing. Runtime activation also needs explicit
 # [usenet.processing] settings and an available isolation mechanism.
 ARG MONARR_USENET_TOOLS=false
+# Optional SHA-256-pinned feed/YouTube & media helpers (yt-dlp 2026.12.12 + deno v2.7.4),
+# codifying the runtime helper layer used by production media-feeds deployments.
+ARG MONARR_MEDIA_TOOLS=false
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    curl \
-    ffmpeg \
-    tini \
-    tzdata \
-    util-linux \
-    && if [ "$MONARR_USENET_TOOLS" = true ]; then apt-get install -y --no-install-recommends bubblewrap libarchive-tools par2; fi \
+RUN set -eux; \
+    apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      ffmpeg \
+      tini \
+      tzdata \
+      util-linux \
+    && if [ "$MONARR_USENET_TOOLS" = true ]; then \
+         apt-get install -y --no-install-recommends bubblewrap libarchive-tools par2; \
+       fi \
+    && if [ "$MONARR_MEDIA_TOOLS" = true ]; then \
+         apt-get install -y --no-install-recommends unzip; \
+         arch="$(uname -m)"; \
+         case "$arch" in \
+           x86_64) \
+             ytdlp_asset="yt-dlp_linux"; \
+             ytdlp_sha="57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a"; \
+             deno_asset="deno-x86_64-unknown-linux-gnu.zip"; \
+             deno_sha="aef56590931e785af10bdab2077a2a01344b620c78b7086b88ebca73962ef25d"; \
+             ;; \
+           aarch64|arm64) \
+             ytdlp_asset="yt-dlp_linux_aarch64"; \
+             ytdlp_sha="13bfe554bc33a4c476a57f95484ddc3003a67d57381002ce2193005b84cbb81a"; \
+             deno_asset="deno-aarch64-unknown-linux-gnu.zip"; \
+             deno_sha="d2b99d1c072cab6ec8ececda1a1bd5889a9ea5217fafd9a9a9f5b0e56ef5e9cd"; \
+             ;; \
+           *) echo "Unsupported runtime arch for MONARR_MEDIA_TOOLS: $arch" >&2; exit 1 ;; \
+         esac; \
+         curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/${ytdlp_asset}" -o /tmp/yt-dlp; \
+         echo "${ytdlp_sha}  /tmp/yt-dlp" | sha256sum -c -; \
+         install -m 0755 /tmp/yt-dlp /usr/local/bin/yt-dlp; \
+         curl -fsSL "https://github.com/denoland/deno/releases/download/v2.7.4/${deno_asset}" -o /tmp/deno.zip; \
+         echo "${deno_sha}  /tmp/deno.zip" | sha256sum -c -; \
+         unzip -q /tmp/deno.zip deno -d /usr/local/bin; \
+         chmod 0755 /usr/local/bin/deno; \
+         rm -f /tmp/yt-dlp /tmp/deno.zip; \
+         apt-get purge -y --auto-remove unzip; \
+         mkdir -p -m 0755 /opt/monarr-models; \
+         test "$(/usr/local/bin/yt-dlp --version)" = "2026.12.12"; \
+         /usr/local/bin/deno --version | grep -F "deno 2.7.4"; \
+       fi \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd -g 1000 monarr \
@@ -225,6 +264,15 @@ export MONARR_BIND
 
 # Enforce strict umask 077 during bootstrap so secret & config files are never created world-readable.
 umask 077
+
+reject_symlink() {
+  for p in "$@"; do
+    if [ -n "$p" ] && [ -L "$p" ]; then
+      echo "ERROR: refusing symlink at '$p'" >&2
+      exit 1
+    fi
+  done
+}
 
 toml_escape() {
   printf '%s' "$1" | awk '{
@@ -269,18 +317,27 @@ if [ "$(id -u)" = "0" ]; then
     done
   fi
 
-  mkdir -p -m 0700 "$MONARR_DATA_DIR" "$MONARR_DATA_DIR/staging" "$(dirname "$MONARR_CONFIG")"
+  CFG_PARENT="$(dirname "$MONARR_CONFIG")"
+  reject_symlink "$MONARR_DATA_DIR" "$MONARR_DATA_DIR/staging" "$CFG_PARENT" "$MONARR_CONFIG" "${MONARR_DATA_DIR}/bootstrap.token"
+  mkdir -p -m 0700 "$MONARR_DATA_DIR" "$MONARR_DATA_DIR/staging" "$CFG_PARENT"
+  reject_symlink "$MONARR_DATA_DIR" "$MONARR_DATA_DIR/staging" "$CFG_PARENT"
   chmod 0700 "$MONARR_DATA_DIR" "$MONARR_DATA_DIR/staging" 2>/dev/null || true
-  chown "$PUID:$PGID" "$MONARR_DATA_DIR" "$MONARR_DATA_DIR/staging" "$(dirname "$MONARR_CONFIG")" 2>/dev/null || true
-  for db_file in "$MONARR_DATA_DIR"/monarr.db*; do
+  chown -h "$PUID:$PGID" "$MONARR_DATA_DIR" "$MONARR_DATA_DIR/staging" "$CFG_PARENT" 2>/dev/null || true
+  for db_file in "$MONARR_DATA_DIR"/monarr.db* "$MONARR_DATA_DIR"/telemetry.db*; do
+    reject_symlink "$db_file"
     if [ -e "$db_file" ]; then
-      chown "$PUID:$PGID" "$db_file" 2>/dev/null || true
+      chown -h "$PUID:$PGID" "$db_file" 2>/dev/null || true
     fi
   done
+  reject_symlink /data
   if [ -d /data ] && [ "$(stat -c '%u:%g' /data 2>/dev/null || echo '')" = "0:0" ]; then
-    chown "$PUID:$PGID" /data 2>/dev/null || true
+    chown -h "$PUID:$PGID" /data 2>/dev/null || true
   fi
 fi
+
+for db_file in "$MONARR_DATA_DIR"/monarr.db* "$MONARR_DATA_DIR"/telemetry.db*; do
+  reject_symlink "$db_file"
+done
 
 if [ "$#" -eq 0 ]; then
   set -- serve
@@ -307,31 +364,48 @@ case "$1" in
   -*)
     IS_MONARR_CMD=1
     ;;
-  serve|mcp|check|status|transfers|guardian-audit|modules|import-arr|migrate-video|make-torrent|edit-torrent|horizon|plex|metadata|bt-route|bt-migrate|qbit|qbit-hook|secrets|unlock-mutations|cross-seed-btn-hashes|db|transition|feeds|collections|policy|cross-seed|guardian|tv-check|movie-check|external-library|reader-delivery)
+  serve|drain|mcp|check|status|transfers|guardian-audit|modules|import-arr|migrate-video|make-torrent|edit-torrent|horizon|plex|metadata|bt-route|bt-migrate|qbit|qbit-hook|secrets|unlock-mutations|cross-seed-btn-hashes|db|transition|feeds|collections|policy|cross-seed|guardian|tv-check|movie-check|external-library|reader-delivery)
     IS_MONARR_CMD=1
     ;;
 esac
 
 if [ "$IS_MONARR_CMD" -eq 1 ] && [ "$SKIP_BOOTSTRAP" -eq 0 ]; then
-  if [ -n "${MONARR_VAULT_KEY_FILE:-}" ] && [ ! -e "$MONARR_VAULT_KEY_FILE" ]; then
-    case "$MONARR_VAULT_KEY_FILE" in
-      "$MONARR_DATA_DIR"/*|/config/*)
-        KEY_DIR="$(dirname "$MONARR_VAULT_KEY_FILE")"
-        mkdir -p -m 0700 "$KEY_DIR"
-        (
-          umask 077
-          od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$MONARR_VAULT_KEY_FILE"
-        )
-        chmod 0600 "$MONARR_VAULT_KEY_FILE"
-        if [ "$(id -u)" = "0" ]; then
-          chown "$PUID:$PGID" "$MONARR_VAULT_KEY_FILE" 2>/dev/null || true
-        fi
-        ;;
-      *)
-        echo "ERROR: MONARR_VAULT_KEY_FILE='$MONARR_VAULT_KEY_FILE' does not exist; mount the key file or clear MONARR_VAULT_KEY_FILE" >&2
+  if [ -n "${MONARR_VAULT_KEY_FILE:-}" ]; then
+    if [ -L "$MONARR_VAULT_KEY_FILE" ]; then
+      case "$MONARR_VAULT_KEY_FILE" in
+        "$MONARR_DATA_DIR"/*|/config/*)
+          echo "ERROR: refusing symlink at MONARR_VAULT_KEY_FILE='$MONARR_VAULT_KEY_FILE'" >&2
+          exit 1
+          ;;
+      esac
+      if [ ! -e "$MONARR_VAULT_KEY_FILE" ]; then
+        echo "ERROR: dangling symlink at MONARR_VAULT_KEY_FILE='$MONARR_VAULT_KEY_FILE'" >&2
         exit 1
-        ;;
-    esac
+      fi
+    elif [ ! -e "$MONARR_VAULT_KEY_FILE" ]; then
+      case "$MONARR_VAULT_KEY_FILE" in
+        "$MONARR_DATA_DIR"/*|/config/*)
+          KEY_DIR="$(dirname "$MONARR_VAULT_KEY_FILE")"
+          reject_symlink "$KEY_DIR" "$MONARR_VAULT_KEY_FILE"
+          mkdir -p -m 0700 "$KEY_DIR"
+          reject_symlink "$KEY_DIR" "$MONARR_VAULT_KEY_FILE"
+          (
+            umask 0077
+            set -C
+            od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$MONARR_VAULT_KEY_FILE"
+          )
+          reject_symlink "$MONARR_VAULT_KEY_FILE"
+          chmod 0600 "$MONARR_VAULT_KEY_FILE"
+          if [ "$(id -u)" = "0" ]; then
+            chown -h "$PUID:$PGID" "$MONARR_VAULT_KEY_FILE" 2>/dev/null || true
+          fi
+          ;;
+        *)
+          echo "ERROR: MONARR_VAULT_KEY_FILE='$MONARR_VAULT_KEY_FILE' does not exist; mount the key file or clear MONARR_VAULT_KEY_FILE" >&2
+          exit 1
+          ;;
+      esac
+    fi
   fi
 
   HAS_CLI_CONFIG=0
@@ -341,15 +415,24 @@ if [ "$IS_MONARR_CMD" -eq 1 ] && [ "$SKIP_BOOTSTRAP" -eq 0 ]; then
     esac
   done
 
-  if [ "$HAS_CLI_CONFIG" -eq 0 ] && [ ! -e "$MONARR_CONFIG" ]; then
+  if [ "$HAS_CLI_CONFIG" -eq 0 ]; then
     CFG_DIR="$(dirname "$MONARR_CONFIG")"
-    BOOTSTRAP_CFG="$MONARR_CONFIG"
+    reject_symlink "$CFG_DIR" "$MONARR_CONFIG"
+  fi
+
+  if [ "$HAS_CLI_CONFIG" -eq 0 ] && [ ! -e "$MONARR_CONFIG" ]; then
     if [ ! -w "$CFG_DIR" ]; then
-      BOOTSTRAP_CFG="/tmp/monarr-bootstrap.toml"
-      BOOTSTRAP_TOKEN_FILE="/tmp/monarr-bootstrap.token"
+      BOOTSTRAP_TMP_DIR="$(umask 0077 && mktemp -d /tmp/monarr-bootstrap.XXXXXX)"
+      if [ "$(id -u)" = "0" ] && [ "$RUN_USER" != "root" ]; then
+        chown -h "$PUID:$PGID" "$BOOTSTRAP_TMP_DIR" 2>/dev/null || true
+      fi
+      BOOTSTRAP_CFG="${BOOTSTRAP_TMP_DIR}/monarr.toml"
+      BOOTSTRAP_TOKEN_FILE="${BOOTSTRAP_TMP_DIR}/bootstrap.token"
       export MONARR_CONFIG="$BOOTSTRAP_CFG"
     else
+      BOOTSTRAP_CFG="$MONARR_CONFIG"
       BOOTSTRAP_TOKEN_FILE="${MONARR_DATA_DIR}/bootstrap.token"
+      reject_symlink "$BOOTSTRAP_TOKEN_FILE"
     fi
 
     ESC_DATA_DIR="$(toml_escape "$MONARR_DATA_DIR")"
@@ -368,17 +451,20 @@ if [ "$IS_MONARR_CMD" -eq 1 ] && [ "$SKIP_BOOTSTRAP" -eq 0 ]; then
       AUTH_LINE="allow_unauthenticated_non_loopback = true"
       echo "SECURITY WARNING: MONARR_ALLOW_UNAUTH_NON_LOOPBACK=1 enabled; Monarr is running without WebUI/API authentication." >&2
     else
+      reject_symlink "$BOOTSTRAP_TOKEN_FILE"
       if [ -f "$BOOTSTRAP_TOKEN_FILE" ] && [ -s "$BOOTSTRAP_TOKEN_FILE" ]; then
         GEN_TOKEN="$(tr -d '\r\n' < "$BOOTSTRAP_TOKEN_FILE")"
       else
         GEN_TOKEN="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
         (
-          umask 077
+          umask 0077
+          set -C
           printf '%s\n' "$GEN_TOKEN" > "$BOOTSTRAP_TOKEN_FILE"
         )
+        reject_symlink "$BOOTSTRAP_TOKEN_FILE"
         chmod 0600 "$BOOTSTRAP_TOKEN_FILE"
         if [ "$(id -u)" = "0" ]; then
-          chown "$PUID:$PGID" "$BOOTSTRAP_TOKEN_FILE" 2>/dev/null || true
+          chown -h "$PUID:$PGID" "$BOOTSTRAP_TOKEN_FILE" 2>/dev/null || true
         fi
         echo "NOTICE: Generated first-boot Monarr auth token at ${BOOTSTRAP_TOKEN_FILE} (mode 0600). Use it to sign in or set MONARR_AUTH_TOKEN." >&2
       fi
@@ -386,8 +472,10 @@ if [ "$IS_MONARR_CMD" -eq 1 ] && [ "$SKIP_BOOTSTRAP" -eq 0 ]; then
       AUTH_LINE="auth_token = \"${ESC_TOKEN}\""
     fi
 
+    reject_symlink "$BOOTSTRAP_CFG"
     (
-      umask 077
+      umask 0077
+      set -C
       cat > "$BOOTSTRAP_CFG" <<TOML
 # Auto-generated zero-config Monarr configuration (safe fail-closed defaults).
 # Edit freely or export updated configuration from Settings -> Transition Studio.
@@ -432,9 +520,10 @@ book_root = "${ESC_MEDIA_ROOT}/media/books"
 root_path = "${ESC_MEDIA_ROOT}/media/feeds"
 TOML
     )
+    reject_symlink "$BOOTSTRAP_CFG"
     chmod 0600 "$BOOTSTRAP_CFG"
     if [ "$(id -u)" = "0" ]; then
-      chown "$PUID:$PGID" "$BOOTSTRAP_CFG" 2>/dev/null || true
+      chown -h "$PUID:$PGID" "$BOOTSTRAP_CFG" 2>/dev/null || true
     fi
   fi
 
@@ -486,10 +575,21 @@ VOLUME ["/config", "/data"]
 STOPSIGNAL SIGTERM
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD sh -c 'case "${MONARR_BIND:-}" in *:*) port="${MONARR_BIND##*:}" ;; *) port=8787 ;; esac; curl -fsS "http://127.0.0.1:${port:-8787}/api/v1/health" >/dev/null || exit 1'
+  CMD sh -c 'case "${MONARR_BIND:-}" in *:*) port="${MONARR_BIND##*:}" ;; *) port=8787 ;; esac; curl -fsS "http://127.0.0.1:${port:-8787}/readyz" >/dev/null || exit 1'
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
 CMD ["serve"]
 
 FROM runtime-base AS runtime
+ARG MONARR_VERSION=0.1.0
+ARG MONARR_GIT_SHA=""
+ARG MONARR_BINARY_SHA256=""
+LABEL org.opencontainers.image.title="Monarr" \
+      org.opencontainers.image.description="Single-binary modular Rust *arr, deep qBittorrent fleet, media server, and MCP control plane" \
+      org.opencontainers.image.source="https://github.com/getmonarr/monarr" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0" \
+      org.opencontainers.image.version="${MONARR_VERSION}" \
+      org.opencontainers.image.revision="${MONARR_GIT_SHA}" \
+      monarr.binary.sha256="${MONARR_BINARY_SHA256}"
 COPY --from=builder --chmod=0755 /out/monarr /usr/local/bin/monarr
+COPY --from=builder --chmod=0444 /out/monarr.sha256 /usr/local/share/monarr.sha256

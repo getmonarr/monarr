@@ -30,10 +30,12 @@ pub use share_limits::{
     is_unsafe_client_share_limit_action, match_share_limit_rule, CleanupDisposition,
     ShareLimitEvaluation, TransferSafetyContext,
 };
+#[cfg(test)]
+pub use store::nas_tv_nohl_cleanup_preset;
 pub use store::{
-    builtin_tracker_presets, nas_tv_nohl_cleanup_preset, AutomationAction, AutomationMatcher,
-    AutomationRuleRecord, CleanuperrAuditRecord, GuardianRuleSet, GuardianStore,
-    OrphanRecycleRecord, ProtectedInodeContext, ShareLimitRuleRecord, TrackerRuleRecord,
+    builtin_tracker_presets, AutomationAction, AutomationMatcher, AutomationRuleRecord,
+    CleanuperrAuditRecord, GuardianRuleSet, GuardianStore, OrphanRecycleRecord,
+    ProtectedInodeContext, ShareLimitRuleRecord, TrackerRuleRecord,
 };
 pub use tagging::{
     is_transfer_linked, plan_transfer_tags_and_category, remove_transfer_with_verified_cleanup,

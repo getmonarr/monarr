@@ -153,18 +153,7 @@ async fn api_send_req(
             .ok()
             .flatten()
             .is_some();
-        let msg = parsed
-            .get("error")
-            .or_else(|| parsed.get("message"))
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| {
-                if text.trim().is_empty() {
-                    crate::api::fmt_wrap("Request failed (", &(status), ")")
-                } else {
-                    text.chars().take(240).collect()
-                }
-            });
+        let msg = extract_api_error_message(status, &parsed, &text);
         let lower = msg.to_ascii_lowercase();
         let is_module_disabled = status == 503
             && (mod_unavail_hdr
@@ -182,6 +171,99 @@ async fn api_send_req(
     }
 
     Ok(parsed)
+}
+
+fn looks_like_html(s: &str) -> bool {
+    let t = s.trim_start();
+    if t.len() < 5 || !t.starts_with('<') {
+        return false;
+    }
+    let head: String = t.chars().take(64).collect::<String>().to_ascii_lowercase();
+    head.starts_with("<!doctype")
+        || head.starts_with("<html")
+        || head.starts_with("<head")
+        || head.starts_with("<body")
+        || head.contains("<html")
+}
+
+fn clean_err_str(v: &Value) -> Option<&str> {
+    v.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+pub(crate) fn extract_api_error_message(status: u16, parsed: &Value, raw_text: &str) -> String {
+    let structured = parsed
+        .get("error")
+        .and_then(|e| {
+            clean_err_str(e).or_else(|| {
+                e.get("message")
+                    .or_else(|| e.get("detail"))
+                    .or_else(|| e.get("reason"))
+                    .and_then(clean_err_str)
+            })
+        })
+        .or_else(|| parsed.get("message").and_then(clean_err_str))
+        .or_else(|| parsed.get("detail").and_then(clean_err_str))
+        .or_else(|| parsed.get("reason").and_then(clean_err_str))
+        .or_else(|| {
+            parsed
+                .get("errors")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|first| {
+                    clean_err_str(first).or_else(|| {
+                        first
+                            .get("message")
+                            .or_else(|| first.get("detail"))
+                            .and_then(clean_err_str)
+                    })
+                })
+        });
+
+    if let Some(s) = structured {
+        if !looks_like_html(s) {
+            return s.chars().take(220).collect();
+        }
+    }
+
+    let trimmed = raw_text.trim();
+    if looks_like_html(trimmed) {
+        return match status {
+            502..=504 => crate::api::fmt_wrap(
+                "Backend or reverse proxy unavailable (HTTP ",
+                &(status),
+                "). Check that Monarr is running and retry.",
+            ),
+            401 | 403 => crate::api::fmt_wrap(
+                "Authentication rejected by gateway (HTTP ",
+                &(status),
+                "). Sign in again or check proxy auth.",
+            ),
+            413 => "Upload rejected by reverse proxy (HTTP 413 payload too large).".to_string(),
+            _ => crate::api::fmt_wrap(
+                "Unexpected HTML error response (HTTP ",
+                &(status),
+                "). Check reverse proxy routing and retry.",
+            ),
+        };
+    }
+
+    if trimmed.is_empty() || trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return match status {
+            502..=504 => crate::api::fmt_wrap(
+                "Service temporarily unavailable (HTTP ",
+                &(status),
+                "). Retry shortly.",
+            ),
+            401 => "Authentication required (HTTP 401). Unlock or sign in again.".to_string(),
+            403 => "Permission denied (HTTP 403).".to_string(),
+            404 => "Requested endpoint or resource was not found (HTTP 404).".to_string(),
+            429 => "Rate limit reached (HTTP 429). Wait a moment and retry.".to_string(),
+            _ => crate::api::fmt_wrap("Request failed (HTTP ", &(status), ")"),
+        };
+    }
+
+    let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(200).collect()
 }
 
 #[inline]
@@ -2955,5 +3037,40 @@ mod api_ws_tests {
         assert!(!is_state_changing_method("get"));
         assert!(!is_state_changing_method("HEAD"));
         assert!(!is_state_changing_method("OPTIONS"));
+    }
+
+    #[test]
+    fn extract_api_error_message_avoids_raw_json_and_html_dumps() {
+        use super::extract_api_error_message;
+        use crate::json_lite::json;
+
+        assert_eq!(
+            extract_api_error_message(
+                400,
+                &json!({ "error": { "code": "invalid_input", "message": "Root folder lies outside media_roots" } }),
+                r#"{"error":{"code":"invalid_input","message":"Root folder lies outside media_roots"}}"#,
+            ),
+            "Root folder lies outside media_roots"
+        );
+        assert_eq!(
+            extract_api_error_message(
+                422,
+                &json!({ "detail": "Missing API key" }),
+                r#"{"detail":"Missing API key"}"#,
+            ),
+            "Missing API key"
+        );
+        let nginx_502 = "<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1></body></html>";
+        let html_msg = extract_api_error_message(502, &json!({ "raw": nginx_502 }), nginx_502);
+        assert!(html_msg.contains("Backend or reverse proxy unavailable (HTTP 502)"));
+        assert!(!html_msg.contains("<html"));
+
+        let opaque_json = r#"{"code":500,"trace_id":"abc-123"}"#;
+        let json_msg = extract_api_error_message(
+            500,
+            &json!({ "code": 500, "trace_id": "abc-123" }),
+            opaque_json,
+        );
+        assert_eq!(json_msg, "Request failed (HTTP 500)");
     }
 }

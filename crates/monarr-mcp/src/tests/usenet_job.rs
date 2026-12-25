@@ -123,9 +123,11 @@ async fn call(mcp: &McpServer, name: &str, args: Value) -> Value {
 
 #[tokio::test]
 async fn mcp_usenet_edit_binds_confirmation_and_rechecks_lock_before_dispatch() {
-    let ctrl = Arc::new(DummyControl::new(MonarrConfig::default()).with_live_mcp());
+    let mut cfg = MonarrConfig::default();
+    cfg.mcp.read_only = false;
+    let ctrl = Arc::new(DummyControl::new(cfg.clone()).with_live_mcp());
     let db = Database::open_in_memory().unwrap();
-    let mcp = McpServer::with_config_and_db(ctrl.clone(), McpConfig::default(), db.clone());
+    let mcp = McpServer::with_config_and_db(ctrl.clone(), cfg.mcp, db.clone());
     let inspected = call(&mcp, READ, target()).await;
     let view = &inspected["structuredContent"];
     assert_eq!(view["instance_id"], "usenet");
@@ -179,6 +181,7 @@ async fn mcp_usenet_rejects_stale_ambiguous_and_unsupported_edits_without_leakin
     let mcp = McpServer::with_config_and_db(
         ctrl.clone(),
         McpConfig {
+            read_only: false,
             require_explicit_confirm_for_destructive: false,
             fence_untrusted_data: false,
             ..Default::default()
@@ -236,7 +239,9 @@ async fn mcp_usenet_rejects_stale_ambiguous_and_unsupported_edits_without_leakin
 
 #[tokio::test]
 async fn mcp_usenet_honors_http_context_capability_and_live_read_only() {
-    let ctrl = Arc::new(DummyControl::new(MonarrConfig::default()).with_live_mcp());
+    let mut cfg = MonarrConfig::default();
+    cfg.mcp.read_only = false;
+    let ctrl = Arc::new(DummyControl::new(cfg).with_live_mcp());
     let mcp = McpServer::new(ctrl.clone());
     let raw = serde_json::to_vec(&message(EDIT, edit())).unwrap();
     assert!(mcp.authorize_http_token("invalid").await.unwrap().is_none());
@@ -316,7 +321,9 @@ async fn confirm_edit(mcp: &McpServer, mut args: Value) -> Value {
 
 #[tokio::test]
 async fn mcp_usenet_schedule_and_pause_resume_preserve_state_and_gates() {
-    let ctrl = Arc::new(DummyControl::new(MonarrConfig::default()).with_live_mcp());
+    let mut cfg = MonarrConfig::default();
+    cfg.mcp.read_only = false;
+    let ctrl = Arc::new(DummyControl::new(cfg).with_live_mcp());
     let mcp = McpServer::new(ctrl.clone());
 
     let initial = call(&mcp, READ, target()).await;

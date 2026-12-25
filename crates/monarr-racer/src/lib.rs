@@ -1483,6 +1483,7 @@ impl RacerEngine {
                                 if eng.can_dispatch_live() {
                                     slot.send(job);
                                 } else {
+                                    drop(slot);
                                     eng.rollback_admission_budget(
                                         recorded_rate_filter,
                                         recorded_dedup_keys,

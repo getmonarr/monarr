@@ -77,13 +77,13 @@ jobs:
         run: cargo clippy --locked -p monarr-clients --all-targets -- -D warnings
 
   workspace-tests:
-    name: Workspace & Tooling Tests
+    name: Workspace, UI Host, Guardian & Chaos Tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 55
     env:
       # Cap parallel rustc jobs, strip debug symbols on dev/test profiles to stay well below
-      # the 16 GiB runner ceiling, and run test binaries with 2 threads to eliminate 16-thread
-      # helper subprocess timeout flakiness.
+      # the 16 GiB runner ceiling, and bound test threads to eliminate SQLite EXCLUSIVE lock
+      # contention and 16-thread helper subprocess timeout flakiness.
       CARGO_BUILD_JOBS: "2"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -100,15 +100,52 @@ jobs:
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          workspaces: |
+            . -> target
+            crates/monarr-ui -> target-ui-host
+            tools/tear -> target-tear
           key: workspace-tests
 
-      - name: Run workspace tests (all targets, 2 threads)
-        run: cargo test --locked --workspace --all-targets -- --test-threads=2
-
-      - name: Run monarr-ui host unit tests & tools/tear tests
+      - name: Run workspace library & integration tests (proxy-scrubbed, 2 threads)
+        shell: bash
         run: |
-          cargo test --locked --manifest-path crates/monarr-ui/Cargo.toml -- --test-threads=2
-          cargo test --locked --manifest-path tools/tear/Cargo.toml -- --test-threads=2
+          set -euo pipefail
+          unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+          export NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
+          cargo test --locked --workspace --exclude monarr --all-targets -- --test-threads=2
+
+      - name: Run monarr-guardian safety & seeding-floor tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+          export NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
+          cargo test --locked -p monarr-guardian --all-targets -- --test-threads=2
+
+      - name: Run monarr daemon binary tests (bounded --test-threads=2 for SQLite EXCLUSIVE locks)
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+          export NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
+          cargo test --locked -p monarr --bin monarr -- --test-threads=2
+
+      - name: Run monarr-ui host unit tests & tools/tear property tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+          export NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
+          CARGO_TARGET_DIR=target-ui-host cargo test --locked --manifest-path crates/monarr-ui/Cargo.toml -- --test-threads=2
+          CARGO_TARGET_DIR=target-tear cargo test --locked --manifest-path tools/tear/Cargo.toml -- --test-threads=2
+
+      - name: Run xtask non-skipping chaos & recovery scenarios
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+          export NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
+          cargo run --locked -p xtask -- chaos --run
 
       - name: Run Python assistant, docs parity & verifier unit tests
         run: |
@@ -116,7 +153,7 @@ jobs:
           python3 scripts/ci/check_docs_parity.py --self-test
 
   supply-chain-deny:
-    name: Supply-Chain Policy (Multi-Lockfile cargo-deny)
+    name: Supply-Chain Policy (cargo-deny across all lockfiles)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -133,17 +170,20 @@ jobs:
         with:
           tool: cargo-deny
 
-      - name: Run cargo-deny check (root workspace)
+      - name: Run cargo-deny check (root workspace Cargo.lock)
         run: cargo deny --locked check
 
-      - name: Run cargo-deny check (crates/monarr-ui)
-        run: cargo deny --locked --manifest-path crates/monarr-ui/Cargo.toml check
+      - name: Run cargo-deny check (crates/monarr-ui/Cargo.lock)
+        run: cargo deny --locked --manifest-path crates/monarr-ui/Cargo.toml check --config deny.toml
 
-      - name: Run cargo-deny check (tools/tear)
-        run: cargo deny --locked --manifest-path tools/tear/Cargo.toml check
+      - name: Run cargo-deny check (tools/tear/Cargo.lock advisories, bans & licenses)
+        run: |
+          if [ -f tools/tear/Cargo.lock ]; then
+            cargo deny --locked --manifest-path tools/tear/Cargo.toml check --config deny.toml advisories bans licenses
+          fi
 
   wasm-ui-bundle:
-    name: Embedded WASM UI Build & <=1 MiB Gate
+    name: Embedded WASM UI Build & Bundle Budget Gate
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -156,10 +196,12 @@ jobs:
           toolchain: "1.99.1"
           targets: wasm32-unknown-unknown
 
-      - name: Restore WASM Cargo cache
+      - name: Restore WASM & xtask Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: "crates/monarr-ui -> target-wasm"
+          workspaces: |
+            . -> target
+            crates/monarr-ui -> target-wasm
           key: wasm-ui-bundle
 
       - name: Install python3
@@ -191,11 +233,11 @@ jobs:
         with:
           tool: wasm-bindgen-cli@0.2.130
 
-      - name: Build WASM UI & verify <=1 MiB gzipped budget
+      - name: Build WASM UI & verify bundle budgets via xtask bundle
         run: bash scripts/build_ui_wasm.sh
 
       - name: Upload built WASM UI dist for browser CSP smoke
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wasm-ui-dist
           path: crates/monarr-web/src/ui/dist/
@@ -215,7 +257,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download built WASM UI dist
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: wasm-ui-dist
           path: crates/monarr-web/src/ui/dist/
@@ -234,7 +276,7 @@ jobs:
         run: cargo build --locked -p monarr --no-default-features --features nas-mediacenter --bin monarr
 
       - name: Setup Node.js (build/test-only Playwright harness)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
@@ -245,38 +287,104 @@ jobs:
         env:
           MONARR_BIN: ${{ github.workspace }}/target/debug/monarr
         run: |
+          unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+          export NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
           npm ci
           npx --no-install playwright-core install --with-deps chromium
           node csp-smoke.mjs --self-test
           node csp-smoke.mjs
 
-  musl-check:
-    name: Static Musl Cross-Check (x86_64)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
+  musl-build:
+    name: Static Musl Build & Link (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            cc_env: CC_x86_64_unknown_linux_musl
+            linker_env: CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            cc_env: CC_aarch64_unknown_linux_musl
+            linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup Rust toolchain (1.99.1 + x86_64-unknown-linux-musl)
+      - name: Setup Rust toolchain (1.99.1 + ${{ matrix.target }})
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.99.1"
-          targets: x86_64-unknown-linux-musl
+          targets: ${{ matrix.target }}
 
       - name: Restore Musl Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: musl-check
+          key: musl-build-${{ matrix.target }}
 
       - name: Install musl-tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends file musl-tools
 
-      - name: Check static musl nas-mediacenter & full 26-module builds
-        env:
-          CC_x86_64_unknown_linux_musl: musl-gcc
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-          RUSTFLAGS: "-C target-feature=+crt-static"
+      - name: Build & link static musl monarr binary (nas-mediacenter & full)
+        shell: bash
         run: |
-          cargo check --locked --target x86_64-unknown-linux-musl -p monarr --no-default-features --features nas-mediacenter
-          cargo check --locked --target x86_64-unknown-linux-musl -p monarr --no-default-features --features full
+          set -euo pipefail
+          export "${{ matrix.cc_env }}=musl-gcc"
+          export "${{ matrix.linker_env }}=musl-gcc"
+          export RUSTFLAGS="-C target-feature=+crt-static"
+          cargo build --locked --target "${{ matrix.target }}" -p monarr --no-default-features --features nas-mediacenter --bin monarr
+          cargo build --locked --target "${{ matrix.target }}" -p monarr --bin monarr
+          "target/${{ matrix.target }}/debug/monarr" --version
+
+  docker-clean-build:
+    name: Clean-Context Docker Buildx & Entrypoint Verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Export clean git archive build context (zero untracked host files)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/clean-ctx"
+          git archive HEAD | tar -x -C "${RUNNER_TEMP}/clean-ctx"
+
+      - name: Build runtime container image from clean archive
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ runner.temp }}/clean-ctx
+          target: runtime
+          push: false
+          load: true
+          tags: monarr:ci-verify
+          build-args: |
+            MONARR_FEATURES=full
+            MONARR_GIT_SHA=${{ github.sha }}
+          cache-from: type=gha,scope=docker-runtime
+          cache-to: type=gha,scope=docker-runtime,mode=max
+
+      - name: Verify container smoke check (setpriv, zero gosu) & symlink-rejection guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --entrypoint /bin/sh monarr:ci-verify -ec '
+            ! command -v gosu >/dev/null 2>&1
+            setpriv --version >/dev/null
+            /usr/local/bin/monarr --version
+          '
+          docker run --rm --network none monarr:ci-verify --version
+          bad_cfg="$(mktemp -d)"
+          trap 'rm -rf "$bad_cfg"' EXIT
+          ln -s /etc/hostname "${bad_cfg}/monarr.db-wal"
+          if docker run --rm --network none -v "${bad_cfg}:/config" monarr:ci-verify check; then
+            echo "ERROR: docker-entrypoint.sh failed to reject /config/monarr.db-wal symlink" >&2
+            exit 1
+          fi

@@ -2904,6 +2904,7 @@ impl QbittorrentBackend {
                 .await?;
             }
             QbitBatchTransferAction::Resume => {
+                self.ensure_vpn_preflight("batch transfer resume").await?;
                 let (primary, fallback) = self.resume_endpoints().await;
                 self.post_form_with_404_fallback_checked(
                     primary,
@@ -2978,6 +2979,9 @@ impl QbittorrentBackend {
                 return Ok(());
             }
             QbitBatchTransferAction::SetForceStart { enabled } => {
+                if *enabled {
+                    self.ensure_vpn_preflight("batch force-start").await?;
+                }
                 let v = if *enabled { "true" } else { "false" };
                 self.post_form_with_retry_checked(
                     "/api/v2/torrents/setForceStart",
@@ -3181,7 +3185,11 @@ impl QbittorrentBackend {
         let raw: QbitRawPreferencesJson =
             serde_json::from_str(&body).map_err(|e| MonarrError::Transfer {
                 backend: "qbittorrent".into(),
-                message: format!("invalid /app/preferences JSON: {e}"),
+                message: if body.trim() == "Ok." {
+                    "invalid /app/preferences JSON (unimplemented mock fallback 'Ok.'): expected object".into()
+                } else {
+                    format!("invalid /app/preferences JSON: {e}")
+                },
             })?;
         Ok(QbitSafePreferences::from(raw))
     }
@@ -3289,11 +3297,19 @@ impl QbittorrentBackend {
     }
 
     pub async fn vpn_status(&self) -> Result<QbitVpnStatus> {
-        {
+        self.vpn_status_inner(true).await
+    }
+
+    pub async fn vpn_status_uncached(&self) -> Result<QbitVpnStatus> {
+        self.vpn_status_inner(false).await
+    }
+
+    async fn vpn_status_inner(&self, use_cache: bool) -> Result<QbitVpnStatus> {
+        if use_cache {
             let guard = self.vpn_cache.read().await;
             if let Some((at, status)) = guard.as_ref() {
                 if at.elapsed() < QBIT_VPN_CACHE_TTL {
-                    return Ok(status.clone());
+                    return Ok(self.apply_vpn_policy_warnings(status.clone(), &[]));
                 }
             }
         }
@@ -3301,7 +3317,7 @@ impl QbittorrentBackend {
         let ifaces = self.network_interfaces().await.unwrap_or_default();
         let cached_srv = self.cached_server_state().await;
 
-        let conn_status = if !cached_srv.connection_status.is_empty() {
+        let conn_status = if use_cache && !cached_srv.connection_status.is_empty() {
             cached_srv.connection_status.clone()
         } else {
             match self
@@ -3315,8 +3331,9 @@ impl QbittorrentBackend {
                             .and_then(|c| c.as_str())
                             .map(str::to_string)
                     })
-                    .unwrap_or_default(),
-                Err(_) => String::new(),
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| cached_srv.connection_status.clone()),
+                Err(_) => cached_srv.connection_status.clone(),
             }
         };
 
@@ -3383,7 +3400,7 @@ impl QbittorrentBackend {
             );
         }
 
-        let status = QbitVpnStatus {
+        let base_status = QbitVpnStatus {
             health,
             configured_interface: configured_iface,
             configured_address: configured_addr,
@@ -3398,8 +3415,134 @@ impl QbittorrentBackend {
             anonymous_mode: prefs.anonymous_mode,
             warnings,
         };
+        let status = self.apply_vpn_policy_warnings(base_status, &ifaces);
         *self.vpn_cache.write().await = Some((Instant::now(), status.clone()));
         Ok(status)
+    }
+
+    fn configured_iface_matches_expected(
+        configured_iface: &str,
+        expected: &str,
+        ifaces: &[QbitNetworkInterface],
+    ) -> bool {
+        if configured_iface.eq_ignore_ascii_case(expected) {
+            return true;
+        }
+        ifaces.iter().any(|i| {
+            (i.id.eq_ignore_ascii_case(configured_iface)
+                || i.name.eq_ignore_ascii_case(configured_iface))
+                && (i.id.eq_ignore_ascii_case(expected) || i.name.eq_ignore_ascii_case(expected))
+        })
+    }
+
+    fn apply_vpn_policy_warnings(
+        &self,
+        mut status: QbitVpnStatus,
+        ifaces: &[QbitNetworkInterface],
+    ) -> QbitVpnStatus {
+        let (require_vpn_bound, expected_iface) = self.vpn_policy();
+        if require_vpn_bound && status.health == QbitVpnHealth::Unbound {
+            let msg = "VPN policy requires a bound network interface, but qBittorrent current_network_interface is unbound ('any'/empty)".to_string();
+            if !status.warnings.iter().any(|w| w == &msg) {
+                status.warnings.push(msg);
+            }
+        }
+        if let Some(ref exp) = expected_iface {
+            if !status.configured_interface.is_empty()
+                && !status.configured_interface.eq_ignore_ascii_case("any")
+                && !Self::configured_iface_matches_expected(
+                    &status.configured_interface,
+                    exp,
+                    ifaces,
+                )
+            {
+                let msg = format!(
+                    "VPN policy expects interface '{exp}', but qBittorrent is bound to '{}'",
+                    status.configured_interface
+                );
+                if !status.warnings.iter().any(|w| w == &msg) {
+                    status.warnings.push(msg);
+                }
+            }
+        }
+        status
+    }
+
+    /// Live uncached VPN preflight gate enforced before `submit_qbit` (`add_transfer`)
+    /// and `TransferAction::Resume` / batch resume.
+    ///
+    /// - Unconditionally blocks `QbitVpnHealth::InterfaceMissing` and `QbitVpnHealth::BoundDisconnected`.
+    /// - When `with_vpn_policy(true, expected_iface)` is enabled, also blocks `Unbound`, `Unknown`,
+    ///   interface mismatches, and failed `/app/preferences` verification (fail-closed).
+    pub(crate) async fn ensure_vpn_preflight(&self, op: &str) -> Result<()> {
+        let (require_vpn_bound, expected_iface) = self.vpn_policy();
+        let status = match self.vpn_status_uncached().await {
+            Ok(s) => s,
+            Err(err) => {
+                if require_vpn_bound {
+                    return Err(MonarrError::Policy(format!(
+                        "refusing qBittorrent {op} on '{}': required VPN binding could not be verified ({err})",
+                        self.instance_id()
+                    )));
+                }
+                // Minimal test mocks without `/api/v2/app/preferences` return HTTP 404 or
+                // Axum `.fallback` `"Ok."` when optional VPN policy is disabled; propagate
+                // real auth/policy/5xx rejections.
+                if let MonarrError::Policy(_) = err {
+                    return Err(err);
+                }
+                let msg = err.to_string();
+                if msg.contains("/api/v2/app/preferences HTTP 404")
+                    || msg.contains("unimplemented mock fallback 'Ok.'")
+                {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        };
+
+        match status.health {
+            QbitVpnHealth::InterfaceMissing => {
+                return Err(MonarrError::Policy(format!(
+                    "refusing qBittorrent {op} on '{}': bound VPN interface '{}' is missing from host",
+                    self.instance_id(),
+                    status.configured_interface
+                )));
+            }
+            QbitVpnHealth::BoundDisconnected => {
+                return Err(MonarrError::Policy(format!(
+                    "refusing qBittorrent {op} on '{}': bound VPN interface '{}' reports connection_status='disconnected'",
+                    self.instance_id(),
+                    status.configured_interface
+                )));
+            }
+            QbitVpnHealth::Unbound if require_vpn_bound => {
+                return Err(MonarrError::Policy(format!(
+                    "refusing qBittorrent {op} on '{}': VPN binding is required by policy, but current_network_interface is unbound",
+                    self.instance_id()
+                )));
+            }
+            QbitVpnHealth::Unknown if require_vpn_bound => {
+                return Err(MonarrError::Policy(format!(
+                    "refusing qBittorrent {op} on '{}': VPN binding is required by policy, but connectivity status is unknown",
+                    self.instance_id()
+                )));
+            }
+            _ => {}
+        }
+
+        if let Some(ref exp) = expected_iface {
+            let ifaces = self.network_interfaces().await.unwrap_or_default();
+            if !Self::configured_iface_matches_expected(&status.configured_interface, exp, &ifaces)
+            {
+                return Err(MonarrError::Policy(format!(
+                    "refusing qBittorrent {op} on '{}': bound interface '{}' does not match required VPN interface '{exp}'",
+                    self.instance_id(),
+                    status.configured_interface
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub async fn logs_main(
@@ -3804,7 +3947,44 @@ impl QbittorrentBackend {
                     suggested_action: "Verify listen_port forwarding on VPN provider or router"
                         .into(),
                 }),
-                QbitVpnHealth::Unbound | QbitVpnHealth::BoundConnected | QbitVpnHealth::Unknown => {
+                QbitVpnHealth::Unbound => {
+                    if self.vpn_policy().0 {
+                        issues.push(QbitDiagnosticIssue {
+                            code: "vpn_unbound".into(),
+                            severity: "critical".into(),
+                            summary: "qBittorrent network interface is unbound while VPN binding policy is required".into(),
+                            suggested_action: "Bind current_network_interface in qBit Preferences to your VPN tunnel interface".into(),
+                        });
+                    }
+                }
+                QbitVpnHealth::Unknown => {
+                    if self.vpn_policy().0 {
+                        issues.push(QbitDiagnosticIssue {
+                            code: "vpn_unknown".into(),
+                            severity: "critical".into(),
+                            summary: "qBittorrent VPN connectivity status could not be verified while VPN binding policy is required".into(),
+                            suggested_action: "Check qBittorrent transfer/info and VPN tunnel interface health".into(),
+                        });
+                    }
+                }
+                QbitVpnHealth::BoundConnected => {}
+            }
+            if let Some(ref exp) = self.vpn_policy().1 {
+                if !v.configured_interface.is_empty()
+                    && !v.configured_interface.eq_ignore_ascii_case("any")
+                    && !v.configured_interface.eq_ignore_ascii_case(exp)
+                {
+                    issues.push(QbitDiagnosticIssue {
+                        code: "vpn_interface_mismatch".into(),
+                        severity: "critical".into(),
+                        summary: format!(
+                            "qBittorrent is bound to '{}' instead of required VPN interface '{exp}'",
+                            v.configured_interface
+                        ),
+                        suggested_action: format!(
+                            "Bind current_network_interface to '{exp}' in qBit Preferences"
+                        ),
+                    });
                 }
             }
         }

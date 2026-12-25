@@ -2296,6 +2296,74 @@ mod tests {
             "stdin write must be bounded by timeout"
         );
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "monarr_horizon_curator_test_{}_{nonce}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let gpid_file = dir.join("curator_grandchild.pid");
+            let env_script = dir.join("curator_env.sh");
+            assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
+            std::fs::write(
+                &env_script,
+                "#!/bin/sh\ncat >/dev/null\nprintf '%s' \"${CARGO_PKG_NAME:-}\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&env_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let env_backend = CliCuratorBackend {
+                label: "llm:env".into(),
+                program: env_script.to_string_lossy().into_owned(),
+                args: vec![],
+                timeout: std::time::Duration::from_secs(3),
+            };
+            let env_out = env_backend.adjudicate_raw_for_test("ping").await.unwrap();
+            assert_eq!(
+                env_out, "",
+                "CliCuratorBackend must scrub parent environment via env_clear()"
+            );
+
+            let tree_script = dir.join("curator_tree.sh");
+            std::fs::write(
+                &tree_script,
+                format!(
+                    "#!/bin/sh\nsleep 300 &\necho $! > '{}'\nsleep 300\n",
+                    gpid_file.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&tree_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let tree_backend = CliCuratorBackend {
+                label: "llm:tree".into(),
+                program: tree_script.to_string_lossy().into_owned(),
+                args: vec![],
+                timeout: std::time::Duration::from_millis(250),
+            };
+            assert!(tree_backend.adjudicate_raw_for_test("ping").await.is_err());
+            let gpid = std::fs::read_to_string(&gpid_file)
+                .unwrap()
+                .trim()
+                .to_string();
+            assert!(!gpid.is_empty());
+            let alive = tokio::process::Command::new("/bin/kill")
+                .args(["-0", &gpid])
+                .status()
+                .await
+                .map(|s| s.success())
+                .unwrap_or(false);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                !alive,
+                "timed-out curator CLI must kill process group including grandchild {gpid}"
+            );
+        }
+
         // Allowlist rejects arbitrary shells, traversal, metacharacters, and injected codex models.
         for bad_prog in [
             "sh",

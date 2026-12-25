@@ -612,14 +612,30 @@ impl SeedHolds {
             }
             native.insert(qb.instance_id().to_owned(), listing);
         }
+        for tr in clients.transmission_backends().await {
+            if !rows.iter().any(|t| t.instance_id == tr.instance_id()) {
+                continue;
+            }
+            let mut listing = HashMap::new();
+            for detail in tr.seed_listing(false).await? {
+                listing.insert(detail.info.info_hash.to_ascii_lowercase(), detail);
+            }
+            native.insert(tr.instance_id().to_owned(), listing);
+        }
         for t in rows {
             let hash = t.info_hash.to_ascii_lowercase();
             let detail = if let Some(listing) = native.get_mut(&t.instance_id) {
                 listing.remove(&hash)
-            } else if let Some(owner) = clients
-                .backend_for_instance(&t.instance_id)
-                .await
-                .filter(|b| b.kind() == TransferBackendKind::Qbittorrent)
+            } else if let Some(owner) =
+                clients
+                    .backend_for_instance(&t.instance_id)
+                    .await
+                    .filter(|b| {
+                        matches!(
+                            b.kind(),
+                            TransferBackendKind::Qbittorrent | TransferBackendKind::Transmission
+                        )
+                    })
             {
                 // Independently registered adapters may only support single inspection.
                 owner.inspect_transfer(&hash).await.ok()

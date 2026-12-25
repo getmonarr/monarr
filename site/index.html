@@ -405,9 +405,9 @@
           <div class="preview-split">
             <div class="preview-copy">
               <span class="badge badge-accent">qBittorrent 4.x &amp; 5.x · Delta Sync</span>
-              <h3>Deep Fleet Sync, VPN Kill-Switch &amp; Whitelist Safety</h3>
+              <h3>Deep Fleet Sync, VPN Interface Watchdog &amp; Whitelist Safety</h3>
               <p>
-                Monarr maintains one incremental <code>sync/maindata</code> (<code>rid</code>) store per qBittorrent instance—negotiating 4.x vs 5.x endpoints automatically, monitoring VPN interface bindings, and enforcing BTN external client version whitelists fail-closed.
+                Monarr maintains one incremental <code>sync/maindata</code> (<code>rid</code>) store per qBittorrent instance—negotiating 4.x vs 5.x endpoints automatically, guarding VPN interface bindings at submission time, and enforcing BTN external client version whitelists fail-closed.
               </p>
               <ul class="preview-facts">
                 <li><span class="fact-marker">+</span><span>Automatic 4.x/5.x WebAPI negotiation (<code>stop</code>/<code>start</code> vs <code>pause</code>/<code>resume</code>, zero 404s)</span></li>
@@ -493,7 +493,7 @@
               <span class="badge badge-ok">Memory Safe</span>
             </div>
             <h3 class="pillar-title">#![forbid(unsafe_code)]</h3>
-            <p class="pillar-body">Enforced at the workspace lint level across all 27 Rust crates. Compiles to static Linux musl targets with <code>mimalloc</code> and zero Node.js runtime dependencies.</p>
+            <p class="pillar-body">Enforced at the workspace lint level across all 29 Rust crates. Compiles to static Linux musl targets with <code>mimalloc</code> and zero Node.js runtime dependencies.</p>
             <div class="pillar-proof">Cargo.toml: [workspace.lints.rust] unsafe_code = "forbid"</div>
           </article>
 
@@ -541,8 +541,8 @@
               <span class="badge badge-accent">Zero Node.js</span>
             </div>
             <h3 class="pillar-title">Leptos CSR WASM &lt;= 1 MiB gz</h3>
-            <p class="pillar-body">The embedded Web UI startup bundle is gated below <code>1,048,576 B</code> gzipped by <code>xtask bundle</code> (with separate split caps for lazy <code>globe.js</code> + geometry WASM and admin views), using strict <code>textContent</code> rendering and zero inline styles or scripts.</p>
-            <div class="pillar-proof">Gate: startup WASM + JS + CSS &lt;= 1 MiB gz · lazy globe &lt;= 64 KiB gz</div>
+            <p class="pillar-body"><code>xtask bundle</code> gates the primary startup shell below <code>1,048,576 B</code> gz, the lazy WebGL2 Swarm Globe below <code>65,536 B</code> gz, and split admin WASM below <code>524,288 B</code> gz—with strict <code>style-src 'self'</code> CSP and zero inline scripts.</p>
+            <div class="pillar-proof">Gate: startup &lt;= 1 MiB gz · lazy Globe &lt;= 64 KiB gz · split admin &lt;= 512 KiB gz</div>
           </article>
 
           <article class="pillar-card">
@@ -630,8 +630,8 @@
             </p>
             <ul>
               <li><code>stop_grace_period: 25s</code> exceeds Monarr's 15s shutdown timeout for clean WAL truncation.</li>
-              <li>Auto-generates <code>vault.key</code> (<code>0600</code>) inside <code>/config</code> on first boot.</li>
-              <li>Healthcheck polls <code>http://127.0.0.1:8787/api/v1/health</code>.</li>
+              <li>Auto-generates <code>vault.key</code> and <code>bootstrap.token</code> (<code>0600</code>) inside <code>/config</code> on first boot.</li>
+              <li>Healthcheck probes <code>http://127.0.0.1:8787/readyz</code>.</li>
             </ul>
           </div>
           <div class="code-block">
@@ -679,12 +679,12 @@ cargo run -p monarr -- serve --bind 127.0.0.1:8787</code></pre>
         <div id="deploy-panel-release" class="deploy-panel-card" role="tabpanel" aria-labelledby="deploy-tab-release" data-deploy-panel="release" hidden>
           <div class="deploy-notes">
             <span class="badge badge-ok">Sigstore Cosign + SLSA</span>
-            <h3>Verify Signed Release Archives</h3>
+            <h3>Verify Signed Releases &amp; GHCR Images</h3>
             <p>
-              Every tagged release publishes static musl/macOS archives, SHA-256 manifests, keyless Cosign signature bundles, CycloneDX SBOMs, and GitHub build provenance attestations.
+              Every tagged release publishes static musl/macOS archives, multi-arch <code>ghcr.io/getmonarr/monarr</code> images, SHA-256 manifests, keyless Cosign signature bundles, CycloneDX SBOMs, and GitHub SLSA provenance attestations.
             </p>
             <ul>
-              <li>Gracefully stop running daemons before upgrading so tracker <code>stopped</code> announces flush cleanly.</li>
+              <li>Drain active work with <code>monarr drain --wait</code> before upgrading so tracker <code>stopped</code> announces flush cleanly.</li>
               <li>Run <code>monarr check</code> before resuming live swarms.</li>
             </ul>
           </div>
@@ -704,6 +704,10 @@ cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json \
 
 gh attestation verify \
   monarr-v0.1.0-x86_64-unknown-linux-musl.tar.gz \
+  --owner getmonarr
+
+gh attestation verify \
+  oci://ghcr.io/getmonarr/monarr:v0.1.0 \
   --owner getmonarr</code></pre>
           </div>
         </div>

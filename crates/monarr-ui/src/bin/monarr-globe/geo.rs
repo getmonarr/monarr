@@ -7,18 +7,18 @@ const STARLINK_INCLINATION_RAD: f64 = 53.2_f64.to_radians();
 
 const HOME_PRESETS_TSV: &str = r#"New York, US	40.71	-74.01
 London, GB	51.51	-0.13
-Amsterdam, NL	52.37	4.90
+Amsterdam, NL	52.37	4.9
 Frankfurt, DE	50.11	8.68
 Tokyo, JP	35.68	139.77
 Singapore, SG	1.35	103.82
 Sydney, AU	-33.87	151.21"#;
 
-const GEO_CONTINENTS_TSV: &str = r#"NORTH AMERICA	46.0	-101.0
-SOUTH AMERICA	-15.0	-59.0
-EUROPE	51.0	15.0
-AFRICA	7.0	21.0
-ASIA	44.0	92.0
-OCEANIA	-25.0	136.0"#;
+const GEO_CONTINENTS_TSV: &str = r#"NORTH AMERICA	46	-101
+SOUTH AMERICA	-15	-59
+EUROPE	51	15
+AFRICA	7	21
+ASIA	44	92
+OCEANIA	-25	136"#;
 
 const GEO_COUNTRIES_TSV: &str = r#"Argentina	AR	-33.5	-64.17	1
 Australia	AU	-24.13	134.05	1
@@ -103,7 +103,7 @@ Madagascar	MG	-18.63	46.7	2
 Malaysia	MY	2.53	113.84	2
 Mali	ML	18.69	-2.04	2
 Mauritania	MR	19.59	-9.74	2
-Mongolia	MN	46.0	104.15	2
+Mongolia	MN	46	104.15	2
 Morocco	MA	31.65	-7.19	2
 Mozambique	MZ	-13.94	37.84	2
 Myanmar	MM	21.57	95.8	2
@@ -164,7 +164,7 @@ El Salvador	SV	13.69	-88.89	3
 Estonia	EE	58.72	25.87	3
 Falkland Is.	FK	-51.61	-58.74	3
 Fiji	FJ	-17.83	177.98	3
-Gambia	GM	13.64	-15.0	3
+Gambia	GM	13.64	-15	3
 Georgia	GE	41.87	43.74	3
 Guinea-Bissau	GW	12.16	-14.52	3
 Haiti	HT	19.26	-72.22	3
@@ -191,7 +191,7 @@ Slovenia	SI	46.06	14.92	3
 Somalia	SO	3.57	45.19	3
 Timor-Leste	TL	-8.8	125.85	3
 Togo	TG	8.81	1.06	3
-Trinidad and Tobago	TT	11.0	-60.92	3
+Trinidad and Tobago	TT	11	-60.92	3
 W. Sahara	EH	23.97	-12.63	3"#;
 
 const OFFLINE_CITIES_TSV: &str = r#"New York, NY, US	40.71	-74.01
@@ -202,7 +202,7 @@ Phoenix, AZ, US	33.45	-112.07
 Philadelphia, PA, US	39.95	-75.17
 San Antonio, TX, US	29.42	-98.49
 San Diego, CA, US	32.72	-117.16
-Dallas, TX, US	32.78	-96.80
+Dallas, TX, US	32.78	-96.8
 Austin, TX, US	30.27	-97.74
 San Jose, CA, US	37.34	-121.89
 San Francisco, CA, US	37.77	-122.42
@@ -222,27 +222,27 @@ Minneapolis, MN, US	44.98	-93.27
 Portland, OR, US	45.52	-122.68
 Las Vegas, NV, US	36.17	-115.14
 Salt Lake City, UT, US	40.76	-111.89
-Kansas City, MO, US	39.10	-94.58
-St. Louis, MO, US	38.63	-90.20
-Pittsburgh, PA, US	40.44	-80.00
-Columbus, OH, US	39.96	-83.00
-Cleveland, OH, US	41.50	-81.69
+Kansas City, MO, US	39.1	-94.58
+St. Louis, MO, US	38.63	-90.2
+Pittsburgh, PA, US	40.44	-80
+Columbus, OH, US	39.96	-83
+Cleveland, OH, US	41.5	-81.69
 Indianapolis, IN, US	39.77	-86.16
 New Orleans, LA, US	29.95	-90.07
 Honolulu, HI, US	21.31	-157.86
-Anchorage, AK, US	61.22	-149.90
+Anchorage, AK, US	61.22	-149.9
 Toronto, ON, CA	43.65	-79.38
-Montreal, QC, CA	45.50	-73.57
+Montreal, QC, CA	45.5	-73.57
 Vancouver, BC, CA	49.28	-123.12
 Calgary, AB, CA	51.04	-114.07
-Ottawa, ON, CA	45.42	-75.70
+Ottawa, ON, CA	45.42	-75.7
 Edmonton, AB, CA	53.55	-113.49
 Mexico City, MX	19.43	-99.13
 Guadalajara, MX	20.66	-103.35
 Monterrey, MX	25.69	-100.32
 Sao Paulo, BR	-23.55	-46.63
 Rio de Janeiro, BR	-22.91	-43.17
-Buenos Aires, AR	-34.60	-58.38
+Buenos Aires, AR	-34.6	-58.38
 Santiago, CL	-33.45	-70.67
 Bogotá, CO	4.71	-74.07
 Medellín, CO	6.24	-75.58
@@ -251,23 +251,23 @@ London, GB	51.51	-0.13
 Manchester, GB	53.48	-2.24
 Edinburgh, GB	55.95	-3.19
 Dublin, IE	53.35	-6.26
-Amsterdam, NL	52.37	4.90
+Amsterdam, NL	52.37	4.9
 Rotterdam, NL	51.92	4.48
 Brussels, BE	50.85	4.35
 Paris, FR	48.86	2.35
 Lyon, FR	45.76	4.84
-Marseille, FR	43.30	5.37
+Marseille, FR	43.3	5.37
 Frankfurt, DE	50.11	8.68
-Berlin, DE	52.52	13.40
+Berlin, DE	52.52	13.4
 Munich, DE	48.14	11.58
 Hamburg, DE	53.55	9.99
 Zurich, CH	47.37	8.54
-Geneva, CH	46.20	6.14
+Geneva, CH	46.2	6.14
 Vienna, AT	48.21	16.37
-Madrid, ES	40.42	-3.70
+Madrid, ES	40.42	-3.7
 Barcelona, ES	41.39	2.17
 Lisbon, PT	38.72	-9.14
-Rome, IT	41.90	12.50
+Rome, IT	41.9	12.5
 Milan, IT	45.46	9.19
 Stockholm, SE	59.33	18.07
 Oslo, NO	59.91	10.75
@@ -275,35 +275,35 @@ Copenhagen, DK	55.68	12.57
 Helsinki, FI	60.17	24.94
 Warsaw, PL	52.23	21.01
 Prague, CZ	50.08	14.44
-Bucharest, RO	44.43	26.10
+Bucharest, RO	44.43	26.1
 Athens, GR	37.98	23.73
 Istanbul, TR	41.01	28.98
 Kyiv, UA	50.45	30.52
 Moscow, RU	55.76	37.62
 Cairo, EG	30.04	31.24
-Johannesburg, ZA	-26.20	28.05
+Johannesburg, ZA	-26.2	28.05
 Cape Town, ZA	-33.92	18.42
 Lagos, NG	6.52	3.38
 Nairobi, KE	-1.29	36.82
-Dubai, AE	25.20	55.27
+Dubai, AE	25.2	55.27
 Tel Aviv, IL	32.09	34.78
 Riyadh, SA	24.71	46.68
 Mumbai, IN	19.08	72.88
 New Delhi, IN	28.61	77.21
 Bengaluru, IN	12.97	77.59
 Singapore, SG	1.35	103.82
-Bangkok, TH	13.76	100.50
+Bangkok, TH	13.76	100.5
 Jakarta, ID	-6.21	106.85
-Manila, PH	14.60	120.98
+Manila, PH	14.6	120.98
 Kuala Lumpur, MY	3.14	101.69
 Ho Chi Minh City, VN	10.82	106.63
 Hong Kong, HK	22.32	114.17
 Taipei, TW	25.03	121.57
 Shanghai, CN	31.23	121.47
-Beijing, CN	39.90	116.41
+Beijing, CN	39.9	116.41
 Seoul, KR	37.57	126.98
 Tokyo, JP	35.68	139.77
-Osaka, JP	34.69	135.50
+Osaka, JP	34.69	135.5
 Sydney, AU	-33.87	151.21
 Melbourne, AU	-37.81	144.96
 Brisbane, AU	-27.47	153.03

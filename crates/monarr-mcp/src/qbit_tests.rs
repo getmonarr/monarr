@@ -12,7 +12,7 @@ use std::sync::{
 fn advertised_qbit_patch_accepts_every_safe_key_together() {
     let schema = patch_schema();
     let mut sample = json!({});
-    for &key in QBIT_SAFE_PREF_ALLOWLIST {
+    for &key in QBIT_MCP_WRITABLE_PREF_ALLOWLIST {
         let field = &schema["properties"][key];
         sample[key] = match field["type"].as_str().unwrap() {
             _ if !field["const"].is_null() => field["const"].clone(),
@@ -24,13 +24,23 @@ fn advertised_qbit_patch_accepts_every_safe_key_together() {
             unexpected => panic!("unexpected schema type {unexpected}"),
         };
     }
-    let validated = validate_safe_qbit_preferences_json(&sample).unwrap();
+    let validated = validate_mcp_qbit_preferences_json(&sample).unwrap();
     assert_eq!(json!(validated), sample);
     assert_eq!(schema["additionalProperties"], false);
     assert_eq!(
         schema["properties"].as_object().unwrap().len(),
-        QBIT_SAFE_PREF_ALLOWLIST.len()
+        QBIT_MCP_WRITABLE_PREF_ALLOWLIST.len()
     );
+    for &forbidden in monarr_core::QBIT_MCP_FORBIDDEN_PREF_KEYS {
+        assert!(
+            schema["properties"].get(forbidden).is_none(),
+            "MCP patch_schema must omit forbidden key '{forbidden}'"
+        );
+        assert!(
+            validate_mcp_qbit_preferences_json(&json!({ forbidden: "" })).is_err(),
+            "MCP validator must reject forbidden key '{forbidden}'"
+        );
+    }
 }
 
 #[derive(Default)]
@@ -229,9 +239,13 @@ async fn qbit_instance_discovery_is_scoped_and_does_not_proxy_urls_or_secrets() 
     )
     .await;
     assert_eq!(prefs["available_keys"], json!(["dht", "banned_IPs"]));
+    assert!(
+        prefs["patch_schema"]["properties"].get("dht").is_none(),
+        "dht must be read-only in MCP patch_schema"
+    );
     assert_eq!(
-        prefs["patch_schema"]["properties"]["dht"]["type"],
-        "boolean"
+        prefs["patch_schema"]["properties"]["banned_IPs"]["type"],
+        "string"
     );
     assert_eq!(prefs["banned_ips"], prefs["banned_IPs"]);
     assert!(prefs.get("web_ui_password").is_none());
@@ -412,7 +426,12 @@ async fn category_upsert_refuses_limits_that_would_not_be_applied() {
         call(&m, CATEGORIES, bad, None, true).await;
     }
     assert_eq!(ctrl.writes.load(SeqCst), 0);
-    let saved = call(&m, CATEGORIES, limits, None, false).await;
+    let preview = call(&m, CATEGORIES, limits.clone(), None, false).await;
+    assert_eq!(preview["confirmation_required"], true);
+    assert_eq!(ctrl.writes.load(SeqCst), 0);
+    let mut confirmed = limits;
+    confirmed["confirm_token"] = preview["confirm_token"].clone();
+    let saved = call(&m, CATEGORIES, confirmed, None, false).await;
     assert_eq!(saved["options"]["ratio_limit"], 2.0);
     assert_eq!(saved["options"]["seeding_time_limit"], 60);
 }

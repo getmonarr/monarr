@@ -39,11 +39,24 @@ monarr*.toml
 docs/private-trackers/
 
 # Local IDE state & standalone website/brand assets
+# (Retain only the PWA PNG icons and brand mark SVG embedded by monarr-web at compile time.)
 .vscode/
 .idea/
 *.swp
 brand/
+!brand/
+brand/*
+!brand/svg/
+brand/svg/*
+!brand/svg/monarr-mark.svg
 site/
+!site/
+site/*
+!site/assets/
+site/assets/*
+!site/assets/brand/
+site/assets/brand/*
+!site/assets/brand/*.png
 deploy/website/
 
 /usenet-work/

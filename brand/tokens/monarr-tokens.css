@@ -1,6 +1,7 @@
 /* ==========================================================================
    Monarr Portable Design Tokens (OKLCH + sRGB Progressive Fallbacks)
-   Source of truth: crates/monarr-ui/styles/00-tokens.css
+   Editorial & brand palette synced 1:1 with site/css/tokens.css
+   (Embedded app console neutral-slate ramp lives in crates/monarr-ui/styles/00-tokens.css)
    Zero CSS zoom · WCAG AA/AAA ink contrast · CVD-safe semantic accents
    ========================================================================== */
 
@@ -25,10 +26,10 @@
   --border: oklch(0.315 0.015 252);
   --border-strong: oklch(0.41 0.018 252);
 
-  /* Ink Hierarchy (WCAG AA/AAA verified against --bg-surface) */
+  /* Ink Hierarchy (WCAG AA/AAA verified against --bg-canvas & --bg-surface) */
   --ink-1: oklch(0.955 0.006 250);
   --ink-2: oklch(0.815 0.012 250);
-  --ink-3: oklch(0.655 0.014 250);
+  --ink-3: oklch(0.72 0.016 250);
   --ink-on-accent: oklch(0.14 0.02 230);
 
   /* Brand & Semantic Accents */
@@ -147,7 +148,7 @@
 
   --ink-1: oklch(0.205 0.018 252);
   --ink-2: oklch(0.36 0.018 252);
-  --ink-3: oklch(0.51 0.016 252);
+  --ink-3: oklch(0.42 0.016 252);
   --ink-on-accent: oklch(0.99 0.004 220);
 
   --accent: oklch(0.51 0.16 226);
@@ -225,7 +226,7 @@
     --border-strong: #434b54;
     --ink-1: #edf0f4;
     --ink-2: #bdc3ca;
-    --ink-3: #8a9299;
+    --ink-3: #9da6ae;
     --ink-on-accent: #020b10;
     --accent: #00c2e6;
     --accent-hover: #06d6ff;
@@ -277,7 +278,7 @@
     --border-strong: #a4acb3;
     --ink-1: #11181f;
     --ink-2: #363e47;
-    --ink-3: #60676f;
+    --ink-3: #474e56;
     --ink-on-accent: #f9fcfe;
     --accent: #007190;
     --accent-hover: #005e7a;

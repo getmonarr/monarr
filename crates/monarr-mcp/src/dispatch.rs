@@ -408,8 +408,10 @@ impl McpServer {
                     })?;
                     req.content_layout = Some(parsed);
                 }
-                let result = if crate::qbit::has_add_options(&args) {
-                    if matches!(req.source, TransferSource::NzbBytes(_)) {
+                let has_custom_opts = crate::qbit::has_add_options(&args);
+                let has_explicit_save_path = req.save_path.is_some();
+                let result = if has_custom_opts || has_explicit_save_path {
+                    if has_custom_opts && matches!(req.source, TransferSource::NzbBytes(_)) {
                         return Err(MonarrError::Policy(
                             "qBittorrent options cannot be used for NZBs".into(),
                         ));
@@ -420,10 +422,15 @@ impl McpServer {
                         .require_explicit_confirm_for_destructive
                     {
                         return Err(MonarrError::Policy(
-                            "custom torrent options require confirmation enabled".into(),
+                            "custom torrent options or explicit save_path require confirmation enabled"
+                                .into(),
                         ));
                     }
-                    let opts = crate::qbit::add_options(&args)?;
+                    let opts = if has_custom_opts {
+                        crate::qbit::add_options(&args)?
+                    } else {
+                        Default::default()
+                    };
                     let review = json!({
                         "instance_id": req.instance_id, "category": req.category, "paused": req.paused,
                         "save_path": req.save_path, "options": opts, "limits": limits,
@@ -431,11 +438,16 @@ impl McpServer {
                     if let Some(preview) = self.confirm_review(name, &args, &review).await? {
                         return Ok(preview);
                     }
-                    self.control.add_transfer_with_options(req, opts).await
+                    if has_custom_opts {
+                        self.control.add_transfer_with_options(req, opts).await
+                    } else {
+                        self.control.add_transfer(req).await
+                    }
                 } else {
                     if args.get("confirm_token").is_some() {
                         return Err(MonarrError::Policy(
-                            "confirmation requires the original qBittorrent options".into(),
+                            "confirmation requires the original qBittorrent options or save_path"
+                                .into(),
                         ));
                     }
                     self.control.add_transfer(req).await
@@ -660,13 +672,18 @@ impl McpServer {
                     self.check_read_only(name, &action_desc).await?;
                 }
                 let principal = self.mcp_principal();
-                if matches!(parsed_action, QbitBatchTransferAction::Remove { .. }) && !dry_run {
+                if matches!(
+                    parsed_action,
+                    QbitBatchTransferAction::Remove { .. }
+                        | QbitBatchTransferAction::SetLocation { .. }
+                ) && !dry_run
+                {
                     if let Some(mut preview) = self
                         .enforce_confirm_or_preview(
                             name,
                             &action_desc,
                             &args,
-                            "Re-invoke with confirm_token to execute batch transfer removal.",
+                            "Re-invoke with confirm_token to execute batch transfer mutation.",
                         )
                         .await?
                     {
@@ -936,6 +953,8 @@ impl McpServer {
             "monarr_qbit_rotate_api_key" => self.qbit_rotate_api_key(name, args).await,
             "monarr_qbit_preferences_get" => self.qbit_preferences_get(args).await,
             "monarr_qbit_preferences_patch" => {
+                self.require_operator()?;
+                self.check_read_only(name, "patch_preferences").await?;
                 let id = req_str(&args, "instance_id")?;
                 let dry_run = parse_opt_bool(&args, "dry_run", true)?;
                 let review = self.qbit_preferences_review(&args).await?;
@@ -1021,8 +1040,9 @@ impl McpServer {
                             None => None,
                         };
                         let action_desc = format!(
-                            "qbit_category_upsert:{}:{cat_name}",
-                            instance_id.unwrap_or("default")
+                            "qbit_category_upsert:{}:{cat_name}:save_path={save_path}:download_path={}",
+                            instance_id.unwrap_or("default"),
+                            download_path.unwrap_or("")
                         );
                         self.check_read_only(name, &action_desc).await?;
                         let has_limits = ratio_limit.is_some()
@@ -1032,6 +1052,22 @@ impl McpServer {
                             || share_limit_action.is_some();
                         if has_limits {
                             self.require_category_share_limits(instance_id).await?;
+                        }
+                        if let Some(mut preview) = self
+                            .enforce_confirm_or_preview(
+                                name,
+                                &action_desc,
+                                &args,
+                                "Re-invoke with confirm_token to upsert this qBittorrent category.",
+                            )
+                            .await?
+                        {
+                            if let Some(obj) = preview.as_object_mut() {
+                                obj.insert("category".into(), json!(cat_name));
+                                obj.insert("save_path".into(), json!(save_path));
+                                obj.insert("download_path".into(), json!(download_path));
+                            }
+                            return Ok(preview);
                         }
                         let has_ext = download_path_enabled.is_some() || has_limits;
                         let res = if has_ext {
@@ -6678,7 +6714,14 @@ mod parity_tests {
     async fn scoring_explain_uses_canonical_profile_and_db_evaluation() {
         let db = Database::open_in_memory().unwrap();
         let ctrl = Arc::new(ParityControl::default());
-        let mcp = McpServer::with_config_and_db(ctrl.clone(), McpConfig::default(), db.clone());
+        let mcp = McpServer::with_config_and_db(
+            ctrl.clone(),
+            McpConfig {
+                read_only: false,
+                ..McpConfig::default()
+            },
+            db.clone(),
+        );
 
         // 1. Canonical DB-backed evaluation against an explicit profile_json (high min_format_score rejects)
         let rej_resp = mcp
@@ -7131,7 +7174,14 @@ mod parity_tests {
 
         let db = Database::open_in_memory().unwrap();
         let ctrl = Arc::new(ParityControl::default());
-        let mcp = McpServer::with_config_and_db(ctrl, McpConfig::default(), db);
+        let mcp = McpServer::with_config_and_db(
+            ctrl,
+            McpConfig {
+                read_only: false,
+                ..McpConfig::default()
+            },
+            db,
+        );
         let resp = mcp
             .handle_jsonrpc(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
             .await

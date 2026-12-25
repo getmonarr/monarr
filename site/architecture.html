@@ -627,8 +627,8 @@ PRAGMA quick_check(1);</pre>
               </tr>
               <tr>
                 <td class="archetype-cell">Memory Corruption &amp; Browser XSS</td>
-                <td>Crate-wide <code class="mono-inline">#![forbid(unsafe_code)]</code>, Leptos CSR WASM (<code class="mono-inline">&lt;= 1 MiB</code> gz), strict CSP, zero Node.js runtime.</td>
-                <td>Zero unsafe blocks in workspace; strict CSP forbids inline scripts and external origins; marketing docs enforce <code class="mono-inline">connect-src 'none'</code> and zero <code class="mono-inline">innerHTML</code>.</td>
+                <td>Crate-wide <code class="mono-inline">#![forbid(unsafe_code)]</code>, Leptos CSR WASM (<code class="mono-inline">&lt;= 1 MiB</code> gz startup shell + <code class="mono-inline">&lt;= 64 KiB</code> gz lazy Globe + <code class="mono-inline">&lt;= 512 KiB</code> gz split admin), strict <code class="mono-inline">style-src 'self'</code> CSP, zero Node.js runtime.</td>
+                <td>Zero unsafe blocks in workspace; strict CSP forbids inline scripts, inline style attributes, and external origins; marketing docs enforce <code class="mono-inline">connect-src 'none'</code> and zero <code class="mono-inline">innerHTML</code>.</td>
                 <td>Workspace + <code class="mono-inline">crates/monarr-web</code></td>
               </tr>
             </tbody>

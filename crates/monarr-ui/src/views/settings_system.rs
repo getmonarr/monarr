@@ -110,6 +110,84 @@ impl CfgForm {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct GuardrailPrompt {
+    title: &'static str,
+    blast_summary: String,
+    confirm_label: &'static str,
+    ack_label: &'static str,
+}
+
+fn config_guardrail_confirm(
+    cur: &Value,
+    next_lock: bool,
+    next_dry: bool,
+    next_disable_limits: bool,
+) -> Option<GuardrailPrompt> {
+    let prev_lock = cur
+        .pointer("/general/lock_runtime_mutations")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let prev_dry = cur
+        .pointer("/guardian/dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let prev_disable_limits = cur
+        .pointer("/guardian/disable_qbt_default_share_limits")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let enabling_lock = !prev_lock && next_lock;
+    let weakening_dry = prev_dry && !next_dry;
+    let weakening_limits = !prev_disable_limits && next_disable_limits;
+    if !enabling_lock && !weakening_dry && !weakening_limits {
+        return None;
+    }
+
+    let mut impacts = Vec::new();
+    if enabling_lock {
+        impacts.push(
+            "Locking runtime mutations permanently disables config, vault, and module writes from the UI and API until you stop Monarr, run `monarr unlock-mutations`, and edit monarr.toml.",
+        );
+    }
+    if weakening_dry {
+        impacts.push(
+            "Guardian dry-run will turn OFF, enabling live automated torrent pruning/actions.",
+        );
+    }
+    if weakening_limits {
+        impacts.push("Default qBittorrent share limits will be disabled.");
+    }
+
+    let (title, confirm_label, ack_label) = if enabling_lock && !(weakening_dry || weakening_limits)
+    {
+        (
+            "Lock runtime mutations?",
+            "Lock Runtime Mutations",
+            "I understand unlocking requires CLI `monarr unlock-mutations`, editing monarr.toml, and restarting Monarr.",
+        )
+    } else if enabling_lock {
+        (
+            "Lock runtime mutations & weaken safety guardrails?",
+            "Apply Lock & Guardrail Changes",
+            "I understand unlocking requires CLI `monarr unlock-mutations` + monarr.toml edit, and live Guardian changes will apply.",
+        )
+    } else {
+        (
+            "Weaken Guardian safety guardrails?",
+            "Apply Live Guardrail Change",
+            "I understand this enables live enforcement or removes default share limits.",
+        )
+    };
+
+    Some(GuardrailPrompt {
+        title,
+        blast_summary: impacts.join(" "),
+        confirm_label,
+        ack_label,
+    })
+}
+
 fn fmt_uptime(secs: i64) -> String {
     if secs <= 0 {
         return "0d 0h 0m".to_string();
@@ -612,36 +690,19 @@ fn render_config_editor_card(
                 return;
             }
         };
+        let next_lock = form.lock_mutations.get_untracked();
         let next_dry = form.guardian_dry_run.get_untracked();
         let next_disable_limits = form.disable_qbt_limits.get_untracked();
         let cur = cfg.get_untracked();
-        let prev_dry = cur
-            .pointer("/guardian/dry_run")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let prev_disable_limits = cur
-            .pointer("/guardian/disable_qbt_default_share_limits")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let weakening_dry = prev_dry && !next_dry;
-        let weakening_limits = !prev_disable_limits && next_disable_limits;
-        if weakening_dry || weakening_limits {
-            let mut impacts = Vec::new();
-            if weakening_dry {
-                impacts.push("Guardian dry-run will turn OFF, enabling live automated torrent pruning/actions.");
-            }
-            if weakening_limits {
-                impacts.push("Default qBittorrent share limits will be disabled.");
-            }
+        if let Some(prompt) =
+            config_guardrail_confirm(&cur, next_lock, next_dry, next_disable_limits)
+        {
             app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
-                title: "Weaken Guardian safety guardrails?".to_string(),
+                title: prompt.title.to_string(),
                 subtitle: "PATCH /api/v1/config".to_string(),
-                blast_summary: impacts.join(" "),
-                confirm_label: "Apply Live Guardrail Change".to_string(),
-                ack_label: Some(
-                    "I understand this enables live enforcement or removes default share limits."
-                        .to_string(),
-                ),
+                blast_summary: prompt.blast_summary,
+                confirm_label: prompt.confirm_label.to_string(),
+                ack_label: Some(prompt.ack_label.to_string()),
                 endpoint: "/api/v1/config".to_string(),
                 method: "PATCH".to_string(),
                 payload: patch,
@@ -1444,4 +1505,46 @@ pub fn system_workspace() -> AnyView {
             ),
         ],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enabling_lock_runtime_mutations_requires_explicit_cli_unlock_confirmation() {
+        let base = json!({
+            "general": { "lock_runtime_mutations": false },
+            "guardian": { "dry_run": true, "disable_qbt_default_share_limits": false }
+        });
+        assert_eq!(config_guardrail_confirm(&base, false, true, false), None);
+
+        let lock_prompt = config_guardrail_confirm(&base, true, true, false)
+            .expect("enabling lock_runtime_mutations must open danger_confirm");
+        assert_eq!(lock_prompt.title, "Lock runtime mutations?");
+        assert!(lock_prompt
+            .blast_summary
+            .contains("monarr unlock-mutations"));
+        assert!(lock_prompt.ack_label.contains("monarr unlock-mutations"));
+
+        // Already locked -> keeping locked does not re-prompt for lock alone.
+        let locked = json!({
+            "general": { "lock_runtime_mutations": true },
+            "guardian": { "dry_run": true, "disable_qbt_default_share_limits": false }
+        });
+        assert_eq!(config_guardrail_confirm(&locked, true, true, false), None);
+
+        // Weakening Guardian dry_run still prompts as before.
+        let dry_prompt = config_guardrail_confirm(&base, false, false, false)
+            .expect("disabling dry_run must open danger_confirm");
+        assert_eq!(dry_prompt.title, "Weaken Guardian safety guardrails?");
+        assert!(dry_prompt.blast_summary.contains("Guardian dry-run"));
+
+        // Simultaneous lock + weakening dry_run cites both impacts.
+        let combo = config_guardrail_confirm(&base, true, false, true)
+            .expect("combined lock + guardian change must open danger_confirm");
+        assert!(combo.blast_summary.contains("monarr unlock-mutations"));
+        assert!(combo.blast_summary.contains("Guardian dry-run"));
+        assert!(combo.blast_summary.contains("share limits"));
+    }
 }

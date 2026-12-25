@@ -129,6 +129,16 @@ impl MonarrConfig {
             "./monarr-data/media/feeds",
             "media/feeds",
         );
+        if let Some(ref mut orphan_dir) = self.guardian.orphan_recycle_dir {
+            if orphan_dir.as_path() == Path::new("./monarr-data/recycle/.monarr-orphans")
+                || (orphan_dir.as_path() == Path::new("/data/.RecycleBin/.monarr-orphans")
+                    && !Path::new("/data").is_dir())
+            {
+                *orphan_dir = data_dir.join("recycle/.monarr-orphans");
+            }
+        } else if !Path::new("/data").is_dir() {
+            self.guardian.orphan_recycle_dir = Some(data_dir.join("recycle/.monarr-orphans"));
+        }
     }
 
     pub fn resolved_db_path(&self) -> PathBuf {
@@ -1108,17 +1118,17 @@ pub struct WebConfig {
     pub lidarr_compat_api_key: Option<SecretString>,
     /// Dedicated credentials and category scope for the native NZB client endpoints.
     pub usenet_compat: UsenetCompatConfig,
-    /// Optional URL of the local `monarr-assistant` sidecar (`http://127.0.0.1:8788`).
+    /// Optional URL of the local `monarr-assistant` sidecar (disabled by default).
     pub assistant_url: Option<String>,
     /// Direct read-only diagnosis on an explicitly configured local Ollama instance.
     pub assistant_ollama: Option<LocalDiagnostics>,
     /// Route incident tracking and automatic diagnosis to the local runtime.
     /// Requires assistant_ollama and disabled automatic repair.
     pub assistant_native_incidents: bool,
-    /// Optional URL of the living-room TV gateway alert queue (`http://127.0.0.1:8765`).
+    /// Optional URL of the living-room TV gateway alert queue (disabled by default).
     pub tv_gateway_url: Option<String>,
     /// Automatically dispatch warnings/faults from the live EventBus to the AGY assistant sidecar.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub assistant_auto_triage: bool,
     /// Allow AGY to prepare automated worktree/PR code fixes for safe root-cause remediations.
     #[serde(default)]
@@ -1247,11 +1257,11 @@ impl Default for WebConfig {
             enable_lidarr_rescan: false,
             lidarr_compat_api_key: None,
             usenet_compat: UsenetCompatConfig::default(),
-            assistant_url: Some("http://127.0.0.1:8788".to_string()),
+            assistant_url: None,
             assistant_ollama: None,
             assistant_native_incidents: false,
-            tv_gateway_url: Some("http://127.0.0.1:8765".to_string()),
-            assistant_auto_triage: true,
+            tv_gateway_url: None,
+            assistant_auto_triage: false,
             assistant_auto_repair: false,
             assistant_triage_cooldown_secs: default_assistant_triage_cooldown_secs(),
             assistant_triage_max_per_hour: default_assistant_triage_max_per_hour(),
@@ -1322,11 +1332,11 @@ impl Default for McpConfig {
     fn default() -> Self {
         Self {
             enable_stdio: true,
-            enable_http: true,
+            enable_http: false,
             http_path: "/mcp".to_string(),
             auth_token: None,
             agents: Vec::new(),
-            read_only: false,
+            read_only: true,
             require_explicit_confirm_for_destructive: true,
             fence_untrusted_data: true,
             toolsets: Vec::new(),
@@ -1514,6 +1524,13 @@ pub struct QbittorrentConfig {
     /// When true (default), adaptive tuner only records advisory recommendations without mutating qBittorrent preferences.
     #[serde(default = "default_qbit_tuner_dry_run")]
     pub tuner_dry_run: bool,
+    /// When true, transfer submissions and resumes fail closed unless qBittorrent is bound to an active VPN interface.
+    #[serde(default)]
+    pub require_vpn_bound: bool,
+    /// Optional expected VPN network interface name in qBittorrent (`current_network_interface`, e.g. `"wg0"` or `"tun0"`).
+    /// Setting a non-empty interface name also implies `require_vpn_bound = true`.
+    #[serde(default)]
+    pub require_vpn_interface: Option<String>,
 }
 
 impl Default for QbittorrentConfig {
@@ -1538,6 +1555,8 @@ impl Default for QbittorrentConfig {
             hook_secret_path: None,
             tuner_enabled: false,
             tuner_dry_run: true,
+            require_vpn_bound: false,
+            require_vpn_interface: None,
         }
     }
 }
@@ -2383,7 +2402,9 @@ impl Default for GuardianConfig {
             nohardlinks_tag: "noHL".to_string(),
             nohardlinks_categories: vec!["tv-sonarr".to_string()],
             orphan_cleanup_enabled: false,
-            orphan_recycle_dir: Some(PathBuf::from("/data/.RecycleBin/.monarr-orphans")),
+            orphan_recycle_dir: Path::new("/data")
+                .is_dir()
+                .then(|| PathBuf::from("/data/.RecycleBin/.monarr-orphans")),
             orphan_grace_hours: 24,
             orphan_recycle_ttl_days: 7,
             max_orphans_per_pass: 50,
@@ -3971,6 +3992,119 @@ mod tests {
         assert!(parsed.modules.horizon);
         assert_eq!(parsed.horizon.lookahead_days, 14);
         assert!(!parsed.horizon.curator.enabled);
+        assert!(!parsed.web.enable_mcp_http);
+        assert!(!parsed.mcp.enable_http);
+        assert!(parsed.mcp.read_only);
+        assert!(!parsed.web.assistant_auto_triage);
+        assert!(parsed.web.assistant_url.is_none());
+        assert!(parsed.web.tv_gateway_url.is_none());
+
+        let def = MonarrConfig::default();
+        assert!(!def.web.enable_mcp_http);
+        assert!(!def.mcp.enable_http);
+        assert!(def.mcp.read_only);
+        assert!(!def.web.assistant_auto_triage);
+        assert!(def.web.assistant_url.is_none());
+        assert!(def.web.tv_gateway_url.is_none());
+        if !Path::new("/data").is_dir() {
+            assert_eq!(def.guardian.orphan_recycle_dir, None);
+            let mut rebased = MonarrConfig::default();
+            rebased.general.data_dir = PathBuf::from("/var/lib/monarr");
+            rebased.rebase_default_data_paths();
+            assert_eq!(
+                rebased.guardian.orphan_recycle_dir,
+                Some(PathBuf::from("/var/lib/monarr/recycle/.monarr-orphans"))
+            );
+        }
+
+        let doc: toml::Value = toml::from_str(raw).expect("monarr.example.toml TOML tree");
+        let modules_tbl = doc
+            .get("modules")
+            .and_then(toml::Value::as_table)
+            .expect("[modules] table in monarr.example.toml");
+        let expected_module_keys = [
+            "indexers",
+            "bt_external",
+            "usenet",
+            "media_tv",
+            "media_movies",
+            "media_subtitles",
+            "media_feeds",
+            "music_catalog",
+            "book_catalog",
+            "illustrated_catalog",
+            "crossseed",
+            "guardian",
+            "racer",
+            "transcode",
+            "integrity",
+            "collections",
+            "policy_sync",
+            "requests",
+            "retention",
+            "notifications",
+            "live_tv",
+            "horizon",
+            "mediaserver",
+            "plex",
+            "web",
+            "mcp",
+        ];
+        assert_eq!(expected_module_keys.len(), ModuleId::ALL.len());
+        for key in expected_module_keys {
+            assert!(
+                modules_tbl.contains_key(key),
+                "monarr.example.toml [modules] is missing '{key}'"
+            );
+        }
+
+        for section in [
+            "general",
+            "modules",
+            "web",
+            "mcp",
+            "storage",
+            "clients",
+            "indexers_proxy",
+            "media",
+            "crossseed",
+            "guardian",
+            "racer",
+            "usenet",
+            "maker",
+            "mediaserver",
+            "arr",
+            "horizon",
+            "email",
+            "globe",
+            "plex",
+        ] {
+            assert!(
+                doc.get(section).is_some(),
+                "monarr.example.toml is missing top-level [{section}] section"
+            );
+        }
+        let arr_tbl = doc
+            .get("arr")
+            .and_then(toml::Value::as_table)
+            .expect("[arr] table");
+        for arr_sub in ["subtitles", "postprocess"] {
+            assert!(
+                arr_tbl.contains_key(arr_sub),
+                "monarr.example.toml is missing [arr.{arr_sub}]"
+            );
+        }
+        for documented_token in [
+            "[[mcp.agents]]",
+            "[[plex.history_links]]",
+            "dashboard_token_sha256",
+            "[[indexers]]",
+        ] {
+            assert!(
+                raw.contains(documented_token),
+                "monarr.example.toml must document '{documented_token}'"
+            );
+        }
     }
 
     #[test]
@@ -4930,15 +5064,19 @@ movie_root = "/mnt/fast/movies"
     }
 
     #[test]
-    fn web_config_defaults_disable_auto_repair_while_keeping_auto_triage() {
+    fn web_config_defaults_disable_auto_repair_and_auto_triage() {
         let def = WebConfig::default();
-        assert!(def.assistant_auto_triage);
+        assert!(!def.assistant_auto_triage);
         assert!(!def.assistant_auto_repair);
+        assert!(def.assistant_url.is_none());
+        assert!(def.tv_gateway_url.is_none());
+        assert!(!def.enable_mcp_http);
 
         let parsed: MonarrConfig = toml::from_str("[web]\nbind_addr = \"127.0.0.1:8787\"\n")
             .expect("partial [web] TOML must deserialize");
-        assert!(parsed.web.assistant_auto_triage);
+        assert!(!parsed.web.assistant_auto_triage);
         assert!(!parsed.web.assistant_auto_repair);
+        assert!(!parsed.web.enable_mcp_http);
     }
 
     #[test]

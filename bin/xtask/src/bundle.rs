@@ -49,6 +49,7 @@ const STARTUP_WARN_BYTES: usize = 921_600;
 const LAZY_GLOBE_LIMIT_BYTES: usize = 65_536;
 const ADMIN_WASM_LIMIT_BYTES: usize = 524_288;
 const LAZY_JS_LIMIT_BYTES: usize = 65_536;
+const LAZY_JS_MODULE_LIMIT_BYTES: usize = 32_768;
 
 #[derive(Debug)]
 struct BundleMetrics {
@@ -171,6 +172,7 @@ fn check_budgets(metrics: &BundleMetrics) -> Result<(usize, usize, usize, usize,
                 "gzip_bytes": metrics.lazy_js,
                 "total": lazy_js_total,
                 "limit": LAZY_JS_LIMIT_BYTES,
+                "module_limit": LAZY_JS_MODULE_LIMIT_BYTES,
                 "headroom_bytes": LAZY_JS_LIMIT_BYTES.saturating_sub(lazy_js_total),
             }
         })
@@ -192,6 +194,12 @@ fn check_budgets(metrics: &BundleMetrics) -> Result<(usize, usize, usize, usize,
         "gzipped monarr_admin.wasm ({} B) exceeds 512 KiB ({ADMIN_WASM_LIMIT_BYTES} B)",
         metrics.admin_wasm
     );
+    for (module, &bytes) in &metrics.lazy_js {
+        ensure!(
+            bytes <= LAZY_JS_MODULE_LIMIT_BYTES,
+            "gzipped lazy JS module {module} ({bytes} B) exceeds 32 KiB ({LAZY_JS_MODULE_LIMIT_BYTES} B)"
+        );
+    }
     ensure!(
         lazy_js_total <= LAZY_JS_LIMIT_BYTES,
         "gzipped lazy JS modules ({lazy_js_total} B) exceed 64 KiB ({LAZY_JS_LIMIT_BYTES} B)"
@@ -901,8 +909,15 @@ mod tests {
         assert!(err.to_string().contains("monarr_admin.wasm"), "{err}");
         metrics.admin_wasm = ADMIN_WASM_LIMIT_BYTES;
 
-        metrics.lazy_js.insert("workflows.js", 54_000);
-        let err = check_budgets(&metrics).expect_err("66000 B lazy_js must fail");
+        metrics
+            .lazy_js
+            .insert("workflows.js", LAZY_JS_MODULE_LIMIT_BYTES + 1);
+        let err = check_budgets(&metrics).expect_err("32769 B single lazy JS module must fail");
+        assert!(err.to_string().contains("workflows.js"), "{err}");
+        metrics.lazy_js.insert("workflows.js", 25_000);
+        metrics.lazy_js.insert("backlog.js", 20_000);
+        metrics.lazy_js.insert("reader.js", 10_000);
+        let err = check_budgets(&metrics).expect_err("67000 B total lazy_js must fail");
         assert!(err.to_string().contains("lazy JS"), "{err}");
     }
 

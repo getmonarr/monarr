@@ -1054,6 +1054,128 @@ pub struct QbitSafePreferencesPatch {
     pub banned_ips: Option<String>,
 }
 
+/// Network, VPN interface binding, swarm-discovery, and IP-filter preference keys that are
+/// read-only over MCP (`monarr_qbit_preferences_get` may inspect them, but
+/// `monarr_qbit_preferences_patch` refuses them fail-closed to block prompt-injected VPN unbinding,
+/// private-tracker DHT/PeX/LSD bans, UPnP port exposure, and IP-filter tampering).
+pub const QBIT_MCP_FORBIDDEN_PREF_KEYS: &[&str] = &[
+    "current_network_interface",
+    "current_interface_address",
+    "dht",
+    "pex",
+    "lsd",
+    "upnp",
+    "ip_filter_enabled",
+    "ip_filter_path",
+];
+
+/// Strictly allowlisted keys writable via MCP `monarr_qbit_preferences_patch` (operator-only),
+/// excluding VPN/network/privacy keys in [`QBIT_MCP_FORBIDDEN_PREF_KEYS`].
+pub const QBIT_MCP_WRITABLE_PREF_ALLOWLIST: &[&str] = &[
+    "listen_port",
+    "random_port",
+    "encryption",
+    "anonymous_mode",
+    "queueing_enabled",
+    "max_active_downloads",
+    "max_active_uploads",
+    "max_active_torrents",
+    "max_active_checking_torrents",
+    "dont_count_slow_torrents",
+    "slow_torrent_dl_rate_threshold",
+    "slow_torrent_ul_rate_threshold",
+    "slow_torrent_inactive_timer",
+    "save_resume_data_interval",
+    "recheck_completed_torrents",
+    "enable_upload_suggestions",
+    "save_path",
+    "temp_path_enabled",
+    "temp_path",
+    "auto_tmm_enabled",
+    "torrent_content_layout",
+    "max_ratio_enabled",
+    "max_ratio",
+    "max_seeding_time_enabled",
+    "max_seeding_time",
+    "max_inactive_seeding_time_enabled",
+    "max_inactive_seeding_time",
+    "max_ratio_act",
+    "share_limits_mode",
+    "dl_limit",
+    "up_limit",
+    "alt_dl_limit",
+    "alt_up_limit",
+    "scheduler_enabled",
+    "schedule_from_hour",
+    "schedule_from_min",
+    "schedule_to_hour",
+    "schedule_to_min",
+    "scheduler_days",
+    "async_io_threads",
+    "hashing_threads",
+    "file_pool_size",
+    "checking_memory_use",
+    "memory_working_set_limit",
+    "disk_cache",
+    "disk_cache_ttl",
+    "disk_queue_size",
+    "disk_io_type",
+    "disk_io_read_mode",
+    "disk_io_write_mode",
+    "resume_data_storage_type",
+    "enable_coalesce_read_write",
+    "enable_piece_extent_affinity",
+    "send_buffer_watermark",
+    "send_buffer_low_watermark",
+    "send_buffer_watermark_factor",
+    "connection_speed",
+    "socket_backlog_size",
+    "socket_send_buffer_size",
+    "socket_receive_buffer_size",
+    "peer_turnover",
+    "peer_turnover_cutoff",
+    "peer_turnover_interval",
+    "request_queue_size",
+    "max_concurrent_http_announces",
+    "max_outstanding_block_requests",
+    "stop_tracker_timeout",
+    "shutdown_timeout",
+    "upload_slots_behavior",
+    "upload_choking_algorithm",
+    "seeding_outgoing_connections",
+    "bittorrent_protocol",
+    "utp_tcp_mixed_mode",
+    "ssrf_mitigation",
+    "validate_https_tracker_certificate",
+    "resolve_peer_countries",
+    "announce_to_all_trackers",
+    "announce_to_all_tiers",
+    "ip_filter_trackers",
+    "max_connec",
+    "max_connec_per_torrent",
+    "max_uploads",
+    "max_uploads_per_torrent",
+    "banned_IPs",
+];
+
+/// Fail-closed validator for MCP `monarr_qbit_preferences_patch` payloads.
+/// Enforces [`QBIT_MCP_WRITABLE_PREF_ALLOWLIST`] (blocking VPN interface, DHT/PeX/LSD, UPnP,
+/// and IP-filter keys) in addition to [`validate_safe_qbit_preferences_json`].
+pub fn validate_mcp_qbit_preferences_json(
+    raw: &serde_json::Value,
+) -> Result<QbitSafePreferencesPatch> {
+    if let Some(obj) = raw.as_object() {
+        for k in obj.keys() {
+            if QBIT_MCP_FORBIDDEN_PREF_KEYS.contains(&k.as_str()) {
+                return Err(MonarrError::Policy(format!(
+                    "refusing qBittorrent preference '{k}' over MCP: VPN interface, swarm discovery (DHT/PeX/LSD), UPnP, and IP filter settings cannot be modified by MCP agents"
+                )));
+            }
+        }
+    }
+    validate_safe_qbit_preferences_json(raw)
+}
+
 /// Fail-closed validator for arbitrary JSON preference patch payloads.
 /// Rejects ANY key outside `QBIT_SAFE_PREF_ALLOWLIST` (including `web_ui_*`, `autorun_*`,
 /// `bypass_auth_*`, `alternative_webui_*`, `ssl_*`) and validates path fields against `..` traversal.

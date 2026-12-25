@@ -118,11 +118,11 @@ pub(crate) async fn mcp_http_handler(
     };
     let has_dedicated_mcp_tok =
         explicit_auth || st.mcp.as_ref().and_then(|m| m.auth_token()).is_some();
-    let static_matched = if explicit_auth && supplied_tok.is_some_and(|t| t.starts_with("cap1.")) {
+    let static_matched = if explicit_auth {
         false
     } else if let Some(mcp_tok) = st.mcp.as_ref().and_then(|m| m.auth_token()) {
         supplied_tok.is_some_and(|tok| SecretString::new(tok.to_string()) == *mcp_tok)
-    } else if explicit_auth || supplied_tok.is_some_and(|tok| tok.starts_with("cap1.")) {
+    } else if supplied_tok.is_some_and(|tok| tok.starts_with("cap1.")) {
         false
     } else if let Some(ref p) = principal {
         if !p.is_admin {

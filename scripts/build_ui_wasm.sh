@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SKIP_XTASK_BUNDLE=0
+for arg in "$@"; do
+  case "$arg" in
+    --skip-xtask-bundle) SKIP_XTASK_BUNDLE=1 ;;
+    *)
+      echo "ERROR: unknown option '$arg' (supported: --skip-xtask-bundle)" >&2
+      exit 1
+      ;;
+  esac
+done
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UI_CRATE="$ROOT_DIR/crates/monarr-ui"
 FINAL_DIST="$ROOT_DIR/crates/monarr-web/src/ui/dist"
@@ -49,14 +60,15 @@ package_wasm_module() {
     "$WASM_TARGET_DIR/wasm32-unknown-unknown/release/$binary.wasm"
 
   echo "==> Running wasm-opt -Oz"
-  # Restructure control flow before the final size pass on both UI and globe modules.
-  local -a symbols=(--strip-debug) flow=(--flatten --rereloop -Oz
-    --merge-similar-functions --duplicate-function-elimination --dae-optimizing -Oz
-    --reorder-functions-by-name --optimize-stack-ir)
+  local -a symbols=(--strip-debug)
   if [[ "$binary" == "monarr-ui" ]]; then
     # Retain names until the admin-only view closures have been separated.
     symbols=(-g "--symbolmap=$DIST_DIR/symbols")
   fi
+  # Restructure control flow and fold duplicate functions before grouping by name for gzip locality.
+  local -a flow=(--flatten --rereloop -Oz
+    --merge-similar-functions --duplicate-function-elimination --dae-optimizing -Oz
+    --reorder-functions-by-name --optimize-stack-ir)
   wasm-opt -Oz \
     -tnh \
     --duplicate-function-elimination \
@@ -115,12 +127,12 @@ echo "==> Concatenating & minifying CSS token stylesheets"
     "$UI_CRATE/styles/04-views.css" \
     "$UI_CRATE/styles/05-globe.css" \
     "$UI_CRATE/styles/06-portal.css" \
-    "$UI_CRATE/styles/07-responsive.css" \
     "$UI_CRATE/styles/08-workspaces.css" \
     "$UI_CRATE/styles/09-overview-ops.css" \
     "$UI_CRATE/styles/10-library-requests.css" \
     "$UI_CRATE/styles/11-pipeline.css" \
     "$UI_CRATE/styles/12-sheet.css" \
+    "$UI_CRATE/styles/07-responsive.css" \
     "$DIST_DIR/monarr_ui.css"
 )
 
@@ -146,7 +158,7 @@ D.addEventListener('click', async e => {
     const msg = 'Could not open ' + k + ': ' + err.message;
     if (window.monarrGlobeNotice) window.monarrGlobeNotice('danger', msg);
     else {
-      const s = Q('.toast-stack') || M('div', 'toast-stack'), t = M('div', 'toast danger', msg);
+      const s = Q('.toast-stack') || M('div', 'toast-stack'), t = M('div', 'toast danger sensitive-text', msg);
       t.setAttribute('role', 'alert');
       s.append(t);
       if (!s.isConnected) D.body.append(s);
@@ -190,20 +202,19 @@ D.addEventListener('click', async e => {
         tools.append(b);
         return [b, k, p || '/' + k];
       });
+    const app = Q('#app');
     const hit = (p, k, x) => p === x || (k === 'usenet' ? p.startsWith('/pipeline/usenet') : k === 'offline-import' ? p === '/transition' || p.startsWith(x + '/') : k === 'indexers' ? p === '/settings' || p.startsWith(x + '/') : p.startsWith(x + '/'));
     const sync = () => {
-      const host = Q('#monarr-workflows-slot') || Q('main.app-main') || Q('.app-shell');
+      const sh = Q('.app-shell'), host = Q('#monarr-workflows-slot') || Q('main.app-main') || sh || app || D.body;
       if (host && nav.parentElement !== host) host.append(nav);
-      const p = location.pathname || '', show = !Q('.auth-gate') && !!Q('.app-shell') && !p.startsWith('/globe') && !Q('#tab-globe,.mass-bar,.confirm-layer');
+      const p = location.pathname || '', show = !Q('.auth-gate') && !!sh && !p.startsWith('/globe') && !Q('#tab-globe,.mass-bar,.confirm-layer');
       nav.hidden = !show;
       nav.style.display = show ? '' : 'none';
       for (const [b, k, x] of pills) b.className = hit(p, k, x) ? C + ' primary' : C;
     };
-    (Q('#monarr-workflows-slot') || Q('#app') || D.body).append(nav);
     sync();
     window.addEventListener('popstate', sync);
     D.addEventListener('click', sync);
-    const app = Q('#app');
     if (app && typeof MutationObserver !== 'undefined') new MutationObserver(sync).observe(app, { childList: true, subtree: true });
   } catch (err) {
     console.error(err);
@@ -325,11 +336,15 @@ echo "    On-demand globe WASM + bindings: $GZ_GEOMETRY B / 65536 B"
 echo "    Served lazy globe (globe.min.js.gz + WASM + bindings): $GZ_LAZY_GLOBE B / 65536 B"
 # Measure the versioned, served bytes, including the globe loader. The
 # system gzip estimate can both overshoot and undershoot the real limits.
-(
-  cd "$ROOT_DIR"
-  unset RUSTFLAGS
-  CARGO_TARGET_DIR="${MONARR_HOST_TARGET_DIR:-$ROOT_DIR/target}" cargo run --locked --quiet -p xtask -- bundle --staged-dist "$DIST_DIR"
-)
+if [[ "$SKIP_XTASK_BUNDLE" -eq 0 ]]; then
+  (
+    cd "$ROOT_DIR"
+    unset RUSTFLAGS
+    CARGO_TARGET_DIR="${MONARR_HOST_TARGET_DIR:-$ROOT_DIR/target}" cargo run --locked --quiet -p xtask -- bundle --staged-dist "$DIST_DIR"
+  )
+else
+  echo "==> Skipping host xtask bundle check (--skip-xtask-bundle; verified in builder stage)"
+fi
 # A web build can finish after staging but before promotion. Cargo only
 # watches the published paths and rename retains the old modification time.
 for output in "$DIST_DIR"/*; do

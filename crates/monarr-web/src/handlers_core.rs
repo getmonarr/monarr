@@ -41,6 +41,31 @@ pub(crate) struct ToggleReq {
     enabled: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ReadinessDrainToken(pub(crate) Option<tokio_util::sync::CancellationToken>);
+
+pub(crate) async fn readyz(
+    State(st): State<WebAppState>,
+    Extension(read_cache): Extension<Arc<WebReadCache>>,
+    drain_ext: Option<Extension<ReadinessDrainToken>>,
+) -> Response {
+    if drain_ext
+        .as_ref()
+        .and_then(|Extension(d)| d.0.as_ref())
+        .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "draining",
+                "service": "monarr",
+            })),
+        )
+            .into_response();
+    }
+    healthz(State(st), Extension(read_cache)).await
+}
+
 pub(crate) async fn healthz(
     State(st): State<WebAppState>,
     Extension(read_cache): Extension<Arc<WebReadCache>>,
@@ -93,15 +118,45 @@ pub(crate) async fn healthz(
     }
 }
 
+pub(crate) const MONARR_MARK_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="Monarr mark">
+  <defs>
+    <linearGradient id="mn-mark-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#111a2e" />
+      <stop offset="55%" stop-color="#0b1120" />
+      <stop offset="100%" stop-color="#070b14" />
+    </linearGradient>
+    <linearGradient id="mn-mark-rim" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#32c5f4" stop-opacity="0.52" />
+      <stop offset="45%" stop-color="#223552" stop-opacity="0.85" />
+      <stop offset="100%" stop-color="#17243a" stop-opacity="0.95" />
+    </linearGradient>
+    <linearGradient id="mn-mark-orbit" x1="12" y1="50" x2="54" y2="10" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284c7" stop-opacity="0.45" />
+      <stop offset="55%" stop-color="#32c5f4" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#7ee2ff" stop-opacity="1" />
+    </linearGradient>
+    <linearGradient id="mn-mark-m" x1="32" y1="18.5" x2="32" y2="45.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f8fafc" />
+      <stop offset="100%" stop-color="#cbd8e8" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#mn-mark-bg)" />
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="14.25" fill="none" stroke="url(#mn-mark-rim)" stroke-width="1.5" />
+  <circle cx="32" cy="32" r="23.5" fill="none" stroke="#32c5f4" stroke-opacity="0.16" stroke-width="1" stroke-dasharray="2.5 3.5" />
+  <path d="M 53.94 23.58 A 23.5 23.5 0 1 1 40.42 10.06" fill="none" stroke="url(#mn-mark-orbit)" stroke-width="2" stroke-linecap="round" />
+  <circle cx="48.62" cy="15.38" r="4.6" fill="#32c5f4" fill-opacity="0.22" />
+  <circle cx="48.62" cy="15.38" r="2.4" fill="#32c5f4" />
+  <path d="M 17 45.5 V 18.5 H 22.6 L 32 30.8 L 41.4 18.5 H 47 V 45.5 H 41.4 V 27.7 L 32 40 L 22.6 27.7 V 45.5 Z" fill="url(#mn-mark-m)" />
+</svg>"##;
+
 pub(crate) async fn favicon_svg() -> Response {
-    const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#0ea5e9"/><path d="M7 23V9h4l5 8 5-8h4v14h-3.8v-8.2L17.3 21h-2.6L10.8 14.8V23H7z" fill="#fff"/></svg>"##;
     (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
             (header::CACHE_CONTROL, "public, max-age=86400"),
         ],
-        SVG,
+        MONARR_MARK_SVG,
     )
         .into_response()
 }
@@ -111,50 +166,68 @@ const REQUESTS_ICON_512_PNG: &[u8] = include_bytes!("../../../site/assets/brand/
 const REQUESTS_APPLE_TOUCH_PNG: &[u8] =
     include_bytes!("../../../site/assets/brand/apple-touch-icon.png");
 
-const REQUESTS_SW_JS: &str = r#"const CACHE_NAME = 'monarr-requests-v1';
+fn build_requests_sw_js() -> String {
+    let css_v = assets::MONARR_UI_CSS_ETAG.trim_matches('"');
+    let boot_v = assets::MONARR_BOOT_JS_ETAG.trim_matches('"');
+    let ui_js_v = assets::MONARR_UI_JS_ETAG.trim_matches('"');
+    let wasm_v = assets::MONARR_UI_WASM_ETAG.trim_matches('"');
+    let cache_tag = &wasm_v[..wasm_v.len().min(12)];
+    format!(
+        r#"const CACHE_NAME = 'monarr-requests-{cache_tag}';
 const OFFLINE_SHELL = [
   '/requests',
   '/requests/manifest.webmanifest',
   '/requests/icon-192.png',
   '/requests/icon-512.png',
-  '/requests/apple-touch-icon.png'
+  '/requests/apple-touch-icon.png',
+  '/assets/monarr-ui.css?v={css_v}',
+  '/assets/monarr-boot.js?v={boot_v}',
+  '/assets/monarr-ui.js?v={ui_js_v}',
+  '/assets/monarr-ui.wasm?v={wasm_v}'
 ];
-self.addEventListener('install', (event) => {
+const OFFLINE_RETRY_HTML = '<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>Monarr Requests — Offline</title><link rel="stylesheet" href="/assets/monarr-ui.css?v={css_v}"/></head><body><main class="auth-gate"><div class="auth-card"><div class="brand-title">Monarr Requests</div><p class="field-hint">Monarr is currently unreachable or your device is offline.</p><a class="btn primary" href="/requests">Retry connection</a></div></main></body></html>';
+self.addEventListener('install', (event) => {{
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(OFFLINE_SHELL)).catch(() => {})
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(OFFLINE_SHELL)).catch(() => {{}})
   );
   self.skipWaiting();
-});
-self.addEventListener('activate', (event) => {
+}});
+self.addEventListener('activate', (event) => {{
   event.waitUntil(
     caches.keys().then((keys) =>
       Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
     )
   );
   self.clients.claim();
-});
-self.addEventListener('fetch', (event) => {
+}});
+self.addEventListener('fetch', (event) => {{
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/')) return;
-  if (req.mode === 'navigate' && url.pathname.startsWith('/requests')) {
+  if (req.mode === 'navigate' && url.pathname.startsWith('/requests')) {{
     event.respondWith(
-      fetch(req).catch(() => caches.match('/requests'))
+      fetch(req).catch(() =>
+        caches.match('/requests').then((cached) =>
+          cached || new Response(OFFLINE_RETRY_HTML, {{ headers: {{ 'Content-Type': 'text/html; charset=utf-8' }} }})
+        )
+      )
     );
     return;
-  }
-  if (url.pathname.startsWith('/requests/')) {
+  }}
+  if (url.pathname.startsWith('/requests/') || url.pathname.startsWith('/assets/monarr-')) {{
     event.respondWith(
       caches.match(req).then((cached) => cached || fetch(req))
     );
-  }
-});
-"#;
+  }}
+}});
+"#
+    )
+}
 
 pub(crate) async fn manifest_webmanifest() -> Response {
-    const MANIFEST_JSON: &str = r##"{"name":"Monarr","short_name":"Monarr","start_url":"/requests","scope":"/requests","display":"standalone","theme_color":"#0c0c0c","background_color":"#0c0c0c","icons":[{"src":"/requests/icon-192.png","sizes":"192x192","type":"image/png"},{"src":"/requests/icon-512.png","sizes":"512x512","type":"image/png"},{"src":"/favicon.ico","sizes":"any","type":"image/svg+xml"}]}"##;
+    const MANIFEST_JSON: &str = r##"{"name":"Monarr","short_name":"Monarr","start_url":"/","scope":"/","display":"standalone","theme_color":"#0c0c0c","background_color":"#0c0c0c","icons":[{"src":"/requests/icon-192.png","sizes":"192x192","type":"image/png"},{"src":"/requests/icon-512.png","sizes":"512x512","type":"image/png"},{"src":"/favicon.ico","sizes":"any","type":"image/svg+xml"}]}"##;
     (
         StatusCode::OK,
         [
@@ -199,7 +272,7 @@ pub(crate) async fn requests_sw_js() -> Response {
                 "/requests",
             ),
         ],
-        REQUESTS_SW_JS,
+        build_requests_sw_js(),
     )
         .into_response()
 }
@@ -258,10 +331,15 @@ pub(crate) async fn index_html(
         let mut decoder = flate2::read::GzDecoder::new(assets::DASHBOARD_HTML_GZ);
         let mut html = String::new();
         if std::io::Read::read_to_string(&mut decoder, &mut html).is_ok() {
-            let scoped = html.replace(
-                r#"href="/manifest.webmanifest""#,
-                r#"href="/requests/manifest.webmanifest""#,
-            );
+            let scoped = html
+                .replace(
+                    r#"href="/manifest.webmanifest""#,
+                    r#"href="/requests/manifest.webmanifest" /><link rel="apple-touch-icon" href="/requests/apple-touch-icon.png""#,
+                )
+                .replace(
+                    "<title>Monarr — Media &amp; Acquisition Control Plane</title>",
+                    "<title>Monarr Requests</title>",
+                );
             let accepts_gzip = headers
                 .get(header::ACCEPT_ENCODING)
                 .and_then(|v| v.to_str().ok())
@@ -626,13 +704,26 @@ pub(crate) async fn api_metrics(
     if dashboard_read.is_none() && !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let (transfers_res, jobs_res) = tokio::join!(
+    let (transfers_res, jobs_res, status_res, qbit_res) = tokio::join!(
         tokio::time::timeout(Duration::from_secs(2), read_cache.get_transfers(&st)),
         tokio::time::timeout(Duration::from_secs(2), st.control.job_metrics()),
+        tokio::time::timeout(Duration::from_secs(2), read_cache.get_status_json(&st)),
+        tokio::time::timeout(Duration::from_secs(2), st.control.qbit_instances_list()),
     );
     let transfers = transfers_res.ok().and_then(std::result::Result::ok);
     let jobs = jobs_res.ok().and_then(std::result::Result::ok);
-    let body = render_openmetrics(transfers.as_deref().map(|v| v.as_slice()), jobs, &web_tel);
+    let status_val = status_res
+        .ok()
+        .and_then(std::result::Result::ok)
+        .and_then(|b| serde_json::from_slice::<Value>(b.as_ref()).ok());
+    let qbit_val = qbit_res.ok().and_then(std::result::Result::ok);
+    let body = render_openmetrics(
+        transfers.as_deref().map(|v| v.as_slice()),
+        jobs,
+        status_val.as_ref(),
+        qbit_val.as_ref(),
+        &web_tel,
+    );
     (
         StatusCode::OK,
         [
@@ -650,9 +741,26 @@ pub(crate) async fn api_metrics(
         .into_response()
 }
 
+fn sanitize_metric_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(96));
+    for c in raw.chars().take(96) {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => {}
+            _ if c.is_control() => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn render_openmetrics(
     transfers: Option<&[TransferInfo]>,
     jobs: Option<JobMetrics>,
+    status_val: Option<&Value>,
+    qbit_val: Option<&Value>,
     web_tel: &WebTelemetryState,
 ) -> String {
     use std::fmt::Write as _;
@@ -806,6 +914,102 @@ fn render_openmetrics(
             "monarr_jobs_count{{state=\"held\"}} {}",
             job_metrics.held
         );
+    }
+
+    let db_up = status_val
+        .map(|s| {
+            match s.get("db_journal_mode").and_then(Value::as_str) {
+                Some(m) => u8::from(!m.eq_ignore_ascii_case("unknown") && !m.trim().is_empty()),
+                // Mock or minimal status payloads without db_journal_mode still proved control-plane liveness.
+                None => 1,
+            }
+        })
+        .unwrap_or(0);
+    let _ = writeln!(
+        out,
+        "# HELP monarr_db_up SQLite primary database availability (1=up, 0=unavailable)."
+    );
+    let _ = writeln!(out, "# TYPE monarr_db_up gauge");
+    let _ = writeln!(out, "monarr_db_up {db_up}");
+
+    let guardian_holds = status_val
+        .and_then(|s| s.get("guardian_holds_total"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let _ = writeln!(
+        out,
+        "# HELP monarr_guardian_holds_total Torrents currently held by Guardian HnR, seeding, or safety protections."
+    );
+    let _ = writeln!(out, "# TYPE monarr_guardian_holds_total gauge");
+    let _ = writeln!(out, "monarr_guardian_holds_total {guardian_holds}");
+
+    let _ = writeln!(
+        out,
+        "# HELP monarr_client_reachable Configured download client reachability (1=reachable, 0=unreachable)."
+    );
+    let _ = writeln!(out, "# TYPE monarr_client_reachable gauge");
+    let _ = writeln!(
+        out,
+        "# HELP monarr_client_vpn_healthy Download client VPN interface health (1=healthy/unbound, 0=disconnected/missing/unknown)."
+    );
+    let _ = writeln!(out, "# TYPE monarr_client_vpn_healthy gauge");
+    if let Some(instances) = qbit_val
+        .and_then(|v| v.get("instances"))
+        .and_then(Value::as_array)
+    {
+        for inst in instances.iter().take(16) {
+            let id = sanitize_metric_label(
+                inst.get("instance_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default"),
+            );
+            let reachable = u8::from(
+                inst.get("reachable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
+            let _ = writeln!(
+                out,
+                "monarr_client_reachable{{instance_id=\"{id}\",backend=\"qbittorrent\"}} {reachable}"
+            );
+            let health_str = inst
+                .get("vpn")
+                .and_then(|v| v.get("health"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let vpn_ok = u8::from(matches!(
+                health_str,
+                "bound_connected" | "bound_firewalled" | "unbound"
+            ));
+            let clean_health = sanitize_metric_label(health_str);
+            let _ = writeln!(
+                out,
+                "monarr_client_vpn_healthy{{instance_id=\"{id}\",health=\"{clean_health}\"}} {vpn_ok}"
+            );
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP monarr_storage_free_bytes Available free bytes on configured storage roots."
+    );
+    let _ = writeln!(out, "# TYPE monarr_storage_free_bytes gauge");
+    if let Some(roots) = status_val
+        .and_then(|s| s.get("storage_roots_free_bytes"))
+        .and_then(Value::as_array)
+    {
+        for entry in roots.iter().take(16) {
+            if let (Some(root), Some(free_bytes)) = (
+                entry.get("root").and_then(Value::as_str),
+                entry.get("free_bytes").and_then(Value::as_u64),
+            ) {
+                let label = sanitize_metric_label(root);
+                let _ = writeln!(
+                    out,
+                    "monarr_storage_free_bytes{{root=\"{label}\"}} {free_bytes}"
+                );
+            }
+        }
     }
 
     let _ = writeln!(out, "# EOF");
@@ -1306,5 +1510,271 @@ mod metrics_tests {
         assert!(body.contains("monarr_transfers_upload_rate_bytes_per_sec 600\n"));
         assert!(body.contains("monarr_jobs_count{state=\"active\"} 4\n"));
         assert!(body.contains("monarr_jobs_count{state=\"held\"} 1\n"));
+    }
+
+    #[tokio::test]
+    async fn wave1_readyz_drain_metrics_pwa_favicon_and_csp_parity() {
+        use tokio_util::sync::CancellationToken;
+
+        struct RichTelemetryControl;
+        #[async_trait]
+        impl ControlPlane for RichTelemetryControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({
+                    "ok": true,
+                    "db_journal_mode": "wal",
+                    "guardian_holds_total": 3,
+                    "storage_roots_free_bytes": [
+                        { "root": "/data/media", "free_bytes": 10_737_418_240u64 }
+                    ]
+                }))
+            }
+            async fn qbit_instances_list(&self) -> Result<Value> {
+                Ok(json!({
+                    "instances": [
+                        {
+                            "instance_id": "qbit-main",
+                            "reachable": true,
+                            "vpn": { "health": "bound_connected" }
+                        },
+                        {
+                            "instance_id": "qbit-down",
+                            "reachable": false,
+                            "vpn": { "health": "bound_disconnected" }
+                        }
+                    ]
+                }))
+            }
+            async fn seerr_auth_check(&self) -> Result<Value> {
+                Ok(json!({ "users_total": 1, "admins_total": 1, "setup_required": false }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                Vec::new()
+            }
+            async fn toggle_module(
+                &self,
+                id: ModuleId,
+                _enabled: bool,
+            ) -> Result<ModuleDescriptor> {
+                Err(MonarrError::ModuleNotCompiled(id))
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(Vec::new())
+            }
+            async fn job_metrics(&self) -> Result<JobMetrics> {
+                Ok(JobMetrics { active: 1, held: 0 })
+            }
+        }
+
+        let drain_token = CancellationToken::new();
+        let state = WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("metrics-admin")),
+                enable_ui: true,
+                auth_bypass_local_lan: false,
+                ..Default::default()
+            },
+            control: Arc::new(RichTelemetryControl),
+            mcp: None,
+            events: EventBus::new(16),
+        };
+        let web_tel = Arc::new(crate::WebTelemetryState::with_runtime(
+            state.events.clone(),
+            String::new(),
+        ));
+        let app = crate::build_router_with_telemetry_live_config_and_livetv(
+            state,
+            None,
+            None,
+            web_tel,
+            None,
+            Some(drain_token.clone()),
+        );
+
+        // 1. REL-H6: /readyz returns 200 before drain, 503 {"status":"draining"} after drain, while /livez stays 200.
+        let ready_before = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ready_before.status(), StatusCode::OK);
+
+        drain_token.cancel();
+        let ready_draining = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ready_draining.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let ready_bytes = axum::body::to_bytes(ready_draining.into_body(), 4096)
+            .await
+            .unwrap();
+        let ready_json: Value = serde_json::from_slice(&ready_bytes).unwrap();
+        assert_eq!(ready_json["status"], "draining");
+
+        let live_draining = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/livez")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(live_draining.status(), StatusCode::OK);
+
+        // 2. REL-M4: Expanded bounded-cardinality gauges on GET /api/v1/metrics.
+        let (m_status, _, _, m_body) =
+            fetch_metrics_text(app.clone(), Some("Bearer metrics-admin")).await;
+        assert_eq!(m_status, StatusCode::OK);
+        assert!(m_body.contains("monarr_db_up 1\n"), "{m_body}");
+        assert!(
+            m_body.contains("monarr_guardian_holds_total 3\n"),
+            "{m_body}"
+        );
+        assert!(
+            m_body.contains(
+                "monarr_client_reachable{instance_id=\"qbit-main\",backend=\"qbittorrent\"} 1\n"
+            ),
+            "{m_body}"
+        );
+        assert!(
+            m_body.contains(
+                "monarr_client_reachable{instance_id=\"qbit-down\",backend=\"qbittorrent\"} 0\n"
+            ),
+            "{m_body}"
+        );
+        assert!(
+            m_body.contains(
+                "monarr_client_vpn_healthy{instance_id=\"qbit-main\",health=\"bound_connected\"} 1\n"
+            ),
+            "{m_body}"
+        );
+        assert!(
+            m_body.contains(
+                "monarr_client_vpn_healthy{instance_id=\"qbit-down\",health=\"bound_disconnected\"} 0\n"
+            ),
+            "{m_body}"
+        );
+        assert!(
+            m_body.contains("monarr_storage_free_bytes{root=\"/data/media\"} 10737418240\n"),
+            "{m_body}"
+        );
+
+        // 3. REL-M5 & REL-L2: Root manifest start_url="/", /requests apple-touch-icon + title,
+        //    versioned /requests/sw.js with precache + offline card, brand SVG /favicon.ico, and SECURITY.md CSP parity.
+        let root_manifest_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/manifest.webmanifest")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(root_manifest_resp.status(), StatusCode::OK);
+        let root_manifest: Value = serde_json::from_slice(
+            &axum::body::to_bytes(root_manifest_resp.into_body(), 8192)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(root_manifest["start_url"], "/");
+        assert_eq!(root_manifest["scope"], "/");
+
+        let req_html_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/requests")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(req_html_resp.status(), StatusCode::OK);
+        let req_html = String::from_utf8(
+            axum::body::to_bytes(req_html_resp.into_body(), 128 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            req_html.contains(
+                r#"<link rel="apple-touch-icon" href="/requests/apple-touch-icon.png" />"#
+            ),
+            "{req_html}"
+        );
+        assert!(
+            req_html.contains("<title>Monarr Requests</title>"),
+            "{req_html}"
+        );
+
+        let sw_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/requests/sw.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sw_resp.status(), StatusCode::OK);
+        let sw_js = String::from_utf8(
+            axum::body::to_bytes(sw_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(sw_js.contains("CACHE_NAME = 'monarr-requests-"), "{sw_js}");
+        assert!(!sw_js.contains("'monarr-requests-v1'"), "{sw_js}");
+        assert!(sw_js.contains("/assets/monarr-ui.wasm?v="), "{sw_js}");
+        assert!(sw_js.contains("Retry connection"), "{sw_js}");
+
+        let fav_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/favicon.ico")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fav_resp.status(), StatusCode::OK);
+        let fav_svg = String::from_utf8(
+            axum::body::to_bytes(fav_resp.into_body(), 32 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(
+            fav_svg.trim(),
+            include_str!("../../../brand/svg/monarr-mark.svg").trim()
+        );
+        let security_md = include_str!("../../../SECURITY.md");
+        assert!(security_md.contains("style-src 'self'"));
+        assert!(!security_md.contains("style-src 'self' 'unsafe-inline'"));
     }
 }

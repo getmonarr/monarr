@@ -1696,8 +1696,10 @@ pub(crate) async fn session_rbac_middleware(
     }
 
     let is_public = is_public_unauth_route(&method, &path);
+    let is_mcp_http_post =
+        method == Method::POST && path == st.mcp.as_ref().map_or("/mcp", |m| m.http_path());
     let is_self_authed = is_self_authed_external_route(eff_cfg, &method, &path)
-        || (method == Method::POST && path == st.mcp.as_ref().map_or("/mcp", |m| m.http_path()));
+        || (is_mcp_http_post && principal.as_ref().is_none_or(|p| p.is_admin));
     let is_compat_key = is_compat_api_key_route(&path);
     let is_seerr_path = path == "/seerr" || path.starts_with("/seerr/");
     let has_seerr_api_key = has_seerr_api_key_credential(req.headers(), req.uri().query());
@@ -8879,5 +8881,88 @@ mod tests {
             "/media/resume",
             Some("u-1")
         ));
+    }
+
+    #[tokio::test]
+    async fn seam1_tokenless_fresh_install_blocks_forwarded_proxy_headers() {
+        use axum::extract::ConnectInfo;
+        use std::net::SocketAddr;
+
+        struct ZeroUsersControl;
+        #[async_trait::async_trait]
+        impl monarr_kernel::ControlPlane for ZeroUsersControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<monarr_core::ModuleDescriptor> {
+                Vec::new()
+            }
+            async fn toggle_module(
+                &self,
+                id: monarr_core::ModuleId,
+                _enabled: bool,
+            ) -> Result<monarr_core::ModuleDescriptor> {
+                Err(MonarrError::ModuleNotCompiled(id))
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({ "redacted": true }))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn seerr_auth_check(&self) -> Result<Value> {
+                Ok(json!({ "users_total": 0, "admins_total": 0, "setup_required": true }))
+            }
+        }
+
+        let app = crate::build_router(
+            WebAppState {
+                cfg: crate::WebConfig {
+                    auth_token: None,
+                    auth_bypass_local_lan: false,
+                    ..Default::default()
+                },
+                control: Arc::new(ZeroUsersControl),
+                mcp: None,
+                events: crate::EventBus::default(),
+            },
+            None,
+        );
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 49152));
+
+        // Direct loopback with zero proxy headers still permits local bootstrap inspection when no token exists.
+        let mut direct_req = Request::builder()
+            .uri("/api/v1/status")
+            .body(Body::empty())
+            .unwrap();
+        direct_req.extensions_mut().insert(ConnectInfo(loopback));
+        let direct_resp = app.clone().oneshot(direct_req).await.unwrap();
+        assert_eq!(direct_resp.status(), StatusCode::OK);
+
+        // Any reverse-proxy or tunnel forwarding header over loopback MUST fail closed (401 Unauthorized).
+        for (hdr, val) in [
+            ("forwarded", "for=198.51.100.7;proto=https"),
+            ("x-forwarded-for", "198.51.100.7"),
+            ("x-real-ip", "198.51.100.7"),
+            ("x-forwarded-host", "monarr.example.com"),
+            ("x-forwarded-proto", "https"),
+            ("cf-connecting-ip", "198.51.100.7"),
+            ("true-client-ip", "198.51.100.7"),
+        ] {
+            for path in ["/api/v1/status", "/api/v1/config"] {
+                let mut proxied = Request::builder()
+                    .uri(path)
+                    .header(hdr, val)
+                    .body(Body::empty())
+                    .unwrap();
+                proxied.extensions_mut().insert(ConnectInfo(loopback));
+                let resp = app.clone().oneshot(proxied).await.unwrap();
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "Seam 1: proxied header '{hdr}' on {path} must deny tokenless loopback admin bypass"
+                );
+            }
+        }
     }
 }
