@@ -8,12 +8,13 @@ Participation in this repository is governed by the [Code of Conduct](CODE_OF_CO
 
 ## Development Toolchain
 
-- **Rust Toolchain:** Minimum Supported Rust Version is **Rust 1.99** (`rust-version = "1.99"` in [Cargo.toml](Cargo.toml)) with `rustfmt` and `clippy` components.
+- **Rust Toolchain:** Minimum Supported Rust Version is **Rust 1.99** (`rust-version = "1.99"` in [Cargo.toml](Cargo.toml), pinned to `1.99.1` via [rust-toolchain.toml](rust-toolchain.toml)) with `rustfmt` and `clippy` components.
 - **Web UI WASM Toolchain (only when modifying `crates/monarr-ui` or UI assets):**
   - `rustup target add wasm32-unknown-unknown`
   - `wasm-bindgen-cli` matching [crates/monarr-ui/Cargo.toml](crates/monarr-ui/Cargo.toml) (`wasm-bindgen = "=0.2.130"`)
-  - `wasm-opt` from **Binaryen** (enforced by [scripts/build_ui_wasm.sh](scripts/build_ui_wasm.sh); `MONARR_ALLOW_UNOPT_WASM=1` is available only for unoptimized local iteration)
-- **Recommended Security Tooling:** `gitleaks`, `cargo-deny`, and `cargo-audit` (used by repository CI workflows).
+  - `wasm-opt` **and** `wasm-split` from **Binaryen** (`version_134.a`+; both are required by [scripts/build_ui_wasm.sh](scripts/build_ui_wasm.sh) to optimize and split on-demand admin WASM modules)
+  - `node` (used solely as a build-time syntax & WebAssembly module instantiation verifier in [scripts/build_ui_wasm.sh](scripts/build_ui_wasm.sh) and for headless Playwright CSP smoke checks in `tests/browser/`; zero Node.js runtime exists in `monarr`)
+- **Recommended Security Tooling:** `gitleaks`, `cargo-deny`, and `cargo-audit` (enforced by repository CI workflows across root, `crates/monarr-ui`, and `tools/tear`).
 
 ### Shared Build Cache (`CARGO_TARGET_DIR`)
 
@@ -35,38 +36,51 @@ When working across multiple branches or git worktrees, set a shared `CARGO_TARG
 Run the workspace checks locally before opening a pull request:
 
 ```bash
-# 1. Formatting
+# 1. Formatting (workspace, monarr-ui, tools/tear)
 cargo fmt --all -- --check
+cargo fmt --manifest-path crates/monarr-ui/Cargo.toml --all -- --check
+cargo fmt --manifest-path tools/tear/Cargo.toml --all -- --check
 
-# 2. Zero-warning Clippy across all workspace targets
+# 2. Zero-warning Clippy across workspace & wasm32 UI targets
 cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --manifest-path crates/monarr-ui/Cargo.toml --target wasm32-unknown-unknown --all-targets -- -D warnings
 
-# 3. Workspace library tests
-cargo test --locked --workspace --lib
+# 3. Workspace tests (cap test threads at 2 and disable debug symbols to bound peak RSS)
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked --workspace --all-targets -- --test-threads=2
 
-# 4. Lean feature-profile compilation checks (matching bin/monarr/Cargo.toml)
-cargo check --locked -p monarr --no-default-features
-cargo check --locked -p monarr --no-default-features --features nas-mediacenter
-cargo check --locked -p monarr --no-default-features --features "bt-external,mcp"
+# 4. Lean feature-profile & standalone crate Clippy checks (matching bin/monarr/Cargo.toml)
+cargo clippy --locked -p monarr --no-default-features --bins -- -D warnings
+cargo clippy --locked -p monarr --no-default-features --features nas-mediacenter --bins -- -D warnings
+cargo clippy --locked -p monarr --no-default-features --features arr-ecosystem --bins -- -D warnings
+cargo clippy --locked -p monarr --no-default-features --features "bt-external,mcp" --bins -- -D warnings
+cargo clippy --locked -p monarr-clients --all-targets -- -D warnings
+
+# 5. Multi-lockfile supply-chain & docs parity checks
+cargo deny --locked check
+cargo deny --locked --manifest-path crates/monarr-ui/Cargo.toml check
+cargo deny --locked --manifest-path tools/tear/Cargo.toml check
+python3 scripts/ci/check_docs_parity.py
 ```
 
 Additional targeted checks when modifying specific subsystems:
 
 - **qBittorrent & external download clients (`crates/monarr-clients`, `crates/monarr-metainfo`, `crates/monarr-crossseed`, `crates/monarr-guardian`):**
   ```bash
-  cargo test --locked -p monarr-clients --all-targets
+  cargo clippy --locked -p monarr-clients --all-targets -- -D warnings
+  cargo test --locked -p monarr-clients --all-targets -- --test-threads=2
   cargo test --locked -p monarr-crossseed --lib
   cargo test --locked -p monarr-guardian --lib
-  cargo deny --locked check
   ```
-- **Embedded Leptos WASM UI (`crates/monarr-ui`, `crates/monarr-web/src/ui`):**
+- **Embedded Leptos WASM UI & Headless Browser CSP Smoke (`crates/monarr-ui`, `crates/monarr-web/src/ui`, `tests/browser/`):**
   ```bash
   ./scripts/build_ui_wasm.sh
+  (cd tests/browser && npm ci && MONARR_BIN=../../target/debug/monarr node csp-smoke.mjs)
   ```
-  The combined gzipped bundle (`monarr_ui_bg.wasm` + `monarr_ui.js` + `monarr_ui.css` + `monarr_boot.js` + `globe.min.js`) must stay **<= 1 MiB (`1048576` bytes)**; the script warns above `921600` bytes (`900 KiB`).
-- **Python assistant & verifier tooling (`docker/assistant/`, `scripts/`):**
+  Both `wasm-opt` and `wasm-split` are mandatory (`scripts/build_ui_wasm.sh` fails closed without them; there is no unoptimized WASM bypass flag). The startup gzipped bundle (`monarr_ui_bg.wasm` + `monarr_ui.js` + `monarr_ui.css` + `monarr_boot.js`) must stay **<= 1 MiB (`1048576` bytes)** (warning above `921600` bytes / `900 KiB`), and the on-demand globe split (`globe.min.js` + `monarr_globe.js` + `monarr_globe_bg.wasm`) must stay **<= 64 KiB (`65536` bytes)**.
+- **Python assistant, docs parity & verifier tooling (`docker/assistant/`, `scripts/`):**
   ```bash
   python3 -m unittest docker/assistant/test_assistant_server.py scripts/test_monarr_pr_verifier.py
+  python3 scripts/ci/check_docs_parity.py --self-test
   ```
 
 ## Privacy & Anti-Leak Hygiene

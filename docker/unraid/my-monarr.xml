@@ -1,6 +1,6 @@
 <?xml version="1.0"?>
 <!--
-  Unraid Community Applications template for Monarr (pure Rust, MIT/Apache-2.0, zero GPLv3+ binaries bundled).
+  Unraid Community Applications template for Monarr (Monarr binary is 100% MIT/Apache-2.0 pure Rust with zero GPLv3+ binaries; official container aggregates unmodified Debian `ffmpeg` out-of-process and omits `qbittorrent-nox`).
 
   Companion qBittorrent v5.3.1 (WebAPI 2.16.2) Sidecar Notes:
     - Recommended official upstream images (pinned digests in deploy/qbit-release-manifest.json):
@@ -25,7 +25,7 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/getmonarr/monarr/issues</Support>
   <Project>https://github.com/getmonarr/monarr</Project>
-  <Overview>Monarr is a single-binary, pure-Rust control plane (MIT/Apache-2.0, zero bundled GPLv3+ binaries) consolidating the *arr media stack, indexer aggregation, tight unmodified qBittorrent v5.3.1 (WebAPI 2.16.2, plus 4.x/5.x fleet, Transmission &amp; Usenet/NZB) integration, cross-seeding, HnR/hardlink guardianship, Horizon schedule radar, built-in media server, zero-Node.js embedded WASM Web UI, MCP server, and Zero-Config Transition Studio.&#xD;
+  <Overview>Monarr is a single-binary, pure-Rust control plane (Monarr binary is 100% MIT/Apache-2.0 pure Rust with zero GPLv3+ binaries; official container aggregates unmodified Debian ffmpeg out-of-process and omits qbittorrent-nox) consolidating the *arr media stack, indexer aggregation, tight unmodified qBittorrent v5.3.1 (WebAPI 2.16.2, plus 4.x/5.x fleet, Transmission &amp; Usenet/NZB) integration, cross-seeding, HnR/hardlink guardianship, Horizon schedule radar, built-in media server, zero-Node.js embedded WASM Web UI, MCP server, and Zero-Config Transition Studio.&#xD;
 &#xD;
 Companion qBittorrent v5.3.1 Sidecar Setup:&#xD;
 - Pull an unmodified upstream sidecar (e.g. qbittorrentofficial/qbittorrent-nox:5.3.1-1 for libtorrent 2.1, or 5.3.1-lt1-1 for libtorrent 1.2 heavy seeders; see docs/QBITTORRENT_INTEGRATION.md for pinned SHA-256 digests).&#xD;
