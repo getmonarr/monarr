@@ -299,6 +299,11 @@ impl TelemetryDb {
         }
         let flags =
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let readonly_pragmas = "PRAGMA query_only = ON;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -4000;
+             PRAGMA mmap_size = 0;";
         let conn = if allow_corrupt_readonly {
             if crate::Database::has_live_cli_socket_or_writer(path)? {
                 return Err(MonarrError::Database(format!(
@@ -311,7 +316,7 @@ impl TelemetryDb {
             let has_nonempty_wal = std::fs::metadata(Path::new(&wal_os))
                 .map(|m| m.len() > 0)
                 .unwrap_or(false);
-            if !has_nonempty_wal {
+            let c = if !has_nonempty_wal {
                 if let Some(uri) = crate::schema::sqlite_immutable_readonly_uri(path) {
                     Connection::open_with_flags(&uri, flags | rusqlite::OpenFlags::SQLITE_OPEN_URI)
                         .map_err(|e| MonarrError::Database(e.to_string()))?
@@ -322,20 +327,68 @@ impl TelemetryDb {
             } else {
                 Connection::open_with_flags(path, flags)
                     .map_err(|e| MonarrError::Database(e.to_string()))?
-            }
+            };
+            c.execute_batch(readonly_pragmas).map_err(|e| {
+                MonarrError::Database(format!("telemetry read-only pragma failed: {e}"))
+            })?;
+            c
         } else {
-            Connection::open_with_flags(path, flags)
-                .map_err(|e| MonarrError::Database(e.to_string()))?
+            let primary = Connection::open_with_flags(path, flags)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let probe = primary.execute_batch(readonly_pragmas).and_then(|()| {
+                primary.query_row("PRAGMA application_id;", [], |r| r.get::<_, i32>(0))
+            });
+            match probe {
+                Ok(_) => primary,
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if matches!(
+                        err.code,
+                        rusqlite::ErrorCode::CannotOpen | rusqlite::ErrorCode::ReadOnly
+                    ) =>
+                {
+                    drop(primary);
+                    let mut wal_os = path.as_os_str().to_os_string();
+                    wal_os.push("-wal");
+                    let mut shm_os = path.as_os_str().to_os_string();
+                    shm_os.push("-shm");
+                    let has_nonempty_wal = std::fs::metadata(Path::new(&wal_os))
+                        .map(|m| m.len() > 0)
+                        .unwrap_or(false);
+                    let has_shm = std::fs::symlink_metadata(Path::new(&shm_os)).is_ok();
+                    if !has_nonempty_wal
+                        && !has_shm
+                        && !crate::Database::has_live_cli_socket_or_writer(path)?
+                    {
+                        if let Some(uri) = crate::schema::sqlite_immutable_readonly_uri(path) {
+                            let c = Connection::open_with_flags(
+                                &uri,
+                                flags | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+                            )
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                            c.execute_batch(readonly_pragmas).map_err(|e| {
+                                MonarrError::Database(format!(
+                                    "telemetry read-only pragma failed: {e}"
+                                ))
+                            })?;
+                            c
+                        } else {
+                            return Err(MonarrError::Database(format!(
+                                "telemetry read-only pragma failed: {err}"
+                            )));
+                        }
+                    } else {
+                        return Err(MonarrError::Database(format!(
+                            "telemetry read-only pragma failed: {err}"
+                        )));
+                    }
+                }
+                Err(e) => {
+                    return Err(MonarrError::Database(format!(
+                        "telemetry read-only pragma failed: {e}"
+                    )));
+                }
+            }
         };
-
-        conn.execute_batch(
-            "PRAGMA query_only = ON;
-             PRAGMA busy_timeout = 5000;
-             PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -4000;
-             PRAGMA mmap_size = 0;",
-        )
-        .map_err(|e| MonarrError::Database(format!("telemetry read-only pragma failed: {e}")))?;
 
         Self::verify_telemetry_db_identity(&conn, true, allow_corrupt_readonly)?;
 

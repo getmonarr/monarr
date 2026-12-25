@@ -870,6 +870,18 @@ mod tests {
         let link_bin = tmp.path().join("link_tool");
         symlink(&real_bin, &link_bin)?;
 
+        #[cfg(target_os = "linux")]
+        if let Err(probe_err) = probe_native_sandbox_capability() {
+            let err = confined_std_command(&link_bin, &link_dir, false).expect_err(
+                "confined_std_command must fail closed when Linux bwrap sandbox is unavailable",
+            );
+            assert!(
+                err.to_string().contains("bwrap") && err.to_string().contains("usenet-worker"),
+                "expected actionable bwrap/usenet-worker error, got: {err} (probe: {probe_err})"
+            );
+            return Ok(());
+        }
+
         let cmd = confined_std_command(&link_bin, &link_dir, false)?;
         let envs: BTreeMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
         for (key, value) in [

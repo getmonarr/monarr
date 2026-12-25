@@ -38,25 +38,11 @@ monarr*.toml
 # Private compliance/tracker research never enters build contexts or release images
 docs/private-trackers/
 
-# Local IDE state & standalone website/brand assets
-# (Retain only the PWA PNG icons and brand mark SVG embedded by monarr-web at compile time.)
+# Local IDE state & standalone website deployment scripts
+# (`brand/` and `site/` are retained for `xtask bundle` parity checks and embedded PWA/mark assets in `builder`; zero site/brand files are copied into `runtime`.)
 .vscode/
 .idea/
 *.swp
-brand/
-!brand/
-brand/*
-!brand/svg/
-brand/svg/*
-!brand/svg/monarr-mark.svg
-site/
-!site/
-site/*
-!site/assets/
-site/assets/*
-!site/assets/brand/
-site/assets/brand/*
-!site/assets/brand/*.png
 deploy/website/
 
 /usenet-work/

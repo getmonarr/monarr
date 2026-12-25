@@ -174,12 +174,12 @@ jobs:
         run: cargo deny --locked check
 
       - name: Run cargo-deny check (crates/monarr-ui/Cargo.lock)
-        run: cargo deny --locked --manifest-path crates/monarr-ui/Cargo.toml check --config deny.toml
+        run: cargo deny --locked --manifest-path crates/monarr-ui/Cargo.toml check
 
       - name: Run cargo-deny check (tools/tear/Cargo.lock advisories, bans & licenses)
         run: |
           if [ -f tools/tear/Cargo.lock ]; then
-            cargo deny --locked --manifest-path tools/tear/Cargo.toml check --config deny.toml advisories bans licenses
+            cargo deny --locked --manifest-path tools/tear/Cargo.toml check advisories bans licenses
           fi
 
   wasm-ui-bundle:

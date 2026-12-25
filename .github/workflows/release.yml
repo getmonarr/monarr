@@ -12,7 +12,7 @@ on:
         default: true
         type: boolean
       release_version:
-        description: "Optional version tag label override for workflow_dispatch dry runs (e.g. v0.1.1-rc.1)"
+        description: "Optional version tag label override for workflow_dispatch dry runs (e.g. v0.1.2-rc.1)"
         required: false
         default: ""
         type: string
@@ -79,7 +79,7 @@ jobs:
             elif [[ "$REF_NAME" == v* ]]; then
               tag="${REF_NAME}"
             else
-              tag="v0.1.1-dryrun.${git_sha}"
+              tag="v0.1.2-dryrun.${git_sha}"
             fi
           fi
           if [[ "$tag" != v* ]]; then
@@ -173,9 +173,9 @@ jobs:
           cargo fmt --manifest-path crates/monarr-ui/Cargo.toml --all -- --check
           cargo fmt --manifest-path tools/tear/Cargo.toml --all -- --check
           cargo deny --locked check
-          cargo deny --locked --manifest-path crates/monarr-ui/Cargo.toml check --config deny.toml
+          cargo deny --locked --manifest-path crates/monarr-ui/Cargo.toml check
           if [ -f tools/tear/Cargo.lock ]; then
-            cargo deny --locked --manifest-path tools/tear/Cargo.toml check --config deny.toml advisories bans licenses
+            cargo deny --locked --manifest-path tools/tear/Cargo.toml check advisories bans licenses
           fi
 
       - name: Install pinned Binaryen (version_134.a) & build verified WASM UI bundle

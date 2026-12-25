@@ -119,8 +119,8 @@ WORKDIR /src
 
 COPY Cargo.toml Cargo.lock monarr.example.toml ./
 COPY docs/MCP_AND_API_AGENT_GUIDE.md docs/MCP_AND_API_AGENT_GUIDE.md
-COPY brand/svg brand/svg
-COPY site/assets/brand site/assets/brand
+COPY brand brand
+COPY site site
 COPY crates crates
 COPY bin bin
 COPY --from=ui-builder /src/crates/monarr-web/src/ui/dist crates/monarr-web/src/ui/dist
@@ -582,7 +582,7 @@ CMD ["serve"]
 
 FROM runtime-base AS runtime-prebuilt
 ARG TARGETARCH
-ARG MONARR_VERSION=0.1.1
+ARG MONARR_VERSION=0.1.2
 ARG MONARR_GIT_SHA=""
 LABEL org.opencontainers.image.title="Monarr" \
       org.opencontainers.image.description="Single-binary modular Rust *arr, deep qBittorrent fleet, media server, and MCP control plane" \
@@ -595,7 +595,7 @@ RUN sha256sum /usr/local/bin/monarr | awk '{print $1}' > /usr/local/share/monarr
     && chmod 0444 /usr/local/share/monarr.sha256
 
 FROM runtime-base AS runtime
-ARG MONARR_VERSION=0.1.1
+ARG MONARR_VERSION=0.1.2
 ARG MONARR_GIT_SHA=""
 ARG MONARR_BINARY_SHA256=""
 LABEL org.opencontainers.image.title="Monarr" \

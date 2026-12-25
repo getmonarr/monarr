@@ -10,6 +10,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.1.2] - 2026-12-25
+
+Read-only volume/snapshot SQLite verification and multi-arch CI/Docker parity patch release.
+
+### Fixed
+
+- **Read-only volume & ZFS snapshot `monarr db check [--telemetry]` (`monarr-db`):** Added a guarded `SQLITE_CANTOPEN` / `SQLITE_READONLY` `immutable=1` fallback when opening cleanly checkpointed WAL databases on read-only mounts (`-v ...:/verify:ro` in `scripts/release/activate.sh` or read-only ZFS snapshots) with zero `-wal`/`-shm` sidecars and zero live writers, while preserving `HIGH-SYS-2` (never using `immutable=1` on writable directories and failing closed if uncheckpointed `-wal` frames exist).
+- **CI, `cargo-deny 0.20+` & clean-context Docker Buildx parity:** Removed deprecated `--config deny.toml` subcommand flag for `cargo-deny 0.20+` compatibility, retained full `brand/` and `site/` trees in the `Dockerfile` `builder` stage for `xtask bundle` parity checks (`0` bytes added to `runtime`), and verified fail-closed `bwrap` confinement checks on Ubuntu 24.04 runners without `bubblewrap`.
+
+---
+
 ## [0.1.1] - 2026-12-25
 
 Production durability, fleet VPN/egress governance, AppSec/MCP isolation, Day-0/Day-2 operations, and signed multi-arch release engineering patch release.
@@ -132,6 +143,7 @@ Initial public release of the **Monarr** unified modular Rust control plane.
 
 - **Historical standalone `monarr-bt` releases (`monarr-bt-v0.1.0` – `monarr-bt-v0.2.0`):** Previously developed in this monorepo and subsequently extracted into the dedicated repository [getmonarr/monarr-bt](https://github.com/getmonarr/monarr-bt).
 
-[Unreleased]: https://github.com/getmonarr/monarr/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/getmonarr/monarr/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/getmonarr/monarr/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/getmonarr/monarr/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/getmonarr/monarr/releases/tag/v0.1.0

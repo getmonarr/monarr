@@ -400,9 +400,67 @@ impl Database {
                     }
                 }
             } else {
-                // HIGH-SYS-2: Never set `immutable=1` on non-recovery read-only opens.
-                Connection::open_with_flags(path, flags)
-                    .map_err(|e| MonarrError::Database(e.to_string()))?
+                // HIGH-SYS-2: Never set `immutable=1` on writable directories where a concurrent
+                // writer could appear. Only fall back to `immutable=1` when SQLite WAL pager setup
+                // fails with `SQLITE_CANTOPEN` on a read-only directory/mount (e.g. `:ro` container
+                // volume or ZFS snapshot) AND no `-wal`/`-shm` sidecars or live writers exist.
+                let primary = Connection::open_with_flags(path, flags)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let probe = primary
+                    .execute_batch(
+                        "PRAGMA query_only = ON;
+                         PRAGMA busy_timeout = 5000;
+                         PRAGMA temp_store = MEMORY;
+                         PRAGMA cache_size = -12000;
+                         PRAGMA mmap_size = 0;",
+                    )
+                    .and_then(|()| {
+                        primary.query_row("PRAGMA application_id;", [], |r| r.get::<_, i32>(0))
+                    });
+                match probe {
+                    Ok(_) => primary,
+                    Err(rusqlite::Error::SqliteFailure(err, _))
+                        if matches!(
+                            err.code,
+                            rusqlite::ErrorCode::CannotOpen | rusqlite::ErrorCode::ReadOnly
+                        ) =>
+                    {
+                        drop(primary);
+                        let mut wal_os = path.as_os_str().to_os_string();
+                        wal_os.push("-wal");
+                        let mut shm_os = path.as_os_str().to_os_string();
+                        shm_os.push("-shm");
+                        let has_nonempty_wal = std::fs::metadata(Path::new(&wal_os))
+                            .map(|m| m.len() > 0)
+                            .unwrap_or(false);
+                        let has_shm = std::fs::symlink_metadata(Path::new(&shm_os)).is_ok();
+                        if !has_nonempty_wal
+                            && !has_shm
+                            && !Self::has_live_cli_socket_or_writer(path)?
+                        {
+                            if let Some(uri) = sqlite_immutable_readonly_uri(path) {
+                                Connection::open_with_flags(
+                                    &uri,
+                                    flags | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+                                )
+                                .map_err(|e| MonarrError::Database(e.to_string()))?
+                            } else {
+                                return Err(MonarrError::Database(format!(
+                                    "read-only pragma setup failed: {err}"
+                                )));
+                            }
+                        } else {
+                            return Err(MonarrError::Database(format!(
+                                "read-only pragma setup failed: {err}"
+                            )));
+                        }
+                    }
+                    Err(e) => {
+                        return Err(MonarrError::Database(format!(
+                            "read-only pragma setup failed: {e}"
+                        )));
+                    }
+                }
             };
             return Self::configure_and_migrate(conn, Some(path), true, opts);
         }
@@ -3034,5 +3092,63 @@ mod tests {
             downgrade_err.contains("newer than") && downgrade_err.contains("restore-snapshot"),
             "unexpected downgrade error: {downgrade_err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_readonly_and_telemetry_check_readonly_succeed_on_0555_readonly_dir_wal_db() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root bypasses 0555 DAC permission checks; run non-root assertion when euid != 0.
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+
+        let dir = tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src_main = src_dir.join("monarr.db");
+        let src_tel = src_dir.join("telemetry.db");
+        {
+            let _db = Database::open(&src_main).unwrap();
+            let _tel = crate::TelemetryDb::open(&src_tel).unwrap();
+        }
+
+        let ro_dir = dir.path().join("verify-ro");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        let ro_main = ro_dir.join("monarr.db");
+        let ro_tel = ro_dir.join("telemetry.db");
+        std::fs::copy(&src_main, &ro_main).unwrap();
+        std::fs::copy(&src_tel, &ro_tel).unwrap();
+        let main_bytes = std::fs::read(&ro_main).unwrap();
+        let tel_bytes = std::fs::read(&ro_tel).unwrap();
+
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        struct RestorePerms(std::path::PathBuf);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _guard = RestorePerms(ro_dir.clone());
+
+        let ro_db = Database::open_readonly(&ro_main).unwrap();
+        assert_eq!(ro_db.quick_check().await.unwrap(), vec!["ok".to_string()]);
+        drop(ro_db);
+
+        let tel_rows = crate::TelemetryDb::check_readonly(&ro_tel, false, false).unwrap();
+        assert_eq!(tel_rows, vec!["ok".to_string()]);
+
+        assert_eq!(std::fs::read(&ro_main).unwrap(), main_bytes);
+        assert_eq!(std::fs::read(&ro_tel).unwrap(), tel_bytes);
+        assert!(!ro_dir.join("monarr.db-shm").exists());
+        assert!(!ro_dir.join("telemetry.db-shm").exists());
+
+        // If a non-empty `-wal` exists inside a 0555 directory, non-recovery `open_readonly`
+        // must fail closed rather than silently dropping uncheckpointed frames via `immutable=1`.
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(ro_dir.join("monarr.db-wal"), b"uncheckpointed-wal-header").unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(Database::open_readonly(&ro_main).is_err());
     }
 }

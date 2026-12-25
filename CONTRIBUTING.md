@@ -69,8 +69,8 @@ cargo clippy --locked -p monarr-clients --all-targets -- -D warnings
 
 # 6. Multi-lockfile supply-chain & docs parity checks
 cargo deny --locked check
-cargo deny --locked --manifest-path crates/monarr-ui/Cargo.toml check --config deny.toml
-cargo deny --locked --manifest-path tools/tear/Cargo.toml check --config deny.toml advisories bans licenses
+cargo deny --locked --manifest-path crates/monarr-ui/Cargo.toml check
+cargo deny --locked --manifest-path tools/tear/Cargo.toml check advisories bans licenses
 python3 scripts/ci/check_docs_parity.py
 ```
 
@@ -83,7 +83,7 @@ Additional targeted checks when modifying specific subsystems:
   cargo test --locked -p monarr-crossseed --lib -- --test-threads=2
   cargo test --locked -p monarr-guardian --all-targets -- --test-threads=2
   cargo deny --locked check
-  cargo deny --locked --manifest-path crates/monarr-ui/Cargo.toml check --config deny.toml
+  cargo deny --locked --manifest-path crates/monarr-ui/Cargo.toml check
   ```
 - **Embedded Leptos WASM UI & Headless Browser CSP Smoke (`crates/monarr-ui`, `crates/monarr-web/src/ui`, `tests/browser/`):**
   ```bash
