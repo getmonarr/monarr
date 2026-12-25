@@ -347,13 +347,13 @@ health() {
   mode="$2"
   check_assets="${3:-0}"
   MONARR_ACTIVATE_API_KEY="$api_key" "$PY_BIN" -IB - "$monarr_url" "$target_ver" "$mode" "$expected_modules" "$assets_json" "$check_assets" <<'\''PY'\''
-import gzip
 import hashlib
 import json
 import os
 import sys
 import time
 import urllib.request as u
+import zlib
 
 base_url = sys.argv[1].rstrip("/")
 target_ver = sys.argv[2]
@@ -408,7 +408,7 @@ while True:
                     assert r.status == 200
                     body = r.read()
                     if r.headers.get("Content-Encoding") == "gzip":
-                        body = gzip.decompress(body)
+                        body = zlib.decompress(body, 16 + zlib.MAX_WBITS)
                     actual_hex = hashlib.sha256(body).hexdigest()
                     assert actual_hex == expected_hex, f"asset {route} sha256 {actual_hex} != {expected_hex}"
         if mode == "drain":
