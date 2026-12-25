@@ -89,7 +89,7 @@
 
     <!-- Headline & Subtitle -->
     <text x="0" y="194" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="30" font-weight="700" fill="#f1f5f9">All *arr workflows. One static Rust binary.</text>
-    <text x="0" y="232" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="17.5" font-weight="400" fill="#9fb0c7">6 archetypes · 25 Cargo features · dual-mode BitTorrent · POSIX provenance</text>
+    <text x="0" y="232" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="17.5" font-weight="400" fill="#9fb0c7">6 archetypes · 26 runtime modules · qBittorrent fleet · POSIX provenance</text>
     <text x="0" y="260" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="17.5" font-weight="400" fill="#9fb0c7">Write-only AES-256-GCM vault · Zero Node.js runtime · Native MCP server</text>
 
     <!-- Verified Spec Bar -->

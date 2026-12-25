@@ -1139,7 +1139,9 @@ async fn send(
 
 #[tokio::test]
 async fn retention_restore_requires_operator_and_server_owned_paths() {
-    let (st, _) = parity_state(Some("adm-tok"));
+    let (mut st, _) = parity_state(Some("adm-tok"));
+    assert!(!st.cfg.enable_mcp_http);
+    st.cfg.enable_mcp_http = true;
     let app = build_router(st, None);
     let path = "/api/v1/retention/queue/rq:fixture/restore";
     let (code, _) = send(
@@ -1173,7 +1175,9 @@ async fn retention_restore_requires_operator_and_server_owned_paths() {
 
 #[tokio::test]
 async fn parity_01_02_library_tv_movies_import_profiles_and_retention() {
-    let (st, _) = parity_state(Some("adm-tok"));
+    let (mut st, _) = parity_state(Some("adm-tok"));
+    assert!(!st.cfg.enable_mcp_http);
+    st.cfg.enable_mcp_http = true;
     let app = build_router(st, None);
 
     let (s, v) = send(
@@ -1773,7 +1777,9 @@ async fn prowlarr_and_torznab_walks_use_live_credentials_and_reject_ambiguous_ke
 
 #[tokio::test]
 async fn prowlarr_scoped_search_paging_and_bulk_grab() {
-    let (st, _) = parity_state(Some("adm-tok"));
+    let (mut st, _) = parity_state(Some("adm-tok"));
+    assert!(!st.cfg.enable_mcp_http);
+    st.cfg.enable_mcp_http = true;
     let app = build_router(st, None);
     let mut rows = Vec::new();
     for offset in [0, 2] {
@@ -1837,7 +1843,9 @@ async fn prowlarr_scoped_search_paging_and_bulk_grab() {
 
 #[tokio::test]
 async fn parity_03_04_prowlarr_torznab_and_recyclarr_409_conflict() {
-    let (st, _) = parity_state(Some("adm-tok"));
+    let (mut st, _) = parity_state(Some("adm-tok"));
+    assert!(!st.cfg.enable_mcp_http);
+    st.cfg.enable_mcp_http = true;
     let app = build_router(st, None);
 
     let (s, _) = send(
@@ -2113,7 +2121,9 @@ async fn parity_03_04_prowlarr_torznab_and_recyclarr_409_conflict() {
 
 #[tokio::test]
 async fn orphan_stage_aliases_require_exact_selection_and_authenticated_review() {
-    let (st, _) = parity_state(Some("adm-tok"));
+    let (mut st, _) = parity_state(Some("adm-tok"));
+    assert!(!st.cfg.enable_mcp_http);
+    st.cfg.enable_mcp_http = true;
     let app = build_router(st, None);
     for route in [
         "/api/v1/guardian/orphans/stage",
@@ -2163,7 +2173,9 @@ async fn orphan_stage_aliases_require_exact_selection_and_authenticated_review()
 
 #[tokio::test]
 async fn parity_05_06_07_08_09_12_routes_and_crossseed_webhook_secret() {
-    let (st, _) = parity_state(Some("adm-tok"));
+    let (mut st, _) = parity_state(Some("adm-tok"));
+    assert!(!st.cfg.enable_mcp_http);
+    st.cfg.enable_mcp_http = true;
     let app = build_router(st, None);
 
     // Cross-Seed webhook secret enforcement (rejects wrong/missing token, accepts valid token)
@@ -2406,7 +2418,9 @@ async fn parity_10_argon2id_rbac_sessions_requests_issues_and_notifications() {
     assert!(hasher.verify_password("hunter2-nas", &hash).await.unwrap());
     assert!(!hasher.verify_password("wrong-pass", &hash).await.unwrap());
 
-    let (st, _) = parity_state(Some("adm-tok"));
+    let (mut st, _) = parity_state(Some("adm-tok"));
+    assert!(!st.cfg.enable_mcp_http);
+    st.cfg.enable_mcp_http = true;
     let app = build_router(st, None);
 
     let login_resp = app
@@ -2637,7 +2651,9 @@ async fn parity_10_argon2id_rbac_sessions_requests_issues_and_notifications() {
 
 #[tokio::test]
 async fn parity_11_and_cleared_sonarr_radarr_compat_routes() {
-    let (st, _) = parity_state(Some("adm-tok"));
+    let (mut st, _) = parity_state(Some("adm-tok"));
+    assert!(!st.cfg.enable_mcp_http);
+    st.cfg.enable_mcp_http = true;
     let app = build_router(st, None);
 
     for (m, u, b) in [
@@ -4085,7 +4101,9 @@ async fn fix01_web_api_parity_fixes_verified() {
 
 #[tokio::test]
 async fn youtube_takeout_and_cookies_sync_routes_enforce_auth_and_succeed() {
-    let (st, _) = parity_state(Some("adm-tok"));
+    let (mut st, _) = parity_state(Some("adm-tok"));
+    assert!(!st.cfg.enable_mcp_http);
+    st.cfg.enable_mcp_http = true;
     let app = build_router(st, None);
 
     let (s, _) = send(

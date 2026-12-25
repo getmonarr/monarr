@@ -4,8 +4,11 @@
 //! stopping an active seed. Tracker, seeder, reader and file checks all stay.
 use super::*;
 use crate::tagging;
+#[cfg(test)]
 use monarr_clients::QbittorrentBackend;
-use monarr_core::{SafetyDecision, ScheduledWriteGate, TransferFilePriority, TransferInfo};
+use monarr_core::{
+    SafetyDecision, ScheduledWriteGate, TransferBackend, TransferFilePriority, TransferInfo,
+};
 use monarr_db::rusqlite::{Connection, TransactionBehavior};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -156,7 +159,7 @@ impl Verified {
 pub(crate) struct PackGuard {
     engine: GuardianEngine,
     gate: Arc<dyn ScheduledWriteGate>,
-    client: Arc<QbittorrentBackend>,
+    client: Arc<dyn TransferBackend>,
     policy: StoragePolicy,
     original: TransferInfo,
     decision: SafetyDecision,
@@ -190,15 +193,23 @@ impl PackGuard {
         let e = &self.engine;
         let hash = &self.original.info_hash;
         let fresh = e
-            .inspect_cleared_seed(&self.client, hash, &self.policy, true)
+            .inspect_cleared_seed(self.client.as_ref(), hash, &self.policy, true)
             .await?;
         self.client.validate_removal(&fresh)?;
         e.check_recycle_authority(&self.gate, MediaKind::Tv, &self.policy)
             .await?;
-        let decision = e.seed_decision(&self.original, &self.policy)?;
+        let local_original =
+            crate::withdrawal::localize_transfer(self.client.as_ref(), &self.original)?;
+        let decision = e.seed_decision(&local_original, &self.policy)?;
+        let clients = e.transfers.bt_backends().await;
+        for other in clients.iter().filter(|c| !Arc::ptr_eq(c, &self.client)) {
+            if other.get_transfer(hash).await?.is_some() {
+                return Err(held());
+            }
+        }
         if !same_pack(&self.original, &fresh)
             || decision.policy_digest != self.decision.policy_digest
-            || !matches!(e.transfers.qbit_backends().await.as_slice(), [qb] if Arc::ptr_eq(qb, &self.client))
+            || !clients.iter().any(|c| Arc::ptr_eq(c, &self.client))
             || e.db.transfer_hash_is_restricted(hash).await?
             || !e.reviewed_unchanged(&self.files).await?
             || e.playback_hold().is_none_or(|check| check())
@@ -301,7 +312,7 @@ impl GuardianEngine {
     // the download name, and files the person kept need it for a later review.
     async fn record_download_names(
         &self,
-        client: &QbittorrentBackend,
+        client: &dyn TransferBackend,
         t: &TransferInfo,
         required: &[(String, String, String)],
     ) -> Result<()> {
@@ -310,10 +321,7 @@ impl GuardianEngine {
             if f.priority == TransferFilePriority::DoNotDownload {
                 continue;
             }
-            if client.translate_remote_to_local(&f.path)? != f.path {
-                return Err(held());
-            }
-            paths.push(f.path.clone());
+            paths.push(client.translate_remote_to_local(&f.path)?);
         }
         let roots = self.download_roots.clone();
         let names = tokio::task::spawn_blocking(move || {
@@ -386,15 +394,20 @@ impl GuardianEngine {
 
     /// Say now, in the review, if this torrent could not be stopped anyway.
     pub async fn release_allowed(&self, policy: &StoragePolicy, hash: &str) -> bool {
-        let clients = self.transfers.qbit_backends().await;
-        let [client] = clients.as_slice() else {
+        let Ok(client) = self.resolve_unique_bt_owner(hash).await else {
             return false;
         };
-        let Ok(seed) = self.inspect_cleared_seed(client, hash, policy, true).await else {
+        let Ok(seed) = self
+            .inspect_cleared_seed(client.as_ref(), hash, policy, true)
+            .await
+        else {
+            return false;
+        };
+        let Ok(local_seed) = crate::withdrawal::localize_transfer(client.as_ref(), &seed) else {
             return false;
         };
         client.validate_removal(&seed).is_ok()
-            && self.seed_decision(&seed, policy).is_ok()
+            && self.seed_decision(&local_seed, policy).is_ok()
             && !self
                 .db
                 .transfer_hash_is_restricted(hash)
@@ -411,10 +424,7 @@ impl GuardianEngine {
         files: &[(String, String, String)],
     ) -> Result<()> {
         let _lock = self.audit_lock.lock().await;
-        let clients = self.transfers.qbit_backends().await;
-        let [client] = clients.as_slice() else {
-            return Err(held());
-        };
+        let client = self.resolve_unique_bt_owner(hash).await?;
         let gate = self.scheduled_write_gate().ok_or_else(held)?;
         let _permit = ScheduledWritePermit::acquire(
             Some(gate.as_ref()),
@@ -436,9 +446,10 @@ impl GuardianEngine {
             return Err(held());
         }
         let original = self
-            .inspect_cleared_seed(client, hash, policy, true)
+            .inspect_cleared_seed(client.as_ref(), hash, policy, true)
             .await?;
-        let decision = self.seed_decision(&original, policy)?;
+        let local_original = crate::withdrawal::localize_transfer(client.as_ref(), &original)?;
+        let decision = self.seed_decision(&local_original, policy)?;
         let guard = PackGuard {
             engine: self.clone(),
             gate,
@@ -449,7 +460,8 @@ impl GuardianEngine {
             files: files.to_vec(),
         };
         guard.before_detach(&original).await?;
-        self.record_download_names(client, &original, files).await?;
+        self.record_download_names(client.as_ref(), &original, files)
+            .await?;
         let (deleted, owner) = Box::pin(tagging::detach_with_final_check(
             &self.transfers,
             &self.db,
@@ -485,15 +497,7 @@ impl GuardianEngine {
     ) -> Result<u64> {
         let _lock = self.audit_lock.lock().await;
         let gate = self.scheduled_write_gate().ok_or_else(held)?;
-        let _permit = ScheduledWritePermit::acquire(
-            Some(gate.as_ref()),
-            "library_storage",
-            Some(MediaKind::Tv),
-        )
-        .await?;
         let idle = || self.playback_hold().is_some_and(|playing| !playing());
-        self.check_recycle_authority(&gate, MediaKind::Tv, policy)
-            .await?;
         let Verified {
             pair: p,
             files,
@@ -511,6 +515,10 @@ impl GuardianEngine {
                     .ok_or("The file or its copy changed after the review.".into())
             })
             .map_err(|reason| MonarrError::Policy(reason.into()))?;
+        let _permit =
+            ScheduledWritePermit::acquire(Some(gate.as_ref()), "library_storage", Some(p.kind))
+                .await?;
+        self.check_recycle_authority(&gate, p.kind, policy).await?;
         let identity = &files[0];
         if !idle() || (identity.nlink == 2) != released.is_some() {
             return Err(held());
@@ -607,9 +615,8 @@ impl GuardianEngine {
                 .await?;
         }
         let _commit = self.lock_storage_policy().await;
-        self.check_recycle_authority(&gate, MediaKind::Tv, policy)
-            .await?;
-        if !idle() || self.transfers.qbit_backends().await.is_empty() {
+        self.check_recycle_authority(&gate, p.kind, policy).await?;
+        if !idle() || self.transfers.bt_backends().await.is_empty() {
             return Err(held());
         }
         let key = format!("{DELETED}{old}");

@@ -30,10 +30,7 @@ mod request_job_recovery;
 mod request_job_tests;
 mod request_jobs;
 mod schema;
-pub use schema::{
-    DatabaseMaintenanceOptions, LATEST_SCHEMA_VERSION, MONARR_DB_APPLICATION_ID,
-    TELEMETRY_DB_APPLICATION_ID,
-};
+pub use schema::{DatabaseMaintenanceOptions, LATEST_SCHEMA_VERSION, MONARR_DB_APPLICATION_ID};
 mod transfer_recovery;
 mod transfers;
 pub use transfer_recovery::{RecoveryOutcome, RecoveryWork, RECOVERY_BATCH};
@@ -57,11 +54,12 @@ pub use buckets::{
     slugify_bucket_id, validate_bucket_fields, validate_safe_root_path, LibraryBucketPatch,
     LibraryBucketRow, NewLibraryBucketInput, ALLOWED_BUCKET_COLORS,
 };
+pub use ecosystem::VaultRotationReport;
 pub use globe::GlobeFlowDeltaRow;
 pub use metadata::{CatalogArtworkRow, MetadataCoverageStats, MetadataSyncStateRow};
 pub use quota::PersistentHourlyQuotaBudget;
 pub use rusqlite;
-pub use telemetry_db::{TelemetryDb, TelemetryWriteOp};
+pub use telemetry_db::{TelemetryDb, TelemetryWriteOp, TELEMETRY_DB_APPLICATION_ID};
 
 use chrono::{DateTime, Utc};
 use monarr_core::{CatalogItem, MediaKind, MonarrError, Result, WatchTelemetryEvent};

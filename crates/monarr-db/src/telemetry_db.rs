@@ -7,6 +7,17 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
 const TELEMETRY_DB_FILENAME: &str = "telemetry.db";
+
+/// SQLite `PRAGMA application_id` stamped on `telemetry.db` (`"MNRT"` = `0x4d4e5254`).
+pub const TELEMETRY_DB_APPLICATION_ID: i32 = 0x4d4e_5254;
+
+const KNOWN_TELEMETRY_TABLES: &[&str] = &[
+    "globe_flow_hourly",
+    "globe_flow_daily",
+    "indexer_telemetry_samples",
+    "release_timing_events",
+    "telemetry_events",
+];
 const COALESCER_CAPACITY: usize = 256;
 const COALESCER_CTRL_CAPACITY: usize = 64;
 const COALESCER_BATCH_MAX: usize = 64;
@@ -126,13 +137,19 @@ impl TelemetryDb {
                 "allow_corrupt_readonly requires read_only = true".into(),
             ));
         }
-        let meta = std::fs::metadata(path).map_err(|e| {
+        let meta = std::fs::symlink_metadata(path).map_err(|e| {
             MonarrError::Database(format!(
                 "telemetry database '{}' unavailable: {e}",
                 path.display()
             ))
         })?;
-        if !meta.is_file() || meta.len() == 0 {
+        if meta.file_type().is_symlink() {
+            return Err(MonarrError::Database(format!(
+                "refusing symlink at telemetry database path '{}'",
+                path.display()
+            )));
+        }
+        if !meta.file_type().is_file() || meta.len() == 0 {
             return Err(MonarrError::Database(format!(
                 "telemetry database '{}' is empty or not a regular file",
                 path.display()
@@ -150,7 +167,10 @@ impl TelemetryDb {
             Connection::open_with_flags(path, flags)
                 .map_err(|e| MonarrError::Database(e.to_string()))?
         } else {
-            Connection::open(path).map_err(|e| MonarrError::Database(e.to_string()))?
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            Connection::open_with_flags(path, flags)
+                .map_err(|e| MonarrError::Database(e.to_string()))?
         };
         conn.execute_batch("PRAGMA busy_timeout = 5000;")
             .map_err(|e| MonarrError::Database(format!("telemetry busy_timeout failed: {e}")))?;
@@ -162,18 +182,7 @@ impl TelemetryDb {
         }
         conn.execute_batch("PRAGMA query_only = ON;")
             .map_err(|e| MonarrError::Database(format!("telemetry query_only failed: {e}")))?;
-        if !allow_corrupt_readonly {
-            let _ = Self::validate_telemetry_db_identity(&conn, true)?;
-        } else if let Ok(app_id) =
-            conn.query_row("PRAGMA application_id;", [], |r| r.get::<_, i32>(0))
-        {
-            if app_id == crate::MONARR_DB_APPLICATION_ID {
-                return Err(MonarrError::Database(
-                    "wrong database kind: target is monarr.db (application_id MNRD / 0x4D4E5244), not telemetry.db"
-                        .into(),
-                ));
-            }
-        }
+        let _ = Self::verify_telemetry_db_identity(&conn, true, allow_corrupt_readonly)?;
         if !read_only {
             conn.execute_batch(
                 "PRAGMA query_only = OFF;
@@ -195,77 +204,165 @@ impl TelemetryDb {
         })
     }
 
-    pub(crate) fn validate_telemetry_db_identity(
+    pub(crate) fn verify_telemetry_db_identity(
         conn: &Connection,
-        require_existing_schema: bool,
+        require_initialized: bool,
+        allow_corrupt_readonly: bool,
     ) -> Result<i32> {
-        let app_id: i32 = conn
-            .query_row("PRAGMA application_id;", [], |r| r.get(0))
-            .map_err(|e| {
-                MonarrError::Database(format!("failed reading telemetry application_id: {e}"))
-            })?;
-        if app_id == crate::MONARR_DB_APPLICATION_ID {
+        let app_id: i32 = match conn.query_row("PRAGMA application_id;", [], |r| r.get(0)) {
+            Ok(id) => id,
+            Err(_) if allow_corrupt_readonly => return Ok(0),
+            Err(e) => {
+                return Err(MonarrError::Database(format!(
+                    "failed reading telemetry SQLite application_id: {e}"
+                )));
+            }
+        };
+
+        if app_id == crate::schema::MONARR_DB_APPLICATION_ID {
             return Err(MonarrError::Database(
-                "wrong database kind: target is monarr.db (application_id MNRD / 0x4D4E5244), not telemetry.db; omit `--telemetry`"
+                "refusing to open monarr.db (application_id = 0x4d4e5244 'MNRD') as telemetry.db; omit `--telemetry`"
                     .into(),
             ));
         }
-        if app_id != 0 && app_id != crate::TELEMETRY_DB_APPLICATION_ID {
+        if app_id != 0 && app_id != TELEMETRY_DB_APPLICATION_ID && !allow_corrupt_readonly {
             return Err(MonarrError::Database(format!(
-                "unrecognized SQLite application_id 0x{app_id:08X}; expected telemetry.db (0x{:08X})",
-                crate::TELEMETRY_DB_APPLICATION_ID
+                "unrecognized telemetry SQLite application_id 0x{app_id:08x} (expected 0x{TELEMETRY_DB_APPLICATION_ID:08x} 'MNRT')"
             )));
         }
-        let has_monarr_schema: bool = conn
-            .query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM sqlite_master
-                    WHERE type = 'table' AND name IN ('schema_migrations', 'catalog_items')
-                 )",
-                [],
-                |r| r.get::<_, i64>(0).map(|v| v != 0),
-            )
-            .map_err(|e| MonarrError::Database(format!("failed inspecting sqlite_master: {e}")))?;
-        if has_monarr_schema {
+
+        let user_tables: Vec<String> =
+            match (|| -> std::result::Result<Vec<String>, rusqlite::Error> {
+                let mut stmt = conn.prepare(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                )?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                rows.collect()
+            })() {
+                Ok(list) => list,
+                Err(_) if allow_corrupt_readonly => return Ok(app_id),
+                Err(e) => {
+                    return Err(MonarrError::Database(format!(
+                        "failed inspecting telemetry sqlite_master tables: {e}"
+                    )));
+                }
+            };
+
+        let foreign: Vec<&str> = user_tables
+            .iter()
+            .map(String::as_str)
+            .filter(|t| {
+                !KNOWN_TELEMETRY_TABLES
+                    .iter()
+                    .any(|known| t.eq_ignore_ascii_case(known))
+            })
+            .collect();
+
+        if !foreign.is_empty() && !allow_corrupt_readonly {
+            return Err(MonarrError::Database(format!(
+                "refusing to open non-telemetry SQLite database as telemetry.db (foreign tables found: {})",
+                foreign.join(", ")
+            )));
+        }
+
+        if require_initialized
+            && !allow_corrupt_readonly
+            && app_id != TELEMETRY_DB_APPLICATION_ID
+            && user_tables.is_empty()
+        {
             return Err(MonarrError::Database(
-                "wrong database kind: target contains monarr.db schema_migrations/catalog_items, not telemetry.db; omit `--telemetry`"
-                    .into(),
+                "SQLite file is not an initialized telemetry.db".into(),
             ));
         }
-        if require_existing_schema {
-            let has_tel_tables: bool = conn
-                .query_row(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM sqlite_master
-                        WHERE type = 'table'
-                          AND name IN (
-                              'globe_flow_hourly',
-                              'globe_flow_daily',
-                              'indexer_telemetry_samples',
-                              'release_timing_events'
-                          )
-                     )",
-                    [],
-                    |r| r.get::<_, i64>(0).map(|v| v != 0),
-                )
-                .map_err(|e| {
-                    MonarrError::Database(format!("failed inspecting sqlite_master: {e}"))
-                })?;
-            if !has_tel_tables && app_id != crate::TELEMETRY_DB_APPLICATION_ID {
-                return Err(MonarrError::Database(
-                    "target SQLite file does not contain an initialized telemetry.db schema".into(),
-                ));
-            }
-        }
+
         Ok(app_id)
+    }
+
+    /// Run `PRAGMA quick_check` (or `PRAGMA integrity_check` when `full == true`) strictly
+    /// read-only against `telemetry.db` without creating missing files or mutating bytes.
+    pub fn check_readonly(
+        path: &Path,
+        full: bool,
+        allow_corrupt_readonly: bool,
+    ) -> Result<Vec<String>> {
+        let meta = std::fs::symlink_metadata(path).map_err(|e| {
+            MonarrError::Database(format!(
+                "telemetry database '{}' unavailable: {e}",
+                path.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(MonarrError::Database(format!(
+                "telemetry database '{}' is not a regular file",
+                path.display()
+            )));
+        }
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = if allow_corrupt_readonly {
+            if crate::Database::has_live_cli_socket_or_writer(path)? {
+                return Err(MonarrError::Database(format!(
+                    "refusing immutable corrupt-recovery open on '{}' while a live Monarr daemon or active writer owns the database",
+                    path.display()
+                )));
+            }
+            let mut wal_os = path.as_os_str().to_os_string();
+            wal_os.push("-wal");
+            let has_nonempty_wal = std::fs::metadata(Path::new(&wal_os))
+                .map(|m| m.len() > 0)
+                .unwrap_or(false);
+            if !has_nonempty_wal {
+                if let Some(uri) = crate::schema::sqlite_immutable_readonly_uri(path) {
+                    Connection::open_with_flags(&uri, flags | rusqlite::OpenFlags::SQLITE_OPEN_URI)
+                        .map_err(|e| MonarrError::Database(e.to_string()))?
+                } else {
+                    Connection::open_with_flags(path, flags)
+                        .map_err(|e| MonarrError::Database(e.to_string()))?
+                }
+            } else {
+                Connection::open_with_flags(path, flags)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?
+            }
+        } else {
+            Connection::open_with_flags(path, flags)
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+        };
+
+        conn.execute_batch(
+            "PRAGMA query_only = ON;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -4000;
+             PRAGMA mmap_size = 0;",
+        )
+        .map_err(|e| MonarrError::Database(format!("telemetry read-only pragma failed: {e}")))?;
+
+        Self::verify_telemetry_db_identity(&conn, true, allow_corrupt_readonly)?;
+
+        let pragma = if full {
+            "PRAGMA integrity_check;"
+        } else {
+            "PRAGMA quick_check;"
+        };
+        let mut stmt = conn
+            .prepare(pragma)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| MonarrError::Database(e.to_string()))?);
+        }
+        Ok(out)
     }
 
     fn configure(conn: Connection, is_file_backed: bool) -> Result<Self> {
         conn.execute_batch("PRAGMA busy_timeout = 5000;")
             .map_err(|e| MonarrError::Database(format!("telemetry busy_timeout failed: {e}")))?;
         if is_file_backed {
-            // Acquire EXCLUSIVE locking BEFORE reading or entering WAL so QNAP's host sqlite3
-            // never touches an exposed `-shm` file.
+            // Acquire EXCLUSIVE locking BEFORE any read or WAL pragma so SQLite
+            // never materializes a shared `-shm` file on WAL-mode telemetry DBs.
             conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE;")
                 .map_err(|e| {
                     MonarrError::Database(format!("telemetry exclusive lock failed: {e}"))
@@ -273,7 +370,7 @@ impl TelemetryDb {
         }
         conn.execute_batch("PRAGMA query_only = ON;")
             .map_err(|e| MonarrError::Database(format!("telemetry query_only failed: {e}")))?;
-        let app_id = Self::validate_telemetry_db_identity(&conn, false)?;
+        let current_app_id = Self::verify_telemetry_db_identity(&conn, false, false)?;
         conn.execute_batch("PRAGMA query_only = OFF;")
             .map_err(|e| {
                 MonarrError::Database(format!("telemetry query_only reset failed: {e}"))
@@ -350,10 +447,9 @@ impl TelemetryDb {
                 ON release_timing_events(observed_at);",
         )
         .map_err(|e| MonarrError::Database(format!("telemetry schema init failed: {e}")))?;
-        if app_id != crate::TELEMETRY_DB_APPLICATION_ID {
+        if current_app_id != TELEMETRY_DB_APPLICATION_ID {
             conn.execute_batch(&format!(
-                "PRAGMA application_id = {};",
-                crate::TELEMETRY_DB_APPLICATION_ID
+                "PRAGMA application_id = {TELEMETRY_DB_APPLICATION_ID};"
             ))
             .map_err(|e| {
                 MonarrError::Database(format!("telemetry application_id stamp failed: {e}"))

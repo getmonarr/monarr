@@ -353,7 +353,9 @@ mod unix {
                 Ok(json!({
                     "db_path": db_path,
                     "database": if telemetry { "telemetry" } else { "main" },
+                    "database_kind": if telemetry { "telemetry" } else { "monarr" },
                     "mode": if full { "integrity_check" } else { "quick_check" },
+                    "read_only": true,
                     "read_only_recovery": false,
                     "proxied_via_cli_socket": true,
                     "ok": ok,
@@ -494,6 +496,27 @@ mod unix {
         // Only retire a stale socket after acquiring the DB lock. Never unlink a
         // regular file, symlink or active listener.
         let uid = local_uid()?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let mut parent_meta = std::fs::symlink_metadata(parent)?;
+            if !parent_meta.is_dir() || parent_meta.uid() != uid {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "unsafe CLI socket parent directory",
+                )
+                .into());
+            }
+            if parent_meta.mode() & 0o077 != 0 {
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+                parent_meta = std::fs::symlink_metadata(parent)?;
+                if parent_meta.mode() & 0o077 != 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "CLI socket parent directory retained group/other permissions after chmod 0700",
+                    )
+                    .into());
+                }
+            }
+        }
         if std::fs::symlink_metadata(&path)
             .is_ok_and(|m| m.file_type().is_socket() && m.uid() == uid)
             && UnixStream::connect(&path)

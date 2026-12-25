@@ -39,6 +39,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
 
+pub(crate) fn sanitized_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    crate::subprocess::sanitized_command(program)
+}
+
 fn sync_temp_file(sidecar_path: &Path) -> Result<tempfile::NamedTempFile> {
     let parent = sidecar_path
         .parent()
@@ -2467,7 +2471,7 @@ impl SubtitleSyncEngine {
         let abs_output = std::path::absolute(&tmp_out)?;
 
         crate::subprocess::ensure_regular_file_nofollow(&abs_video)?;
-        let mut cmd = crate::subprocess::sanitized_command(bin);
+        let mut cmd = sanitized_command(bin);
         if is_alass {
             // Keep positional ordering (`video`, `in`, `out`) for alass & mocks; all paths are absolute (`/...`).
             cmd.arg(&abs_video)

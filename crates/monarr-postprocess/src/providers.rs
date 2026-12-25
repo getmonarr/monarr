@@ -2509,20 +2509,76 @@ async fn read_response_capped(
     Ok(out)
 }
 
-fn is_safe_zip_entry_name(name: &str) -> bool {
-    if name.is_empty() || name.contains('\0') || name.contains('\\') || name.starts_with('/') {
-        return false;
+const MAX_SUBTITLE_ZIP_ENTRIES: u16 = 64;
+
+fn validate_zip_eocd_entry_count(
+    raw_bytes: &[u8],
+    max_entries: u16,
+) -> std::result::Result<(), ProviderError> {
+    if raw_bytes.len() < 22 {
+        return Err(ProviderError::InvalidPayload(
+            "truncated zip archive (missing EOCD)".into(),
+        ));
     }
-    let path = Path::new(name);
+    let max_comment = 65_535usize;
+    let min_pos = raw_bytes.len().saturating_sub(22 + max_comment);
+    let mut eocd_offset = None;
+    let mut pos = raw_bytes.len() - 22;
+    loop {
+        if &raw_bytes[pos..pos + 4] == b"PK\x05\x06" {
+            let comment_len =
+                u16::from_le_bytes([raw_bytes[pos + 20], raw_bytes[pos + 21]]) as usize;
+            if pos + 22 + comment_len == raw_bytes.len() {
+                eocd_offset = Some(pos);
+                break;
+            }
+        }
+        if pos <= min_pos {
+            break;
+        }
+        pos -= 1;
+    }
+    let Some(off) = eocd_offset else {
+        return Err(ProviderError::InvalidPayload(
+            "invalid zip archive (missing valid EOCD record)".into(),
+        ));
+    };
+    let disk_entries = u16::from_le_bytes([raw_bytes[off + 8], raw_bytes[off + 9]]);
+    let total_entries = u16::from_le_bytes([raw_bytes[off + 10], raw_bytes[off + 11]]);
+    if disk_entries == u16::MAX
+        || total_entries == u16::MAX
+        || disk_entries > max_entries
+        || total_entries > max_entries
+    {
+        return Err(ProviderError::InvalidPayload(format!(
+            "zip archive central directory entry count ({total_entries}) exceeds {max_entries}-entry cap"
+        )));
+    }
+    Ok(())
+}
+
+fn normalize_and_validate_zip_entry_name(raw_name: &str) -> Option<String> {
+    if raw_name.is_empty() || raw_name.contains('\0') || raw_name.contains(':') {
+        return None;
+    }
+    let normalized = if raw_name.contains('\\') {
+        raw_name.replace('\\', "/")
+    } else {
+        raw_name.to_string()
+    };
+    if normalized.starts_with('/') {
+        return None;
+    }
+    let path = Path::new(&normalized);
     for comp in path.components() {
         if matches!(
             comp,
             Component::ParentDir | Component::RootDir | Component::Prefix(_)
         ) {
-            return false;
+            return None;
         }
     }
-    true
+    Some(normalized)
 }
 
 /// Extract a subtitle from raw bytes or a ZIP archive enforcing Zip-Slip protection and 4 MiB decompression cap.
@@ -2575,25 +2631,31 @@ pub fn extract_subtitle_payload(
 
     // ZIP local file header magic: PK\x03\x04
     if raw_bytes.starts_with(b"PK\x03\x04") {
+        validate_zip_eocd_entry_count(raw_bytes, MAX_SUBTITLE_ZIP_ENTRIES)?;
         let mut archive = ZipArchive::new(Cursor::new(raw_bytes))
             .map_err(|e| ProviderError::InvalidPayload(format!("invalid zip archive: {e}")))?;
         let wants_episode = matches!((target_season, target_episode), (Some(_), Some(_)));
 
         let mut best_entry: Option<(usize, SidecarSubtitleFormat, i32)> = None;
         let mut matched_episode = false;
-        for idx in 0..archive.len().min(256) {
+        for idx in 0..archive.len().min(usize::from(MAX_SUBTITLE_ZIP_ENTRIES)) {
             let entry = archive.by_index(idx).map_err(|e| {
                 ProviderError::InvalidPayload(format!("corrupt zip entry #{idx}: {e}"))
             })?;
             // Subtitle sites pack names in odd encodings. Such a name is only used
             // for matching, so read what it can instead of refusing the archive.
-            let name = entry.name().map_or_else(
+            let raw_name = entry.name().map_or_else(
                 |_| String::from_utf8_lossy(entry.name_raw()).into_owned(),
                 |name| name.into_owned(),
             );
-            if !is_safe_zip_entry_name(&name) {
+            let Some(name) = normalize_and_validate_zip_entry_name(&raw_name) else {
                 return Err(ProviderError::InvalidPayload(format!(
-                    "unsafe zip entry path rejected (Zip-Slip guard): '{name}'"
+                    "unsafe zip entry path rejected (Zip-Slip guard): '{raw_name}'"
+                )));
+            };
+            if entry.is_symlink() {
+                return Err(ProviderError::InvalidPayload(format!(
+                    "unsafe zip symlink entry rejected (Zip-Slip guard): '{raw_name}'"
                 )));
             }
             if entry.is_dir() {
@@ -6853,5 +6915,45 @@ mod tests {
             extract_release_tokens("Movie.2024.1080p.WEB-DL-NTb.srt").release_group,
             Some("ntb".to_string())
         );
+
+        // P2-05: 65,000-entry EOCD bomb rejected prior to central-directory allocation.
+        let mut bomb = Vec::with_capacity(64);
+        bomb.extend_from_slice(b"PK\x03\x04");
+        bomb.extend_from_slice(&[0u8; 26]);
+        bomb.extend_from_slice(b"PK\x05\x06");
+        bomb.extend_from_slice(&[0u8; 4]); // disk numbers
+        bomb.extend_from_slice(&65_000u16.to_le_bytes());
+        bomb.extend_from_slice(&65_000u16.to_le_bytes());
+        bomb.extend_from_slice(&0u32.to_le_bytes());
+        bomb.extend_from_slice(&30u32.to_le_bytes());
+        bomb.extend_from_slice(&0u16.to_le_bytes());
+        let bomb_err = extract_subtitle_payload(&bomb, Some("en"), None, None).unwrap_err();
+        assert!(bomb_err.to_string().contains("entry cap"));
+
+        // P2-05: Windows-packed backslash relative subdirectory works, while ..\ traversal fails closed.
+        let mut win_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut win_buf);
+            zw.start_file("Subs\\movie.en.srt", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"1\n00:00:01,000 --> 00:00:02,000\nWindows Archive\n")
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        let (win_txt, win_fmt, _) =
+            extract_subtitle_payload(win_buf.get_ref(), Some("en"), None, None).unwrap();
+        assert_eq!(win_fmt, SidecarSubtitleFormat::Srt);
+        assert!(win_txt.contains("Windows Archive"));
+
+        let mut win_slip = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut win_slip);
+            zw.start_file("..\\..\\evil.srt", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"1\n00:00:01,000 --> 00:00:02,000\nevil\n")
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(extract_subtitle_payload(win_slip.get_ref(), Some("en"), None, None).is_err());
     }
 }

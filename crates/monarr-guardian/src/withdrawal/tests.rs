@@ -661,7 +661,10 @@ async fn check_bonus_override(
         .is_err());
     policy.minimum_other_seeders = 6;
     g.db.set_kv(STORAGE_POLICY_KEY, &json!(policy)).await?;
-    assert!(g.inspect_storage_seed(&client, hash, policy).await.is_ok());
+    assert!(g
+        .inspect_storage_seed(client.as_ref(), hash, policy)
+        .await
+        .is_ok());
     assert!(g.storage_decision(&t, policy).is_ok());
     let (decision, _, _) = g.evaluate_transfer_decision(&t, Utc::now());
     assert!(decision.facts.tracker_rule.unwrap().bonus_point_keep);

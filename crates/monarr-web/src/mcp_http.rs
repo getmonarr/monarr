@@ -76,6 +76,7 @@ fn mcp_unavailable_response(e: &MonarrError, raw_body: &[u8]) -> Response {
 
 pub(crate) async fn mcp_http_handler(
     State(st): State<WebAppState>,
+    connect_info: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
     maybe_principal: Option<Extension<Option<auth::AuthPrincipal>>>,
     headers: HeaderMap,
@@ -129,6 +130,14 @@ pub(crate) async fn mcp_http_handler(
                 StatusCode::FORBIDDEN,
                 "forbidden: admin role required for MCP",
             );
+        }
+        let has_web_tok = eff_cfg.auth_token.as_ref().is_some_and(|t| !t.is_empty());
+        let peer_ip = connect_info.map(|Extension(axum::extract::ConnectInfo(sa))| sa.ip());
+        if p.kind == "admin_token"
+            && !has_web_tok
+            && !crate::middleware::allows_zero_user_direct_loopback(eff_cfg, &headers, peer_ip)
+        {
+            return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
         }
         true
     } else {
@@ -344,6 +353,7 @@ mod tests {
             State(st_disabled),
             None,
             None,
+            None,
             HeaderMap::new(),
             stalled_counting_body(polled.clone()),
         )
@@ -356,6 +366,7 @@ mod tests {
         let st = make_state(true, 1024);
         let resp = mcp_http_handler(
             State(st.clone()),
+            None,
             None,
             None,
             HeaderMap::new(),
@@ -375,6 +386,7 @@ mod tests {
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
         let resp = mcp_http_handler(
             State(st.clone()),
+            None,
             None,
             None,
             headers,
@@ -400,6 +412,7 @@ mod tests {
             State(st.clone()),
             None,
             None,
+            None,
             headers,
             stalled_counting_body(polled.clone()),
         )
@@ -422,6 +435,7 @@ mod tests {
             State(st.clone()),
             None,
             None,
+            None,
             headers.clone(),
             chunked_body(512, 10, read_bytes.clone()),
         )
@@ -440,7 +454,7 @@ mod tests {
             .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
             .unwrap();
         let (parts, body) = req.into_parts();
-        let ok = mcp_http_handler(State(st), None, None, parts.headers, body).await;
+        let ok = mcp_http_handler(State(st), None, None, None, parts.headers, body).await;
         assert_eq!(ok.status(), StatusCode::OK);
     }
 }

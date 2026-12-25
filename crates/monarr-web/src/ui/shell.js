@@ -47,10 +47,6 @@ function syncNoticeSpace() {
   const atEnd = y > 0 && y + old.clientHeight >= old.scrollHeight - 1;
   app.classList.toggle('notice-space', !!newest);
   if (newest) {
-    // The native workflow strip follows the shell. Keep it in the same scroll
-    // box so it cannot leave a second document offset above the sticky header.
-    const bar = Q('#monarr-workflows-bar');
-    if (bar && bar.parentElement !== app) app.append(bar);
     window.scrollTo(0, 0);
     app.scrollTop = atEnd ? app.scrollHeight : y;
   } else {

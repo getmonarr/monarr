@@ -62,7 +62,7 @@ export async function openReader({read, file} = {}) {
   if (current) current();
   const prevFocus = document.activeElement;
 
-  const dialog = el('dialog', 'modal-card wide');
+  const dialog = el('dialog', 'modal-card wide reader-dialog');
   dialog.setAttribute('aria-label', 'Comic and manga reader');
   dialog.setAttribute('aria-modal', 'true');
 

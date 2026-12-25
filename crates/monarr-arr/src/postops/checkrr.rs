@@ -2183,15 +2183,26 @@ async fn read_decode_progress_bounded(
 }
 
 async fn read_decode_stderr_bounded(
-    stderr: tokio::process::ChildStderr,
+    mut stderr: tokio::process::ChildStderr,
 ) -> std::io::Result<Vec<u8>> {
     const MAX_STDERR_BYTES: u64 = 64 * 1024;
     let mut buf = Vec::new();
-    stderr
+    (&mut stderr)
         .take(MAX_STDERR_BYTES + 1)
         .read_to_end(&mut buf)
         .await?;
+    if buf.len() as u64 > MAX_STDERR_BYTES {
+        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+    }
     Ok(buf)
+}
+
+fn scaled_ffmpeg_decode_timeout(expected_duration: Option<f64>) -> Duration {
+    let secs = match expected_duration {
+        Some(dur) if dur.is_finite() && dur > 0.0 => (300.0 + 2.0 * dur) as u64,
+        _ => 300,
+    };
+    Duration::from_secs(secs.clamp(120, 12 * 3600))
 }
 
 enum DecodeOutcome {
@@ -2206,12 +2217,11 @@ async fn verify_ffmpeg_decode(
     expected_duration: Option<f64>,
     cancel: Option<&CancellationToken>,
 ) -> Result<DecodeOutcome> {
-    const DECODE_TIMEOUT_SECS: u64 = 120;
     verify_ffmpeg_decode_with_timeout(
         ffmpeg_bin,
         path,
         expected_duration,
-        Duration::from_secs(DECODE_TIMEOUT_SECS),
+        scaled_ffmpeg_decode_timeout(expected_duration),
         cancel,
     )
     .await

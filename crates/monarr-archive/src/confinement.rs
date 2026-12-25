@@ -446,10 +446,8 @@ pub fn confined_std_command(
             (allow file-read* (literal (param "TOOL")) (literal "/dev/null")
                 (subpath (param "ROOT")))
             (allow file-read* file-map-executable
-                (regex #"^/opt/homebrew/Cellar/[^/]+/[^/]+/lib/[^/]+\.dylib$")
-                (regex #"^/opt/homebrew/opt/[^/]+/lib/[^/]+\.dylib$")
-                (regex #"^/usr/local/Cellar/[^/]+/[^/]+/lib/[^/]+\.dylib$")
-                (regex #"^/usr/local/opt/[^/]+/lib/[^/]+\.dylib$"))
+                (regex #"^/(opt/homebrew|usr/local)/Cellar/[^/]+/[^/]+/lib/[^/]+\.dylib$")
+                (regex #"^/(opt/homebrew|usr/local)/opt/[^/]+/lib/[^/]+\.dylib$"))
             (allow sysctl-read)"##,
         );
         if writable {
@@ -898,8 +896,9 @@ mod tests {
         #[cfg(target_os = "macos")]
         {
             assert!(
-                args.iter()
-                    .any(|a| a.contains("/opt/homebrew/Cellar") && a.contains("/usr/local/Cellar")),
+                args.iter().any(|a| {
+                    a.contains("opt/homebrew") && a.contains("usr/local") && a.contains("Cellar")
+                }),
                 "macOS Seatbelt profile must allow both Apple Silicon and Intel Homebrew dylib paths: {args:?}"
             );
         }

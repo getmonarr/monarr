@@ -9,6 +9,7 @@ pub(crate) const SAFE_CHILD_ENV_KEYS: &[&str] = &[
     "HOME",
     "LANG",
     "TMPDIR",
+    "TZ",
     "LD_LIBRARY_PATH",
     "DYLD_LIBRARY_PATH",
     "DYLD_FALLBACK_LIBRARY_PATH",

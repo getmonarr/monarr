@@ -25,19 +25,49 @@ fn standalone(path: &str) -> Result<()> {
     Ok(())
 }
 
+fn arg_or_env(flag: &str, env_key: &str, default: &str) -> String {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == flag {
+            if let Some(val) = args.next() {
+                if !val.trim().is_empty() {
+                    return val;
+                }
+            }
+        }
+    }
+    std::env::var(env_key)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
 async fn run() -> Result<()> {
-    const INPUT: &str = "/input/monarr.db";
-    const PROOF: &str = "/proof/monarr.db";
-    standalone(INPUT)?;
-    standalone(PROOF)?;
-    let scratch = tempfile::tempdir_in("/scratch")?;
+    let input = arg_or_env("--input-db", "MONARR_PREVIEW_INPUT_DB", "/input/monarr.db");
+    let proof = arg_or_env("--proof-db", "MONARR_PREVIEW_PROOF_DB", "/proof/monarr.db");
+    let scratch_dir = arg_or_env("--scratch-dir", "MONARR_PREVIEW_SCRATCH_DIR", "/scratch");
+    let library_root = arg_or_env(
+        "--library-root",
+        "MONARR_PREVIEW_LIBRARY_ROOT",
+        "/data/Library",
+    );
+    if input.contains('\'') || input.contains('?') || input.contains('#') {
+        return Err("invalid input path characters".into());
+    }
+    if proof.contains('\'') || proof.contains('?') || proof.contains('#') {
+        return Err("invalid proof path characters".into());
+    }
+    let library_prefix = format!("{}/", library_root.trim_end_matches('/'));
+    standalone(&input)?;
+    standalone(&proof)?;
+    let scratch = tempfile::tempdir_in(&scratch_dir)?;
     let copy = scratch.path().join("monarr.db");
-    fs::copy(INPUT, &copy)?;
+    fs::copy(&input, &copy)?;
     let ro = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
     let ids = {
         // Both pinned inputs are checkpointed and read-only. Neither allows
         // creation of a WAL shared-memory file. The scratch copy stays mutable.
-        let c = Connection::open_with_flags(format!("file:{PROOF}?mode=ro&immutable=1"), ro)?;
+        let c = Connection::open_with_flags(format!("file:{proof}?mode=ro&immutable=1"), ro)?;
         c.execute_batch(
             "PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA query_only=ON;",
         )?;
@@ -52,11 +82,11 @@ async fn run() -> Result<()> {
                AND j.lease_owner IS NULL AND j.lease_expires_at IS NULL
                AND f.superseded=0 AND c.kind IN ('movie','tv') AND length(r.sha256)=32
                AND f.size_bytes BETWEEN 10485760 AND 67108864
-               AND substr(f.path,1,14)='/data/Library/'
+               AND substr(f.path,1,length(?1))=?1
                AND substr(f.path,1,length(rtrim(c.root_path,'/'))+1)=rtrim(c.root_path,'/')||'/'
              ORDER BY f.size_bytes,f.id LIMIT 12",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map([&library_prefix], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, Vec<u8>>(1)?,
@@ -120,10 +150,10 @@ async fn run() -> Result<()> {
     }
     drop(db);
     let c = Connection::open_with_flags(&copy, ro)?;
-    c.execute_batch(
+    c.execute_batch(&format!(
         "PRAGMA temp_store=MEMORY; PRAGMA trusted_schema=OFF;
-        ATTACH DATABASE 'file:/input/monarr.db?mode=ro&immutable=1' AS old; PRAGMA query_only=ON;",
-    )?;
+        ATTACH DATABASE 'file:{input}?mode=ro&immutable=1' AS old; PRAGMA query_only=ON;"
+    ))?;
     let mut queued = 0usize;
     for (id, sha, stamp) in &ids {
         let status: String = c.query_row(

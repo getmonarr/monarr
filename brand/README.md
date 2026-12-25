@@ -37,7 +37,7 @@ Central index for Monarr's visual identity, W3C design tokens, voice & copy guid
 | [`monarr-email-badge.svg`](./svg/monarr-email-badge.svg) | `64 × 64` | Email-safe cyan gradient badge aligned with `bin/monarr/src/email_template.rs` |
 | [`monarr-og-card.svg`](./svg/monarr-og-card.svg) | `1200 × 630` | Open Graph preview card |
 | [`monarr-github-banner.svg`](./svg/monarr-github-banner.svg) | `1280 × 640` | GitHub repository social preview banner |
-| [`monarr-architecture-diagram.svg`](./svg/monarr-architecture-diagram.svg) | `1120 × 560` | 6-Archetype + SQLite WAL + EventBus + Dual-Mode BT + MCP schematic |
+| [`monarr-architecture-diagram.svg`](./svg/monarr-architecture-diagram.svg) | `1120 × 560` | 6-Archetype + SQLite WAL + EventBus + qBittorrent Fleet + MCP schematic |
 
 ---
 

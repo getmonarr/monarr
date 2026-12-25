@@ -2,26 +2,17 @@
 
 ARG RUST_VERSION=1.99.1
 
-FROM rust:${RUST_VERSION}-bookworm AS toolchain
-
-ARG TARGETARCH
+FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-bookworm AS ui-toolchain
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
-    musl-tools \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN rustup target add wasm32-unknown-unknown \
-    && case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
-         amd64) rustup target add x86_64-unknown-linux-musl ;; \
-         arm64) rustup target add aarch64-unknown-linux-musl ;; \
-         *) echo "ERROR: unsupported TARGETARCH '${TARGETARCH:-unknown}'" >&2; exit 1 ;; \
-       esac
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup target add wasm32-unknown-unknown
 
 # SHA-256-pinned prebuilt wasm-bindgen-cli 0.2.130 (matches crates/monarr-ui/Cargo.toml),
 # Binaryen version_134.a (wasm-opt/wasm-split), and static musl sccache v0.21.0
-# from official GitHub release assets.
+# from official GitHub release assets — always executed natively on $BUILDPLATFORM.
 RUN set -eux; \
     arch="$(uname -m)"; \
     case "$arch" in \
@@ -61,23 +52,62 @@ RUN set -eux; \
     wasm-split --version; \
     sccache --version
 
-FROM toolchain AS ui-builder
+FROM --platform=$BUILDPLATFORM ui-toolchain AS ui-builder
 
 WORKDIR /src
 
+COPY Cargo.toml Cargo.lock monarr.example.toml ./
+COPY docs/MCP_AND_API_AGENT_GUIDE.md docs/MCP_AND_API_AGENT_GUIDE.md
 COPY scripts/build_ui_wasm.sh scripts/monarr_css.rs scripts/monarr_js.rs scripts/monarr_wasm.rs scripts/
-COPY crates/monarr-ui crates/monarr-ui
-COPY crates/monarr-web/src/ui/globe.js crates/monarr-web/src/ui/player.js crates/monarr-web/src/ui/reader.js crates/monarr-web/src/ui/backlog.js crates/monarr-web/src/ui/workflows.js crates/monarr-web/src/ui/
+COPY crates crates
+COPY bin bin
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=monarr-sccache,target=/sccache,sharing=locked \
     --mount=type=cache,id=monarr-target-wasm,target=/target-wasm,sharing=locked \
+    --mount=type=cache,id=monarr-target-xtask,target=/target-xtask,sharing=locked \
     chmod +x scripts/build_ui_wasm.sh \
     && export RUSTC_WRAPPER=sccache SCCACHE_DIR=/sccache SCCACHE_CACHE_SIZE=4G CARGO_INCREMENTAL=0 \
-    && CARGO_TARGET_DIR=/target-wasm ./scripts/build_ui_wasm.sh \
+    && MONARR_HOST_TARGET_DIR=/target-xtask CARGO_TARGET_DIR=/target-wasm ./scripts/build_ui_wasm.sh \
     && sccache --show-stats \
     && (sccache --stop-server >/dev/null 2>&1 || true)
+
+FROM rust:${RUST_VERSION}-bookworm AS toolchain
+
+ARG TARGETARCH
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    musl-tools \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+      amd64) rustup target add x86_64-unknown-linux-musl ;; \
+      arm64) rustup target add aarch64-unknown-linux-musl ;; \
+      *) echo "ERROR: unsupported TARGETARCH '${TARGETARCH:-unknown}'" >&2; exit 1 ;; \
+    esac
+
+RUN set -eux; \
+    arch="$(uname -m)"; \
+    case "$arch" in \
+        x86_64) \
+            sc_arch="x86_64-unknown-linux-musl"; \
+            sc_sha="178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80"; \
+            ;; \
+        aarch64|arm64) \
+            sc_arch="aarch64-unknown-linux-musl"; \
+            sc_sha="3665b29aa28a6bf40eb13cbc559a0597822d3cf6c868015de1dacd8372266918"; \
+            ;; \
+        *) echo "Unsupported builder arch: $arch" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://github.com/mozilla/sccache/releases/download/v0.21.0/sccache-v0.21.0-${sc_arch}.tar.gz" -o /tmp/sccache.tgz; \
+    echo "${sc_sha}  /tmp/sccache.tgz" | sha256sum -c -; \
+    tar -xzf /tmp/sccache.tgz -C /usr/local/bin --strip-components=1 "sccache-v0.21.0-${sc_arch}/sccache"; \
+    chmod 0755 /usr/local/bin/sccache; \
+    rm -f /tmp/sccache.tgz; \
+    sccache --version
 
 FROM toolchain AS builder
 
@@ -85,6 +115,7 @@ ARG TARGETARCH
 ARG MONARR_FEATURES=full
 ARG MONARR_GIT_SHA=
 ARG MONARR_BUILD_UTC=
+ARG SOURCE_DATE_EPOCH=
 
 WORKDIR /src
 
@@ -117,7 +148,16 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
       esac; \
       export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-feature=+crt-static"; \
       if [ -n "${MONARR_GIT_SHA}" ]; then export MONARR_GIT_SHA; else unset MONARR_GIT_SHA; fi; \
-      if [ -n "${MONARR_BUILD_UTC}" ]; then export MONARR_BUILD_UTC; else MONARR_BUILD_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; export MONARR_BUILD_UTC; fi; \
+      if [ -n "${MONARR_BUILD_UTC}" ]; then \
+        export MONARR_BUILD_UTC; \
+      elif [ -n "${SOURCE_DATE_EPOCH}" ]; then \
+        export SOURCE_DATE_EPOCH; \
+        MONARR_BUILD_UTC="$(date -u -d "@${SOURCE_DATE_EPOCH}" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "epoch:${SOURCE_DATE_EPOCH}")"; \
+        export MONARR_BUILD_UTC; \
+      else \
+        MONARR_BUILD_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; \
+        export MONARR_BUILD_UTC; \
+      fi; \
       if [ -z "${MONARR_FEATURES}" ] || [ "${MONARR_FEATURES}" = "none" ]; then \
         cargo build --release --locked --target "${MUSL_TARGET}" --no-default-features --bin monarr; \
       else \
@@ -152,9 +192,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     ffmpeg \
-    gosu \
     tini \
     tzdata \
+    util-linux \
     && if [ "$MONARR_USENET_TOOLS" = true ]; then apt-get install -y --no-install-recommends bubblewrap libarchive-tools par2; fi \
     && rm -rf /var/lib/apt/lists/*
 
@@ -413,13 +453,13 @@ TOML
   fi
 
   if [ "$(id -u)" = "0" ] && [ "$RUN_USER" != "root" ]; then
-    exec gosu "$RUN_USER" /usr/local/bin/monarr "$@"
+    exec setpriv --reuid="$RUN_USER" --regid="$RUN_USER" --init-groups /usr/local/bin/monarr "$@"
   fi
   exec /usr/local/bin/monarr "$@"
 fi
 
 if [ "$(id -u)" = "0" ] && [ "$RUN_USER" != "root" ]; then
-  exec gosu "$RUN_USER" "$@"
+  exec setpriv --reuid="$RUN_USER" --regid="$RUN_USER" --init-groups "$@"
 fi
 exec "$@"
 EOF
