@@ -7,19 +7,19 @@
 
 ## 1. Positioning & Product Truth
 
-Monarr is a single-binary, modular Rust control plane that consolidates the `*arr` media automation stack onto one shared **SQLite WAL + `EventBus`** substrate. Instead of running fifteen separate `.NET`, Python, and Go daemons with duplicated databases, polling loops, and fragile HTTP glue, Monarr compiles up to 24 modular capabilities across 6 architectural archetypes into one static Rust binary (`#![forbid(unsafe_code)]`) with zero Node.js runtime:
+Monarr is a single-binary, modular Rust control plane that consolidates the `*arr` media automation stack onto one shared **SQLite WAL + `EventBus`** substrate. Instead of running fifteen separate `.NET`, Python, and Go daemons with duplicated databases, polling loops, and fragile HTTP glue, Monarr compiles up to 26 runtime modules (28 `full` Cargo feature flags, or 21 modules / 23 flags in `nas-mediacenter`) across 6 architectural archetypes into one static Rust binary (`#![forbid(unsafe_code)]`) with zero Node.js runtime:
 
-- **6 Consolidated Archetypes:**
-  1. **Catalog Acquisition:** `media-tv` (Sonarr), `media-movies` (Radarr), `media-feeds` (Pinchflat / Podgrab), plus extensible domain traits (`ArrCatalogDomain`)
-  2. **Discovery & Signal:** `indexers` (Prowlarr), `racer` (autobrr), `hunter` (Huntarr) sharing `TokenBucket`, `CircuitBreaker`, and `HourlyQuotaBudget` priority lanes
-  3. **Transport & Seed Lifecycle:** `bt-external` (deep qBittorrent 4.x/5.x fleet engine + Transmission), `usenet` (SABnzbd / NZBGet), `crossseed` (cross-seed), `guardian` (qbit_manage / HnR safety), `maker` (mkbrr)
-  4. **Post-Import Ops:** `media-subtitles` (Bazarr), `transcode` (Tdarr / Unmanic / FileFlows), `integrity` (Checkrr), `collections` (Kometa / PMM)
-  5. **Policy & Scoring-as-Code:** `policy-sync` (Recyclarr / Profilarr / Configarr) with dry-run drift diffing
-  6. **Requests, Retention & Ops:** `requests` (Seerr / Overseerr / Jellyseerr), `retention` (Maintainerr / Janitorr), `notifications` (Notifiarr), `live-tv` (Dispatcharr / Tunarr), `horizon`, `mediaserver`, `plex`, `web` (Leptos CSR WASM), `mcp`
+- **6 Consolidated Archetypes (26 Runtime Modules):**
+  1. **Catalog Acquisition (6):** `media-tv` (Sonarr), `media-movies` (Radarr), `media-feeds` (Pinchflat / Podgrab), `media-music`, `media-books`, `media-illustrated` sharing `ArrCatalogDomain`
+  2. **Discovery & Signal (3):** `indexers` (Prowlarr), `racer` (autobrr), `horizon` (release & radar intelligence) sharing `TokenBucket`, `CircuitBreaker`, and `HourlyQuotaBudget` priority lanes
+  3. **Transport & Seed Lifecycle (4):** `bt-external` (deep qBittorrent 4.x/5.x fleet engine + Transmission), `usenet` (SABnzbd / NZBGet), `crossseed` (cross-seed), `guardian` (qbit_manage / HnR safety) — plus the `maker` (mkbrr) Cargo feature flag
+  4. **Post-Import Ops (4):** `media-subtitles` (Bazarr), `transcode` (Tdarr / Unmanic / FileFlows), `integrity` (Checkrr), `collections` (Kometa / PMM)
+  5. **Policy & Scoring-as-Code (1):** `policy-sync` (Recyclarr / Profilarr / Configarr) with dry-run drift diffing
+  6. **Requests, Retention & Ops (8):** `requests` (Seerr / Overseerr / Jellyseerr), `retention` (Maintainerr / Janitorr), `notifications` (Notifiarr), `live-tv` (Dispatcharr / Tunarr), `mediaserver`, `plex`, `web` (Leptos CSR WASM), `mcp`
 - **Hard Operational Guarantees:**
   - `monarr.db` enforces `PRAGMA locking_mode = EXCLUSIVE` (preventing `-shm` lock file hazards) and `PRAGMA synchronous = FULL` with clean WAL checkpointing on shutdown.
   - Credentials live in an **AES-256-GCM write-only Vault** and are automatically redacted from REST, WebSocket, and MCP outputs.
-  - Private tracker integrity is enforced fail-closed: BTN external client version whitelist enforcement on qBittorrent/Transmission, **BEP-27** tracker guards on `private=1` torrents, verified `RemotePathMapping` hardlink checks, and POSIX `(dev, ino, nlink)` + Guardian HnR locks before deletion or transcoding. *(The standalone `monarr-bt` BitTorrent engine lives in its own repository at `getmonarr/monarr-bt`.)*
+  - Private tracker integrity is enforced fail-closed: BTN/PTP external client version whitelist and `<= 3` egress-IP enforcement on qBittorrent/Transmission, **BEP-27** tracker guards on `private=1` torrents, verified `RemotePathMapping` hardlink checks, and POSIX `(dev, ino, nlink)` + Guardian HnR locks before deletion or transcoding.
   - AI/automation control runs natively over **MCP** (`monarr mcp` stdio or authenticated HTTP `/mcp`) with untrusted external data fencing and a **2-phase single-use `confirm_token`** (`300s` TTL) for destructive actions.
 
 The visual brand reflects that engineering philosophy: **precision obsidian telemetry, deterministic geometry, zero visual bloat, and legible contrast under real operational load.**
@@ -152,7 +152,7 @@ All ratios below are computed from sRGB relative luminance (`brand/tokens/monarr
 
 ## 5. Typography & Numeric Precision
 
-Both the Leptos WASM dashboard and `getmonarr.com` operate under a **zero-external-CDN strict Content Security Policy** (`connect-src 'none'`, `font-src 'self'`). All typography relies on crisp system-native font stacks with zero external `@import` or remote font fetches:
+Both the Leptos WASM dashboard (`script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'`) and `getmonarr.com` (`script-src 'self'; style-src 'self'; connect-src 'none'`) operate under a **zero-external-CDN strict Content Security Policy** with `font-src 'self'` and zero inline styles or scripts. All typography relies on crisp system-native font stacks with zero external `@import` or remote font fetches:
 
 - **UI & Editorial Sans (`--font-sans`):** `ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", system-ui, sans-serif`
 - **Tabular Monospace (`--font-mono`):** `ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace` paired with `font-variant-numeric: tabular-nums` on all speeds, ratios, info-hashes, timestamps, ports, and KPI figures.

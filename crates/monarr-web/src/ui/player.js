@@ -231,7 +231,7 @@ export async function openPlayer({play, file}) {
   if (!state) throw new Error('Playback is unavailable. Reload the dashboard.');
   if (current) current();
   const prevFocus = document.activeElement;
-  const dialog = element('dialog');
+  const dialog = element('dialog', 'player-dialog');
   dialog.style.border = '0';
   dialog.style.padding = '0';
   dialog.style.background = 'transparent';
@@ -401,7 +401,7 @@ export async function openPlayer({play, file}) {
       const audioTracks = Array.isArray(media.audio_tracks) ? media.audio_tracks : [];
       let audioSelect = null;
       if (!audioOnly && audioTracks.length > 1) {
-        audioSelect = element('select');
+        audioSelect = element('select', 'sensitive-text');
         audioSelect.setAttribute('aria-label', 'Audio track');
         for (const tr of audioTracks) {
           const lang = tr.language || 'und';

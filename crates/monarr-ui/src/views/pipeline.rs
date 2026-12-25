@@ -2663,9 +2663,16 @@ fn transfers_workspace(app: AppState) -> AnyView {
     }));
 
     // Set the row height from the same value used to calculate spacer heights.
+    let coarse_pointer = window()
+        .match_media("(pointer: coarse)")
+        .ok()
+        .flatten()
+        .is_some_and(|mq| mq.matches());
     let row_height = move || {
         if cards.get() {
             174.0
+        } else if coarse_pointer {
+            44.0
         } else if layout.compact.get() {
             28.0
         } else {
