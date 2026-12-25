@@ -826,6 +826,7 @@ impl MonarrRuntime {
         }
     }
 
+    #[allow(clippy::ptr_arg)]
     pub(super) fn spawn_globe_collector_task(
         self: &Arc<Self>,
         local_secrets: bool,

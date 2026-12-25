@@ -288,7 +288,8 @@ fn canonicalize_external_ip(raw: &str) -> Option<String> {
 
 fn count_distinct_egress_hosts(endpoints: &[(Option<String>, Option<String>)]) -> usize {
     let mut groups: Vec<std::collections::BTreeSet<String>> = Vec::new();
-    for (ep_idx, (v4, v6)) in endpoints.iter().enumerate() {
+    let mut unknown_hosts = 0usize;
+    for (v4, v6) in endpoints {
         let mut ips = Vec::new();
         if let Some(ip) = v4 {
             ips.push(ip.clone());
@@ -297,9 +298,10 @@ fn count_distinct_egress_hosts(endpoints: &[(Option<String>, Option<String>)]) -
             ips.push(ip.clone());
         }
         if ips.is_empty() {
-            // Fail closed: an active strict-tracker instance with unverified (None)
-            // external IP can never be skipped or assumed to share another host's IP.
-            groups.push(std::iter::once(format!("unverified:{ep_idx}")).collect());
+            // Fail closed: an active strict-tracker instance whose external IP is unknown
+            // (e.g. Unbound qBittorrent with no BEP-24 report yet, or Transmission) counts
+            // conservatively as a distinct host so `known_distinct + unknown_instances > 3` fails closed.
+            unknown_hosts += 1;
             continue;
         }
         let mut matched: Vec<usize> = groups
@@ -320,7 +322,7 @@ fn count_distinct_egress_hosts(endpoints: &[(Option<String>, Option<String>)]) -
             }
         }
     }
-    groups.len()
+    groups.len() + unknown_hosts
 }
 
 fn push_unique_strict_domain(out: &mut Vec<String>, host: String) {
@@ -886,6 +888,7 @@ pub struct QbittorrentBackend {
     login_backoff: Arc<RwLock<Option<(Instant, u32)>>>,
     route_caps_tag: Arc<StdRwLock<Option<String>>>,
     vpn_policy: Arc<StdRwLock<(bool, Option<String>)>>,
+    egress_router: Arc<StdRwLock<Option<WeakTransferRouter>>>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -1236,6 +1239,7 @@ impl QbittorrentBackend {
             login_backoff: Arc::new(RwLock::new(None)),
             route_caps_tag: Arc::new(StdRwLock::new(None)),
             vpn_policy: Arc::new(StdRwLock::new((false, None))),
+            egress_router: Arc::new(StdRwLock::new(None)),
         })
     }
 
@@ -2638,7 +2642,51 @@ impl QbittorrentBackend {
         *self.transfer_refresh_cooldown.write().await = None;
     }
 
+    async fn check_vpn_kill_switch_admission(&self, strict: bool) -> Result<()> {
+        self.flush_stale_config_caches().await;
+        match self.vpn_status().await {
+            Ok(vpn) => {
+                if matches!(
+                    vpn.health,
+                    QbitVpnHealth::InterfaceMissing | QbitVpnHealth::BoundDisconnected
+                ) {
+                    return Err(MonarrError::Policy(format!(
+                        "refusing transfer add on '{}': bound VPN interface '{}' is unavailable (health={:?}, connection_status='{}')",
+                        self.instance_id(),
+                        vpn.configured_interface,
+                        vpn.health,
+                        vpn.connection_status
+                    )));
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if strict {
+                    return Err(MonarrError::Policy(format!(
+                        "refusing strict-whitelist torrent add on '{}': failed to verify VPN/preferences status ({e})",
+                        self.instance_id()
+                    )));
+                }
+                if let Some((_, vpn)) = self.vpn_cache.read().await.as_ref() {
+                    if matches!(
+                        vpn.health,
+                        QbitVpnHealth::InterfaceMissing | QbitVpnHealth::BoundDisconnected
+                    ) {
+                        return Err(MonarrError::Policy(format!(
+                            "refusing transfer add on '{}': cached bound VPN interface '{}' is {:?}",
+                            self.instance_id(),
+                            vpn.configured_interface,
+                            vpn.health
+                        )));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
     async fn check_anonymous_mode_disabled_for_strict(&self, strict_domain: &str) -> Result<()> {
+        self.check_vpn_kill_switch_admission(true).await?;
         self.flush_stale_config_caches().await;
         if let Some((cached_at, vpn)) = self.vpn_cache.read().await.as_ref() {
             if cached_at.elapsed() < Duration::from_secs(60) {
@@ -2874,6 +2922,29 @@ impl QbittorrentBackend {
             .await
             .map_err(Rejected)?;
         retained::check_write(&expected_hash).map_err(Rejected)?;
+        if strict_domains_verified.is_empty() {
+            self.check_vpn_kill_switch_admission(false)
+                .await
+                .map_err(Rejected)?;
+        }
+        if !strict_domains_verified.is_empty() {
+            let router_opt = self
+                .egress_router
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(WeakTransferRouter::upgrade);
+            if let Some(router) = router_opt {
+                router
+                    .ensure_strict_tracker_egress_budget(
+                        &req,
+                        TransferBackendKind::Qbittorrent,
+                        self.instance_id(),
+                    )
+                    .await
+                    .map_err(Rejected)?;
+            }
+        }
         let caps = self.ensure_capabilities().await.ok();
 
         if req.sequential_download == Some(true) && is_private {
@@ -4185,6 +4256,7 @@ pub struct TransmissionBackend {
     capabilities_cache: Arc<RwLock<Option<(Instant, TransmissionCapabilities)>>>,
     route_caps_tag: Arc<StdRwLock<Option<String>>>,
     sync_ctrl: transmission_sync::TransmissionSyncController,
+    egress_router: Arc<StdRwLock<Option<WeakTransferRouter>>>,
 }
 
 impl TransmissionBackend {
@@ -4223,6 +4295,7 @@ impl TransmissionBackend {
             capabilities_cache: Arc::new(RwLock::new(None)),
             route_caps_tag: Arc::new(StdRwLock::new(None)),
             sync_ctrl: transmission_sync::TransmissionSyncController::default(),
+            egress_router: Arc::new(StdRwLock::new(None)),
         })
     }
 
@@ -4723,6 +4796,24 @@ impl TransmissionBackend {
                 }));
             }
         };
+        if !strict_domains_verified.is_empty() {
+            let router_opt = self
+                .egress_router
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(WeakTransferRouter::upgrade);
+            if let Some(router) = router_opt {
+                router
+                    .ensure_strict_tracker_egress_budget(
+                        &req,
+                        TransferBackendKind::Transmission,
+                        self.instance_id(),
+                    )
+                    .await
+                    .map_err(Rejected)?;
+            }
+        }
         if req.sequential_download == Some(true)
             && parsed_meta.as_ref().is_some_and(|m| m.is_private)
         {
@@ -5443,6 +5534,40 @@ impl InstanceMatchMode {
     }
 }
 
+type WeakBackendList = std::sync::Weak<RwLock<Vec<Arc<dyn TransferBackend>>>>;
+type WeakQbitBackendList = std::sync::Weak<RwLock<Vec<Arc<QbittorrentBackend>>>>;
+type WeakTransmissionBackendList = std::sync::Weak<RwLock<Vec<Arc<TransmissionBackend>>>>;
+type WeakEnabledPredicate = std::sync::Weak<StdRwLock<Option<BackendEnabledPredicate>>>;
+type WeakRouterVersionCache = std::sync::Weak<RwLock<Option<(Instant, Vec<ClientVersionInfo>)>>>;
+
+#[derive(Clone)]
+struct WeakTransferRouter {
+    cfg: std::sync::Weak<StdRwLock<ExternalClientsConfig>>,
+    usenet_default: std::sync::Weak<StdRwLock<Option<String>>>,
+    backends: WeakBackendList,
+    qbit_backends: WeakQbitBackendList,
+    transmission_backends: WeakTransmissionBackendList,
+    completion_events: std::sync::Weak<StdRwLock<Option<EventBus>>>,
+    backend_enabled_predicate: WeakEnabledPredicate,
+    version_cache: WeakRouterVersionCache,
+}
+
+impl WeakTransferRouter {
+    fn upgrade(&self) -> Option<TransferRouter> {
+        Some(TransferRouter {
+            cfg: self.cfg.upgrade()?,
+            usenet_default: self.usenet_default.upgrade()?,
+            backends: self.backends.upgrade()?,
+            qbit_backends: self.qbit_backends.upgrade()?,
+            transmission_backends: self.transmission_backends.upgrade()?,
+            completion_events: self.completion_events.upgrade()?,
+            backend_enabled_predicate: self.backend_enabled_predicate.upgrade()?,
+            version_cache: self.version_cache.upgrade()?,
+            review_store: Default::default(),
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct TransferRouter {
     cfg: Arc<StdRwLock<ExternalClientsConfig>>,
@@ -5633,6 +5758,19 @@ impl TransferRouter {
         cfg.default_backend = kind;
     }
 
+    fn downgrade(&self) -> WeakTransferRouter {
+        WeakTransferRouter {
+            cfg: Arc::downgrade(&self.cfg),
+            usenet_default: Arc::downgrade(&self.usenet_default),
+            backends: Arc::downgrade(&self.backends),
+            qbit_backends: Arc::downgrade(&self.qbit_backends),
+            transmission_backends: Arc::downgrade(&self.transmission_backends),
+            completion_events: Arc::downgrade(&self.completion_events),
+            backend_enabled_predicate: Arc::downgrade(&self.backend_enabled_predicate),
+            version_cache: Arc::downgrade(&self.version_cache),
+        }
+    }
+
     fn attach_completion_events(&self, backend: &QbittorrentBackend) {
         let events = self
             .completion_events
@@ -5642,6 +5780,10 @@ impl TransferRouter {
             .completion_events
             .write()
             .unwrap_or_else(|e| e.into_inner()) = events.clone();
+        *backend
+            .egress_router
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(self.downgrade());
     }
 
     fn attach_transmission_completion_events(&self, backend: &TransmissionBackend) {
@@ -5653,6 +5795,10 @@ impl TransferRouter {
         {
             backend.attach_completion_events(bus);
         }
+        *backend
+            .egress_router
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(self.downgrade());
     }
 
     pub async fn register_qbit_backend(&self, backend: Arc<QbittorrentBackend>) {
@@ -5718,7 +5864,6 @@ impl TransferRouter {
         let dyn_backend: Arc<dyn TransferBackend> = backend;
         self.register_backend(dyn_backend).await;
     }
-
     pub async fn qbit_backend(&self, instance_id: Option<&str>) -> Result<Arc<QbittorrentBackend>> {
         if !self.is_backend_enabled(TransferBackendKind::Qbittorrent) {
             return Err(MonarrError::ModuleDisabled(ModuleId::BtExternal));
@@ -5759,6 +5904,16 @@ impl TransferRouter {
     /// - Dual-stack hosts reporting both IPv4 and IPv6 count as a single egress host so
     ///   2–3 dual-stack seedboxes do not trigger false `4 > 3` IP ban alerts.
     pub async fn audit_fleet_egress_ips(&self) -> QbitFleetIpAudit {
+        self.audit_fleet_egress_ips_with_transfers(None).await
+    }
+
+    /// Audit distinct external egress IPs across all registered qBittorrent and Transmission
+    /// instances against BTN/PTP's simultaneous 3-IP seeding ceiling, optionally reusing a
+    /// pre-fetched `TransferInfo` snapshot so Guardian audits incur zero duplicate RPCs.
+    pub async fn audit_fleet_egress_ips_with_transfers(
+        &self,
+        prefetched_transfers: Option<&[TransferInfo]>,
+    ) -> QbitFleetIpAudit {
         const MAX_ALLOWED_IPS: usize = 3;
         let qbits = self.qbit_backends.read().await.clone();
         let transmissions = self.transmission_backends.read().await.clone();
@@ -5880,20 +6035,36 @@ impl TransferRouter {
                 .iter()
                 .find(|tr| tr.instance_id().eq_ignore_ascii_case(&instance_id));
             let (ext_v4, ext_v6) = tr_typed.map(|tr| tr.external_ips()).unwrap_or((None, None));
-            let transfers_opt = if let Some(tr) = tr_typed {
-                let cached = tr.last_observed_transfers.read().await.clone();
-                match cached {
-                    Some(rows) => Some(rows),
-                    None => tokio::time::timeout(Duration::from_secs(2), tr.list_transfers())
+            let fetched_rows: Option<Vec<TransferInfo>>;
+            let transfers_opt: Option<Vec<&TransferInfo>> = if let Some(prefetched) =
+                prefetched_transfers
+            {
+                Some(
+                    prefetched
+                        .iter()
+                        .filter(|t| {
+                            t.backend == b.kind()
+                                && t.instance_id.eq_ignore_ascii_case(&instance_id)
+                        })
+                        .collect(),
+                )
+            } else {
+                fetched_rows = if let Some(tr) = tr_typed {
+                    let cached = tr.last_observed_transfers.read().await.clone();
+                    match cached {
+                        Some(rows) => Some(rows),
+                        None => tokio::time::timeout(Duration::from_secs(2), tr.list_transfers())
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok()),
+                    }
+                } else {
+                    tokio::time::timeout(Duration::from_secs(2), b.list_transfers())
                         .await
                         .ok()
-                        .and_then(|r| r.ok()),
-                }
-            } else {
-                tokio::time::timeout(Duration::from_secs(2), b.list_transfers())
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
+                        .and_then(|r| r.ok())
+                };
+                fetched_rows.as_ref().map(|rows| rows.iter().collect())
             };
 
             let mut strict_count = 0usize;
@@ -5901,19 +6072,19 @@ impl TransferRouter {
             let mut has_ptp = false;
             let mut domains: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
             if let Some(rows) = transfers_opt {
-                for t in &rows {
-                    if let Some(ref host) = t.tracker_domain {
-                        if is_immutable_btn_tracker_domain(host) {
+                for t in rows {
+                    if let Some(host) = t.tracker_domain.as_deref().and_then(extract_tracker_host) {
+                        if is_immutable_btn_tracker_domain(&host) {
                             has_btn = true;
                             strict_count += 1;
-                            domains.insert(host.clone());
-                        } else if is_immutable_ptp_tracker_domain(host) {
+                            domains.insert(host);
+                        } else if is_immutable_ptp_tracker_domain(&host) {
                             has_ptp = true;
                             strict_count += 1;
-                            domains.insert(host.clone());
-                        } else if is_strict_whitelist_tracker_domain(host) {
+                            domains.insert(host);
+                        } else if is_strict_whitelist_tracker_domain(&host) {
                             strict_count += 1;
-                            domains.insert(host.clone());
+                            domains.insert(host);
                         }
                     }
                 }
@@ -6598,64 +6769,196 @@ impl TransferRouter {
         Ok(())
     }
 
-    /// Prospectively enforce BTN/PTP's `<= 3` simultaneous distinct external egress
-    /// host ceiling across all active BitTorrent clients (`qBittorrent` + `Transmission`)
-    /// before routing a new BTN/PTP transfer onto `target`.
-    async fn ensure_prospective_strict_egress_limit(
+    /// Enforce fail-closed `<= 3` simultaneous egress hosts/IPs per strict tracker (BTN / PTP)
+    /// across ALL active BitTorrent backends (qBittorrent + Transmission) prior to admission.
+    /// Instances with unknown external IP `(None, None)` count conservatively as distinct hosts
+    /// (`known_distinct + unknown_instances > 3` fails closed with `0` RPCs to the target client).
+    pub async fn ensure_strict_tracker_egress_budget(
         &self,
         req: &AddTransferRequest,
-        target: &Arc<dyn TransferBackend>,
+        target_kind: TransferBackendKind,
+        target_instance_id: &str,
     ) -> Result<()> {
         const MAX_ALLOWED_IPS: usize = 3;
         if matches!(req.source, TransferSource::NzbBytes(_)) {
             return Ok(());
         }
-        let domains = strict_whitelist_domains_for_request(req, None);
-        let targets_btn = domains.iter().any(|d| is_immutable_btn_tracker_domain(d));
-        let targets_ptp = domains.iter().any(|d| is_immutable_ptp_tracker_domain(d));
-        if !targets_btn && !targets_ptp {
+        let strict_domains = strict_whitelist_domains_for_request(req, None);
+        if strict_domains.is_empty() {
+            return Ok(());
+        }
+        let req_has_btn = strict_domains
+            .iter()
+            .any(|d| is_immutable_btn_tracker_domain(d));
+        let req_has_ptp = strict_domains
+            .iter()
+            .any(|d| is_immutable_ptp_tracker_domain(d));
+        if !req_has_btn && !req_has_ptp {
             return Ok(());
         }
 
-        let audit = self.audit_fleet_egress_ips().await;
-        let target_id = target.instance_id();
+        let mut btn_endpoints: Vec<(Option<String>, Option<String>)> = Vec::new();
+        let mut ptp_endpoints: Vec<(Option<String>, Option<String>)> = Vec::new();
+        let mut target_accounted = false;
 
-        for (tracker_label, is_target_tracker, match_domain) in [
-            (
-                "BTN",
-                targets_btn,
-                is_immutable_btn_tracker_domain as fn(&str) -> bool,
-            ),
-            (
-                "PTP",
-                targets_ptp,
-                is_immutable_ptp_tracker_domain as fn(&str) -> bool,
-            ),
-        ] {
-            if !is_target_tracker {
-                continue;
+        let qbits = self.qbit_backends().await;
+        let transmissions = self.transmission_backends.read().await.clone();
+        for qb in &qbits {
+            let id = qb.instance_id();
+            let is_target = target_kind == TransferBackendKind::Qbittorrent
+                && id.eq_ignore_ascii_case(target_instance_id);
+            if is_target {
+                target_accounted = true;
             }
-            let mut endpoints: Vec<(Option<String>, Option<String>)> = Vec::new();
-            let mut target_included = false;
-            for entry in &audit.per_instance {
-                let is_target_inst = entry.instance_id.eq_ignore_ascii_case(target_id);
-                let seeds_tracker = entry.strict_trackers.iter().any(|d| match_domain(d));
-                if seeds_tracker || is_target_inst {
-                    endpoints.push((entry.external_ipv4.clone(), entry.external_ipv6.clone()));
-                    if is_target_inst {
-                        target_included = true;
+            let srv = qb.cached_server_state().await;
+            let vpn_cached = qb.vpn_cache.read().await.as_ref().map(|(_, v)| v.clone());
+            let ext_v4 = srv
+                .last_external_address_v4
+                .or_else(|| vpn_cached.as_ref().and_then(|v| v.external_ipv4.clone()))
+                .as_deref()
+                .and_then(canonicalize_external_ip);
+            let ext_v6 = srv
+                .last_external_address_v6
+                .or_else(|| vpn_cached.as_ref().and_then(|v| v.external_ipv6.clone()))
+                .as_deref()
+                .and_then(canonicalize_external_ip);
+
+            let (mut has_btn, mut has_ptp) = {
+                let st = qb.sync_state.read().await;
+                let mut b = false;
+                let mut p = false;
+                if !st.torrents.is_empty() || st.rid > 0 {
+                    for t in st.torrents.values() {
+                        if let Some(host) = extract_tracker_host(&t.tracker) {
+                            if is_immutable_btn_tracker_domain(&host) {
+                                b = true;
+                            } else if is_immutable_ptp_tracker_domain(&host) {
+                                p = true;
+                            }
+                        }
+                    }
+                } else if let Some((_, ref cached_items)) = *qb.last_known_transfers.read().await {
+                    for t in cached_items {
+                        if let Some(host) =
+                            t.tracker_domain.as_deref().and_then(extract_tracker_host)
+                        {
+                            if is_immutable_btn_tracker_domain(&host) {
+                                b = true;
+                            } else if is_immutable_ptp_tracker_domain(&host) {
+                                p = true;
+                            }
+                        }
                     }
                 }
+                (b, p)
+            };
+            if is_target {
+                has_btn |= req_has_btn;
+                has_ptp |= req_has_ptp;
             }
-            if !target_included {
-                endpoints.push((None, None));
+            if has_btn {
+                btn_endpoints.push((ext_v4.clone(), ext_v6.clone()));
             }
-            let prospective_hosts = count_distinct_egress_hosts(&endpoints);
-            if prospective_hosts > MAX_ALLOWED_IPS {
-                return Err(MonarrError::Policy(format!(
-                    "refusing {tracker_label} transfer on instance '{target_id}': routing here would reach {prospective_hosts} distinct/unverified simultaneous egress hosts (max {MAX_ALLOWED_IPS} allowed by {tracker_label})"
-                )));
+            if has_ptp {
+                ptp_endpoints.push((ext_v4, ext_v6));
             }
+        }
+
+        if !target_accounted {
+            // Target is a Transmission or non-qBit BT backend; use configured external IPs if set,
+            // otherwise `(None, None)` fails closed as a distinct unknown egress host.
+            let (target_v4, target_v6) = transmissions
+                .iter()
+                .find(|tr| {
+                    target_kind == TransferBackendKind::Transmission
+                        && tr.instance_id().eq_ignore_ascii_case(target_instance_id)
+                })
+                .map(|tr| tr.external_ips())
+                .unwrap_or((None, None));
+            if req_has_btn {
+                btn_endpoints.push((target_v4.clone(), target_v6.clone()));
+            }
+            if req_has_ptp {
+                ptp_endpoints.push((target_v4, target_v6));
+            }
+        }
+
+        let check_ceiling = |btn_ep: &[(Option<String>, Option<String>)],
+                             ptp_ep: &[(Option<String>, Option<String>)]|
+         -> Result<()> {
+            if req_has_btn {
+                let count = count_distinct_egress_hosts(btn_ep);
+                if count > MAX_ALLOWED_IPS {
+                    return Err(MonarrError::Policy(format!(
+                        "refusing strict-whitelist BTN transfer on '{target_instance_id}': fleet would exceed BTN's {MAX_ALLOWED_IPS}-IP simultaneous egress ceiling ({count} distinct/unknown egress hosts)"
+                    )));
+                }
+            }
+            if req_has_ptp {
+                let count = count_distinct_egress_hosts(ptp_ep);
+                if count > MAX_ALLOWED_IPS {
+                    return Err(MonarrError::Policy(format!(
+                        "refusing strict-whitelist PTP transfer on '{target_instance_id}': fleet would exceed PTP's {MAX_ALLOWED_IPS}-IP simultaneous egress ceiling ({count} distinct/unknown egress hosts)"
+                    )));
+                }
+            }
+            Ok(())
+        };
+
+        // Fast fail-closed check before touching any non-target RPC backend (guarantees 0 RPCs
+        // when in-memory fleet + target already exceed 3 egress hosts).
+        check_ceiling(&btn_endpoints, &ptp_endpoints)?;
+
+        let other_bt: Vec<Arc<dyn TransferBackend>> = self
+            .backends
+            .read()
+            .await
+            .iter()
+            .filter(|b| {
+                b.kind() == TransferBackendKind::Transmission
+                    && self.is_backend_enabled(b.kind())
+                    && !(target_kind == TransferBackendKind::Transmission
+                        && b.instance_id().eq_ignore_ascii_case(target_instance_id))
+            })
+            .cloned()
+            .collect();
+
+        for bt in other_bt {
+            let (bt_v4, bt_v6) = transmissions
+                .iter()
+                .find(|tr| tr.instance_id().eq_ignore_ascii_case(bt.instance_id()))
+                .map(|tr| tr.external_ips())
+                .unwrap_or((None, None));
+            match bt.list_transfers().await {
+                Ok(transfers) => {
+                    let mut has_btn = false;
+                    let mut has_ptp = false;
+                    for t in &transfers {
+                        if let Some(host) =
+                            t.tracker_domain.as_deref().and_then(extract_tracker_host)
+                        {
+                            if is_immutable_btn_tracker_domain(&host) {
+                                has_btn = true;
+                            } else if is_immutable_ptp_tracker_domain(&host) {
+                                has_ptp = true;
+                            }
+                        }
+                    }
+                    if has_btn {
+                        btn_endpoints.push((bt_v4.clone(), bt_v6.clone()));
+                    }
+                    if has_ptp {
+                        ptp_endpoints.push((bt_v4, bt_v6));
+                    }
+                }
+                Err(e) => {
+                    return Err(MonarrError::Policy(format!(
+                        "refusing strict-whitelist transfer: unable to verify egress inventory on '{}' ({e})",
+                        bt.instance_id()
+                    )));
+                }
+            }
+            check_ceiling(&btn_endpoints, &ptp_endpoints)?;
         }
         Ok(())
     }
@@ -6688,11 +6991,12 @@ impl TransferRouter {
                 strict_domain.as_deref(),
             )
             .await?;
-        self.check_duplicate_hash_across_active_bt_clients(&guard, info_hash.as_deref())
-            .await?;
+        let active_bt = guard.clone();
         drop(guard);
         validate_strict_private_request_and_metadata(req, None)?;
-        self.ensure_prospective_strict_egress_limit(req, &candidate)
+        self.ensure_strict_tracker_egress_budget(req, candidate.kind(), candidate.instance_id())
+            .await?;
+        self.check_duplicate_hash_across_active_bt_clients(&active_bt, info_hash.as_deref())
             .await?;
         Ok(candidate)
     }
@@ -6721,17 +7025,22 @@ impl TransferRouter {
                     strict_domain.as_deref(),
                 )
                 .await?;
+            let active_bt = guard.clone();
+            drop(guard);
+
+            self.ensure_strict_tracker_egress_budget(
+                req,
+                candidate.kind(),
+                candidate.instance_id(),
+            )
+            .await?;
 
             // Enforce same-IP cross-client infohash deduplication unconditionally on ALL routes (CLI-04).
-            self.check_duplicate_hash_across_active_bt_clients(&guard, info_hash.as_deref())
+            self.check_duplicate_hash_across_active_bt_clients(&active_bt, info_hash.as_deref())
                 .await?;
 
             return Ok(candidate);
         }
-
-        // Enforce P0 same-IP cross-client infohash deduplication across ALL active backends.
-        self.check_duplicate_hash_across_active_bt_clients(&guard, info_hash.as_deref())
-            .await?;
 
         // Explicit route (NZB / preferred_backend / tracker_routes) to a disabled backend MUST fail closed.
         if explicit_route && !self.is_backend_enabled(target_kind) {
@@ -6804,12 +7113,18 @@ impl TransferRouter {
                     .into(),
             ));
         }
+        let active_bt = guard.clone();
         drop(guard);
         if backend.kind() == TransferBackendKind::Usenet {
             return Err(MonarrError::Policy(
                 "torrent cannot use a Usenet backend".into(),
             ));
         }
+        self.ensure_strict_tracker_egress_budget(req, backend.kind(), backend.instance_id())
+            .await?;
+        // Enforce P0 same-IP cross-client infohash deduplication across ALL active backends.
+        self.check_duplicate_hash_across_active_bt_clients(&active_bt, info_hash.as_deref())
+            .await?;
         Ok(backend)
     }
 
@@ -6821,7 +7136,7 @@ impl TransferRouter {
         let backend = self.probe_route(req).await?;
         if !matches!(req.source, TransferSource::NzbBytes(_)) {
             validate_strict_private_request_and_metadata(req, None)?;
-            self.ensure_prospective_strict_egress_limit(req, &backend)
+            self.ensure_strict_tracker_egress_budget(req, backend.kind(), backend.instance_id())
                 .await?;
         }
         Ok(backend)
@@ -14822,5 +15137,410 @@ mod tests {
         for h in handles {
             h.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn p0_03_strict_egress_ceiling_blocks_fourth_unknown_qbit_and_transmission_with_zero_rpcs(
+    ) {
+        use std::sync::atomic::AtomicUsize;
+
+        let rpc_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&rpc_hits);
+        let app = axum::Router::new().fallback(move || {
+            let hits = Arc::clone(&hits_clone);
+            async move {
+                hits.fetch_add(1, AtomicOrdering::SeqCst);
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        for i in 1..=3 {
+            let qb = Arc::new(
+                QbittorrentBackend::new(QbittorrentConfig {
+                    id: Some(format!("btn-qbit-{i}")),
+                    url: format!("http://{addr}"),
+                    ..Default::default()
+                })
+                .unwrap(),
+            );
+            {
+                let mut st = qb.sync_state.write().await;
+                st.full_server_state.last_external_address_v4 = Some(format!("198.51.100.{i}"));
+                st.torrents.insert(
+                    format!("ab0{i}000000000000000000000000000000000000"),
+                    QbitTorrentJson {
+                        hash: format!("ab0{i}000000000000000000000000000000000000"),
+                        name: format!("Seeded.Show.S01E0{i}"),
+                        tracker: "https://landof.tv/passkey/announce".into(),
+                        ..Default::default()
+                    },
+                );
+            }
+            router.register_qbit_backend(qb).await;
+        }
+
+        // Build a valid private BTN v1 .torrent payload.
+        let info = monarr_metainfo::bencode::BencodeValue::Dict(BTreeMap::from([
+            (
+                b"length".to_vec(),
+                monarr_metainfo::bencode::BencodeValue::Int(1024),
+            ),
+            (
+                b"name".to_vec(),
+                monarr_metainfo::bencode::BencodeValue::Bytes(b"Show.S01E09.1080p.mkv".to_vec()),
+            ),
+            (
+                b"piece length".to_vec(),
+                monarr_metainfo::bencode::BencodeValue::Int(16384),
+            ),
+            (
+                b"pieces".to_vec(),
+                monarr_metainfo::bencode::BencodeValue::Bytes(vec![0x11; 20]),
+            ),
+            (
+                b"private".to_vec(),
+                monarr_metainfo::bencode::BencodeValue::Int(1),
+            ),
+        ]));
+        let raw_info = info.encode();
+        let btn_torrent = monarr_metainfo::metainfo::build_torrent_bytes_from_raw_info(
+            &raw_info,
+            Some("https://landof.tv/passkey/announce"),
+            &[],
+        );
+
+        // 1) 4th qBittorrent instance with unknown external IP (None, None) MUST fail closed with 0 RPCs.
+        let qb4 = Arc::new(
+            QbittorrentBackend::new(QbittorrentConfig {
+                id: Some("btn-qbit-4-unbound".into()),
+                url: format!("http://{addr}"),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        router.register_qbit_backend(qb4).await;
+
+        let mut req_qbit4 =
+            AddTransferRequest::from_source(TransferSource::TorrentBytes(btn_torrent.clone()));
+        req_qbit4.instance_id = Some("btn-qbit-4-unbound".into());
+        let err_qbit4 = match router.prepare_transfer(&req_qbit4).await {
+            Ok(_) => panic!("expected 4th unknown-IP qBit to fail closed"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err_qbit4, MonarrError::Policy(ref m) if m.contains("ceiling")),
+            "unexpected error: {err_qbit4}"
+        );
+        assert_eq!(rpc_hits.load(AtomicOrdering::SeqCst), 0);
+
+        assert!(router.prepare_pinned_transfer(&req_qbit4).await.is_err());
+        assert_eq!(rpc_hits.load(AtomicOrdering::SeqCst), 0);
+
+        // Submitting to one of the existing 3 BTN instances still passes egress budget preflight.
+        let mut req_existing =
+            AddTransferRequest::from_source(TransferSource::TorrentBytes(btn_torrent.clone()));
+        req_existing.instance_id = Some("btn-qbit-2".into());
+        assert!(router
+            .ensure_strict_tracker_egress_budget(
+                &req_existing,
+                TransferBackendKind::Qbittorrent,
+                "btn-qbit-2",
+            )
+            .await
+            .is_ok());
+        assert_eq!(rpc_hits.load(AtomicOrdering::SeqCst), 0);
+
+        // 2) Registering a Transmission instance as a 4th host MUST ALSO fail closed with 0 RPCs.
+        let tr = Arc::new(
+            TransmissionBackend::new_named(
+                "tr-4",
+                TransmissionConfig {
+                    url: format!("http://{addr}/transmission/rpc"),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        router
+            .replace_transmission_instances(std::slice::from_ref(&tr))
+            .await;
+
+        let mut req_tr =
+            AddTransferRequest::from_source(TransferSource::TorrentBytes(btn_torrent.clone()));
+        req_tr.instance_id = Some("tr-4".into());
+        req_tr.preferred_backend = Some(TransferBackendKind::Transmission);
+        let err_tr = match router.prepare_transfer(&req_tr).await {
+            Ok(_) => panic!("expected 4th Transmission host to fail closed"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err_tr, MonarrError::Policy(ref m) if m.contains("ceiling")),
+            "unexpected error: {err_tr}"
+        );
+        assert_eq!(rpc_hits.load(AtomicOrdering::SeqCst), 0);
+
+        srv.abort();
+
+        // 3) Valid 3-instance BTN qBittorrent fleet MUST accept end-to-end `add_transfer` on one of its 3 instances.
+        let ok_adds = Arc::new(AtomicUsize::new(0));
+        let ok_adds_c = Arc::clone(&ok_adds);
+        let ok_app = axum::Router::new()
+            .route(
+                "/api/v2/auth/login",
+                axum::routing::post(|| async { "Ok." }),
+            )
+            .route(
+                "/api/v2/app/version",
+                axum::routing::get(|| async { "v5.0.4" }),
+            )
+            .route(
+                "/api/v2/app/webapiVersion",
+                axum::routing::get(|| async { "2.11.2" }),
+            )
+            .route(
+                "/api/v2/app/buildInfo",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({ "libtorrent": "2.0.10.0" }))
+                }),
+            )
+            .route(
+                "/api/v2/app/preferences",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "current_network_interface": "",
+                        "current_interface_address": "",
+                        "anonymous_mode": false,
+                        "dht": false,
+                        "pex": false,
+                        "lsd": false,
+                        "listen_port": 51413
+                    }))
+                }),
+            )
+            .route(
+                "/api/v2/app/networkInterfaceList",
+                axum::routing::get(|| async { axum::Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/api/v2/app/networkInterfaceAddressList",
+                axum::routing::get(|| async { axum::Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/api/v2/transfer/info",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({ "connection_status": "connected" }))
+                }),
+            )
+            .route(
+                "/api/v2/torrents/info",
+                axum::routing::get(|| async { axum::Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/api/v2/torrents/add",
+                axum::routing::post(move || {
+                    let hits = Arc::clone(&ok_adds_c);
+                    async move {
+                        hits.fetch_add(1, AtomicOrdering::SeqCst);
+                        "Ok."
+                    }
+                }),
+            );
+        let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        let ok_srv = tokio::spawn(async move {
+            let _ = axum::serve(ok_listener, ok_app).await;
+        });
+
+        let ok_router = TransferRouter::new(ExternalClientsConfig::default());
+        for i in 1..=3 {
+            let qb = Arc::new(
+                QbittorrentBackend::new(QbittorrentConfig {
+                    id: Some(format!("valid-btn-{i}")),
+                    url: format!("http://{ok_addr}"),
+                    ..Default::default()
+                })
+                .unwrap(),
+            );
+            {
+                let mut st = qb.sync_state.write().await;
+                st.rid = 1;
+                st.last_sync = Some(Instant::now());
+                st.full_server_state.last_external_address_v4 = Some(format!("198.51.100.{i}"));
+                st.torrents.insert(
+                    format!("cd0{i}000000000000000000000000000000000000"),
+                    QbitTorrentJson {
+                        hash: format!("cd0{i}000000000000000000000000000000000000"),
+                        name: format!("Existing.Show.S01E0{i}"),
+                        tracker: "https://landof.tv/passkey/announce".into(),
+                        ..Default::default()
+                    },
+                );
+            }
+            ok_router.register_qbit_backend(qb).await;
+        }
+        let mut req_valid_3 =
+            AddTransferRequest::from_source(TransferSource::TorrentBytes(btn_torrent));
+        req_valid_3.instance_id = Some("valid-btn-2".into());
+        let added = ok_router.add_transfer(req_valid_3).await.expect(
+            "3-instance BTN qBit fleet must accept add_transfer on an existing BTN instance",
+        );
+        assert_eq!(added.instance_id, "valid-btn-2");
+        assert_eq!(ok_adds.load(AtomicOrdering::SeqCst), 1);
+
+        ok_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn p0_03_faulted_vpn_blocks_add_transfer_and_interface_patch_clears_cached_external_ips()
+    {
+        use axum::routing::{get, post};
+        use std::sync::atomic::AtomicUsize;
+
+        let add_hits = Arc::new(AtomicUsize::new(0));
+        let iface_state = Arc::new(StdRwLock::new((
+            "wg0".to_string(),
+            "disconnected".to_string(),
+        )));
+        let add_hits_c = Arc::clone(&add_hits);
+        let st_prefs = Arc::clone(&iface_state);
+        let st_set = Arc::clone(&iface_state);
+        let st_xfer = Arc::clone(&iface_state);
+
+        let app = axum::Router::new()
+            .route("/api/v2/auth/login", post(|| async { "Ok." }))
+            .route("/api/v2/app/version", get(|| async { "v5.3.1" }))
+            .route("/api/v2/app/webapiVersion", get(|| async { "2.16.2" }))
+            .route(
+                "/api/v2/app/preferences",
+                get(move || {
+                    let st = Arc::clone(&st_prefs);
+                    async move {
+                        let (iface, _) = st.read().unwrap().clone();
+                        axum::Json(serde_json::json!({
+                            "current_network_interface": iface,
+                            "current_interface_address": "",
+                            "anonymous_mode": false,
+                            "dht": false,
+                            "pex": false,
+                            "lsd": false,
+                            "listen_port": 51413
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v2/app/setPreferences",
+                post(move |body: String| {
+                    let st = Arc::clone(&st_set);
+                    async move {
+                        for (k, v) in url::form_urlencoded::parse(body.as_bytes()) {
+                            if k == "json" {
+                                if let Ok(p) = serde_json::from_str::<serde_json::Value>(&v) {
+                                    if let Some(ni) =
+                                        p.get("current_network_interface").and_then(|x| x.as_str())
+                                    {
+                                        st.write().unwrap().0 = ni.to_string();
+                                    }
+                                }
+                            }
+                        }
+                        "Ok."
+                    }
+                }),
+            )
+            .route(
+                "/api/v2/app/networkInterfaceList",
+                get(|| async {
+                    axum::Json(serde_json::json!([
+                        { "name": "eth0", "value": "eth0" }
+                    ]))
+                }),
+            )
+            .route(
+                "/api/v2/app/networkInterfaceAddressList",
+                get(|| async { axum::Json(serde_json::json!(["192.168.1.10"])) }),
+            )
+            .route(
+                "/api/v2/transfer/info",
+                get(move || {
+                    let st = Arc::clone(&st_xfer);
+                    async move {
+                        let (_, conn) = st.read().unwrap().clone();
+                        axum::Json(serde_json::json!({ "connection_status": conn }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v2/torrents/info",
+                get(|| async { axum::Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/api/v2/torrents/add",
+                post(move || {
+                    let hits = Arc::clone(&add_hits_c);
+                    async move {
+                        hits.fetch_add(1, AtomicOrdering::SeqCst);
+                        "Ok."
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let qb = QbittorrentBackend::new(QbittorrentConfig {
+            id: Some("vpn-qbit".into()),
+            url: format!("http://{addr}"),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Bound interface `wg0` is absent from `networkInterfaceList` -> InterfaceMissing blocks add_transfer with 0 /torrents/add hits.
+        let magnet = AddTransferRequest::from_source(TransferSource::Magnet(
+            "magnet:?xt=urn:btih:1111111111111111111111111111111111111111".into(),
+        ));
+        let err = qb.add_transfer(magnet.clone()).await.unwrap_err();
+        assert!(
+            matches!(err, MonarrError::Policy(_)),
+            "unexpected error: {err}"
+        );
+        assert_eq!(add_hits.load(AtomicOrdering::SeqCst), 0);
+
+        // Bound interface `eth0` exists but connection_status='disconnected' -> BoundDisconnected blocks add_transfer.
+        *qb.vpn_cache.write().await = None;
+        *iface_state.write().unwrap() = ("eth0".into(), "disconnected".into());
+        let err_disc = qb.add_transfer(magnet).await.unwrap_err();
+        assert!(
+            matches!(err_disc, MonarrError::Policy(_)),
+            "unexpected error: {err_disc}"
+        );
+        assert_eq!(add_hits.load(AtomicOrdering::SeqCst), 0);
+
+        // Clearing `current_network_interface` via patch_safe_preferences flushes cached external IPs immediately.
+        {
+            let mut st = qb.sync_state.write().await;
+            st.full_server_state.last_external_address_v4 = Some("198.51.100.99".into());
+            st.full_server_state.last_external_address_v6 = Some("2001:db8::99".into());
+        }
+        qb.patch_safe_preferences(&serde_json::json!({
+            "current_network_interface": "",
+            "current_interface_address": ""
+        }))
+        .await
+        .unwrap();
+        let st_after = qb.cached_server_state().await;
+        assert_eq!(st_after.last_external_address_v4, None);
+        assert_eq!(st_after.last_external_address_v6, None);
+
+        srv.abort();
     }
 }

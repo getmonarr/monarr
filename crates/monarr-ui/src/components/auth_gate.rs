@@ -526,7 +526,7 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
                         enter_input(
                             Box::new(move || if reveal_tok.get() { "text" } else { "password" }),
                             "f-1",
-                            "Access token from monarr.toml...",
+                            "Access token (monarr.toml or /config/bootstrap.token)...",
                             token_in,
                             Box::new(submit_token.clone()),
                         ),
@@ -577,7 +577,7 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
                 }),
                 dom::div_t(
                     "subbox field-hint",
-                    "Admins: use your token from monarr.toml (web.auth_token). Household members: sign in with Plex, local account, or an invite link.".to_string(),
+                    "Admins: use web.auth_token from monarr.toml, MONARR_AUTH_TOKEN, or /config/bootstrap.token on first Docker boot. Household members: sign in with Plex, local account, or an invite link.".to_string(),
                 ),
             ],
         )],

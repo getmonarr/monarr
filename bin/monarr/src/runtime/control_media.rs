@@ -2892,6 +2892,7 @@ impl MonarrRuntime {
 }
 
 #[cfg(feature = "requests")]
+#[allow(dead_code)]
 impl MonarrRuntime {
     pub(super) async fn seerr_authenticate_plex_pin(
         &self,
@@ -2936,15 +2937,33 @@ impl MonarrRuntime {
 
         let (client_id, configured_machine_id) = {
             let cfg = self.config.read().await;
-            let cid = cfg
+            let cid_opt = cfg
                 .plex
                 .client_identifier
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| self.plex.client_id().to_string());
-            (cid, cfg.plex.machine_id.clone())
+                .map(ToOwned::to_owned);
+            let mid = cfg.plex.machine_id.clone();
+            drop(cfg);
+            let cid = match cid_opt {
+                Some(c) => c,
+                None => {
+                    #[cfg(feature = "plex")]
+                    {
+                        self.plex.client_id().to_string()
+                    }
+                    #[cfg(not(feature = "plex"))]
+                    {
+                        self.db
+                            .get_or_init_kv_string("plex.client_identifier", || {
+                                uuid::Uuid::new_v4().to_string()
+                            })
+                            .await?
+                    }
+                }
+            };
+            (cid, mid)
         };
 
         let configured_mid = configured_machine_id

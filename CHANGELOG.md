@@ -78,7 +78,7 @@ Initial public release of the **Monarr** unified modular Rust control plane.
 ### Added
 
 - **Single-binary modular control plane (`bin/monarr`):**
-  - Compile-time Cargo profiles (`full` default, `nas-mediacenter`, `arr-ecosystem`) and 26 individual feature flags (`indexers`, `bt-native`, `bt-public-bench`, `bt-external`, `usenet`, `media-tv`, `media-movies`, `media-subtitles`, `media-feeds`, `crossseed`, `guardian`, `racer`, `maker`, `transcode`, `integrity`, `collections`, `policy-sync`, `requests`, `retention`, `notifications`, `live-tv`, `mediaserver`, `plex`, `horizon`, `web`, `mcp`).
+  - Compile-time Cargo profiles (`full` default, `nas-mediacenter`, `arr-ecosystem`), 26 runtime modules, and individual capability flags (`archive`, `indexers`, `bt-external`, `usenet`, `media-library`, `media-tv`, `media-movies`, `media-subtitles`, `media-feeds`, `media-music`, `media-books`, `media-illustrated`, `crossseed`, `guardian`, `racer`, `maker`, `transcode`, `integrity`, `collections`, `policy-sync`, `requests`, `retention`, `notifications`, `live-tv`, `mediaserver`, `plex`, `horizon`, `web`, `mcp`, `reader-check`).
   - Runtime module toggling via `[modules]` in [`monarr.example.toml`](./monarr.example.toml), the Web UI, and MCP `monarr_module_toggle`.
   - Full CLI surface: `serve`, `mcp`, `init-config`, `check`, `status`, `transfers`, `guardian-audit`, `modules`, `import-arr`, `explain-release`, `make-torrent`, `horizon`, `plex`, `metadata`, `bt-route`, `bt-migrate`, `secrets`, `cross-seed-btn-hashes`, `db`, `transition`, `feeds`, `collections`, `policy`, `cross-seed`, and `guardian`.
 - **Shared substrate & storage safety:**

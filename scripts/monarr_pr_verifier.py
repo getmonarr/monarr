@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pull-based Mac verification, zero-HIL auto-merge, and atomic NAS deployer for Monarr Assistant PRs.
+"""Pull-based Mac verification, zero-HIL auto-merge, and gated NAS deployer for Monarr Assistant PRs.
 
 Polls `GET /api/v1/assistant/incidents` on Monarr:
 1. Checks out any `pr_open` or `remediated` PR at its exact `head_sha` in an isolated
@@ -8,11 +8,12 @@ Polls `GET /api/v1/assistant/incidents` on Monarr:
    `POST /api/v1/assistant/incidents/{id}/verification` (with `auto_merge=True` when
    `--auto-merge` is enabled so `monarr-assistant` immediately squash-merges and syncs
    `/home/agent/repo` on `nas-host`).
-2. When `--auto-deploy` is enabled and any incident is `pr_merged` whose `merge_commit_sha`
-   is not yet live on `nas-host` (`GET /api/v1/status`), builds in an isolated temp
-   worktree from `origin/main`, cross-compiles `x86_64-unknown-linux-musl` (and/or rebuilds
-   `monarr-assistant`), deploys gracefully (`docker stop -t 20`) with automatic health-check
-   rollback on failure, and reconciles incidents to `deployed`.
+2. Production auto-deploy is DISABLED by default (`--no-auto-deploy` / `MONARR_AUTO_DEPLOY=0`).
+   When `--auto-deploy` (`MONARR_AUTO_DEPLOY=1`) is explicitly enabled by the operator,
+   verifies live container config/mount and `compiled_modules == 26` parity fail-closed,
+   then delegates strictly to `scripts/release/{build.sh,stage-image.sh,verify-idle.sh,activate.sh}`
+   so live mounts, memory settings, runtime tools, SQLite backups, and `.vault.key` coupling
+   are preserved atomically without ever running destructive `docker rm` / `docker run` commands.
 
 Never uses hosted CI and runs Cargo strictly on Mac (never on the NAS).
 """
@@ -36,12 +37,19 @@ _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _FAILED_DEPLOY_SHAS = set()
 
 NAS_DOCKER = "docker"
-NAS_MONARR_CONTAINER_DIR = "/var/lib/monarr/container"
+NAS_MONARR_DEPLOY_ROOT = "/var/lib/monarr"
 NAS_MONARR_DATA_DIR = "/var/lib/monarr/data"
-NAS_MONARR_CONFIG_DIR = "/var/lib/monarr/config"
-NAS_MONARR_VAULT_KEY = "/var/lib/monarr/secrets/monarr.vault.key"
+DEFAULT_RUNTIME_BASE = "monarr:runtime-20261223"
+EXPECTED_PROD_COMPILED_MODULES = 26
+MIN_CONTAINER_MEMORY_BYTES = 1024 * 1024 * 1024  # 1 GiB minimum when a memory limit is configured
 NAS_ASSISTANT_BUILD_DIR = "/var/lib/monarr-assistant/build"
 NAS_ASSISTANT_HOME_DIR = "/var/lib/monarr-assistant/home"
+RELEASE_REQUIRED_SCRIPTS = (
+    "build.sh",
+    "stage-image.sh",
+    "verify-idle.sh",
+    "activate.sh",
+)
 
 
 def log_json(level, event, **fields):
@@ -178,11 +186,16 @@ def build_subprocess_env(
     is_wasm=False,
     preserve_target_dir=False,
     strip_proxies=False,
+    is_cargo_test=False,
 ):
     env = os.environ.copy()
     if strip_proxies:
         for var in PROXY_ENV_VARS:
             env.pop(var, None)
+    if is_cargo_test:
+        env.setdefault("RUST_TEST_THREADS", "2")
+        env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
+        env.setdefault("CARGO_PROFILE_TEST_DEBUG", "0")
     no_proxy = _merged_no_proxy(env.get("NO_PROXY") or env.get("no_proxy"))
     env["NO_PROXY"] = no_proxy
     env["no_proxy"] = no_proxy
@@ -348,11 +361,13 @@ def determine_checks(changed_files):
     run_nas_feature_check = False
     run_assistant_py = False
     run_verifier_py = False
+    run_docs_parity_py = False
     run_unraid_xml = False
     run_ui_fmt_and_host_tests = False
     run_tear_fmt_check = False
     run_root_deny = False
     run_ui_deny = False
+    run_tear_deny = False
     run_xtask_tests = False
     run_rust_fmt_check = False
     run_secret_scan = False
@@ -365,6 +380,9 @@ def determine_checks(changed_files):
         if p == "deny.toml":
             run_root_deny = True
             run_ui_deny = True
+            run_tear_deny = True
+        elif p in ("SECURITY.md", "rust-toolchain.toml", "Dockerfile", "scripts/ci/check_docs_parity.py"):
+            run_docs_parity_py = True
         elif p in QBIT_CLIENT_TRIGGER_FILES:
             root_touched = True
             run_nas_feature_check = True
@@ -392,6 +410,7 @@ def determine_checks(changed_files):
             run_unraid_xml = True
         elif p.startswith("tools/tear/"):
             run_tear_fmt_check = True
+            run_tear_deny = True
             run_secret_scan = True
         elif p.startswith("bin/xtask/"):
             run_xtask_tests = True
@@ -416,6 +435,8 @@ def determine_checks(changed_files):
                 run_ui_wasm_build = True
             if p.startswith("crates/monarr-web/src/ui/dist/") or p.startswith("crates/monarr-web/src/ui/"):
                 run_ui_dist_checks = True
+            if p == "crates/monarr-web/src/middleware.rs":
+                run_docs_parity_py = True
         elif p.startswith("bin/monarr/"):
             crates.add("monarr-bin")
             run_nas_feature_check = True
@@ -457,6 +478,16 @@ def determine_checks(changed_files):
         add_cmd(
             "cargo deny --offline check (monarr-ui)",
             ["cargo", "deny", "--offline", "--manifest-path", "crates/monarr-ui/Cargo.toml", "check"],
+        )
+    if run_tear_deny:
+        add_cmd(
+            "cargo deny --offline check (tools/tear)",
+            ["cargo", "deny", "--offline", "--manifest-path", "tools/tear/Cargo.toml", "check"],
+        )
+    if run_docs_parity_py:
+        add_cmd(
+            "check docs/CSP/toolchain parity",
+            [sys.executable, "scripts/ci/check_docs_parity.py"],
         )
     if run_xtask_tests:
         add_cmd("cargo test -p xtask", ["cargo", "test", "-p", "xtask"])
@@ -624,10 +655,12 @@ def verify_incident(repo_dir, monarr_url, api_key, inc, auto_merge=False):
 
         for label, cmd in checks:
             tests_run.append(label)
+            is_test = _is_cargo_test_cmd(cmd)
             env_patch = build_subprocess_env(
                 repo_dir,
                 is_wasm=_is_wasm_cmd(cmd),
-                strip_proxies=_is_cargo_test_cmd(cmd),
+                strip_proxies=is_test,
+                is_cargo_test=is_test,
             )
             rc, out, err = run_cmd(cmd, cwd=wt_dir, env=env_patch, timeout=600)
             logs.append(f"$ {' '.join(cmd)} -> rc={rc}\n{out[-1200:]}\n{err[-800:]}")
@@ -733,7 +766,6 @@ DOCKER={shlex.quote(NAS_DOCKER)}
 $DOCKER build -t monarr-assistant:local {shlex.quote(NAS_ASSISTANT_BUILD_DIR)}
 $DOCKER stop -t 15 monarr-assistant 2>/dev/null || true
 $DOCKER rm monarr-assistant 2>/dev/null || true
-TOKEN_ARG=""
 if [ -n "$ASSISTANT_AUTH_TOKEN" ]; then
   $DOCKER run -d --name monarr-assistant \
     --restart unless-stopped \
@@ -776,6 +808,97 @@ exit 1
     log_json("info", "deploy_assistant_done", nas_host=nas_host)
 
 
+def verify_live_container_parity(
+    monarr_url,
+    api_key,
+    nas_host,
+    expected_modules=EXPECTED_PROD_COMPILED_MODULES,
+):
+    """Fail-closed preflight checking live `compiled_modules == 26` and container mount/config sanity."""
+    st_code, st_body = api_request(
+        monarr_url, "/api/v1/status", method="GET", api_key=api_key, timeout=10
+    )
+    if st_code != 200 or not isinstance(st_body, dict):
+        raise RuntimeError(f"Live /api/v1/status failed preflight (HTTP {st_code})")
+
+    live_sha = str(st_body.get("git_sha") or "").strip()
+    if not live_sha or live_sha == "unknown":
+        raise RuntimeError("Live /api/v1/status returned empty/unknown git_sha; refusing auto-deploy")
+
+    compiled = st_body.get("compiled_modules")
+    running = st_body.get("running_modules")
+    if compiled != expected_modules or running != expected_modules:
+        raise RuntimeError(
+            f"Live module parity check failed: compiled_modules={compiled}, "
+            f"running_modules={running} (expected {expected_modules})"
+        )
+    if st_body.get("runtime_mutations_locked"):
+        raise RuntimeError("Live runtime_mutations_locked is true; refusing auto-deploy")
+
+    inspect_script = """set -eu
+if command -v getcfg >/dev/null 2>&1; then
+  cs_dir="$(getcfg container-station Install_Path 2>/dev/null || true)"
+  if [ -n "$cs_dir" ] && [ -d "$cs_dir/bin" ]; then
+    export PATH="$cs_dir/bin:$PATH"
+  fi
+fi
+docker inspect monarr
+"""
+    rc_i, out_i, err_i = run_cmd(
+        ["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", nas_host, "sh", "-s"],
+        timeout=30,
+        input_text=inspect_script,
+    )
+    if rc_i != 0:
+        raise RuntimeError(f"Live docker inspect monarr failed on {nas_host}: {(err_i or out_i).strip()}")
+
+    try:
+        parsed = json.loads(out_i)
+        info = parsed[0] if isinstance(parsed, list) and parsed else None
+    except Exception as exc:
+        raise RuntimeError(f"Invalid docker inspect JSON from {nas_host}: {exc}") from exc
+
+    if not isinstance(info, dict):
+        raise RuntimeError("docker inspect monarr returned empty container metadata")
+    state = info.get("State") or {}
+    if not state.get("Running"):
+        raise RuntimeError("Live monarr container is not running")
+
+    host_cfg = info.get("HostConfig") or {}
+    mem_limit = int(host_cfg.get("Memory") or 0)
+    if 0 < mem_limit < MIN_CONTAINER_MEMORY_BYTES:
+        raise RuntimeError(
+            f"Live monarr container has unsafe memory limit ({mem_limit} B < {MIN_CONTAINER_MEMORY_BYTES} B)"
+        )
+
+    mounts = info.get("Mounts") or []
+    destinations = {str(m.get("Destination") or "") for m in mounts if isinstance(m, dict)}
+    env_list = (info.get("Config") or {}).get("Env") or []
+    env_map = dict(item.split("=", 1) for item in env_list if isinstance(item, str) and "=" in item)
+    data_dest = env_map.get("MONARR_DATA_DIR", "/var/lib/monarr")
+    if data_dest not in destinations:
+        raise RuntimeError(
+            f"Live monarr container is missing bind mount for MONARR_DATA_DIR ({data_dest}); found {sorted(destinations)}"
+        )
+    if not any(dst == "/config" or dst.startswith("/config/") for dst in destinations):
+        raise RuntimeError(
+            f"Live monarr container is missing /config mount; found {sorted(destinations)}"
+        )
+
+    host_data_dir = ""
+    for m in mounts:
+        if isinstance(m, dict) and m.get("Destination") == data_dest:
+            host_data_dir = str(m.get("Source") or "")
+            break
+
+    return {
+        "live_sha": live_sha,
+        "compiled_modules": compiled,
+        "host_data_dir": host_data_dir or NAS_MONARR_DATA_DIR,
+        "destinations": sorted(destinations),
+    }
+
+
 def verify_live_health(
     monarr_url,
     api_key,
@@ -785,14 +908,10 @@ def verify_live_health(
     warmup_interval=1.5,
     confirm_probes=3,
     confirm_interval=2.0,
+    expected_modules=EXPECTED_PROD_COMPILED_MODULES,
+    host_data_dir=NAS_MONARR_DATA_DIR,
 ):
-    """Verify live status, SHA match, and absence of monarr.db-shm with bounded retry.
-
-    Phase 1 waits for container bind warmup; Phase 2 runs `confirm_probes` (default 3)
-    spaced `confirm_interval` (default 2s) apart, tolerating a single transient probe
-    network hiccup while failing immediately on SHA mismatch or repeated failures;
-    Phase 3 verifies `monarr.db-shm` absence with bounded retry on transient SSH blips.
-    """
+    """Verify live status, SHA match, `compiled_modules == 26`, and absence of monarr.db-shm."""
     warmed_up = False
     last_err = ""
     for _ in range(max(1, warmup_probes)):
@@ -802,17 +921,19 @@ def verify_live_health(
                 monarr_url, "/api/v1/status", method="GET", api_key=api_key, timeout=5
             )
             live_sha = str((st_body or {}).get("git_sha") or "")
+            compiled = (st_body or {}).get("compiled_modules")
             if st_code == 200 and _sha_matches(live_sha, target_sha):
+                if expected_modules and compiled is not None and compiled != expected_modules:
+                    return False, f"compiled_modules={compiled} != expected {expected_modules}"
                 warmed_up = True
                 break
-            last_err = f"status={st_code} live_sha={live_sha}"
+            last_err = f"status={st_code} live_sha={live_sha} compiled_modules={compiled}"
         except Exception as exc:
             last_err = str(exc)
 
     if not warmed_up:
         return False, last_err
 
-    # Bounded confirmation probes to absorb transient single-probe network hiccups
     ok_probes = 0
     for idx in range(max(1, confirm_probes)):
         if idx > 0:
@@ -822,7 +943,10 @@ def verify_live_health(
                 monarr_url, "/api/v1/status", method="GET", api_key=api_key, timeout=5
             )
             live_sha = str((st_body or {}).get("git_sha") or "")
+            compiled = (st_body or {}).get("compiled_modules")
             if st_code == 200 and _sha_matches(live_sha, target_sha):
+                if expected_modules and compiled is not None and compiled != expected_modules:
+                    return False, f"compiled_modules={compiled} != expected {expected_modules}"
                 ok_probes += 1
             elif st_code == 200 and live_sha:
                 return False, f"SHA mismatch during confirmation: live_sha={live_sha}"
@@ -836,6 +960,7 @@ def verify_live_health(
         return False, f"health confirmation failed ({ok_probes}/{confirm_probes} ok): {last_err}"
 
     shm_ok = False
+    data_dir_to_check = host_data_dir or NAS_MONARR_DATA_DIR
     for attempt in range(max(1, confirm_probes)):
         if attempt > 0:
             time.sleep(confirm_interval)
@@ -845,7 +970,7 @@ def verify_live_health(
                 "-o",
                 "ConnectTimeout=5",
                 nas_host,
-                f"if [ -e {shlex.quote(NAS_MONARR_DATA_DIR)}/monarr.db-shm ]; then echo DB_SHM_PRESENT; else echo OK; fi",
+                f"if [ -e {shlex.quote(data_dir_to_check)}/monarr.db-shm ]; then echo DB_SHM_PRESENT; else echo OK; fi",
             ],
             timeout=15,
         )
@@ -862,161 +987,171 @@ def verify_live_health(
     return True, ""
 
 
-def deploy_monarr_to_nas(repo_dir, wt_dir, target_sha, nas_host, monarr_url, api_key):
-    zig_cc = os.path.join(repo_dir, "build-support", "zig-cc-x86_64-musl")
-    zig_ar = os.path.join(repo_dir, "build-support", "zig-ar-x86_64-musl")
-    if not (os.path.isfile(zig_cc) and os.path.isfile(zig_ar)):
-        raise RuntimeError("Missing build-support/zig-cc-x86_64-musl or build-support/zig-ar-x86_64-musl")
+def deploy_monarr_to_nas(
+    repo_dir,
+    wt_dir,
+    target_sha,
+    nas_host,
+    monarr_url,
+    api_key,
+    deploy_root=NAS_MONARR_DEPLOY_ROOT,
+    runtime_base=DEFAULT_RUNTIME_BASE,
+):
+    """Deploy Monarr strictly by delegating to `scripts/release/` after parity verification.
 
-    rc_sr, sysroot_out, _ = run_cmd(["rustc", "--print", "sysroot"], timeout=15)
-    rc_vv, vv_out, _ = run_cmd(["rustc", "-vV"], timeout=15)
-    host_triple = ""
-    for line in (vv_out or "").splitlines():
-        if line.startswith("host:"):
-            host_triple = line.split(":", 1)[1].strip()
-            break
-    rust_lld = os.path.join((sysroot_out or "").strip(), "lib", "rustlib", host_triple, "bin", "rust-lld")
-    if rc_sr != 0 or rc_vv != 0 or not os.path.isfile(rust_lld):
-        raise RuntimeError(f"Could not locate rust-lld at {rust_lld}")
-
-    build_env = build_subprocess_env(repo_dir, is_wasm=False)
-    build_env["CC_x86_64_unknown_linux_musl"] = zig_cc
-    build_env["AR_x86_64_unknown_linux_musl"] = zig_ar
-    build_env["CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER"] = rust_lld
-    build_env["RUSTFLAGS"] = "-C linker-flavor=ld.lld -C target-feature=+crt-static"
-    build_env["MONARR_GIT_SHA"] = target_sha[:12]
-    build_env["MONARR_BUILD_UTC"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-
-    log_json("info", "deploy_monarr_build_start", target_sha=target_sha[:12])
-    rc_b, out_b, err_b = run_cmd(
-        [
-            "cargo", "build", "--release", "--locked", "--target", "x86_64-unknown-linux-musl",
-            "--no-default-features", "--features", "nas-mediacenter", "--bin", "monarr",
-        ],
-        cwd=wt_dir,
-        env=build_env,
-        timeout=1200,
-    )
-    if rc_b != 0:
-        raise RuntimeError(f"musl cross-compile failed: {(err_b or out_b)[-1500:]}")
-
-    bin_path = os.path.join(repo_dir, "target", "x86_64-unknown-linux-musl", "release", "monarr")
-    if not os.path.isfile(bin_path):
-        raise RuntimeError(f"Built binary not found at {bin_path}")
-
-    log_json("info", "deploy_monarr_upload", target_sha=target_sha[:12], size_bytes=os.path.getsize(bin_path))
-    rc_u, _, err_u = run_cmd(
-        [
-            "/usr/bin/scp",
-            "-o",
-            "ConnectTimeout=10",
-            bin_path,
-            f"{nas_host}:{NAS_MONARR_CONTAINER_DIR}/monarr.new",
-        ],
-        timeout=120,
-    )
-    if rc_u != 0:
-        raise RuntimeError(f"scp monarr binary failed: {err_u}")
-
-    swap_script = f"""set -e
-DOCKER={shlex.quote(NAS_DOCKER)}
-CDIR={shlex.quote(NAS_MONARR_CONTAINER_DIR)}
-chmod +x "$CDIR/monarr.new"
-if [ -f "$CDIR/monarr" ]; then
-  cp -f "$CDIR/monarr" "$CDIR/monarr.prev"
-fi
-mv -f "$CDIR/monarr.new" "$CDIR/monarr"
-$DOCKER build -t monarr:local "$CDIR"
-$DOCKER stop -t 20 monarr 2>/dev/null || true
-$DOCKER rm monarr 2>/dev/null || true
-$DOCKER run -d --name monarr \
-  --restart unless-stopped \
-  --network host \
-  --memory 256m --memory-swap 256m \
-  --log-driver json-file --log-opt max-size=10m --log-opt max-file=10 \
-  -e MIMALLOC_PURGE_DELAY=0 \
-  -e MIMALLOC_PURGE_DECOMMITS=1 \
-  -e MIMALLOC_ARENA_EAGER_COMMIT=0 \
-  -e MONARR_VAULT_KEY_FILE=/run/secrets/monarr_vault_key \
-  -v {shlex.quote(NAS_MONARR_VAULT_KEY)}:/run/secrets/monarr_vault_key:ro \
-  -v {shlex.quote(NAS_MONARR_DATA_DIR)}:/var/lib/monarr \
-  -v {shlex.quote(NAS_MONARR_CONFIG_DIR)}:/config \
-  -v /data:/data \
-  monarr:local
-"""
-    rc_s, out_s, err_s = run_cmd(["/usr/bin/ssh", "-o", "ConnectTimeout=10", nas_host, swap_script], timeout=180)
-    if rc_s != 0:
-        raise RuntimeError(f"NAS monarr swap failed: {err_s or out_s}")
-
-    # Verify live status & SHA + absence of monarr.db-shm; auto-rollback on failure
-    healthy, last_err = verify_live_health(monarr_url, api_key, target_sha, nas_host)
-
-    if not healthy:
-        log_json("error", "deploy_monarr_rollback", target_sha=target_sha[:12], reason=last_err)
-        rollback_script = f"""set -e
-DOCKER={shlex.quote(NAS_DOCKER)}
-CDIR={shlex.quote(NAS_MONARR_CONTAINER_DIR)}
-if [ ! -f "$CDIR/monarr.prev" ]; then
-  echo "ROLLBACK_MISSING_PREV" >&2
-  exit 2
-fi
-mv -f "$CDIR/monarr.prev" "$CDIR/monarr"
-$DOCKER build -t monarr:local "$CDIR"
-$DOCKER stop -t 20 monarr 2>/dev/null || true
-$DOCKER rm monarr 2>/dev/null || true
-$DOCKER run -d --name monarr \
-  --restart unless-stopped \
-  --network host \
-  --memory 256m --memory-swap 256m \
-  --log-driver json-file --log-opt max-size=10m --log-opt max-file=10 \
-  -e MIMALLOC_PURGE_DELAY=0 \
-  -e MIMALLOC_PURGE_DECOMMITS=1 \
-  -e MIMALLOC_ARENA_EAGER_COMMIT=0 \
-  -e MONARR_VAULT_KEY_FILE=/run/secrets/monarr_vault_key \
-  -v {shlex.quote(NAS_MONARR_VAULT_KEY)}:/run/secrets/monarr_vault_key:ro \
-  -v {shlex.quote(NAS_MONARR_DATA_DIR)}:/var/lib/monarr \
-  -v {shlex.quote(NAS_MONARR_CONFIG_DIR)}:/config \
-  -v /data:/data \
-  monarr:local
-"""
-        rc_rb, out_rb, err_rb = run_cmd(
-            ["/usr/bin/ssh", "-o", "ConnectTimeout=10", nas_host, rollback_script],
-            timeout=180,
+    Never removes or re-creates the live container directly; `scripts/release/activate.sh` clones
+    the running container's full `Config`/`HostConfig`/`Mounts` via Docker Engine socket,
+    enforces `compiled_modules == 26`, backs up `monarr.db` + `telemetry.db` + `.vault.key`
+    with read-only `monarr db check`, and rolls back atomically on any failure.
+    """
+    release_dir = os.path.join(wt_dir, "scripts", "release")
+    missing_scripts = [
+        name
+        for name in RELEASE_REQUIRED_SCRIPTS
+        if not os.path.isfile(os.path.join(release_dir, name))
+    ]
+    if missing_scripts:
+        raise RuntimeError(
+            f"Refusing deploy: missing codified release script(s) in {release_dir}: {', '.join(missing_scripts)}"
         )
-        if rc_rb != 0:
-            rb_detail = (err_rb or out_rb or f"rc={rc_rb}").strip()
-            log_json("error", "deploy_monarr_rollback_failed", target_sha=target_sha[:12], error=rb_detail)
+
+    parity = verify_live_container_parity(
+        monarr_url,
+        api_key,
+        nas_host,
+        expected_modules=EXPECTED_PROD_COMPILED_MODULES,
+    )
+    live_sha = parity["live_sha"]
+    host_data_dir = parity["host_data_dir"]
+
+    bundle_parent = tempfile.mkdtemp(prefix=f"monarr-release-bundle-{target_sha[:12]}-")
+    bundle_dir = os.path.join(bundle_parent, "bundle")
+    try:
+        release_env = build_subprocess_env(repo_dir, is_wasm=False)
+        release_env["MONARR_API_KEY"] = api_key or ""
+        release_env["MONARR_ZIG_CC_DIR"] = os.path.join(repo_dir, "build-support")
+        release_env["MONARR_ZIG_AR_DIR"] = os.path.join(repo_dir, "build-support")
+
+        log_json("info", "deploy_release_build_start", target_sha=target_sha[:12], ancestor=live_sha[:12])
+        rc_b, out_b, err_b = run_cmd(
+            [
+                "bash",
+                os.path.join(release_dir, "build.sh"),
+                "--out-dir",
+                bundle_dir,
+                "--require-ancestor",
+                live_sha,
+                "--features",
+                "full",
+            ],
+            cwd=wt_dir,
+            env=release_env,
+            timeout=1500,
+        )
+        if rc_b != 0:
+            raise RuntimeError(f"scripts/release/build.sh failed: {(err_b or out_b)[-1500:]}")
+
+        manifest_path = os.path.join(bundle_dir, "manifest.json")
+        if not os.path.isfile(manifest_path):
+            raise RuntimeError(f"Release manifest missing after build: {manifest_path}")
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        if manifest.get("expected_compiled_modules") != EXPECTED_PROD_COMPILED_MODULES:
             raise RuntimeError(
-                f"New build failed verification ({last_err}); rollback ALSO failed ({rb_detail})"
+                f"Release bundle expected_compiled_modules={manifest.get('expected_compiled_modules')} "
+                f"!= {EXPECTED_PROD_COMPILED_MODULES}"
             )
-        rb_healthy = verify_rollback_health(monarr_url, api_key)
-        if not rb_healthy:
-            log_json("error", "deploy_monarr_rollback_unhealthy", target_sha=target_sha[:12])
-            raise RuntimeError(
-                f"New build failed verification ({last_err}); rolled back binary failed health probe"
-            )
-        log_json("info", "deploy_monarr_rollback_verified", target_sha=target_sha[:12])
-        raise RuntimeError(f"New build failed verification ({last_err}); rolled back to previous binary")
 
-    log_json("info", "deploy_monarr_verified", target_sha=target_sha[:12])
+        log_json("info", "deploy_release_stage_start", target_sha=target_sha[:12], runtime_base=runtime_base)
+        rc_s, out_s, err_s = run_cmd(
+            [
+                "bash",
+                os.path.join(release_dir, "stage-image.sh"),
+                "--bundle-dir",
+                bundle_dir,
+                "--runtime-base",
+                runtime_base,
+                "--host",
+                nas_host,
+                "--deploy-root",
+                deploy_root,
+            ],
+            cwd=wt_dir,
+            env=release_env,
+            timeout=300,
+        )
+        if rc_s != 0:
+            raise RuntimeError(f"scripts/release/stage-image.sh failed: {(err_s or out_s)[-1500:]}")
+
+        remote_monarr_url = os.environ.get("MONARR_REMOTE_LOCAL_URL", "http://127.0.0.1:8787")
+
+        log_json("info", "deploy_release_verify_idle", target_sha=target_sha[:12])
+        rc_i, out_i, err_i = run_cmd(
+            [
+                "bash",
+                os.path.join(release_dir, "verify-idle.sh"),
+                "--host",
+                nas_host,
+                "--monarr-url",
+                remote_monarr_url,
+                "--expected-modules",
+                str(EXPECTED_PROD_COMPILED_MODULES),
+            ],
+            cwd=wt_dir,
+            env=release_env,
+            timeout=120,
+        )
+        if rc_i != 0:
+            raise RuntimeError(f"scripts/release/verify-idle.sh blocked cutover: {(err_i or out_i)[-1500:]}")
+
+        log_json("info", "deploy_release_activate_start", target_sha=target_sha[:12])
+        rc_a, out_a, err_a = run_cmd(
+            [
+                "bash",
+                os.path.join(release_dir, "activate.sh"),
+                "--bundle-dir",
+                bundle_dir,
+                "--host",
+                nas_host,
+                "--deploy-root",
+                deploy_root,
+                "--monarr-url",
+                remote_monarr_url,
+                "--expected-modules",
+                str(EXPECTED_PROD_COMPILED_MODULES),
+            ],
+            cwd=wt_dir,
+            env=release_env,
+            timeout=1800,
+        )
+        if rc_a != 0:
+            raise RuntimeError(f"scripts/release/activate.sh failed (coupled rollback executed): {(err_a or out_a)[-1500:]}")
+
+        healthy, last_err = verify_live_health(
+            monarr_url,
+            api_key,
+            target_sha,
+            nas_host,
+            expected_modules=EXPECTED_PROD_COMPILED_MODULES,
+            host_data_dir=host_data_dir,
+        )
+        if not healthy:
+            raise RuntimeError(f"Post-activation live health confirmation failed: {last_err}")
+
+        log_json("info", "deploy_monarr_verified", target_sha=target_sha[:12])
+    finally:
+        shutil.rmtree(bundle_parent, ignore_errors=True)
 
 
-def verify_rollback_health(monarr_url, api_key, probes=15, interval=1.5):
-    """Confirm rolled-back Monarr serves 200 on /api/v1/health."""
-    for _ in range(max(1, probes)):
-        time.sleep(interval)
-        try:
-            st_code, _ = api_request(
-                monarr_url, "/api/v1/health", method="GET", api_key=api_key, timeout=5
-            )
-            if st_code == 200:
-                return True
-        except Exception:
-            pass
-    return False
-
-
-def maybe_auto_deploy(repo_dir, monarr_url, api_key, nas_host, assistant_token=""):
+def maybe_auto_deploy(
+    repo_dir,
+    monarr_url,
+    api_key,
+    nas_host,
+    assistant_token="",
+    deploy_root=NAS_MONARR_DEPLOY_ROOT,
+    runtime_base=DEFAULT_RUNTIME_BASE,
+):
     _, inc_data = api_request(monarr_url, "/api/v1/assistant/incidents", method="GET", api_key=api_key)
     merged_incidents = [
         inc for inc in (inc_data.get("incidents") or []) if inc.get("status") == "pr_merged"
@@ -1037,14 +1172,12 @@ def maybe_auto_deploy(repo_dir, monarr_url, api_key, nas_host, assistant_token="
         return False
 
     if _sha_matches(running_sha, target_sha):
-        # Already deployed; poke assistant reconciler to transition pr_merged -> deployed
         call_assistant_over_ssh(nas_host, ["/v1/reconcile"], assistant_token=assistant_token, timeout=20)
         return False
 
     if target_sha in _FAILED_DEPLOY_SHAS:
         return False
 
-    # Check what changed since running_sha
     changed_files = []
     if running_sha and running_sha != "unknown":
         rc_d, diff_out, _ = run_cmd(
@@ -1075,9 +1208,17 @@ def maybe_auto_deploy(repo_dir, monarr_url, api_key, nas_host, assistant_token="
                 assistant_token=assistant_token,
             )
         if monarr_changed:
-            deploy_monarr_to_nas(repo_dir, wt_dir, target_sha, nas_host, monarr_url, api_key)
+            deploy_monarr_to_nas(
+                repo_dir,
+                wt_dir,
+                target_sha,
+                nas_host,
+                monarr_url,
+                api_key,
+                deploy_root=deploy_root,
+                runtime_base=runtime_base,
+            )
 
-        # Ensure /home/agent/repo on NAS is synced and reconcile pr_merged -> deployed
         call_assistant_over_ssh(
             nas_host,
             ["/v1/sync-repo", "/v1/reconcile"],
@@ -1110,6 +1251,8 @@ def poll_once(
     auto_deploy=False,
     nas_host="nas-host",
     assistant_token="",
+    deploy_root=NAS_MONARR_DEPLOY_ROOT,
+    runtime_base=DEFAULT_RUNTIME_BASE,
 ):
     _, data = api_request(monarr_url, "/api/v1/assistant/incidents", method="GET", api_key=api_key)
     for inc in data.get("incidents") or []:
@@ -1138,7 +1281,15 @@ def poll_once(
                 log_json("warn", "auto_merge_verified_pass_failed", incident_id=inc["id"], pr_number=pr_num, error=str(exc))
 
     if auto_deploy:
-        maybe_auto_deploy(repo_dir, monarr_url, api_key, nas_host, assistant_token=assistant_token)
+        maybe_auto_deploy(
+            repo_dir,
+            monarr_url,
+            api_key,
+            nas_host,
+            assistant_token=assistant_token,
+            deploy_root=deploy_root,
+            runtime_base=runtime_base,
+        )
 
 
 def detect_local_changed_files(repo_dir):
@@ -1163,11 +1314,13 @@ def run_local_checks(repo_dir, changed_files=None):
     checks = determine_checks(files)
     log_json("info", "local_checks_start", repo_dir=repo_dir, files=files, check_count=len(checks))
     for label, cmd in checks:
+        is_test = _is_cargo_test_cmd(cmd)
         env_patch = build_subprocess_env(
             repo_dir,
             is_wasm=_is_wasm_cmd(cmd),
             preserve_target_dir=True,
-            strip_proxies=_is_cargo_test_cmd(cmd),
+            strip_proxies=is_test,
+            is_cargo_test=is_test,
         )
         rc, out, err = run_cmd(cmd, cwd=repo_dir, env=env_patch, timeout=600)
         log_json("info" if rc == 0 else "error", "local_check_result", label=label, rc=rc)
@@ -1186,11 +1339,13 @@ def run_client_checks(repo_dir):
     )
     for label, cmd in QBIT_CLIENT_CHECKS:
         t0 = time.monotonic()
+        is_test = _is_cargo_test_cmd(cmd)
         env_patch = build_subprocess_env(
             repo_dir,
             is_wasm=False,
             preserve_target_dir=True,
-            strip_proxies=_is_cargo_test_cmd(cmd),
+            strip_proxies=is_test,
+            is_cargo_test=is_test,
         )
         rc, out, err = run_cmd(list(cmd), cwd=repo_dir, env=env_patch, timeout=600)
         elapsed_s = round(time.monotonic() - t0, 2)
@@ -1207,19 +1362,25 @@ def run_client_checks(repo_dir):
     return 0
 
 
-def main():
-    os.environ["NO_PROXY"] = _merged_no_proxy(os.environ.get("NO_PROXY") or os.environ.get("no_proxy"))
-    os.environ["no_proxy"] = os.environ["NO_PROXY"]
-
-    parser = argparse.ArgumentParser(description="Zero-HIL Mac verifier, auto-merger & NAS deployer for Monarr Assistant PRs")
+def build_arg_parser():
+    parser = argparse.ArgumentParser(
+        description="Mac PR verifier, auto-merger & gated scripts/release/ NAS deployer for Monarr Assistant PRs"
+    )
     parser.add_argument("--monarr-url", default=os.environ.get("MONARR_URL", "http://127.0.0.1:8787"))
     parser.add_argument("--api-key", default=os.environ.get("MONARR_API_KEY", ""))
     parser.add_argument("--assistant-auth-token", default=os.environ.get("ASSISTANT_AUTH_TOKEN", ""))
     parser.add_argument("--repo-dir", default=os.environ.get("MONARR_REPO_DIR", os.getcwd()))
     parser.add_argument("--nas-host", default=os.environ.get("MONARR_NAS_HOST", "nas-host"))
+    parser.add_argument("--deploy-root", default=os.environ.get("MONARR_DEPLOY_ROOT", NAS_MONARR_DEPLOY_ROOT))
+    parser.add_argument("--runtime-base", default=os.environ.get("MONARR_RUNTIME_BASE", DEFAULT_RUNTIME_BASE))
     parser.add_argument("--auto-merge", action="store_true", default=os.environ.get("MONARR_AUTO_MERGE", "1") == "1")
     parser.add_argument("--no-auto-merge", dest="auto_merge", action="store_false")
-    parser.add_argument("--auto-deploy", action="store_true", default=os.environ.get("MONARR_AUTO_DEPLOY", "1") == "1")
+    parser.add_argument(
+        "--auto-deploy",
+        action="store_true",
+        default=os.environ.get("MONARR_AUTO_DEPLOY", "0") == "1",
+        help="Explicitly enable delegated production deploy via scripts/release/ (default: disabled / MONARR_AUTO_DEPLOY=0)",
+    )
     parser.add_argument("--no-auto-deploy", dest="auto_deploy", action="store_false")
     parser.add_argument("--lock-file", default="/tmp/monarr_pr_verifier.lock")
     parser.add_argument("--interval", type=int, default=45)
@@ -1228,8 +1389,18 @@ def main():
     parser.add_argument("--changed-file", action="append", dest="changed_files", default=[], help="Explicit changed file path(s) for --verify-local")
     parser.add_argument("--check-wasm-cap", action="store_true", help="Validate crates/monarr-web/src/ui/dist (incl. globe.min.js) gzipped total <= 1048576 B")
     parser.add_argument("--run-client-checks", "--run-chaos", dest="run_client_checks", action="store_true", help="Run monarr-clients clippy + integration suite directly against --repo-dir")
-    args = parser.parse_args()
+    return parser
 
+
+def parse_cli_args(argv=None):
+    return build_arg_parser().parse_args(argv)
+
+
+def main():
+    os.environ["NO_PROXY"] = _merged_no_proxy(os.environ.get("NO_PROXY") or os.environ.get("no_proxy"))
+    os.environ["no_proxy"] = os.environ["NO_PROXY"]
+
+    args = parse_cli_args()
     repo_dir = os.path.abspath(args.repo_dir)
 
     if args.check_wasm_cap:
@@ -1258,6 +1429,8 @@ def main():
         monarr_url=args.monarr_url,
         repo_dir=args.repo_dir,
         nas_host=args.nas_host,
+        deploy_root=args.deploy_root,
+        runtime_base=args.runtime_base,
         auto_merge=args.auto_merge,
         auto_deploy=args.auto_deploy,
         assistant_auth_configured=bool(args.assistant_auth_token),
@@ -1273,6 +1446,8 @@ def main():
             auto_deploy=args.auto_deploy,
             nas_host=args.nas_host,
             assistant_token=args.assistant_auth_token,
+            deploy_root=args.deploy_root,
+            runtime_base=args.runtime_base,
         )
         return 0
 
@@ -1286,6 +1461,8 @@ def main():
                 auto_deploy=args.auto_deploy,
                 nas_host=args.nas_host,
                 assistant_token=args.assistant_auth_token,
+                deploy_root=args.deploy_root,
+                runtime_base=args.runtime_base,
             )
         except Exception as exc:
             log_json("error", "poll_error", error=str(exc))

@@ -1711,6 +1711,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                 {shell_sync_banner(app)}
                 {tv_nag_banner()}
                 {children}
+                <div id="monarr-workflows-slot" class="workflows-slot"></div>
             </main>
             {nav::tab_bar(app)}
 

@@ -188,7 +188,7 @@ impl GuardianEngine {
         require(
             live()
                 && b.path.canonicalize()? == b.path
-                && !self.transfers.qbit_backends().await.is_empty(),
+                && !self.transfers.bt_backends().await.is_empty(),
             "final gate",
         )?;
         let reader = reader.clone();

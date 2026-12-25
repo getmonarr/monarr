@@ -349,6 +349,8 @@ impl TranscodeEngine {
             .await?;
 
         // Compute filesystem inspect & fallback streaming content revisions completely outside SQLite locks.
+        // In dry-run mode (`P1-17`), uncached files use a metadata placeholder so previewing a
+        // multi-terabyte library performs 0 full-file SHA-256 reads.
         let inspected = tokio::task::spawn_blocking(move || {
             video_files
                 .into_iter()
@@ -360,9 +362,19 @@ impl TranscodeEngine {
                             {
                                 if (*c_dev, *c_ino, *c_size) == (id.dev, id.ino, id.size_bytes) {
                                     Some(c_sha.clone())
+                                } else if effective_dry_run {
+                                    Some(format!(
+                                        "unverified:{}:{}:{}",
+                                        id.dev, id.ino, id.size_bytes
+                                    ))
                                 } else {
                                     stream_sha256_file_hex(&f.path).ok()
                                 }
+                            } else if effective_dry_run {
+                                Some(format!(
+                                    "unverified:{}:{}:{}",
+                                    id.dev, id.ino, id.size_bytes
+                                ))
                             } else {
                                 stream_sha256_file_hex(&f.path).ok()
                             }
@@ -5321,6 +5333,65 @@ esac
         assert!(
             !alive,
             "cancelled tdarr ffmpeg must kill and reap process group ({gpid}) before returning"
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_17_plan_library_transcodes_dry_run_skips_full_file_sha256() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let db = Database::open(&root.join("p1_17_dry.db")).unwrap();
+        let item = sample_catalog_item("mv-p1-17", root.clone());
+        let uncached = root.join("UncachedDryRun.2025.1080p.x264.mkv");
+        std::fs::write(&uncached, b"unverified-video-bytes").unwrap();
+        let meta = std::fs::metadata(&uncached).unwrap();
+        let uncached_ident = StorageEngine::inspect_file(&uncached).unwrap();
+        let uncached_entry =
+            monarr_db::MediaFileEntry::discovered(&item.id, uncached.clone(), &meta);
+        db.upsert_catalog_item(&item).await.unwrap();
+        db.insert_media_file(&uncached_entry).await.unwrap();
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM media_file_revisions", [])
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let engine = TranscodeEngine::new(
+            TranscodeModuleConfig {
+                dry_run: true,
+                target_codec: "hevc".into(),
+                copy_on_write_on_hardlink: true,
+                respect_hnr_lock: true,
+            },
+            db,
+            EventBus::new(8),
+        );
+
+        let report = engine.plan_library_transcodes(Some(true)).await.unwrap();
+        let dry_job = report
+            .jobs
+            .iter()
+            .find(|j| j.media_file_id == uncached_entry.id)
+            .expect("dry-run plan must succeed without reading file body");
+        let expected_placeholder = format!(
+            "unverified:{}:{}:{}",
+            uncached_ident.dev, uncached_ident.ino, uncached_ident.size_bytes
+        );
+        let expected_dedup = Database::postprocess_dedup_key(
+            &expected_placeholder,
+            transcode_operation_name(TranscodeActionMode::SafeInPlace),
+            &transcode_policy_revision(&engine.current_cfg()),
+        );
+        assert_eq!(
+            dry_job.id,
+            format!(
+                "tdarr:{}:preview:{}",
+                uncached_entry.id,
+                &expected_dedup[..16]
+            ),
+            "dry-run job ID must derive from unverified metadata placeholder (0 full-file SHA-256 reads)"
         );
     }
 }

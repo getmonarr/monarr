@@ -337,6 +337,19 @@ fn slug_for(kind: UpstreamAppKind, name: &str) -> String {
     format!("{prefix}-{suffix}")
 }
 
+const MAX_DISCOVERY_WALK_ENTRIES: usize = 50_000;
+
+fn should_traverse_discovery_entry(entry: &walkdir::DirEntry) -> bool {
+    if entry.depth() == 0 || !entry.file_type().is_dir() {
+        return true;
+    }
+    let name = entry.file_name().to_string_lossy();
+    !matches!(
+        name.as_ref(),
+        "overlay2" | "containerd" | "Caches" | ".Trash" | ".git" | "node_modules" | "target"
+    )
+}
+
 fn collect_search_roots(req: &DiscoverRequest) -> Vec<PathBuf> {
     let mut set = BTreeSet::new();
     for r in &req.search_roots {
@@ -1054,13 +1067,22 @@ fn discover_compose_and_unraid_with_env(
         }
     }
 
-    for root in roots {
+    let mut visited = 0usize;
+    'compose_roots: for root in roots {
         for entry in WalkDir::new(root)
             .max_depth(5)
             .follow_links(false)
             .into_iter()
+            .filter_entry(should_traverse_discovery_entry)
             .filter_map(|e| e.ok())
         {
+            visited += 1;
+            if visited > MAX_DISCOVERY_WALK_ENTRIES {
+                warnings.push(format!(
+                    "compose discovery capped at {MAX_DISCOVERY_WALK_ENTRIES} filesystem entries"
+                ));
+                break 'compose_roots;
+            }
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -1666,13 +1688,19 @@ pub(crate) fn discover_local_filesystem(
     let mut seen_dirs = BTreeSet::new();
     let mut preserved = BTreeMap::new();
 
-    for root in roots {
+    let mut visited = 0usize;
+    'fs_roots: for root in roots {
         for entry in WalkDir::new(root)
             .max_depth(5)
             .follow_links(false)
             .into_iter()
+            .filter_entry(should_traverse_discovery_entry)
             .filter_map(|e| e.ok())
         {
+            visited += 1;
+            if visited > MAX_DISCOVERY_WALK_ENTRIES {
+                break 'fs_roots;
+            }
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -2734,5 +2762,24 @@ mod tests {
         assert_eq!(media[0].host_path, Path::new("/mnt/user/TV & Bob's"));
         assert_eq!(media[0].container_path, Path::new("/tv & film"));
         assert!(media[0].read_only);
+
+        // P1-17: WalkDir filter skips overlay2/Caches/.Trash directories.
+        for skipped_dir in ["overlay2", "Caches", ".Trash", "containerd"] {
+            let sub = tmp.path().join(skipped_dir).join("sonarr");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("sonarr.db"), b"sqlite").unwrap();
+            std::fs::write(sub.join("config.xml"), "<Config><Port>8989</Port></Config>").unwrap();
+        }
+        let valid_dir = tmp.path().join("appdata").join("radarr");
+        std::fs::create_dir_all(&valid_dir).unwrap();
+        std::fs::write(valid_dir.join("radarr.db"), b"sqlite").unwrap();
+        std::fs::write(
+            valid_dir.join("config.xml"),
+            "<Config><Port>7878</Port></Config>",
+        )
+        .unwrap();
+        let (apps, _) = discover_local_filesystem(&[tmp.path().to_path_buf()]);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].kind, UpstreamAppKind::Radarr);
     }
 }

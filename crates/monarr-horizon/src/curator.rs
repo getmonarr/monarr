@@ -278,7 +278,10 @@ impl CliCuratorBackend {
                     cfg.cli_program.as_deref().unwrap_or("agy-guard"),
                 )?;
                 if Path::new(&program).file_name().and_then(|s| s.to_str()) != Some("agy-guard") {
-                    return Err(MonarrError::Policy("Antigravity requires agy-guard".into()));
+                    return Err(MonarrError::Policy(
+                        "guarded CLI curator preset requires the configured guard wrapper binary"
+                            .into(),
+                    ));
                 }
                 let mut args = vec![
                     "-p".to_string(),
@@ -480,7 +483,7 @@ impl CliCuratorBackend {
                 .any(|b| String::from_utf8_lossy(b).contains("AGY_AUTH_BREAKER_OPEN"))
         {
             return Err(MonarrError::Policy(
-                "curator authentication unavailable, check agy-authd".into(),
+                "curator CLI authentication unavailable; verify local curator auth service".into(),
             ));
         }
         if !status.success() {
@@ -657,17 +660,19 @@ impl CuratorBackend for OllamaHttpBackend {
 
 pub fn build_backend(cfg: &HorizonCuratorConfig) -> Result<Box<dyn CuratorBackend>> {
     match cfg.backend.trim().to_ascii_lowercase().as_str() {
-        "agy" | "claude" | "codex" | "cli" => {
-            Ok(Box::new(CliCuratorBackend::for_preset(&cfg.backend.to_ascii_lowercase(), cfg)?))
-        }
-        "ollama" | "http" => {
-            Ok(Box::new(OllamaHttpBackend::new(&cfg.backend.to_ascii_lowercase(), cfg)?))
-        }
+        "agy" | "claude" | "codex" | "cli" => Ok(Box::new(CliCuratorBackend::for_preset(
+            &cfg.backend.to_ascii_lowercase(),
+            cfg,
+        )?)),
+        "ollama" | "http" => Ok(Box::new(OllamaHttpBackend::new(
+            &cfg.backend.to_ascii_lowercase(),
+            cfg,
+        )?)),
         "disabled" | "" => Err(MonarrError::Config(
             "horizon curator backend is 'disabled'".into(),
         )),
         other => Err(MonarrError::Config(format!(
-            "unsupported horizon curator backend '{other}' (expected agy|claude|codex|ollama|cli|http)"
+            "unsupported horizon curator backend '{other}' (expected claude|codex|ollama|cli|http)"
         ))),
     }
 }

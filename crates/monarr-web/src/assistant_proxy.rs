@@ -80,10 +80,14 @@ async fn proxy_json_get_with_auth(
         match validate_http_url_with_policy(&url, IpScopePolicy::AllowPrivateButBlockMetadata) {
             Ok(u) => u,
             Err(e) => {
+                tracing::warn!(
+                    error = %monarr_kernel::http::redact_error(&e.to_string()),
+                    "blocked outbound sidecar GET URL"
+                );
                 return (
                     StatusCode::BAD_GATEWAY,
-                    json!({ "ok": false, "error": format!("blocked outbound url: {e}") }),
-                )
+                    json!({ "ok": false, "error": "blocked outbound sidecar URL" }),
+                );
             }
         };
     let mut req = HttpClientPool::shared()
@@ -133,20 +137,34 @@ async fn proxy_json_get_with_auth(
                     }
                     (StatusCode::OK, v)
                 }
-                Err(e) => (
-                    StatusCode::BAD_GATEWAY,
-                    json!({ "ok": false, "error": format!("invalid JSON from upstream: {e}") }),
-                ),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %monarr_kernel::http::redact_error(&e.to_string()),
+                        "invalid JSON from upstream sidecar GET"
+                    );
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        json!({ "ok": false, "error": "invalid JSON from upstream sidecar" }),
+                    )
+                }
             }
         }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            json!({
-                "ok": false,
-                "error": format!("unreachable: {e}"),
-                "not_running": e.is_connect(),
-            }),
-        ),
+        Err(e) => {
+            let not_running = e.is_connect();
+            tracing::warn!(
+                error = %monarr_kernel::http::redact_error(&e.to_string()),
+                not_running,
+                "upstream sidecar GET unreachable"
+            );
+            (
+                StatusCode::BAD_GATEWAY,
+                json!({
+                    "ok": false,
+                    "error": "upstream sidecar unreachable",
+                    "not_running": not_running,
+                }),
+            )
+        }
     }
 }
 
@@ -191,9 +209,13 @@ pub(crate) async fn proxy_json_post_with_auth(
         match validate_http_url_with_policy(&url, IpScopePolicy::AllowPrivateButBlockMetadata) {
             Ok(u) => u,
             Err(e) => {
+                tracing::warn!(
+                    error = %monarr_kernel::http::redact_error(&e.to_string()),
+                    "blocked outbound sidecar POST URL"
+                );
                 return (
                     StatusCode::BAD_GATEWAY,
-                    json!({ "ok": false, "error": format!("blocked outbound url: {e}") }),
+                    json!({ "ok": false, "error": "blocked outbound sidecar URL" }),
                 );
             }
         };
@@ -222,15 +244,25 @@ pub(crate) async fn proxy_json_post_with_auth(
             let body = match read_bounded_json::<Value>(resp, MAX_SIDECAR_JSON_BYTES).await {
                 Ok(v) => v,
                 Err(e) => {
-                    json!({ "ok": false, "error": format!("invalid JSON from upstream: {e}") })
+                    tracing::warn!(
+                        error = %monarr_kernel::http::redact_error(&e.to_string()),
+                        "invalid JSON from upstream sidecar POST"
+                    );
+                    json!({ "ok": false, "error": "invalid JSON from upstream sidecar" })
                 }
             };
             (status, body)
         }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            json!({ "ok": false, "error": format!("upstream unreachable: {e}") }),
-        ),
+        Err(e) => {
+            tracing::warn!(
+                error = %monarr_kernel::http::redact_error(&e.to_string()),
+                "upstream sidecar POST unreachable"
+            );
+            (
+                StatusCode::BAD_GATEWAY,
+                json!({ "ok": false, "error": "upstream sidecar unreachable" }),
+            )
+        }
     }
 }
 

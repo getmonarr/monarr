@@ -37,7 +37,7 @@ use std::process::Stdio;
 use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::io::ReaderStream;
@@ -431,6 +431,7 @@ struct Fmp4StreamState {
     child: Child,
     _feeder: AbortOnDrop,
     _stderr_drain: AbortOnDrop,
+    stderr_buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     idle_timeout: Duration,
     _permit: Option<AdmissionPermit>,
     _remux_permit: Option<OwnedSemaphorePermit>,
@@ -491,21 +492,8 @@ async fn spawn_ffmpeg_fmp4_response_with_timeouts(
         "spawning web fMP4 ffmpeg pipeline"
     );
 
-    let mut cmd = Command::new(ffmpeg_bin);
-    cmd.env_clear().env("LC_ALL", "C");
-    for key in [
-        "PATH",
-        "HOME",
-        "LANG",
-        "TMPDIR",
-        "LD_LIBRARY_PATH",
-        "DYLD_LIBRARY_PATH",
-        "DYLD_FALLBACK_LIBRARY_PATH",
-        "LIBVA_DRIVER_NAME",
-        "LIBVA_DRIVERS_PATH",
-        "NVIDIA_VISIBLE_DEVICES",
-        "NVIDIA_DRIVER_CAPABILITIES",
-    ] {
+    let mut cmd = crate::dvr::sanitized_ffmpeg_command(ffmpeg_bin);
+    for key in ["NVIDIA_VISIBLE_DEVICES", "NVIDIA_DRIVER_CAPABILITIES"] {
         if let Some(val) = std::env::var_os(key) {
             cmd.env(key, val);
         }
@@ -669,6 +657,7 @@ async fn spawn_ffmpeg_fmp4_response_with_timeouts(
         child,
         _feeder: AbortOnDrop(feeder_handle),
         _stderr_drain: AbortOnDrop(stderr_handle),
+        stderr_buf,
         idle_timeout,
         _permit: permit,
         _remux_permit: remux_permit,
@@ -692,8 +681,11 @@ async fn spawn_ffmpeg_fmp4_response_with_timeouts(
                     None
                 }
                 Err(_) => {
+                    let raw_err = st.stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
+                    let snippet = sanitize_ffmpeg_stderr_reason(&raw_err, "no stderr output");
                     warn!(
                         idle_secs = st.idle_timeout.as_secs_f64(),
+                        stderr = %snippet,
                         "web fMP4 ffmpeg stream idle timeout; terminating child and releasing permit"
                     );
                     let _ = st.child.kill().await;

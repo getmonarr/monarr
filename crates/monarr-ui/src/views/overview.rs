@@ -241,7 +241,7 @@ pub fn overview_view() -> AnyView {
                     "",
                     vec![
                         strong_t("Set up your library".to_string()),
-                        text(" · Connect existing services or add your first title."),
+                        text(" · Start a fresh setup or import existing *arr services."),
                     ],
                 )
             } else {
@@ -258,28 +258,29 @@ pub fn overview_view() -> AnyView {
                     ],
                 )
             };
+            let mut actions = if tx_first_boot {
+                vec![
+                    btn("btn sm primary", "Fresh setup", move || {
+                        app.navigate(Route::Settings(SettingsTab::Setup))
+                    }),
+                    btn("btn sm", "Import from *arr", move || {
+                        app.navigate(Route::Settings(SettingsTab::Transition))
+                    }),
+                ]
+            } else {
+                vec![btn("btn sm primary", "Continue migration", move || {
+                    app.navigate(Route::Settings(SettingsTab::Transition))
+                })]
+            };
+            actions.push(btn("btn sm ghost", "Dismiss", move || {
+                set_stored("monarr_tx_banner_dismissed", "true", true);
+                tx_banner_dismissed.set(true);
+            }));
             list.push(el(
                 "banner info",
                 vec![
                     el("flex wrap", vec![icon(IconKind::Play, 16), msg]),
-                    el(
-                        "flex wrap",
-                        vec![
-                            btn(
-                                "btn sm primary",
-                                if tx_first_boot {
-                                    "Connect services"
-                                } else {
-                                    "Continue migration"
-                                },
-                                move || app.navigate(Route::Settings(SettingsTab::Transition)),
-                            ),
-                            btn("btn sm ghost", "Dismiss", move || {
-                                set_stored("monarr_tx_banner_dismissed", "true", true);
-                                tx_banner_dismissed.set(true);
-                            }),
-                        ],
-                    ),
+                    el("flex wrap", actions),
                 ],
             ));
         }

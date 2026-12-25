@@ -166,6 +166,7 @@ pub(crate) fn is_read_only_tool(name: &str) -> bool {
             | "monarr_transfer_inspect"
             | "monarr_transfer_pieces"
             | "monarr_bt_categories_tags"
+            | "monarr_qbit_categories_tags"
             | "monarr_qbit_instances"
             | "monarr_qbit_fleet_ip_audit"
             | "monarr_qbit_preferences_get"
@@ -265,6 +266,7 @@ fn annotations_for_tool(name: &str) -> Value {
                 | "monarr_retention_queue"
                 | "monarr_transfer_blocklist"
                 | "monarr_bt_peers_ban"
+                | "monarr_qbit_peers_ban"
                 | "monarr_qbit_preferences_patch"
                 | "monarr_qbit_speed_limits"
                 | "monarr_qbit_rotate_api_key"
@@ -290,6 +292,7 @@ fn annotations_for_tool(name: &str) -> Value {
                 | "monarr_transfer_bind"
                 | "monarr_node_priority"
                 | "monarr_bt_peers_ban"
+                | "monarr_qbit_peers_ban"
                 | "monarr_qbit_preferences_patch"
                 | "monarr_qbit_session_control"
                 | "monarr_qbit_categories"
@@ -579,6 +582,7 @@ pub fn is_unconditionally_destructive_tool(name: &str) -> bool {
             | "monarr_transfer_blocklist"
             | "monarr_transfer_reannounce"
             | "monarr_bt_peers_ban"
+            | "monarr_qbit_peers_ban"
             | "monarr_qbit_preferences_patch"
             | "monarr_qbit_rename"
             | "monarr_qbit_session_control"
@@ -1618,8 +1622,20 @@ pub fn all_tool_definitions() -> Value {
             }
         },
         {
+            "name": "monarr_qbit_peers_ban",
+            "description": "Ban one or more peer IP addresses or IP:port endpoints across qBittorrent / BitTorrent backends. Requires confirm_token when explicit confirmation is enabled.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["peers"],
+                "properties": {
+                    "peers": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "List of IP addresses or IP:port peer endpoints to ban" },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by a preview call" }
+                }
+            }
+        },
+        {
             "name": "monarr_bt_peers_ban",
-            "description": "Ban one or more peer IP addresses or IP:port endpoints across BitTorrent backends. Requires confirm_token when explicit confirmation is enabled.",
+            "description": "Ban one or more peer IP addresses or IP:port endpoints across BitTorrent backends (compatibility alias for monarr_qbit_peers_ban). Requires confirm_token when explicit confirmation is enabled.",
             "inputSchema": {
                 "type": "object",
                 "required": ["peers"],
@@ -2311,8 +2327,18 @@ pub fn all_tool_definitions() -> Value {
             }
         }),
         json!({
-            "name": "monarr_bt_categories_tags",
+            "name": "monarr_qbit_categories_tags",
             "description": "List qBittorrent categories (with save/download paths) and tags (read-only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "instance_id": { "type": "string", "description": "Optional qBittorrent instance_id" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_bt_categories_tags",
+            "description": "List qBittorrent categories (with save/download paths) and tags (read-only compatibility alias for monarr_qbit_categories_tags).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

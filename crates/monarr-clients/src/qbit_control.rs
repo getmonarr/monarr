@@ -3218,10 +3218,17 @@ impl QbittorrentBackend {
         let validated = validate_safe_qbit_preferences_json(raw_patch)?;
         let expected =
             serde_json::to_value(&validated).map_err(|e| MonarrError::Internal(e.to_string()))?;
+        let iface_changed = raw_patch.get("current_network_interface").is_some()
+            || raw_patch.get("current_interface_address").is_some();
         let json_str = expected.to_string();
         self.post_form_with_retry("/api/v2/app/setPreferences", &[("json", json_str.as_str())])
             .await?;
         *self.vpn_cache.write().await = None;
+        if iface_changed {
+            let mut st = self.sync_state.write().await;
+            st.full_server_state.last_external_address_v4 = None;
+            st.full_server_state.last_external_address_v6 = None;
+        }
         // qBittorrent can acknowledge an unknown, ignored or clamped setting.
         // Never replay the write when a subsequent read cannot prove its effect.
         let updated = self.get_safe_preferences().await.map_err(|_| MonarrError::Transfer {

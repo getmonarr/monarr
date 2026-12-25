@@ -1,0 +1,138 @@
+# syntax=docker/dockerfile:1.7
+# Codified MediaCenter Production Runtime Base (`monarr:runtime-YYYYMMDD`)
+#
+# Why this base image is flattened to a single layer before use:
+#   1. QNAP Container Station / ZFS zvol Docker storage drivers exhibit a BuildKit
+#      multi-stage `COPY --from` file-zeroing bug under heavy layer fan-out.
+#   2. Keeping the runtime base as a single flattened rootfs layer (`len .RootFS.Layers == 1`
+#      via `docker create` + `docker export | docker import`) ensures every staged
+#      release candidate (`FROM monarr:runtime-YYYYMMDD` + `COPY monarr /monarr`)
+#      produces an exact 2-layer image (`len .RootFS.Layers == 2`) that never
+#      accumulates historical binary layers and can be verified airgapped via
+#      `docker run --rm --network none --read-only --cap-drop ALL ... sha256sum /monarr`.
+#
+# Build & flatten via:
+#   ./scripts/release/stage-image.sh --build-runtime-base --runtime-tag monarr:runtime-YYYYMMDD ...
+#
+# License note:
+#   The `/monarr` binary layered onto this runtime base is 100% MIT OR Apache-2.0 pure Rust
+#   with zero GPLv3+ linked code. Out-of-process tools (`ffmpeg`, `ffprobe`, `yt-dlp`,
+#   `deno`, `whisper-cli`, `setpriv`, `tini`) are invoked strictly via `std::process::Command`
+#   across process boundaries; GPL-3.0 `gosu` and `qbittorrent-nox` are omitted.
+
+FROM debian:bookworm-slim AS rootfs
+
+ARG MONARR_USENET_TOOLS=false
+ARG YTDLP_VERSION=2026.12.12
+ARG YTDLP_SHA256=
+ARG DENO_VERSION=2.7.4
+ARG DENO_SHA256=
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    MONARR_WHISPER_MODELS=/opt/monarr-models \
+    MIMALLOC_PURGE_DELAY=0 \
+    MIMALLOC_PURGE_DECOMMITS=1 \
+    MIMALLOC_ARENA_EAGER_COMMIT=0
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    ffmpeg \
+    python3-minimal \
+    tini \
+    tzdata \
+    unzip \
+    util-linux \
+    && if [ "$MONARR_USENET_TOOLS" = "true" ]; then \
+         apt-get install -y --no-install-recommends bubblewrap libarchive-tools par2; \
+       fi \
+    && apt-get purge -y --auto-remove \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create unprivileged runtime account, runtime directories, and /usr/local/bin/monarr -> /monarr
+# compatibility symlink so both ENTRYPOINT ["/monarr"] and /usr/local/bin/monarr invocations work.
+RUN groupadd -g 1000 monarr \
+    && useradd -u 1000 -g 1000 -d /var/lib/monarr -s /usr/sbin/nologin -M monarr \
+    && mkdir -p /config /var/lib/monarr /data /opt/monarr-models \
+    && chmod 0700 /config /var/lib/monarr \
+    && chmod 0755 /opt/monarr-models \
+    && chown -R 1000:1000 /config /var/lib/monarr \
+    && ln -snf /monarr /usr/local/bin/monarr
+
+# Copy optional pre-verified runtime bundle (`SHA256SUMS`, `whisper-cli`, `yt-dlp`, `deno`,
+# and Whisper GGML models). Create an empty directory in the staging build context when
+# building solely from upstream SHA-256-pinned URLs.
+COPY runtime-bundle/ /tmp/runtime-bundle/
+
+# Install SHA-256-verified yt-dlp, deno, whisper-cli, and /opt/monarr-models/SHA256SUMS.
+# Every downloaded or bundled binary MUST pass cryptographic SHA-256 verification fail-closed.
+RUN set -eux; \
+    arch="$(uname -m)"; \
+    case "$arch" in \
+      x86_64) deno_arch="x86_64-unknown-linux-gnu"; ytdlp_asset="yt-dlp" ;; \
+      aarch64|arm64) deno_arch="aarch64-unknown-linux-gnu"; ytdlp_asset="yt-dlp_linux_aarch64" ;; \
+      *) echo "ERROR: unsupported architecture: $arch" >&2; exit 1 ;; \
+    esac; \
+    if [ -f /tmp/runtime-bundle/yt-dlp ]; then \
+      install -m 0755 /tmp/runtime-bundle/yt-dlp /usr/local/bin/yt-dlp; \
+      if [ -n "$YTDLP_SHA256" ]; then \
+        echo "${YTDLP_SHA256}  /usr/local/bin/yt-dlp" | sha256sum -c -; \
+      fi; \
+    else \
+      if [ -z "$YTDLP_SHA256" ]; then \
+        echo "ERROR: YTDLP_SHA256 build-arg is required when runtime-bundle/yt-dlp is not provided" >&2; \
+        exit 1; \
+      fi; \
+      curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/${ytdlp_asset}" -o /usr/local/bin/yt-dlp; \
+      echo "${YTDLP_SHA256}  /usr/local/bin/yt-dlp" | sha256sum -c -; \
+      chmod 0755 /usr/local/bin/yt-dlp; \
+    fi; \
+    if [ -f /tmp/runtime-bundle/deno ]; then \
+      install -m 0755 /tmp/runtime-bundle/deno /usr/local/bin/deno; \
+      if [ -n "$DENO_SHA256" ]; then \
+        echo "${DENO_SHA256}  /usr/local/bin/deno" | sha256sum -c -; \
+      fi; \
+    else \
+      if [ -z "$DENO_SHA256" ]; then \
+        echo "ERROR: DENO_SHA256 build-arg is required when runtime-bundle/deno is not provided" >&2; \
+        exit 1; \
+      fi; \
+      curl -fsSL "https://github.com/denoland/deno/releases/download/v${DENO_VERSION}/deno-${deno_arch}.zip" -o /tmp/deno.zip; \
+      echo "${DENO_SHA256}  /tmp/deno.zip" | sha256sum -c -; \
+      unzip -q /tmp/deno.zip deno -d /usr/local/bin; \
+      chmod 0755 /usr/local/bin/deno; \
+      rm -f /tmp/deno.zip; \
+    fi; \
+    if [ -f /tmp/runtime-bundle/whisper-cli ]; then \
+      install -m 0755 /tmp/runtime-bundle/whisper-cli /usr/local/bin/whisper-cli; \
+      whisper-cli --help >/dev/null 2>&1; \
+    fi; \
+    for model_file in /tmp/runtime-bundle/*.bin /tmp/runtime-bundle/*.gguf; do \
+      if [ -f "$model_file" ]; then \
+        install -m 0644 "$model_file" /opt/monarr-models/; \
+      fi; \
+    done; \
+    if [ -f /tmp/runtime-bundle/SHA256SUMS ]; then \
+      install -m 0644 /tmp/runtime-bundle/SHA256SUMS /opt/monarr-models/SHA256SUMS; \
+      ( \
+        cd /opt/monarr-models && \
+        sed "s|  whisper-cli$|  /usr/local/bin/whisper-cli|;s|  yt-dlp$|  /usr/local/bin/yt-dlp|;s|  deno$|  /usr/local/bin/deno|" SHA256SUMS | sha256sum -c - \
+      ); \
+    else \
+      ( \
+        cd /opt/monarr-models && \
+        sha256sum /usr/local/bin/yt-dlp /usr/local/bin/deno | sed 's|  /usr/local/bin/|  |' > SHA256SUMS \
+      ); \
+    fi; \
+    rm -rf /tmp/runtime-bundle; \
+    apt-get purge -y --auto-remove unzip && rm -rf /var/lib/apt/lists/*; \
+    command -v ffmpeg; \
+    command -v ffprobe; \
+    command -v setpriv; \
+    test "$(yt-dlp --version)" = "${YTDLP_VERSION}"; \
+    deno --version | grep -F "deno ${DENO_VERSION}"
+
+STOPSIGNAL SIGTERM
+EXPOSE 8787
+ENTRYPOINT ["/monarr"]
+CMD ["serve"]

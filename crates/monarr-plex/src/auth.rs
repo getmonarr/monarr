@@ -136,6 +136,11 @@ impl PlexAuthClient {
             || parsed.host_str().is_some_and(|h| {
                 h.eq_ignore_ascii_case("plex.tv") || h.to_ascii_lowercase().ends_with(".plex.tv")
             });
+        if is_plex_tv && !parsed.scheme().eq_ignore_ascii_case("https") {
+            return Err(MonarrError::Config(
+                "plex.tv authentication base_url requires https:// scheme".into(),
+            ));
+        }
         let scope = if is_plex_tv {
             IpScopePolicy::PublicOnly
         } else {
@@ -770,5 +775,12 @@ mod tests {
             btrue.connections[0].uri,
             "https://192-168-1-5.plex.direct:32400"
         );
+    }
+
+    #[test]
+    fn p2_05_plex_tv_rejects_plain_http_scheme() {
+        assert!(PlexAuthClient::new(Some("http://plex.tv")).is_err());
+        assert!(PlexAuthClient::new(Some("http://clients.plex.tv")).is_err());
+        assert!(PlexAuthClient::new(Some("https://plex.tv")).is_ok());
     }
 }

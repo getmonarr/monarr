@@ -324,7 +324,11 @@ pub async fn serve_worker_with_cancel(
     umask(Mode::from_raw_mode(0o077));
     cap(Resource::Core, 0)?;
     cap(Resource::Fsize, MAX_FILE_BYTES)?;
-    let root = Path::new("/jobs");
+    let root_buf = std::env::var_os("MONARR_USENET_WORKER_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/jobs"));
+    let root = root_buf.as_path();
     let (listener, _lock) = bind(root)?;
     loop {
         tokio::select! {
