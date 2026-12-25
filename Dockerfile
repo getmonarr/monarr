@@ -491,5 +491,9 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
 CMD ["serve"]
 
+FROM runtime-base AS runtime-prebuilt
+ARG TARGETARCH
+COPY --chmod=0755 prebuilt/${TARGETARCH}/monarr /usr/local/bin/monarr
+
 FROM runtime-base AS runtime
 COPY --from=builder --chmod=0755 /out/monarr /usr/local/bin/monarr

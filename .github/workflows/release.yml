@@ -168,6 +168,9 @@ jobs:
           export PATH="${RUNNER_TEMP}/binaryen-bin:${PATH}"
           bash scripts/build_ui_wasm.sh
 
+      - name: Prepare SBOM output directory
+        run: mkdir -p sbom-out
+
       - name: Generate CycloneDX SBOM
         uses: anchore/sbom-action@v0
         with:
@@ -355,6 +358,20 @@ jobs:
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
 
+      - name: Unpack prebuilt static musl binaries for multi-arch OCI stage
+        shell: bash
+        env:
+          VERSION: ${{ needs.release-gates.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p prebuilt/amd64 prebuilt/arm64
+          tar -xzf "dist-release/monarr-${VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+            --strip-components=1 -C prebuilt/amd64 "monarr-${VERSION}-x86_64-unknown-linux-musl/monarr"
+          tar -xzf "dist-release/monarr-${VERSION}-aarch64-unknown-linux-musl.tar.gz" \
+            --strip-components=1 -C prebuilt/arm64 "monarr-${VERSION}-aarch64-unknown-linux-musl/monarr"
+          chmod 0755 prebuilt/amd64/monarr prebuilt/arm64/monarr
+          ls -lh prebuilt/amd64/monarr prebuilt/arm64/monarr
+
       - name: Upload consolidated release bundle artifact (always saved, including dry runs)
         uses: actions/upload-artifact@v4
         with:
@@ -374,14 +391,10 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
-          target: runtime
+          target: runtime-prebuilt
           load: true
           push: false
           tags: ghcr.io/getmonarr/monarr:verify-${{ needs.release-gates.outputs.git_sha }}
-          build-args: |
-            MONARR_GIT_SHA=${{ needs.release-gates.outputs.git_sha }}
-            MONARR_BUILD_UTC=${{ needs.release-gates.outputs.build_utc }}
-            SOURCE_DATE_EPOCH=${{ needs.release-gates.outputs.source_date_epoch }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -428,13 +441,9 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          target: runtime
+          target: runtime-prebuilt
           push: true
           tags: ${{ steps.oci_tags.outputs.tags }}
-          build-args: |
-            MONARR_GIT_SHA=${{ needs.release-gates.outputs.git_sha }}
-            MONARR_BUILD_UTC=${{ needs.release-gates.outputs.build_utc }}
-            SOURCE_DATE_EPOCH=${{ needs.release-gates.outputs.source_date_epoch }}
           labels: |
             org.opencontainers.image.title=monarr
             org.opencontainers.image.description=Unified pure-Rust media automation & BitTorrent/Usenet control plane
