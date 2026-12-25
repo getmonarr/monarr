@@ -554,13 +554,21 @@ TOML
   fi
 
   if [ "$(id -u)" = "0" ] && [ "$RUN_USER" != "root" ]; then
-    exec setpriv --reuid="$RUN_USER" --regid="$RUN_USER" --init-groups /usr/local/bin/monarr "$@"
+    exec setpriv --reuid="$RUN_USER" --regid="$RUN_USER" --init-groups -- /usr/local/bin/monarr "$@"
+  fi
+  exec /usr/local/bin/monarr "$@"
+fi
+
+if [ "$IS_MONARR_CMD" -eq 1 ]; then
+  umask "$UMASK"
+  if [ "$(id -u)" = "0" ] && [ "$RUN_USER" != "root" ]; then
+    exec setpriv --reuid="$RUN_USER" --regid="$RUN_USER" --init-groups -- /usr/local/bin/monarr "$@"
   fi
   exec /usr/local/bin/monarr "$@"
 fi
 
 if [ "$(id -u)" = "0" ] && [ "$RUN_USER" != "root" ]; then
-  exec setpriv --reuid="$RUN_USER" --regid="$RUN_USER" --init-groups "$@"
+  exec setpriv --reuid="$RUN_USER" --regid="$RUN_USER" --init-groups -- "$@"
 fi
 exec "$@"
 EOF

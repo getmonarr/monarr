@@ -79,7 +79,7 @@ jobs:
   workspace-tests:
     name: Workspace, UI Host, Guardian & Chaos Tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 60
     env:
       # Cap parallel rustc jobs, strip debug symbols on dev/test profiles to stay well below
       # the 16 GiB runner ceiling, and bound test threads to eliminate SQLite EXCLUSIVE lock
@@ -106,21 +106,13 @@ jobs:
             tools/tear -> target-tear
           key: workspace-tests
 
-      - name: Run workspace library & integration tests (proxy-scrubbed, 2 threads)
+      - name: Run workspace library & integration tests (proxy-scrubbed, 2 threads, includes monarr-guardian)
         shell: bash
         run: |
           set -euo pipefail
           unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
           export NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
           cargo test --locked --workspace --exclude monarr --all-targets -- --test-threads=2
-
-      - name: Run monarr-guardian safety & seeding-floor tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
-          export NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
-          cargo test --locked -p monarr-guardian --all-targets -- --test-threads=2
 
       - name: Run monarr daemon binary tests (serial --test-threads=1 on 4-vCPU runners for SQLite EXCLUSIVE locks)
         shell: bash
@@ -384,9 +376,9 @@ jobs:
             setpriv --version >/dev/null
             /usr/local/bin/monarr --version
           '
-          docker run --rm --network none monarr:ci-verify --version
+          docker run --rm --network none monarr:ci-verify --version | grep -F "monarr "
           bad_cfg="$(mktemp -d)"
-          trap 'rm -rf "$bad_cfg"' EXIT
+          trap 'sudo rm -rf "$bad_cfg" 2>/dev/null || rm -rf "$bad_cfg"' EXIT
           ln -s /etc/hostname "${bad_cfg}/monarr.db-wal"
           if docker run --rm --network none -v "${bad_cfg}:/config" monarr:ci-verify check; then
             echo "ERROR: docker-entrypoint.sh failed to reject /config/monarr.db-wal symlink" >&2
