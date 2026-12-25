@@ -1,5 +1,7 @@
-//! Narrow read-only check for a complete, independently verified BTN season
-//! pack. No client or transfer is created. The caller still owns custody,
+//! Narrow read-only BTN API clearance check for a complete, independently verified
+//! BTN archive season pack (never used for generic non-BTN trackers, which rely on
+//! live client tracker confirmation and the `>= 5` other-seeders floor).
+//! No client or transfer is created. The caller still owns custody,
 //! tags, playback, all-client absence and the final file rechecks.
 use super::super::*;
 use super::{policy_error, require, Archive};

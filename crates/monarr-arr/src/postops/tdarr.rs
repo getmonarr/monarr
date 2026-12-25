@@ -2059,6 +2059,7 @@ async fn validate_decoded_media_cancellable(
     if probe.streams.iter().any(|s| s.codec_type == "audio") {
         cmd.args(["-map", "0:a"]);
     }
+    configure_clean_tdarr_ffmpeg_command(&mut cmd);
     let mut child = cmd
         .args(["-progress", "pipe:1", "-f", "null", "-"])
         .stdin(Stdio::null())
@@ -2079,22 +2080,38 @@ async fn validate_decoded_media_cancellable(
         .take()
         .ok_or_else(|| MonarrError::Storage("missing ffmpeg decode stderr".into()))?;
 
-    let decode_fut = tokio::time::timeout(limit, async {
-        let (progress, stderr_bytes) =
-            tokio::try_join!(read_decode_progress(stdout), read_bounded_stderr(stderr))?;
-        let status = child.wait().await?;
-        Ok::<_, MonarrError>((progress, stderr_bytes, status))
-    });
+    let decode_outcome: Result<(DecodeProgress, Vec<u8>, std::process::ExitStatus)> = {
+        let decode_fut = tokio::time::timeout(limit, async {
+            let (progress, stderr_bytes) =
+                tokio::try_join!(read_decode_progress(stdout), read_bounded_stderr(stderr))?;
+            let status = child.wait().await?;
+            Ok::<_, MonarrError>((progress, stderr_bytes, status))
+        });
 
-    let (progress, stderr_bytes, status) = match cancel {
-        Some(tok) => tokio::select! {
-            biased;
-            _ = tok.cancelled() => {
-                return Err(MonarrError::Policy("transcode decode validation cancelled".into()));
-            }
-            res = decode_fut => res.map_err(timed_out)??,
-        },
-        None => decode_fut.await.map_err(timed_out)??,
+        match cancel {
+            Some(tok) => tokio::select! {
+                biased;
+                _ = tok.cancelled() => {
+                    Err(MonarrError::Policy("transcode decode validation cancelled".into()))
+                }
+                res = decode_fut => match res {
+                    Ok(inner) => inner,
+                    Err(e) => Err(timed_out(e)),
+                },
+            },
+            None => match decode_fut.await {
+                Ok(inner) => inner,
+                Err(e) => Err(timed_out(e)),
+            },
+        }
+    };
+
+    let (progress, stderr_bytes, status) = match decode_outcome {
+        Ok(v) => v,
+        Err(err) => {
+            kill_and_reap_tdarr_ffmpeg(&mut child).await;
+            return Err(err);
+        }
     };
 
     if !status.success() || !stderr_bytes.is_empty() {
@@ -2169,6 +2186,51 @@ async fn read_stderr_capped(
     (kept, truncated)
 }
 
+fn configure_clean_tdarr_ffmpeg_command(cmd: &mut Command) {
+    cmd.env_clear().env("LC_ALL", "C");
+    for key in [
+        "PATH",
+        "HOME",
+        "LANG",
+        "TMPDIR",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "LIBVA_DRIVER_NAME",
+        "LIBVA_DRIVERS_PATH",
+        "NVIDIA_VISIBLE_DEVICES",
+        "NVIDIA_DRIVER_CAPABILITIES",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    #[cfg(unix)]
+    cmd.process_group(0);
+}
+
+async fn kill_and_reap_tdarr_ffmpeg(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id().filter(|&p| p > 1) {
+        let pgid_arg = format!("-{pid}");
+        for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
+            if Path::new(kill_bin).exists() {
+                let _ = Command::new(kill_bin)
+                    .env_clear()
+                    .args(["-KILL", &pgid_arg])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+                break;
+            }
+        }
+    }
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+}
+
 async fn run_ffmpeg_cancellable(
     ffmpeg_path: &Path,
     command_args: &[String],
@@ -2181,6 +2243,7 @@ async fn run_ffmpeg_cancellable(
         return Err(MonarrError::Policy("transcode cancelled".into()));
     }
     let mut cmd = Command::new(ffmpeg_path);
+    configure_clean_tdarr_ffmpeg_command(&mut cmd);
     cmd.args(command_args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2188,27 +2251,37 @@ async fn run_ffmpeg_cancellable(
         .kill_on_drop(true);
     let mut child = cmd.spawn()?;
     let stderr = child.stderr.take();
-    let run_fut = tokio::time::timeout(Duration::from_secs(ENCODE_TIMEOUT_SECS), async {
-        let stderr_fut = async {
-            match stderr {
-                Some(se) => read_stderr_capped(se, MAX_ENCODE_STDERR_BYTES).await,
-                None => (Vec::new(), false),
+    let run_outcome: Result<(std::process::ExitStatus, Vec<u8>, bool)> = {
+        let run_fut = tokio::time::timeout(Duration::from_secs(ENCODE_TIMEOUT_SECS), async {
+            let stderr_fut = async {
+                match stderr {
+                    Some(se) => read_stderr_capped(se, MAX_ENCODE_STDERR_BYTES).await,
+                    None => (Vec::new(), false),
+                }
+            };
+            let (stderr_res, status_res) = tokio::join!(stderr_fut, child.wait());
+            let status = status_res?;
+            Ok::<_, MonarrError>((status, stderr_res.0, stderr_res.1))
+        });
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                Err(MonarrError::Policy("transcode cancelled".into()))
             }
-        };
-        let (stderr_res, status_res) = tokio::join!(stderr_fut, child.wait());
-        let status = status_res?;
-        Ok::<_, MonarrError>((status, stderr_res.0, stderr_res.1))
-    });
-    let (status, stderr_bytes, truncated) = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            return Err(MonarrError::Policy("transcode cancelled".into()));
+            res = run_fut => match res {
+                Ok(inner) => inner,
+                Err(_) => Err(MonarrError::Storage(format!(
+                    "inconclusive: transcode timed out after {ENCODE_TIMEOUT_SECS}s"
+                ))),
+            },
         }
-        res = run_fut => res.map_err(|_| {
-            MonarrError::Storage(format!(
-                "inconclusive: transcode timed out after {ENCODE_TIMEOUT_SECS}s"
-            ))
-        })??,
+    };
+    let (status, stderr_bytes, truncated) = match run_outcome {
+        Ok(v) => v,
+        Err(err) => {
+            kill_and_reap_tdarr_ffmpeg(&mut child).await;
+            return Err(err);
+        }
     };
     if !status.success() {
         let err_snip = String::from_utf8_lossy(&stderr_bytes);
@@ -5182,5 +5255,72 @@ esac
         assert!(out.dry_run);
         assert!(!out.executed);
         assert_eq!(out.media_file_id, file.id);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn medium_sys_4_cancelled_tdarr_ffmpeg_kills_and_reaps_process_group_and_scrubs_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let env_out = root.join("env.txt");
+        let gpid_out = root.join("grandchild.pid");
+        let script = root.join("fake_ffmpeg.sh");
+        assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"${{CARGO_PKG_NAME:-}}\" > '{}'\nsleep 300 &\necho $! > '{}'\nwait\n",
+                env_out.display(),
+                gpid_out.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let gpid_poll = gpid_out.clone();
+        tokio::spawn(async move {
+            for _ in 0..50 {
+                if gpid_poll.exists()
+                    && !std::fs::read_to_string(&gpid_poll)
+                        .unwrap_or_default()
+                        .trim()
+                        .is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            cancel_trigger.cancel();
+        });
+
+        let err = run_ffmpeg_cancellable(&script, &[], &cancel)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "got: {err}");
+        assert_eq!(
+            std::fs::read_to_string(&env_out).unwrap(),
+            "",
+            "tdarr ffmpeg must scrub parent environment via env_clear()"
+        );
+
+        let gpid = std::fs::read_to_string(&gpid_out)
+            .unwrap()
+            .trim()
+            .to_string();
+        assert!(!gpid.is_empty());
+        let alive = Command::new("/bin/kill")
+            .args(["-0", &gpid])
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(
+            !alive,
+            "cancelled tdarr ffmpeg must kill and reap process group ({gpid}) before returning"
+        );
     }
 }

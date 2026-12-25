@@ -243,6 +243,9 @@ struct CircuitBreakerState {
     // A provider's Retry-After can expire before the background pause does.
     rate_limited_until: Option<DateTime<Utc>>,
     last_error: Option<String>,
+    /// True after credential rotation clears an auth backoff until the first real 2xx
+    /// response verifies the rotated credential (preventing premature `healthy: true` events).
+    awaiting_verification: bool,
 }
 
 impl ClockCircuitBreaker {
@@ -258,6 +261,7 @@ impl ClockCircuitBreaker {
                 open_until: None,
                 rate_limited_until: None,
                 last_error: None,
+                awaiting_verification: false,
             })),
             manual_probe: Arc::default(),
             failure_threshold: failure_threshold.max(1),
@@ -276,6 +280,7 @@ impl ClockCircuitBreaker {
                 open_until: st.open_until,
                 rate_limited_until: st.rate_limited_until,
                 last_error: st.last_error.clone(),
+                awaiting_verification: st.awaiting_verification,
             }
         };
         Self {
@@ -328,17 +333,39 @@ impl ClockCircuitBreaker {
         Ok(())
     }
 
+    /// Transition an auth-paused breaker into half-open (`awaiting_verification`) after
+    /// credential rotation: requests are unblocked immediately, while `IndexerHealthChanged { healthy: true }`
+    /// is deferred until the first verified 2xx response calls `record_success_changed()`.
+    pub(crate) fn enter_awaiting_verification(&self) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.consecutive_failures = 0;
+        st.open_until = None;
+        st.rate_limited_until = None;
+        st.last_error = Some("awaiting verification after credential rotation".to_string());
+        st.awaiting_verification = true;
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_awaiting_verification(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .awaiting_verification
+    }
+
     pub(crate) fn record_success(&self) {
         let _ = self.record_success_changed();
     }
 
     pub(crate) fn record_success_changed(&self) -> bool {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let was_unhealthy = st.consecutive_failures > 0 || st.open_until.is_some();
+        let was_unhealthy =
+            st.consecutive_failures > 0 || st.open_until.is_some() || st.awaiting_verification;
         st.consecutive_failures = 0;
         st.open_until = None;
         st.rate_limited_until = None;
         st.last_error = None;
+        st.awaiting_verification = false;
         was_unhealthy
     }
 
@@ -350,6 +377,7 @@ impl ClockCircuitBreaker {
         let now = self.clock.now_utc();
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let became_unhealthy = st.consecutive_failures == 0;
+        st.awaiting_verification = false;
         st.consecutive_failures = st.consecutive_failures.saturating_add(1);
         st.last_error = Some(err);
         if st.consecutive_failures >= self.failure_threshold {
@@ -377,6 +405,7 @@ impl ClockCircuitBreaker {
         let now = self.clock.now_utc();
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let became_unhealthy = st.consecutive_failures == 0;
+        st.awaiting_verification = false;
         st.consecutive_failures = st.consecutive_failures.saturating_add(1);
         let deadline = now + ChronoDuration::seconds(backoff_secs.max(1));
         if crate::is_rate_limit_error(&err) && !crate::is_permanent_auth_error(&err) {

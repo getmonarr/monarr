@@ -2583,3 +2583,30 @@ async fn w11_encrypted_and_missing_recovery_hold_cleanly_with_inputs_preserved()
     worker_cancel.cancel();
     let _ = worker_task.await;
 }
+
+#[cfg(unix)]
+#[test]
+fn medium_sys_1_bwrap_unshare_denial_reports_unsupported_with_worker_guidance() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let denied_bwrap = dir.path().join("bwrap_eperm.sh");
+    std::fs::write(
+        &denied_bwrap,
+        "#!/bin/sh\necho 'bwrap: Creating new namespace failed: Operation not permitted' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&denied_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        !confined::probe_bwrap_unshare_binary(&denied_bwrap),
+        "CLONE_NEWUSER EPERM must fail bwrap runtime smoke probe"
+    );
+
+    let ok_bwrap = dir.path().join("bwrap_ok.sh");
+    std::fs::write(&ok_bwrap, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&ok_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(confined::probe_bwrap_unshare_binary(&ok_bwrap));
+
+    assert!(confined::BWRAP_NAMESPACE_DENIED_REASON.contains("usenet-worker"));
+    assert!(confined::BWRAP_NAMESPACE_DENIED_REASON.contains("worker_dir"));
+}

@@ -3818,7 +3818,8 @@ impl IndexerHub {
                 if credentials_rotated(old_cfg, &m.cfg)
                     && breaker_has_auth_backoff(old_breaker, None)
                 {
-                    let _ = telemetry::reset_indexer_circuit_db(&self.db, &m.cfg.id).await;
+                    let _ = telemetry::clear_indexer_auth_backoff_db(&self.db, &m.cfg.id).await;
+                    m.breaker.enter_awaiting_verification();
                 } else {
                     m.breaker = old_breaker.clone();
                 }
@@ -4070,13 +4071,10 @@ impl IndexerHub {
                 .is_some_and(|(_, br)| breaker_has_auth_backoff(br, health_row.as_ref()));
 
         if reset_auth_backoff {
-            let _ = telemetry::reset_indexer_circuit_db(&self.db, &id).await;
-            self.events.publish(MonarrEvent::IndexerHealthChanged {
-                indexer_id: id.clone(),
-                healthy: true,
-                reason: Some("credential rotation".to_string()),
-                at: Utc::now(),
-            });
+            // Half-open (`awaiting_verification`): unblock probe/search without emitting
+            // `IndexerHealthChanged { healthy: true }` until the first verified 2xx response.
+            let _ = telemetry::clear_indexer_auth_backoff_db(&self.db, &id).await;
+            managed.breaker.enter_awaiting_verification();
         } else if let Some((_, prev_breaker)) = &prev_snapshot {
             let (fails, open_until, _) = prev_breaker.snapshot();
             if fails > 0 || open_until.is_some() {
@@ -9195,6 +9193,136 @@ mod tests {
             rate_st.circuit_open_until.is_some(),
             "credential rotation must not clear non-auth rate-limit backoff"
         );
+    }
+
+    #[tokio::test]
+    async fn medium_sys_3_credential_rotation_defers_healthy_event_until_first_verified_2xx() {
+        use axum::{extract::Query, http::StatusCode, routing::get, Router};
+        use tokio::net::TcpListener;
+
+        let valid_key = Arc::new(std::sync::Mutex::new("good-key-final".to_string()));
+        let valid_key_srv = Arc::clone(&valid_key);
+        let app = Router::new().route(
+            "/api",
+            get(move |Query(params): Query<HashMap<String, String>>| {
+                let expected = valid_key_srv.lock().unwrap().clone();
+                async move {
+                    if params.get("apikey").map(String::as_str) == Some(expected.as_str()) {
+                        (
+                            StatusCode::OK,
+                            r#"<?xml version="1.0"?><rss version="2.0"><channel></channel></rss>"#,
+                        )
+                    } else {
+                        (StatusCode::UNAUTHORIZED, "Invalid API Key")
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+        let hub = IndexerHub::from_configs(&[], db, events).unwrap();
+
+        hub.upsert_runtime_indexer(IndexerConfig {
+            id: "tz-rot".into(),
+            name: "Torznab Rotation".into(),
+            kind: IndexerKind::Torznab,
+            url: format!("http://{addr}/api"),
+            api_key: Some(SecretString::new("bad-key-1")),
+            enabled: true,
+            requests_per_minute: 60,
+            burst: 5,
+            ..Default::default()
+        })
+        .await;
+
+        // 1. First search fails 401 -> emits `IndexerHealthChanged { healthy: false }`.
+        let _ = hub
+            .search(&SearchQuery {
+                indexer_ids: vec!["tz-rot".into()],
+                text: Some("Test".into()),
+                ..Default::default()
+            })
+            .await;
+
+        let drain_health_events = |rx: &mut tokio::sync::broadcast::Receiver<MonarrEvent>| {
+            let mut out = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                if let MonarrEvent::IndexerHealthChanged {
+                    indexer_id,
+                    healthy,
+                    ..
+                } = ev
+                {
+                    if indexer_id == "tz-rot" {
+                        out.push(healthy);
+                    }
+                }
+            }
+            out
+        };
+        assert_eq!(drain_health_events(&mut rx), vec![false]);
+
+        // 2. Rotate to a SECOND bad key -> half-open (`awaiting_verification`), ZERO `healthy: true` events!
+        let st = hub
+            .patch_runtime_indexer(
+                "tz-rot",
+                RuntimeIndexerPatch {
+                    api_key: Some(SecretString::new("bad-key-2")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(st.circuit_open_until.is_none());
+        assert!(
+            drain_health_events(&mut rx).is_empty(),
+            "credential rotation must NOT emit healthy: true before a verified 2xx response"
+        );
+
+        // Failed 401 verification with `bad-key-2` re-opens auth backoff without ever having emitted `healthy: true`.
+        let _ = hub
+            .search(&SearchQuery {
+                indexer_ids: vec!["tz-rot".into()],
+                text: Some("Test".into()),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(drain_health_events(&mut rx), vec![false]);
+
+        // 3. Rotate to the valid key -> still ZERO `healthy: true` events until the 2xx search succeeds!
+        hub.patch_runtime_indexer(
+            "tz-rot",
+            RuntimeIndexerPatch {
+                api_key: Some(SecretString::new("good-key-final")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(drain_health_events(&mut rx).is_empty());
+
+        let ok_res = hub
+            .search(&SearchQuery {
+                indexer_ids: vec!["tz-rot".into()],
+                text: Some("Test".into()),
+                ..Default::default()
+            })
+            .await;
+        assert!(!ok_res.errors.contains_key("tz-rot"));
+        assert_eq!(
+            drain_health_events(&mut rx),
+            vec![true],
+            "first verified 2xx response after rotation must emit IndexerHealthChanged {{ healthy: true }}"
+        );
+
+        srv.abort();
     }
 
     #[test]

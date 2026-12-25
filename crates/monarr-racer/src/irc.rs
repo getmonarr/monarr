@@ -110,6 +110,9 @@ pub struct SupervisedNetworkSpec {
     pub sasl_mechanism: SaslMechanism,
     pub server_password: Option<SecretString>,
     pub enabled: bool,
+    /// Only static `monarr.toml` entries (`from_config` / `source == "toml"`) may opt into
+    /// local/private/plaintext IRC servers; dynamic UI/API/DB networks enforce TLS + `PublicOnly`.
+    pub allow_private_or_plaintext: bool,
 }
 
 impl SupervisedNetworkSpec {
@@ -133,6 +136,7 @@ impl SupervisedNetworkSpec {
             sasl_mechanism,
             server_password: None,
             enabled: true,
+            allow_private_or_plaintext: true,
         }
     }
 
@@ -181,6 +185,7 @@ impl SupervisedNetworkSpec {
             sasl_mechanism,
             server_password,
             enabled: row.enabled,
+            allow_private_or_plaintext: row.source.trim().eq_ignore_ascii_case("toml"),
         }
     }
 
@@ -215,6 +220,7 @@ impl SupervisedNetworkSpec {
                 SaslMechanism::Plain => 1u8,
                 SaslMechanism::External => 2u8,
             },
+            u8::from(self.allow_private_or_plaintext),
         ]);
         h.update(self.config.max_invites_per_hour.to_le_bytes());
         h.update(self.config.reconnect_delay_secs.to_le_bytes());
@@ -1062,6 +1068,13 @@ fn parse_cap_subcommand<'a>(tokens: &'a [&'a str]) -> Option<(&'a str, Vec<&'a s
     Some((subcmd, caps))
 }
 
+const MAX_CONSECUTIVE_PERMANENT_SASL_FAILURES: u32 = 3;
+
+fn is_permanent_sasl_auth_failure(err: &str) -> bool {
+    err.contains("SASL authentication failed (904)")
+        || err.contains("SASL authentication failed (905)")
+}
+
 pub async fn run_irc_network(
     spec: SupervisedNetworkSpec,
     host: Arc<dyn IrcHost>,
@@ -1070,6 +1083,7 @@ pub async fn run_irc_network(
     let base_delay = spec.config.reconnect_delay_secs.max(1);
     let max_delay = spec.config.max_reconnect_delay_secs.max(base_delay);
     let mut current_delay = base_delay;
+    let mut consecutive_sasl_failures: u32 = 0;
 
     loop {
         if cancel.is_cancelled()
@@ -1083,6 +1097,24 @@ pub async fn run_irc_network(
         let err_opt = outcome.as_ref().err().cloned();
         host.record_reconnect(&spec.config.name, err_opt.clone());
         host.emit_connection_changed(&spec.network_id, &spec.config.name, false, err_opt.clone());
+        if let Some(ref e) = err_opt {
+            if is_permanent_sasl_auth_failure(e) {
+                consecutive_sasl_failures = consecutive_sasl_failures.saturating_add(1);
+                if consecutive_sasl_failures >= MAX_CONSECUTIVE_PERMANENT_SASL_FAILURES {
+                    let reason = format!(
+                        "IRC circuit breaker halted network '{}' after {consecutive_sasl_failures} consecutive permanent SASL authentication failures: {e}",
+                        spec.config.name
+                    );
+                    warn!(network = %spec.config.name, "{reason}");
+                    host.trigger_network_disconnect(&spec.config.name, reason);
+                    break;
+                }
+            } else if started.elapsed() >= Duration::from_secs(300) {
+                consecutive_sasl_failures = 0;
+            }
+        } else {
+            consecutive_sasl_failures = 0;
+        }
         if cancel.is_cancelled()
             || host.is_kill_switched()
             || host.is_network_kill_switched(&spec.config.name)
@@ -1117,32 +1149,127 @@ pub async fn run_irc_network(
     }
 }
 
+async fn resolve_validated_public_irc_addrs(
+    server: &str,
+    port: u16,
+) -> std::result::Result<(Vec<std::net::SocketAddr>, bool), String> {
+    use reqwest::dns::{Name, Resolve};
+    use std::str::FromStr;
+
+    let raw_trimmed = server.trim().trim_matches(['[', ']']);
+    let check_host = raw_trimmed.trim_end_matches('.');
+    if monarr_core::net::is_restricted_hostname(
+        check_host,
+        monarr_core::net::IpScopePolicy::PublicOnly,
+    ) {
+        return Err(format!(
+            "SSRF blocked restricted IRC server hostname '{server}'"
+        ));
+    }
+    if let Ok(ip) = check_host.parse::<std::net::IpAddr>() {
+        if monarr_core::net::is_ip_blocked(ip, monarr_core::net::IpScopePolicy::PublicOnly) {
+            return Err(format!("SSRF blocked non-public IRC server IP '{server}'"));
+        }
+        return Ok((vec![std::net::SocketAddr::new(ip, port)], false));
+    }
+    let name = Name::from_str(check_host)
+        .map_err(|e| format!("invalid IRC server hostname '{server}': {e}"))?;
+    let resolver = monarr_kernel::http::SsrfValidatingResolver::public_only();
+    let addrs = resolver
+        .resolve(name)
+        .await
+        .map_err(|e| format!("IRC DNS validation failed for '{server}': {e}"))?;
+    let mut out = Vec::new();
+    for mut sa in addrs {
+        if monarr_core::net::is_ip_blocked(sa.ip(), monarr_core::net::IpScopePolicy::PublicOnly) {
+            return Err(format!(
+                "SSRF blocked IRC DNS resolution to non-public IP '{}'",
+                sa.ip()
+            ));
+        }
+        sa.set_port(port);
+        out.push(sa);
+    }
+    if out.is_empty() {
+        return Err(format!(
+            "DNS resolution returned no addresses for '{server}'"
+        ));
+    }
+    Ok((out, true))
+}
+
 async fn connect_and_run_irc(
     spec: &SupervisedNetworkSpec,
     host: &Arc<dyn IrcHost>,
     cancel: &CancellationToken,
 ) -> std::result::Result<(), String> {
     let net = &spec.config;
+    if spec.sasl_mechanism == SaslMechanism::External
+        && (net.use_tls || !spec.allow_private_or_plaintext)
+    {
+        let msg = "SASL EXTERNAL over TLS requires a client certificate and private key, which are not configured for this network"
+            .to_string();
+        host.trigger_network_disconnect(&net.name, msg.clone());
+        return Err(msg);
+    }
+    if !spec.allow_private_or_plaintext && !net.use_tls {
+        let msg = format!(
+            "IRC network '{}' requires TLS (use_tls = true); refusing plaintext connection",
+            net.name
+        );
+        host.trigger_network_disconnect(&net.name, msg.clone());
+        return Err(msg);
+    }
     let _nick_guard = IrcNickGuard::acquire(&net.server, net.port, &net.nick)?;
-    let tcp = tokio::time::timeout(
-        IRC_CONNECT_TIMEOUT,
-        TcpStream::connect((net.server.as_str(), net.port)),
-    )
-    .await
-    .map_err(|_| {
-        format!(
-            "tcp connect timed out after {}s",
-            IRC_CONNECT_TIMEOUT.as_secs()
-        )
-    })?
-    .map_err(|e| format!("tcp connect failed: {e}"))?;
-    if net.use_tls {
-        if spec.sasl_mechanism == SaslMechanism::External {
-            return Err(
-                "SASL EXTERNAL over TLS requires a client certificate and private key, which are not configured for this network"
-                    .to_string(),
-            );
+    let tcp = if spec.allow_private_or_plaintext {
+        let raw_trimmed = net.server.trim().trim_matches(['[', ']']);
+        if let Ok(ip) = raw_trimmed.parse::<std::net::IpAddr>() {
+            if monarr_core::net::is_link_local_or_metadata_ip(ip) {
+                let msg = format!(
+                    "SSRF blocked link-local/metadata IRC server IP '{}'",
+                    net.server
+                );
+                host.trigger_network_disconnect(&net.name, msg.clone());
+                return Err(msg);
+            }
         }
+        tokio::time::timeout(
+            IRC_CONNECT_TIMEOUT,
+            TcpStream::connect((net.server.as_str(), net.port)),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "tcp connect timed out after {}s",
+                IRC_CONNECT_TIMEOUT.as_secs()
+            )
+        })?
+        .map_err(|e| format!("tcp connect failed: {e}"))?
+    } else {
+        let (validated_addrs, _from_dns) =
+            match resolve_validated_public_irc_addrs(&net.server, net.port).await {
+                Ok(v) => v,
+                Err(msg) => {
+                    if msg.starts_with("SSRF blocked") {
+                        host.trigger_network_disconnect(&net.name, msg.clone());
+                    }
+                    return Err(msg);
+                }
+            };
+        tokio::time::timeout(
+            IRC_CONNECT_TIMEOUT,
+            TcpStream::connect(validated_addrs.as_slice()),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "tcp connect timed out after {}s",
+                IRC_CONNECT_TIMEOUT.as_secs()
+            )
+        })?
+        .map_err(|e| format!("tcp connect failed: {e}"))?
+    };
+    if net.use_tls {
         let roots =
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         // Workspace pins ring to avoid aws-lc-rs C/assembly toolchain in static musl builds.
@@ -2070,6 +2197,7 @@ mod tests {
 
     struct TestIrcHost {
         disconnects: Mutex<Vec<String>>,
+        kill_switched: Mutex<HashMap<String, String>>,
         outbound: Mutex<Option<mpsc::UnboundedSender<AuthorizedIrcOutbound>>>,
         notify: Arc<Notify>,
     }
@@ -2078,6 +2206,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 disconnects: Mutex::new(Vec::new()),
+                kill_switched: Mutex::new(HashMap::new()),
                 outbound: Mutex::new(None),
                 notify: Arc::new(Notify::new()),
             }
@@ -2088,11 +2217,11 @@ mod tests {
         fn is_kill_switched(&self) -> bool {
             false
         }
-        fn is_network_kill_switched(&self, _network: &str) -> bool {
-            false
+        fn is_network_kill_switched(&self, network: &str) -> bool {
+            self.kill_switched.lock().unwrap().contains_key(network)
         }
-        fn network_kill_switch_reason(&self, _network: &str) -> Option<String> {
-            None
+        fn network_kill_switch_reason(&self, network: &str) -> Option<String> {
+            self.kill_switched.lock().unwrap().get(network).cloned()
         }
         fn disconnect_notify(&self) -> &Arc<Notify> {
             &self.notify
@@ -2111,10 +2240,18 @@ mod tests {
             false
         }
         fn record_authorized_send(&self, _network: &str, _out: &AuthorizedIrcOutbound) {}
-        fn trigger_network_disconnect(&self, _network: &str, reason: String) {
+        fn trigger_network_disconnect(&self, network: &str, reason: String) {
+            self.kill_switched
+                .lock()
+                .unwrap()
+                .insert(network.to_string(), reason.clone());
             self.disconnects.lock().unwrap().push(reason);
         }
-        fn trigger_emergency_disconnect(&self, _network: &str, reason: String) {
+        fn trigger_emergency_disconnect(&self, network: &str, reason: String) {
+            self.kill_switched
+                .lock()
+                .unwrap()
+                .insert(network.to_string(), reason.clone());
             self.disconnects.lock().unwrap().push(reason);
         }
         fn record_channel_line(
@@ -2149,7 +2286,9 @@ mod tests {
             _reason: Option<String>,
         ) {
         }
-        fn clear_network_kill_switch(&self, _network: &str) {}
+        fn clear_network_kill_switch(&self, network: &str) {
+            self.kill_switched.lock().unwrap().remove(network);
+        }
     }
 
     #[tokio::test]
@@ -2343,5 +2482,152 @@ mod tests {
         sup.stop_all().await;
         sup_cancel.cancel();
         accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn high_sys_6_runtime_irc_blocks_plaintext_nonpublic_sasl_external_and_trips_904_breaker()
+    {
+        use crate::store::{validate_network_upsert, RacerNetworkUpsert};
+
+        let valid_base = RacerNetworkUpsert {
+            name: "PublicTLS".into(),
+            enabled: true,
+            server: "irc.example.org".into(),
+            port: 6697,
+            use_tls: true,
+            nick: "monarr_user".into(),
+            auth_method: "sasl_plain".into(),
+            channels: vec!["#announce".into()],
+            announce_bots: vec!["AnnounceBot".into()],
+            source: "ui".into(),
+            ..Default::default()
+        };
+        assert!(validate_network_upsert(&valid_base).is_ok());
+
+        // 1. Dynamic/UI upserts reject plaintext, loopback, RFC1918, link-local/IMDS, localhost, and sasl_external.
+        for bad in [
+            RacerNetworkUpsert {
+                server: "127.0.0.1".into(),
+                port: 6379,
+                use_tls: false,
+                ..valid_base.clone()
+            },
+            RacerNetworkUpsert {
+                use_tls: false,
+                ..valid_base.clone()
+            },
+            RacerNetworkUpsert {
+                server: "127.0.0.1".into(),
+                ..valid_base.clone()
+            },
+            RacerNetworkUpsert {
+                server: "169.254.169.254".into(),
+                ..valid_base.clone()
+            },
+            RacerNetworkUpsert {
+                server: "192.168.1.25".into(),
+                ..valid_base.clone()
+            },
+            RacerNetworkUpsert {
+                server: "localhost".into(),
+                ..valid_base.clone()
+            },
+            RacerNetworkUpsert {
+                auth_method: "sasl_external".into(),
+                ..valid_base.clone()
+            },
+        ] {
+            assert!(
+                validate_network_upsert(&bad).is_err(),
+                "expected validate_network_upsert to reject {bad:?}"
+            );
+        }
+
+        // 2. Runtime `connect_and_run_irc` (`allow_private_or_plaintext = false`) blocks loopback
+        //    and plaintext BEFORE opening any TCP socket.
+        let probe_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let probe_port = probe_listener.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_srv = Arc::clone(&accepted);
+        let probe_srv = tokio::spawn(async move {
+            while probe_listener.accept().await.is_ok() {
+                accepted_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let host: Arc<dyn IrcHost> = Arc::new(TestIrcHost::new());
+        let mut runtime_spec = SupervisedNetworkSpec::from_config(IrcNetworkConfig {
+            name: "ssrf-redis".into(),
+            server: "127.0.0.1".into(),
+            port: probe_port,
+            use_tls: true,
+            nick: "probe".into(),
+            ..Default::default()
+        });
+        runtime_spec.allow_private_or_plaintext = false;
+        let ssrf_err = connect_and_run_irc(&runtime_spec, &host, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(ssrf_err.contains("SSRF blocked"), "got: {ssrf_err}");
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "runtime non-public IRC target must be rejected before TcpStream::connect"
+        );
+        assert!(host.is_network_kill_switched("ssrf-redis"));
+        probe_srv.abort();
+
+        // 3. Three consecutive permanent SASL 904 failures trip the network circuit breaker and halt reconnects.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let sasl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sasl_port = sasl_listener.local_addr().unwrap().port();
+        let sasl_connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sasl_connects_srv = Arc::clone(&sasl_connects);
+        let sasl_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = sasl_listener.accept().await {
+                sasl_connects_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(b":srv CAP * ACK :sasl\r\n").await;
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(b"AUTHENTICATE +\r\n").await;
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(b":srv 904 badnick :SASL authentication failed\r\n")
+                        .await;
+                });
+            }
+        });
+
+        let breaker_host = Arc::new(TestIrcHost::new());
+        let mut sasl_spec = SupervisedNetworkSpec::from_config(IrcNetworkConfig {
+            name: "sasl-904-net".into(),
+            server: "127.0.0.1".into(),
+            port: sasl_port,
+            use_tls: false,
+            nick: "badnick".into(),
+            sasl_username: Some("badnick".into()),
+            sasl_password: Some(SecretString::from("wrong-pass")),
+            reconnect_delay_secs: 1,
+            max_reconnect_delay_secs: 1,
+            ..Default::default()
+        });
+        sasl_spec.sasl_mechanism = SaslMechanism::Plain;
+
+        tokio::time::timeout(
+            Duration::from_secs(6),
+            run_irc_network(sasl_spec, breaker_host.clone(), CancellationToken::new()),
+        )
+        .await
+        .expect("run_irc_network must trip SASL 904 circuit breaker and exit within 3 attempts");
+
+        assert_eq!(
+            sasl_connects.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "SASL 904 circuit breaker must halt after exactly 3 consecutive permanent failures"
+        );
+        assert!(breaker_host.is_network_kill_switched("sasl-904-net"));
+        sasl_srv.abort();
     }
 }

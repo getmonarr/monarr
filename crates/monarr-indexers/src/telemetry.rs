@@ -430,6 +430,27 @@ pub async fn record_standalone_grab(
     .await
 }
 
+/// Transition persisted `indexer_health` row out of permanent auth backoff into
+/// half-open `awaiting_verification` on credential rotation without reporting verified recovery.
+pub async fn clear_indexer_auth_backoff_db(db: &Database, indexer_id: &str) -> Result<()> {
+    let id = indexer_id.to_string();
+    db.with_conn(move |conn| {
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE indexer_health
+             SET consecutive_failures = 0,
+                 backoff_until = NULL,
+                 last_error = 'awaiting verification after credential rotation',
+                 updated_at = ?2
+             WHERE indexer_id = ?1",
+            params![id, now],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(())
+    })
+    .await
+}
+
 /// Clear circuit-breaker persistence columns (`consecutive_failures`, `backoff_until`, `last_error`).
 pub async fn reset_indexer_circuit_db(db: &Database, indexer_id: &str) -> Result<()> {
     let id = indexer_id.to_string();

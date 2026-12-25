@@ -609,7 +609,7 @@ impl GuardianEngine {
         let _commit = self.lock_storage_policy().await;
         self.check_recycle_authority(&gate, MediaKind::Tv, policy)
             .await?;
-        if !idle() || self.transfers.qbit_backends().await.is_empty() {
+        if !idle() || self.transfers.bt_backends().await.is_empty() {
             return Err(held());
         }
         let key = format!("{DELETED}{old}");

@@ -403,11 +403,14 @@ async fn open_live_fmp4_stream(
         remux_permit,
         Fmp4PipeSource::LiveChannel(handle),
     )
+    .await
 }
 
 enum Fmp4PipeSource {
     LiveChannel(ClientStreamHandle),
     VodResponse(reqwest::Response, PassthroughGuard),
+    #[cfg(test)]
+    Empty,
 }
 
 struct AbortOnDrop(JoinHandle<()>);
@@ -418,20 +421,69 @@ impl Drop for AbortOnDrop {
     }
 }
 
+const FFMPEG_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+const FFMPEG_IDLE_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_FFMPEG_STDERR_BYTES: usize = 4 * 1024;
+
 struct Fmp4StreamState {
+    first_chunk: Option<Bytes>,
     reader: ReaderStream<tokio::process::ChildStdout>,
-    _child: Child,
+    child: Child,
     _feeder: AbortOnDrop,
+    _stderr_drain: AbortOnDrop,
+    idle_timeout: Duration,
     _permit: Option<AdmissionPermit>,
     _remux_permit: Option<OwnedSemaphorePermit>,
 }
 
-fn spawn_ffmpeg_fmp4_response(
+fn sanitize_ffmpeg_stderr_reason(raw: &[u8], fallback: &str) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let last_line = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(fallback);
+    let redacted = monarr_core::redact_embedded_urls(last_line);
+    let clean: String = redacted
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(240)
+        .collect();
+    if clean.trim().is_empty() {
+        fallback.to_string()
+    } else {
+        clean
+    }
+}
+
+async fn spawn_ffmpeg_fmp4_response(
     ffmpeg_bin: &str,
     args: &[String],
     permit: Option<AdmissionPermit>,
     remux_permit: Option<OwnedSemaphorePermit>,
     source: Fmp4PipeSource,
+) -> Response {
+    spawn_ffmpeg_fmp4_response_with_timeouts(
+        ffmpeg_bin,
+        args,
+        permit,
+        remux_permit,
+        source,
+        FFMPEG_STARTUP_TIMEOUT,
+        FFMPEG_IDLE_CHUNK_TIMEOUT,
+    )
+    .await
+}
+
+async fn spawn_ffmpeg_fmp4_response_with_timeouts(
+    ffmpeg_bin: &str,
+    args: &[String],
+    permit: Option<AdmissionPermit>,
+    remux_permit: Option<OwnedSemaphorePermit>,
+    source: Fmp4PipeSource,
+    startup_timeout: Duration,
+    idle_timeout: Duration,
 ) -> Response {
     debug!(
         bin = %ffmpeg_bin,
@@ -440,10 +492,30 @@ fn spawn_ffmpeg_fmp4_response(
     );
 
     let mut cmd = Command::new(ffmpeg_bin);
+    cmd.env_clear().env("LC_ALL", "C");
+    for key in [
+        "PATH",
+        "HOME",
+        "LANG",
+        "TMPDIR",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "LIBVA_DRIVER_NAME",
+        "LIBVA_DRIVERS_PATH",
+        "NVIDIA_VISIBLE_DEVICES",
+        "NVIDIA_DRIVER_CAPABILITIES",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
 
     let mut child = match cmd.spawn() {
@@ -465,11 +537,47 @@ fn spawn_ffmpeg_fmp4_response(
     };
 
     let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         return (StatusCode::INTERNAL_SERVER_ERROR, "ffmpeg stdin missing").into_response();
     };
     let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         return (StatusCode::INTERNAL_SERVER_ERROR, "ffmpeg stdout missing").into_response();
     };
+    let Some(mut stderr) = child.stderr.take() else {
+        let _ = child.kill().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        return (StatusCode::INTERNAL_SERVER_ERROR, "ffmpeg stderr missing").into_response();
+    };
+
+    // Capture a bounded 4 KiB tail of stderr while draining to EOF so ffmpeg never blocks on pipe backpressure.
+    let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::with_capacity(
+        MAX_FFMPEG_STDERR_BYTES,
+    )));
+    let stderr_buf_writer = std::sync::Arc::clone(&stderr_buf);
+    let stderr_handle = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut chunk = [0u8; 1024];
+        while let Ok(n) = stderr.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            if let Ok(mut guard) = stderr_buf_writer.lock() {
+                if n >= MAX_FFMPEG_STDERR_BYTES {
+                    guard.clear();
+                    guard.extend_from_slice(&chunk[n - MAX_FFMPEG_STDERR_BYTES..n]);
+                } else {
+                    let overflow = (guard.len() + n).saturating_sub(MAX_FFMPEG_STDERR_BYTES);
+                    if overflow > 0 {
+                        guard.drain(..overflow);
+                    }
+                    guard.extend_from_slice(&chunk[..n]);
+                }
+            }
+        }
+    });
 
     let feeder_handle = tokio::spawn(async move {
         match source {
@@ -500,27 +608,98 @@ fn spawn_ffmpeg_fmp4_response(
                     }
                 }
             }
+            #[cfg(test)]
+            Fmp4PipeSource::Empty => {}
         }
         let _ = stdin.shutdown().await;
     });
 
+    let mut reader = ReaderStream::with_capacity(stdout, 64 * 1024);
+    let first_res = tokio::time::timeout(startup_timeout, async {
+        while let Some(item) = reader.next().await {
+            match item {
+                Ok(bytes) if !bytes.is_empty() => return Ok(bytes),
+                Ok(_) => continue,
+                Err(e) => return Err(format!("ffmpeg stdout read error: {e}")),
+            }
+        }
+        Err("ffmpeg exited before producing fMP4 media header".to_string())
+    })
+    .await;
+
+    let first_chunk = match first_res {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(fallback)) => {
+            feeder_handle.abort();
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
+            let raw_err = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
+            let detail = sanitize_ffmpeg_stderr_reason(&raw_err, &fallback);
+            warn!(error = %detail, "web fMP4 ffmpeg failed before first media chunk");
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("fMP4 transcode/remux startup failed: {detail}"),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            feeder_handle.abort();
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            stderr_handle.abort();
+            let raw_err = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
+            let fallback = format!(
+                "ffmpeg produced no output within {}s startup window",
+                startup_timeout.as_secs().max(1)
+            );
+            let detail = sanitize_ffmpeg_stderr_reason(&raw_err, &fallback);
+            warn!(error = %detail, "web fMP4 ffmpeg timed out before first media chunk");
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("fMP4 transcode/remux startup timed out: {detail}"),
+            )
+                .into_response();
+        }
+    };
+
     let state = Fmp4StreamState {
-        reader: ReaderStream::with_capacity(stdout, 64 * 1024),
-        _child: child,
+        first_chunk: Some(first_chunk),
+        reader,
+        child,
         _feeder: AbortOnDrop(feeder_handle),
+        _stderr_drain: AbortOnDrop(stderr_handle),
+        idle_timeout,
         _permit: permit,
         _remux_permit: remux_permit,
     };
 
     let stream: Pin<Box<dyn Stream<Item = std::result::Result<Bytes, std::io::Error>> + Send>> =
         Box::pin(futures::stream::unfold(state, |mut st| async move {
-            match st.reader.next().await {
-                Some(Ok(bytes)) => Some((Ok(bytes), st)),
-                Some(Err(e)) => {
+            if let Some(first) = st.first_chunk.take() {
+                return Some((Ok(first), st));
+            }
+            match tokio::time::timeout(st.idle_timeout, st.reader.next()).await {
+                Ok(Some(Ok(bytes))) => Some((Ok(bytes), st)),
+                Ok(Some(Err(e))) => {
                     warn!(error = %e, "ffmpeg stdout read error");
+                    let _ = st.child.kill().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), st.child.wait()).await;
                     None
                 }
-                None => None,
+                Ok(None) => {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), st.child.wait()).await;
+                    None
+                }
+                Err(_) => {
+                    warn!(
+                        idle_secs = st.idle_timeout.as_secs_f64(),
+                        "web fMP4 ffmpeg stream idle timeout; terminating child and releasing permit"
+                    );
+                    let _ = st.child.kill().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), st.child.wait()).await;
+                    None
+                }
             }
         }));
 
@@ -866,6 +1045,7 @@ async fn open_vod_watch_stream(
         remux_permit,
         Fmp4PipeSource::VodResponse(resp, guard),
     )
+    .await
 }
 
 async fn open_vod_download_response(
@@ -1059,5 +1239,91 @@ mod tests {
             sanitize_range_header(Some(&HeaderValue::from_static("bytes=0-1;x=y"))),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn high_sys_7_web_fmp4_returns_502_on_startup_failure_and_releases_permit_on_idle_timeout(
+    ) {
+        use axum::body::to_bytes;
+        use monarr_kernel::{ContainerMemoryBudget, SharedAdmissionController, MIB};
+        use std::os::unix::fs::PermissionsExt;
+
+        // 256 MiB budget allocates exactly 1 ffmpeg permit slot, making permit release directly falsifiable.
+        let budget = ContainerMemoryBudget::from_cgroup_limit(Some(256 * MIB));
+        let admission = SharedAdmissionController::new(&budget);
+        let dir = tempfile::tempdir().unwrap();
+
+        // Case A: ffmpeg exits 1 with 0 stdout bytes and URL-containing stderr -> 502 Bad Gateway (not 200 OK!)
+        // with redacted error body and immediate AdmissionPermit release.
+        let fail_bin = dir.path().join("ffmpeg_fail.sh");
+        std::fs::write(
+            &fail_bin,
+            "#!/bin/sh\necho 'https://iptv.example/live/alice/s3cr3tPass/42.ts: Invalid data found' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fail_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let permit_a = admission.acquire_ffmpeg().await.unwrap();
+        let resp_a = spawn_ffmpeg_fmp4_response_with_timeouts(
+            fail_bin.to_str().unwrap(),
+            &[],
+            Some(permit_a),
+            None,
+            Fmp4PipeSource::Empty,
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+        )
+        .await;
+        assert_eq!(resp_a.status(), StatusCode::BAD_GATEWAY);
+        let body_a = to_bytes(resp_a.into_body(), 8192).await.unwrap();
+        let text_a = String::from_utf8_lossy(&body_a);
+        assert!(text_a.contains("Invalid data found"), "got: {text_a}");
+        assert!(
+            !text_a.contains("s3cr3tPass"),
+            "stderr reason must redact embedded stream URL credentials: {text_a}"
+        );
+
+        // Permit A must already be released so we can immediately re-acquire the single slot.
+        let permit_b = tokio::time::timeout(Duration::from_millis(250), admission.acquire_ffmpeg())
+            .await
+            .expect("AdmissionPermit must be released immediately on 502 startup failure")
+            .unwrap();
+
+        // Case B: ffmpeg writes initial fMP4 header bytes then hangs silent -> returns 200 OK,
+        // yields first chunk, then kills wedged child after idle timeout and releases AdmissionPermit!
+        let wedge_bin = dir.path().join("ffmpeg_wedge.sh");
+        std::fs::write(
+            &wedge_bin,
+            "#!/bin/sh\nprintf 'ftypisom-init-segment'\nsleep 60\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&wedge_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let resp_b = spawn_ffmpeg_fmp4_response_with_timeouts(
+            wedge_bin.to_str().unwrap(),
+            &[],
+            Some(permit_b),
+            None,
+            Fmp4PipeSource::Empty,
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+        )
+        .await;
+        assert_eq!(resp_b.status(), StatusCode::OK);
+        let body_b = tokio::time::timeout(
+            Duration::from_secs(3),
+            to_bytes(resp_b.into_body(), 64 * 1024),
+        )
+        .await
+        .expect("idle timeout must terminate wedged ffmpeg stream")
+        .unwrap();
+        assert_eq!(&body_b[..], b"ftypisom-init-segment");
+
+        let _reacquired =
+            tokio::time::timeout(Duration::from_millis(250), admission.acquire_ffmpeg())
+                .await
+                .expect("AdmissionPermit must be released after idle-timeout stream termination")
+                .unwrap();
     }
 }

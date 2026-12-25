@@ -664,3 +664,279 @@ async fn an_unmatched_video_holds_only_the_episodes_it_could_be() -> Result<()> 
     f.server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn low_sys_2_eponymous_empty_and_numeric_episode_titles_do_not_false_hold_other_episodes(
+) -> Result<()> {
+    let f = Fixture::new().await?;
+    f.client.present.store(false, Ordering::SeqCst);
+
+    // Rename ep1 and ep4 files on disk + DB to number-only scene names (`Example.S01E01.{1080,720}p.mkv`)
+    // so `Episode::can_retire` accepts any non-empty catalog episode title ("Example", "720").
+    for n in [1u32, 4u32] {
+        let plain_old = f
+            .lib
+            .base
+            .join(format!("library/Example.S01E0{n}.1080p.mkv"));
+        let plain_kept = f
+            .lib
+            .base
+            .join(format!("library/Example.S01E0{n}.720p.mkv"));
+        fs::rename(f.lib.old(n), &plain_old)?;
+        fs::rename(f.lib.kept(n), &plain_kept)?;
+        let old_id = format!("sonarr:ef:{n}");
+        let new_id = format!("new{n}");
+        let po = plain_old.to_string_lossy().into_owned();
+        let pk = plain_kept.to_string_lossy().into_owned();
+        f.db.with_conn(move |c| {
+            c.execute(
+                "UPDATE media_files SET path=?2 WHERE id=?1",
+                params![old_id, po],
+            )
+            .unwrap();
+            c.execute(
+                "UPDATE media_files SET path=?2 WHERE id=?1",
+                params![new_id, pk],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .await?;
+    }
+
+    // Episode 1 title matches series name ("Example"), Episode 2 title is empty (""),
+    // Episode 4 title is a bare number ("720").
+    f.db.with_conn(|c| {
+        for (ep, new_title) in [("ep1", "Example"), ("ep2", ""), ("ep4", "720")] {
+            c.execute(
+                "UPDATE catalog_nodes SET title=?2 WHERE id=?1",
+                params![ep, new_title],
+            )
+            .unwrap();
+            c.execute(
+                "UPDATE kv_settings
+                 SET value_json = json_set(value_json, '$.episode_title', ?2)
+                 WHERE key = 'library.storage.episode_preference.v1.' || ?1",
+                params![ep, new_title],
+            )
+            .unwrap();
+        }
+        c.execute(
+            "INSERT INTO media_files(id,catalog_item_id,path,quality_label,size_bytes,dev,ino,score,imported_at)
+             VALUES('unmatched-s02e03','series','/shows/Example.S02E03.720p.mkv','720p',1,1,999,0,'1')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            unmatched_videos(c, "sonarr:ef:1", "new1").unwrap().is_empty(),
+            "eponymous title 'Example' must not match series prefix on Example.S02E03.720p.mkv"
+        );
+        assert!(
+            unmatched_videos(c, "sonarr:ef:2", "new2").unwrap().is_empty(),
+            "empty episode title '' must not match Example.S02E03.720p.mkv"
+        );
+        assert!(
+            unmatched_videos(c, "sonarr:ef:4", "new4").unwrap().is_empty(),
+            "numeric episode title '720' must not match 720p tag on Example.S02E03.720p.mkv"
+        );
+        Ok(())
+    })
+    .await?;
+
+    // Full end-to-end review passes for eponymous S01E01 ("Example") and numeric S01E04 ("720").
+    assert!(
+        f.review(1).await?.is_ok(),
+        "eponymous episode title must not hold S01E01 review when S02E03 is unmatched"
+    );
+    assert!(
+        f.review(4).await?.is_ok(),
+        "numeric episode title '720' must not hold S01E04 review when S02E03 is unmatched"
+    );
+
+    // However, if another episode carries "Example" in the post-episode story-title suffix,
+    // it genuinely could be the eponymous story in another release order and MUST hold Episode 1.
+    f.db.with_conn(|c| {
+        c.execute(
+            "UPDATE media_files SET path='/shows/Example.S02E03.Example.720p.mkv' WHERE id='unmatched-s02e03'",
+            [],
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await?;
+    assert!(f.review(1).await?.is_err());
+    assert!(f.review(4).await?.is_ok());
+
+    f.server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn high_sys_8_transmission_seed_details_map_paths_into_guardian_seed_inventory_and_local_cleanup(
+) -> Result<()> {
+    use monarr_clients::TransmissionBackend;
+    use monarr_core::{config::TransmissionConfig, RemotePathMapping};
+
+    let f = Fixture::new().await?;
+    f.server.abort();
+
+    let ep4_path = f.lib.old(4);
+    let ep4_stat = StorageEngine::inspect_file(&ep4_path)?;
+    let local_library_dir = f.lib.base.join("library");
+    let tr_hash = "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4";
+    let tr_seeding = Arc::new(AtomicBool::new(true));
+    let tr_seeding_srv = Arc::clone(&tr_seeding);
+    let ep4_len = ep4_stat.size_bytes;
+
+    let tr_app = Router::new().route(
+        "/transmission/rpc",
+        post(move || {
+            let active = tr_seeding_srv.load(Ordering::SeqCst);
+            async move {
+                let torrents = if active {
+                    json!([{
+                        "hashString": tr_hash,
+                        "name": "Example.S01E04.Title 4.1080p.mkv",
+                        "status": 6,
+                        "error": 0,
+                        "downloadDir": "/remote-library",
+                        "totalSize": ep4_len,
+                        "downloadedEver": ep4_len,
+                        "uploadedEver": ep4_len * 3,
+                        "percentDone": 1.0,
+                        "uploadRatio": 3.0,
+                        "secondsSeeding": 400_000,
+                        "addedDate": 1_700_000_000,
+                        "isPrivate": true,
+                        "labels": [],
+                        "metadataPercentComplete": 1.0,
+                        "haveUnchecked": 0,
+                        "haveValid": ep4_len,
+                        "leftUntilDone": 0,
+                        "files": [{
+                            "name": "Example.S01E04.Title 4.1080p.mkv",
+                            "length": ep4_len,
+                            "bytesCompleted": ep4_len
+                        }],
+                        "fileStats": [{
+                            "bytesCompleted": ep4_len,
+                            "wanted": true,
+                            "priority": 0
+                        }],
+                        "trackers": [{
+                            "announce": "https://tracker.example/announce?passkey=topsecret",
+                            "tier": 0
+                        }],
+                        "trackerStats": [{
+                            "announce": "https://tracker.example/announce?passkey=topsecret",
+                            "tier": 0,
+                            "hasAnnounced": true,
+                            "lastAnnounceSucceeded": true,
+                            "lastAnnounceResult": "Success",
+                            "seederCount": 8,
+                            "leecherCount": 1
+                        }]
+                    }])
+                } else {
+                    json!([])
+                };
+                Json(json!({
+                    "result": "success",
+                    "arguments": { "torrents": torrents }
+                }))
+            }
+        }),
+    );
+    let tr_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let tr_url = format!("http://{}/transmission/rpc", tr_listener.local_addr()?);
+    let tr_srv = tokio::spawn(async move { axum::serve(tr_listener, tr_app).await.unwrap() });
+
+    // Transmission-only fleet (`qbit_backends` is empty, `bt_backends` has 1 Transmission client)
+    // with `path_mappings` translating `/remote-library` -> `local_library_dir`.
+    let tr_router = TransferRouter::new(ExternalClientsConfig::default());
+    let tr_client = Arc::new(TransmissionBackend::new_named(
+        "tr-home",
+        TransmissionConfig {
+            url: tr_url,
+            path_mappings: vec![RemotePathMapping {
+                remote_prefix: "/remote-library".into(),
+                local_prefix: local_library_dir.to_string_lossy().into_owned(),
+            }],
+            ..Default::default()
+        },
+    )?);
+    tr_router.replace_transmission_instances(&[tr_client]).await;
+
+    let details = tr_router.list_seed_details().await?;
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0].info.files.len(), 1);
+    assert_eq!(details[0].info.files[0].path, ep4_path);
+    assert_eq!(details[0].trackers.len(), 1);
+    assert_eq!(details[0].trackers[0].status, "working");
+    assert_eq!(details[0].trackers[0].num_seeds, Some(8));
+    assert!(!details[0].trackers[0].url.contains("topsecret"));
+
+    let g_tr = GuardianEngine::new(
+        GuardianConfig {
+            dry_run: false,
+            auto_replace_unregistered: true,
+            exhaustive_client_audit: true,
+            ..Default::default()
+        },
+        vec![local_library_dir, f.lib.base.join("downloads")],
+        f.db.clone(),
+        tr_router,
+        EventBus::default(),
+    )
+    .with_scheduled_write_gate(Some(Arc::new(Permit)))
+    .with_playback_hold(Arc::new(|| false))
+    .with_active_reader_check(Arc::new(|_| false));
+
+    // Standalone Episode 4 (`source_info_hash = None`) seeded in Transmission MUST appear in
+    // `storage_seed_inventory().for_identity(dev, ino)` and MUST block `delete_reviewed` while seeded.
+    let inv = g_tr.storage_seed_inventory(&f.policy).await?;
+    let ep4_seeds = inv.for_identity(ep4_stat.dev, ep4_stat.ino);
+    assert_eq!(
+        ep4_seeds.len(),
+        1,
+        "Transmission-seeded standalone file must be indexed by (dev, ino)"
+    );
+    assert_eq!(ep4_seeds[0].other_seeders, Some(7));
+    assert!(ep4_seeds[0].satisfied);
+
+    let rev4 = g_tr
+        .reviewed_originals(vec![("sonarr:ef:4".into(), "new4".into())])
+        .await?
+        .remove(0)
+        .unwrap();
+    assert!(
+        g_tr.delete_reviewed(
+            &f.policy,
+            "sonarr:ef:4",
+            "new4",
+            &f.lib.probe,
+            &rev4.fingerprint
+        )
+        .await
+        .is_err(),
+        "delete_reviewed must fail closed while Transmission actively seeds the file"
+    );
+    assert!(ep4_path.exists());
+
+    // Once Transmission no longer seeds Episode 4, Transmission-only fleet allows verified local cleanup!
+    tr_seeding.store(false, Ordering::SeqCst);
+    let freed = g_tr
+        .delete_reviewed(
+            &f.policy,
+            "sonarr:ef:4",
+            "new4",
+            &f.lib.probe,
+            &rev4.fingerprint,
+        )
+        .await?;
+    assert_eq!(freed, ep4_len);
+    assert!(!ep4_path.exists() && f.lib.kept(4).exists());
+
+    tr_srv.abort();
+    Ok(())
+}

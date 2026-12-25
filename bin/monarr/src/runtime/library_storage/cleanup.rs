@@ -418,6 +418,8 @@ impl MonarrRuntime {
             .filter(|(.., verified)| *verified)
             .map(|(f, keep, _)| (f.id.clone(), keep.id.clone()))
             .collect();
+        let single_qbit_only = self.transfers.qbit_backends().await.len() == 1
+            && self.transfers.bt_backends().await.len() == 1;
         let mut checks = self.guardian.reviewed_originals(pairs).await?.into_iter();
         Ok(found
             .into_iter()
@@ -433,7 +435,13 @@ impl MonarrRuntime {
                         Some(Ok(check)) => {
                             let outcome = match hold {
                                 Some(reason) => Err(reason.to_owned()),
-                                None => place(&seeds, &check),
+                                None => match place(&seeds, &check) {
+                                    Ok((Place::Torrent(_), _)) if !single_qbit_only => Err(
+                                        "Stopping a seeding torrent requires a single connected qBittorrent client."
+                                            .to_owned(),
+                                    ),
+                                    other => other,
+                                },
                             };
                             subtitles = check.subtitles;
                             outcome
@@ -454,16 +462,10 @@ impl MonarrRuntime {
             .collect())
     }
 
-    // Without a complete view of the client, a seeding file looks unused.
+    // Without a complete view of connected BitTorrent clients, a seeding file looks unused.
     async fn cleanup_seeds(&self, policy: &StoragePolicy) -> (SeedInventory, Option<&'static str>) {
         if let Some(hold) = self.library_hold(MediaKind::Tv, policy).await {
             return (SeedInventory::default(), Some(hold));
-        }
-        if self.transfers.qbit_backends().await.len() != 1 {
-            return (
-                SeedInventory::default(),
-                Some("This needs exactly one connected qBittorrent client."),
-            );
         }
         match self.guardian.storage_seed_inventory(policy).await {
             Ok(seeds) => (seeds, None),

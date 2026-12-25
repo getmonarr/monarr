@@ -6198,8 +6198,11 @@ impl YouTubeEngine {
             None,
         );
 
-        let mut child = Command::new(yt_dlp_bin)
+        let mut cmd = Command::new(yt_dlp_bin);
+        configure_clean_yt_helper_command(&mut cmd);
+        let mut child = cmd
             .args(args)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -6367,8 +6370,7 @@ impl YouTubeEngine {
                 res.map_err(|e| MonarrError::Network(format!("yt-dlp wait failed: {e}")))?
             }
             _ = timeout_fut => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                kill_and_reap_yt_helper_group(&mut child).await;
                 stdout_task.abort();
                 stderr_task.abort();
                 return Err(MonarrError::Network(format!(
@@ -6376,8 +6378,7 @@ impl YouTubeEngine {
                 )));
             }
             _ = cancel.cancelled() => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                kill_and_reap_yt_helper_group(&mut child).await;
                 stdout_task.abort();
                 stderr_task.abort();
                 return Err(MonarrError::Internal("yt-dlp cancelled by shutdown".into()));
@@ -7666,10 +7667,109 @@ async fn clean_staging_media_preserving_cookies(staging_dir: &Path, keep_file: O
     }
 }
 
+fn configure_clean_yt_helper_command(cmd: &mut Command) {
+    cmd.env_clear().env("LC_ALL", "C");
+    for key in [
+        "PATH",
+        "HOME",
+        "LANG",
+        "TMPDIR",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    #[cfg(unix)]
+    cmd.process_group(0);
+}
+
+async fn kill_and_reap_yt_helper_group(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id().filter(|&p| p > 1) {
+        let pgid_arg = format!("-{pid}");
+        for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
+            if std::path::Path::new(kill_bin).exists() {
+                let _ = Command::new(kill_bin)
+                    .env_clear()
+                    .args(["-KILL", &pgid_arg])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+                break;
+            }
+        }
+    }
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+}
+
 async fn probe_one_binary(bin: &str, flag: &str) -> BinaryStatus {
-    match Command::new(bin).arg(flag).output().await {
-        Ok(out) if out.status.success() => {
-            let line = String::from_utf8_lossy(&out.stdout)
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+    const MAX_PROBE_STDOUT_BYTES: usize = 64 * 1024;
+
+    let mut cmd = Command::new(bin);
+    configure_clean_yt_helper_command(&mut cmd);
+    let mut child = match cmd
+        .arg(flag)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => {
+            return BinaryStatus {
+                available: false,
+                version: None,
+                bin: bin.to_string(),
+                builtin: false,
+            };
+        }
+    };
+
+    let Some(mut stdout) = child.stdout.take() else {
+        kill_and_reap_yt_helper_group(&mut child).await;
+        return BinaryStatus {
+            available: false,
+            version: None,
+            bin: bin.to_string(),
+            builtin: false,
+        };
+    };
+
+    let read_fut = async {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stdout.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    let rem = MAX_PROBE_STDOUT_BYTES.saturating_sub(buf.len());
+                    if rem > 0 {
+                        buf.extend_from_slice(&chunk[..n.min(rem)]);
+                    } else {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let status = child.wait().await.ok()?;
+        Some((status, buf))
+    };
+
+    match tokio::time::timeout(PROBE_TIMEOUT, read_fut).await {
+        Ok(Some((status, out_buf))) if status.success() => {
+            let line = String::from_utf8_lossy(&out_buf)
                 .lines()
                 .next()
                 .map(str::trim)
@@ -7682,12 +7782,21 @@ async fn probe_one_binary(bin: &str, flag: &str) -> BinaryStatus {
                 builtin: false,
             }
         }
-        _ => BinaryStatus {
+        Ok(_) => BinaryStatus {
             available: false,
             version: None,
             bin: bin.to_string(),
             builtin: false,
         },
+        Err(_) => {
+            kill_and_reap_yt_helper_group(&mut child).await;
+            BinaryStatus {
+                available: false,
+                version: None,
+                bin: bin.to_string(),
+                builtin: false,
+            }
+        }
     }
 }
 
@@ -9360,8 +9469,11 @@ fn youtube_helper_cause(diagnostic: &str) -> &'static str {
 
 async fn run_bounded_yt_dlp_json(bin: &str, args: &[&str], timeout_secs: u64) -> Result<Vec<u8>> {
     const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
-    let mut child = Command::new(bin)
+    let mut cmd = Command::new(bin);
+    configure_clean_yt_helper_command(&mut cmd);
+    let mut child = cmd
         .args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -9411,8 +9523,7 @@ async fn run_bounded_yt_dlp_json(bin: &str, args: &[&str], timeout_secs: u64) ->
             res.map_err(|e| MonarrError::Network(format!("yt-dlp wait failed: {e}")))?
         }
         _ = tokio::time::sleep(Duration::from_secs(timeout_secs.max(5))) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            kill_and_reap_yt_helper_group(&mut child).await;
             out_task.abort();
             err_task.abort();
             return Err(MonarrError::Network(format!(
@@ -19586,6 +19697,68 @@ echo 'MONARR_META|{"title":"Foreign Video","id":"vidForCh001","duration":60.0,"u
         assert_eq!(
             evaluate_channel_filters(&FeedsDomainConfig::default(), &ch, &entry, false),
             Err("invalid_include_regex".to_string())
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn high_sys_4_yt_helper_scrubs_env_bounds_probe_timeout_and_kills_process_group() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let env_probe = dir.path().join("yt_env_probe.sh");
+        // CARGO_PKG_NAME is always set in the cargo test runner environment and excluded from the safe allowlist.
+        assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
+        std::fs::write(
+            &env_probe,
+            "#!/bin/sh\nprintf '{\"pkg\":\"%s\"}\\n' \"${CARGO_PKG_NAME:-}\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&env_probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = run_bounded_yt_dlp_json(env_probe.to_str().unwrap(), &[], 5)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out).trim(),
+            "{\"pkg\":\"\"}",
+            "yt-dlp helper must scrub parent environment via env_clear()"
+        );
+
+        // Timed-out probe_one_binary and run_bounded_yt_dlp_json must kill spawned grandchildren.
+        let pid_file = dir.path().join("grandchild.pid");
+        let hung_bin = dir.path().join("yt_hung.sh");
+        std::fs::write(
+            &hung_bin,
+            format!(
+                "#!/bin/sh\nsleep 300 &\necho $! > '{}'\nsleep 300\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hung_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = Instant::now();
+        let status = probe_one_binary(hung_bin.to_str().unwrap(), "--version").await;
+        assert!(!status.available);
+        assert!(
+            started.elapsed() < Duration::from_secs(9),
+            "probe_one_binary must enforce 5s timeout"
+        );
+        let gpid = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .to_string();
+        assert!(!gpid.is_empty());
+        let alive = Command::new("/bin/kill")
+            .args(["-0", &gpid])
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(
+            !alive,
+            "grandchild process {gpid} must be killed with process group on timeout"
         );
     }
 }

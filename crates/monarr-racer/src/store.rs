@@ -352,11 +352,46 @@ pub fn validate_network_upsert(req: &RacerNetworkUpsert) -> Result<()> {
         ));
     }
     match req.auth_method.trim().to_ascii_lowercase().as_str() {
-        "none" | "nickserv" | "sasl_plain" | "sasl_external" | "server_pass" => {}
+        "none" | "nickserv" | "sasl_plain" | "server_pass" => {}
+        "sasl_external" => {
+            return Err(MonarrError::Policy(
+                "auth_method 'sasl_external' requires TLS client certificates which are not supported; configure 'sasl_plain' or 'nickserv' over TLS".into(),
+            ));
+        }
         other => {
             return Err(MonarrError::Parse(format!(
-                "unsupported auth_method '{other}'; expected none|nickserv|sasl_plain|sasl_external|server_pass"
+                "unsupported auth_method '{other}'; expected none|nickserv|sasl_plain|server_pass"
             )));
+        }
+    }
+    if !req.source.trim().eq_ignore_ascii_case("toml") {
+        if !req.use_tls {
+            return Err(MonarrError::Policy(
+                "IRC networks must enable TLS (use_tls = true); plaintext IRC is rejected for runtime networks"
+                    .into(),
+            ));
+        }
+        let raw_host = req
+            .server
+            .trim()
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.');
+        if monarr_core::net::is_restricted_hostname(
+            raw_host,
+            monarr_core::net::IpScopePolicy::PublicOnly,
+        ) {
+            return Err(MonarrError::Policy(format!(
+                "IRC network server '{}' is restricted; loopback, local, and internal hostnames are blocked",
+                req.server
+            )));
+        }
+        if let Ok(ip) = raw_host.parse::<std::net::IpAddr>() {
+            if monarr_core::net::is_ip_blocked(ip, monarr_core::net::IpScopePolicy::PublicOnly) {
+                return Err(MonarrError::Policy(format!(
+                    "IRC network server IP '{}' is non-public; loopback, private LAN, and link-local/IMDS addresses are blocked",
+                    req.server
+                )));
+            }
         }
     }
     for chan in &req.channels {

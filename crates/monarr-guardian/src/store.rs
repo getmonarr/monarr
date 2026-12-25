@@ -1568,8 +1568,9 @@ impl GuardianStore {
     }
 }
 
-/// Live NAS `qbit_manage` parity preset: `tv_noHL_cleanup` (5 days seed time on `tv-sonarr` + `noHL`,
+/// Test-only `qbit_manage` parity preset fixture: `tv_noHL_cleanup` (5 days seed time on `tv-sonarr` + `noHL`,
 /// strictly excluding `cross-seed`, `cross-seed-partial`, and `keep`).
+#[cfg(test)]
 pub fn nas_tv_nohl_cleanup_preset() -> ShareLimitRuleRecord {
     ShareLimitRuleRecord {
         id: "preset-tv-nohl-cleanup".into(),

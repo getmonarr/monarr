@@ -277,14 +277,16 @@ impl MonarrRuntime {
         let mut warnings = vec![];
         let live = self.registry.is_enabled_sync(ModuleId::Guardian)
             && self.registry.is_enabled_sync(ModuleId::BtExternal);
-        let mut verified_clients = 0;
+        let mut bt_clients = 0;
+        let mut qbit_clients = 0;
         let inventory = if live {
             match self.guardian.storage_seed_inventory(&policy).await {
                 Ok(inv) => {
-                    verified_clients = self.transfers.qbit_backends().await.len();
-                    if verified_clients == 0 {
-                        warnings.push("Connect qBittorrent to verify file ownership.");
-                    } else if verified_clients > 1 {
+                    bt_clients = self.transfers.bt_backends().await.len();
+                    qbit_clients = self.transfers.qbit_backends().await.len();
+                    if bt_clients == 0 {
+                        warnings.push("Connect a BitTorrent client to verify file ownership.");
+                    } else if qbit_clients != 1 || bt_clients != 1 {
                         warnings.push("Automatic removal of seeding torrents requires a single qBittorrent client.");
                     }
                     inv
@@ -385,8 +387,8 @@ impl MonarrRuntime {
                 guardian_ready
             };
             let available = permitted
-                && verified_clients > 0
-                && (f.hash.is_none() || verified_clients == 1)
+                && bt_clients > 0
+                && (f.hash.is_none() || (qbit_clients == 1 && bt_clients == 1))
                 && f.in_scope(&cfg);
             let (status, reason) = f
                 .disposition(&policy, &self.guardian, &seeds, available)
@@ -444,7 +446,7 @@ impl MonarrRuntime {
         }
         let mut report = json!({"library_bytes":library,"potential_bytes":potential,
             "ready_bytes":ready,"cleanup_ready_bytes":cleanup_ready,"waiting_bytes":waiting,"awaiting_bytes":awaiting,
-            "local_cleanup_allowed":local_ready && verified_clients > 0 && !cfg.general.lock_runtime_mutations,
+            "local_cleanup_allowed":local_ready && bt_clients > 0 && !cfg.general.lock_runtime_mutations,
             "policy":policy,"off_target_count":off_target_count,"trackers":trackers,"seeds":inventory.all(),"warnings":warnings});
         report["files"] = Value::Array(files);
         report["replacement_space"] = self.replacement_space(&videos).await;
@@ -512,7 +514,7 @@ impl MonarrRuntime {
         self.gate(ModuleId::Guardian)?;
         self.gate(ModuleId::BtExternal)?;
         self.ensure_mutations_allowed("library_storage").await?;
-        if self.transfers.qbit_backends().await.is_empty() {
+        if self.transfers.bt_backends().await.is_empty() {
             return Ok(());
         }
         let videos = self
@@ -584,8 +586,9 @@ impl MonarrRuntime {
         self.gate(ModuleId::Guardian)?;
         self.gate(ModuleId::BtExternal)?;
         self.ensure_mutations_allowed("library_storage").await?;
-        let clients = self.transfers.qbit_backends().await.len();
-        if !self.guardian.storage_recycling_allowed(&policy) || clients == 0 {
+        let bt_clients = self.transfers.bt_backends().await.len();
+        let qbit_clients = self.transfers.qbit_backends().await.len();
+        if !self.guardian.storage_recycling_allowed(&policy) || bt_clients == 0 {
             return Ok(());
         }
         let target = policy.target_resolution;
@@ -599,7 +602,7 @@ impl MonarrRuntime {
                     && f.candidate(target)
                     && f.monitored
                     && f.in_scope(&cfg)
-                    && (f.hash.is_none() || clients == 1)
+                    && (f.hash.is_none() || (qbit_clients == 1 && bt_clients == 1))
                     && (f.replacement.is_some() || f.search_target(target))
             })
             .collect();

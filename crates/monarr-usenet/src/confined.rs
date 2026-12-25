@@ -81,12 +81,104 @@ pub(crate) struct IsolationCapabilityReport {
     pub(crate) held_with_inputs_reason: Option<&'static str>,
 }
 
+#[allow(dead_code)]
+pub(crate) const BWRAP_NAMESPACE_DENIED_REASON: &str =
+    "bwrap namespace isolation is blocked in this container (CLONE_NEWUSER denied); deploy the usenet-worker sidecar (docker-compose.usenet.yml) and configure usenet.processing.worker_dir, inputs retained";
+
+/// Execute a synchronous one-shot `bwrap --unshare-all` smoke probe to verify that
+/// unprivileged Linux user/mount namespaces are actually permitted at runtime (e.g.
+/// not blocked with `EPERM` by default Docker seccomp/AppArmor).
+#[allow(dead_code)]
+pub(crate) fn probe_bwrap_unshare_binary(bwrap_bin: &Path) -> bool {
+    let mut cmd = std::process::Command::new(bwrap_bin);
+    cmd.env_clear()
+        .env("LC_ALL", "C")
+        .args([
+            "--unshare-all",
+            "--die-with-parent",
+            "--new-session",
+            "--cap-drop",
+            "ALL",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for lib in [
+        "/lib",
+        "/lib64",
+        "/usr/lib",
+        "/usr/lib64",
+        "/etc/ld.so.cache",
+    ] {
+        if Path::new(lib).exists() {
+            cmd.args(["--ro-bind", lib, lib]);
+        }
+    }
+    cmd.arg("--ro-bind").arg(bwrap_bin).arg("/probe").args([
+        "--dev",
+        "/dev",
+        "--",
+        "/probe",
+        "--version",
+    ]);
+
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_bwrap_runtime_supported() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let Some(bwrap_bin) = executable("/usr/bin/bwrap") else {
+        return false;
+    };
+    *CACHED.get_or_init(|| probe_bwrap_unshare_binary(&bwrap_bin))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_bwrap_runtime_supported() -> bool {
+    false
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn isolation_capability_report(
     worker_dir: Option<&Path>,
     par2_bin: &str,
     archive_bin: &str,
 ) -> IsolationCapabilityReport {
+    isolation_capability_report_with_bwrap_probe(
+        worker_dir,
+        par2_bin,
+        archive_bin,
+        linux_bwrap_runtime_supported,
+    )
+}
+
+#[allow(dead_code)]
+pub(crate) fn isolation_capability_report_with_bwrap_probe<F>(
+    worker_dir: Option<&Path>,
+    par2_bin: &str,
+    archive_bin: &str,
+    bwrap_probe: F,
+) -> IsolationCapabilityReport
+where
+    F: FnOnce() -> bool,
+{
     let platform = std::env::consts::OS;
     let direct_sandbox = if cfg!(target_os = "macos") {
         "sandbox-exec"
@@ -102,9 +194,17 @@ pub(crate) fn isolation_capability_report(
     } else {
         false
     };
-    let linux_bwrap_supported = cfg!(target_os = "linux") && direct_sandbox_installed;
     let worker_bin_installed = executable(archive_bin).is_some() && executable(par2_bin).is_some();
     let worker_socket_configured = worker_dir.is_some();
+    let linux_bwrap_supported = if cfg!(target_os = "linux") && direct_sandbox_installed {
+        if worker_socket_configured {
+            true
+        } else {
+            bwrap_probe()
+        }
+    } else {
+        false
+    };
     #[cfg(unix)]
     let worker_socket_ready = worker_dir.is_some_and(|root| {
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -118,6 +218,12 @@ pub(crate) fn isolation_capability_report(
     #[cfg(not(unix))]
     let worker_socket_ready = false;
 
+    let direct_sandbox_usable = if cfg!(target_os = "linux") {
+        direct_sandbox_installed && linux_bwrap_supported
+    } else {
+        direct_sandbox_installed
+    };
+
     let (supported_for_native_processing, held_with_inputs_reason) = if worker_socket_configured {
         if worker_socket_ready {
             (true, None)
@@ -127,7 +233,9 @@ pub(crate) fn isolation_capability_report(
                 Some("isolated worker socket is unavailable, inputs retained"),
             )
         }
-    } else if direct_sandbox_installed && worker_bin_installed {
+    } else if cfg!(target_os = "linux") && direct_sandbox_installed && !linux_bwrap_supported {
+        (false, Some(BWRAP_NAMESPACE_DENIED_REASON))
+    } else if direct_sandbox_usable && worker_bin_installed {
         (true, None)
     } else {
         (
@@ -150,14 +258,14 @@ pub(crate) fn isolation_capability_report(
 }
 
 pub(super) fn installed(tool: &str) -> bool {
-    let launcher = if cfg!(target_os = "macos") {
-        "/usr/bin/sandbox-exec"
+    let sandbox_ok = if cfg!(target_os = "macos") {
+        executable("/usr/bin/sandbox-exec").is_some()
     } else if cfg!(target_os = "linux") {
-        "/usr/bin/bwrap"
+        executable("/usr/bin/bwrap").is_some() && linux_bwrap_runtime_supported()
     } else {
-        return false;
+        false
     };
-    executable(launcher).is_some() && executable(tool).is_some()
+    sandbox_ok && executable(tool).is_some()
 }
 
 /// Apply the same key/operation binding before opening a pipe or socket and
@@ -207,7 +315,7 @@ fn confined(program: &Path, dir: &Path, writable: bool) -> Command {
         (allow file-read* (literal (param "TOOL")) (literal "/dev/null")
             (subpath (param "ROOT")))
         (allow file-read* file-map-executable
-            (regex #"^/opt/homebrew/Cellar/[^/]+/[^/]+/lib/[^/]+\.dylib$"))
+            (regex #"^(/opt/homebrew|/usr/local)/(Cellar|opt)/[^/]+(/[^/]+)?/lib/[^/]+\.dylib$"))
         (allow sysctl-read)"##,
     );
     if writable {

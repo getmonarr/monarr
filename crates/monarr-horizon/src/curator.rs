@@ -375,8 +375,26 @@ impl CliCuratorBackend {
     }
 
     async fn spawn_and_adjudicate(&self, prompt: &str) -> Result<String> {
-        // Direct argv spawn (NEVER sh -c)
-        let mut child = Command::new(&self.program)
+        // Direct argv spawn (NEVER sh -c) with scrubbed environment and dedicated process group.
+        let mut cmd = Command::new(&self.program);
+        cmd.env_clear().env("LC_ALL", "C");
+        for key in [
+            "PATH",
+            "HOME",
+            "LANG",
+            "TMPDIR",
+            "XDG_CONFIG_HOME",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+        ] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut child = cmd
             .args(&self.args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -401,46 +419,54 @@ impl CliCuratorBackend {
             .ok_or_else(|| MonarrError::Internal("curator stderr pipe missing".into()))?;
 
         let prompt_bytes = prompt.as_bytes();
-        let fut = async {
-            let write_fut = async {
-                if let Some(mut stdin) = stdin_opt {
-                    // Ignore BrokenPipe if child exited early after writing stdout/stderr.
-                    if let Err(e) = stdin.write_all(prompt_bytes).await {
-                        if e.kind() != std::io::ErrorKind::BrokenPipe {
-                            return Err(e);
+        let timed = {
+            let fut = async {
+                let write_fut = async {
+                    if let Some(mut stdin) = stdin_opt {
+                        // Ignore BrokenPipe if child exited early after writing stdout/stderr.
+                        if let Err(e) = stdin.write_all(prompt_bytes).await {
+                            if e.kind() != std::io::ErrorKind::BrokenPipe {
+                                return Err(e);
+                            }
+                        }
+                        if let Err(e) = stdin.shutdown().await {
+                            if e.kind() != std::io::ErrorKind::BrokenPipe {
+                                return Err(e);
+                            }
                         }
                     }
-                    if let Err(e) = stdin.shutdown().await {
-                        if e.kind() != std::io::ErrorKind::BrokenPipe {
-                            return Err(e);
-                        }
-                    }
-                }
-                Ok::<_, std::io::Error>(())
+                    Ok::<_, std::io::Error>(())
+                };
+                let mut out_buf = Vec::new();
+                let mut err_buf = Vec::new();
+                let mut limited_out = (&mut stdout).take((MAX_CURATOR_OUTPUT_BYTES + 1) as u64);
+                let mut limited_err = (&mut stderr).take(16 * 1024);
+                tokio::try_join!(
+                    write_fut,
+                    limited_out.read_to_end(&mut out_buf),
+                    limited_err.read_to_end(&mut err_buf)
+                )?;
+                let status = child.wait().await?;
+                Ok::<_, std::io::Error>((status, out_buf, err_buf))
             };
-            let mut out_buf = Vec::new();
-            let mut err_buf = Vec::new();
-            let mut limited_out = (&mut stdout).take((MAX_CURATOR_OUTPUT_BYTES + 1) as u64);
-            let mut limited_err = (&mut stderr).take(16 * 1024);
-            tokio::try_join!(
-                write_fut,
-                limited_out.read_to_end(&mut out_buf),
-                limited_err.read_to_end(&mut err_buf)
-            )?;
-            let status = child.wait().await?;
-            Ok::<_, std::io::Error>((status, out_buf, err_buf))
+            tokio::time::timeout(self.timeout, fut).await
         };
 
-        let (status, out_buf, err_buf) = tokio::time::timeout(self.timeout, fut)
-            .await
-            .map_err(|_| {
-                MonarrError::Internal(format!(
+        let (status, out_buf, err_buf) = match timed {
+            Ok(Ok(tuple)) => tuple,
+            Ok(Err(e)) => {
+                kill_and_reap_curator_group(&mut child).await;
+                return Err(MonarrError::Internal(format!("curator CLI I/O error: {e}")));
+            }
+            Err(_) => {
+                kill_and_reap_curator_group(&mut child).await;
+                return Err(MonarrError::Internal(format!(
                     "curator CLI '{}' timed out after {}s",
                     self.program,
                     self.timeout.as_secs()
-                ))
-            })?
-            .map_err(|e| MonarrError::Internal(format!("curator CLI I/O error: {e}")))?;
+                )));
+            }
+        };
 
         if out_buf.len() > MAX_CURATOR_OUTPUT_BYTES {
             return Err(MonarrError::Internal(format!(
@@ -474,6 +500,28 @@ impl CliCuratorBackend {
     pub(crate) async fn adjudicate_raw_for_test(&self, prompt: &str) -> Result<String> {
         self.spawn_and_adjudicate(prompt).await
     }
+}
+
+async fn kill_and_reap_curator_group(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id().filter(|&p| p > 1) {
+        let pgid_arg = format!("-{pid}");
+        for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
+            if std::path::Path::new(kill_bin).exists() {
+                let _ = Command::new(kill_bin)
+                    .env_clear()
+                    .args(["-KILL", &pgid_arg])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .await;
+                break;
+            }
+        }
+    }
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
 }
 
 #[async_trait]
