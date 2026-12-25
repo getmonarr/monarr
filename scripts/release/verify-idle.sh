@@ -74,7 +74,7 @@ done
 REMOTE_SCRIPT='
 set -eu
 if command -v getcfg >/dev/null 2>&1; then
-  cs_dir="$(getcfg container-station Install_Path 2>/dev/null || true)"
+  cs_dir="$(getcfg container-station Install_Path -f /etc/config/qpkg.conf 2>/dev/null || getcfg container-station Install_Path 2>/dev/null || true)"
   if [ -n "$cs_dir" ] && [ -d "$cs_dir/bin" ]; then
     export PATH="$cs_dir/bin:$PATH"
   fi
@@ -176,11 +176,13 @@ unconfirmed = status.get("unconfirmed_torrent_submissions", 0)
 assert isinstance(unconfirmed, int) and unconfirmed <= 2, f"unconfirmed_torrent_submissions={unconfirmed}"
 
 transition = get_json("/api/v1/transition/status")
-assert transition.get("phase") == "idle", f"transition phase={transition.get('phase')}"
+transition_phase = transition.get("phase")
+assert transition_phase == "idle", f"transition phase={transition_phase}"
 assert transition.get("writer_fence") is None, "transition writer_fence active"
 
 plex = get_json("/api/v1/plex/sessions")
-assert not plex.get("count"), f"active plex sessions: {plex.get('count')}"
+plex_count = plex.get("count")
+assert not plex_count, f"active plex sessions: {plex_count}"
 assert not plex.get("defer_maintenance"), "plex defer_maintenance is active"
 
 hls = get_json("/media/hls/sessions")
@@ -200,8 +202,9 @@ cleanup = get_json("/api/v1/library/cleanup", timeout=max(timeout_secs, 30.0))
 job = cleanup.get("job")
 assert not job or job.get("state") not in ("running", "waiting", "stopping"), f"library cleanup active: {job}"
 
+git_sha_val = status.get("git_sha")
 print(
-    f"MONARR_IDLE_OK git_sha={status.get('git_sha')} "
+    f"MONARR_IDLE_OK git_sha={git_sha_val} "
     f"compiled_modules={compiled} running_modules={running}"
 )
 PY

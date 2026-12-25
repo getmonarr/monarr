@@ -580,8 +580,22 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
 CMD ["serve"]
 
+FROM runtime-base AS runtime-prebuilt
+ARG TARGETARCH
+ARG MONARR_VERSION=0.1.1
+ARG MONARR_GIT_SHA=""
+LABEL org.opencontainers.image.title="Monarr" \
+      org.opencontainers.image.description="Single-binary modular Rust *arr, deep qBittorrent fleet, media server, and MCP control plane" \
+      org.opencontainers.image.source="https://github.com/getmonarr/monarr" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0" \
+      org.opencontainers.image.version="${MONARR_VERSION}" \
+      org.opencontainers.image.revision="${MONARR_GIT_SHA}"
+COPY --chmod=0755 prebuilt/${TARGETARCH}/monarr /usr/local/bin/monarr
+RUN sha256sum /usr/local/bin/monarr | awk '{print $1}' > /usr/local/share/monarr.sha256 \
+    && chmod 0444 /usr/local/share/monarr.sha256
+
 FROM runtime-base AS runtime
-ARG MONARR_VERSION=0.1.0
+ARG MONARR_VERSION=0.1.1
 ARG MONARR_GIT_SHA=""
 ARG MONARR_BINARY_SHA256=""
 LABEL org.opencontainers.image.title="Monarr" \

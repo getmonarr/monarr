@@ -23,7 +23,7 @@
 Self-hosted media automation typically spreads across a dozen `.NET`, Python, and Go containers—each maintaining its own SQLite database, polling loop, API key bridge, and fragile filesystem path mapping. **Monarr** collapses that stack into a single pure-Rust binary (`#![forbid(unsafe_code)]`, pure-Rust `rustls` + `ring`, zero Node.js runtime) built on a shared `PRAGMA locking_mode = EXCLUSIVE` (`PRAGMA synchronous = FULL`) SQLite WAL substrate, a write-only AES-256-GCM `SecretVault`, and an in-process `EventBus`:
 
 - **Deep qBittorrent 4.x & 5.x Fleet Integration:** Monarr speaks the full qBittorrent WebUI API v2 natively—incremental `sync/maindata` (`rid` delta state machine) and per-hash `sync/torrentPeers`, automatic 4.x/5.x capability negotiation (`torrents/stop`+`start` vs `pause`+`resume`, zero 404 round-trips), multi-instance fleet control, native batch `h1|h2` mutations, categories/tags/pieces/rename/queue/webseeds/logs, VPN interface watchdog & submission gate, strict safe-allowlist preferences control, and verified `remote_prefix <-> local_prefix` hardlink path mappings.
-- **Unified `monarr` (`0.1.0`) control plane:** Modular single-binary automation for the `*arr` ecosystem (`default = ["full"]` or lean `nas-mediacenter` / `arr-ecosystem` Cargo profiles), toggleable cleanly via `[modules]` in `monarr.toml`, the Web UI, or MCP.
+- **Unified `monarr` (`0.1.1`) control plane:** Modular single-binary automation for the `*arr` ecosystem (`default = ["full"]` or lean `nas-mediacenter` / `arr-ecosystem` Cargo profiles), toggleable cleanly via `[modules]` in `monarr.toml`, the Web UI, or MCP.
 - **Hardlink & HnR safety by construction:** Every import, deletion, prune, and transcode plan verifies POSIX `(dev, ino, nlink)` link counts, Copy-on-Write breaks, `O_NOFOLLOW` symlink-escape guards, and Guardian hit-and-run locks before modifying disk state.
 - **Agent-native & browser-native:** Operate headlessly via native **Model Context Protocol (MCP)** (`stdio` or Bearer HTTP `POST /mcp`) and authenticated `/api/v1/*`, or via the embedded **Leptos CSR WebAssembly UI** (`<= 1 MiB` gzipped).
 
@@ -31,7 +31,7 @@ Self-hosted media automation typically spreads across a dozen `.NET`, Python, an
 
 ```mermaid
 flowchart LR
-  Monarr["monarr (0.1.0)<br/>Unified *arr + Web UI + MCP"] --> Sub["Shared Rust Substrate<br/>SQLite WAL (EXCLUSIVE) · AES-256-GCM Vault<br/>EventBus · StorageEngine (dev, ino, nlink)"]
+  Monarr["monarr (0.1.1)<br/>Unified *arr + Web UI + MCP"] --> Sub["Shared Rust Substrate<br/>SQLite WAL (EXCLUSIVE) · AES-256-GCM Vault<br/>EventBus · StorageEngine (dev, ino, nlink)"]
   Sub --> Caps["26 Runtime Modules (6 Archetypes)<br/>indexers · bt-external (qBit 4.x/5.x, Transmission) · usenet<br/>media-tv / media-movies / media-music / media-books / media-illustrated<br/>media-feeds · crossseed · guardian · racer · horizon · web · mcp"]
   Sub --> Qbit["Deep qBittorrent Fleet Engine<br/>sync/maindata (rid) · 4.x/5.x Capabilities<br/>VPN Watchdog & Submission Gate · RemotePathMapping · SafeHardlink"]
   Sub --> UI["Embedded Leptos/WASM UI<br/>(<= 1 MiB gz · WebGL2 Globe · /requests PWA)"]
@@ -110,7 +110,7 @@ The Cargo workspace in [`Cargo.toml`](./Cargo.toml) organizes **27 workspace mem
 
 | Layer | Crates / Binaries | Responsibility |
 |---|---|---|
-| **Binary** | `monarr` (`0.1.0`, [`bin/monarr`](./bin/monarr/Cargo.toml)) | Unified `*arr` + deep qBittorrent control plane daemon & CLI |
+| **Binary** | `monarr` (`0.1.1`, [`bin/monarr`](./bin/monarr/Cargo.toml)) | Unified `*arr` + deep qBittorrent control plane daemon & CLI |
 | **Core Substrate** | `monarr-core`, `monarr-db`, `monarr-storage`, `monarr-kernel` | Typed errors, config, AES-256-GCM `SecretVault`, URL redaction, SQLite WAL `EXCLUSIVE`, POSIX `(dev, ino, nlink)` engine, `EventBus` |
 | **BitTorrent & Transport** | `monarr-metainfo`, `monarr-clients`, `monarr-usenet` | v1/v2/hybrid `.torrent` parsing & Merkle verification, deep qBittorrent 4.x/5.x & Transmission adapters, Usenet clients |
 | **Discovery & Media** | `monarr-indexers`, `monarr-scoring`, `monarr-media`, `monarr-horizon`, `monarr-arr`, `monarr-postprocess` | Token-bucket/quota indexers, TRaSH custom-format scoring, TV/Movie catalogs, schedule radar, `*arr` bridges, subtitles/collections |
@@ -121,7 +121,7 @@ The Cargo workspace in [`Cargo.toml`](./Cargo.toml) organizes **27 workspace mem
 
 | Target / Profile | Manifest | Included Capabilities | Purpose |
 |---|---|---|---|
-| `monarr` (`default = ["full"]`, `0.1.0`) | [`bin/monarr/Cargo.toml`](./bin/monarr/Cargo.toml) | All 26 runtime modules + 3 build/CLI helpers (`maker`, `reader-check`, `media-library`) | Full unified control plane |
+| `monarr` (`default = ["full"]`, `0.1.1`) | [`bin/monarr/Cargo.toml`](./bin/monarr/Cargo.toml) | All 26 runtime modules + 3 build/CLI helpers (`maker`, `reader-check`, `media-library`) | Full unified control plane |
 | `monarr` (`--features nas-mediacenter`) | [`bin/monarr/Cargo.toml`](./bin/monarr/Cargo.toml) | `indexers`, `bt-external`, `media-tv`, `media-movies`, `media-subtitles`, `media-feeds`, `media-music`, `media-books`, `media-illustrated`, `crossseed`, `guardian`, `racer`, `collections`, `policy-sync`, `requests`, `retention`, `live-tv`, `plex`, `horizon`, `web`, `mcp`, `reader-check` | Lean NAS / Plex MediaCenter footprint |
 | `monarr` (`--features arr-ecosystem`) | [`bin/monarr/Cargo.toml`](./bin/monarr/Cargo.toml) | `media-feeds`, `transcode`, `integrity`, `collections`, `policy-sync`, `requests`, `retention`, `notifications`, `live-tv` | Extended `*arr` lifecycle bundle |
 

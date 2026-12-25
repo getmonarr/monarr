@@ -60,3 +60,5 @@ site/assets/brand/*
 deploy/website/
 
 /usenet-work/
+raw-artifacts/
+dist-release/

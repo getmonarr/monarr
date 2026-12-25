@@ -8,6 +8,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+---
+
+## [0.1.1] - 2026-12-25
+
+Production durability, fleet VPN/egress governance, AppSec/MCP isolation, Day-0/Day-2 operations, and signed multi-arch release engineering patch release.
+
+### Added
+
+- **Online `.cli.sock` maintenance, drain & sealed snapshots (`monarr-db`, `bin/monarr`):**
+  - Framed Unix domain socket RPC (`<data_dir>/monarr.db.cli.sock`, mode `0600`) proxying `monarr check`, `monarr db {check,checkpoint,backup} [--telemetry]`, `monarr secrets {list,set,delete}`, and `monarr drain [--wait] [--timeout-secs]` online without interrupting active swarms.
+  - Added schema `v75` (`0075_user_invites_code_hash.sql`), automatic `0600` pre-migration `VACUUM INTO` backups (`.pre-migrate-v<cur>-to-v<target>.bak`), AEAD-sealed `monarr db snapshot` (`telemetry.db` + `user_invites` sealing), and BEP-52 `make-torrent --protocol-version v1|v2|hybrid`.
+- **Day-0/Day-2 operator artifacts & supply-chain distribution:**
+  - Added hardened bare-metal `systemd` unit ([`deploy/monarr.service`](./deploy/monarr.service)), Day-0/Day-2 operator runbook ([`docs/OPERATIONS.md`](./docs/OPERATIONS.md)), `scripts/` release-gate inventory ([`scripts/README.md`](./scripts/README.md)), opt-in SHA-256-pinned `--build-arg MONARR_MEDIA_TOOLS=true` (`yt-dlp` + `deno`), keyless Sigstore Cosign signing (`SHA256SUMS.txt.sigstore.json`), 40-hex commit-SHA GitHub Action pinning, and `/readyz` drain-aware readiness (`503` while draining) + expanded OpenMetrics gauges.
+- **Fleet VPN policy & UI/HFE poka-yokes:**
+  - Added opt-in per-instance `[clients.qbittorrent].require_vpn_bound` / `require_vpn_interface` submission/resume gating, Kubernetes projected `Secret` (`..data/key`, `0440`) support for `MONARR_VAULT_KEY_FILE`, operator-gated `monarr_qbit_preferences_patch` MCP tool, first-boot `0600` `bootstrap.token` generation, 32 KiB per-module lazy JS budget gate, and 2-phase `lock_runtime_mutations` confirmation UX.
+
+### Security
+
+- Hardened `docker-entrypoint.sh` in [`Dockerfile`](./Dockerfile) to reject symlinks across `/config`, `/data`, `bootstrap.token`, `monarr.toml`, and `monarr.db*`/`telemetry.db*` (for both root and non-root containers), enforce `chown -h` and `set -C` (`noclobber`), and use unpredictable `mktemp -d` fallback directories on read-only `/config`; hardened [`docker/assistant/Dockerfile`](./docker/assistant/Dockerfile) to require SHA-256 verification (`AGY_INSTALL_SHA256`) or pre-staged binaries instead of unverified `curl | bash`.
+- Defaulted `[mcp].read_only = true` and `[mcp].enable_http = false` fail-closed, validated IP-literal SSRF targets in `HttpClientPool::{request,request_streaming}`, confined `[storage].download_roots` path overrides, and hardened `monarr-racer` TLS/SASL/SSRF and subprocess PGID/environment sandboxing.
+
+---
+
+## [0.1.0] - 2026-12-25
+
+Initial public release of the **Monarr** unified modular Rust control plane.
+
+### Production & Release Hardening
+
+- **SQLite identity & downgrade safety:** Stamped `PRAGMA application_id` (`MNRD` for `monarr.db`, `MNRT` for `telemetry.db`) with legacy foreign-table fail-closed checks, forward-schema downgrade refusal (`MAX(version) > 74`), strictly read-only `monarr db check [--telemetry]`, and non-creating maintenance opens for `checkpoint`/`backup`.
+- **Vault key custody:** Added atomic offline `monarr secrets rotate-key`, transparently migrated `artwork.hmac_secret` out of plaintext `kv_settings` into AES-256-GCM `secrets_vault`, and documented Kubernetes `Secret` `subPath` + `defaultMode: 0400` mounting for `MONARR_VAULT_KEY_FILE`.
+- **Fail-closed tracker & fleet enforcement:** Enforced the `<=3` simultaneous strict-tracker (BTN/PTP) egress-IP ceiling and VPN kill-switch health checks across both qBittorrent and Transmission before transfer submission (counting unknown egress IPs conservatively and clearing cached IPs on interface changes), plus multi-instance/mapped-path Guardian support with per-`MediaKind` write gates and split-cour unmatched episode holds.
+- **AppSec, proxy & subprocess isolation:** Restricted zero-user implicit loopback admin to direct non-proxied loopback peers, defaulted `web.enable_mcp_http = false`, scoped automatic IP-literal `Host` allowlisting to private/local ranges, allowed non-loopback binds when an enabled admin user exists, enforced `Sec-Fetch-Site`/matching `Origin` CSRF checks on cookie-authenticated mutations, scrubbed inherited secret env vars across media/postprocess subprocesses, and sanitized `502` upstream errors.
+- **Split WASM budgets, static CSP & HFE gates:** Enforced explicit gzipped budgets in `xtask bundle` for startup (`<=1 MiB`), lazy Globe (`<=64 KiB` with `5,004 B` headroom), lazy admin WASM (`<=512 KiB`), and lazy JS islands (`<=64 KiB`), added fail-closed static `style=`/`innerHTML` scanning and headless Chromium `securitypolicyviolation` CI checks, closed Incognito (`Shift+I`) mask gaps, fixed Globe `Space`/`Escape` focus handling, added 2-phase `dry_run` confirmation to `⌘K` `ResumeAllTransfers`, fixed mobile `#monarr-workflows-slot` clearance and tablet `>=44px` touch targets, split Day-0 `"Fresh setup"` vs `"Import from *arr"` CTAs, and fixed WebSocket reconnect countdown timer leaks.
+- **Codified release engineering & supply chain:** Committed `docker/mediacenter/Dockerfile.runtime`, safe container-cloning `scripts/release/{build,stage-image,verify-idle,activate}.sh`, non-destructive `monarr_pr_verifier.py` defaults, GPL-3.0 `gosu` replacement with `util-linux` `setpriv`, `THIRD_PARTY_NOTICES.md`, pinned `rust-toolchain.toml` (`1.99.1`), 3-lockfile `cargo deny`, `monarr.example.toml` parity tests, docs/site/brand sync, and `.github/workflows/release.yml` (4-target binaries, `SHA256SUMS`, CycloneDX/SPDX SBOMs, multi-arch `ghcr.io/getmonarr/monarr`, and SLSA build-provenance attestations).
+
 ### Changed
 
 - **ZIP files:** Updated the ZIP library from version 2 to 9, which fixes crashes on damaged archives. Monarr still refuses an archive whose second copy of a name or comment is damaged.
@@ -72,19 +108,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Dual MIT / Apache-2.0 license texts ([`LICENSE-MIT`](./LICENSE-MIT), [`LICENSE-APACHE`](./LICENSE-APACHE)), vulnerability disclosure policy ([`SECURITY.md`](./SECURITY.md)), contributor guide ([`CONTRIBUTING.md`](./CONTRIBUTING.md)), code of conduct ([`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md)), and GitHub issue/PR templates.
 - Workspace CI workflow, Dependabot configuration, Cargo workspace metadata, and `getmonarr/monarr` deployment URL alignment.
 - Public-safe repository anti-leak guardrails (`.gitignore`, `.gitleaks.toml`, and Privacy & Security Guard CI workflow).
-
-### Security
-
-- Hardened `docker-entrypoint.sh` in [`Dockerfile`](./Dockerfile) to drop privileges via `util-linux` `setpriv` (removing `gosu`), reject symlinks across `/config` and `/data` before `chown`/`chmod`/secret writes, use `chown -h` and `set -C` (`noclobber`), and allocate unpredictable `mktemp -d` fallback directories when `/config` is read-only; hardened [`docker/assistant/Dockerfile`](./docker/assistant/Dockerfile) to require SHA-256 verification (`AGY_INSTALL_SHA256`) or pre-staged binaries instead of unverified `curl | bash`.
-
----
-
-## [0.1.0] - 2026-12-07
-
-Initial public release of the **Monarr** unified modular Rust control plane.
-
-### Added
-
 - **Single-binary modular control plane (`bin/monarr`):**
   - Compile-time Cargo profiles (`full` default, `nas-mediacenter`, `arr-ecosystem`), 26 runtime modules, and individual capability flags (`archive`, `indexers`, `bt-external`, `usenet`, `media-library`, `media-tv`, `media-movies`, `media-subtitles`, `media-feeds`, `media-music`, `media-books`, `media-illustrated`, `crossseed`, `guardian`, `racer`, `maker`, `transcode`, `integrity`, `collections`, `policy-sync`, `requests`, `retention`, `notifications`, `live-tv`, `mediaserver`, `plex`, `horizon`, `web`, `mcp`, `reader-check`).
   - Runtime module toggling via `[modules]` in [`monarr.example.toml`](./monarr.example.toml), the Web UI, and MCP `monarr_module_toggle`.
@@ -109,5 +132,6 @@ Initial public release of the **Monarr** unified modular Rust control plane.
 
 - **Historical standalone `monarr-bt` releases (`monarr-bt-v0.1.0` – `monarr-bt-v0.2.0`):** Previously developed in this monorepo and subsequently extracted into the dedicated repository [getmonarr/monarr-bt](https://github.com/getmonarr/monarr-bt).
 
-[Unreleased]: https://github.com/getmonarr/monarr/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/getmonarr/monarr/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/getmonarr/monarr/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/getmonarr/monarr/releases/tag/v0.1.0

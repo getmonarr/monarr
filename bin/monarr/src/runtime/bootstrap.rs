@@ -381,11 +381,8 @@ impl MonarrRuntime {
                 Some(&base_config.usenet.servers),
             )
             .await?;
-            #[cfg(feature = "nas-mediacenter")]
-            {
-                bridge_mediacenter_sidecar_defaults(&mut cfg.web);
-                bridge_mediacenter_sidecar_defaults(&mut base_config.web);
-            }
+            bridge_mediacenter_sidecar_defaults(&mut cfg.web);
+            bridge_mediacenter_sidecar_defaults(&mut base_config.web);
         } else {
             crate::transition::rehydrate_vault_secrets_with_keys_and_base(
                 &db,
@@ -2948,10 +2945,9 @@ pub(crate) fn init_persistent_vault(
     Ok((vault, "data_dir"))
 }
 
-/// Compatibility bridge for `nas-mediacenter` builds running against a hash-locked TOML
+/// Compatibility bridge for deployments running against a hash-locked TOML
 /// where `[web]` sets `assistant_allow_ui_merge = true` while omitting `assistant_url`,
 /// `assistant_auto_triage`, and `tv_gateway_url` for local `127.0.0.1:8788` / `:8765` sidecars.
-#[cfg_attr(not(any(feature = "nas-mediacenter", test)), allow(dead_code))]
 pub(super) fn bridge_mediacenter_sidecar_defaults(web: &mut monarr_core::config::WebConfig) {
     if web.assistant_allow_ui_merge {
         if web.assistant_url.is_none() {

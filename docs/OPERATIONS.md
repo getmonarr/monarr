@@ -163,7 +163,7 @@ cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
   SHA256SUMS.txt
 
-gh attestation verify monarr-v0.1.0-x86_64-unknown-linux-musl.tar.gz --owner getmonarr
+gh attestation verify monarr-v0.1.1-x86_64-unknown-linux-musl.tar.gz --owner getmonarr
 ```
 
 ### Enforcing Non-Bypassable `main` Branch Rulesets (`REL-C5`)

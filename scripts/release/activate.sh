@@ -149,7 +149,7 @@ umask 077
 trap "" HUP
 
 if command -v getcfg >/dev/null 2>&1; then
-  cs_dir="$(getcfg container-station Install_Path 2>/dev/null || true)"
+  cs_dir="$(getcfg container-station Install_Path -f /etc/config/qpkg.conf 2>/dev/null || getcfg container-station Install_Path 2>/dev/null || true)"
   if [ -n "$cs_dir" ] && [ -d "$cs_dir/bin" ]; then
     export PATH="$cs_dir/bin:$PATH"
   fi
@@ -278,7 +278,8 @@ parity() {
 import json, sys
 a, b = json.load(sys.stdin)
 expected_image = sys.argv[1]
-assert b["Image"] == expected_image, f"candidate image {b[\"Image\"]} != {expected_image}"
+actual_image = b["Image"]
+assert actual_image == expected_image, f"candidate image {actual_image} != {expected_image}"
 for x in (a, b):
     c = x["Config"]
     c.pop("Image", None)
@@ -300,7 +301,8 @@ for part in ("Config", "HostConfig"):
     dx, dy = a[part], b[part]
     diff = [k for k in (dx.keys() | dy.keys()) if dx.get(k) != dy.get(k)]
     if diff:
-        raise SystemExit(f"{part} parity mismatch: {', '.join(sorted(diff))}")
+        diff_list = ", ".join(sorted(diff))
+        raise SystemExit(f"{part} parity mismatch: {diff_list}")
 assert a["Mounts"] == b["Mounts"], "Mounts parity mismatch"
 '\'' "$image"
 }
@@ -345,13 +347,13 @@ health() {
   mode="$2"
   check_assets="${3:-0}"
   MONARR_ACTIVATE_API_KEY="$api_key" "$PY_BIN" -IB - "$monarr_url" "$target_ver" "$mode" "$expected_modules" "$assets_json" "$check_assets" <<'\''PY'\''
-import gzip
 import hashlib
 import json
 import os
 import sys
 import time
 import urllib.request as u
+import zlib
 
 base_url = sys.argv[1].rstrip("/")
 target_ver = sys.argv[2]
@@ -389,9 +391,12 @@ while True:
     try:
         assert get_json("/api/v1/health")["status"] == "ok"
         s = get_json("/api/v1/status")
-        assert s["git_sha"] == target_ver, f"git_sha={s.get('git_sha')} != {target_ver}"
-        assert s["compiled_modules"] == expected_modules, f"compiled_modules={s.get('compiled_modules')}"
-        assert s["running_modules"] == expected_modules, f"running_modules={s.get('running_modules')}"
+        actual_sha = s.get("git_sha")
+        actual_compiled = s.get("compiled_modules")
+        actual_running = s.get("running_modules")
+        assert actual_sha == target_ver, f"git_sha={actual_sha} != {target_ver}"
+        assert actual_compiled == expected_modules, f"compiled_modules={actual_compiled}"
+        assert actual_running == expected_modules, f"running_modules={actual_running}"
         assert not s["runtime_mutations_locked"], "runtime_mutations_locked"
         unconfirmed = s.get("unconfirmed_torrent_submissions", 0)
         assert isinstance(unconfirmed, int) and unconfirmed <= 2
@@ -403,7 +408,7 @@ while True:
                     assert r.status == 200
                     body = r.read()
                     if r.headers.get("Content-Encoding") == "gzip":
-                        body = gzip.decompress(body)
+                        body = zlib.decompress(body, 16 + zlib.MAX_WBITS)
                     actual_hex = hashlib.sha256(body).hexdigest()
                     assert actual_hex == expected_hex, f"asset {route} sha256 {actual_hex} != {expected_hex}"
         if mode == "drain":

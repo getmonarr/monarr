@@ -914,7 +914,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -937,7 +937,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-db"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "monarr-core",
@@ -954,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-kernel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -971,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-metainfo"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "monarr-core",
@@ -983,7 +983,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-racer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1008,7 +1008,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-scoring"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "fancy-regex",

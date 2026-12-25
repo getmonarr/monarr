@@ -122,13 +122,13 @@ jobs:
           export NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
           cargo test --locked -p monarr-guardian --all-targets -- --test-threads=2
 
-      - name: Run monarr daemon binary tests (bounded --test-threads=2 for SQLite EXCLUSIVE locks)
+      - name: Run monarr daemon binary tests (serial --test-threads=1 on 4-vCPU runners for SQLite EXCLUSIVE locks)
         shell: bash
         run: |
           set -euo pipefail
           unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
           export NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
-          cargo test --locked -p monarr --bin monarr -- --test-threads=2
+          cargo test --locked -p monarr --all-targets -- --test-threads=1
 
       - name: Run monarr-ui host unit tests & tools/tear property tests
         shell: bash

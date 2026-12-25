@@ -1479,7 +1479,7 @@ dependencies = [
 
 [[package]]
 name = "monarr"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1532,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-archive"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "anyhow",
@@ -1559,7 +1559,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-arr"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ab_glyph",
  "argon2",
@@ -1597,7 +1597,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-clients"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1631,7 +1631,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1655,7 +1655,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-crossseed"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1680,7 +1680,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-db"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "monarr-core",
@@ -1698,7 +1698,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-guardian"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1724,7 +1724,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-horizon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1749,7 +1749,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-indexers"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1781,7 +1781,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-kernel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1798,7 +1798,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-livetv"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1831,7 +1831,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-maker"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "monarr-core",
@@ -1845,7 +1845,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1867,7 +1867,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-media"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1900,7 +1900,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-mediaserver"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1923,7 +1923,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-metainfo"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "monarr-core",
@@ -1935,7 +1935,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-plex"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1962,7 +1962,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-postprocess"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1985,7 +1985,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-probe"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rustix",
  "serde_json",
@@ -1996,7 +1996,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-racer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2021,7 +2021,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-scoring"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "fancy-regex",
@@ -2038,7 +2038,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-storage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "hex",
@@ -2062,7 +2062,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-transition"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "monarr-core",
@@ -2087,7 +2087,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-usenet"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2117,7 +2117,7 @@ dependencies = [
 
 [[package]]
 name = "monarr-web"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "async-trait",
@@ -3775,7 +3775,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
