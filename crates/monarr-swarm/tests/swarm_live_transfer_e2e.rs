@@ -881,3 +881,173 @@ async fn live_authenticated_swarm_transfer_receipts_pos_and_settlement() {
         }
     }
 }
+
+#[tokio::test]
+async fn drive_download_falls_back_past_zero_piece_peer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let swarm_id = [0x44u8; 32];
+    let swarm_id_hex = hex::encode(swarm_id);
+    let epoch_day = Utc::now().timestamp().div_euclid(86_400) as u64;
+    let epoch_psk = [0x66u8; 32];
+    let witnesses = make_roster(4);
+    let roster: Vec<SwarmSupernodeCert> = witnesses.iter().map(|(_, c)| c.clone()).collect();
+
+    let src_dir = tmp.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    let payload_path = src_dir.join("fallback-release.mkv");
+    let payload = deterministic_payload(PAYLOAD_BYTES);
+    fs::write(&payload_path, &payload).unwrap();
+    let built = build_swarm_torrent(
+        payload_path,
+        &swarm_id_hex[..16],
+        "Monarr-Swarm/1.0".to_string(),
+    )
+    .unwrap();
+    let meta = TorrentMetainfo::from_bytes(&built.bytes).unwrap();
+    let ih = meta.info_hash_v1_hex.clone();
+
+    let empty = make_node(
+        &tmp.path().join("empty"),
+        &swarm_id_hex,
+        StandingState::Active,
+        &witnesses,
+    )
+    .await;
+    let seeder = make_node(
+        &tmp.path().join("seeder"),
+        &swarm_id_hex,
+        StandingState::Active,
+        &witnesses,
+    )
+    .await;
+    let leecher = make_node(
+        &tmp.path().join("leecher"),
+        &swarm_id_hex,
+        StandingState::Active,
+        &witnesses,
+    )
+    .await;
+
+    let seeder_dir = seeder.paths.seeds_dir().join(&ih);
+    fs::create_dir_all(&seeder_dir).unwrap();
+    fs::write(seeder_dir.join("fallback-release.mkv"), &payload).unwrap();
+
+    let b_empty = empty.module.ensure_opened().await.unwrap();
+    let b_seeder = seeder.module.ensure_opened().await.unwrap();
+    let b_leecher = leecher.module.ensure_opened().await.unwrap();
+
+    let t_empty = Arc::new(
+        SwarmPeerTransport::new(
+            make_identity(swarm_id, &empty, epoch_day, epoch_psk, &roster),
+            empty.paths.clone(),
+            &empty.cfg,
+            b_empty.swarm_db().clone(),
+            b_empty.catalog_db().clone(),
+        )
+        .unwrap(),
+    );
+    let t_seeder = Arc::new(
+        SwarmPeerTransport::new(
+            make_identity(swarm_id, &seeder, epoch_day, epoch_psk, &roster),
+            seeder.paths.clone(),
+            &seeder.cfg,
+            b_seeder.swarm_db().clone(),
+            b_seeder.catalog_db().clone(),
+        )
+        .unwrap(),
+    );
+    let t_leecher = Arc::new(
+        SwarmPeerTransport::new(
+            make_identity(swarm_id, &leecher, epoch_day, epoch_psk, &roster),
+            leecher.paths.clone(),
+            &leecher.cfg,
+            b_leecher.swarm_db().clone(),
+            b_leecher.catalog_db().clone(),
+        )
+        .unwrap(),
+    );
+
+    t_empty
+        .register_peer_pubkey(&leecher.member_id, leecher.signer.public_key_bytes())
+        .await
+        .unwrap();
+    t_seeder
+        .register_peer_pubkey(&leecher.member_id, leecher.signer.public_key_bytes())
+        .await
+        .unwrap();
+    t_leecher
+        .register_peer_pubkey(&empty.member_id, empty.signer.public_key_bytes())
+        .await
+        .unwrap();
+    t_leecher
+        .register_peer_pubkey(&seeder.member_id, seeder.signer.public_key_bytes())
+        .await
+        .unwrap();
+
+    let addr_empty = t_empty.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let addr_seeder = t_seeder.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    b_empty.attach_live_transport(Arc::clone(&t_empty)).await;
+    b_seeder.attach_live_transport(Arc::clone(&t_seeder)).await;
+    b_leecher
+        .attach_live_transport(Arc::clone(&t_leecher))
+        .await;
+
+    let mut add_seeder =
+        AddTransferRequest::from_source(TransferSource::TorrentBytes(built.bytes.clone()));
+    add_seeder.paused = true;
+    b_seeder.add_transfer(add_seeder).await.unwrap();
+    b_seeder
+        .control_transfer(&ih, TransferAction::Recheck, DeletePolicy::TorrentOnly)
+        .await
+        .unwrap();
+
+    let cancel = CancellationToken::new();
+    let c1 = cancel.clone();
+    let c2 = cancel.clone();
+    let h1 = tokio::spawn(async move {
+        let _ = t_empty.run_accept_loop(c1).await;
+    });
+    let h2 = tokio::spawn(async move {
+        let _ = t_seeder.run_accept_loop(c2).await;
+    });
+
+    // register_peer_addr inserts newest-first, so registering empty last guarantees
+    // drive_download_inner dials the 0-piece peer first and must fall back to seeder.
+    t_leecher.register_peer_addr(addr_seeder).await;
+    t_leecher.register_peer_addr(addr_empty).await;
+
+    let mut add_leecher =
+        AddTransferRequest::from_source(TransferSource::TorrentBytes(built.bytes));
+    add_leecher.paused = false;
+    b_leecher.add_transfer(add_leecher).await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + StdDuration::from_secs(10);
+    loop {
+        let row = b_leecher.get_transfer(&ih).await.unwrap().unwrap();
+        if row.state == TransferState::Seeding {
+            assert!((row.progress - 1.0).abs() < 1e-9);
+            assert_eq!(row.downloaded_bytes, PAYLOAD_BYTES as u64);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "leecher did not fall back to seeder before timeout: {row:?}"
+        );
+        tokio::time::sleep(StdDuration::from_millis(50)).await;
+    }
+
+    assert_eq!(
+        fs::read(
+            leecher
+                .paths
+                .seeds_dir()
+                .join(&ih)
+                .join("fallback-release.mkv")
+        )
+        .unwrap(),
+        payload
+    );
+    cancel.cancel();
+    let _ = h1.await;
+    let _ = h2.await;
+}

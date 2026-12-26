@@ -959,10 +959,11 @@ impl ControlPlane for MonarrRuntime {
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
-        feature = "guardian"
+        feature = "guardian",
+        feature = "swarm"
     ))]
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet, ModuleId::Swarm])?;
         let restricted = self.restricted_transfer_hashes().await?;
         let mut transfers = self.transfers.list_transfers().await?;
         transfers.retain(|t| {
@@ -998,15 +999,18 @@ impl ControlPlane for MonarrRuntime {
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
-        feature = "guardian"
+        feature = "guardian",
+        feature = "swarm"
     ))]
     async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet, ModuleId::Swarm])?;
         self.ensure_mutations_allowed("add_transfer").await?;
         if !matches!(req.source, monarr_core::TransferSource::NzbBytes(_)) {
-            #[cfg(feature = "bt-external")]
-            return self.add_manual_torrent(req, Default::default()).await;
-            #[cfg(not(feature = "bt-external"))]
+            #[cfg(any(feature = "bt-external", feature = "swarm"))]
+            return self
+                .add_swarm_or_manual_torrent(req, Default::default())
+                .await;
+            #[cfg(not(any(feature = "bt-external", feature = "swarm")))]
             return Err(MonarrError::ModuleDisabled(ModuleId::BtExternal));
         }
         let res = self.transfers.add_transfer(req).await?;
@@ -1093,7 +1097,8 @@ impl ControlPlane for MonarrRuntime {
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
-        feature = "guardian"
+        feature = "guardian",
+        feature = "swarm"
     ))]
     async fn control_transfer(
         &self,
@@ -1119,10 +1124,11 @@ impl ControlPlane for MonarrRuntime {
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
-        feature = "guardian"
+        feature = "guardian",
+        feature = "swarm"
     ))]
     async fn inspect_transfer(&self, info_hash: &str) -> Result<Value> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet, ModuleId::Swarm])?;
         if self.transfer_hash_is_restricted(info_hash).await? {
             return Err(MonarrError::NotFound(format!(
                 "transfer '{info_hash}' not found on any active backend"
@@ -1246,10 +1252,11 @@ impl ControlPlane for MonarrRuntime {
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
-        feature = "guardian"
+        feature = "guardian",
+        feature = "swarm"
     ))]
     async fn transfer_routing_status(&self) -> Result<Value> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet, ModuleId::Swarm])?;
         let (default_backend, tracker_routes) = self.transfers.routing_snapshot();
         let registered = self.transfers.registered_kinds().await;
         let versions = self.transfers.client_versions().await;
@@ -1265,7 +1272,8 @@ impl ControlPlane for MonarrRuntime {
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
-        feature = "guardian"
+        feature = "guardian",
+        feature = "swarm"
     ))]
     async fn diagnose_transfer(&self, info_hash: &str) -> Result<Value> {
         self.cp_diagnose_transfer(info_hash).await

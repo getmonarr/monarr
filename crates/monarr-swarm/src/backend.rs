@@ -661,7 +661,18 @@ impl MonarrSwarmBackend {
                 .download_torrent_from_peer(addr, info_hash, &torrent_bytes)
                 .await
             {
-                Ok(_) => return Ok(()),
+                Ok(report) if report.state == "seeding" || report.state == "paused" => {
+                    return Ok(());
+                }
+                Ok(report) => {
+                    last_err = Some(MonarrError::Transfer {
+                        backend: "monarr_swarm".into(),
+                        message: format!(
+                            "peer {addr} had {}/{} pieces",
+                            report.verified_pieces, report.total_pieces
+                        ),
+                    });
+                }
                 Err(e) => last_err = Some(e),
             }
         }

@@ -11648,3 +11648,103 @@ async fn wire_btn_secret_preserves_native_db_rate_settings_and_upgrades_legacy_2
 
     let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
 }
+
+#[cfg(all(feature = "swarm", feature = "bt-external"))]
+#[tokio::test]
+async fn swarm_only_runtime_routes_transfers_without_bt_external_or_monarr_db_writes() {
+    use monarr_core::{
+        AddTransferRequest, DeletePolicy, TransferAction, TransferBackendKind, TransferSource,
+    };
+    use monarr_kernel::ControlPlane as _;
+
+    let tmp = TempDirGuard::new("monarr-swarm-only-transfers");
+    let mut cfg = test_monarr_config(&tmp.0);
+    cfg.modules.swarm = true;
+    cfg.modules.bt_external = false;
+    cfg.modules.usenet = false;
+    cfg.modules.crossseed = false;
+    cfg.modules.guardian = false;
+    cfg.general.lock_runtime_mutations = false;
+    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
+    let rt = MonarrRuntime::build(cfg)
+        .await
+        .expect("build swarm-only runtime");
+
+    // 1. Standalone Mycelium node lists transfers cleanly without bt-external.
+    let initial = rt
+        .list_transfers()
+        .await
+        .expect("list_transfers must succeed on swarm-only node");
+    assert!(initial.is_empty());
+
+    // 2. Build a real private Hybrid MONARR-SWARM torrent and add it paused via ControlPlane.
+    let src_dir = tmp.0.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let sample_path = src_dir.join("swarm-only-test.mkv");
+    std::fs::write(&sample_path, vec![0x42u8; 64 * 1024]).unwrap();
+    let built = monarr_maker::build_swarm_torrent(
+        sample_path,
+        "0123456789abcdef",
+        "Monarr-Swarm/1.0".to_string(),
+    )
+    .expect("build swarm torrent");
+    let mut req = AddTransferRequest::from_source(TransferSource::TorrentBytes(built.bytes));
+    req.paused = true;
+    let added = rt
+        .add_transfer(req)
+        .await
+        .expect("swarm torrent add must route directly to MonarrSwarmBackend");
+    assert_eq!(added.backend, TransferBackendKind::MonarrSwarm);
+    assert_eq!(added.instance_id, "monarr_swarm");
+    assert!(added.is_private);
+
+    // Must never write private Swarm info-hashes into monarr.db::torrent_attempts.
+    assert!(
+        rt.db
+            .torrent_attempt(&added.info_hash)
+            .await
+            .unwrap()
+            .is_none(),
+        "MonarrSwarm add must never record rows in monarr.db::torrent_attempts"
+    );
+
+    let listed = rt.list_transfers().await.expect("list_transfers after add");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].info_hash, added.info_hash);
+
+    let inspected = rt
+        .inspect_transfer(&added.info_hash)
+        .await
+        .expect("inspect_transfer on swarm-only node");
+    assert_eq!(inspected["info"]["info_hash"], added.info_hash);
+
+    // 3. control_transfer finds MonarrSwarm via legacy_write_backend without 404/503.
+    rt.control_transfer(
+        &added.info_hash,
+        TransferAction::Pause,
+        DeletePolicy::SafeHardlink,
+    )
+    .await
+    .expect("pause on MonarrSwarm transfer must succeed");
+
+    // 4. Non-Swarm torrent add still fails closed with BtExternal disabled or Policy error.
+    let mut bad_req = AddTransferRequest::from_source(TransferSource::Magnet(
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=https://landof.tv/announce"
+            .to_string(),
+    ));
+    bad_req.paused = true;
+    let bad_err = rt
+        .add_transfer(bad_req)
+        .await
+        .expect_err("strict external tracker must fail closed on swarm-only node");
+    assert!(
+        matches!(
+            bad_err,
+            MonarrError::ModuleDisabled(ModuleId::BtExternal) | MonarrError::Policy(_)
+        ),
+        "unexpected error for non-swarm torrent: {bad_err:?}"
+    );
+    assert_eq!(rt.list_transfers().await.unwrap().len(), 1);
+
+    let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
+}

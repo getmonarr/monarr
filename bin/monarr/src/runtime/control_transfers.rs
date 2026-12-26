@@ -1042,7 +1042,7 @@ impl MonarrRuntime {
         req: AddTransferRequest,
         opts: monarr_core::QbitAddOptions,
     ) -> Result<TransferInfo> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet, ModuleId::Swarm])?;
         self.ensure_mutations_allowed("add_transfer_with_options")
             .await?;
         if matches!(req.source, monarr_core::TransferSource::NzbBytes(_)) {
@@ -1053,7 +1053,70 @@ impl MonarrRuntime {
             }
             return self.add_transfer(req).await;
         }
-        self.add_manual_torrent(req, opts).await
+        self.add_swarm_or_manual_torrent(req, opts).await
+    }
+
+    #[cfg(any(feature = "bt-external", feature = "swarm"))]
+    pub(super) async fn add_swarm_or_manual_torrent(
+        &self,
+        mut req: AddTransferRequest,
+        opts: monarr_core::QbitAddOptions,
+    ) -> Result<TransferInfo> {
+        let owner = self.transfers.prepare_transfer(&req).await?;
+        if owner.kind() == TransferBackendKind::MonarrSwarm {
+            self.gate(ModuleId::Swarm)?;
+            Self::validate_manual_tags(&req.tags)?;
+            if opts != monarr_core::QbitAddOptions::default()
+                || req
+                    .preferred_backend
+                    .is_some_and(|kind| kind != TransferBackendKind::MonarrSwarm)
+                || [&req.instance_id, &req.preferred_backend_name]
+                    .into_iter()
+                    .flatten()
+                    .any(|id| {
+                        !id.trim().is_empty()
+                            && !id.trim().eq_ignore_ascii_case(owner.instance_id())
+                            && !id.trim().eq_ignore_ascii_case(owner.name())
+                    })
+                || req
+                    .save_path
+                    .as_ref()
+                    .is_some_and(|sp| !sp.as_os_str().is_empty())
+            {
+                return Err(MonarrError::Policy(
+                    "conflicting MonarrSwarm route, save_path override, or unsupported client options"
+                        .into(),
+                ));
+            }
+            let limited = req.ratio_limit.is_some_and(|ratio| ratio != -2.0)
+                || [
+                    req.seeding_time_limit_mins,
+                    req.inactive_seeding_time_limit_mins,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|mins| mins != -2)
+                || [req.dl_limit_bps, req.up_limit_bps]
+                    .into_iter()
+                    .flatten()
+                    .any(|bps| bps > 0);
+            if limited {
+                return Err(MonarrError::Policy(
+                    "MonarrSwarm does not accept ratio, seeding time, or speed limits on add"
+                        .into(),
+                ));
+            }
+            req.instance_id = Some(owner.instance_id().to_owned());
+            // Keep Mycelium state strictly isolated inside swarm.db; never write
+            // private Swarm info-hashes into monarr.db::torrent_attempts.
+            let added = owner.add_transfer(req).await?;
+            self.globe_inputs_cache.invalidate();
+            return Ok(added);
+        }
+        #[cfg(feature = "bt-external")]
+        return self.add_manual_torrent(req, opts).await;
+        #[cfg(not(feature = "bt-external"))]
+        Err(MonarrError::ModuleDisabled(ModuleId::BtExternal))
     }
 
     // Interactive adds stay unbound. An explicit route may select a client,
@@ -1293,7 +1356,8 @@ impl MonarrRuntime {
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
-        feature = "guardian"
+        feature = "guardian",
+        feature = "swarm"
     ))]
     pub(super) async fn cp_control_transfer(
         &self,
@@ -1301,7 +1365,7 @@ impl MonarrRuntime {
         action: TransferAction,
         delete_policy: DeletePolicy,
     ) -> Result<()> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet, ModuleId::Swarm])?;
         self.ensure_mutations_allowed("control_transfer").await?;
         if action == TransferAction::Remove {
             return Err(MonarrError::Policy(
@@ -1339,7 +1403,8 @@ impl MonarrRuntime {
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
-        feature = "guardian"
+        feature = "guardian",
+        feature = "swarm"
     ))]
     pub(super) async fn legacy_write_backend(
         &self,
@@ -1351,9 +1416,13 @@ impl MonarrRuntime {
             TransferBackendKind::Qbittorrent,
             TransferBackendKind::Transmission,
             TransferBackendKind::Usenet,
+            TransferBackendKind::MonarrSwarm,
         ] {
             for backend in self.transfers.backends_for_kind(kind).await {
-                let mut matching = if kind == TransferBackendKind::Usenet {
+                let mut matching = if matches!(
+                    kind,
+                    TransferBackendKind::Usenet | TransferBackendKind::MonarrSwarm
+                ) {
                     backend
                         .get_transfer(hash)
                         .await?
@@ -1387,6 +1456,7 @@ impl MonarrRuntime {
         }
         let (backend, info) =
             found.ok_or_else(|| MonarrError::NotFound(format!("transfer '{hash}' not found")))?;
+        self.gate(TransferRouter::module_id_for_backend_kind(backend.kind()))?;
         if let Some(job) = attempt {
             if !job.owns_live_row(&info) || !backend.owns_attempt(&job.reference()?) {
                 return Err(MonarrError::Policy("unverified torrent owner".into()));
@@ -1702,10 +1772,11 @@ impl MonarrRuntime {
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
-        feature = "guardian"
+        feature = "guardian",
+        feature = "swarm"
     ))]
     pub(super) async fn cp_diagnose_transfer(&self, info_hash: &str) -> Result<Value> {
-        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet, ModuleId::Swarm])?;
         let needle = info_hash.trim();
         if needle.is_empty() {
             return Err(MonarrError::Parse("missing 'info_hash'".into()));
