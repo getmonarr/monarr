@@ -960,9 +960,64 @@ fn hash_hybrid_v1_checked(entries: &[HybridStreamEntry], piece_length: u64) -> R
     Ok(pieces_bytes)
 }
 
+fn validate_swarm_v2_opts(opts: &MakeTorrentV2Options) -> Result<()> {
+    let Some(src) = opts.base.source_tag.as_deref() else {
+        return Ok(());
+    };
+    let is_swarm_prefix = src.len() >= SWARM_INFO_SOURCE_PREFIX.len()
+        && src[..SWARM_INFO_SOURCE_PREFIX.len()].eq_ignore_ascii_case(SWARM_INFO_SOURCE_PREFIX);
+    if !is_swarm_prefix {
+        return Ok(());
+    }
+    let Some(short) = src.strip_prefix(SWARM_INFO_SOURCE_PREFIX) else {
+        return Err(MonarrError::Policy(
+            "MONARR-SWARM source prefix must use canonical uppercase 'MONARR-SWARM:'".into(),
+        ));
+    };
+    let _ = validate_swarm_id_short(short)?;
+    if opts.protocol_version != TorrentVersion::Hybrid {
+        return Err(MonarrError::Policy(
+            "MONARR-SWARM torrents must use Hybrid (v1+v2) metainfo".into(),
+        ));
+    }
+    if !opts.base.private {
+        return Err(MonarrError::Policy(
+            "MONARR-SWARM torrents must set private=true".into(),
+        ));
+    }
+    if !opts.base.announce_urls.is_empty() {
+        return Err(MonarrError::Policy(
+            "MONARR-SWARM torrents must have empty announce_urls".into(),
+        ));
+    }
+    if opts.base.comment.is_some() {
+        return Err(MonarrError::Policy(
+            "MONARR-SWARM torrents forbid comments/watermarks".into(),
+        ));
+    }
+    let created_low = opts.base.created_by.to_ascii_lowercase();
+    for forbidden in [
+        "btn",
+        "ptp",
+        "broadcasthe",
+        "landof.tv",
+        "passthepopcorn",
+        "passkey",
+        "torrent_pass",
+    ] {
+        if created_low.contains(forbidden) {
+            return Err(MonarrError::Policy(format!(
+                "MONARR-SWARM created_by metadata must not contain '{forbidden}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Build a BitTorrent v1, pure BEP-52 v2, or Hybrid (v1+v2 with BEP-47 piece-aligned padding)
 /// `.torrent` with explicit BEP-52 opt-in gating and deterministic piece + Merkle verification.
 pub fn build_torrent_v2(opts: &MakeTorrentV2Options) -> Result<BuiltTorrent> {
+    validate_swarm_v2_opts(opts)?;
     if opts.protocol_version == TorrentVersion::V1 {
         let built = build_torrent(&opts.base)?;
         if opts.verify_after_build {
@@ -987,33 +1042,6 @@ pub fn build_torrent_v2(opts: &MakeTorrentV2Options) -> Result<BuiltTorrent> {
         return Err(MonarrError::Policy(
             "BTN uploads require private BitTorrent v1 metainfo; v2/hybrid is blocked".into(),
         ));
-    }
-    if let Some(src) = opts.base.source_tag.as_deref() {
-        if let Some(short) = src.strip_prefix(SWARM_INFO_SOURCE_PREFIX) {
-            let _ = validate_swarm_id_short(short)?;
-            if !opts.base.private {
-                return Err(MonarrError::Policy(
-                    "MONARR-SWARM torrents must set private=true".into(),
-                ));
-            }
-            if opts.base.announce_urls.iter().any(|u| {
-                let low = u.to_ascii_lowercase();
-                low.contains("broadcasthe")
-                    || low.contains("landof.tv")
-                    || low.contains("passthepopcorn")
-                    || low.contains("passkey")
-                    || low.contains("torrent_pass")
-            }) {
-                return Err(MonarrError::Policy(
-                    "MONARR-SWARM torrents forbid BTN/PTP tracker URLs and passkeys".into(),
-                ));
-            }
-            if opts.base.comment.is_some() {
-                return Err(MonarrError::Policy(
-                    "MONARR-SWARM torrents forbid comments/watermarks".into(),
-                ));
-            }
-        }
     }
 
     let (name, is_dir, files, total_bytes) = collect_input_files(&opts.base.input_path)?;
@@ -2984,8 +3012,63 @@ mod tests {
             .is_some());
 
         let mut bad_opts =
-            MakeTorrentV2Options::swarm_preset(file, "alpha-01", "Monarr-Swarm".into()).unwrap();
+            MakeTorrentV2Options::swarm_preset(file.clone(), "alpha-01", "Monarr-Swarm".into())
+                .unwrap();
         bad_opts.base.private = false;
         assert!(build_torrent_v2(&bad_opts).is_err());
+
+        // Bypassing swarm_preset with V1, V2, announce_urls, lowercase prefix, or btn/ptp created_by fails closed.
+        let manual_base =
+            |source: &str, private: bool, announce_urls: Vec<String>, created_by: &str| {
+                MakeTorrentOptions {
+                    input_path: file.clone(),
+                    announce_urls,
+                    private,
+                    piece_length: None,
+                    source_tag: Some(source.to_string()),
+                    entropy: Some(42),
+                    randomize_entropy: false,
+                    comment: None,
+                    created_by: created_by.to_string(),
+                }
+            };
+        let v1_bypass = MakeTorrentV2Options {
+            base: manual_base("MONARR-SWARM:alpha-01", true, vec![], "Monarr-Swarm/1.0"),
+            protocol_version: TorrentVersion::V1,
+            allow_bep52_experimental: true,
+            verify_after_build: true,
+        };
+        assert!(build_torrent_v2(&v1_bypass).is_err());
+        let v2_bypass = MakeTorrentV2Options {
+            protocol_version: TorrentVersion::V2,
+            ..v1_bypass.clone()
+        };
+        assert!(build_torrent_v2(&v2_bypass).is_err());
+        let announce_bypass = MakeTorrentV2Options {
+            base: manual_base(
+                "MONARR-SWARM:alpha-01",
+                true,
+                vec!["https://example.org/announce".into()],
+                "Monarr-Swarm/1.0",
+            ),
+            protocol_version: TorrentVersion::Hybrid,
+            allow_bep52_experimental: true,
+            verify_after_build: true,
+        };
+        assert!(build_torrent_v2(&announce_bypass).is_err());
+        let created_btn = MakeTorrentV2Options {
+            base: manual_base("MONARR-SWARM:alpha-01", true, vec![], "my-btn-uploader"),
+            protocol_version: TorrentVersion::Hybrid,
+            allow_bep52_experimental: true,
+            verify_after_build: true,
+        };
+        assert!(build_torrent_v2(&created_btn).is_err());
+        let lower_prefix = MakeTorrentV2Options {
+            base: manual_base("monarr-swarm:alpha-01", true, vec![], "Monarr-Swarm/1.0"),
+            protocol_version: TorrentVersion::Hybrid,
+            allow_bep52_experimental: true,
+            verify_after_build: true,
+        };
+        assert!(build_torrent_v2(&lower_prefix).is_err());
     }
 }

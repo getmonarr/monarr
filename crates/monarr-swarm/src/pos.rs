@@ -991,13 +991,21 @@ impl SelectiveServiceDefense {
         witness_signers: &[&SupernodeSigner],
         now: DateTime<Utc>,
     ) -> Result<MysteryShopperProbe, PosError> {
-        let policy = adaptive_witness_quorum(active_supernodes.len()).map_err(|_| {
+        let mut seen_active = BTreeSet::new();
+        let valid_active: Vec<SwarmSupernodeCert> = active_supernodes
+            .iter()
+            .filter(|c| {
+                c.tree_depth == 0 && c.validate(now).is_ok() && seen_active.insert(c.cert_id)
+            })
+            .cloned()
+            .collect();
+        let policy = adaptive_witness_quorum(valid_active.len()).map_err(|_| {
             PosError::Quorum(QuorumError::InsufficientSupernodes {
-                got: active_supernodes.len(),
+                got: valid_active.len(),
                 need: 3,
             })
         })?;
-        let active_ids: BTreeSet<Uuid> = active_supernodes.iter().map(|c| c.cert_id).collect();
+        let active_ids = seen_active;
         let mut chosen = Vec::new();
         let mut seen = BTreeSet::new();
         for w in witness_signers {
@@ -1608,5 +1616,73 @@ mod tests {
                 failed_probe_count: 2,
             }
         );
+    }
+
+    #[test]
+    fn mint_mystery_shopper_probe_filters_expired_and_non_depth0_certs() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 26, 12, 0, 0).unwrap();
+        let swarm_id = hex::encode([0x6E; 32]);
+        let defense = SelectiveServiceDefense::new(&swarm_id).unwrap();
+        let sns = make_supernodes(5, now);
+
+        // Mark 2 certs expired and 1 cert tree_depth = 1 -> only 2 valid depth-0 remain (< 3).
+        let mut mixed_certs: Vec<SwarmSupernodeCert> = sns.iter().map(|s| s.cert.clone()).collect();
+        mixed_certs[1].expires_at = now - Duration::seconds(1);
+        mixed_certs[2].expires_at = now - Duration::hours(1);
+        mixed_certs[3].tree_depth = 1;
+        let witness_refs: Vec<&SupernodeSigner> = sns[1..].iter().collect();
+
+        let err = defense
+            .mint_mystery_shopper_probe(
+                Uuid::new_v4(),
+                [0x42; 32],
+                20_813,
+                0,
+                sns[0].cert.cert_id,
+                &mixed_certs,
+                &witness_refs,
+                now,
+            )
+            .expect_err("must reject when < 3 valid depth-0 supernodes remain");
+        assert!(matches!(
+            err,
+            PosError::Quorum(QuorumError::InsufficientSupernodes { got: 2, need: 3 })
+        ));
+
+        // With 4 valid depth-0 certs plus 1 expired + 1 depth-1 cert, invalid ones are never chosen.
+        let extra = make_supernodes(2, now);
+        let mut pool_certs: Vec<SwarmSupernodeCert> = vec![
+            sns[0].cert.clone(),
+            sns[1].cert.clone(), // expired
+            sns[3].cert.clone(), // tree_depth = 1
+            sns[4].cert.clone(),
+            extra[0].cert.clone(),
+            extra[1].cert.clone(),
+        ];
+        pool_certs[1].expires_at = now - Duration::seconds(10);
+        pool_certs[2].tree_depth = 1;
+        let invalid_ids: BTreeSet<Uuid> = [pool_certs[1].cert_id, pool_certs[2].cert_id]
+            .into_iter()
+            .collect();
+        let all_signers: Vec<&SupernodeSigner> =
+            vec![&sns[1], &sns[3], &sns[4], &extra[0], &extra[1]];
+
+        let probe = defense
+            .mint_mystery_shopper_probe(
+                Uuid::new_v4(),
+                [0x42; 32],
+                20_813,
+                0,
+                sns[0].cert.cert_id,
+                &pool_certs,
+                &all_signers,
+                now,
+            )
+            .expect("must succeed using the 4 valid depth-0 certs");
+        assert!(probe
+            .lease
+            .witness_sigs
+            .iter()
+            .all(|ws| !invalid_ids.contains(&ws.signer_cert_id)));
     }
 }

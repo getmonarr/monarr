@@ -304,12 +304,13 @@ impl SwarmRequest {
                 ))
             }
         };
-        let arbitrators = select_arbitrators(
+        let arbitrators = select_arbitrators_excluding_disputer(
             &dispute_id,
             &self.requester_subtree,
             &self.requester_subnet,
             fulfiller_subtree,
             fulfiller_subnet,
+            Some(&disputer),
             pool,
         )?;
         ledger.commit_dispute_lock(&dispute_id, &disputer, now)?;
@@ -425,9 +426,33 @@ pub fn select_arbitrators(
     fill_subnet: &SubnetPrefix,
     pool: &[ArbitratorCandidate],
 ) -> Result<Vec<MemberId>, EconError> {
+    select_arbitrators_excluding_disputer(
+        seed,
+        req_subtree,
+        req_subnet,
+        fill_subtree,
+        fill_subnet,
+        None,
+        pool,
+    )
+}
+
+/// Same as [`select_arbitrators`], additionally excluding `disputer_id` so a
+/// third-party `Sentinel+` opening a dispute can never arbitrate their own dispute.
+#[allow(clippy::too_many_arguments)]
+pub fn select_arbitrators_excluding_disputer(
+    seed: &str,
+    req_subtree: &MemberId,
+    req_subnet: &SubnetPrefix,
+    fill_subtree: &MemberId,
+    fill_subnet: &SubnetPrefix,
+    disputer_id: Option<&MemberId>,
+    pool: &[ArbitratorCandidate],
+) -> Result<Vec<MemberId>, EconError> {
     let mut ranked: Vec<([u8; 32], &ArbitratorCandidate)> = pool
         .iter()
         .filter(|c| c.rank.is_sentinel_or_above() || c.is_supernode)
+        .filter(|c| disputer_id.is_none_or(|d| &c.member_id != d))
         .filter(|c| {
             &c.subtree_anchor != req_subtree
                 && &c.subtree_anchor != fill_subtree
@@ -485,4 +510,100 @@ fn pay_majority_stipends(
         weekly_stipends_mbp.insert(arb.clone(), used + ARBITRATOR_STIPEND_MBP);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_cand(id: &str, subtree: &str, oct: u8) -> ArbitratorCandidate {
+        ArbitratorCandidate {
+            member_id: MemberId::new(id),
+            rank: Rank::Sentinel,
+            is_supernode: false,
+            subtree_anchor: MemberId::new(subtree),
+            subnet: SubnetPrefix::v4(10, oct, 1),
+        }
+    }
+
+    #[test]
+    fn select_arbitrators_excludes_disputer_alongside_requester_and_fulfiller() {
+        let req_sub = MemberId::new("st_req");
+        let req_net = SubnetPrefix::v4(10, 1, 1);
+        let fill_sub = MemberId::new("st_fill");
+        let fill_net = SubnetPrefix::v4(10, 2, 1);
+        let disputer = MemberId::new("arb_disputer");
+        let pool = vec![
+            mk_cand("req_m", "st_req", 1),
+            mk_cand("fill_m", "st_fill", 2),
+            mk_cand("arb_disputer", "st_d", 3),
+            mk_cand("arb_1", "st_1", 4),
+            mk_cand("arb_2", "st_2", 5),
+            mk_cand("arb_3", "st_3", 6),
+        ];
+
+        // Without excluding disputer, only 3 remain? No, 4 remain; verify explicit exclusion works.
+        let chosen = select_arbitrators_excluding_disputer(
+            "seed-disp-1",
+            &req_sub,
+            &req_net,
+            &fill_sub,
+            &fill_net,
+            Some(&disputer),
+            &pool,
+        )
+        .unwrap();
+        assert_eq!(chosen.len(), 3);
+        assert!(!chosen.contains(&disputer));
+        assert!(!chosen.contains(&MemberId::new("req_m")));
+        assert!(!chosen.contains(&MemberId::new("fill_m")));
+
+        // Pool with only 3 non-req/non-fill candidates including disputer fails closed.
+        let tight_pool = pool[..5].to_vec();
+        assert!(select_arbitrators_excluding_disputer(
+            "seed-disp-2",
+            &req_sub,
+            &req_net,
+            &fill_sub,
+            &fill_net,
+            Some(&disputer),
+            &tight_pool,
+        )
+        .is_err());
+
+        // SwarmRequest::open_dispute also excludes disputer automatically.
+        let mut ledger = Ledger::new();
+        ledger
+            .commit_reward_mint("init", "r", &MemberId::new("req_m"), 5_000 * MBP_PER_BP, 1)
+            .unwrap();
+        ledger
+            .commit_reward_mint("init", "d", &disputer, 5_000 * MBP_PER_BP, 1)
+            .unwrap();
+        let mut req = SwarmRequest::create(
+            &mut ledger,
+            "req-x".into(),
+            MemberId::new("req_m"),
+            req_sub,
+            req_net,
+            1_000 * MBP_PER_BP,
+            false,
+            10,
+        )
+        .unwrap();
+        req.submit_fulfillment(MemberId::new("fill_m"), true, 20)
+            .unwrap();
+        let arbs = req
+            .open_dispute(
+                &mut ledger,
+                "disp-x".into(),
+                disputer.clone(),
+                &fill_sub,
+                &fill_net,
+                &pool,
+                30,
+            )
+            .unwrap();
+        assert_eq!(arbs.len(), 3);
+        assert!(!arbs.contains(&disputer));
+    }
 }

@@ -2077,7 +2077,7 @@ pub(crate) fn secs_to_rfc3339(ts_secs: i64) -> Result<String> {
         .timestamp_opt(ts_secs, 0)
         .single()
         .ok_or_else(|| MonarrError::Policy(format!("timestamp out of range: {ts_secs}")))?;
-    Ok(dt.to_rfc3339())
+    Ok(dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
 }
 
 pub(crate) fn rfc3339_to_secs(raw: &str) -> Result<i64> {
@@ -2842,5 +2842,18 @@ mod tests {
         );
         assert_eq!(svc.ledger_residual_mbp().await.unwrap(), 0);
         assert_db_invariants(dir.path(), &db);
+    }
+
+    #[test]
+    fn secs_to_rfc3339_uses_utc_z_micros_matching_ingest_ordering() {
+        let s1 = secs_to_rfc3339(1_750_000_000).unwrap();
+        let s2 = secs_to_rfc3339(1_750_000_001).unwrap();
+        assert!(s1.ends_with(".000000Z"), "unexpected format: {s1}");
+        assert!(s2.ends_with(".000000Z"), "unexpected format: {s2}");
+        assert!(!s1.contains("+00:00"));
+        assert!(s1 < s2);
+        let dt = Utc.timestamp_opt(1_750_000_000, 500_000_000).unwrap();
+        let mid = dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        assert!(s1 < mid && mid < s2);
     }
 }

@@ -41,6 +41,8 @@ pub const MAX_RENDEZVOUS_BODY_BYTES: usize = 4 * 1024;
 pub const MAX_DELTA_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// Default simultaneous uTP hole-punch matching window (`3s`).
 pub const DEFAULT_PUNCH_MATCH_WINDOW: Duration = Duration::from_secs(3);
+/// Hard upper bound on retained completed punch replay tokens alongside the 60s TTL GC.
+pub const MAX_PUNCH_TOKENS: usize = 4_096;
 
 /// Bounded configuration for the keyless stateless mirror.
 #[derive(Debug, Clone)]
@@ -188,6 +190,7 @@ struct RendezvousState {
     peers: HashMap<String, HashMap<String, CachedPeer>>,
     pending_punches: HashMap<String, PendingPunchEntry>,
     used_punch_tokens: HashMap<String, Instant>,
+    used_punch_order: VecDeque<(String, Instant)>,
     peer_punch_rates: HashMap<[u8; 32], VecDeque<Instant>>,
 }
 
@@ -200,6 +203,13 @@ impl RendezvousState {
         self.pending_punches
             .retain(|_, entry| entry.expires_at > now);
         self.used_punch_tokens.retain(|_, exp| *exp > now);
+        while let Some((_, exp)) = self.used_punch_order.front() {
+            if *exp <= now {
+                self.used_punch_order.pop_front();
+            } else {
+                break;
+            }
+        }
         let window = Duration::from_secs(60);
         self.peer_punch_rates.retain(|_, q| {
             while let Some(&front) = q.front() {
@@ -211,6 +221,23 @@ impl RendezvousState {
             }
             !q.is_empty()
         });
+    }
+
+    fn record_used_punch_token(&mut self, token: String, expires_at: Instant) {
+        if self.used_punch_tokens.contains_key(&token) {
+            return;
+        }
+        while self.used_punch_tokens.len() >= MAX_PUNCH_TOKENS {
+            let Some((oldest_tok, oldest_exp)) = self.used_punch_order.pop_front() else {
+                self.used_punch_tokens.clear();
+                break;
+            };
+            if self.used_punch_tokens.get(&oldest_tok) == Some(&oldest_exp) {
+                self.used_punch_tokens.remove(&oldest_tok);
+            }
+        }
+        self.used_punch_tokens.insert(token.clone(), expires_at);
+        self.used_punch_order.push_back((token, expires_at));
     }
 }
 
@@ -505,8 +532,10 @@ async fn handle_rendezvous_punch(State(st): State<MirrorState>, body: Bytes) -> 
                         .entry(req.signal.signer_pubkey)
                         .or_default()
                         .push_back(now);
-                    g.used_punch_tokens
-                        .insert(req.pair_token.clone(), now + Duration::from_secs(60));
+                    g.record_used_punch_token(
+                        req.pair_token.clone(),
+                        now + Duration::from_secs(60),
+                    );
                     let exec_ms = st.cfg.punch_match_window.as_millis() as u64;
                     let for_first = RendezvousPunchResponse {
                         matched: true,
@@ -1032,5 +1061,36 @@ mod tests {
         assert_eq!(r2.media_bytes_relayed, 0);
 
         srv.abort();
+    }
+
+    #[test]
+    fn used_punch_tokens_enforces_max_bound_and_oldest_eviction() {
+        let mut st = RendezvousState::default();
+        let now = Instant::now();
+        let expired = now - Duration::from_secs(1);
+
+        // Expired token is pruned by gc before eviction logic triggers.
+        st.record_used_punch_token("expired_0".into(), expired);
+        st.gc(now);
+        assert!(!st.used_punch_tokens.contains_key("expired_0"));
+
+        let total = MAX_PUNCH_TOKENS + 5;
+        for i in 0..total {
+            st.record_used_punch_token(format!("tok_{i}"), now + Duration::from_secs(60));
+        }
+        assert_eq!(st.used_punch_tokens.len(), MAX_PUNCH_TOKENS);
+        assert_eq!(st.used_punch_order.len(), MAX_PUNCH_TOKENS);
+        for i in 0..5 {
+            assert!(
+                !st.used_punch_tokens.contains_key(&format!("tok_{i}")),
+                "expected oldest token tok_{i} to be evicted"
+            );
+        }
+        for i in 5..total {
+            assert!(
+                st.used_punch_tokens.contains_key(&format!("tok_{i}")),
+                "expected live token tok_{i} to remain retained"
+            );
+        }
     }
 }

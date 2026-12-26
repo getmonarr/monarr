@@ -2442,12 +2442,16 @@ impl SwarmTorznabTokenStore {
         }
     }
 
-    pub fn issue(&self, raw_info_sha256: &str) -> String {
+    pub fn issue(&self, raw_info_sha256: &str) -> Option<String> {
+        let sha = raw_info_sha256.trim().to_ascii_lowercase();
+        if sha.len() < 16 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         let tok = uuid::Uuid::new_v4().simple().to_string();
         let exp = chrono::Utc::now() + chrono::Duration::minutes(SWARM_TORZNAB_TOKEN_TTL_MINS);
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.insert(tok.clone(), (raw_info_sha256.to_ascii_lowercase(), exp));
-        tok
+        g.insert(tok.clone(), (sha, exp));
+        Some(tok)
     }
 
     pub fn resolve(&self, token: &str) -> Option<String> {
@@ -2507,7 +2511,9 @@ fn swarm_torznab_rss_xml(items: &[SwarmTorznabItem], tokens: &SwarmTorznabTokenS
         {
             continue;
         }
-        let tok = tokens.issue(&sha);
+        let Some(tok) = tokens.issue(&sha) else {
+            continue;
+        };
         let dl_path = format!("/torznab/swarm/download/{tok}");
         xml.push_str("<item><title>");
         xml.push_str(&swarm_xml_escape(&item.title));
@@ -2772,10 +2778,17 @@ pub(super) async fn swarm_torznab_download_handler(
                     "Swarm torrent payload is not valid bencode",
                 );
             }
+            let Some(prefix) = raw_sha.get(..16) else {
+                return nzbhydra_xml_error(
+                    StatusCode::BAD_GATEWAY,
+                    500,
+                    "Swarm torrent hash invalid",
+                );
+            };
             attachment_response(
                 bytes,
                 "application/x-bittorrent".to_string(),
-                format!("{}.torrent", &raw_sha[..16]),
+                format!("{prefix}.torrent"),
             )
         }
         Err(_) => nzbhydra_xml_error(StatusCode::NOT_FOUND, 203, "Swarm torrent unavailable"),
@@ -3960,5 +3973,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_unknown_tok.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn swarm_torznab_token_store_rejects_short_or_non_hex_sha() {
+        let store = SwarmTorznabTokenStore::new();
+        assert!(store.issue("").is_none());
+        assert!(store.issue("abc").is_none());
+        assert!(store.issue(&"a".repeat(15)).is_none());
+        assert!(store.issue("zzzzzzzzzzzzzzzz").is_none());
+        let valid = "A1b2C3d4E5f60718";
+        let tok = store.issue(valid).expect("16-char hex sha accepted");
+        assert_eq!(store.resolve(&tok).as_deref(), Some("a1b2c3d4e5f60718"));
     }
 }
