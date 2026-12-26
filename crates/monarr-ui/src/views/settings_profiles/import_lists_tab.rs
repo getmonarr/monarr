@@ -85,7 +85,7 @@ pub(super) fn extract_imdb_list_id(raw: &str) -> Option<String> {
                 end += 1;
             }
             if end - (i + 2) >= 4 {
-                return Some(format!("ls{}", &s[i + 2..end]));
+                return Some(crate::api::fmt_pre("ls", &s[i + 2..end]));
             }
         }
         i += 1;

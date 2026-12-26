@@ -2092,6 +2092,14 @@ fn is_safe_url_segment(s: &str) -> bool {
         && !t.contains(['/', '\\', '?', '#', '@', ' ', '\r', '\n', '\0'])
 }
 
+fn sanitize_preview_err(err: &dyn std::fmt::Display, temp_key: Option<&str>) -> String {
+    let mut s = monarr_kernel::redact_error(err);
+    if let Some(k) = temp_key.map(str::trim).filter(|k| !k.is_empty()) {
+        s = s.replace(k, "[REDACTED]");
+    }
+    s
+}
+
 fn secret_is_configured(secrets: &Value, keys: &[&str]) -> bool {
     secrets
         .get("secrets")
@@ -2396,7 +2404,10 @@ async fn api_import_lists_preview(
     };
 
     if let Err(e) = monarr_kernel::validate_http_url_with_policy(&url, IpScopePolicy::PublicOnly) {
-        return json_err_no_store(StatusCode::BAD_REQUEST, format!("Blocked unsafe URL: {e}"));
+        return json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            format!("Blocked unsafe URL: {}", sanitize_preview_err(&e, temp_key)),
+        );
     }
 
     let has_override = url_override.is_some();
@@ -2436,7 +2447,10 @@ async fn api_import_lists_preview(
         Err(e) => {
             return json_err_no_store(
                 StatusCode::BAD_GATEWAY,
-                format!("Could not reach {provider}: {e}"),
+                format!(
+                    "Could not reach {provider}: {}",
+                    sanitize_preview_err(&e, temp_key)
+                ),
             );
         }
     };
@@ -2451,7 +2465,10 @@ async fn api_import_lists_preview(
         Err(e) => {
             return json_err_no_store(
                 StatusCode::BAD_GATEWAY,
-                format!("Failed reading {provider} response: {e}"),
+                format!(
+                    "Failed reading {provider} response: {}",
+                    sanitize_preview_err(&e, temp_key)
+                ),
             );
         }
     };
@@ -10075,5 +10092,19 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].0, "imdb");
         assert_eq!(parsed[0].1, "tt1234567");
+
+        let fake_key = "tmdb_super_secret_98765";
+        let err_url = format!("error sending request for url (https://api.themoviedb.org/3/movie/popular?api_key={fake_key})");
+        let redacted = sanitize_preview_err(&err_url, Some(fake_key));
+        assert!(
+            !redacted.contains(fake_key),
+            "secret leaked in redacted error: {redacted}"
+        );
+        let err_echo = format!("upstream rejected token {fake_key}");
+        let redacted_echo = sanitize_preview_err(&err_echo, Some(fake_key));
+        assert!(
+            !redacted_echo.contains(fake_key),
+            "literal temp_key leaked in redacted error: {redacted_echo}"
+        );
     }
 }
