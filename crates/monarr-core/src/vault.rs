@@ -338,6 +338,27 @@ pub const KNOWN_SECRETS: &[KnownSecretSpec] = &[
         setup_hint: "Fine-grained read-only public_repo token if hitting anonymous GitHub API limits.",
         verifies_live: true,
     },
+    KnownSecretSpec {
+        key: "swarm.node_ed25519_pkcs8",
+        label: "Monarr Mycelium Node Ed25519 Key (PKCS#8)",
+        description: "Encrypted private Ed25519 identity key for Monarr Mycelium peer authentication and signing.",
+        setup_hint: "Generated locally by the swarm module and stored sealed in the vault; never exported to external trackers.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "swarm.capmail_token",
+        label: "Monarr Mycelium CAPMail Auth Token",
+        description: "Scoped CAPMail mailbox credential used for swarm onboarding, renewal, and voucher delivery.",
+        setup_hint: "Provisioned automatically or imported via stdin; kept strictly isolated from MCP and web tokens.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "swarm.voucher_blinding_seed",
+        label: "Monarr Mycelium Voucher Blinding Seed",
+        description: "Local CSPRNG seed used to derive unlinkable voucher client randomness.",
+        setup_hint: "Generated locally inside the vault; never transmitted or logged.",
+        verifies_live: false,
+    },
 ];
 
 pub fn lookup_known_secret(key: &str) -> Option<&'static KnownSecretSpec> {
@@ -1429,6 +1450,32 @@ mod tests {
                 fs::metadata(&bak_path).unwrap().permissions().mode() & 0o777,
                 0o600
             );
+        }
+    }
+
+    #[test]
+    fn swarm_known_secrets_registered_and_seal_with_dedicated_aad() {
+        let vault = SecretVault::try_ephemeral().unwrap();
+        for key in [
+            "swarm.node_ed25519_pkcs8",
+            "swarm.capmail_token",
+            "swarm.voucher_blinding_seed",
+        ] {
+            assert!(
+                lookup_known_secret(key).is_some(),
+                "expected '{key}' in KNOWN_SECRETS"
+            );
+            let (ct, nonce) = vault
+                .seal_with_aad(b"monarr-swarm-key-v1:", "sample-val")
+                .unwrap();
+            assert_eq!(
+                vault
+                    .open_with_aad(b"monarr-swarm-key-v1:", &ct, &nonce)
+                    .unwrap()
+                    .expose_secret(),
+                "sample-val"
+            );
+            assert!(vault.open(key, &ct, &nonce).is_err());
         }
     }
 }

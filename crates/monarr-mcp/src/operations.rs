@@ -164,6 +164,9 @@ pub(crate) fn validate_input(v: &Value) -> Result<()> {
         Value::String(s)
             if s.contains('\0')
                 || s.starts_with("cap1.")
+                || s.starts_with("scap1.")
+                || s.starts_with("svch1.")
+                || contains_swarm_token_prefix(s)
                 || (s.contains("://")
                     && monarr_core::secret::redact_url_secrets(s).trim_end_matches('/')
                         != s.trim_end_matches('/')) =>
@@ -173,6 +176,25 @@ pub(crate) fn validate_input(v: &Value) -> Result<()> {
         _ => {}
     }
     Ok(())
+}
+
+fn contains_swarm_token_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for prefix in [b"scap1.".as_slice(), b"svch1.".as_slice()] {
+        let mut i = 0;
+        while i + prefix.len() < bytes.len() {
+            let at_boundary =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if at_boundary && &bytes[i..i + prefix.len()] == prefix {
+                let next = bytes[i + prefix.len()];
+                if next.is_ascii_alphanumeric() || matches!(next, b'_' | b'-') {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+    }
+    false
 }
 
 // Some control-plane methods multiplex private web actions inside a JSON
@@ -629,5 +651,30 @@ impl McpServer {
             });
         self.audit_and_fence(tool, name, false, write, "native operator command", result)
             .await
+    }
+}
+
+#[cfg(test)]
+mod swarm_token_tests {
+    use super::*;
+
+    #[test]
+    fn validate_input_rejects_cap1_scap1_and_svch1_tokens() {
+        for bad in [
+            json!({ "note": "cap1.abcDEF_123" }),
+            json!({ "note": "scap1.abcDEF_123" }),
+            json!({ "note": "svch1.xyz789-000" }),
+            json!({ "nested": [{ "msg": "Bearer scap1.abcDEF_123" }] }),
+            json!({ "nested": [{ "msg": "code=svch1.xyz789-000" }] }),
+        ] {
+            assert!(
+                validate_input(&bad).is_err(),
+                "expected validate_input to reject {bad}"
+            );
+        }
+        assert!(validate_input(&json!({ "note": "normal operator text" })).is_ok());
+        assert!(
+            validate_input(&json!({ "note": "prefix rule mentions scap1. literally" })).is_ok()
+        );
     }
 }

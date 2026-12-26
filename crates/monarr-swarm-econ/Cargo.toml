@@ -1,0 +1,21 @@
+[package]
+name = "monarr-swarm-econ"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Deterministic double-entry mBP ledger, recursive tree risk math, requests/flagging rules, and Cohort launch economics for Monarr Mycelium"
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3.workspace = true
+chrono.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

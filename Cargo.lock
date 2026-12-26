@@ -2144,6 +2144,61 @@ dependencies = [
 ]
 
 [[package]]
+name = "monarr-swarm-crypto"
+version = "0.1.3"
+dependencies = [
+ "base64 0.23.1",
+ "blake3",
+ "chrono",
+ "hex",
+ "rand 0.10.5",
+ "ring",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "monarr-swarm-econ"
+version = "0.1.3"
+dependencies = [
+ "blake3",
+ "chrono",
+ "rand 0.10.5",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "monarr-swarm-root"
+version = "0.1.3"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "blake3",
+ "chrono",
+ "clap",
+ "hex",
+ "monarr-swarm-crypto",
+ "rand 0.10.5",
+ "ring",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "monarr-transition"
 version = "0.1.3"
 dependencies = [

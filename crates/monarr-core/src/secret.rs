@@ -388,7 +388,7 @@ fn redact_url_secrets_inner(raw_url: &str, depth: u8) -> String {
             out = format!("{}://[REDACTED]@{rest}", parsed.scheme());
         }
     }
-    out
+    redact_prefixed_capability_tokens(&out, "REDACTED")
 }
 
 const REDACTABLE_URL_SCHEMES: &[&str] = &[
@@ -705,8 +705,54 @@ fn redact_raw_secret_kv_pairs(text: &str) -> String {
     out
 }
 
+fn redact_prefixed_capability_tokens(text: &str, replacement: &str) -> String {
+    const PREFIXES: &[&str] = &["scap1.", "svch1.", "cap1."];
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut copy_from = 0usize;
+    while i < bytes.len() {
+        let at_boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if at_boundary {
+            let rem = &bytes[i..];
+            if let Some(prefix) = PREFIXES
+                .iter()
+                .find(|p| rem.len() > p.len() && rem[..p.len()].eq_ignore_ascii_case(p.as_bytes()))
+            {
+                let tok_start = i + prefix.len();
+                let mut tok_end = tok_start;
+                while tok_end < bytes.len()
+                    && (bytes[tok_end].is_ascii_alphanumeric()
+                        || matches!(bytes[tok_end], b'_' | b'-'))
+                {
+                    tok_end += 1;
+                }
+                if tok_end > tok_start {
+                    let body = &text[tok_start..tok_end];
+                    if body != "REDACTED" {
+                        out.push_str(&text[copy_from..tok_start]);
+                        out.push_str(replacement);
+                        copy_from = tok_end;
+                    }
+                    i = tok_end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    if copy_from == 0 {
+        return text.to_string();
+    }
+    out.push_str(&text[copy_from..]);
+    out
+}
+
 fn has_redactable_text_secret(lower: &str) -> bool {
     contains_redactable_url_scheme(lower)
+        || lower.contains("scap1.")
+        || lower.contains("svch1.")
+        || lower.contains("cap1.")
         || lower.contains("bot")
         || lower.contains("authorization:")
         || lower.contains("cookie:")
@@ -732,14 +778,16 @@ fn has_redactable_text_secret(lower: &str) -> bool {
 
 /// Redact embedded URLs (all supported schemes), HTTP auth headers (`Authorization`,
 /// `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `X-Plex-Token`,
-/// `X-Emby-Token`, `X-MediaBrowser-Token`), Telegram `bot<id>:<token>` tokens, and raw
-/// `key=value` secrets (`api_key=`, `password=`, `token=`, `secret=`, `passkey=`, etc.)
-/// inside arbitrary prose strings while preserving surrounding diagnostics.
+/// `X-Emby-Token`, `X-MediaBrowser-Token`), prefixed capability/lease/voucher tokens
+/// (`cap1.`, `scap1.`, `svch1.`), Telegram `bot<id>:<token>` tokens, and raw `key=value`
+/// secrets (`api_key=`, `password=`, `token=`, `secret=`, `passkey=`, etc.) inside
+/// arbitrary prose strings while preserving surrounding diagnostics.
 pub fn redact_text_secrets(text: &str) -> String {
     let urls = redact_embedded_urls(text);
     let headers = redact_http_auth_headers(&urls);
     let bots = redact_telegram_bot_tokens(&headers);
-    redact_raw_secret_kv_pairs(&bots)
+    let kvs = redact_raw_secret_kv_pairs(&bots);
+    redact_prefixed_capability_tokens(&kvs, "[REDACTED]")
 }
 
 fn is_dial_spec_object(map: &serde_json::Map<String, serde_json::Value>) -> bool {
@@ -1440,5 +1488,53 @@ mod tests {
         assert!(prose.contains("bot[REDACTED]"));
         assert_eq!(redact_text_secrets(&prose), prose);
         assert_eq!(redact_url_secrets("non-url prose"), "[REDACTED_URL]");
+    }
+
+    #[test]
+    fn redacts_scap1_svch1_and_cap1_tokens_across_all_surfaces() {
+        let lease = "scap1.eyJhbGciOiJlZDI1NTE5LXYxIn0_leaseSecret123";
+        let voucher = "svch1.eyJ2b3VjaGVyX2lkIjoiMTIzNCJ9_voucherSecret456";
+        let cap = "cap1.eyJjbGFpbXMiOnt9fQ_capSecret789";
+
+        let prose = redact_text_secrets(&format!("lease={lease} voucher={voucher} cap={cap}"));
+        for secret in ["leaseSecret123", "voucherSecret456", "capSecret789"] {
+            assert!(!prose.contains(secret), "leaked {secret} in {prose}");
+        }
+        assert!(prose.contains("scap1.[REDACTED]"));
+        assert!(prose.contains("svch1.[REDACTED]"));
+        assert!(prose.contains("cap1.[REDACTED]"));
+        assert_eq!(redact_text_secrets(&prose), prose);
+
+        let url = redact_url_secrets(&format!(
+            "https://swarm.example/renew?lease={lease}&voucher={voucher}&cap={cap}"
+        ));
+        for secret in ["leaseSecret123", "voucherSecret456", "capSecret789"] {
+            assert!(!url.contains(secret), "leaked {secret} in {url}");
+        }
+        assert_eq!(redact_url_secrets(&url), url);
+
+        let mut payload = serde_json::json!({
+            "nested": {
+                "lease_blob": lease,
+                "voucher_blob": voucher,
+                "cap_blob": cap,
+            },
+            "note": format!("submitted {voucher}")
+        });
+        redact_json_secrets(&mut payload);
+        let serialized = serde_json::to_string(&payload).unwrap();
+        for secret in ["leaseSecret123", "voucherSecret456", "capSecret789"] {
+            assert!(
+                !serialized.contains(secret),
+                "leaked {secret} in {serialized}"
+            );
+        }
+
+        let audit = redact_audit_detail(&format!(r#"redeem:{{"code":"{voucher}","l":"{lease}"}}"#));
+        assert!(!audit.contains("voucherSecret456"));
+        assert!(!audit.contains("leaseSecret123"));
+        assert!(audit.contains("svch1.[REDACTED]"));
+        assert!(audit.contains("scap1.[REDACTED]"));
+        assert_eq!(redact_audit_detail(&audit), audit);
     }
 }

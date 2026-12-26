@@ -500,11 +500,8 @@ impl CapMailBridgeClient {
                 .get(HEADER_MUDDLE_VERSION)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
-            let header_epoch = resp
-                .headers()
-                .get(HEADER_CAPMAIL_EPOCH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u32>().ok());
+            let header_epoch = parse_optional_strict_epoch_typed(resp.headers())
+                .map_err(|(_, msg)| CapMailClientError::Protocol(msg.to_string()))?;
             let bytes = read_bounded_response(&mut resp, MAX_DISCOVERY_BYTES)
                 .await
                 .map_err(|e| {
@@ -542,6 +539,14 @@ impl CapMailBridgeClient {
             } else {
                 header_ver.as_deref()
             };
+            if let Some(he) = header_epoch {
+                if doc.protocol_epoch > 0 && doc.protocol_epoch != he {
+                    return Err(CapMailClientError::Protocol(format!(
+                        "x-capmail-epoch header ({he}) disagrees with discovery protocol_epoch ({})",
+                        doc.protocol_epoch
+                    )));
+                }
+            }
             let advertised_epoch = if doc.protocol_epoch > 0 {
                 Some(doc.protocol_epoch)
             } else {
@@ -798,11 +803,8 @@ impl CapMailBridgeClient {
             .get(HEADER_MUDDLE_VERSION)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let resp_epoch_hdr = resp
-            .headers()
-            .get(HEADER_CAPMAIL_EPOCH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u32>().ok());
+        let resp_epoch_hdr = parse_optional_strict_epoch_typed(resp.headers())
+            .map_err(|(_, msg)| CapMailClientError::Protocol(msg.to_string()))?;
         let body = read_bounded_response(&mut resp, MAX_DELIVER_BYTES)
             .await
             .map_err(|e| {
@@ -945,6 +947,49 @@ impl CapMailBridgeClient {
     }
 }
 
+/// Strictly parse an optional `x-capmail-epoch` HTTP header.
+///
+/// Mirrors the MuddleMail CAPMail server strict canonical parser (`MUD-RATCHET-CAPMAIL-EPOCH-002` /
+/// `K7-CAP-001`): canonical non-empty ASCII digits only, no sign, no leading zeros, at most 10
+/// digits, non-zero `u32`, and no duplicate headers. Malformed values fail closed with
+/// `StatusCode::BAD_REQUEST` instead of degrading into "no epoch supplied".
+pub fn parse_optional_strict_epoch_typed(
+    headers: &reqwest::header::HeaderMap,
+) -> std::result::Result<Option<u32>, (reqwest::StatusCode, &'static str)> {
+    let mut iter = headers.get_all(HEADER_CAPMAIL_EPOCH).iter();
+    let Some(first) = iter.next() else {
+        return Ok(None);
+    };
+    if iter.next().is_some() {
+        return Err((
+            reqwest::StatusCode::BAD_REQUEST,
+            "Duplicate x-capmail-epoch header",
+        ));
+    }
+    let raw = first.to_str().map_err(|_| {
+        (
+            reqwest::StatusCode::BAD_REQUEST,
+            "Invalid x-capmail-epoch header encoding",
+        )
+    })?;
+    if raw.is_empty()
+        || raw.len() > 10
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return Err((
+            reqwest::StatusCode::BAD_REQUEST,
+            "Invalid x-capmail-epoch header value",
+        ));
+    }
+    let epoch = raw.parse::<u32>().ok().filter(|v: &u32| *v > 0).ok_or((
+        reqwest::StatusCode::BAD_REQUEST,
+        "Out-of-range x-capmail-epoch header value",
+    ))?;
+    Ok(Some(epoch))
+}
+
+/// Read bounded HTTP response helper.
 async fn read_bounded_response(
     resp: &mut reqwest::Response,
     max_bytes: usize,
@@ -1021,5 +1066,579 @@ fn endpoint_matches_peer_authority(endpoint: &Url, discovery_url: &Url, domain_l
             h == domain_lc || h.ends_with(&format!(".{domain_lc}"))
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod k7_ratchet_tests {
+    use super::*;
+    use crate::capability::{
+        mint_capability, verify_control_capability, CapabilityError, ControlCapabilityClaims,
+        RevocationChecker,
+    };
+    use crate::keys::{decode_ed25519_pubkey_b64, validate_ed25519_pubkey_bytes, DaemonEd25519Key};
+    use crate::wire::{
+        create_pairing_bundle, mint_mail_capability, pairing_pin_fingerprint, sign_receipt,
+        sign_vouch, verify_pairing_bundle, verify_vouch_for, A2aAgentCard, CapabilityClaims,
+    };
+
+    fn test_mail_cap(
+        key: &DaemonEd25519Key,
+        issuer: &str,
+        recipient: &str,
+        subject: &str,
+        ttl_hours: i64,
+    ) -> SignedCapabilityToken {
+        mint_mail_capability(
+            key,
+            CapabilityClaims {
+                token_id: format!("tok_{}", uuid::Uuid::new_v4().simple()),
+                issuer: issuer.into(),
+                recipient_mailbox: recipient.into(),
+                subject: subject.into(),
+                on_behalf_of: None,
+                allowed_cards: vec!["mls_ciphertext".into()],
+                max_amount_usd: None,
+                expires_at: chrono::Utc::now() + ChronoDuration::hours(ttl_hours),
+                renewable: false,
+                max_renew_until: None,
+                parent_mcp_token_id: None,
+            },
+        )
+        .unwrap()
+    }
+    use axum::{
+        extract::State,
+        http::{HeaderMap as AxumHeaderMap, HeaderValue, StatusCode},
+        response::IntoResponse,
+        routing::{get, post},
+        Json, Router,
+    };
+    use chrono::Duration as ChronoDuration;
+    use reqwest::header::{HeaderMap, HeaderValue as ReqHeaderValue};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    // K7-CAP-001 (MUD-RATCHET-CAPMAIL-EPOCH-002): strict canonical `x-capmail-epoch` parsing.
+    #[test]
+    fn k7_cap_001_strict_epoch_parser_rejects_noncanonical_and_duplicates() {
+        let empty = HeaderMap::new();
+        assert_eq!(parse_optional_strict_epoch_typed(&empty), Ok(None));
+
+        let mut ok = HeaderMap::new();
+        ok.insert(HEADER_CAPMAIL_EPOCH, ReqHeaderValue::from_static("1"));
+        assert_eq!(parse_optional_strict_epoch_typed(&ok), Ok(Some(1)));
+
+        let mut max_u32 = HeaderMap::new();
+        max_u32.insert(
+            HEADER_CAPMAIL_EPOCH,
+            ReqHeaderValue::from_static("4294967295"),
+        );
+        assert_eq!(
+            parse_optional_strict_epoch_typed(&max_u32),
+            Ok(Some(u32::MAX))
+        );
+
+        for bad in [
+            "",
+            "0",
+            "01",
+            "00",
+            "+1",
+            "-1",
+            " 1",
+            "1 ",
+            "1.0",
+            "1a",
+            "4294967296",
+            "12345678901",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(HEADER_CAPMAIL_EPOCH, ReqHeaderValue::from_str(bad).unwrap());
+            let err = parse_optional_strict_epoch_typed(&h).unwrap_err();
+            assert_eq!(err.0, reqwest::StatusCode::BAD_REQUEST, "input={bad:?}");
+        }
+
+        let mut dup = HeaderMap::new();
+        dup.append(HEADER_CAPMAIL_EPOCH, ReqHeaderValue::from_static("1"));
+        dup.append(HEADER_CAPMAIL_EPOCH, ReqHeaderValue::from_static("1"));
+        let err = parse_optional_strict_epoch_typed(&dup).unwrap_err();
+        assert_eq!(err.0, reqwest::StatusCode::BAD_REQUEST);
+        assert!(err.1.contains("Duplicate"));
+    }
+
+    #[derive(Clone)]
+    struct MockPeerState {
+        key: DaemonEd25519Key,
+        base_url: String,
+        epoch_header: String,
+        doc_epoch: u32,
+        deliver_status: StatusCode,
+        deliver_err_code: &'static str,
+    }
+
+    async fn mock_discovery(State(st): State<Arc<MockPeerState>>) -> impl IntoResponse {
+        let doc = DiscoveryDocument {
+            protocol: "capmail".into(),
+            version: "0.1".into(),
+            domain: "peer.example".into(),
+            deliver_endpoint: format!("{}/capmail/deliver", st.base_url),
+            keypackages_endpoint: String::new(),
+            identity_public_key: st.key.public_key_b64(),
+            muddle_version: DEFAULT_MUDDLE_VERSION.into(),
+            protocol_epoch: st.doc_epoch,
+            min_supported_muddle_version: MIN_SUPPORTED_MUDDLE_VERSION.into(),
+            renew_endpoint: String::new(),
+            key_rotation: None,
+            mls_ciphersuite: "MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519".into(),
+            zero_knowledge_mode: true,
+            cold_knock_pow_bits: 0,
+            a2a_agent_card: A2aAgentCard {
+                supported_cards: vec!["mls_ciphertext".into()],
+                async_store_and_forward: true,
+                capability_required: true,
+            },
+        };
+        let mut hdrs = AxumHeaderMap::new();
+        hdrs.insert(
+            HEADER_MUDDLE_VERSION,
+            HeaderValue::from_static(DEFAULT_MUDDLE_VERSION),
+        );
+        if let Ok(v) = HeaderValue::from_str(&st.epoch_header) {
+            hdrs.insert(HEADER_CAPMAIL_EPOCH, v);
+        }
+        (StatusCode::OK, hdrs, Json(doc))
+    }
+
+    async fn mock_deliver(
+        State(st): State<Arc<MockPeerState>>,
+        Json(req): Json<DeliveryRequest>,
+    ) -> impl IntoResponse {
+        // K7-CAP-005 contract note: auth/capability checks happen BEFORE any MLS TLS payload
+        // deserialization so unauthenticated callers cannot trigger parser work or distinguish
+        // 400 parse errors from 403 auth rejections.
+        if st.deliver_status != StatusCode::OK {
+            // MUD-003 anti-oracle: generic error response without leaking mailbox existence or
+            // internal stack/key material.
+            let body = serde_json::json!({
+                "error": st.deliver_err_code,
+                "message": "request denied"
+            });
+            let mut hdrs = AxumHeaderMap::new();
+            hdrs.insert(
+                HEADER_MUDDLE_VERSION,
+                HeaderValue::from_static(DEFAULT_MUDDLE_VERSION),
+            );
+            if let Ok(v) = HeaderValue::from_str(&st.epoch_header) {
+                hdrs.insert(HEADER_CAPMAIL_EPOCH, v);
+            }
+            return (st.deliver_status, hdrs, Json(body)).into_response();
+        }
+        let payload = B64URL
+            .decode(req.payload_b64.as_bytes())
+            .unwrap_or_default();
+        let hash = payload_blake3_hex(&payload);
+        let receipt = sign_receipt(
+            &st.key,
+            "peer.example",
+            &req.recipient,
+            "delivered",
+            &hash,
+            DEFAULT_MUDDLE_VERSION,
+        );
+        let mut hdrs = AxumHeaderMap::new();
+        hdrs.insert(
+            HEADER_MUDDLE_VERSION,
+            HeaderValue::from_static(DEFAULT_MUDDLE_VERSION),
+        );
+        if let Ok(v) = HeaderValue::from_str(&st.epoch_header) {
+            hdrs.insert(HEADER_CAPMAIL_EPOCH, v);
+        }
+        (StatusCode::OK, hdrs, Json(receipt)).into_response()
+    }
+
+    async fn spawn_mock_peer(
+        key: DaemonEd25519Key,
+        epoch_header: &str,
+        doc_epoch: u32,
+        deliver_status: StatusCode,
+        deliver_err_code: &'static str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let st = Arc::new(MockPeerState {
+            key,
+            base_url: base_url.clone(),
+            epoch_header: epoch_header.to_string(),
+            doc_epoch,
+            deliver_status,
+            deliver_err_code,
+        });
+        let app = Router::new()
+            .route("/.well-known/capmail.json", get(mock_discovery))
+            .route("/capmail/deliver", post(mock_deliver))
+            .with_state(st);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (base_url, handle)
+    }
+
+    // K7-CAP-001 live client test: malformed `x-capmail-epoch: 01` or `+1` fails closed on both
+    // `probe_peer` and `deliver_card_with_rollover`.
+    #[tokio::test]
+    async fn k7_cap_001_live_probe_and_deliver_reject_malformed_epoch_headers() {
+        let peer_key = DaemonEd25519Key::generate().unwrap();
+        let sender_key = DaemonEd25519Key::generate().unwrap();
+        let client = CapMailBridgeClient::new(CapMailBridgeConfig {
+            allow_private_endpoints: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        for bad_hdr in ["01", "+1", "1.0", "4294967296"] {
+            let (base_url, handle) =
+                spawn_mock_peer(peer_key.clone(), bad_hdr, 1, StatusCode::OK, "").await;
+            let err = client
+                .probe_peer("peer.example", Some(&base_url), None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CapMailClientError::Protocol(_)),
+                "bad_hdr={bad_hdr} got {err:?}"
+            );
+
+            let cap = test_mail_cap(
+                &sender_key,
+                "alice@sender.example",
+                "bob@peer.example",
+                "alice@sender.example",
+                24,
+            );
+            let pinned = PinnedCapMailPeer {
+                domain: "peer.example".into(),
+                base_url: base_url.clone(),
+                deliver_endpoint: format!("{base_url}/capmail/deliver"),
+                identity_pubkey_b64: peer_key.public_key_b64(),
+                cold_knock_pow_bits: 0,
+                blocked: false,
+            };
+            let card = SemanticCard::MlsCiphertext {
+                group_id: "Z3JvdXA".into(),
+                epoch: 1,
+                ciphertext_b64: "Y2lwaGVydGV4dA".into(),
+            };
+            let derr = client
+                .deliver_card_with_rollover(
+                    &pinned,
+                    "alice@sender.example",
+                    "bob@peer.example",
+                    &card,
+                    Some(cap),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(derr, CapMailClientError::Protocol(_)),
+                "deliver bad_hdr={bad_hdr} got {derr:?}"
+            );
+            handle.abort();
+        }
+
+        // Header/document epoch disagreement also fails closed.
+        let (base_url, handle) =
+            spawn_mock_peer(peer_key.clone(), "2", 1, StatusCode::OK, "").await;
+        let err = client
+            .probe_peer("peer.example", Some(&base_url), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CapMailClientError::Protocol(_)));
+        handle.abort();
+    }
+
+    // K7-CAP-005 & MUD-003 note: verifies pre-auth capability denial wins over malformed MLS
+    // payload bytes without leaking oracle details.
+    #[tokio::test]
+    async fn k7_cap_005_and_mud_003_auth_error_precedes_mls_payload_and_is_generic() {
+        let peer_key = DaemonEd25519Key::generate().unwrap();
+        let rogue_key = DaemonEd25519Key::generate().unwrap();
+        let (base_url, handle) = spawn_mock_peer(
+            peer_key.clone(),
+            "1",
+            1,
+            StatusCode::FORBIDDEN,
+            "capability_scope_denied",
+        )
+        .await;
+        let client = CapMailBridgeClient::new(CapMailBridgeConfig {
+            allow_private_endpoints: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let pinned = PinnedCapMailPeer {
+            domain: "peer.example".into(),
+            base_url: base_url.clone(),
+            deliver_endpoint: format!("{base_url}/capmail/deliver"),
+            identity_pubkey_b64: peer_key.public_key_b64(),
+            cold_knock_pow_bits: 0,
+            blocked: false,
+        };
+        let forged_cap = test_mail_cap(
+            &rogue_key,
+            "alice@evil.example",
+            "unknown-target@peer.example",
+            "alice@evil.example",
+            24,
+        );
+        let bad_mls = SemanticCard::MlsCiphertext {
+            group_id: "!!bad!!".into(),
+            epoch: 1,
+            ciphertext_b64: "!!not-base64url-tls!!".into(),
+        };
+        let err = client
+            .deliver_card(
+                &pinned,
+                "alice@evil.example",
+                "unknown-target@peer.example",
+                &bad_mls,
+                Some(forged_cap),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("403"), "expected 403 rejection, got: {msg}");
+        assert!(!msg.contains("not found") && !msg.contains("unknown-target"));
+        handle.abort();
+    }
+
+    // K7-CAP-004: VouchAttestation signature, expiry, and `(sender, recipient)` binding.
+    #[test]
+    fn k7_cap_004_vouch_attestation_and_pairing_bundle_pin_v1() {
+        let voucher_key = DaemonEd25519Key::generate().unwrap();
+        let rogue_key = DaemonEd25519Key::generate().unwrap();
+
+        let vouch = sign_vouch(
+            &voucher_key,
+            "vip@home.example",
+            "alice@sender.example",
+            "bob@peer.example",
+            "trusted peer",
+            24,
+        )
+        .unwrap();
+        assert!(verify_vouch_for(
+            &voucher_key.public_key_bytes(),
+            &vouch,
+            "alice@sender.example",
+            "bob@peer.example",
+        )
+        .is_ok());
+        assert!(verify_vouch_for(
+            &rogue_key.public_key_bytes(),
+            &vouch,
+            "alice@sender.example",
+            "bob@peer.example",
+        )
+        .is_err());
+        assert!(verify_vouch_for(
+            &voucher_key.public_key_bytes(),
+            &vouch,
+            "mallory@sender.example",
+            "bob@peer.example",
+        )
+        .is_err());
+        let mut tampered = vouch.clone();
+        tampered.note.push('!');
+        assert!(verify_vouch_for(
+            &voucher_key.public_key_bytes(),
+            &tampered,
+            "alice@sender.example",
+            "bob@peer.example",
+        )
+        .is_err());
+        let mut expired = vouch;
+        expired.expires_at = (chrono::Utc::now() - ChronoDuration::minutes(1)).to_rfc3339();
+        assert!(verify_vouch_for(
+            &voucher_key.public_key_bytes(),
+            &expired,
+            "alice@sender.example",
+            "bob@peer.example",
+        )
+        .is_err());
+
+        // PairingBundle ("capmail.pairing.pin.v1")
+        let vip = test_mail_cap(
+            &voucher_key,
+            "bob@peer.example",
+            "bob@peer.example",
+            "alice@sender.example",
+            48,
+        );
+        let bundle = create_pairing_bundle(
+            &voucher_key,
+            "peer.example",
+            "https://peer.example",
+            "bob@peer.example",
+            vip,
+            24,
+            Some("build-test-1".into()),
+        )
+        .unwrap();
+        let pk = verify_pairing_bundle(&bundle).unwrap();
+        assert_eq!(pk, voucher_key.public_key_bytes());
+        assert_eq!(pairing_pin_fingerprint(&bundle).unwrap().len(), 64);
+
+        let mut bad_bundle = bundle.clone();
+        bad_bundle.mailbox = "eve@peer.example".into();
+        assert!(verify_pairing_bundle(&bad_bundle).is_err());
+
+        let mut bad_key = bundle;
+        bad_key.identity_public_key = B64URL.encode([0u8; 32]);
+        assert!(verify_pairing_bundle(&bad_key).is_err());
+    }
+
+    // Strict canonical Ed25519 key rejection.
+    #[test]
+    fn canonical_ed25519_key_validation_rejects_degenerate_and_noncanonical_points() {
+        let valid = DaemonEd25519Key::generate().unwrap();
+        assert!(validate_ed25519_pubkey_bytes(&valid.public_key_bytes()).is_ok());
+
+        let mut zero_sign = [0u8; 32];
+        zero_sign[31] = 0x80;
+        let mut id = [0u8; 32];
+        id[0] = 1;
+        let mut id_sign = id;
+        id_sign[31] = 0x80;
+        let mut p_minus_1 = [0xffu8; 32];
+        p_minus_1[0] = 0xec;
+        p_minus_1[31] = 0x7f;
+        let mut eq_p = [0xffu8; 32];
+        eq_p[0] = 0xed;
+        eq_p[31] = 0x7f;
+
+        for bad in [[0u8; 32], zero_sign, id, id_sign, p_minus_1, eq_p] {
+            assert!(
+                validate_ed25519_pubkey_bytes(&bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+            assert!(decode_ed25519_pubkey_b64(&B64URL.encode(bad)).is_err());
+        }
+        assert!(decode_ed25519_pubkey_b64(&B64URL.encode([2u8; 31])).is_err());
+        assert!(decode_ed25519_pubkey_b64(&B64URL.encode([2u8; 33])).is_err());
+    }
+
+    // SSRF guard: metadata, Teredo, and NAT64 local/metadata blocked in ALL modes.
+    #[tokio::test]
+    async fn ssrf_blocks_metadata_teredo_and_nat64_even_when_private_allowed() {
+        let prod = CapMailBridgeClient::production(20).unwrap();
+        let priv_ok = CapMailBridgeClient::new(CapMailBridgeConfig {
+            allow_private_endpoints: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        for blocked in [
+            "https://169.254.169.254/latest/meta-data/",
+            "https://169.254.170.2/v2/credentials",
+            "https://[fe80::1]/capmail",
+            "https://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/capmail",
+            "https://[64:ff9b:1::1]/capmail",
+            "https://[64:ff9b::169.254.169.254]/capmail",
+            "https://metadata.google.internal/computeMetadata/v1/",
+        ] {
+            assert!(
+                matches!(
+                    prod.validate_endpoint_url(blocked).await,
+                    Err(CapMailClientError::SsrfBlocked(_))
+                ),
+                "prod should block {blocked}"
+            );
+            assert!(
+                matches!(
+                    priv_ok.validate_endpoint_url(blocked).await,
+                    Err(CapMailClientError::SsrfBlocked(_))
+                ),
+                "allow_private should still block {blocked}"
+            );
+        }
+
+        for prod_blocked in [
+            "https://127.0.0.1/capmail",
+            "https://10.0.0.1/capmail",
+            "https://192.168.1.1/capmail",
+            "https://[64:ff9b::10.0.0.1]/capmail",
+        ] {
+            assert!(
+                matches!(
+                    prod.validate_endpoint_url(prod_blocked).await,
+                    Err(CapMailClientError::SsrfBlocked(_))
+                ),
+                "prod should block private {prod_blocked}"
+            );
+        }
+    }
+
+    // DB-error fail-closed revocation check.
+    #[test]
+    fn revocation_checker_db_error_fails_closed_for_token_and_parent() {
+        struct ErrorRevocation;
+        impl RevocationChecker for ErrorRevocation {
+            fn is_token_revoked(&self, _token_id: &str) -> std::result::Result<bool, String> {
+                Err("sqlite busy: database locked".into())
+            }
+        }
+        struct ParentErrorRevocation {
+            child_id: String,
+        }
+        impl RevocationChecker for ParentErrorRevocation {
+            fn is_token_revoked(&self, token_id: &str) -> std::result::Result<bool, String> {
+                if token_id == self.child_id {
+                    Ok(false)
+                } else {
+                    Err("sqlite io error".into())
+                }
+            }
+        }
+
+        let issuer = DaemonEd25519Key::generate().unwrap();
+        let now = chrono::Utc::now();
+        let tok = mint_capability(
+            &issuer,
+            ControlCapabilityClaims {
+                token_id: "tok-child".into(),
+                parent_token_id: Some("tok-parent".into()),
+                issuer_domain: "monarr.local".into(),
+                subject: "agent@example.org".into(),
+                preset: None,
+                allowed_tools: vec!["monarr_status".into()],
+                allowed_http_scopes: vec!["read".into()],
+                allowed_download_roots: vec![PathBuf::from("/downloads")],
+                allow_destructive: false,
+                require_remote_hitl: false,
+                issued_at: now - ChronoDuration::minutes(1),
+                expires_at: now + ChronoDuration::hours(1),
+            },
+        )
+        .unwrap();
+
+        let err = verify_control_capability(&issuer.public_key_bytes(), &tok, &ErrorRevocation)
+            .unwrap_err();
+        assert!(matches!(err, CapabilityError::Revoked(_)));
+
+        let perr = verify_control_capability(
+            &issuer.public_key_bytes(),
+            &tok,
+            &ParentErrorRevocation {
+                child_id: "tok-child".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(perr, CapabilityError::ParentRevoked(_)));
     }
 }

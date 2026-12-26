@@ -14472,6 +14472,30 @@ async fn w3c_mcp_body_limit_24mib_and_cap1_capability_token_auth() {
         .await
         .unwrap();
     assert_eq!(cap_no_static_denied.status(), StatusCode::FORBIDDEN);
+
+    // 4. Cross-plane rejection: `scap1.*` and `svch1.*` always return 401 on `/mcp`,
+    // even when static tokens or admin credentials exist.
+    for (hdr_name, hdr_val) in [
+        (header::AUTHORIZATION, "Bearer scap1.abc123"),
+        (header::AUTHORIZATION, "Bearer svch1.xyz789"),
+        (header::HeaderName::from_static("x-api-key"), "scap1.abc123"),
+        (header::HeaderName::from_static("x-api-key"), "svch1.xyz789"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(hdr_name, hdr_val)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":6,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
 }
 
 #[tokio::test]

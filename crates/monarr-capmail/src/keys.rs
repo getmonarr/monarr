@@ -15,6 +15,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zeroize::Zeroizing;
 
 const MAX_KEY_FILE_BYTES: usize = 4096;
+/// Canonical Ed25519 field prime `p = 2^255 - 19` in little-endian bytes.
+const ED25519_P_LE: [u8; 32] = [
+    0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+];
+/// `p - 1 = 2^255 - 20` (order-2 point `y = -1`) in little-endian bytes.
+const ED25519_P_MINUS_1_LE: [u8; 32] = [
+    0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+];
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// In-memory and persistent Ed25519 signing identity backed by `ring::signature::Ed25519KeyPair`
@@ -335,6 +345,36 @@ fn sync_parent_dir(parent: &Path) -> Result<()> {
     }
 }
 
+/// Reject non-canonical (`y >= p`) and small-order/degenerate Ed25519 compressed public keys
+/// (`[0; 32]`, `[0, ..., 0x80]`, `[1, 0, ...]`, `[1, 0, ..., 0x80]`, `y = p - 1`).
+pub fn validate_ed25519_pubkey_bytes(key: &[u8; 32]) -> Result<()> {
+    let mut y = *key;
+    y[31] &= 0x7f;
+    // Compare little-endian 255-bit integer `y` against `p = 2^255 - 19`.
+    let y_ge_p = (0..32)
+        .rev()
+        .find_map(|i| match y[i].cmp(&ED25519_P_LE[i]) {
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(true),
+            std::cmp::Ordering::Less => Some(false),
+        })
+        .unwrap_or(true);
+    if y_ge_p {
+        return Err(anyhow!(
+            "non-canonical Ed25519 verifying key (y >= p) rejected"
+        ));
+    }
+    let is_y_zero = y.iter().all(|&b| b == 0);
+    let is_y_one = y[0] == 1 && y[1..].iter().all(|&b| b == 0);
+    let is_y_neg_one = y == ED25519_P_MINUS_1_LE;
+    if is_y_zero || is_y_one || is_y_neg_one {
+        return Err(anyhow!(
+            "degenerate or small-order Ed25519 verifying key rejected"
+        ));
+    }
+    Ok(())
+}
+
 /// Decode a base64url (or standard base64) 32-byte Ed25519 verifying key.
 pub fn decode_ed25519_pubkey_b64(b64: &str) -> Result<[u8; 32]> {
     let trimmed = b64.trim();
@@ -348,18 +388,13 @@ pub fn decode_ed25519_pubkey_b64(b64: &str) -> Result<[u8; 32]> {
     let key: [u8; 32] = bytes
         .try_into()
         .map_err(|_| anyhow!("Ed25519 verifying key must be 32 bytes"))?;
-    // Reject the canonical neutral / identity point `[1, 0, ...]` and all-zero degenerate placeholder.
-    if key == [0u8; 32] || (key[0] == 1 && key[1..].iter().all(|&b| b == 0)) {
-        return Err(anyhow!("degenerate Ed25519 verifying key rejected"));
-    }
+    validate_ed25519_pubkey_bytes(&key)?;
     Ok(key)
 }
 
 /// Verify an unpadded base64url Ed25519 signature over `message` using a raw 32-byte public key.
 pub fn verify_ed25519_bytes(pubkey: &[u8; 32], message: &[u8], signature_b64: &str) -> Result<()> {
-    if *pubkey == [0u8; 32] || (pubkey[0] == 1 && pubkey[1..].iter().all(|&b| b == 0)) {
-        return Err(anyhow!("degenerate Ed25519 verifying key rejected"));
-    }
+    validate_ed25519_pubkey_bytes(pubkey)?;
     let sig_bytes = B64URL
         .decode(signature_b64.trim().as_bytes())
         .map_err(|e| anyhow!("invalid base64url Ed25519 signature: {e}"))?;

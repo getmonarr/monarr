@@ -1842,6 +1842,11 @@ impl McpHttpBridge for McpServer {
         Option<monarr_kernel::McpHttpAuthContext>,
         monarr_kernel::McpHttpAuthError,
     > {
+        if token.starts_with("scap1.") || token.starts_with("svch1.") {
+            return Err(monarr_kernel::McpHttpAuthError::Unauthorized(
+                "unauthorized".into(),
+            ));
+        }
         let cfg = self.effective_cfg().await;
         if let Some(expected) = cfg.auth_token.as_ref().filter(|s| !s.is_empty()) {
             if !token.starts_with("cap1.")
@@ -10599,6 +10604,20 @@ mod tests {
                 res_k["result"]["isError"], true,
                 "REL-C2: forbidden qBit preference key '{forbidden_key}' must be rejected even for operator"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn authorize_http_token_rejects_scap1_and_svch1_even_if_matching_static() {
+        let mut cfg = MonarrConfig::default();
+        cfg.mcp.auth_token = Some(monarr_core::SecretString::new("scap1.configured-mistake"));
+        let mcp = McpServer::new(Arc::new(DummyControl::new(cfg)));
+        for tok in ["scap1.configured-mistake", "scap1.other", "svch1.abc123"] {
+            let err = mcp.authorize_http_token(tok).await.unwrap_err();
+            assert!(matches!(
+                err,
+                monarr_kernel::McpHttpAuthError::Unauthorized(_)
+            ));
         }
     }
 }

@@ -1017,3 +1017,240 @@ fn write_canonical_value(buf: &mut Vec<u8>, value: &serde_json::Value) {
 pub fn is_supported_epoch(epoch: u32) -> bool {
     epoch == CAPMAIL_PROTOCOL_EPOCH
 }
+
+/// Cryptographically signed vouch attestation for Front Porch introductions (`capmail.vouch.v1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VouchAttestation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq: Option<serde_json::Value>,
+    pub voucher_email: String,
+    pub sender: String,
+    pub recipient: String,
+    pub note: String,
+    pub expires_at: String,
+    pub signature_b64: String,
+}
+
+fn vouch_signing_bytes(
+    voucher_email: &str,
+    sender: &str,
+    recipient: &str,
+    note: &str,
+    expires_at: &str,
+) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&(
+        "capmail.vouch.v1",
+        voucher_email.to_ascii_lowercase(),
+        sender.to_ascii_lowercase(),
+        recipient.to_ascii_lowercase(),
+        note,
+        expires_at,
+    ))?)
+}
+
+/// Sign a [`VouchAttestation`] binding `(voucher_email, sender, recipient, note, expires_at)`.
+pub fn sign_vouch(
+    signing_key: &DaemonEd25519Key,
+    voucher_email: &str,
+    sender: &str,
+    recipient: &str,
+    note: &str,
+    ttl_hours: i64,
+) -> Result<VouchAttestation> {
+    if voucher_email.trim().is_empty() || sender.trim().is_empty() || recipient.trim().is_empty() {
+        return Err(anyhow!("vouch attestation requires non-empty identities"));
+    }
+    let voucher_lc = voucher_email.trim().to_ascii_lowercase();
+    let sender_lc = sender.trim().to_ascii_lowercase();
+    let recipient_lc = recipient.trim().to_ascii_lowercase();
+    let expires_at = (Utc::now() + Duration::hours(ttl_hours.clamp(1, 24 * 30))).to_rfc3339();
+    let payload = vouch_signing_bytes(&voucher_lc, &sender_lc, &recipient_lc, note, &expires_at)?;
+    Ok(VouchAttestation {
+        pq: None,
+        voucher_email: voucher_lc,
+        sender: sender_lc,
+        recipient: recipient_lc,
+        note: note.to_string(),
+        expires_at,
+        signature_b64: signing_key.sign_b64(&payload),
+    })
+}
+
+/// Verify a [`VouchAttestation`] expiry and strict Ed25519 signature.
+pub fn verify_vouch(verifying_pubkey: &[u8; 32], vouch: &VouchAttestation) -> Result<()> {
+    let exp = DateTime::parse_from_rfc3339(&vouch.expires_at)
+        .map_err(|_| anyhow!("invalid vouch expiry"))?
+        .with_timezone(&Utc);
+    if exp <= Utc::now() {
+        return Err(anyhow!("vouch attestation expired"));
+    }
+    if vouch.voucher_email.trim().is_empty()
+        || vouch.sender.trim().is_empty()
+        || vouch.recipient.trim().is_empty()
+    {
+        return Err(anyhow!("vouch attestation missing required identity field"));
+    }
+    let payload = vouch_signing_bytes(
+        &vouch.voucher_email,
+        &vouch.sender,
+        &vouch.recipient,
+        &vouch.note,
+        &vouch.expires_at,
+    )?;
+    verify_ed25519_bytes(verifying_pubkey, &payload, &vouch.signature_b64)
+        .map_err(|_| anyhow!("vouch signature verification failed"))
+}
+
+/// Verify a [`VouchAttestation`] and enforce `(sender, recipient)` binding (`K7-CAP-004`).
+pub fn verify_vouch_for(
+    verifying_pubkey: &[u8; 32],
+    vouch: &VouchAttestation,
+    expected_sender: &str,
+    expected_recipient: &str,
+) -> Result<()> {
+    if !vouch.sender.eq_ignore_ascii_case(expected_sender.trim())
+        || !vouch
+            .recipient
+            .eq_ignore_ascii_case(expected_recipient.trim())
+    {
+        return Err(anyhow!(
+            "vouch attestation is not bound to this sender/recipient pair"
+        ));
+    }
+    verify_vouch(verifying_pubkey, vouch)
+}
+
+/// Signed pairing pin bundle (`capmail.pairing.pin.v1`) pinning a CAPMail peer identity key
+/// and scoped VIP capability token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairingBundle {
+    pub version: String,
+    #[serde(default)]
+    pub muddle_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    pub domain: String,
+    pub base_url: String,
+    pub mailbox: String,
+    pub identity_public_key: String,
+    pub vip_capability: SignedCapabilityToken,
+    pub expires_at: String,
+    pub signature_b64: String,
+}
+
+struct PairingPinSigningFields<'a> {
+    muddle_version: &'a str,
+    build_id: &'a Option<String>,
+    domain: &'a str,
+    base_url: &'a str,
+    mailbox: &'a str,
+    identity_public_key: &'a str,
+    vip_capability: &'a SignedCapabilityToken,
+    expires_at: &'a str,
+}
+
+fn pairing_pin_signing_bytes(fields: PairingPinSigningFields<'_>) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&(
+        "capmail.pairing.pin.v1",
+        fields.muddle_version,
+        fields.build_id,
+        fields.domain.to_ascii_lowercase(),
+        fields.base_url.trim_end_matches('/'),
+        fields.mailbox.to_ascii_lowercase(),
+        fields.identity_public_key,
+        fields.vip_capability,
+        fields.expires_at,
+    ))?)
+}
+
+/// Sign a [`PairingBundle`] under the `"capmail.pairing.pin.v1"` domain tag.
+#[allow(clippy::too_many_arguments)]
+pub fn create_pairing_bundle(
+    signing_key: &DaemonEd25519Key,
+    domain: &str,
+    base_url: &str,
+    mailbox: &str,
+    vip_capability: SignedCapabilityToken,
+    ttl_hours: i64,
+    build_id: Option<String>,
+) -> Result<PairingBundle> {
+    if domain.trim().is_empty() || base_url.trim().is_empty() || mailbox.trim().is_empty() {
+        return Err(anyhow!(
+            "pairing bundle requires domain, base_url, and mailbox"
+        ));
+    }
+    let identity_public_key = signing_key.public_key_b64();
+    let domain_lc = domain.trim().to_ascii_lowercase();
+    let base_url_clean = base_url.trim().trim_end_matches('/').to_string();
+    let mailbox_lc = mailbox.trim().to_ascii_lowercase();
+    let muddle_version = DEFAULT_MUDDLE_VERSION.to_string();
+    let expires_at = (Utc::now() + Duration::hours(ttl_hours.clamp(1, 168))).to_rfc3339();
+    let msg = pairing_pin_signing_bytes(PairingPinSigningFields {
+        muddle_version: &muddle_version,
+        build_id: &build_id,
+        domain: &domain_lc,
+        base_url: &base_url_clean,
+        mailbox: &mailbox_lc,
+        identity_public_key: &identity_public_key,
+        vip_capability: &vip_capability,
+        expires_at: &expires_at,
+    })?;
+    Ok(PairingBundle {
+        version: "pin-v1".into(),
+        muddle_version,
+        build_id,
+        domain: domain_lc,
+        base_url: base_url_clean,
+        mailbox: mailbox_lc,
+        identity_public_key,
+        vip_capability,
+        expires_at,
+        signature_b64: signing_key.sign_b64(&msg),
+    })
+}
+
+/// Verify a [`PairingBundle`]'s expiry, canonical Ed25519 public key, and signature, returning
+/// the verified 32-byte verifying key.
+pub fn verify_pairing_bundle(bundle: &PairingBundle) -> Result<[u8; 32]> {
+    if bundle.version != "pin-v1" {
+        return Err(anyhow!(
+            "unsupported pairing bundle version '{}'",
+            bundle.version
+        ));
+    }
+    let exp = DateTime::parse_from_rfc3339(&bundle.expires_at)
+        .map_err(|_| anyhow!("invalid pairing bundle expiry"))?
+        .with_timezone(&Utc);
+    if exp <= Utc::now() {
+        return Err(anyhow!("pairing bundle expired"));
+    }
+    let pk = decode_ed25519_pubkey_b64(&bundle.identity_public_key)?;
+    let msg = pairing_pin_signing_bytes(PairingPinSigningFields {
+        muddle_version: &bundle.muddle_version,
+        build_id: &bundle.build_id,
+        domain: &bundle.domain,
+        base_url: &bundle.base_url,
+        mailbox: &bundle.mailbox,
+        identity_public_key: &bundle.identity_public_key,
+        vip_capability: &bundle.vip_capability,
+        expires_at: &bundle.expires_at,
+    })?;
+    verify_ed25519_bytes(&pk, &msg, &bundle.signature_b64)
+        .map_err(|_| anyhow!("pairing bundle signature verification failed"))?;
+    Ok(pk)
+}
+
+/// Compute a deterministic BLAKE3 hex pin fingerprint for a verified [`PairingBundle`].
+pub fn pairing_pin_fingerprint(bundle: &PairingBundle) -> Result<String> {
+    let pk = verify_pairing_bundle(bundle)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"capmail.pairing.pin.v1\0");
+    hasher.update(bundle.domain.to_ascii_lowercase().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(bundle.mailbox.to_ascii_lowercase().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(&pk);
+    Ok(hasher.finalize().to_hex().to_string())
+}
