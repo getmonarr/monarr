@@ -2414,9 +2414,20 @@ impl Default for GuardianConfig {
 }
 
 impl GuardianConfig {
+    /// Background/automated general cleanup lock.
+    /// Opting into verified withdrawals never grants general cleanup permission.
+    pub fn background_cleanup_locked(&self) -> bool {
+        self.lock_dry_run || self.auto_replace_unregistered
+    }
+
+    /// Explicit 2-phase manual reviewed action lock (decoupled from `auto_replace_unregistered`).
+    pub fn manual_reviewed_cleanup_locked(&self) -> bool {
+        self.lock_dry_run
+    }
+
     /// Opting into verified withdrawals never grants general cleanup permission.
     pub fn general_cleanup_locked(&self) -> bool {
-        self.lock_dry_run || self.auto_replace_unregistered
+        self.background_cleanup_locked()
     }
 
     /// Returns true only when scheduled background auto-pruning is explicitly opted in and unlocked.

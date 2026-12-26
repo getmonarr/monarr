@@ -6151,7 +6151,30 @@ impl ControlPlane for MonarrRuntime {
         limit: usize,
         offset: usize,
     ) -> Result<Value> {
-        self.cp_guardian_list_orphans(state, limit, offset).await
+        let mut val = self.cp_guardian_list_orphans(state, limit, offset).await?;
+        let cfg = self.guardian.config();
+        let mp = self.guardian.mutation_policy();
+        let lock_reason = monarr_guardian::OrphanManager::manual_reviewed_lock_reason(&cfg, &mp);
+        let ignored_paths = self
+            .guardian
+            .list_ignored_orphan_paths()
+            .await
+            .unwrap_or_default();
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ignored_paths".into(), json!(ignored_paths));
+            obj.insert(
+                "manual_lock_reason".into(),
+                match lock_reason {
+                    Some(reason) => json!(reason),
+                    None => Value::Null,
+                },
+            );
+            obj.insert(
+                "auto_replace_unregistered".into(),
+                json!(cfg.auto_replace_unregistered),
+            );
+        }
+        Ok(val)
     }
 
     #[cfg(feature = "guardian")]
@@ -6229,6 +6252,50 @@ impl ControlPlane for MonarrRuntime {
         }
         let rep = self.guardian.purge_expired_orphans(dry_run).await?;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "guardian")]
+    async fn guardian_purge_orphans_reviewed(
+        &self,
+        ids: Option<Vec<String>>,
+        dry_run: bool,
+        principal: &str,
+        review_digest: Option<&str>,
+        policy_digest: Option<&str>,
+    ) -> Result<Value> {
+        self.gate(ModuleId::Guardian)?;
+        let _guard = self.try_acquire_transition_read_gate("guardian_purge_orphans_reviewed")?;
+        if !dry_run {
+            self.ensure_mutations_allowed("guardian_purge_orphans_reviewed")
+                .await?;
+        }
+        let rep = self
+            .guardian
+            .purge_staged_orphans_reviewed(
+                ids.as_deref(),
+                dry_run,
+                principal,
+                review_digest,
+                policy_digest,
+            )
+            .await?;
+        serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    #[cfg(feature = "guardian")]
+    async fn guardian_ignore_orphan_path(&self, path: &str) -> Result<Value> {
+        self.gate(ModuleId::Guardian)?;
+        let _guard = self.try_acquire_transition_read_gate("guardian_ignore_orphan_path")?;
+        let ignored_paths = self.guardian.ignore_orphan_path(path).await?;
+        Ok(json!({ "ok": true, "ignored_paths": ignored_paths }))
+    }
+
+    #[cfg(feature = "guardian")]
+    async fn guardian_unignore_orphan_path(&self, path: &str) -> Result<Value> {
+        self.gate(ModuleId::Guardian)?;
+        let _guard = self.try_acquire_transition_read_gate("guardian_unignore_orphan_path")?;
+        let ignored_paths = self.guardian.unignore_orphan_path(path).await?;
+        Ok(json!({ "ok": true, "ignored_paths": ignored_paths }))
     }
 
     #[cfg(feature = "guardian")]

@@ -125,6 +125,78 @@ fn local_path(backend: &dyn TransferBackend, remote: &Path) -> Result<PathBuf> {
 
 /// Where the client may keep a file now. Until the torrent completes, that can be
 /// its separate download folder, and the file can carry the client's own suffix.
+/// Finds existing sibling `.!qB` / `.part` files strictly confined under validated
+/// save/download roots with symlink refusal at every component under the root.
+fn confined_partial_candidates(
+    save_root: &Path,
+    dl_root: Option<&Path>,
+    remote_save_path: &Path,
+    remote_file_path: &Path,
+    local_file_path: &Path,
+    expected_dev: Option<u64>,
+) -> Vec<(PathBuf, PathBuf, PathBuf)> {
+    let mut base_pairs: Vec<(PathBuf, PathBuf)> =
+        vec![(save_root.to_path_buf(), local_file_path.to_path_buf())];
+    if let (Some(dr), Ok(rel)) = (dl_root, remote_file_path.strip_prefix(remote_save_path)) {
+        if dr.is_absolute() && !rel.as_os_str().is_empty() {
+            base_pairs.push((dr.to_path_buf(), dr.join(rel)));
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (cand_root, base) in base_pairs {
+        if !cand_root.is_absolute() || check_dir_nofollow(&cand_root).is_err() {
+            continue;
+        }
+        let Ok(canon_root) = std::fs::canonicalize(&cand_root) else {
+            continue;
+        };
+        for suffix in [".!qB", ".part"] {
+            let mut os = base.clone().into_os_string();
+            os.push(suffix);
+            let cand = PathBuf::from(os);
+            if !cand.starts_with(&cand_root) || cand == cand_root {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&cand) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let Some(parent) = cand.parent() else {
+                continue;
+            };
+            if verify_no_symlink_components_under_root(&cand_root, parent).is_err() {
+                continue;
+            }
+            let Ok(canon_parent) = std::fs::canonicalize(parent) else {
+                continue;
+            };
+            if !canon_parent.starts_with(&canon_root) {
+                continue;
+            }
+            let Some(fname) = cand.file_name() else {
+                continue;
+            };
+            let canon_cand = canon_parent.join(fname);
+            if let Some(mdev) = expected_dev {
+                if let Ok(id) = StorageEngine::inspect_file(&cand) {
+                    if id.dev != mdev {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
+            if seen.insert(canon_cand.clone()) {
+                out.push((cand_root.clone(), cand, canon_cand));
+            }
+        }
+    }
+    out
+}
+
 fn payload_locations(
     transfer: &ScopedTransfer,
     file: &monarr_core::TransferFile,
@@ -1865,20 +1937,122 @@ impl TransferRouter {
                     let canonical = match std::fs::canonicalize(&path) {
                         Ok(p) => p,
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            report.missing_or_skipped += 1;
-                            observed_files.push(ObservedFileIdentity {
-                                path: path.to_string_lossy().into_owned(),
-                                dev: 0,
-                                ino: 0,
-                                nlink: 0,
-                                size_bytes: file.size_bytes,
-                                revision: None,
-                                stat_ok: false,
-                                library_owned: false,
-                                uid: None,
-                                gid: None,
-                                mode: None,
-                            });
+                            let is_never_completed = row.completed_at.is_none()
+                                && row.progress < 0.9999
+                                && row.seed_time_secs == 0;
+                            let dl_root = if is_never_completed {
+                                row.download_path
+                                    .as_deref()
+                                    .and_then(|d| local_path(target.backend.as_ref(), d).ok())
+                            } else {
+                                None
+                            };
+                            let partials = if is_never_completed {
+                                confined_partial_candidates(
+                                    &root,
+                                    dl_root.as_deref(),
+                                    &row.save_path,
+                                    &file.path,
+                                    &path,
+                                    mount_dev,
+                                )
+                            } else {
+                                Vec::new()
+                            };
+                            if partials.is_empty() {
+                                report.missing_or_skipped += 1;
+                                observed_files.push(ObservedFileIdentity {
+                                    path: path.to_string_lossy().into_owned(),
+                                    dev: 0,
+                                    ino: 0,
+                                    nlink: 0,
+                                    size_bytes: file.size_bytes,
+                                    revision: None,
+                                    stat_ok: false,
+                                    library_owned: false,
+                                    uid: None,
+                                    gid: None,
+                                    mode: None,
+                                });
+                            } else {
+                                for (cand_root, cand_path, canon_cand) in partials {
+                                    let Ok(id) = StorageEngine::inspect_file(&cand_path) else {
+                                        continue;
+                                    };
+                                    let ownership = stat_mount_and_ids(&cand_path);
+                                    let library_owned = facts.files.iter().any(|f| {
+                                        f.library_owned
+                                            && ((f.dev == id.dev && f.ino == id.ino)
+                                                || f.path == cand_path.to_string_lossy())
+                                    });
+                                    observed_files.push(ObservedFileIdentity {
+                                        path: cand_path.to_string_lossy().into_owned(),
+                                        dev: id.dev,
+                                        ino: id.ino,
+                                        nlink: id.nlink,
+                                        size_bytes: id.size_bytes,
+                                        revision: None,
+                                        stat_ok: true,
+                                        library_owned,
+                                        uid: ownership.and_then(|o| o.1),
+                                        gid: ownership.and_then(|o| o.2),
+                                        mode: ownership.and_then(|o| o.3),
+                                    });
+                                    if active_reader_check
+                                        .as_ref()
+                                        .is_some_and(|chk| chk(&cand_path, id.dev, id.ino))
+                                    {
+                                        active_reader_hits += 1;
+                                        facts.active_readers.active_count =
+                                            facts.active_readers.active_count.saturating_add(1);
+                                        facts.active_readers.blocks_detach = true;
+                                        facts
+                                            .active_readers
+                                            .sources
+                                            .push(format!("local_reader:{}", cand_path.display()));
+                                        continue;
+                                    }
+                                    if sibling_paths.contains(&canon_cand)
+                                        || sibling_inodes.contains(&(id.dev, id.ino))
+                                    {
+                                        shared_sibling_hits += 1;
+                                        report.crossseed_siblings_preserved += 1;
+                                        continue;
+                                    }
+                                    if library_owned {
+                                        report.hardlinks_preserved += 1;
+                                        continue;
+                                    }
+                                    let outcome = storage
+                                        .delete_with_policy_under_root(
+                                            &cand_root,
+                                            &cand_path,
+                                            DeletePolicy::SafeHardlink,
+                                            true,
+                                        )
+                                        .await?;
+                                    if outcome.nlink_before == 1
+                                        && outcome.reason.starts_with("dry_run: eligible")
+                                    {
+                                        if planned_paths.insert(canon_cand) {
+                                            target_queued.push((
+                                                cand_root,
+                                                cand_path,
+                                                id,
+                                                ownership.and_then(|o| o.1),
+                                                ownership.and_then(|o| o.2),
+                                                ownership.and_then(|o| o.3),
+                                            ));
+                                        }
+                                    } else if outcome.nlink_before > 1
+                                        || outcome.reason.starts_with("protected")
+                                    {
+                                        report.hardlinks_preserved += 1;
+                                    } else {
+                                        report.missing_or_skipped += 1;
+                                    }
+                                }
+                            }
                             continue;
                         }
                         Err(e) => return Err(e.into()),
@@ -4652,5 +4826,249 @@ mod tests {
             assert!(ensure_private_dir_under_root(&root, &link).is_err());
         }
         assert!(verify_no_symlink_components_under_root(&root, &other).is_err());
+    }
+
+    #[tokio::test]
+    async fn incomplete_safe_hardlink_cleans_confined_partial_preserves_hardlink_and_handles_unallocated(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("dl");
+        let lib = tmp.path().join("lib");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let partial = root.join("ep1.mkv.!qB");
+        std::fs::write(&partial, b"partial-bytes").unwrap();
+        let shared = root.join("shared.mkv");
+        let lib_file = lib.join("shared.mkv");
+        std::fs::write(&lib_file, b"shared-bytes").unwrap();
+        std::fs::hard_link(&lib_file, &shared).unwrap();
+        #[cfg(unix)]
+        let sym_target = outside.join("victim.mkv");
+        #[cfg(unix)]
+        {
+            std::fs::write(&sym_target, b"keep-me").unwrap();
+            std::os::unix::fs::symlink(&sym_target, root.join("evil.mkv.!qB")).unwrap();
+        }
+
+        let hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let now = Utc::now();
+        let files = vec![
+            TransferFile {
+                index: 0,
+                path: root.join("ep1.mkv"), // NotFound -> sibling ep1.mkv.!qB
+                size_bytes: 13,
+                ..Default::default()
+            },
+            TransferFile {
+                index: 1,
+                path: shared.clone(), // nlink == 2 -> preserved
+                size_bytes: 12,
+                ..Default::default()
+            },
+            TransferFile {
+                index: 2,
+                path: root.join("unalloc.mkv"), // NotFound, no partial
+                size_bytes: 100,
+                ..Default::default()
+            },
+            #[cfg(unix)]
+            TransferFile {
+                index: 3,
+                path: root.join("evil.mkv"), // NotFound, symlinked .!qB refused
+                size_bytes: 7,
+                ..Default::default()
+            },
+        ];
+        let row = TransferInfo {
+            id: hash.into(),
+            info_hash: hash.into(),
+            instance_id: "qb".into(),
+            backend: TransferBackendKind::Qbittorrent,
+            name: "Incomplete.Pack".into(),
+            state: monarr_core::TransferState::Paused,
+            client_state: Some("pausedDL".into()),
+            is_private: true,
+            tracker_domain: Some("broadcasthe.net".into()),
+            save_path: root.clone(),
+            total_bytes: 132,
+            progress: 0.05,
+            completed_at: None,
+            seed_time_secs: 0,
+            added_at: now,
+            files,
+            ..Default::default()
+        };
+        let backend = Arc::new(RemovalClient {
+            row: row.clone(),
+            replaced: AtomicBool::new(false),
+            seeders: AtomicUsize::new(10),
+            acknowledged: AtomicBool::new(false),
+            after_remove: AfterRemove::Absent,
+            link_on_detach: None,
+        });
+        let router = TransferRouter::new(monarr_core::config::ExternalClientsConfig::default());
+        router.register_backend(backend).await;
+        let storage = StorageEngine::new(monarr_db::Database::open_in_memory().unwrap());
+
+        let facts = SafetyEvidenceFacts {
+            instance_id: Some("qb".into()),
+            info_hash: hash.into(),
+            delete_policy: Some(DeletePolicy::SafeHardlink),
+            file_list_present: true,
+            total_bytes: row.total_bytes,
+            is_private_metainfo: Some(true),
+            tracker_rule: Some(TrackerRuleEvidence {
+                tracker_domain: Some("broadcasthe.net".into()),
+                matched_rule: Some("btn".into()),
+                rule_verified: true,
+                duty_satisfied: true,
+                remaining_seed_secs: 0,
+                bonus_point_keep: false,
+                min_seed_hours: 120.0,
+                min_ratio: 1.0,
+                max_seed_days: None,
+            }),
+            active_readers: ActiveReaderEvidence {
+                check_available: true,
+                ..Default::default()
+            },
+            writer_lease: WriterLeaseEvidence::default(),
+            guardian_enabled: true,
+            guardian_healthy: true,
+            target_present: true,
+            evidence_timestamp: Some(now),
+            ..Default::default()
+        };
+        let mut target_facts = HashMap::new();
+        target_facts.insert(hash.to_string(), facts);
+
+        let preview = router
+            .remove_transfers_for_principal(
+                &storage,
+                Some("qb"),
+                &[hash.to_string()],
+                DeletePolicy::SafeHardlink,
+                true,
+                "admin",
+                None,
+                None,
+                &target_facts,
+                None,
+                true,
+                None,
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview.unshared_files_to_delete, 1);
+        assert_eq!(preview.hardlinks_preserved, 1);
+        assert_eq!(preview.verified_files.len(), 1);
+        assert_eq!(preview.verified_files[0].0, partial);
+
+        let applied = router
+            .remove_transfers_for_principal(
+                &storage,
+                Some("qb"),
+                &[hash.to_string()],
+                DeletePolicy::SafeHardlink,
+                false,
+                "admin",
+                Some(&preview.review_digest),
+                Some(&preview.policy_digest),
+                &target_facts,
+                None,
+                true,
+                None,
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(applied.deleted_files, 1);
+        assert!(!partial.exists(), ".!qB partial must be staged/removed");
+        assert!(shared.exists(), "nlink > 1 file must be preserved");
+        assert!(lib_file.exists(), "library file must be preserved");
+        #[cfg(unix)]
+        assert!(sym_target.exists(), "symlink target must never be touched");
+
+        // Completely unallocated incomplete transfer detaches cleanly with 0 files to delete.
+        let hash2 = "cccccccccccccccccccccccccccccccccccccccc";
+        let row2 = TransferInfo {
+            id: hash2.into(),
+            info_hash: hash2.into(),
+            files: vec![TransferFile {
+                index: 0,
+                path: root.join("never_allocated.mkv"),
+                size_bytes: 50,
+                ..Default::default()
+            }],
+            total_bytes: 50,
+            progress: 0.0,
+            ..row
+        };
+        let backend2 = Arc::new(RemovalClient {
+            row: row2.clone(),
+            replaced: AtomicBool::new(false),
+            seeders: AtomicUsize::new(10),
+            acknowledged: AtomicBool::new(false),
+            after_remove: AfterRemove::Absent,
+            link_on_detach: None,
+        });
+        let router2 = TransferRouter::new(monarr_core::config::ExternalClientsConfig::default());
+        router2.register_backend(backend2).await;
+        let mut tf2 = HashMap::new();
+        tf2.insert(
+            hash2.to_string(),
+            SafetyEvidenceFacts {
+                info_hash: hash2.into(),
+                total_bytes: 50,
+                ..target_facts.remove(hash).unwrap()
+            },
+        );
+        let p2 = router2
+            .remove_transfers_for_principal(
+                &storage,
+                Some("qb"),
+                &[hash2.to_string()],
+                DeletePolicy::SafeHardlink,
+                true,
+                "admin",
+                None,
+                None,
+                &tf2,
+                None,
+                true,
+                None,
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(p2.unshared_files_to_delete, 0);
+        let a2 = router2
+            .remove_transfers_for_principal(
+                &storage,
+                Some("qb"),
+                &[hash2.to_string()],
+                DeletePolicy::SafeHardlink,
+                false,
+                "admin",
+                Some(&p2.review_digest),
+                Some(&p2.policy_digest),
+                &tf2,
+                None,
+                true,
+                None,
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(a2.deleted_files, 0);
+        assert_eq!(a2.target_results[0].detach_outcome, "detached_confirmed");
     }
 }

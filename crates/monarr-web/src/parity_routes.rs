@@ -414,6 +414,14 @@ pub fn router() -> Router<WebAppState> {
             post(api_guardian_orphans_stage),
         )
         .route(
+            "/api/v1/guardian/orphans/ignore",
+            post(api_guardian_orphans_ignore),
+        )
+        .route(
+            "/api/v1/guardian/orphans/unignore",
+            post(api_guardian_orphans_unignore),
+        )
+        .route(
             "/api/v1/guardian/orphans/purge",
             post(api_guardian_orphans_purge),
         )
@@ -4112,8 +4120,57 @@ async fn api_guardian_orphans_stage(
     reviewed_orphan_stage(st, cache, headers, body, false).await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrphanPathBody {
+    path: String,
+}
+
+async fn api_guardian_orphans_ignore(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let Ok(req) = serde_json::from_slice::<OrphanPathBody>(&body) else {
+        return json_err(StatusCode::BAD_REQUEST, "invalid orphan ignore request");
+    };
+    match st.control.guardian_ignore_orphan_path(&req.path).await {
+        Ok(v) => {
+            cache.invalidate_guardian_and_transfers().await;
+            with_no_store(Json(v).into_response())
+        }
+        Err(e) => with_no_store(monarr_err_response(&e)),
+    }
+}
+
+async fn api_guardian_orphans_unignore(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let Ok(req) = serde_json::from_slice::<OrphanPathBody>(&body) else {
+        return json_err(StatusCode::BAD_REQUEST, "invalid orphan unignore request");
+    };
+    match st.control.guardian_unignore_orphan_path(&req.path).await {
+        Ok(v) => {
+            cache.invalidate_guardian_and_transfers().await;
+            with_no_store(Json(v).into_response())
+        }
+        Err(e) => with_no_store(monarr_err_response(&e)),
+    }
+}
+
 async fn api_guardian_orphans_purge(
     State(st): State<WebAppState>,
+    cache_ext: Option<Extension<Arc<WebReadCache>>>,
     eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
     headers: HeaderMap,
     body: Bytes,
@@ -4136,11 +4193,40 @@ async fn api_guardian_orphans_purge(
             return json_err_no_store(StatusCode::BAD_REQUEST, "'dry_run' must be a boolean");
         }
     };
+    let ids: Option<Vec<String>> = match payload.get("ids") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return json_err_no_store(
+                        StatusCode::BAD_REQUEST,
+                        "'ids' entries must be strings",
+                    );
+                };
+                out.push(s.to_string());
+            }
+            Some(out)
+        }
+        Some(_) => {
+            return json_err_no_store(StatusCode::BAD_REQUEST, "'ids' must be an array of strings");
+        }
+    };
     let principal = crate::handlers_transfers::derive_web_principal(live_cfg, &headers);
     if dry_run {
-        return match st.control.guardian_purge_orphans(Some(true)).await {
+        return match st
+            .control
+            .guardian_purge_orphans_reviewed(ids, true, &principal, None, None)
+            .await
+        {
             Ok(mut v) => {
-                let digest = orphan_purge_review_digest(&principal, &v);
+                let existing_rd = v
+                    .get("review_digest")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned);
+                let digest =
+                    existing_rd.unwrap_or_else(|| orphan_purge_review_digest(&principal, &v));
                 if let Some(obj) = v.as_object_mut() {
                     obj.insert("dry_run".to_string(), json!(true));
                     obj.insert("confirmation_required".to_string(), json!(true));
@@ -4164,26 +4250,29 @@ async fn api_guardian_orphans_purge(
             "preview orphan purge first with dry_run=true and pass review_digest",
         );
     };
-    let preview = match st.control.guardian_purge_orphans(Some(true)).await {
-        Ok(v) => v,
-        Err(e) => return with_no_store(monarr_err_response(&e)),
-    };
-    let expected_digest = orphan_purge_review_digest(&principal, &preview);
-    if SecretString::new(supplied_digest.to_string()) != SecretString::new(expected_digest) {
-        return with_no_store(
-            (
-                StatusCode::CONFLICT,
-                Json(json!({
-                    "error": "review_digest mismatch; re-preview required",
-                    "code": "stale_review",
-                })),
-            )
-                .into_response(),
-        );
-    }
-    match st.control.guardian_purge_orphans(Some(false)).await {
-        Ok(v) => json_ok_no_store(v),
-        Err(e) => with_no_store(monarr_err_response(&e)),
+    let supplied_policy = payload
+        .get("policy_digest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match st
+        .control
+        .guardian_purge_orphans_reviewed(
+            ids,
+            false,
+            &principal,
+            Some(supplied_digest),
+            supplied_policy,
+        )
+        .await
+    {
+        Ok(v) => {
+            if let Some(Extension(cache)) = cache_ext {
+                cache.invalidate_guardian_and_transfers().await;
+            }
+            json_ok_no_store(v)
+        }
+        Err(e) => with_no_store(crate::handlers_transfers::review_conflict_or_err(&e)),
     }
 }
 
@@ -9283,5 +9372,199 @@ mod tests {
         assert_eq!(apply_json["applied"], json!(true));
         assert_eq!(apply_json["pruned_count"], json!(2));
         assert_eq!(ctrl.calls.lock().unwrap().as_slice(), &[false, true]);
+    }
+}
+
+#[cfg(test)]
+mod orphan_route_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MockOrphanControl {
+        ignored: Mutex<Vec<String>>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl monarr_kernel::ControlPlane for MockOrphanControl {
+        async fn status_json(&self) -> monarr_core::Result<Value> {
+            Ok(json!({ "status": "ok" }))
+        }
+        async fn list_modules(&self) -> Vec<monarr_core::ModuleDescriptor> {
+            Vec::new()
+        }
+        async fn toggle_module(
+            &self,
+            id: monarr_core::ModuleId,
+            _enabled: bool,
+        ) -> monarr_core::Result<monarr_core::ModuleDescriptor> {
+            Err(MonarrError::ModuleNotCompiled(id))
+        }
+        async fn get_redacted_config(&self) -> monarr_core::Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, _patch: Value) -> monarr_core::Result<Value> {
+            Ok(json!({}))
+        }
+        async fn guardian_ignore_orphan_path(&self, path: &str) -> monarr_core::Result<Value> {
+            if path.contains("..") {
+                return Err(MonarrError::Policy("traversal rejected".into()));
+            }
+            let mut list = self.ignored.lock().unwrap();
+            list.push(path.to_string());
+            self.calls.lock().unwrap().push(format!("ignore:{path}"));
+            Ok(json!({ "ok": true, "ignored_paths": list.clone() }))
+        }
+        async fn guardian_unignore_orphan_path(&self, path: &str) -> monarr_core::Result<Value> {
+            let mut list = self.ignored.lock().unwrap();
+            list.retain(|p| p != path);
+            self.calls.lock().unwrap().push(format!("unignore:{path}"));
+            Ok(json!({ "ok": true, "ignored_paths": list.clone() }))
+        }
+        async fn guardian_purge_orphans_reviewed(
+            &self,
+            ids: Option<Vec<String>>,
+            dry_run: bool,
+            _principal: &str,
+            review_digest: Option<&str>,
+            policy_digest: Option<&str>,
+        ) -> monarr_core::Result<Value> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("purge:{dry_run}:{ids:?}"));
+            if dry_run {
+                return Ok(json!({
+                    "dry_run": true,
+                    "purged": [],
+                    "skipped": [],
+                    "total_bytes": 42,
+                    "files": [],
+                    "review_digest": "rd-real",
+                    "policy_digest": "pd-real",
+                }));
+            }
+            if review_digest != Some("rd-real") || policy_digest != Some("pd-real") {
+                return Err(MonarrError::Policy("stale review_digest".into()));
+            }
+            Ok(json!({
+                "dry_run": false,
+                "purged": ["/data/.RecycleBin/.monarr-orphans/orp-1/a.mkv"],
+                "skipped": [],
+                "total_bytes": 42,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn orphan_ignore_unignore_and_reviewed_purge_routes_enforce_auth_and_digests() {
+        let ctrl = Arc::new(MockOrphanControl::default());
+        let cfg = monarr_core::config::WebConfig {
+            auth_token: Some(SecretString::new("orp-tok")),
+            ..Default::default()
+        };
+        let st = WebAppState {
+            cfg,
+            control: Arc::clone(&ctrl) as Arc<dyn monarr_kernel::ControlPlane>,
+            mcp: None,
+            events: monarr_core::EventBus::default(),
+        };
+        let cache = Arc::new(WebReadCache::new());
+        let mut h = HeaderMap::new();
+        h.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer orp-tok".parse().unwrap(),
+        );
+
+        let r_unauth = api_guardian_orphans_ignore(
+            State(st.clone()),
+            Extension(cache.clone()),
+            HeaderMap::new(),
+            Bytes::from_static(br#"{"path":"/dl/a"}"#),
+        )
+        .await;
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let r_bad = api_guardian_orphans_ignore(
+            State(st.clone()),
+            Extension(cache.clone()),
+            h.clone(),
+            Bytes::from_static(br#"{"path":"/dl/../secret"}"#),
+        )
+        .await;
+        assert_eq!(r_bad.status(), StatusCode::FORBIDDEN);
+
+        let r_ign = api_guardian_orphans_ignore(
+            State(st.clone()),
+            Extension(cache.clone()),
+            h.clone(),
+            Bytes::from_static(br#"{"path":"/dl/a"}"#),
+        )
+        .await;
+        assert_eq!(r_ign.status(), StatusCode::OK);
+
+        let r_unign = api_guardian_orphans_unignore(
+            State(st.clone()),
+            Extension(cache.clone()),
+            h.clone(),
+            Bytes::from_static(br#"{"path":"/dl/a"}"#),
+        )
+        .await;
+        assert_eq!(r_unign.status(), StatusCode::OK);
+
+        // Dry-run preserves real review_digest and policy_digest.
+        let r_pre = api_guardian_orphans_purge(
+            State(st.clone()),
+            Some(Extension(cache.clone())),
+            None,
+            h.clone(),
+            Bytes::from_static(br#"{"dry_run":true,"ids":["orp-1"]}"#),
+        )
+        .await;
+        assert_eq!(r_pre.status(), StatusCode::OK);
+        let pre_j: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_pre.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pre_j["review_digest"], json!("rd-real"));
+        assert_eq!(pre_j["policy_digest"], json!("pd-real"));
+
+        // Live purge rejects missing digest and wrong digest.
+        let r_miss = api_guardian_orphans_purge(
+            State(st.clone()),
+            Some(Extension(cache.clone())),
+            None,
+            h.clone(),
+            Bytes::from_static(br#"{"dry_run":false}"#),
+        )
+        .await;
+        assert_eq!(r_miss.status(), StatusCode::BAD_REQUEST);
+
+        let r_wrong = api_guardian_orphans_purge(
+            State(st.clone()),
+            Some(Extension(cache.clone())),
+            None,
+            h.clone(),
+            Bytes::from_static(
+                br#"{"dry_run":false,"ids":["orp-1"],"review_digest":"bad","policy_digest":"pd-real"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(r_wrong.status(), StatusCode::CONFLICT);
+
+        let r_ok = api_guardian_orphans_purge(
+            State(st),
+            Some(Extension(cache)),
+            None,
+            h,
+            Bytes::from_static(
+                br#"{"dry_run":false,"ids":["orp-1"],"review_digest":"rd-real","policy_digest":"pd-real"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(r_ok.status(), StatusCode::OK);
     }
 }

@@ -266,6 +266,46 @@ pub(crate) fn extract_api_error_message(status: u16, parsed: &Value, raw_text: &
     collapsed.chars().take(200).collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PreviewErrorKind {
+    PolicyProtected,
+    TransportUnknown,
+}
+
+/// Classifies preview errors into deterministic policy/protection blocks versus
+/// unknown transport or backend failures.
+#[inline(never)]
+pub fn classify_preview_error(err: &str) -> PreviewErrorKind {
+    let low = err.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return PreviewErrorKind::TransportUnknown;
+    }
+    const PATTERNS: &[&str] = &[
+        "http 403",
+        "policy violation",
+        "hnr obligation",
+        "hit-and-run",
+        "bonus-point",
+        "bonus point",
+        "pause this incomplete transfer",
+        "protected tag",
+        "protected category",
+        "lock_dry_run",
+        "lock_runtime_mutations",
+        "dry_run is locked",
+        "mutations are locked",
+        "delete policy",
+        "destructive delete disallowed",
+        "staging is locked",
+        "purge is locked",
+    ];
+    if PATTERNS.iter().any(|p| low.contains(p)) {
+        PreviewErrorKind::PolicyProtected
+    } else {
+        PreviewErrorKind::TransportUnknown
+    }
+}
+
 #[inline]
 fn is_state_changing_method(method: &str) -> bool {
     method.eq_ignore_ascii_case("POST")
@@ -3072,5 +3112,39 @@ mod api_ws_tests {
             opaque_json,
         );
         assert_eq!(json_msg, "Request failed (HTTP 500)");
+    }
+
+    #[test]
+    fn classify_preview_error_distinguishes_policy_from_transport() {
+        use super::{classify_preview_error, PreviewErrorKind};
+        for msg in [
+            "HTTP 403: forbidden",
+            "protocol/policy violation: HnR obligation active",
+            "Removal blocked by the tracker's bonus-point retention rule.",
+            "Pause this incomplete transfer before removing it so Monarr can verify partial files safely.",
+            "Removal blocked by a protected tag or category.",
+            "orphan staging is locked by lock_dry_run",
+            "orphan purge is locked by lock_runtime_mutations",
+            "destructive delete disallowed for media kind Movie",
+        ] {
+            assert_eq!(
+                classify_preview_error(msg),
+                PreviewErrorKind::PolicyProtected,
+                "{msg}"
+            );
+        }
+        for msg in [
+            "",
+            "HTTP 502: Bad Gateway",
+            "network error: Failed to fetch",
+            "timeout waiting for backend",
+            "offline",
+        ] {
+            assert_eq!(
+                classify_preview_error(msg),
+                PreviewErrorKind::TransportUnknown,
+                "{msg}"
+            );
+        }
     }
 }

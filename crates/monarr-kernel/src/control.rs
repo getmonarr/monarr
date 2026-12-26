@@ -1954,6 +1954,25 @@ pub trait ControlPlane: Send + Sync {
     async fn guardian_purge_orphans(&self, _dry_run: Option<bool>) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
     }
+    async fn guardian_purge_orphans_reviewed(
+        &self,
+        _ids: Option<Vec<String>>,
+        dry_run: bool,
+        _principal: &str,
+        _review_digest: Option<&str>,
+        _policy_digest: Option<&str>,
+    ) -> Result<Value> {
+        if dry_run {
+            return self.guardian_purge_orphans(Some(true)).await;
+        }
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
+    }
+    async fn guardian_ignore_orphan_path(&self, _path: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
+    }
+    async fn guardian_unignore_orphan_path(&self, _path: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
+    }
     async fn cleanuperr_execute(&self, _dry_run: Option<bool>) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
     }
