@@ -898,7 +898,7 @@ enum SecretsCommands {
     List,
     /// Encrypt and store a secret using hidden TTY input or --from-stdin
     Set {
-        /// Secret slot key (e.g. btn.api_key, qbit.password, prowlarr.api_key)
+        /// Secret slot key (e.g. btn.api_key, qbit.password, media.tmdb_api_key)
         key: String,
         /// Optional human-readable label override
         #[arg(long)]

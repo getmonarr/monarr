@@ -2608,7 +2608,92 @@ impl MonarrRuntime {
             })),
         }
     }
+}
 
+fn describe_dynamic_vault_slot(key: &str) -> (&'static str, &'static str) {
+    match key {
+        "prowlarr.api_key" => (
+            "Retired external Prowlarr API key — Monarr runs native indexers and built-in Prowlarr-compatible routes.",
+            "External Prowlarr integration is retired and never contacted. You can safely remove this legacy key.",
+        ),
+        k if k.starts_with("arr_sync.prowlarr.") => (
+            "Retired external Prowlarr sync credential — Monarr runs native indexers and built-in Prowlarr-compatible routes.",
+            "External Prowlarr integration is retired and never contacted. You can safely remove this legacy key.",
+        ),
+        k if k.starts_with("youtube.oauth.") => (
+            "Encrypted OAuth token bundle for a linked YouTube account (refresh and access tokens managed by Monarr).",
+            "Manage or re-authorize in Library -> YouTube; avoid pasting raw JSON tokens manually unless restoring a backup.",
+        ),
+        k if k.starts_with("livetv.source.") => (
+            "Encrypted credentials or playlist URL secret for a Live TV source.",
+            "Manage or rotate in Ops -> Live TV; Monarr keeps the credential write-only and masked.",
+        ),
+        "racer.irc_bridge.password" => (
+            "Password authenticating Monarr's IRC bridge relay connection.",
+            "Manage in Ops -> Automation -> IRC bridge; save applies to future bridge reconnects.",
+        ),
+        k if k.starts_with("irc.") => (
+            "IRC network authentication secret (e.g. NickServ or SASL password) for announce listeners.",
+            "Manage in Ops -> Automation -> IRC networks; never store IRCKey or CableGuy commands here.",
+        ),
+        "email.password" => (
+            "Mailbox SMTP/IMAP password used by Monarr email notifications and verification polling.",
+            "Manage in Settings -> Notifications -> Email; use an app password when required by your mail provider.",
+        ),
+        "email.capmail_provision_token" | "email.muddlemail_provision_token" => (
+            "Provisioning token authorizing Monarr to request or manage CapMail/MuddleMail mailboxes.",
+            "Manage in Settings -> Notifications -> Email; rotate here if regenerated on your mail provisioning server.",
+        ),
+        k if k.starts_with("clients.qbittorrent.") => (
+            "WebUI password or Bearer API key for a named qBittorrent download client instance.",
+            "Copy from that qBittorrent instance's Options -> Web UI -> Authentication or API Keys. Reloads live on save.",
+        ),
+        k if k.starts_with("clients.transmission.") => (
+            "RPC password for a primary or named Transmission download client instance.",
+            "Manage in Settings -> Setup (download clients) or paste here to rotate; must match Transmission's rpc-password.",
+        ),
+        k if k.starts_with("clients.nzbget.") => (
+            "Control password for a primary or named NZBGet download client instance.",
+            "Manage in Settings -> Setup (download clients) or paste here to rotate; must match NZBGet's ControlPassword.",
+        ),
+        k if k.starts_with("usenet.archive.") => (
+            "WinZip AES password for a held native Usenet archive job.",
+            "Set the password when prompted, then resume the transfer; Monarr keeps only a redacted mask.",
+        ),
+        k if k.starts_with("usenet.") => (
+            "NNTP authentication credential for a configured Usenet download provider.",
+            "Copy from your Usenet provider dashboard and reference via ${secret:<key>} in Settings -> Setup; restart Monarr after rotating.",
+        ),
+        k if k.starts_with("indexer.") => (
+            "API key, passkey, or RSS credential for a configured custom indexer.",
+            "Manage in Settings -> Indexers; copy from the indexer's profile/API page and reload happens on save.",
+        ),
+        k if k.starts_with("native_idx.") => (
+            "Credential for a Monarr native indexer integration.",
+            "Manage in Settings -> Indexers; copy from the tracker or indexer's security/API settings.",
+        ),
+        k if k.starts_with("notif.")
+            || k.starts_with("notifications.")
+            || k.starts_with("notifiarr.") => (
+            "Webhook URL secret, API key, or bot token for a notification channel.",
+            "Manage in Settings -> Notifications; rotate here after regenerating the credential at the provider.",
+        ),
+        "web.torznab_api_key" => (
+            "API key protecting Monarr's built-in Torznab/Newznab indexer feed routes.",
+            "Generate a dedicated random key. Applies live; update external *arr or feed clients consuming Monarr's Torznab URL.",
+        ),
+        k if k.starts_with("web.") && k.ends_with("_compat_api_key") => (
+            "Dedicated API key protecting a Monarr *arr/Seerr compatibility API route.",
+            "Generate a dedicated random key (isolated from web.auth_token). Applies live; update external clients after rotating.",
+        ),
+        _ => (
+            "Custom encrypted vault credential stored for config placeholders or API integrations.",
+            "Referenced via ${secret:<key>} in config or via API; remove safely if no integration uses this slot.",
+        ),
+    }
+}
+
+impl MonarrRuntime {
     pub(super) async fn cp_secrets_list(&self) -> Result<Value> {
         let cfg = self.config.read().await.clone();
         let stored = self.db.list_vault_secrets_meta().await?;
@@ -2674,11 +2759,12 @@ impl MonarrRuntime {
             // Do not trust a generic last-four hint stored before this slot
             // became reserved, including on restored databases.
             let archive = monarr_core::reserved_usenet_archive_key(&meta.key);
+            let (description, setup_hint) = describe_dynamic_vault_slot(&meta.key);
             entries.push(SecretCatalogEntry {
                 key: meta.key,
                 label: meta.label,
-                description: "Custom vault credential".to_string(),
-                setup_hint: "Referenced via `${secret:<key>}` or API.".to_string(),
+                description: description.to_string(),
+                setup_hint: setup_hint.to_string(),
                 configured: true,
                 hint: Some(if archive {
                     "••••".to_owned()
@@ -4761,8 +4847,12 @@ impl MonarrRuntime {
                     Ok(json!({ "ok": false, "supported": false, "error": "Plex is disabled in this build." }))
                 }
             }
-            k if k == "prowlarr.api_key"
-                || matches!(k, "qbit.password" | "qbit.api_key")
+            k if k == "prowlarr.api_key" || k.starts_with("arr_sync.prowlarr.") => Ok(json!({
+                "ok": false,
+                "not_needed": true,
+                "message": "External Prowlarr integration is retired — Monarr runs native indexers and Prowlarr-compatible routes built in. You can safely remove this legacy key."
+            })),
+            k if matches!(k, "qbit.password" | "qbit.api_key")
                 || (k.starts_with("clients.qbittorrent.")
                     && (k.ends_with(".password") || k.ends_with(".api_key"))) =>
             {
@@ -4774,7 +4864,7 @@ impl MonarrRuntime {
                     Unexpected,
                     Unreachable,
                 }
-                async fn probe(request: reqwest::RequestBuilder, prowlarr: bool) -> Access {
+                async fn probe(request: reqwest::RequestBuilder) -> Access {
                     let Ok(resp) = request.timeout(std::time::Duration::from_secs(10)).send().await else {
                         return Access::Unreachable;
                     };
@@ -4784,45 +4874,22 @@ impl MonarrRuntime {
                     if !resp.status().is_success() {
                         return Access::Unexpected;
                     }
-                    let valid = if prowlarr {
-                        monarr_kernel::read_bounded_json::<Value>(resp, 64 * 1024)
-                            .await
-                            .is_ok_and(|body| {
-                                body.get("version").and_then(Value::as_str)
-                                    .and_then(monarr_core::parse_semver_triple).is_some()
-                                    && body.get("appName").is_none_or(|name| {
-                                        name.as_str().is_some_and(|s| s.eq_ignore_ascii_case("Prowlarr"))
-                                    })
-                            })
-                    } else {
-                        monarr_kernel::read_bounded_bytes(resp, 256)
-                            .await
-                            .is_ok_and(|bytes| std::str::from_utf8(&bytes).ok()
-                                .and_then(monarr_core::parse_semver_triple).is_some())
-                    };
+                    let valid = monarr_kernel::read_bounded_bytes(resp, 256)
+                        .await
+                        .is_ok_and(|bytes| std::str::from_utf8(&bytes).ok()
+                            .and_then(monarr_core::parse_semver_triple).is_some());
                     if valid { Access::Granted } else { Access::Unexpected }
                 }
 
-                let prowlarr = key == "prowlarr.api_key";
                 let (base, username, fallback) = {
                     let cfg = self.config.read().await;
-                    if prowlarr {
-                        let Some(src) = prowlarr_vault_target(&cfg) else {
-                            return Ok(json!({
-                                "ok": false,
-                                "error": "This key needs exactly one enabled Prowlarr source to test."
-                            }));
-                        };
-                        (src.url.clone(), None, Some(src.api_key.clone()))
+                    let Some(qb) = qbit_vault_target(&cfg, key) else {
+                        return Ok(json!({ "ok": false, "error": "Configure the matching qBittorrent instance first." }));
+                    };
+                    if key.ends_with(".password") {
+                        (qb.url, Some(qb.username), Some(qb.password))
                     } else {
-                        let Some(qb) = qbit_vault_target(&cfg, key) else {
-                            return Ok(json!({ "ok": false, "error": "Configure the matching qBittorrent instance first." }));
-                        };
-                        if key.ends_with(".password") {
-                            (qb.url, Some(qb.username), Some(qb.password))
-                        } else {
-                            (qb.url, None, qb.api_key)
-                        }
+                        (qb.url, None, qb.api_key)
                     }
                 };
                 let base = base.trim().trim_end_matches('/');
@@ -4832,12 +4899,8 @@ impl MonarrRuntime {
                     return Ok(json!({ "ok": false, "error": "Configure a valid server URL without credentials or query parameters." }));
                 }
                 let http = self.http_pool.no_redirect();
-                let status_url = if prowlarr {
-                    format!("{base}/api/v1/system/status")
-                } else {
-                    format!("{base}/api/v2/app/version")
-                };
-                match probe(http.get(&status_url), prowlarr).await {
+                let status_url = format!("{base}/api/v2/app/version");
+                match probe(http.get(&status_url)).await {
                     Access::Granted => return Ok(json!({
                         "ok": false, "not_needed": true,
                         "message": "The server allows access from Monarr without authentication. This credential was not tested."
@@ -4852,9 +4915,7 @@ impl MonarrRuntime {
                     return Ok(json!({ "ok": false, "error": "Save this credential before testing." }));
                 };
                 let request = http.get(&status_url);
-                let authenticated = if prowlarr {
-                    request.header("X-Api-Key", secret)
-                } else if let Some(user) = username {
+                let authenticated = if let Some(user) = username {
                     if user.trim().is_empty() {
                         return Ok(json!({ "ok": false, "error": "Configure the qBittorrent WebUI username first." }));
                     }
@@ -4882,7 +4943,7 @@ impl MonarrRuntime {
                     }
                     request.bearer_auth(secret)
                 };
-                Ok(match probe(authenticated, prowlarr).await {
+                Ok(match probe(authenticated).await {
                     Access::Granted => json!({ "ok": true, "message": "Authenticated access confirmed." }),
                     Access::Denied => json!({ "ok": false, "error": "Access denied. Check this credential and server permissions." }),
                     Access::Unexpected => json!({ "ok": false, "error": "Unexpected server response. Check the service URL." }),

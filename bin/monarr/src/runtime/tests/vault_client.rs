@@ -262,3 +262,130 @@ async fn vault_subtitles_keep_key_independent_and_clear_stale_pair_failures() {
         false
     );
 }
+
+#[tokio::test]
+async fn retired_prowlarr_vault_slot_is_omitted_and_never_sends_network_traffic() {
+    let tmp = TempDirGuard::new("monarr-vault-retired-prowlarr");
+    let rt = build_test_runtime(&tmp.0).await;
+
+    // Clean DB must omit retired prowlarr.api_key from the catalog.
+    let clean = rt.secrets_list().await.unwrap();
+    assert!(
+        clean["secrets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["key"] != "prowlarr.api_key"),
+        "clean secrets_list must omit retired prowlarr.api_key"
+    );
+
+    // Even with an enabled legacy [[arr_sync]] Prowlarr source pointing at a loopback listener
+    // and stored legacy rows, probing must return not_needed without opening any TCP connection.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let probe_url = format!("http://{}", listener.local_addr().unwrap());
+    const LEGACY_SECRET: &str = "synthetic-retired-prowlarr-key";
+    rt.config
+        .write()
+        .await
+        .arr_sync
+        .push(monarr_core::config::ArrSourceConfig {
+            id: "legacy-prowlarr".into(),
+            name: "Legacy Prowlarr".into(),
+            kind: ArrAppKind::Prowlarr,
+            url: probe_url,
+            api_key: SecretString::new(LEGACY_SECRET),
+            enabled: true,
+            sync_indexers: true,
+            sync_library: false,
+        });
+    let (cipher, nonce) = rt.vault.seal("prowlarr.api_key", LEGACY_SECRET).unwrap();
+    rt.db
+        .upsert_vault_secret("prowlarr.api_key", &cipher, &nonce, "Legacy Prowlarr", "")
+        .await
+        .unwrap();
+
+    let listed = rt.secrets_list().await.unwrap();
+    assert!(!listed.to_string().contains(LEGACY_SECRET));
+    let row = entry(&rt, "prowlarr.api_key").await;
+    assert_eq!(row["configured"], true);
+    assert!(row["description"]
+        .as_str()
+        .is_some_and(|d| d.to_ascii_lowercase().contains("retired")));
+
+    let direct = rt
+        .verify_vault_secret_live("prowlarr.api_key")
+        .await
+        .unwrap();
+    assert_eq!(direct["ok"], false);
+    assert_eq!(direct["not_needed"], true);
+    assert!(!direct.to_string().contains(LEGACY_SECRET));
+
+    let direct_sync = rt
+        .verify_vault_secret_live("arr_sync.prowlarr.api_key")
+        .await
+        .unwrap();
+    assert_eq!(direct_sync["ok"], false);
+    assert_eq!(direct_sync["not_needed"], true);
+    assert!(!direct_sync.to_string().contains(LEGACY_SECRET));
+
+    let tested = rt.secrets_test("prowlarr.api_key").await.unwrap();
+    assert_eq!(tested["ok"], false);
+    assert_eq!(tested["status"], "not_needed");
+    assert_eq!(tested["verify_result"]["not_needed"], true);
+    assert!(!tested.to_string().contains(LEGACY_SECRET));
+
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(150), listener.accept())
+            .await
+            .is_err(),
+        "retired Prowlarr vault probe must never connect to legacy arr_sync URL"
+    );
+
+    let deleted = rt.secrets_delete("prowlarr.api_key").await.unwrap();
+    assert_eq!(deleted["deleted"], true);
+    let after = rt.secrets_list().await.unwrap();
+    assert!(
+        after["secrets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["key"] != "prowlarr.api_key"),
+        "deleted legacy prowlarr.api_key must disappear from secrets_list"
+    );
+}
+
+#[tokio::test]
+async fn dynamic_vault_slots_have_descriptive_guidance() {
+    let tmp = TempDirGuard::new("monarr-vault-dynamic-guidance");
+    let rt = build_test_runtime(&tmp.0).await;
+
+    let fixtures = [
+        ("youtube.oauth.tokens.yt-primary", "synthetic-yt-oauth-tok"),
+        ("livetv.source.src-test", "synthetic-livetv-cred-val"),
+        ("irc.ann-1.nickserv_password", "synthetic-irc-nick-pass"),
+    ];
+    for (key, secret) in fixtures {
+        let (cipher, nonce) = rt.vault.seal(key, secret).unwrap();
+        rt.db
+            .upsert_vault_secret(key, &cipher, &nonce, key, "")
+            .await
+            .unwrap();
+    }
+
+    let list = rt.secrets_list().await.unwrap();
+    let serialized = list.to_string();
+    for (key, secret) in fixtures {
+        assert!(!serialized.contains(secret), "secret leaked for {key}");
+        let row = entry(&rt, key).await;
+        let desc = row["description"].as_str().unwrap_or("");
+        let hint = row["setup_hint"].as_str().unwrap_or("");
+        assert!(!desc.is_empty(), "empty description for {key}");
+        assert!(!hint.is_empty(), "empty setup_hint for {key}");
+        assert_ne!(desc, "Custom vault credential", "generic desc for {key}");
+        assert_ne!(
+            hint, "Referenced via `${secret:<key>}` or API.",
+            "generic hint for {key}"
+        );
+        assert_ne!(desc, hint, "identical desc and hint for {key}");
+    }
+}
