@@ -788,6 +788,7 @@ fn check_kind(key: &str) -> &'static str {
     vault_descriptor(key, "").legacy_test_kind
 }
 
+#[cfg(any(test, feature = "bt-external"))]
 pub(super) fn validate_probe_url(raw: &str, allow_private: bool) -> Result<url::Url> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
