@@ -26,6 +26,9 @@ pub trait IndexerClock: Send + Sync {
     fn now_utc(&self) -> DateTime<Utc>;
     fn now_mono_millis(&self) -> u64;
     fn quota_clock(&self) -> Arc<dyn QuotaClock>;
+    fn is_realtime(&self) -> bool {
+        false
+    }
 }
 
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
@@ -46,6 +49,10 @@ impl IndexerClock for SystemIndexerClock {
 
     fn quota_clock(&self) -> Arc<dyn QuotaClock> {
         Arc::new(SystemQuotaClock)
+    }
+
+    fn is_realtime(&self) -> bool {
+        true
     }
 }
 
@@ -170,41 +177,74 @@ impl ClockRateBucket {
         }
     }
 
-    /// Estimate refill time without reserving tokens. A burst of one can only
-    /// accumulate a single request, even for a multi-request operation.
-    pub(crate) fn ready_in(&self, requests: u32) -> Duration {
+    fn background_floor(&self, intent: IndexerSearchIntent) -> f64 {
+        if matches!(
+            intent,
+            IndexerSearchIntent::BacklogHunt | IndexerSearchIntent::CrossSeed
+        ) && self.capacity >= 8.0
+        {
+            (self.capacity / 3.0).floor().min(3.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Estimate refill time without reserving tokens, honoring any interactive
+    /// burst headroom reserved against background intents. A burst smaller than
+    /// the requested count still caps at bucket capacity.
+    pub(crate) fn ready_in_for_intent(
+        &self,
+        requests: u32,
+        intent: IndexerSearchIntent,
+    ) -> Duration {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.refill(&mut st);
-        let deficit = f64::from(requests).min(self.capacity) - st.tokens;
+        let floor = self.background_floor(intent);
+        let target = (f64::from(requests) + floor).min(self.capacity);
+        let deficit = target - st.tokens;
         if deficit <= 0.0 {
             return Duration::ZERO;
         }
         Duration::from_millis((deficit / self.refill_per_ms).ceil().max(1.0) as u64)
     }
 
-    /// Non-mutating token check so rejected hourly quota never consumes burst tokens.
-    pub(crate) fn has_token(&self) -> std::result::Result<(), Duration> {
-        let wait = self.ready_in(1);
+    /// Non-mutating token check honoring interactive burst headroom so rejected
+    /// hourly quota or background floors never consume burst tokens.
+    pub(crate) fn has_token_for_intent(
+        &self,
+        intent: IndexerSearchIntent,
+    ) -> std::result::Result<(), Duration> {
+        let wait = self.ready_in_for_intent(1, intent);
         wait.is_zero().then_some(()).ok_or(wait)
     }
 
-    pub(crate) fn try_acquire(&self) -> std::result::Result<(), Duration> {
+    /// Non-mutating token check so rejected hourly quota never consumes burst tokens.
+    #[allow(dead_code)]
+    pub(crate) fn has_token(&self) -> std::result::Result<(), Duration> {
+        self.has_token_for_intent(IndexerSearchIntent::Interactive)
+    }
+
+    pub(crate) fn try_acquire_for_intent(
+        &self,
+        intent: IndexerSearchIntent,
+    ) -> std::result::Result<(), Duration> {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.refill(&mut st);
-        if st.tokens >= 1.0 {
+        let needed = 1.0 + self.background_floor(intent);
+        if st.tokens >= needed {
             st.tokens -= 1.0;
             Ok(())
         } else {
-            let deficit = 1.0 - st.tokens;
+            let deficit = needed - st.tokens;
             let wait_ms = (deficit / self.refill_per_ms).ceil().max(1.0) as u64;
             Err(Duration::from_millis(wait_ms))
         }
     }
 
-    /// Wait until at least 1.0 token is available WITHOUT consuming it.
-    pub(crate) async fn wait_ready(&self) {
+    /// Wait until at least 1.0 eligible token is available for `intent` WITHOUT consuming it.
+    pub(crate) async fn wait_ready_for_intent(&self, intent: IndexerSearchIntent) {
         loop {
-            match self.has_token() {
+            match self.has_token_for_intent(intent) {
                 Ok(()) => return,
                 Err(wait) => {
                     tokio::time::sleep(wait.min(Duration::from_secs(1))).await;
@@ -213,10 +253,17 @@ impl ClockRateBucket {
         }
     }
 
+    /// Wait until at least 1.0 token is available WITHOUT consuming it.
+    #[allow(dead_code)]
+    pub(crate) async fn wait_ready(&self) {
+        self.wait_ready_for_intent(IndexerSearchIntent::Interactive)
+            .await;
+    }
+
     #[allow(dead_code)]
     pub(crate) async fn acquire(&self) {
         loop {
-            match self.try_acquire() {
+            match self.try_acquire_for_intent(IndexerSearchIntent::Interactive) {
                 Ok(()) => return,
                 Err(wait) => {
                     tokio::time::sleep(wait.min(Duration::from_secs(1))).await;
@@ -671,6 +718,8 @@ pub(crate) struct ProviderGateCore {
     pub(crate) clock: Arc<dyn IndexerClock>,
 }
 
+const INTERACTIVE_PACE_MAX_WAIT: Duration = Duration::from_secs(6);
+
 impl ProviderGateCore {
     pub(crate) async fn authorize_send(
         &self,
@@ -692,18 +741,39 @@ impl ProviderGateCore {
             }
         }
 
-        if let Err(wait) = self.bucket.has_token() {
-            return Err(GateRejection::RateLimited(format!(
-                "rate limited (retry in {}ms)",
-                wait.as_millis()
-            )));
-        }
-
-        if let Err(wait) = self.bucket.try_acquire() {
-            return Err(GateRejection::RateLimited(format!(
-                "rate limited (retry in {}ms)",
-                wait.as_millis()
-            )));
+        let can_pace = self.clock.is_realtime()
+            && matches!(
+                intent,
+                IndexerSearchIntent::Interactive | IndexerSearchIntent::RacerAnnounce
+            );
+        let pace_deadline = can_pace.then(|| Instant::now() + INTERACTIVE_PACE_MAX_WAIT);
+        loop {
+            match self.bucket.try_acquire_for_intent(intent) {
+                Ok(()) => break,
+                Err(wait) => {
+                    if let Some(deadline) = pace_deadline {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if wait <= remaining {
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return Err(GateRejection::Cancelled),
+                                _ = tokio::time::sleep(wait) => {}
+                            }
+                            self.breaker.check_send()?;
+                            if enforce_quota {
+                                if let Err(msg) = self.quota.can_acquire(intent).await {
+                                    return Err(GateRejection::QuotaExceeded(msg));
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    return Err(GateRejection::RateLimited(format!(
+                        "rate limited (retry in {}ms)",
+                        wait.as_millis()
+                    )));
+                }
+            }
         }
 
         if enforce_quota {
@@ -951,5 +1021,156 @@ mod tests {
         })
         .await
         .expect("ProviderArbiter deadlocked with lost wakeup");
+    }
+
+    #[tokio::test]
+    async fn background_intents_preserve_interactive_burst_headroom() {
+        let clock = Arc::new(ControllableIndexerClock::new(Utc::now()));
+        let bucket =
+            ClockRateBucket::new_with_clock(12, 10, Arc::clone(&clock) as Arc<dyn IndexerClock>);
+        let quota = Arc::new(PersistentHourlyQuotaBudget::in_memory_with_clock(
+            "btn-test",
+            150,
+            30,
+            clock.quota_clock(),
+        ));
+        let core = ProviderGateCore {
+            indexer_id: "btn-rpc".into(),
+            bucket: bucket.clone(),
+            breaker: ClockCircuitBreaker::new_with_clock(
+                3,
+                30,
+                3600,
+                Arc::clone(&clock) as Arc<dyn IndexerClock>,
+            ),
+            quota,
+            arbiter: Arc::new(ProviderArbiter::new(1)),
+            client_enforces_quota: false,
+            clock: Arc::clone(&clock) as Arc<dyn IndexerClock>,
+        };
+        let cancel = CancellationToken::new();
+
+        for _ in 0..7 {
+            let _permit = core
+                .authorize_send(IndexerSearchIntent::BacklogHunt, &cancel, true)
+                .await
+                .expect("background token within headroom");
+        }
+        assert!(matches!(
+            core.authorize_send(IndexerSearchIntent::BacklogHunt, &cancel, true)
+                .await,
+            Err(GateRejection::RateLimited(_))
+        ));
+        assert!(matches!(
+            core.authorize_send(IndexerSearchIntent::CrossSeed, &cancel, true)
+                .await,
+            Err(GateRejection::RateLimited(_))
+        ));
+        assert!(bucket.ready_in_for_intent(1, IndexerSearchIntent::BacklogHunt) > Duration::ZERO);
+        assert_eq!(
+            bucket.ready_in_for_intent(1, IndexerSearchIntent::Interactive),
+            Duration::ZERO
+        );
+
+        // Interactive and RacerAnnounce can immediately spend the reserved 3 tokens at +0ms.
+        for intent in [
+            IndexerSearchIntent::Interactive,
+            IndexerSearchIntent::RacerAnnounce,
+            IndexerSearchIntent::Interactive,
+        ] {
+            let _permit = core
+                .authorize_send(intent, &cancel, true)
+                .await
+                .expect("interactive/racer must consume reserved burst tokens");
+        }
+        assert!(matches!(
+            core.authorize_send(IndexerSearchIntent::Interactive, &cancel, true)
+                .await,
+            Err(GateRejection::RateLimited(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn interactive_pacing_waits_short_refill_on_realtime_clock_and_respects_cancel() {
+        let rt_clock: Arc<dyn IndexerClock> = Arc::new(SystemIndexerClock);
+        assert!(rt_clock.is_realtime());
+        let quota = Arc::new(PersistentHourlyQuotaBudget::in_memory("pace-test", 150, 30));
+        let core = ProviderGateCore {
+            indexer_id: "pace-idx".into(),
+            bucket: ClockRateBucket::new_with_clock(600, 1, Arc::clone(&rt_clock)),
+            breaker: ClockCircuitBreaker::new_with_clock(3, 30, 3600, Arc::clone(&rt_clock)),
+            quota: Arc::clone(&quota),
+            arbiter: Arc::new(ProviderArbiter::new(1)),
+            client_enforces_quota: false,
+            clock: Arc::clone(&rt_clock),
+        };
+        let cancel = CancellationToken::new();
+
+        // Drain the single token (drop permit immediately so the next call tests pacing, not arbiter wait).
+        drop(
+            core.authorize_send(IndexerSearchIntent::Interactive, &cancel, true)
+                .await
+                .unwrap(),
+        );
+        // Second interactive call paces ~100ms and succeeds without surfacing a rate-limit error.
+        let start = Instant::now();
+        drop(
+            core.authorize_send(IndexerSearchIntent::Interactive, &cancel, true)
+                .await
+                .expect("short interactive refill must pace cleanly"),
+        );
+        assert!(start.elapsed() >= Duration::from_millis(50));
+
+        // Cancelling during pacing returns Cancelled immediately.
+        let mid_cancel = CancellationToken::new();
+        let cancel_trigger = mid_cancel.clone();
+        let slow_cancel_core = ProviderGateCore {
+            indexer_id: "cancel-idx".into(),
+            bucket: ClockRateBucket::new_with_clock(30, 1, Arc::clone(&rt_clock)), // 2s refill
+            breaker: ClockCircuitBreaker::new_with_clock(3, 30, 3600, Arc::clone(&rt_clock)),
+            quota: Arc::clone(&quota),
+            arbiter: Arc::new(ProviderArbiter::new(1)),
+            client_enforces_quota: false,
+            clock: Arc::clone(&rt_clock),
+        };
+        drop(
+            slow_cancel_core
+                .authorize_send(IndexerSearchIntent::Interactive, &cancel, true)
+                .await
+                .unwrap(),
+        );
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cancel_trigger.cancel();
+        });
+        let cstart = Instant::now();
+        let res = slow_cancel_core
+            .authorize_send(IndexerSearchIntent::Interactive, &mid_cancel, true)
+            .await;
+        assert!(matches!(res, Err(GateRejection::Cancelled)));
+        assert!(cstart.elapsed() < Duration::from_millis(500));
+
+        // Wait exceeding INTERACTIVE_PACE_MAX_WAIT fails fast without sleeping.
+        let long_core = ProviderGateCore {
+            indexer_id: "long-idx".into(),
+            bucket: ClockRateBucket::new_with_clock(1, 1, Arc::clone(&rt_clock)), // 60s refill
+            breaker: ClockCircuitBreaker::new_with_clock(3, 30, 3600, Arc::clone(&rt_clock)),
+            quota,
+            arbiter: Arc::new(ProviderArbiter::new(1)),
+            client_enforces_quota: false,
+            clock: rt_clock,
+        };
+        drop(
+            long_core
+                .authorize_send(IndexerSearchIntent::Interactive, &cancel, true)
+                .await
+                .unwrap(),
+        );
+        let fstart = Instant::now();
+        let long_res = long_core
+            .authorize_send(IndexerSearchIntent::Interactive, &cancel, true)
+            .await;
+        assert!(matches!(long_res, Err(GateRejection::RateLimited(_))));
+        assert!(fstart.elapsed() < Duration::from_millis(200));
     }
 }

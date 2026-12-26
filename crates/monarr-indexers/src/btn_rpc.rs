@@ -937,6 +937,21 @@ impl BtnRpcCallError {
         )
     }
 
+    fn short_circuits_batch(&self) -> bool {
+        if self.is_fatal() {
+            return true;
+        }
+        matches!(
+            self,
+            Self::Other(MonarrError::Indexer { message, .. })
+                if message.starts_with("rate limited")
+                    || message.starts_with("circuit open")
+                    || message.starts_with("hourly quota exhausted")
+                    || message.contains("yielded for")
+                    || message == "search cancelled"
+        )
+    }
+
     fn into_monarr_error(self, indexer_id: &str) -> MonarrError {
         match self {
             Self::Rpc { code: -32004, message } => MonarrError::Policy(format!(
@@ -1088,7 +1103,10 @@ impl BtnJsonRpcClient {
         if cap.saturating_sub(reserve).saturating_sub(used) < count {
             return None;
         }
-        Some(gate.bucket.ready_in(count))
+        Some(
+            gate.bucket
+                .ready_in_for_intent(count, IndexerSearchIntent::BacklogHunt),
+        )
     }
 
     /// Wait for the local rate bucket before starting verification. Only wait
@@ -1811,10 +1829,10 @@ impl BtnJsonRpcClient {
                           err: BtnRpcCallError,
                           errors: &mut BTreeMap<String, String>,
                           fatal_msg: &mut Option<String>| {
-            let is_fatal = err.is_fatal();
+            let short_circuit = err.short_circuits_batch();
             let msg = err.into_monarr_error(&self.indexer_id).to_string();
             errors.insert(feed.to_string(), msg.clone());
-            if is_fatal && fatal_msg.is_none() {
+            if short_circuit && fatal_msg.is_none() {
                 *fatal_msg = Some(msg);
             }
         };
@@ -3035,6 +3053,63 @@ mod tests {
             BtnJsonRpcClient::intel_cache_ttl(&snap),
             Duration::from_secs(BTN_INTEL_ERROR_CACHE_TTL_SECS)
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_intel_snapshot_short_circuits_local_rate_limit() {
+        use std::sync::atomic::AtomicUsize;
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&call_count);
+
+        let app = Router::new().route(
+            "/",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({
+                        "id": body["id"],
+                        "result": {},
+                        "error": null
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let clock = Arc::new(crate::ControllableIndexerClock::new(Utc::now()));
+        let mut cfg = test_cfg(format!("http://{addr}/"));
+        cfg.kind = IndexerKind::BtnJsonRpc;
+        cfg.burst = 1;
+        cfg.requests_per_minute = 1;
+        let hub = crate::IndexerHub::from_configs_with_clock(
+            &[cfg],
+            monarr_db::Database::open_in_memory().unwrap(),
+            monarr_core::EventBus::default(),
+            clock,
+        )
+        .unwrap();
+        let client = hub.btn_rpc_client().expect("btn client registered");
+        let snap = client.fetch_intel_snapshot().await;
+        // Call 1 consumes the single token; call 2 hits local rate limit and short-circuits 3..5.
+        assert_eq!(call_count.load(Ordering::SeqCst), 1);
+        assert!(snap
+            .errors
+            .get("tv_news")
+            .is_some_and(|m| m.contains("rate limited")));
+        for feed in ["blog", "user_stats", "inbox"] {
+            assert!(
+                snap.errors
+                    .get(feed)
+                    .is_some_and(|m| m.starts_with("short-circuited:")),
+                "expected short-circuit on {feed}: {:?}",
+                snap.errors
+            );
+        }
     }
 
     #[tokio::test]
